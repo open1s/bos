@@ -2,6 +2,66 @@
 
 ## Unreleased
 
+- **A terminal turn re-reads the window's configuration.** The Host carries the
+  same `Settings` + workspace document the window edits and reads them again
+  before each turn, so a workspace agent change (persona, instructions, model
+  default, tool/skill/extension switches, permission default) written in the
+  window reaches the next `bsh tui` turn without restarting the Host. The
+  credential vault is re-read with the settings too, so a key added or replaced
+  in the window is used by the next terminal turn. The window applies the reverse
+  direction as well: it checks the same files before opening Settings and before
+  a turn, so a model, permission, persona or tool change made in `bsh tui`
+  reaches the window without a relaunch, and an external vault write is picked
+  up unless the window has the vault unlocked for editing. Live MCP servers are reconciled too:
+  a roster change rebuilds the pool in the background, and a stale rebuild can
+  never overwrite a newer one. A turn that starts before the rebuild settles
+  uses the previous pool; the next one sees the new tools.
+- **A terminal serves the project's own `.bsh`, not a nested or foreign one.**
+  `bsh tui` walks up from its current directory to the nearest registered
+  workspace (or the nearest folder carrying `.bsh`) before it starts a Host, and
+  a Host lists every chat in its served folder's `.bsh/sessions` even when a
+  document was tagged by the window under another workspace id. Reusing a Host
+  that serves a different folder is refused with a message instead of silently
+  listing that folder's chats.
+- **A turn save no longer erases a peer's metadata edit.** A document write
+  merges title, pin, archive, feedback, plan and goal three ways: a field this
+  writer did not change follows the peer's newer value, while a field it changed
+  itself keeps the local value. A late goal settlement is fenced against the
+  goal in the document on disk, not only the in-memory row. The stale row is
+  re-read on the next tick/query, so both interfaces converge.
+- **One chat, one turn writer across both interfaces.** A turn claims a
+  per-session `*.turn.lock` beside the session document. A second send from the
+  window or the terminal while that turn runs is refused (the terminal reports
+  a conflict; the window leaves the chat to the other interface) instead of
+  appending a second answer over the first. The OS drops the lock when the
+  holder exits, so a crash never leaves a chat permanently busy.
+- **A chat made, changed, trashed or purged in one interface appears the same
+  in the other while both run.** A running Host re-reads the shared session directories on its next
+  session-bearing query, and the window checks them on its one-second clock, so
+  a chat the terminal creates - or a rename, pin, goal, new turn, trash or purge
+  the other interface lands - is reflected without a relaunch. A chat a local
+  turn still owns keeps its row until that turn settles. The read is a directory
+  stat when nothing changed; a document stamp catches writes that do not move
+  `updated_at`, and a document that vanishes is resolved against the shared bin.
+- **Goal tools run on both sides.** The Host used to build every terminal turn
+  without the session's goal, so a chat that had one in the window lost its
+  goal tools and goal context in `bsh tui`. The stored goal now travels with
+  the turn into the same `caps` builder the window uses, and the transition its
+  goal tools record is written back to the session at the fence the turn
+  started under, after the same change-then-verify gate the window applies.
+  The gate's evidence lives in a small durable file beside the session, so the
+  window and the Host share it and a restart keeps an unchecked change visible.
+- **A terminal turn leaves the rows a window draws.** The Host now stores the
+  turn's reasoning, its thinking/text/tool block order, the per-turn usage and
+  model, the time to first output, and - when the stream fails - the output
+  already written. A chat run in `bsh tui` therefore opens in the window with
+  its Thinking block, model label and a failed turn's partial answer intact,
+  and compaction hands the summarizer the same text-only bridge a window
+  compaction uses. A permission change from the terminal writes the workspace
+  document the window reads, so the two surfaces no longer run one workspace
+  under two permissions. The ask_user card's parser moved to
+  `QuestionBlock::from_tool_args`, shared by both interfaces.
+
 - **One application, two renderers.** The terminal and the window now share the
   code behind everything that is not a view. A session created in `bsh tui` is a
   document the desktop's own store lists, and a chat the window wrote is a chat
@@ -19,6 +79,68 @@
   window turn sends, and a terminal chat is the conversation a window turn
   resumes.
 
+- **Same-field metadata edits are refused, not last-writer.** Different fields
+  still merge atomically; if the window and the Host both changed the same
+  field, the document write is refused and the window reports the conflict. The
+  transcript is written before the document, so a refused metadata write never
+  loses a turn.
+- **One turn loop for both interfaces.** `runtime::turn_core::run_turn` now owns
+  the stream, context preparation, auto-compaction, tool pairing, usage and
+  action contract; the GUI Runner and the Host AgentExecutor are adapters over
+  it.
+- **Automatic context pressure is shared.** `runtime::compaction::auto_retain`
+  is the one trigger both interfaces price; the Host runs the same pre-turn fold
+  the window does, records the checkpoint as automatic and refreshes the
+  projection, so a long terminal turn condenses the same way a long window turn
+  does. A manual terminal `/compact` also writes the command row the window shows
+  while it runs, and clears it when the checkpoint marker replaces it.
+- **A terminal chat is named by its first prompt.** The Host writes the same
+  title the window writes when an empty session sends its first turn, and copies
+  it onto the projection so both lists show one name.
+- **Compaction shortens the next turn in both interfaces.** The Host records
+  the checkpoint at its global boundary and builds the next request through
+  `runtime::transcript::request_transcript`, the same checkpoint-plus-tail the
+  window uses. A `/compact` run in the terminal now changes the terminal's next
+  request and the window sees the same marker and boundary.
+- **The native terminal transcript is pageable, through the window's own
+  history store.** Reaching the oldest row asks the Host for the next stored
+  page (`QueryPayload::LoadOlder`), which runs the same
+  `Store::older_read`/`apply_older` page the desktop loads. The reply carries the
+  widened projection and `loaded_from`, and the terminal keeps the reader's
+  place; zero asks for the Store's own window (the desktop's page), `/older`
+  performs the same page explicitly, and PageUp at the oldest
+  row of the Trajectory or Audit pane asks for it too. Trajectory and Audit are
+  derived from that same projection, so an older page is the page both panes
+  see. The projection also carries the session's durable audit counters, so the
+  terminal's Audit summary counts the whole conversation instead of only the
+  loaded window. The Host folds those counters with the same
+  `runtime::audit_count` rule the window uses, so a turn run in the terminal
+  advances the numbers the window's AUDIT page later reads. A terminal turn
+  also writes the `/name` skills it loaded and the context/persona blocks it
+  injected onto the prompt row (`TurnOutput` carries both), so the window's
+  transcript shows the same skill and context rows. Both write the persona
+  through `runtime::prompt_facts`, including its store-once/empty-afterward
+  dedup. An `ask_user` call also leaves its question block on the answer row,
+  the same fact the window records. A per-session document lock serializes the read-merge-write, so
+  a metadata merge is atomic across both interfaces rather than only in process.
+- **`/sessions` opens the next chat, not the one already open.** The picker
+  highlighted the active row, so Enter looked like a failed switch. It now starts
+  on the next row; Up returns to the active one, and committing the active row
+  says "already open" instead of doing nothing silently. A `Session` response is
+  also allowed past the 1 MiB request frame bound on the client side, so a long
+  chat can be opened without the socket closing.
+- **The terminal attaches without asking for the whole workspace.** It used to
+  open with one `Snapshot` frame carrying every transcript; a workspace with a
+  few long chats exceeded the 1 MiB frame limit and the client was closed before
+  it could draw. The terminal now reads the Host's status for the journal head
+  and resumes the subscription from there, then loads the session lists it
+  actually paints.
+- **A wide TUI row is clipped, never wrapped.** A column builder that
+  overshot the frame used to trip the frame's debug assertion (and, in a
+  release build, wrap in the terminal and shift every row under it). The
+  composed body, chrome, composer and status rows are now cut to the frame
+  width at the one assembly point, so a long title, path or inspector row can
+  no longer break the click map.
 - **The terminal wears the concept's own ink.** The TUI painted the reader's
   sixteen ANSI slots, so it looked like whatever profile it was opened in rather
   than like BSH. It now paints the palette of

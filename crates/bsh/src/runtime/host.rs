@@ -36,8 +36,8 @@ use crate::runtime::contract::{
     CursorExpired, EventEnvelope, EventPayload, ExecutionActivity, ExecutionStatus, GoalState,
     HostActivity, HostPhase, HostStatus, MessageRole, PlanItemStatus, PlanItemView, PrincipalView,
     ProtocolError, ProtocolErrorCode, QueryEnvelope, QueryPayload, QueryResult, Rejection,
-    RejectionCode, Request, Response, SessionConfig, SessionGoalView, ShutdownMode, Snapshot,
-    Subscribe, Subscribed,
+    RejectionCode, Request, Response, SessionConfig, SessionGoalView, SessionSummary, ShutdownMode,
+    Snapshot, Subscribe, Subscribed, TrajectoryRowView,
 };
 use crate::runtime::executor::{
     CompactContext, HistoryMessage, ProgressHandle, TurnContext, TurnError, TurnExecutor,
@@ -68,6 +68,9 @@ const MAX_GOAL_OBJECTIVE: usize = 2000;
 /// visible cap, but a note is session state that every snapshot carries, so the
 /// Host bounds it the way it bounds a goal objective.
 pub(crate) const MAX_FEEDBACK_NOTE: usize = 2000;
+
+/// Logs larger than this are indexed, not projected, until opened.
+const DEFERRED_LOG_BYTES: u64 = 4_000_000;
 
 /// A goal state's name in the spelling a client prints: lower case, the way
 /// the contract serializes it.
@@ -157,6 +160,46 @@ struct ApprovalRecord {
     waiter: Option<oneshot::Sender<ApprovalDecision>>,
 }
 
+/// The session a request names, when it names one.
+fn request_session(request: &Request) -> Option<SessionId> {
+    match request {
+        Request::Command(envelope) => envelope.target.session_id,
+        Request::Control(envelope) => envelope.target.session_id,
+        Request::Query(envelope) => envelope.target.session_id,
+        _ => None,
+    }
+}
+
+/// The list rows for deferred sessions, built from the store's index.
+fn deferred_summaries(inner: &Inner) -> Vec<SessionSummary> {
+    inner
+        .projections
+        .deferred_ids()
+        .into_iter()
+        .filter(|id| inner.projections.session(*id).is_none())
+        .filter_map(|id| inner.repo.summary_of(&id.to_string()))
+        .collect()
+}
+
+/// One timing line for the BSH_TUI_TRACE log, when it names a file.
+pub(crate) fn host_trace(message: String) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("BSH_TUI_TRACE") else {
+        return;
+    };
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{millis} host {message}");
+    }
+}
+
 struct Inner {
     phase: HostPhase,
     projections: Projections,
@@ -170,6 +213,16 @@ struct Inner {
     ledger: HashMap<CommandId, LedgerEntry>,
     executions: HashMap<ExecutionId, ExecutionRecord>,
     approvals: HashMap<ApprovalId, ApprovalRecord>,
+    /// The cross-process turn lock held by each live Host turn.
+    ///
+    /// The window writes the same lock file, so one chat cannot have a window
+    /// turn and a terminal turn writing its transcript at once.
+    turn_locks: HashMap<SessionId, hostkit::coord::FileLock>,
+    /// Policy decisions the executor recorded, when it keeps them.
+    policy_log: Option<Arc<std::sync::Mutex<Vec<agent::policy::PolicyAuditEntry>>>>,
+    /// The last built audit view, with the session version it describes.
+    audit: Option<(SessionId, u64, crate::runtime::audit_view::AuditView)>,
+    audit_page: Option<(SessionId, u64, usize, crate::runtime::audit_view::AuditView)>,
     degraded: bool,
 }
 
@@ -310,6 +363,7 @@ impl RuntimeHost {
         // Bound only what one subscriber may miss; committed events have their
         // own buffer and their own recovery story.
         let (activity_tx, _) = broadcast::channel(ACTIVITY_BUFFER);
+        let policy_log = executor.policy_log();
         let core = Arc::new(Core {
             instance_id: HostInstanceId::new(),
             workspace_id,
@@ -330,6 +384,10 @@ impl RuntimeHost {
                 ledger: HashMap::new(),
                 executions: HashMap::new(),
                 approvals: HashMap::new(),
+                turn_locks: HashMap::new(),
+                policy_log,
+                audit: None,
+                audit_page: None,
                 degraded: false,
             }),
             config,
@@ -417,6 +475,23 @@ impl RuntimeHost {
     /// `Hello` is answered by the adapter (it owns registration and the
     /// `Welcome` frame); a repeat here is a protocol error.
     pub(crate) fn handle_request(&self, ctx: &ConnectionContext, request: Request) -> HostReply {
+        // A request that names a session makes the indexed row real first: a
+        // deferred chat's transcript is built here, not in the list query.
+        if let Some(session_id) = request_session(&request) {
+            // A timeline request builds its own bounded view; projecting the
+            // full call text first would copy megabytes the client never sees.
+            let timeline_only = match &request {
+                Request::Query(envelope) => {
+                    matches!(envelope.payload, QueryPayload::SessionTimeline { .. })
+                }
+                _ => false,
+            };
+            host_trace(format!("session request timeline_only={timeline_only}"));
+            let mut inner = self.core.lock();
+            if !timeline_only {
+                self.core.ensure_projected(&mut inner, session_id);
+            }
+        }
         match request {
             Request::Hello(_) => HostReply {
                 response: Response::Error(ProtocolError {
@@ -632,6 +707,12 @@ impl Core {
             let projection = inner.repo.project(&session, &permission, version);
             inner.projections.install(projection);
         }
+        // The desktop keeps the permission on the workspace, so a restart
+        // resolves it once and every session reads the same value. A journal
+        // entry that remembered a different per-session mode is superseded by
+        // the document the window edits.
+        let permission = self.executor.default_config().permission;
+        inner.projections.set_permission(&permission);
         Ok(())
     }
 
@@ -739,20 +820,302 @@ impl Core {
     }
 
     fn query(&self, ctx: &ConnectionContext, envelope: QueryEnvelope) -> Response {
-        let inner = self.lock();
+        let query_started = std::time::Instant::now();
+        let mut inner = self.lock();
         if let Err(rejection) = self
             .authz
             .authorize(&ctx.principal, &envelope.target, Access::Read)
         {
             return Response::QueryRejected(rejection);
         }
+        // A chat another interface created, changed, trashed or purged while
+        // this Host runs is followed on the next session-bearing query.
+        if matches!(
+            &envelope.payload,
+            QueryPayload::ListSessions
+                | QueryPayload::Session { .. }
+                | QueryPayload::SessionTimeline { .. }
+                | QueryPayload::LoadOlderTimeline { .. }
+                | QueryPayload::CallDetail { .. }
+                | QueryPayload::TrajectoryPage { .. }
+                | QueryPayload::Audit { .. }
+                | QueryPayload::Snapshot
+                | QueryPayload::Trash
+                | QueryPayload::Archived
+        ) {
+            self.refresh_discovered_sessions(&mut inner);
+        }
+
+        // A page can be asked for in either form; the scan below answers with
+        // the widened window and only the reply differs.
+        let timeline = matches!(&envelope.payload, QueryPayload::LoadOlderTimeline { .. });
         let result = match envelope.payload {
             QueryPayload::ListSessions => QueryResult::Sessions {
-                sessions: inner.projections.summaries(),
+                sessions: inner.projections.summaries_with(deferred_summaries(&inner)),
             },
             QueryPayload::Session { session_id } => QueryResult::Session {
                 session: inner.projections.session(session_id).cloned().map(Box::new),
             },
+            // The timeline form of the same projection: a client that paints
+            // one compact row per call is served previews of the call text, so
+            // a long run opens without shipping its whole trajectory.
+            QueryPayload::SessionTimeline {
+                session_id,
+                count,
+                known,
+            } => {
+                // A poll that names the version it already holds gets nothing
+                // back: an unchanged chat transfers no rows.
+                let current = inner
+                    .projections
+                    .session(session_id)
+                    .map(|projection| projection.version)
+                    .or_else(|| inner.projections.cached_timeline_version(session_id))
+                    .unwrap_or_else(|| inner.projections.revision(session_id));
+                if known == Some(current) {
+                    return Response::Query(QueryResult::Session { session: None });
+                }
+                let view = if count == 0 && inner.projections.session(session_id).is_some() {
+                    let started = std::time::Instant::now();
+                    let view = inner.projections.timeline(session_id);
+                    host_trace(format!("timeline {}ms", started.elapsed().as_millis()));
+                    view
+                } else if count > 0 {
+                    // A page already widened by the client's own scroll wins;
+                    // rebuilding would drop the rows above it.
+                    if let Some(view) = inner.projections.cached_timeline(session_id) {
+                        return Response::Query(QueryResult::Session {
+                            session: Some(Box::new(view)),
+                        });
+                    }
+                    let id = session_id.to_string();
+                    let permission = self.executor.default_config().permission;
+                    // The gate's version, so a revision bumped by discovery
+                    // changes the next page instead of resurrecting the old one.
+                    let version = current;
+                    inner.repo.snapshot_of(&id).map(|session| {
+                        let view = inner.repo.timeline_page(
+                            &session,
+                            &permission,
+                            version,
+                            count as usize,
+                        );
+                        inner
+                            .projections
+                            .remember_timeline(session_id, version, view.clone());
+                        view
+                    })
+                } else {
+                    inner.projections.cached_timeline(session_id).or_else(|| {
+                        let id = session_id.to_string();
+                        let started = std::time::Instant::now();
+                        let session = inner.repo.snapshot_of(&id)?;
+                        host_trace(format!("snapshot {}ms", started.elapsed().as_millis()));
+                        let permission = self.executor.default_config().permission;
+                        let version = inner
+                            .projections
+                            .session(session_id)
+                            .map_or(0, |projection| projection.version);
+                        let started = std::time::Instant::now();
+                        let view = inner.repo.timeline_of(&session, &permission, version);
+                        host_trace(format!("timeline_of {}ms", started.elapsed().as_millis()));
+                        inner
+                            .projections
+                            .remember_timeline(session_id, version, view.clone());
+                        Some(view)
+                    })
+                };
+                QueryResult::Session {
+                    session: view.map(Box::new),
+                }
+            }
+            QueryPayload::LoadOlder { session_id, count }
+            | QueryPayload::LoadOlderTimeline { session_id, count } => {
+                let id = session_id.to_string();
+                // Zero asks for the Store's own window, which is the page the
+                // desktop transcript loads; a client that names a count gets
+                // that count instead.
+                let count = if count == 0 {
+                    crate::store::WINDOW
+                } else {
+                    count
+                };
+                inner.repo.hydrate(&id);
+                inner.repo.load_older(&id, count);
+                let session = inner.repo.snapshot_of(&id);
+                let version = inner
+                    .projections
+                    .session(session_id)
+                    .map_or(0, |projection| projection.version);
+                let permission = self.executor.default_config().permission;
+                let projection = session.map(|session| {
+                    if timeline {
+                        // One page back: the client already holds the rows
+                        // below this one and prepends them.
+                        let mut page = session.clone();
+                        page.messages.truncate(count);
+                        inner.repo.timeline_of(&page, &permission, version)
+                    } else {
+                        inner.repo.project(&session, &permission, version)
+                    }
+                });
+                if timeline {
+                    // The widened page serves this client until another
+                    // interface installs a full projection.
+                    if let Some(view) = projection.as_ref() {
+                        inner
+                            .projections
+                            .remember_timeline(session_id, version, view.clone());
+                    }
+                } else if let Some(projection) = projection.clone() {
+                    inner.projections.install(projection);
+                }
+                QueryResult::Session {
+                    session: projection.map(Box::new),
+                }
+            }
+            // One call's complete record: the timeline shipped a preview, and
+            // the reader opened the pane that shows the rest.
+            QueryPayload::CallDetail { session_id, index } => {
+                let id = session_id.to_string();
+                inner.repo.hydrate(&id);
+                let call = inner
+                    .repo
+                    .snapshot_of(&id)
+                    .and_then(|session| super::session_repo::call_at(&session, index));
+                QueryResult::CallDetail {
+                    call: call.map(Box::new),
+                }
+            }
+            QueryPayload::Audit { session_id, page } => {
+                let id = session_id.to_string();
+                let denials = inner
+                    .policy_log
+                    .as_ref()
+                    .map(|log| log.lock().expect("policy log").clone())
+                    .unwrap_or_default();
+                let mcp = self.executor.mcp_namespaces();
+                let view = if let Some(page) = page {
+                    // One page: only that window's calls are materialised.
+                    const PER: usize = crate::runtime::contract::AUDIT_PAGE;
+                    let version = inner
+                        .projections
+                        .session(session_id)
+                        .map(|projection| projection.version)
+                        .unwrap_or(0);
+                    let cached = match &inner.audit_page {
+                        Some((id, cached_version, cached_page, view))
+                            if *id == session_id
+                                && *cached_version == version
+                                && *cached_page == page as usize =>
+                        {
+                            Some(Box::new(view.clone()))
+                        }
+                        _ => None,
+                    };
+                    if let Some(view) = cached {
+                        Some(view)
+                    } else {
+                        let started = std::time::Instant::now();
+                        let view = inner.repo.snapshot_of(&id).map(|session| {
+                            // u64::MAX names the newest page: the terminal
+                            // opens at the tail of the log.
+                            let first = if page == u64::MAX {
+                                let turns = session
+                                    .messages
+                                    .iter()
+                                    .filter(|message| {
+                                        message.role == crate::model::Role::User
+                                            && !message.steering
+                                    })
+                                    .count()
+                                    .max(1);
+                                turns.div_ceil(PER).saturating_sub(1) * PER
+                            } else {
+                                (page as usize).saturating_mul(PER)
+                            };
+                            crate::runtime::audit_view::AuditView::build_window(
+                                &session, &denials, &mcp, first, PER, true,
+                            )
+                        });
+                        host_trace(format!("audit build {}ms", started.elapsed().as_millis()));
+                        if let Some(view) = &view {
+                            inner.audit_page =
+                                Some((session_id, version, page as usize, view.clone()));
+                        }
+                        view.map(Box::new)
+                    }
+                } else {
+                    // The whole view (the desktop's form) is built once and kept
+                    // until the session's version moves.
+                    let version = inner
+                        .projections
+                        .session(session_id)
+                        .map(|projection| projection.version)
+                        .unwrap_or(0);
+                    let cached = matches!(
+                        inner.audit.as_ref(),
+                        Some((cached_id, cached_version, _))
+                            if *cached_id == session_id && *cached_version == version
+                    );
+                    if !cached {
+                        let built = inner.repo.snapshot_of(&id).map(|session| {
+                            crate::runtime::audit_view::AuditView::build(&session, &denials, &mcp)
+                        });
+                        if let Some(view) = &built {
+                            inner.audit = Some((session_id, version, view.clone()));
+                        }
+                    }
+                    inner
+                        .audit
+                        .as_ref()
+                        .filter(|(cached_id, _, _)| *cached_id == session_id)
+                        .map(|(_, _, view)| Box::new(view.clone()))
+                };
+                let view = view.map(|view| match self.executor.policy_audit() {
+                    Some(snapshot) => {
+                        let allows = crate::runtime::audit_view::AuditAllows {
+                            total: snapshot.allows.total,
+                            reads: snapshot.allows.reads,
+                            writes: snapshot.allows.writes,
+                            egress: snapshot.allows.egress,
+                            spawns: snapshot.allows.spawns,
+                            capabilities: snapshot.allows.capabilities,
+                        };
+                        let policy = crate::runtime::audit_view::AuditPolicy {
+                            permission: snapshot.permission,
+                            evaluator: snapshot.evaluator,
+                            error: snapshot.error,
+                            preset: snapshot.preset,
+                            presets_disabled: snapshot.presets_disabled,
+                            allows,
+                            denials_total: snapshot.denials_total,
+                            ..Default::default()
+                        };
+                        Box::new((*view).with_policy(policy))
+                    }
+                    None => view,
+                });
+                QueryResult::Audit { view }
+            }
+            // The stored trajectory log, page by page: the same Parquet rows
+            // the window's Trajectory tab reads, so a terminal shows the log
+            // beyond the message window it holds.
+            QueryPayload::TrajectoryPage { session_id, page } => {
+                let (rows, pages) = inner.repo.trajectory_page(&session_id.to_string(), page);
+                QueryResult::Trajectory {
+                    rows: rows
+                        .into_iter()
+                        .map(|row| TrajectoryRowView {
+                            name: row.name,
+                            args: row.args,
+                            output: row.output,
+                            ms: row.ms,
+                        })
+                        .collect(),
+                    pages,
+                }
+            }
             // The bin is the one reader that asks for parked sessions: every
             // other list and the snapshot skip them, so a client reconciles
             // against the workspace it can see.
@@ -763,7 +1126,7 @@ impl Core {
             // the sidebar hid: every other list and the snapshot skip it, so
             // a client reconciles against the workspace it can see.
             QueryPayload::Archived => QueryResult::Sessions {
-                sessions: inner.projections.archived(),
+                sessions: inner.projections.archived_with(deferred_summaries(&inner)),
             },
             QueryPayload::PendingApprovals { session_id } => QueryResult::Approvals {
                 approvals: inner
@@ -834,7 +1197,151 @@ impl Core {
                 report: Box::new(self.executor.settings(section.as_deref())),
             },
         };
+        host_trace(format!("query {}ms", query_started.elapsed().as_millis()));
         Response::Query(result)
+    }
+
+    /// Re-read the shared store's new, changed and missing chats.
+    ///
+    /// A window can create, change, trash or purge a chat while this Host runs;
+    /// the next session-bearing query follows it. A chat this Host is still
+    /// running owns its row until the turn settles.
+    fn refresh_discovered_sessions(&self, inner: &mut Inner) {
+        let (added, changed, missing) = inner.repo.refresh_sessions();
+        if added.is_empty() && changed.is_empty() && missing.is_empty() {
+            return;
+        }
+        let permission = self.executor.default_config().permission;
+        for metadata in added {
+            let Ok(session_id) = metadata.id.parse::<SessionId>() else {
+                continue;
+            };
+            // A chat restored from the bin is an added document, but its
+            // trashed projection is still here: the new row makes it visible.
+            if inner
+                .projections
+                .session(session_id)
+                .is_some_and(|projection| !projection.trashed)
+            {
+                continue;
+            }
+            // A discovered chat is indexed, not projected: a projection is
+            // built when a client actually asks for it, so opening the
+            // terminal never pays for every chat's transcript at once.
+            if inner.projections.session(session_id).is_none() {
+                inner.projections.defer(session_id);
+                continue;
+            }
+            let Some(session) = inner.repo.snapshot_of(&metadata.id) else {
+                continue;
+            };
+            let projection = inner.repo.project(&session, &permission, 0);
+            inner.projections.install(projection);
+        }
+        for id in changed {
+            let Ok(session_id) = id.parse::<SessionId>() else {
+                continue;
+            };
+            // A deferred chat has no projection to refresh.
+            if inner.projections.deferred(session_id) {
+                continue;
+            }
+            // A chat no client holds needs no projection: index it and let the
+            // timeline request build its own bounded view.
+            if inner.projections.session(session_id).is_none()
+                && inner.repo.history_bytes(&id) > DEFERRED_LOG_BYTES
+            {
+                host_trace(format!("discovery defer {id}"));
+                inner.projections.bump(session_id);
+                inner.projections.forget_timeline(session_id);
+                inner.projections.defer(session_id);
+                continue;
+            }
+            if inner
+                .executions
+                .values()
+                .any(|record| record.session_id == session_id && is_live(record.status))
+            {
+                continue;
+            }
+            inner.repo.reload_session(&id);
+            let Some(session) = inner.repo.snapshot_of(&id) else {
+                continue;
+            };
+            let version = inner
+                .projections
+                .session(session_id)
+                .map_or(0, |projection| projection.version)
+                .saturating_add(1);
+            let started = std::time::Instant::now();
+            let projection = inner.repo.project(&session, &permission, version);
+            host_trace(format!(
+                "discovery project {}ms bytes={}",
+                started.elapsed().as_millis(),
+                inner.repo.history_bytes(&id)
+            ));
+            inner.projections.install(projection);
+        }
+        if !missing.is_empty() {
+            // A document no directory holds was trashed or purged elsewhere.
+            // The bin says which; the store row goes either way so a list can
+            // never offer a chat that no longer exists.
+            let binned: std::collections::HashSet<String> = inner
+                .repo
+                .trash()
+                .into_iter()
+                .filter_map(|entry| {
+                    entry
+                        .envelope
+                        .payload
+                        .get("id")
+                        .and_then(|id| id.as_str())
+                        .map(str::to_string)
+                })
+                .collect();
+            for id in missing {
+                let Ok(session_id) = id.parse::<SessionId>() else {
+                    continue;
+                };
+                inner.projections.undefer(session_id);
+                if inner
+                    .executions
+                    .values()
+                    .any(|record| record.session_id == session_id && is_live(record.status))
+                {
+                    continue;
+                }
+                if binned.contains(&id) {
+                    inner.projections.set_trashed(session_id, true);
+                } else {
+                    inner.projections.remove(session_id);
+                }
+                inner.repo.forget_session(&id);
+            }
+        }
+    }
+
+    /// Project a deferred session before a request that names it.
+    fn ensure_projected(&self, inner: &mut Inner, session_id: SessionId) {
+        if !inner.projections.deferred(session_id) {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let id = session_id.to_string();
+        let Some(session) = inner.repo.snapshot_of(&id) else {
+            return;
+        };
+        let permission = self.executor.default_config().permission;
+        let version = inner
+            .projections
+            .session(session_id)
+            .map_or(0, |projection| projection.version);
+        let projection = inner.repo.project(&session, &permission, version);
+        inner.projections.install(projection);
+        host_trace(format!(
+            "ensure_projected {}ms",
+            started.elapsed().as_millis()
+        ));
     }
 
     fn snapshot(&self, inner: &Inner) -> Snapshot {
@@ -1145,6 +1652,14 @@ impl Core {
                         "message text is empty",
                     ));
                 }
+                // The window writes this same lock file. Refuse rather than
+                // queue behind a turn another process is writing.
+                let Some(turn_lock) = inner.repo.try_turn_lock(&session_id.to_string()) else {
+                    return Err(Self::refuse(
+                        RejectionCode::Conflict,
+                        "session is running a turn in the other interface",
+                    ));
+                };
                 let execution_id = ExecutionId::new();
                 let message_id = MessageId::new();
                 let config = inner
@@ -1157,42 +1672,56 @@ impl Core {
                 // same history. The projection is the fallback for a session
                 // the store has not adopted yet (a legacy journal row).
                 let stored = inner.repo.snapshot_of(&session_id.to_string());
+                // The request rebuilds the compacted boundary the same way the
+                // window does: a checkpoint summary replaces the folded span,
+                // then the retained tail follows.
                 let transcript = stored
                     .as_ref()
-                    .map(|session| session.messages.clone())
+                    .map(crate::runtime::transcript::request_transcript)
                     .unwrap_or_default();
-                let history = match &stored {
-                    Some(session) => session
-                        .messages
-                        .iter()
-                        .map(|message| HistoryMessage {
-                            role: match message.role {
-                                crate::model::Role::User => MessageRole::User,
-                                crate::model::Role::Assistant => MessageRole::Assistant,
-                            },
-                            text: message.text.clone(),
-                        })
-                        .collect(),
-                    None => inner
-                        .projections
-                        .session(*session_id)
-                        .map(|session| {
-                            session
-                                .messages
-                                .iter()
-                                .map(|message| HistoryMessage {
-                                    role: message.role,
-                                    text: message.text.clone(),
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                };
+                let goal = stored.as_ref().and_then(|session| session.goal.clone());
+                let history = stored
+                    .as_ref()
+                    .map(|_| {
+                        transcript
+                            .iter()
+                            .map(|message| HistoryMessage {
+                                role: match message.role {
+                                    crate::model::Role::User => MessageRole::User,
+                                    crate::model::Role::Assistant => MessageRole::Assistant,
+                                },
+                                text: message.text.clone(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_else(|| {
+                        inner
+                            .projections
+                            .session(*session_id)
+                            .map(|session| {
+                                session
+                                    .messages
+                                    .iter()
+                                    .map(|message| HistoryMessage {
+                                        role: message.role,
+                                        text: message.text.clone(),
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    });
                 // Write the reader's turn and an empty answer row before the
                 // model is asked anything. The row is what a restart resumes
                 // from and what a tool fact lands on while the turn runs.
                 let store_row = match inner.repo.begin_turn(&session_id.to_string(), text) {
-                    Ok(base) => Some(base + 1),
+                    Ok(base) => {
+                        if let Some(session) = inner.repo.snapshot_of(&session_id.to_string()) {
+                            inner
+                                .projections
+                                .set_title(*session_id, session.title.clone());
+                        }
+                        Some(base + 1)
+                    }
                     Err(error) => {
                         log::warn!(
                             "session {session_id}: the turn was not written to the store: {error}"
@@ -1219,6 +1748,7 @@ impl Core {
                         handle: None,
                     },
                 );
+                inner.turn_locks.insert(*session_id, turn_lock);
                 Ok((
                     Self::accepted(command_id, OperationId::new(execution_id)),
                     Some(PreparedWork::Turn(PreparedTurn {
@@ -1229,6 +1759,7 @@ impl Core {
                         transcript,
                         config,
                         store_row,
+                        goal,
                     })),
                 ))
             }
@@ -1277,6 +1808,16 @@ impl Core {
                     .executor
                     .configure(&current, change)
                     .map_err(|message| Self::refuse(RejectionCode::InvalidRequest, message))?;
+                // The window keeps the permission on the workspace, so a
+                // terminal's change is written there before it is journaled: a
+                // value this Host remembered but the next window turn did not
+                // run under would be the same drift in the other direction.
+                if let Some(permission) = change.permission.as_deref() {
+                    self.executor
+                        .set_permission(permission)
+                        .map_err(|message| Self::refuse(RejectionCode::InvalidRequest, message))?;
+                }
+                let permission = config.permission.clone();
                 let draft = EventDraft::new(EventPayload::SessionConfigured {
                     config: config.clone(),
                     command_id,
@@ -1290,6 +1831,9 @@ impl Core {
                 // the window too; a switch made in the terminal is a switch the
                 // next window turn reads.
                 inner.repo.configure(&session_id.to_string(), &config);
+                // The permission is one workspace value: every session this
+                // Host serves now shows and runs under it.
+                inner.projections.set_permission(&permission);
                 Ok((
                     Self::accepted(command_id, OperationId::new(*session_id)),
                     None,
@@ -1331,6 +1875,7 @@ impl Core {
                     })
                     .collect();
                 let config = session.config.clone();
+                inner.repo.begin_compact_command(&session_id.to_string());
                 Ok((
                     Self::accepted(command_id, OperationId::new(*session_id)),
                     Some(PreparedWork::Compaction(PreparedCompaction {
@@ -1603,10 +2148,17 @@ impl Core {
                 // write: a value this Host persisted but could not apply would
                 // make the next turn disagree with the pane that wrote it.
                 match self.executor.update_settings(edits) {
-                    Ok(_report) => Ok((
-                        Self::accepted(command_id, OperationId::new("settings")),
-                        None,
-                    )),
+                    Ok(_report) => {
+                        // A settings write can change the workspace permission
+                        // (the window's own form does), so every projection is
+                        // refreshed from the resolution the next turn uses.
+                        let permission = self.executor.default_config().permission;
+                        inner.projections.set_permission(&permission);
+                        Ok((
+                            Self::accepted(command_id, OperationId::new("settings")),
+                            None,
+                        ))
+                    }
                     Err(message) => Err(Self::refuse(RejectionCode::InvalidRequest, message)),
                 }
             }
@@ -1880,6 +2432,7 @@ impl Core {
         if let Some(row) = inner.turn_rows.remove(&execution_id) {
             inner.repo.cancel_turn(&row.session_id.to_string(), row.row);
         }
+        inner.turn_locks.remove(session_id);
         Ok(())
     }
 
@@ -2149,6 +2702,7 @@ impl Core {
         outcome: Result<crate::runtime::executor::CompactionOutput, TurnError>,
     ) {
         let mut landed = None;
+        let mut failure = None;
         let draft = match outcome {
             Ok(output) => {
                 landed = Some((output.folded, output.summary.clone()));
@@ -2159,11 +2713,14 @@ impl Core {
                     payload_hash: payload_hash.clone(),
                 })
             }
-            Err(error) => EventDraft::new(EventPayload::SessionCompactionFailed {
-                error: error.message,
-                command_id,
-                payload_hash: payload_hash.clone(),
-            }),
+            Err(error) => {
+                failure = Some(error.message.clone());
+                EventDraft::new(EventPayload::SessionCompactionFailed {
+                    error: error.message,
+                    command_id,
+                    payload_hash: payload_hash.clone(),
+                })
+            }
         };
         let draft = draft.session(session_id).caused_by(command_id);
         let mut inner = self.lock();
@@ -2176,11 +2733,16 @@ impl Core {
                 // window's marker and the trajectory read the record from the
                 // document, not from this journal.
                 if let Some((folded, summary)) = landed {
-                    inner.repo.record_compaction(
-                        &session_id.to_string(),
-                        folded as usize,
-                        &summary,
-                    );
+                    let id = session_id.to_string();
+                    inner.repo.record_compaction(&id, folded as usize, &summary);
+                    // The marker the record installs replaces the command row,
+                    // exactly as the window's land_manual_compaction does.
+                    inner.repo.clear_compact_command(&id);
+                }
+                if let Some(message) = failure {
+                    inner
+                        .repo
+                        .fail_compact_command(&session_id.to_string(), message);
                 }
             }
             Err(error) => self.fail_closed(&mut inner, &error),
@@ -2201,6 +2763,7 @@ impl Core {
             history: turn.history,
             transcript: turn.transcript,
             config: turn.config,
+            goal: turn.goal,
             approvals: ApprovalHandle::attached(ApprovalGate {
                 core: Arc::clone(self),
                 session_id: turn.session_id,
@@ -2395,14 +2958,60 @@ impl Core {
             // late result must not append a second one.
             return;
         }
-        // What the stored answer row takes, captured before the outcome is
-        // moved into the event it journals.
-        let completed = match &outcome {
-            Ok(output) => Some((output.text.clone(), output.usage)),
+        // What the stored answer row and the goal take, captured before the
+        // outcome is moved into the event it journals.
+        let goal_update = match &outcome {
+            Ok(output) => output.goal.clone().zip(output.goal_fence.clone()),
             Err(_) => None,
+        };
+        let verify_command = match &outcome {
+            Ok(output) => output.verify_command.clone(),
+            Err(_) => None,
+        };
+        let verification_missing = match &outcome {
+            Ok(output) => output.verification_missing.clone(),
+            Err(_) => None,
+        };
+        let completed = match &outcome {
+            Ok(output) => Some((
+                output.text.clone(),
+                output.usage,
+                output.reasoning.clone(),
+                output.parts.clone(),
+                output.first_output,
+                output.model.clone(),
+            )),
+            Err(_) => None,
+        };
+        let skills = match &outcome {
+            Ok(output) => output.skills.clone(),
+            Err(error) => error
+                .partial
+                .as_ref()
+                .map(|partial| partial.skills.clone())
+                .unwrap_or_default(),
+        };
+        let injections = match &outcome {
+            Ok(output) => output.injections.clone(),
+            Err(error) => error
+                .partial
+                .as_ref()
+                .map(|partial| partial.injections.clone())
+                .unwrap_or_default(),
+        };
+        let auto_compaction = match &outcome {
+            Ok(output) => output.auto_compaction.clone(),
+            Err(error) => error
+                .partial
+                .as_ref()
+                .and_then(|partial| partial.auto_compaction.clone()),
         };
         let failed = match &outcome {
             Err(error) => Some(error.message.clone()),
+            Ok(_) => None,
+        };
+        let partial = match &outcome {
+            Err(error) => error.partial.clone(),
             Ok(_) => None,
         };
         let (status, draft) = match outcome {
@@ -2434,21 +3043,131 @@ impl Core {
                 if let Some(row) = inner.turn_rows.remove(&execution_id) {
                     let id = row.session_id.to_string();
                     let written = match (completed, failed) {
-                        (Some((text, usage)), _) => {
-                            inner.repo.finish_turn(&id, row.row, &text, usage.as_ref())
+                        (Some((text, usage, reasoning, parts, first_output, model)), _) => {
+                            inner.repo.finish_turn(
+                                &id,
+                                row.row,
+                                &text,
+                                usage.as_ref(),
+                                &reasoning,
+                                &parts,
+                                first_output,
+                                &model,
+                                &skills,
+                                &injections,
+                            )
                         }
-                        (None, Some(error)) => inner.repo.fail_turn(&id, row.row, &error),
+                        (None, Some(error)) => {
+                            if let Some(partial) = &partial {
+                                let _ = inner.repo.finish_turn(
+                                    &id,
+                                    row.row,
+                                    &partial.text,
+                                    partial.usage.as_ref(),
+                                    &partial.reasoning,
+                                    &partial.parts,
+                                    partial.first_output,
+                                    &partial.model,
+                                    &skills,
+                                    &injections,
+                                );
+                            }
+                            inner.repo.fail_turn(&id, row.row, &error)
+                        }
                         (None, None) => Ok(()),
                     };
                     if let Err(error) = written {
                         log::warn!("session {session_id}: the turn was not stored: {error}");
                     }
                 }
+                // The goal tools wrote through a turn-local store. Apply the
+                // transition they recorded onto the durable session, fenced by
+                // the identity/revision the turn started under, then refresh
+                // the projection a client reads.
+                if let Some((mut goal, fence)) = goal_update {
+                    // The window refuses a completion whose latest change has
+                    // no later successful check. The Host applies the same
+                    // gate over this round's stored tool facts, so a goal run
+                    // in the terminal cannot settle on an unverified
+                    // completion. Progress is keyed by the round's fence and
+                    // mirrors the window's per-goal accumulator.
+                    let id = session_id.to_string();
+                    let tools = inner
+                        .repo
+                        .snapshot_of(&id)
+                        .and_then(|session| {
+                            session.messages.last().map(|message| message.tools.clone())
+                        })
+                        .unwrap_or_default();
+                    let mut progress = inner
+                        .repo
+                        .goal_progress(&id)
+                        .filter(|progress| {
+                            progress.goal_id == fence.id && progress.revision == fence.revision
+                        })
+                        .unwrap_or_default();
+                    if crate::runtime::goal_evidence::edits(&tools) {
+                        progress.changed = true;
+                        progress.verified = false;
+                    }
+                    if crate::runtime::goal_evidence::verified(&tools, verify_command.as_deref()) {
+                        progress.verified = true;
+                    }
+                    progress.goal_id = fence.id.clone();
+                    progress.revision = fence.revision;
+                    inner.repo.save_goal_progress(&id, &progress);
+                    let (changed, verified) = (progress.changed, progress.verified);
+                    if goal.state == agent::goal::GoalState::Completed && !(changed && verified) {
+                        goal.state = agent::goal::GoalState::Blocked;
+                        goal.blocked_reason = verification_missing.as_deref().and_then(|message| {
+                            agent::goal::BlockedReason::new("verification", message)
+                        });
+                    }
+                    if inner.repo.settle_goal_from_turn(&id, &fence, &goal)
+                        && let Some(session) = inner.repo.snapshot_of(&session_id.to_string())
+                    {
+                        let version = inner
+                            .projections
+                            .session(session_id)
+                            .map_or(0, |projection| projection.version);
+                        let permission = self.executor.default_config().permission;
+                        let projection = inner.repo.project(&session, &permission, version);
+                        inner.projections.install(projection);
+                    }
+                    inner.repo.clear_goal_progress(&id);
+                }
+                if let Some(auto) = auto_compaction {
+                    let id = session_id.to_string();
+                    inner.repo.record_automatic_compaction(
+                        &id,
+                        auto.folded,
+                        auto.before_tokens,
+                        &auto.summary,
+                    );
+                    let view = inner.repo.compaction_view(&id);
+                    inner.projections.set_compaction(session_id, view);
+                }
+                // Audit is folded from the Store transcript, not journaled, so
+                // copy the counters onto the journal-derived projection. A full
+                // Store projection would drop the execution ids the journal
+                // supplies.
+                if let Some(session) = inner.repo.snapshot_of(&session_id.to_string()) {
+                    inner.projections.set_audit(
+                        session_id,
+                        crate::runtime::contract::SessionAuditView {
+                            turns: session.audit.turns,
+                            calls: session.audit.calls,
+                            ok: session.audit.ok,
+                            failed: session.audit.failed,
+                        },
+                    );
+                }
                 // An executor error is a property of that turn, not of the
                 // Host: the Host stays Ready and keeps serving sessions.
             }
             Err(error) => self.fail_closed(&mut inner, &error),
         }
+        inner.turn_locks.remove(&session_id);
     }
 
     fn open_approval(
@@ -2467,6 +3186,10 @@ impl Core {
             execution_id,
             approval_id,
             action: &request.action,
+            scope: request.scope.as_deref(),
+            capability: request.capability.as_deref(),
+            requesting_agent: request.requesting_agent.as_deref(),
+            risk: &request.risk,
             expires_at,
         };
         let action_digest = ActionDigest::of(&digest_input);
@@ -2490,6 +3213,10 @@ impl Core {
             action: request.action.clone(),
             action_digest: action_digest.clone(),
             expires_at,
+            scope: request.scope.clone(),
+            capability: request.capability.clone(),
+            requesting_agent: request.requesting_agent.clone(),
+            risk: request.risk.clone(),
         })
         .session(session_id)
         .execution(execution_id)
@@ -2632,6 +3359,7 @@ impl Core {
             if let Some(row) = inner.turn_rows.remove(&execution_id) {
                 inner.repo.cancel_turn(&row.session_id.to_string(), row.row);
             }
+            inner.turn_locks.remove(&session_id);
         }
     }
 }
@@ -2655,6 +3383,9 @@ struct PreparedTurn {
     /// asked anything, so a crash mid-turn leaves the question on disk. Tool
     /// facts land on this row while the turn runs.
     store_row: Option<usize>,
+    /// The session's goal at acceptance, so the Host builds the same goal tools
+    /// the window builds.
+    goal: Option<crate::model::Goal>,
 }
 
 /// Work one accepted command queued for the executor.
@@ -2694,6 +3425,10 @@ struct ApprovalDigestInput<'a> {
     execution_id: ExecutionId,
     approval_id: ApprovalId,
     action: &'a ApprovalTarget,
+    scope: Option<&'a str>,
+    capability: Option<&'a str>,
+    requesting_agent: Option<&'a str>,
+    risk: &'a str,
     expires_at: DateTime<Utc>,
 }
 

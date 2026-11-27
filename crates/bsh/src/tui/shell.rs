@@ -268,6 +268,7 @@ pub(crate) fn encode(key: &Key) -> Option<Vec<u8>> {
         Key::ScrollUp => b"\x1b[A".to_vec(),
         Key::ScrollDown => b"\x1b[B".to_vec(),
         Key::Tab => b"\t".to_vec(),
+        Key::BackTab => b"\x1b[Z".to_vec(),
         // A paste goes to the shell whole, with its newlines as carriage
         // returns: the pane is a terminal, and pasting a command into it is
         // what a reader expects to do.

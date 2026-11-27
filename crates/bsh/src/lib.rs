@@ -53,6 +53,8 @@ pub(crate) mod reference;
 mod reliability_harness;
 pub(crate) mod review;
 pub(crate) mod runner;
+pub(crate) mod session_access;
+pub(crate) mod session_view;
 // The standalone Runtime Host and its clients (RFC-011 … RFC-016). The GUI
 // stays the shell it is today; this module is the second interface, and the
 // contract both interfaces speak.

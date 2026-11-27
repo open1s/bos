@@ -6910,7 +6910,16 @@ impl Shell {
         // notify this window; one atomic read per second turns that into a
         // repaint without holding the browser's lock on the render path.
         let browser_moved = self.state.browser.revision() != self.browser_rev;
-        if live || changed || subagents || expired || browser_moved {
+        // The Host shares this session store: a chat created or changed in a
+        // terminal is a document here, and one signature check per tick is what
+        // makes the sidebar and the open transcript follow it without a relaunch.
+        let discovered = self.state.refresh_sessions_from_disk();
+        // The terminal shares the configuration files too: a settings write there
+        // is applied to the window's next turn, and the view repaints when it
+        // changes the language or another rendered preference.
+        let settings_moved = self.state.refresh_settings_from_disk();
+        if live || changed || subagents || expired || browser_moved || discovered || settings_moved
+        {
             self.frame_notify("jobs-clock", cx);
         }
     }

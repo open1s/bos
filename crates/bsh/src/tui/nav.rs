@@ -2,8 +2,8 @@
 //!
 //! The mock's left column is navigation, not a list of chats: a `Workspace`
 //! section naming every destination the workspace has, a `Panels` section for
-//! the documents that open over it, the `Views` samples, and the workspace
-//! version and ready state at the foot.
+//! the documents that open over it, and the workspace version and ready state
+//! at the foot.
 //!
 //! Each destination is a name the client already answers to - the same command
 //! a reader can type - so the rail is a face on the client's own vocabulary
@@ -43,7 +43,7 @@ pub(crate) const WORKSPACE: [Item; 7] = [
         glyph: '▣',
         name: "Conversations",
         key: 'C',
-        command: "/sessions",
+        command: "/conversation",
     },
     Item {
         glyph: '▤',
@@ -61,7 +61,7 @@ pub(crate) const WORKSPACE: [Item; 7] = [
         glyph: '⚒',
         name: "Tools",
         key: 'T',
-        command: "/mcp",
+        command: "/tools",
     },
     Item {
         glyph: '⬡',
@@ -244,8 +244,6 @@ pub(crate) struct Nav {
     pub(crate) status: (String, Tone),
     /// The client's version, shown at the foot of the rail.
     pub(crate) version: &'static str,
-    /// The selected view, highlighted in the Views section.
-    pub(crate) view: &'static str,
     /// Whether the rail is an icon-only strip.
     pub(crate) collapsed: bool,
 }
@@ -273,15 +271,13 @@ pub(crate) fn lines(nav: &Nav, width: usize, rows: usize) -> (Vec<Row>, Vec<Opti
             Some(Hit::Workspace(index)),
         ));
     }
-    // The two optional blocks, kept only when the destinations and the blocks
-    // themselves fit under one column of the size the frame handed us.
+    // The optional panels block, kept only when the destinations and the block
+    // itself fit under one column of the size the frame handed us.
     let heading = 1usize;
     let panels_block = heading + PANELS.len() + 1;
-    let views_block = heading + 5 + 1;
     // Reserve the final two rows for version and readiness.
     let budget = rows.saturating_sub(2);
     let with_panels = painted.len() + panels_block <= budget;
-    let with_views = with_panels && painted.len() + panels_block + views_block <= budget;
     if with_panels {
         painted.push((section_rule(width), None));
         painted.push((label("Panels", width), None));
@@ -289,31 +285,6 @@ pub(crate) fn lines(nav: &Nav, width: usize, rows: usize) -> (Vec<Row>, Vec<Opti
             painted.push((
                 item_row(item, width, nav.active == Some(Hit::Panel(index))),
                 Some(Hit::Panel(index)),
-            ));
-        }
-    }
-    if with_views {
-        painted.push((section_rule(width), None));
-        painted.push((label("Views", width), None));
-        for (name, key) in [
-            ("Adaptive", '1'),
-            ("Sidebar", '2'),
-            ("Modal", '3'),
-            ("Inline", '4'),
-            ("Ratatui", '5'),
-        ] {
-            let selected = name == nav.view;
-            let tone = if selected { Tone::Ok } else { Tone::Body };
-            let marker = if selected { " ● " } else { "   " };
-            let text = format!("{marker}{name}");
-            let gap = width.saturating_sub(cells(&text) + 1).max(1);
-            painted.push((
-                vec![
-                    (text, tone),
-                    (" ".repeat(gap), Tone::Body),
-                    (key.to_string(), Tone::Muted),
-                ],
-                None,
             ));
         }
     }
@@ -460,7 +431,6 @@ mod tests {
             active: Some(Hit::Workspace(0)),
             status: ("● BSH · Ready".to_string(), Tone::Ok),
             version: "0.1.0",
-            view: "Adaptive",
             collapsed: false,
         }
     }
@@ -498,11 +468,6 @@ mod tests {
         }
         assert!(painted.iter().any(|row| row.contains("Workspace")));
         assert!(painted.iter().any(|row| row.contains("Panels")));
-        assert!(painted.iter().any(|row| row.contains("Views")));
-        assert!(painted.iter().any(|row| row.contains("Adaptive")));
-        for view in ["Sidebar", "Modal", "Inline", "Ratatui"] {
-            assert!(painted.iter().any(|row| row.contains(view)), "{view}");
-        }
         assert!(painted.iter().any(|row| row.contains("BSH v0.1.0")));
     }
 
@@ -544,13 +509,14 @@ mod tests {
     }
 
     #[test]
-    fn a_short_frame_drops_views_before_the_destinations() {
-        // A column too short for everything keeps destinations and panels,
-        // then drops the design samples to preserve navigation.
+    fn a_short_frame_drops_the_panels_before_the_destinations() {
+        // A column too short for everything keeps every destination and gives
+        // up the panels block, because navigation outranks the documents that
+        // open over it.
         let (rows, hits) = lines(&nav(), 30, 14);
         let painted = text(&rows);
         assert!(painted.iter().any(|row| row.contains("Conversations")));
-        assert!(!painted.iter().any(|row| row.contains("Views")));
+        assert!(!painted.iter().any(|row| row.contains("Panels")));
         assert!(
             hits.iter()
                 .flatten()

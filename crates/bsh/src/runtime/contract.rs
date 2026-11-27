@@ -502,6 +502,76 @@ pub enum QueryPayload {
         /// Session to read.
         session_id: SessionId,
     },
+    /// One session projection sized for a timeline.
+    ///
+    /// Same projection as `Session`, with each tool call's arguments and
+    /// output cut to a preview. A long agent run accumulates thousands of
+    /// calls, and a client that paints one compact row per call - the terminal
+    /// transcript - never reads most of that text: shipping it is what made a
+    /// cold open take tens of seconds. The full record stays available through
+    /// `CallDetail`.
+    SessionTimeline {
+        /// Session to read.
+        session_id: SessionId,
+        /// Messages to send, the newest ones first; zero sends the whole
+        /// loaded window.
+        #[serde(default)]
+        count: u64,
+        /// The projection version the client already holds. Matching asks for
+        /// nothing back, so a poll of an unchanged chat transfers no rows.
+        #[serde(default)]
+        known: Option<u64>,
+    },
+    /// Load one older page of a session's transcript into its stored window.
+    ///
+    /// The window is the desktop's own history store: this asks the Host to
+    /// apply the same `Store::older_read`/`apply_older` page the window loads
+    /// when the reader reaches the top. The answer is the updated projection,
+    /// whose `loaded_from` says where the window now begins.
+    LoadOlder {
+        /// Session whose older rows are loaded.
+        session_id: SessionId,
+        /// Rows to load; zero asks for the Store's own page window.
+        #[serde(default)]
+        count: usize,
+    },
+    /// Load one older page and answer with the timeline-sized projection.
+    ///
+    /// `LoadOlder` answers with the whole widened window; a terminal that
+    /// pages through history reads that window a screen at a time, so it asks
+    /// for the same page in the form `SessionTimeline` answers with.
+    LoadOlderTimeline {
+        /// Session whose older rows are loaded.
+        session_id: SessionId,
+        /// Rows to load; zero asks for the Store's own page window.
+        #[serde(default)]
+        count: usize,
+    },
+    /// The audit view of one session: turns, calls and policy refusals. A
+    /// page names one window of turns; no page sends the whole view.
+    Audit {
+        session_id: SessionId,
+        #[serde(default)]
+        page: Option<u64>,
+    },
+    /// One page of a session's stored trajectory log, newest page first.
+    TrajectoryPage {
+        /// Session whose trajectory is read.
+        session_id: SessionId,
+        /// Page counted from the newest end.
+        page: usize,
+    },
+    /// One tool call's complete record.
+    ///
+    /// The timeline projection carries a preview of every call's arguments and
+    /// output; a reader who opens the call's detail pane asks for the record
+    /// itself. `index` counts the calls in the projection's order.
+    CallDetail {
+        /// Session the call belongs to.
+        session_id: SessionId,
+        /// The call's position in the projection's tool-call order.
+        index: usize,
+    },
     /// The workspace's bin: the sessions parked by `TrashSession`.
     ///
     /// This is the desktop's trash list. The rows are the same summaries
@@ -781,6 +851,21 @@ pub enum QueryResult {
     Approvals {
         /// Pending and recently decided approvals.
         approvals: Vec<ApprovalView>,
+    },
+    /// The audit view of one session.
+    Audit {
+        view: Option<Box<crate::runtime::audit_view::AuditView>>,
+    },
+    /// One page of a session's stored trajectory log.
+    Trajectory {
+        rows: Vec<TrajectoryRowView>,
+        pages: usize,
+    },
+    /// One tool call's complete record, or `None` for an unknown index.
+    CallDetail {
+        /// The call as the stored session holds it, with its full arguments
+        /// and output.
+        call: Option<Box<ToolCallView>>,
     },
     /// Host status.
     Host {
@@ -1417,6 +1502,15 @@ pub struct ExtensionCapabilityView {
     pub capability: String,
     /// Whether policy currently allows the capability.
     pub allowed: bool,
+    /// The decision in the capability browser's vocabulary: `available` when
+    /// policy permits it but the extension is not applied, `granted` when the
+    /// extension is applied under that permission, and `denied` otherwise.
+    ///
+    /// `requested` and `expired` belong to approval-bound capabilities, which
+    /// travel with the session's approvals rather than with an extension's
+    /// policy row; the browser composes the five states from both sources.
+    #[serde(default)]
+    pub state: String,
     /// Granted scope, when allowed.
     pub scope: Option<String>,
     /// Policy's denial reason, when denied.
@@ -1469,6 +1563,18 @@ pub struct SubagentRunView {
     pub prompt: String,
     /// Lifecycle state: `running`, `done` or `failed`.
     pub status: String,
+    /// The finer phase a client draws: `planning`, `working`, `waiting`,
+    /// `completed`, `failed` or `idle`.
+    ///
+    /// Derived by the Host from the registry's state and the facts it holds:
+    /// a running run with no recorded row yet is planning, a running run with
+    /// rows is working, a running run whose prompts are queued behind it is
+    /// waiting, and a settled run keeps its terminal word. `idle` is the state
+    /// of a row whose registry status the Host cannot classify, so a client
+    /// never has to invent one. Absent in an older frame, where `status` is the
+    /// only vocabulary.
+    #[serde(default)]
+    pub phase: String,
     /// When the child started, in unix milliseconds.
     pub started_at_ms: u64,
     /// When the child finished, in unix milliseconds, when it has.
@@ -2057,6 +2163,18 @@ pub enum EventPayload {
         action_digest: ActionDigest,
         /// Deadline.
         expires_at: DateTime<Utc>,
+        /// The scope the decision authorises.
+        #[serde(default)]
+        scope: Option<String>,
+        /// The capability or action class the request belongs to.
+        #[serde(default)]
+        capability: Option<String>,
+        /// The agent that asked, by its configured name.
+        #[serde(default)]
+        requesting_agent: Option<String>,
+        /// Risk class: `low`, `medium`, `high` or `critical`.
+        #[serde(default)]
+        risk: String,
     },
     /// An approval reached a terminal decision.
     ApprovalDecided {
@@ -2160,6 +2278,19 @@ pub struct ApprovalRequest {
     pub action: ApprovalTarget,
     /// How long the request stays pending, in seconds.
     pub expires_in_secs: u64,
+    /// The scope the action asks for: the roots, permission or resource set
+    /// the operator would be authorising.
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// The capability or action class the request belongs to.
+    #[serde(default)]
+    pub capability: Option<String>,
+    /// The agent that asked, by its configured name.
+    #[serde(default)]
+    pub requesting_agent: Option<String>,
+    /// Risk class: `low`, `medium`, `high` or `critical`.
+    #[serde(default)]
+    pub risk: String,
 }
 
 /// Terminal approval state.
@@ -2233,6 +2364,9 @@ pub struct MessageView {
     pub role: MessageRole,
     /// Text.
     pub text: String,
+    /// The turn's reasoning, when it wrote any.
+    #[serde(default)]
+    pub reasoning: String,
     /// When it was committed.
     pub at: DateTime<Utc>,
     /// Execution that produced or consumed it.
@@ -2324,6 +2458,41 @@ pub struct ApprovalView {
     pub status: ApprovalStatus,
     /// Deadline.
     pub expires_at: DateTime<Utc>,
+    /// The scope the decision authorises.
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// The capability or action class the request belongs to.
+    #[serde(default)]
+    pub capability: Option<String>,
+    /// The agent that asked, by its configured name.
+    #[serde(default)]
+    pub requesting_agent: Option<String>,
+    /// Risk class: `low`, `medium`, `high` or `critical`.
+    #[serde(default)]
+    pub risk: String,
+}
+
+/// The mark a timeline projection appends to a cut tool text.
+///
+/// Shared with the client so the pane that fetches the full record can tell a
+/// preview from a call whose text simply fits.
+pub const TOOL_PREVIEW_MARKER: &str = "… [truncated:";
+
+/// One stored tool row.
+/// Turns in one audit page. The terminal scrolls this many at a time, so the
+/// Host only materialises a window's calls per request.
+pub const AUDIT_PAGE: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrajectoryRowView {
+    /// Tool name.
+    pub name: String,
+    /// The arguments as the model sent them.
+    pub args: String,
+    /// The output the tool returned, once it returned.
+    pub output: Option<String>,
+    /// Wall-clock duration once it returned.
+    pub ms: Option<u64>,
 }
 
 /// One tool call a turn made, as the transcript shows it.
@@ -2391,6 +2560,23 @@ pub enum ToolCallStatus {
     Failed,
 }
 
+/// The session's durable audit counters.
+///
+/// The window's AUDIT page counts these from the stored session; a terminal
+/// reads the same counters through the projection instead of recounting only
+/// the transcript window it happens to hold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAuditView {
+    /// Turn-opening rows counted.
+    pub turns: u64,
+    /// Tool calls counted.
+    pub calls: u64,
+    /// Calls that completed without an error.
+    pub ok: u64,
+    /// Calls whose stored output is an error.
+    pub failed: u64,
+}
+
 /// Full projected session state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionProjection {
@@ -2406,6 +2592,13 @@ pub struct SessionProjection {
     pub updated_at: DateTime<Utc>,
     /// Transcript.
     pub messages: Vec<MessageView>,
+    /// Global row index the loaded window begins at; zero means the whole
+    /// transcript is loaded and there is no older page.
+    #[serde(default)]
+    pub loaded_from: u64,
+    /// Durable audit counters for the whole conversation.
+    #[serde(default)]
+    pub audit: SessionAuditView,
     /// Tool calls the session's turns made, oldest first.
     #[serde(default)]
     pub tool_calls: Vec<ToolCallView>,
@@ -2882,5 +3075,109 @@ impl SessionProjection {
             pinned: self.pinned,
             archived: self.archived,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_older_approval_frame_defaults_the_new_scope_fields() {
+        let view = ApprovalView {
+            approval_id: ApprovalId::new(),
+            session_id: SessionId::new(),
+            execution_id: ExecutionId::new(),
+            summary: "write the build".to_string(),
+            action: ApprovalTarget {
+                tool: "files".to_string(),
+                action: "write".to_string(),
+                resource: Some("build".to_string()),
+            },
+            action_digest: ActionDigest::of(&"files.write"),
+            status: ApprovalStatus::Pending,
+            expires_at: Utc::now(),
+            scope: Some("workspace".to_string()),
+            capability: Some("files.write".to_string()),
+            requesting_agent: Some("bsh".to_string()),
+            risk: "high".to_string(),
+        };
+        let mut value = serde_json::to_value(&view).expect("the view serializes");
+        for key in ["scope", "capability", "requesting_agent", "risk"] {
+            value.as_object_mut().expect("an object").remove(key);
+        }
+        let decoded: ApprovalView =
+            serde_json::from_value(value).expect("the old shape still decodes");
+        assert_eq!(decoded.scope, None);
+        assert_eq!(decoded.capability, None);
+        assert_eq!(decoded.requesting_agent, None);
+        assert!(decoded.risk.is_empty());
+        assert_eq!(decoded.action_digest, view.action_digest);
+        assert_eq!(decoded.expires_at, view.expires_at);
+    }
+
+    #[test]
+    fn an_older_approval_request_defaults_the_new_scope_fields() {
+        let request = ApprovalRequest {
+            summary: "run a turn".to_string(),
+            action: ApprovalTarget {
+                tool: "turn".to_string(),
+                action: "execute".to_string(),
+                resource: None,
+            },
+            expires_in_secs: 60,
+            scope: Some("workspace".to_string()),
+            capability: Some("turn.execute".to_string()),
+            requesting_agent: Some("bsh".to_string()),
+            risk: "critical".to_string(),
+        };
+        let mut value = serde_json::to_value(&request).expect("the request serializes");
+        for key in ["scope", "capability", "requesting_agent", "risk"] {
+            value.as_object_mut().expect("an object").remove(key);
+        }
+        let decoded: ApprovalRequest =
+            serde_json::from_value(value).expect("the old shape still decodes");
+        assert_eq!(decoded.scope, None);
+        assert_eq!(decoded.capability, None);
+        assert_eq!(decoded.requesting_agent, None);
+        assert!(decoded.risk.is_empty());
+    }
+
+    #[test]
+    fn a_subagent_row_without_a_phase_keeps_its_status_vocabulary() {
+        let run = SubagentRunView {
+            id: "sub-1".to_string(),
+            session: "session".to_string(),
+            parent: "session".to_string(),
+            depth: 1,
+            title: "inspect".to_string(),
+            prompt: "look".to_string(),
+            status: "running".to_string(),
+            phase: "working".to_string(),
+            ..SubagentRunView::default()
+        };
+        let mut value = serde_json::to_value(&run).expect("the run serializes");
+        value.as_object_mut().expect("an object").remove("phase");
+        let decoded: SubagentRunView =
+            serde_json::from_value(value).expect("an older frame decodes");
+        assert!(decoded.phase.is_empty());
+        assert_eq!(decoded.status, "running");
+        assert_eq!(decoded.depth, 1);
+    }
+
+    #[test]
+    fn an_extension_capability_without_a_state_keeps_its_decision() {
+        let capability = ExtensionCapabilityView {
+            capability: "memory.write".to_string(),
+            allowed: true,
+            state: "granted".to_string(),
+            ..ExtensionCapabilityView::default()
+        };
+        let mut value = serde_json::to_value(&capability).expect("the row serializes");
+        value.as_object_mut().expect("an object").remove("state");
+        let decoded: ExtensionCapabilityView =
+            serde_json::from_value(value).expect("an older frame decodes");
+        assert!(decoded.state.is_empty());
+        assert!(decoded.allowed);
     }
 }

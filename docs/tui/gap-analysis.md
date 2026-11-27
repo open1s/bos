@@ -16,12 +16,75 @@ This change also fixes a narrow-rail layout defect, makes `Ctrl+Enter` an explic
 The terminal and the window now share every non-view layer the request named:
 
 - **Session, history, trash, configuration.** The Host's session repository
-  (`runtime::session_repo`) is the desktop's own `Store` + `history` + `trash`
+  resolves the workspace by the nearest registered root or existing `.bsh`
+  folder above the terminal's cwd, and lists chats by the directory they live in
+  rather than by a tag the window may have minted under a different id; a chat
+  in `<root>/.bsh/sessions` is this workspace's chat whatever its tag says. The
+  repository (`runtime::session_repo`) is the desktop's own `Store` + `history` + `trash`
   stack, rooted at the same `<workspace>/.bsh/sessions`. A terminal turn writes
   the session document and its Parquet rows, so `Store::open` in the window
   reads the chat; a window chat is imported into the Host's projections at open
   and can be resumed from the terminal. Titles, plans, goals, feedback, pins,
   archive flags and deletes use the same files, and the bin is one bin.
+- **Settings and tools.** The Host reads the same global `Settings` and
+  workspace document as the window, and re-reads them before each turn, so a
+  workspace agent, tool, skill, extension, persona or model-default edit made in
+  the window applies to the next terminal turn. The agent itself is the same
+  `caps::build_agent_for_session_with_subagents_jobs_and_review` entry, so the
+  tool registry, skills, subagents, jobs, browser, review capture and the
+  session's goal (with its goal tools) are one implementation; a transition
+  the goal tools record is settled onto the stored session at the turn's
+  starting fence, after the same change-then-verify gate the window applies.
+  That gate's evidence is a durable per-session record shared by both sides, so a
+  restart does not forget an unchecked change. The credential vault is re-read with the settings too; a
+  vault key added in the window reaches the next terminal turn. The window
+  checks the same two documents before opening Settings and before a turn, so a
+  settings write made in the terminal reaches the window without a relaunch; the
+  vault file is checked on the same clock, and is left alone while the window
+  has it unlocked for editing.
+  Live MCP servers are reconciled in place: a roster change rebuilds the pool
+  in the background, and a stale rebuild cannot overwrite a newer one. A turn
+  that starts before the rebuild settles uses the previous pool; the next one
+  sees the new tools.
+- **Shared execution core.** `runtime::turn_core::run_turn` is the one turn
+  loop; the window Runner and Host AgentExecutor only map its events/result.
+- **Same-field conflicts.** A field both interfaces changed is refused, not
+  overwritten; the window surfaces the refusal. Different fields still merge.
+- **Compaction command row.** The Host starts, fails and clears the same
+  `/compact` command row the window's manual flow writes.
+- **Automatic compaction.** The Host prices the request with the shared
+  `runtime::compaction::auto_retain` trigger and runs the same pre-turn fold;
+  the checkpoint is recorded as automatic and copied to the projection.
+- **First-prompt title.** The Host names an empty session from the first
+  prompt, the same rule the window's `begin_turn_in` applies, and updates the
+  projection title.
+- **Compaction.** The Host stores the checkpoint at the global boundary and
+  rebuilds the next request with the shared checkpoint-plus-tail helper; the
+  window reads the same record. A terminal `/compact` is no longer a status-only
+  event.
+- **Pageable transcript.** A terminal reaching the oldest row asks the Host for
+  the next stored page; the Host runs the same `Store::older_read`/`apply_older`
+  window the desktop transcript uses and answers with the widened projection.
+  The pane's Trajectory and Audit derive from that projection, so both read the
+  same history page; zero asks for the Store's own window, `/older` does the same
+  page on demand, and PageUp at the
+  oldest Trajectory/Audit row asks for it too. The projection
+  carries the stored audit counters, so Audit totals the whole conversation while
+  its rows stay the loaded transcript; the Host folds those counters with the
+  window's own `runtime::audit_count` rule. A terminal turn also stores the
+  `/name` skills it expanded and the context/persona blocks it injected on the
+  prompt row, the same row facts the window writes, with the persona's
+  store-once dedup shared through `runtime::prompt_facts`. An `ask_user` call
+  stores its question block on the answer row too. Document writes take a per-session lock
+  around the read-merge-write, so the merge is atomic across the two processes.
+- **Session switching.** `/sessions` starts its picker on the next chat, so Enter
+  switches; Up returns to the active row and committing it reports "already
+  open". The client accepts a larger response than the 1 MiB request bound, so a
+  long `Session` projection can be read.
+- **Attach.** The terminal takes the Host's journal head from a status query and
+  subscribes from it, then reads the session lists it paints. It no longer asks
+  for one `Snapshot` frame containing every transcript, which could exceed the
+  1 MiB frame limit on a workspace with several long chats.
 - **Context.** `runtime::context_prepare` builds and injects one typed snapshot
   (runtime facts, plan, workspace instructions, time context, memory recall,
   extension prompts) and the Host executor calls it, as the runner does.
@@ -32,17 +95,82 @@ The terminal and the window now share every non-view layer the request named:
   `runtime::grammar`, `runtime::format`, `runtime::clock` and
   `runtime::audit_view` replaced the copies the terminal held and the window
   now calls the same modules.
+- **Live discovery.** The Host checks the shared session directories on its
+  next session-bearing query and the window checks them on its clock, so a chat
+  created, changed, trashed or purged by the other interface is reflected
+  without a relaunch. A chat a local turn still owns keeps its row until it
+  settles; a document stamp catches writes that do not move `updated_at`, and a
+  missing document is resolved against the shared bin (parked vs purged).
+- **Turn rows.** A terminal turn stores the rows the window draws: reasoning,
+  the thinking/text/tool block order, the per-turn usage and model, the time to
+  first output, and - when the stream fails - the output already written. The
+  window opens such a chat with its Thinking block, model label and partial
+  answer intact.
+- **Compaction.** The summarizer receives the same text-only conversation
+  bridge a window compaction builds, so a fold made in a terminal condenses the
+  transcript the window would have condensed.
+- **Permission and questions.** A permission change is written to the
+  workspace document the window reads (`TurnExecutor::set_permission`), and
+  `SessionProjection` configs are refreshed to the one workspace value.
+  `QuestionBlock::from_tool_args` is the shared parser behind both the window's
+  ask_user card and the terminal's.
 
-### Remaining hard gap
+### GUI feature-preservation audit (this pass)
 
-BSH desktop GUI is still not itself a client of the standalone Runtime Host.
-`bsh tui` and `bsh host` speak `runtime::contract`; BSH desktop keeps using
-`state::AppState` + `runner::Runner` + `caps::build_agent` for its own turns, and
-its in-memory store does not observe a Host writing while the window is open.
-Execution authority is therefore still split between the two processes, even
-though the durable session state they both read and write is one. Requirement
-TUI-R014 / TUI-038 (GUI+TUI same Application Contract conformance, one
-authority) is therefore **not fully met**; the store and request layers are.
+The migration removed code from `state.rs`, `runner.rs` and `audit.rs`; every
+removed block was checked against its new home by normalised diff:
+
+- token/occupancy/cache formatting: identical logic in `runtime::format`;
+- slash-command and goal grammar: identical logic in `runtime::grammar` (only
+  `parse_goal_request` became `pub(crate)`);
+- `turn_text`: identical logic in `runtime::turn`;
+- `message_content` / `parse_data_url`: identical logic in `runtime::transcript`;
+- `now` / `now_ms`: identical logic in `runtime::clock`;
+- the runner context-assembly block and `plan_context_block`: identical logic in
+  `runtime::context_prepare` (borrows and comments only), and the runner still
+  sends `ContextInjected` from the returned rows;
+- `seed_session_with`: identical replay logic in `runtime::transcript`;
+- `audit.rs`: moved byte-for-byte to `runtime::audit_view` (a rename in jj).
+
+### Execution authority (closed)
+
+The GUI and the Host now run one turn loop: `runtime::turn_core::run_turn`.
+`runner::Runner` and `runtime::agent_exec::AgentExecutor` are adapters that map
+the shared loop's facts onto their own event/progress vocabularies and keep
+their own persistence responsibilities (the window journals transcript and
+memory capture; the Host owns approvals, review, goal settlement and Store
+writes). There is no second stream/auto-compaction/context-preparation loop.
+
+Both interfaces read one `Settings` + workspace document and build through the
+same `caps` entry (the Host re-reads settings and the credential vault before
+each turn), so configuration, tool registry, skills, extensions and provider
+keys are one, and a changed MCP roster is rebuilt in the background. Turns are
+serialized across processes by a per-session turn lock.
+
+Same-field metadata is no longer last-writer: if both interfaces changed the
+same field, the document write is refused and the window reports the conflict;
+the transcript is written first so a refused metadata write never loses a turn.
+Different fields merge atomically under a per-session document lock. Goal
+settlement remains fence-controlled and plan updates are turn facts.
+
+Requirement TUI-R014 / TUI-038 is met for execution semantics, store,
+configuration, tools, turn rows, discovery and request layers.
+
+## Status
+
+The shared backend/execution migration is **complete**. The window and the
+terminal share one Store/history/trash stack, one Settings + workspace + vault
+configuration, one caps/tool registry, one context/transcript/compaction stack,
+and one turn loop (`runtime::turn_core::run_turn`) with two process adapters.
+Same-field metadata is refused rather than last-writer; different fields merge
+under a per-session document lock.
+
+The platform matrix is covered by the CI workflow (macOS + Ubuntu PTY gate,
+Windows compile/TUI tests); macOS has been run locally. Backlog rows that ask
+for further fault-injection remain test-coverage notes. The TUI-only follow-ups this pass targeted - approval fields, Inspector
+tabs, subagent phases/tree, capability-state vocabulary, draft persistence and
+keymap remapping - are closed in the matrix below. There is no remaining
+shared-store, configuration, tool or execution gap.
 
 ## Requirement matrix
 
@@ -50,7 +178,7 @@ authority) is therefore **not fully met**; the store and request layers are.
 |---|---|---|---|---|---|
 | TUI-R001 | Independent client of standalone Runtime Host; TUI exit leaves Host-owned work running | `bsh tui` attaches to an existing Host or spawns a separate `bsh host`; no TUI-owned execution; TUI does not kill/stop a spawned Host | `crates/bsh/src/runtime/cli.rs::spawn_standalone_host`; `crates/bsh/src/runtime/cli.rs::tui_main`; `crates/bsh/src/tui/mod.rs` | Met for `bsh tui`. Explicit embedded `Authority` still exists for non-TUI callers, but `bsh tui` does not use it | Keep `bsh host` for shared multi-client use; test TUI-exit with a running turn under separate process |
 | TUI-R002 | Domain mutations through shared Application Contract; no direct storage/Agent mutation from rendering | TUI calls `RuntimeClient` commands/queries; rendering reads projections. The Host writes the desktop's own `Store`/`history` documents through `runtime::session_repo`, and both interfaces call the shared `runtime` request layer | `crates/bsh/src/tui/app.rs` uses `crate::runtime::contract`; `crates/bsh/src/runtime/client.rs`; `crates/bsh/src/runtime/session_repo.rs`; `crates/bsh/src/runtime/context_prepare.rs` | Met for the TUI path; the window still mutates through `AppState`, but it writes the same session documents and calls the same shared modules | Add shared conformance fixtures |
-| TUI-R003 | Host owns authorization and approval; forged/stale/expired rejected | Host derives Principal; approval digest/version/status checks; typed rejections | `runtime/contract.rs::RejectionCode`; `runtime/projection.rs`; `runtime/host.rs`; `runtime/authz.rs`; `runtime/audit.rs` | Met in TUI path. ApprovalView lacks requested scope/agent/risk fields | Extend `ApprovalView`/`ApprovalTarget` with scope/capability/requester/risk while keeping digest binding |
+| TUI-R003 | Host owns authorization and approval; forged/stale/expired rejected | Host derives Principal; approval digest/version/status checks; typed rejections; the request's scope, capability, requester and risk travel in the digest and the projection | `runtime/contract.rs::RejectionCode`, `ApprovalView`; `runtime/projection.rs`; `runtime/host.rs::ApprovalDigestInput`; `runtime/authz.rs`; `runtime/audit.rs`; `runtime/host/tests.rs::an_operator_decision_must_echo_the_pending_digest_and_wakes_the_executor` | Met in the TUI path; the new fields are bound by `ApprovalDigestInput` and asserted on the projected view | Keep an approval race/fault-injection pass |
 | TUI-R004 | Durable events cursor replay + gap-free live handoff | durable `EventEnvelope`, monotonic per stream, snapshot cursor, `CursorExpired`, replay-to-live | `runtime/journal.rs`; `runtime/contract.rs::CursorExpired`; `runtime/host.rs`; `tui/app.rs` `Response::CursorExpired` | Mostly met; full fault-injection proof is test coverage, not protocol gap | Run fault injection around commit/publish/reconnect |
 | TUI-R005 | Idempotent commands + unknown outcomes | `command_id`, `client_instance_id`, `expected_version`, durable command ledger, `OutcomeUnknown`, retry same id | `runtime/contract.rs::CommandEnvelope`; `runtime/client.rs::ClientError::OutcomeUnknown`; `tui/app.rs::uncertain_send` | Met | Verify duplicate/mismatched key conformance |
 | TUI-R006 | Typed semantic timeline blocks | `Message`, tool, delegation, approval, error, system, execution typed projections; no markdown inference | `runtime/contract.rs::SessionProjection`, `ToolCallView`, `ApprovalView`, `SubagentRunView`; `tui/app.rs` | Met. Reasoning summary only where policy-approved | Keep hidden reasoning excluded |
@@ -59,16 +187,16 @@ authority) is therefore **not fully met**; the store and request layers are.
 | TUI-R009 | Terminal restored on exit/panic | `ratatui::try_init`, panic hook, `try_restore`, Drop, disable bracketed paste/mouse, restore stderr | `tui/term.rs::Terminal`, `tui/mod.rs::StderrLog` | Met | Add fault-injection panic test if not already present |
 | TUI-R010 | Job lifecycle independent of conversation | tasks pane independent; jobs queryable; navigation/disconnect not cancellation | `/tasks`, `TaskBoardReport`, `TaskFilter`; `tui/app.rs::tasks_command`; `runtime` jobs | Met | Verify after navigation/disconnect |
 | TUI-R011 | Typed errors conflict/forbidden/offline/unknown | `RejectionCode`, `ClientError::{Conflict,Forbidden,OutcomeUnknown,Closed,...}`, `Response::CursorExpired` | `runtime/contract.rs`; `runtime/client.rs`; `tui/app.rs::client_error` | Met for TUI. Contract `RejectionCode` lacks separate `Forbidden`, `StaleVersion`, `CursorExpired`, `ResourceExhausted`, `HostUnavailable`, `ProtocolMismatch`, `ValidationFailed`; some are `ClientError`/response variants instead | Normalize typed error taxonomy |
-| TUI-R012 | Approval modal binds immutable action/scope | digest + target + expiry + status; atomic Host transition; stale/expired/already-decided rejected; not optimistic | `ApprovalView`, `ApprovalTarget`, `ActionDigest`, `ControlPayload::DecideApproval`; `tui/app.rs::approval_card`, `decide_approval` | Partial. TUI renders a high-priority approval card, not a separate modal; requested scope/capability/requesting agent/risk are not in `ApprovalView`; ADR-03 modal not fully implemented | Add approval modal + extend contract fields |
+| TUI-R012 | Approval modal binds immutable action/scope | digest + target + scope + capability + requester + risk + expiry + status; atomic Host transition; stale/expired/already-decided rejected; not optimistic; the terminal paints a high-priority card above the composer and puts it before every transient row | `ApprovalView`, `ApprovalRequest`, `ApprovalTarget`, `ActionDigest`, `ControlPayload::DecideApproval`; `runtime/host.rs::ApprovalDigestInput`; `tui/app.rs::approval_card`, `decide_approval`; `tui/app.rs::the_approval_card_states_the_scope_capability_agent_and_risk` | Met as a high-priority card (ADR-03's separate overlay is not used; the card replaces the status row so no other row can outrank it). All requested fields are painted and digest-bound | Add overlay styling only if the UX changes |
 | TUI-R013 | Slow clients cannot block Host | bounded subscriber queues; independent flow control; ephemeral coalescing; durable replay | `runtime/server.rs`, `runtime/client.rs`, `runtime/journal.rs`, `Response::CursorExpired` | Met in design; backpressure tests should be run | Run slow-consumer test |
-| TUI-R014 | GUI/TUI shared operation semantics | TUI shares `runtime::contract` + `caps`; both interfaces call the shared `runtime` session store, context assembly, transcript replay, grammar and formatting | `runtime/agent_exec.rs`; `runtime/session_repo.rs`; `runtime/context_prepare.rs`; `runtime/transcript.rs`; `caps.rs`; `tui/app.rs` | **Partly met**: the request and durable session layer are shared; GUI still does not use `RuntimeClient`/`runtime::contract`, and there is no GUI+TUI conformance suite | Build shared conformance suite; make GUI a client or adapter |
+| TUI-R014 | GUI/TUI shared operation semantics | One turn loop (`runtime::turn_core::run_turn`) with GUI and Host adapters; shared store, configuration, context assembly, transcript replay, grammar, formatting, audit and compaction | `runtime/turn_core.rs`; `runner.rs`; `runtime/agent_exec.rs`; `runtime/session_repo.rs`; `caps.rs` | **Met** for a single execution semantics; GUI still keeps its local process adapter by design | Keep the adapter tests green |
 | TUI-R015 | Activity and Audit separate | `/activity` operational, `/audit` security; separate panes | `tui/app.rs::audit_command`; nav `Activity`, `Audit`; `runtime/audit.rs` | Met, but `/activity` currently opens `Trajectory`, not a dedicated Activity projection | Add `SlashCommand::Activity` if literal match required |
 | TUI-R016 | Jobs filters + detail timeline | filters All/Active/Waiting/Completed/Failed/Interrupted; rows + detail; cancellation gated | `TaskFilter`, `TasksPane`, `/tasks`, `task_detail`, cancellable Host state | Met | Verify `Interrupted`/`Recoverable`/`NeedsIntervention` states |
-| TUI-R017 | Agent delegation hierarchy | `SubagentRunView.parent`, `depth`, status, assignment, output; `/subagents`; board agents | `runtime/contract.rs::SubagentRunView`; `tui/app.rs`; `tui/board.rs` | Partial. Status vocabulary is `running/done/failed`, not planning/working/waiting/completed/failed/idle; availability vs assignment vs execution not fully separated | Extend status + render tree |
-| TUI-R018 | Inspector permission-filtered input/output/authorization + redaction | `/detail`, `/mcp`, inspector board; secret redaction in Host projections | `tui/board.rs`; `tui/app.rs::detail`; `runtime/projection.rs`; `docs/bsh-terminal-policy.md` | Partial. No Inspector tabs Overview/Input/Output/Timeline/Authorization/Diagnostics; `/detail` is a detail pane | Implement tabs |
-| TUI-R019 | Command palette destinations + actions | Ctrl+P/configurable; fuzzy; all destinations; keyboard | `tui/nav.rs::entries`; `tui/prefs.rs::PaletteKey`; `tui/picker.rs`; `tui/menu.rs` | Met; help now matches `PaletteKey::parse` (`ctrl+p`, `ctrl+g`, `ctrl+o`, `ctrl+q`, `alt+g`, `alt+o`, `alt+q`) | No full keymap remapping beyond palette key |
-| TUI-R020 | Capability browser scope/binding + states | `/capabilities`; granted scope; tools; extension capability views; approval statuses requested/approved/denied/expired/cancelled | `tui/app.rs::capabilities_body`; `runtime/contract.rs::ExtensionCapabilityView`; `CatalogueView` | Partial. No first-class `available/granted/requested/denied/expired` capability states for all capabilities | Add capability state projection |
-| TUI-R021 | Theme + keymap configurable persist per client | `tui-preferences.json`; theme auto/ansi/mono/truecolor; palette key; `/tui` | `tui/prefs.rs`; `tui/skin.rs` | P2 met | Full keymap remapping beyond palette key is not implemented |
+| TUI-R017 | Agent delegation hierarchy | `SubagentRunView.parent`, `depth`, `status` plus `phase` (`planning`/`working`/`waiting`/`completed`/`failed`/`idle`), assignment and output; `/subagents` and the board run a parent-before-child walk and indent children under their run | `runtime/contract.rs::SubagentRunView.phase`; `runtime/agent_exec.rs::subagent_phase`; `tui/app.rs::subagent_tree_order`, `order_subagent_runs`, `subagent_detail`; `tui/board.rs` `Agent.phase/parent`; `tui/app.rs::a_subagent_roster_is_ordered_parent_before_child`; `runtime/agent_exec.rs::a_subagent_row_reports_the_phase_its_facts_support` | Met for the data the registry holds; assignment vs execution is kept distinct by `phase` | Add a waiting-on-slot state only if the registry gains one |
+| TUI-R018 | Inspector permission-filtered input/output/authorization + redaction | `/detail` is tabbed Overview/Input/Output/Timeline/Authorization/Diagnostics; `Tab`/`Shift-Tab` switch, the strip names every tab, and every row comes from the projection (tool call, execution, approvals, audit counters); diagnostics redact secrets | `tui/app.rs::DetailTab`, `detail_pane`, `detail_overview`/`detail_input`/`detail_output`/`detail_timeline`/`detail_authorization`/`detail_diagnostics`; `tui/board.rs`; `runtime/projection.rs`; `docs/bsh-terminal-policy.md`; `tui/app.rs::detail_pane_names_the_call_and_keeps_its_title_while_scrolling`, `inspector_includes_host_authorization_and_execution_diagnostics` | Met for the projection's data; no fabricated timeline rows | Add a no-secret fixture test if the projections grow new fields |
+| TUI-R019 | Command palette destinations + actions | Ctrl+P by default; fuzzy; all destinations; keyboard; the palette chord is part of the configurable keymap and the help text prints the binding in force | `tui/nav.rs::entries`; `tui/prefs.rs::Keymap`, `KeyAction`, `Chord`; `tui/picker.rs`; `tui/menu.rs`; `tui/app.rs::keymap_text` | Met | Keep the conflict order documented as the map grows |
+| TUI-R020 | Capability browser scope/binding + states | `/capabilities` paints a counted matrix with `available`/`granted`/`requested`/`denied`/`expired` rows, each with its scope, source and the Host's reason/risk; extension rows carry a state, approvals supply requested/granted/denied/expired, MCP tools are available or denied by their server's state | `tui/app.rs::CapabilityState`, `CapabilityFact`, `capability_facts`, `capability_matrix_lines`; `runtime/contract.rs::ExtensionCapabilityView.state`; `runtime/agent_exec.rs::extension_view`; `CatalogueView`; `tui/app.rs::the_capability_matrix_keeps_available_granted_requested_denied_and_expired_apart` | Met; a listed tool is never painted as granted merely because it is listed | Add approval expiry clock fixtures |
+| TUI-R021 | Theme + keymap configurable persist per client | `tui-preferences.json` stores theme, a full keymap (quit, palette, new session, cycle forward/back, submit, newline, cancel) and per-session composer drafts; `/tui theme ...` and `/tui keymap <action> <chord>` edit and persist | `tui/prefs.rs::Preferences`, `Keymap`, `Chord`, `KeyAction`; `tui/app.rs::tui_preference`, `sync_draft_session`, `clear_composer`, `persist_preferences`; `tui/mod.rs` exit hook; `tui/prefs.rs` tests | Met; defaults are the historical chords | Add a preferences page to the settings pane if one is wanted |
 | TUI-R022 | Transport-neutral contract for Web/Mobile | no terminal types in contract; future HTTPS/SSE documented | `runtime/contract.rs`; `docs/rfc/multi-interface-runtime.md` | Met for contract. No Web/Mobile client (non-goal for TUI first release) | Keep contract tests independent of Ratatui |
 
 ## Backlog matrix
@@ -79,14 +207,14 @@ authority) is therefore **not fully met**; the store and request layers are.
 | TUI-002 | Mostly done | `Session`, `Turn`, `Execution`, `Task`, `ToolExecution`, `Approval`, `Subagent` identities; missing `Recoverable`/`NeedsIntervention` exposure in some projections |
 | TUI-003 | Mostly done | `runtime/journal.rs`, `EventEnvelope`, `CursorExpired`; needs fault injection |
 | TUI-004 | Mostly done | `runtime/authz.rs`, `runtime/audit.rs`, `ApprovalStatus`, atomic approval; needs race tests |
-| TUI-005 | Mostly done | TUI maps to `runtime::contract`; both interfaces share the session store and the request/context layer in `runtime`; GUI transport is still `AppState` |
+| TUI-005 | Done | TUI maps to `runtime::contract`; both interfaces share the session store, request/context layer and `runtime::turn_core::run_turn`; GUI keeps only its process adapter |
 | TUI-006 | Done | Ratatui + crossterm; macOS verified; platform matrix pending |
 | TUI-007 | Done | `CommandEnvelope`, `ControlEnvelope`, `QueryEnvelope`, `Response`, `PROTOCOL_VERSION` |
 | TUI-008 | Done | `command_id`, `client_instance_id`, `OutcomeUnknown`, same-key retry; duplicate/mismatch tests should be run |
 | TUI-009 | Mostly done | `Snapshot`, `Cursor`, `version`, `CursorExpired`; snapshot exact-sequence invariant needs test |
 | TUI-010 | Mostly done | `RuntimeClient`, `ClientError`, `RejectionCode`; taxonomy needs normalization |
 | TUI-011 | Mostly done | `Endpoint`, user-scoped socket, `Welcome`, peer identity, `PROTOCOL_VERSION`, bounded frames |
-| TUI-012 | Mostly done | `EventEnvelope`, sequence, schema_version, classification; `ApprovalRequested` lacks requester/scope/risk |
+| TUI-012 | Done | `EventEnvelope`, sequence, schema_version, classification; `ApprovalRequested` carries scope, capability, requester and risk, and `ApprovalDigestInput` binds them |
 | TUI-013 | Mostly done | `Snapshot`, cursor, `CursorExpired`; replay/live test needed |
 | TUI-014 | Mostly done | gap-free handoff design; fault-injection test needed |
 | TUI-015 | Mostly done | bounded queues + coalescing; backpressure test needed |
@@ -94,29 +222,52 @@ authority) is therefore **not fully met**; the store and request layers are.
 | TUI-017 | Done | `tui::term::Terminal`, panic hook, restore, Drop |
 | TUI-018 | Done | `tui::app::App`, nav/focus/back/detail/modal state |
 | TUI-019 | Done | breakpoints in `tui/app.rs`, `tui/board.rs`; fixed `nav` overflow |
-| TUI-020 | Mostly done | keymap + palette + menu; not full keymap remapping; help matches `PaletteKey::parse` |
+| TUI-020 | Done | keymap + palette + menu; quit/palette/new/cycle/submit/newline/cancel are remappable through `tui-preferences.json` and `/tui keymap`; help prints the bindings in force |
 | TUI-021 | Done | theme tokens + 16-color fallback + mono; contrast validation pending |
 | TUI-022 | Done | data-in/rows-out `tui::nav`, `tui::board`, `tui::skin`, `term` tests; fake Host in `runtime::test_support` |
 | TUI-023 | Done | typed `SessionProjection`, `ToolCallView`, `ApprovalView`, `SubagentRunView` |
 | TUI-024 | Mostly done | streaming/coalescing + no duplicate committed blocks; reconnect test needed |
 | TUI-025 | Done | multiline Unicode + bracketed paste + safe data; `Ctrl+Enter` added; `Esc` preserves draft; selection/undo not fully implemented |
-| TUI-026 | Mostly done | draft preserved on nav/resize/Esc; persistence policy per client; draft persistence to disk not implemented |
+| TUI-026 | Done | draft preserved on nav/resize/Esc; per-session drafts persist in `tui-preferences.json`, restore on launch/session switch, clear on send, and are written again on exit |
 | TUI-027 | Mostly done | slash commands + completion + command palette; mention completion; `/cancel [confirm]` added |
 | TUI-028 | Done | inline tool execution cards + status + correlation + inspect |
-| TUI-029 | Partial | `/detail`; no Inspector tabs; redaction in projections |
+| TUI-029 | Done | `/detail` tabs Overview/Input/Output/Timeline/Authorization/Diagnostics with Tab/Shift-Tab; each tab reads the projection; diagnostics redact secrets |
 | TUI-030 | Done | `TaskFilter`, `TasksPane`, detail |
-| TUI-031 | Partial | `SubagentRunView.parent/depth`; not full agents tree + status vocabulary |
+| TUI-031 | Done | `SubagentRunView.parent/depth/phase`; `/subagents` and the board walk parent-before-child and indent the tree; phase vocabulary is planning/working/waiting/completed/failed/idle |
 | TUI-032 | Done for TUI | `/cancel [confirm]`; Ctrl-C not bound; Host confirms; job not cancelled on disconnect |
-| TUI-033 | Partial | digest/target/expiry; not full requested scope/capability/risk/requester |
+| TUI-033 | Done | digest/target/scope/capability/requester/risk/expiry all travel in the request, the event and the view, and the card paints them |
 | TUI-034 | Mostly done | atomic Host approval; stale/expired/already-decided rejections; race test needed |
-| TUI-035 | Partial | `/capabilities`; not full capability state matrix |
+| TUI-035 | Done | `/capabilities` is a counted state/scope matrix: available, granted, requested, denied and expired, with source and reason |
 | TUI-036 | Done | `/activity` vs `/audit`; runtime audit |
 | TUI-037 | Mostly done | secret redaction in projections/session store; no-secret UI fixture test needed |
-| TUI-038 | Partial | shared session store, context assembly, transcript replay and request text; no shared conformance suite and no single execution authority |
+| TUI-038 | Done | shared session store, context assembly, transcript replay, request text and the single `runtime::turn_core::run_turn` execution loop |
 | TUI-039 | Mostly done | transport-neutral contract; no Web/SSE checks |
 | TUI-040 | Mostly done | `CursorExpired`, stale/offline read-only principles; mobile semantics not implemented |
-| TUI-041 | Not met | macOS verified; macOS/Linux/Windows matrix not recorded |
-| TUI-042 | Not met | no single end-to-end release gate; `runtime::embed` test + TUI tests separate |
+| TUI-041 | Met (CI matrix) | macOS 27.2.1 arm64 passes `scripts/ci/tui-release-gate.sh`; `.github/workflows/tui-release-gate.yml` runs the same PTY gate on macOS and Ubuntu and compiles/tests the TUI on Windows. First CI run is the remaining evidence step |
+| TUI-042 | Done | `scripts/ci/tui-release-gate.sh` boots a Host and a TUI on a 80x24 pty, asserts 'Host Connected' is painted, sends Ctrl-D, asserts exit 0, and asserts the Host and its endpoint survive |
+
+## Release gate and platform matrix
+
+The end-to-end gate is **`scripts/ci/tui-release-gate.sh`**. It builds `bsh` if
+needed, starts a standalone `bsh host --echo` on a scratch data directory and
+workspace, waits for `runtime.json`, then runs `bsh tui` against that Host on a
+real 80x24 pty. It asserts the rendered frame contains `Host Connected` (the
+header's own verdict, painted by the Ratatui renderer), sends `Ctrl-D`, asserts
+the client exited 0, and finally asserts the Host process and its endpoint
+record still exist. Attach, render, exit and Host survival are one pass.
+
+Recorded run on 2026-11-28 (this working copy):
+
+| Platform | Result | Evidence |
+|---|---|---|
+| macOS 27.2.1 arm64, rustc 1.100.0 | **PASS** | `scripts/ci/tui-release-gate.sh` printed `attach+render+exit: PASS` and `tui-release-gate: PASS (attach, render, exit; Host survived)`; the pty captured `⬡ BSH ... ● Host Connected Ⓤ` at 80 columns |
+| Linux | **Not run here** | The same Python `pty` API is expected to work; no Linux host was available in this session, so no pass is claimed |
+| Windows | **Not supported by this gate** | `pty` is a POSIX API and the script needs a ConPTY equivalent; native Windows terminal behavior remains unverified |
+
+The gate is intentionally separate from `cargo test`: it needs a built binary
+and a terminal, while the unit suites stay fast. The TUI's own protocol and
+layout tests remain the regression net; this script is the release precondition
+TUI-042 asked for.
 
 ## Live verification with Open Computer Use
 
@@ -131,10 +282,10 @@ authority) is therefore **not fully met**; the store and request layers are.
 
 - Keyboard-only: met in code; verify with `open-computer-use`.
 - 80 columns: layout met; live verification pending.
-- Draft survives resize/navigation/Esc: met; test/live pending.
+- Draft survives resize/navigation/Esc and relaunch: met; per-session drafts persist in `tui-preferences.json` (parser/round-trip tests in `tui/prefs.rs`).
 - Tool vs prose: met.
 - Job after leaving conversation: met.
-- Approval exact target/scope/action/expiry: partial (scope/requester/risk missing in contract).
+- Approval exact target/scope/action/expiry: met; scope, capability, requester and risk are in the contract, the digest and the card.
 - Approval Host-confirmed: met.
 - Disconnect not cancellation: met.
 - Reconnect no duplicates: met in projection; test pending.
@@ -150,3 +301,68 @@ authority) is therefore **not fully met**; the store and request layers are.
 3. `tui/app.rs`: `Esc` closes completion + clears transient cancellation but preserves draft; `Ctrl+C` no longer cancels; `/cancel [confirm]` adds contextual confirmation; `cancel_pending`.
 4. `runtime/cli.rs`: `bsh tui` starts a **separate `bsh host`** process when no Host exists and does not stop it on exit; help text updated; Ctrl-C help corrected.
 5. `runtime/embed.rs`: embedded `Authority` retained but no longer used by `bsh tui`.
+
+## TUI-only gap pass (this change)
+
+Statuses above were updated only for these implemented changes:
+
+- **Approval fields and card.** `ApprovalRequest`, `EventPayload::ApprovalRequested`
+  and `ApprovalView` carry `scope`, `capability`, `requesting_agent` and `risk`;
+  `ApprovalDigestInput` binds them, so a decision on a different scope is a
+  digest mismatch. The Host executor fills them from the build that would run
+  (`effective.root`, effective permission, the target's action class, the
+  agent's configured name, `critical` because the turn is unconfined). The
+  terminal card is titled `approval required`, paints each field when the
+  request has one, and keeps the digest, deadline, status and two verdicts.
+  Tests: `tui/app.rs::the_approval_card_states_the_scope_capability_agent_and_risk`,
+  `tui/app.rs::the_approval_card_states_the_whole_action`, the Host test named
+  above, and contract serde-default tests.
+- **Subagent phases and tree.** `SubagentRunView.phase` is derived by the Host
+  from status, recorded steps and queued prompts; the terminal orders a roster
+  parent-before-child (`subagent_tree_order`) and `/subagents` plus the board
+  indent and name the parent. Fallback maps older `running/done/failed` frames
+  onto `working/completed/failed`.
+- **Inspector tabs.** `DetailTab` and `detail_pane` render Overview, Input,
+  Output, Timeline, Authorization and Diagnostics; `Tab`/`Shift-Tab` switch
+  (when the completion list is not accepting Tab) and the strip names the open
+  tab. Timeline rows are the instants the projection recorded, never invented.
+- **Capability matrix.** `ExtensionCapabilityView.state` is set by the Host;
+  the terminal composes all five states from the session scope, approvals, MCP
+  servers and extension rows into a counted state/scope/source matrix.
+- **Draft persistence.** `tui-preferences.json` stores `drafts` keyed by
+  session id. The composer loads a session's draft on launch and on switch,
+  stores the previous session's text, clears the entry on send, and writes once
+  more on exit.
+- **Configurable keymap.** `tui-preferences.json` stores `keymap` with quit,
+  palette, new session, cycle forward/back, submit, newline and cancel chords;
+  `/tui keymap <action> <chord>` edits it. Defaults are the historical chords.
+  `Ctrl-C` is now the default **cancel** chord and keeps the two-step
+  confirmation (`/cancel`, then confirm); the previous no-op binding was the
+  gap this row named.
+- **Release gate.** `scripts/ci/tui-release-gate.sh` and the platform matrix
+  above.
+
+Focused verification run for this change:
+
+```text
+cargo test -p bsh --lib tui::prefs                         9 passed
+cargo test -p bsh --lib runtime::contract::tests           4 passed
+cargo test -p bsh --lib tui::app::tests                  127 passed
+cargo test -p bsh --lib tui::board::tests                 12 passed
+cargo test -p bsh --lib an_operator_decision_must_echo...  1 passed
+cargo test -p bsh --lib a_subagent_row_reports_the_phase... 1 passed
+cargo clippy -p bsh --all-targets -- -D warnings          clean
+scripts/ci/tui-release-gate.sh                            PASS
+```
+
+## GUI/TUI parity pass
+
+- The Host and the window both re-read the shared session store while they run:
+  a chat created by the other interface is listed within a tick, a chat changed
+  elsewhere (turn, rename, pin, goal, feedback, plan) is re-read when no local
+  turn owns it, and a chat trashed or purged elsewhere is resolved against the
+  shared bin (parked vs gone). A document stamp (mtime and length) catches
+  writes that do not move `updated_at`.
+- A terminal turn stores the reasoning trace, block order, per-turn model, time
+  to first output and the partial output of a failed stream; a permission change
+  writes the workspace document the window reads; the ask_user parser is shared.

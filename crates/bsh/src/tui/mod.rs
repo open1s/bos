@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::runtime::ids::SessionId;
@@ -71,6 +72,10 @@ fn attach_and_run(
         app::App::connect(data_dir, session, workspace).map_err(|error| error.to_string())?;
     let mut terminal = term::Terminal::new().map_err(|error| format!("terminal: {error}"))?;
     let outcome = event_loop(&mut app, &mut terminal);
+    // The composer is client state, not a Host fact: the last line typed for a
+    // session is stored once more before the frame is released, so quitting
+    // never loses a draft the next launch would have restored.
+    app.persist_preferences();
     terminal.restore();
     outcome
 }
@@ -146,8 +151,16 @@ impl Drop for StderrLog {
 }
 
 fn event_loop(app: &mut app::App, terminal: &mut term::Terminal) -> Result<(), String> {
+    let mut repaint = false;
     loop {
         app.pump().map_err(|error| error.to_string())?;
+        if repaint {
+            terminal
+                .repaint()
+                .map_err(|error| format!("terminal: {error}"))?;
+            repaint = false;
+        }
+        app.trace_draw();
         terminal
             .draw(|frame| {
                 // The frame owns the size, so the client never polls a resize:
@@ -167,6 +180,32 @@ fn event_loop(app: &mut app::App, terminal: &mut term::Terminal) -> Result<(), S
                 // The renderer answers with painted rows: what a row is about
                 // was decided where the row was written, not here.
                 let (lines, cursor) = app.render(area.width as usize, area.height as usize);
+                // Nothing painted may carry a control character: an escape
+                // reaches the emulator and can switch its mouse report off.
+                let lines: Vec<Line> = lines
+                    .into_iter()
+                    .map(|line| {
+                        let dirty = line
+                            .spans
+                            .iter()
+                            .any(|span| span.content.chars().any(|c| c.is_control() && c != '\t'));
+                        if !dirty {
+                            return line;
+                        }
+                        let spans: Vec<Span> = line
+                            .spans
+                            .iter()
+                            .map(|span| {
+                                if span.content.chars().any(|c| c.is_control() && c != '\t') {
+                                    Span::styled(app::without_controls(&span.content), span.style)
+                                } else {
+                                    span.clone()
+                                }
+                            })
+                            .collect();
+                        Line::from(spans)
+                    })
+                    .collect();
                 frame.render_widget(Paragraph::new(lines).style(app.page_style()), area);
                 if let Some((row, column)) = cursor {
                     frame.set_cursor_position((column as u16, row as u16));
@@ -180,7 +219,30 @@ fn event_loop(app: &mut app::App, terminal: &mut term::Terminal) -> Result<(), S
         // user is not typing; the Host, not this loop, drives the turn.
         match terminal.next_key(Duration::from_millis(60)) {
             Ok(Some(key)) => {
-                app.handle_key(key);
+                // Clearing per event makes the screen flicker: a clear and a
+                // full rewrite are two visible states. It is a repair for a
+                // drifted emulator, so it is asked for, not automatic.
+                repaint = key == term::Key::Ctrl('l');
+                // A wheel burst is one gesture: sum it and move once. Handing
+                // the events back one at a time paces the view at the frame
+                // rate, so a fast flick leaves a backlog the next gesture has
+                // to sit behind.
+                if matches!(key, term::Key::ScrollUp | term::Key::ScrollDown)
+                    && app.transcript_owns_wheel()
+                {
+                    let step = if key == term::Key::ScrollUp { 3 } else { -3 };
+                    let mut net = step;
+                    while let Ok(Some(next)) = terminal.next_key(Duration::from_millis(1)) {
+                        match next {
+                            term::Key::ScrollUp => net += 3,
+                            term::Key::ScrollDown => net -= 3,
+                            other => app.handle_key(other),
+                        }
+                    }
+                    app.scroll_by(net);
+                } else {
+                    app.handle_key(key);
+                }
                 // `^X` and `/editor` ask for the reader's own editor, which
                 // needs the whole screen: the loop hands the terminal back for
                 // exactly as long as that program runs, then hands the answer

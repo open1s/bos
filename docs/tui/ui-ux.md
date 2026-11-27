@@ -128,6 +128,10 @@ Baseline navigation:
 - `/`: search.
 - `?`: keymap help.
 - `Ctrl+P`: command palette (configurable).
+- `Ctrl+O` then a rail letter (`C/J/A/T/P/L/U`, `I/F/S`, `V`): the rail's
+  destination without `Alt`, for terminals that compose `Option` into
+  characters (macOS's default) and never deliver the `Alt` chord the rail
+  prints.
 - `Tab/Shift+Tab`: move focus among panes/controls.
 - `Ctrl+C`: must not be overloaded to cancel an active Host Job without a confirmation/explicit command.
 

@@ -46,10 +46,9 @@ usage: bsh tui [options]
 
 Run the terminal interface. When a Runtime Host already serves the data
 directory - `bsh host`, or another `bsh tui` - the interface attaches to it and
-leaves it running. Otherwise it starts a standalone `bsh host` process,
-serves it on the same local IPC endpoint and leaves it running on quit, so
-`bsh tui` needs no second command to be a complete runtime and TUI exit never
-cancels or stops Host-owned work.
+leaves it running. Otherwise the Host runs built into the terminal process and
+is drained on quit, so `bsh tui` needs no second command and no separate
+process to be a complete runtime.
 
 The interface shows sessions, runs turns and answers approvals on the Host the
 bsh window is configured for: the same `settings.toml` and the same vault entry,
@@ -202,12 +201,21 @@ fn resolve_session_workspace(config: &mut RuntimeConfig, mut settings: Settings)
     let id = settings.note_workspace(&name, &root_text);
     // A scratch configuration keeps its registry in scratch space; a test build
     // never writes the reader's global document.
-    if (settings.save_root.is_some() || !cfg!(test))
-        && let Err(error) = settings.save_global()
-    {
-        log::warn!("the workspace {root_text} could not be registered: {error}");
-    }
-    config.session_workspace = Some(id);
+    let saved = if settings.save_root.is_some() || !cfg!(test) {
+        match settings.save_global() {
+            Ok(()) => true,
+            Err(error) => {
+                log::warn!("the workspace {root_text} could not be registered: {error}");
+                false
+            }
+        }
+    } else {
+        true
+    };
+    // An id the registry did not persist would tag this run's chats with a
+    // workspace the window can never name, so a failed registration falls back
+    // to the Host's derived identity instead.
+    config.session_workspace = saved.then_some(id);
     config.session_workspace_name = name;
 }
 
@@ -344,20 +352,20 @@ pub(crate) fn tui_main(args: &[String]) -> i32 {
     let config = tui_config(&options);
     let workspace =
         (!config.workspace_root.as_os_str().is_empty()).then(|| config.workspace_root.clone());
-    // The TUI is only a client. When no standalone Host owns the data
-    // directory, start `bsh host` as a SEPARATE process and attach to it; a
-    // terminal exit never stops Host-owned work. `bsh host` remains explicitly
-    // startable for a Host that should outlive any particular client.
-    let _standalone = match spawn_standalone_host(&config) {
-        Ok(child) => child,
+    // The runtime is built into the terminal: a Host in this process, or an
+    // attach when another process already owns the data directory. No separate
+    // child process and no endpoint for a dead Host to leave behind.
+    let authority = match crate::runtime::embed::Authority::open(config.clone()) {
+        Ok(authority) => authority,
         Err(error) => {
             crate::runtime::report(error);
             return 1;
         }
     };
     let outcome = crate::tui::run(&options.data_dir, options.session, workspace);
-    // Do not stop `_standalone`: Host-owned work survives TUI exit. A child
-    // Host dropped here is not killed; it keeps serving the data directory.
+    if let crate::runtime::embed::Authority::Started(host) = authority {
+        host.stop();
+    }
     match outcome {
         Ok(()) => 0,
         Err(error) => {
@@ -365,50 +373,6 @@ pub(crate) fn tui_main(args: &[String]) -> i32 {
             1
         }
     }
-}
-
-/// Start a standalone `bsh host` process when no Host already serves `config`.
-///
-/// The returned child is intentionally not killed on TUI exit. Client disconnect
-/// is not Host shutdown and not Job cancellation.
-fn spawn_standalone_host(config: &RuntimeConfig) -> Result<Option<std::process::Child>, String> {
-    if crate::runtime::endpoint::Endpoint::discover(&config.data_dir).is_ok() {
-        return Ok(None);
-    }
-    let executable = std::env::current_exe()
-        .map_err(|error| format!("cannot find the bsh executable: {error}"))?;
-    let mut command = std::process::Command::new(executable);
-    command
-        .arg("host")
-        .arg("--data-dir")
-        .arg(&config.data_dir)
-        .arg("--workspace")
-        .arg(&config.workspace_root)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    if config.echo {
-        command.arg("--echo");
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("cannot start standalone Runtime Host: {error}"))?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while crate::runtime::endpoint::Endpoint::discover(&config.data_dir).is_err() {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|error| format!("cannot query standalone Runtime Host: {error}"))?
-        {
-            return Err(format!(
-                "standalone Runtime Host exited during startup: {status}"
-            ));
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err("standalone Runtime Host did not publish its endpoint".to_string());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    Ok(Some(child))
 }
 
 /// Configuration for a Host this process would start.
@@ -453,7 +417,32 @@ fn tui_config(options: &TuiOptions) -> RuntimeConfig {
 /// reader is not looking. `None` leaves the decision to the shell's settings,
 /// which is the only remaining source when the cwd cannot be read.
 fn terminal_workspace(explicit: Option<PathBuf>, cwd: Option<PathBuf>) -> Option<PathBuf> {
-    explicit.or(cwd).filter(|root| !root.as_os_str().is_empty())
+    if let Some(root) = explicit {
+        // An empty flag is no flag; it must not become the process root or
+        // silently fall back to another folder.
+        return (!root.as_os_str().is_empty()).then_some(root);
+    }
+    let cwd = cwd.filter(|root| !root.as_os_str().is_empty())?;
+    let settings = Settings::load();
+    let canonical =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let cwd = canonical(&cwd);
+    // The terminal usually starts somewhere inside the project, not at its
+    // root: `bsh tui` from `crates/bsh` must serve the repository's
+    // `<root>/.bsh`, the same store the window shows, not an empty nested one.
+    // The nearest ancestor that the window registered, or that already carries
+    // a `.bsh` store, is that root; a folder with neither is its own workspace.
+    for ancestor in cwd.ancestors() {
+        let registered = settings
+            .global
+            .workspaces
+            .iter()
+            .any(|workspace| canonical(Path::new(&workspace.root)) == ancestor);
+        if registered || ancestor.join(".bsh").is_dir() {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    Some(cwd)
 }
 
 /// The shell's own configuration, read where `bsh` reads it.
@@ -631,7 +620,11 @@ mod tests {
     fn the_terminal_serves_the_folder_it_was_started_in() {
         let here = scratch("terminal-cwd");
         let named = scratch("terminal-named");
-        assert_eq!(terminal_workspace(None, Some(here.clone())), Some(here));
+        assert_eq!(
+            terminal_workspace(None, Some(here.clone())),
+            Some(std::fs::canonicalize(&here).expect("the scratch root")),
+            "the cwd is canonicalized before it becomes a workspace root"
+        );
         // An explicit flag outranks the directory, so a client can point at a
         // project it is not standing in.
         assert_eq!(
@@ -695,6 +688,29 @@ mod tests {
         assert_eq!(settings.workspace.agent.system_prompt, "from this checkout");
         let absent = with_workspace_document(Settings::default(), Some(&scratch("fresh")));
         assert!(absent.workspace.agent.system_prompt.is_empty());
+    }
+
+    /// Starting the terminal in a subdirectory serves the project root above it.
+    #[test]
+    fn the_terminal_serves_the_workspace_above_its_cwd() {
+        let root = scratch("terminal-root");
+        std::fs::create_dir_all(root.join(".bsh").join("sessions")).expect("a session store");
+        let nested = root.join("crates").join("bsh");
+        std::fs::create_dir_all(&nested).expect("a nested folder");
+        let resolved = terminal_workspace(None, Some(nested.clone()));
+        assert_eq!(
+            resolved
+                .as_deref()
+                .and_then(|path| std::fs::canonicalize(path).ok()),
+            std::fs::canonicalize(&root).ok(),
+            "the nearest .bsh folder is the workspace"
+        );
+        let explicit = scratch("explicit-root");
+        assert_eq!(
+            terminal_workspace(Some(explicit.clone()), Some(nested)),
+            Some(explicit),
+            "an explicit --workspace wins"
+        );
     }
 
     /// A folder the registry does not know is registered once, and a folder it

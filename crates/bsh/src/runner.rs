@@ -9,22 +9,14 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use agent::{Agent, StreamToken};
-use futures::StreamExt;
+use agent::Agent;
 use react::llm::{ActionIntent, Content};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
 use crate::model::{ChatMessage, Role};
-
-/// Whether one streamed tool result reports a failure.
-///
-/// The engine renders every result as the shared envelope, whose `status` is
-/// the verdict; a transcript written before the envelope is still recognized
-/// by its legacy `Error: ` prefix or a payload-level `"success":false`.
-fn tool_result_failed(output: &str) -> bool {
-    react::tool::ToolResult::text_is_error(output)
-}
+use crate::runtime::executor::AutoCompaction;
+use crate::runtime::turn_core::{TurnObserver, TurnSpec, TurnTerminal, run_turn};
 
 /// One event the runner forwards to the shell.
 #[derive(Debug, Clone)]
@@ -113,6 +105,84 @@ pub(crate) enum AgentEvent {
     Done,
     /// The turn failed.
     Error(String),
+}
+
+/// The window's view of a shared turn: every fact becomes an [AgentEvent].
+///
+/// The loop is the one in [crate::runtime::turn_core]; this adapter is the
+/// window's vocabulary for it. It never decides anything - a fact the window
+/// does not draw is a no-op default on the trait.
+struct EventObserver {
+    tx: async_channel::Sender<AgentEvent>,
+}
+
+impl EventObserver {
+    fn send(&self, event: AgentEvent) {
+        let _ = self.tx.send_blocking(event);
+    }
+}
+
+impl TurnObserver for EventObserver {
+    fn auto_compacted(&mut self, compaction: &AutoCompaction) {
+        self.send(AgentEvent::AutoCompacted {
+            before: compaction.before_tokens,
+            dropped: usize::try_from(compaction.folded).unwrap_or(usize::MAX),
+            summary: compaction.summary.clone(),
+        });
+    }
+
+    fn auxiliary_usage(&mut self, prompt: u64, completion: u64, cached: u64) {
+        self.send(AgentEvent::Usage {
+            prompt,
+            completion,
+            cached,
+        });
+    }
+
+    fn context_injected(&mut self, injections: &[crate::model::ContextInjection]) {
+        self.send(AgentEvent::ContextInjected {
+            injections: injections.to_vec(),
+        });
+    }
+
+    fn text(&mut self, text: &str) {
+        self.send(AgentEvent::Text(text.to_string()));
+    }
+
+    fn reasoning(&mut self, text: &str) {
+        self.send(AgentEvent::Reasoning(text.to_string()));
+    }
+
+    fn tool_call(&mut self, _step: u64, name: &str, args: &serde_json::Value) {
+        self.send(AgentEvent::ToolCall {
+            name: name.to_string(),
+            args: args.to_string(),
+        });
+    }
+
+    fn tool_result(&mut self, _step: u64, name: &str, output: &str, duration_ms: u64) {
+        // The STORE keeps the engine's whole result: the next turn replays it
+        // as the model's evidence, and a display cap here truncated the
+        // envelope (invalid JSON on replay), which is why a resumed session
+        // re-read everything. The view caps when it draws.
+        self.send(AgentEvent::ToolResult {
+            name: name.to_string(),
+            output: output.to_string(),
+            ms: duration_ms,
+        });
+    }
+
+    fn usage(&mut self, prompt: u64, completion: u64, cached: u64) {
+        self.send(AgentEvent::Usage {
+            prompt,
+            completion,
+            cached,
+        });
+    }
+
+    fn steer_withdrawn(&mut self, ticket: u64) {
+        self.send(AgentEvent::SteerWithdrawn { ticket });
+    }
 }
 
 /// Owns the Tokio runtime and the in-flight turns.
@@ -228,28 +298,6 @@ impl Runner {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_task = stop.clone();
         let handle = self.rt.spawn(async move {
-            // The reference's automatic trigger is an `agent/pre-step` listener
-            // that condenses the oldest balanced span before the request is
-            // derived. bsh runs that auxiliary request here, after the window is
-            // seeded and before the turn streams, so the first request already
-            // carries the checkpoint. A failure or a no-op continues on the
-            // un-compacted history, exactly the reference's "log a warning and
-            // continue the turn" rule.
-            if let Some(retain) = auto_retain
-                && let Ok(Some(outcome)) = agent.compact_now(retain, &stop_task).await
-            {
-                let event = AgentEvent::AutoCompacted {
-                    before: outcome.before_tokens,
-                    dropped: outcome.replaced,
-                    summary: outcome.summary,
-                };
-                if tx.send_blocking(event).is_err() {
-                    return;
-                }
-            }
-            if stop_task.load(Ordering::SeqCst) {
-                return;
-            }
             // What this turn asks for, decided once from the reader's own
             // words before the stream opens. The engine uses it for the action
             // contract (one corrective retry when an actionable turn is
@@ -279,143 +327,61 @@ impl Runner {
             {
                 intent = classified;
             }
-            agent.set_action_intent(intent);
             // The classifier is a provider request too: its usage joins the
             // turn's totals instead of being billed invisibly.
-            if let Some(usage) = agent.take_auxiliary_usage() {
-                let _ = tx.send_blocking(AgentEvent::Usage {
-                    prompt: u64::from(usage.prompt_tokens),
-                    completion: u64::from(usage.completion_tokens),
-                    cached: u64::from(usage.cached_tokens),
-                });
-            }
-            let injections = crate::runtime::context_prepare::prepare(
-                &agent,
-                &input,
-                &facts,
-                &time,
+            let auxiliary_usage = agent.take_auxiliary_usage().map(|usage| {
+                (
+                    u64::from(usage.prompt_tokens),
+                    u64::from(usage.completion_tokens),
+                    u64::from(usage.cached_tokens),
+                )
+            });
+            // One shared loop runs the turn; this adapter renders its facts as
+            // the events the shell already draws. Journaling, the transcript and
+            // memory capture stay here, with the view that owns them.
+            let mut observer = EventObserver { tx: tx.clone() };
+            let spec = TurnSpec {
+                facts: &facts,
+                time,
                 memory_state,
                 persona_complete,
-                &session,
-                transcript.len(),
-            )
-            .await;
-            if !injections.is_empty() {
-                let _ = tx.send_blocking(AgentEvent::ContextInjected { injections });
-            }
-
-            let mut tool_calls = 0usize;
-            let mut tool_failures = 0usize;
-            let mut tool_successes = 0usize;
-            // The turn's answer text, accumulated for the capture coordinator
-            // (issue #343): only a COMPLETED turn offers evidence.
-            let mut answer = String::new();
-
-            // The terminal event is held back until the mailbox has been handed
-            // back: a steer the turn never reached another step for must be
-            // restored BEFORE the shell starts the next turn from the queue.
-            let mut terminal_event = None;
-            {
-                let mut stream = agent.stream(input);
-                while let Some(item) = stream.next().await {
-                    if stop_task.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let terminal =
-                        matches!(&item, Ok(StreamToken::Done | StreamToken::Stopped) | Err(_));
-                    let event = match item {
-                        Ok(StreamToken::Text(text)) => {
-                            answer.push_str(&text);
-                            AgentEvent::Text(text)
-                        }
-                        Ok(StreamToken::ReasoningContent(text)) => AgentEvent::Reasoning(text),
-                        // The engine keeps the state in its own turn-local
-                        // session; the transcript does not persist or replay it.
-                        Ok(StreamToken::ReasoningState(_)) => continue,
-                        Ok(StreamToken::ToolCall { name, args, .. }) => {
-                            tool_calls += 1;
-                            AgentEvent::ToolCall {
-                                name,
-                                args: args.to_string(),
-                            }
-                        }
-                        Ok(StreamToken::ToolResult { name, output, ms }) => {
-                            if tool_result_failed(&output) {
-                                tool_failures += 1;
-                            } else {
-                                tool_successes += 1;
-                            }
-                            // The STORE keeps the engine's whole result: the next
-                            // turn replays it as the model's evidence, and a display
-                            // cap here truncated the envelope (invalid JSON on
-                            // replay), which is why a resumed session re-read
-                            // everything. The view caps when it draws.
-                            AgentEvent::ToolResult { name, output, ms }
-                        }
-                        Ok(StreamToken::Usage(usage)) => AgentEvent::Usage {
-                            prompt: u64::from(usage.prompt_tokens),
-                            completion: u64::from(usage.completion_tokens),
-                            // The provider's cache breakdown rides on the raw
-                            // provider usage, the same way the engine reads it.
-                            cached: u64::from(
-                                usage
-                                    .prompt_tokens_details
-                                    .as_ref()
-                                    .and_then(|details| details.cached_tokens)
-                                    .unwrap_or(0),
-                            ),
-                        },
-                        Ok(StreamToken::Done | StreamToken::Stopped) => AgentEvent::Done,
-                        Err(err) => AgentEvent::Error(err.to_string()),
-                    };
-                    if terminal {
-                        terminal_event = Some(event);
-                        break;
-                    }
-                    if tx.send_blocking(event).is_err() {
-                        break;
-                    }
-                }
-            }
-            for ticket in agent.take_undelivered_steers() {
-                if tx
-                    .send_blocking(AgentEvent::SteerWithdrawn { ticket })
-                    .is_err()
-                {
-                    break;
-                }
-            }
+                session: &session,
+                transcript_len: transcript.len(),
+                auto_retain,
+                intent: Some(intent),
+                auxiliary_usage,
+                stop: Some(&stop_task),
+            };
+            let outcome = run_turn(&agent, input, spec, &mut observer).await;
             // An action turn that called no tool, or whose every call failed,
             // ends on prose the reader cannot trust as work. The engine refuses
             // the completion claim and logs it; this carries the same fact to
             // the status row so it is visible where the answer is read.
-            if matches!(terminal_event, Some(AgentEvent::Done))
-                && intent == ActionIntent::Action
-                && tool_successes == 0
-            {
-                let _ = tx.send_blocking(AgentEvent::ActionMissed {
-                    tool_calls,
-                    failures: tool_failures,
-                });
-            }
-            // Governed capture at the completed-turn boundary (issue #343):
-            // only a Done turn offers evidence - a stopped or failed turn does
-            // not - and the capture runs ASYNCHRONOUSLY beside the terminal
-            // event, so a capture failure never invalidates the turn.
-            if matches!(terminal_event, Some(AgentEvent::Done))
-                && let Some(capture) = &capture
-            {
-                let evidence = agent::memory::capture::TurnEvidence {
-                    user_text: text.clone(),
-                    assistant_text: answer.clone(),
-                    session: Some(session.clone()),
-                    turn: Some(format!("t{turn}")),
-                    tool_evidence: Vec::new(),
-                };
-                capture.spawn(&tokio::runtime::Handle::current(), evidence);
-            }
-            if let Some(event) = terminal_event {
-                let _ = tx.send_blocking(event);
+            if outcome.terminal == TurnTerminal::Completed {
+                if intent == ActionIntent::Action && outcome.tool_successes == 0 {
+                    let _ = tx.send_blocking(AgentEvent::ActionMissed {
+                        tool_calls: outcome.tool_calls,
+                        failures: outcome.tool_failures,
+                    });
+                }
+                // Governed capture at the completed-turn boundary (issue #343):
+                // only a Done turn offers evidence - a stopped or failed turn
+                // does not - and the capture runs ASYNCHRONOUSLY beside the
+                // terminal event, so a capture failure never invalidates the
+                // turn.
+                if let Some(capture) = &capture {
+                    let evidence = agent::memory::capture::TurnEvidence {
+                        user_text: text.clone(),
+                        assistant_text: outcome.text.clone(),
+                        session: Some(session.clone()),
+                        turn: Some(format!("t{}", turn)),
+                        tool_evidence: Vec::new(),
+                    };
+                    capture.spawn(&tokio::runtime::Handle::current(), evidence);
+                }
+                let _ = tx.send_blocking(AgentEvent::Done);
+            } else if let TurnTerminal::Failed(message) = &outcome.terminal {
+                let _ = tx.send_blocking(AgentEvent::Error(message.clone()));
             }
         });
         self.tasks.retain(|_, task| !task.is_finished());
@@ -428,6 +394,7 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::turn_core::tool_result_failed;
     use std::time::Duration;
 
     #[test]

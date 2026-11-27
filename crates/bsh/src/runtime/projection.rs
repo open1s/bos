@@ -4,7 +4,7 @@
 //! are derived, so a client's query and a reconnecting client's snapshot never
 //! diverge from committed facts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 
@@ -59,6 +59,13 @@ fn inherited(source: &SessionProjection) -> Inherited {
 #[derive(Debug, Default)]
 pub(crate) struct Projections {
     sessions: HashMap<SessionId, SessionProjection>,
+    /// Sessions whose stored log is large enough that the Host indexes the row
+    /// and builds the transcript only when a reader asks for it.
+    deferred: HashSet<SessionId>,
+    /// Bounded timeline per session version.
+    timelines: HashMap<SessionId, (u64, SessionProjection)>,
+    /// Revision of a deferred session, bumped when discovery sees it change.
+    revisions: HashMap<SessionId, u64>,
 }
 
 impl Projections {
@@ -73,6 +80,43 @@ impl Projections {
             projections.apply(event);
         }
         projections
+    }
+
+    /// Copy the stored audit counters onto one session projection.
+    ///
+    /// Audit is folded from the Store's transcript, not journaled, so a turn
+    /// that commits to the Store has to refresh this one field without
+    /// replacing the journal-derived projection (which carries execution ids
+    /// and other event facts the Store document does not).
+    pub(crate) fn set_audit(
+        &mut self,
+        session_id: SessionId,
+        audit: crate::runtime::contract::SessionAuditView,
+    ) {
+        if let Some(projection) = self.sessions.get_mut(&session_id) {
+            projection.audit = audit;
+        }
+        self.timelines.remove(&session_id);
+    }
+
+    /// Copy a Store-derived title onto one session projection.
+    pub(crate) fn set_title(&mut self, session_id: SessionId, title: String) {
+        if let Some(projection) = self.sessions.get_mut(&session_id) {
+            projection.title = title;
+        }
+        self.timelines.remove(&session_id);
+    }
+
+    /// Copy the Store's latest checkpoint onto one session projection.
+    pub(crate) fn set_compaction(
+        &mut self,
+        session_id: SessionId,
+        compaction: Option<crate::runtime::contract::CompactionOutcomeView>,
+    ) {
+        if let Some(projection) = self.sessions.get_mut(&session_id) {
+            projection.compaction = compaction;
+        }
+        self.timelines.remove(&session_id);
     }
 
     pub fn apply(&mut self, event: &EventEnvelope) {
@@ -101,6 +145,8 @@ impl Projections {
                     self.sessions
                         .entry(session_id)
                         .or_insert_with(|| SessionProjection {
+                            loaded_from: 0,
+                            audit: Default::default(),
                             session_id,
                             version: event.sequence,
                             title: title.clone(),
@@ -238,6 +284,7 @@ impl Projections {
                     message_id: *message_id,
                     role: MessageRole::User,
                     text: text.clone(),
+                    reasoning: String::new(),
                     at: event.occurred_at,
                     execution_id: event.execution_id,
                     compaction: false,
@@ -267,6 +314,7 @@ impl Projections {
                     message_id: *message_id,
                     role: MessageRole::Assistant,
                     text: text.clone(),
+                    reasoning: String::new(),
                     at: event.occurred_at,
                     execution_id: event.execution_id,
                     compaction: false,
@@ -351,6 +399,10 @@ impl Projections {
                 action,
                 action_digest,
                 expires_at,
+                scope,
+                capability,
+                requesting_agent,
+                risk,
             } => {
                 let Some(projection) = self.sessions.get_mut(&session_id) else {
                     return;
@@ -365,6 +417,10 @@ impl Projections {
                         action_digest: action_digest.clone(),
                         status: ApprovalStatus::Pending,
                         expires_at: *expires_at,
+                        scope: scope.clone(),
+                        capability: capability.clone(),
+                        requesting_agent: requesting_agent.clone(),
+                        risk: risk.clone(),
                     });
                     if let Some(execution) = projection
                         .executions
@@ -444,6 +500,7 @@ impl Projections {
                         message_id: MessageId::new(),
                         role: MessageRole::Assistant,
                         text: summary.clone(),
+                        reasoning: String::new(),
                         at: event.occurred_at,
                         execution_id: None,
                         compaction: true,
@@ -539,6 +596,8 @@ impl Projections {
     /// backwards: a client that saw sequence N must not be handed a row that
     /// claims to be older than the one it acknowledged.
     pub fn install(&mut self, mut projection: SessionProjection) {
+        self.deferred.remove(&projection.session_id);
+        self.timelines.remove(&projection.session_id);
         if let Some(existing) = self.sessions.get(&projection.session_id) {
             projection.executions = existing.executions.clone();
             projection.approvals = existing.approvals.clone();
@@ -551,6 +610,102 @@ impl Projections {
             }
         }
         self.sessions.insert(projection.session_id, projection);
+    }
+
+    /// Set one workspace permission on every session.
+    ///
+    /// The desktop keeps the permission on the workspace, not on a chat, so a
+    /// terminal's change applies to the sessions this Host serves at once. The
+    /// stored configs carry the same value on their next event.
+    pub fn set_permission(&mut self, permission: &str) {
+        for session in self.sessions.values_mut() {
+            session.config.permission = permission.to_string();
+        }
+    }
+
+    /// Mark one session as parked or visible after the shared store moved it.
+    pub fn set_trashed(&mut self, id: SessionId, trashed: bool) {
+        if let Some(projection) = self.sessions.get_mut(&id) {
+            projection.trashed = trashed;
+            projection.updated_at = chrono::Utc::now();
+        }
+    }
+
+    /// Drop a session the shared store no longer holds (a foreign purge).
+    pub fn remove(&mut self, id: SessionId) -> Option<SessionProjection> {
+        self.deferred.remove(&id);
+        self.timelines.remove(&id);
+        self.sessions.remove(&id)
+    }
+
+    /// The bounded timeline, cached until the projection changes.
+    /// The cached timeline of a session with no installed projection.
+    pub(crate) fn cached_timeline(&self, id: SessionId) -> Option<SessionProjection> {
+        self.timelines.get(&id).map(|(_, view)| view.clone())
+    }
+
+    /// Keep a timeline built without the full projection.
+    pub(crate) fn remember_timeline(
+        &mut self,
+        id: SessionId,
+        version: u64,
+        view: SessionProjection,
+    ) {
+        self.timelines.insert(id, (version, view));
+    }
+
+    /// The revision of a session with no installed projection: bumped when
+    /// discovery sees the store change under a deferred chat.
+    pub(crate) fn revision(&self, id: SessionId) -> u64 {
+        self.revisions.get(&id).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn bump(&mut self, id: SessionId) {
+        *self.revisions.entry(id).or_insert(0) += 1;
+    }
+
+    pub(crate) fn forget_timeline(&mut self, id: SessionId) {
+        self.timelines.remove(&id);
+    }
+
+    pub(crate) fn cached_timeline_version(&self, id: SessionId) -> Option<u64> {
+        self.timelines.get(&id).map(|(version, _)| *version)
+    }
+
+    pub fn timeline(&mut self, id: SessionId) -> Option<SessionProjection> {
+        let version = self.sessions.get(&id)?.version;
+        if let Some((cached, view)) = self.timelines.get(&id)
+            && *cached == version
+        {
+            return Some(view.clone());
+        }
+        let view = super::session_repo::timeline_view(self.sessions.get(&id)?);
+        self.timelines.insert(id, (version, view.clone()));
+        Some(view)
+    }
+
+    /// Index a session without projecting it.
+    ///
+    /// A chat whose log is tens of megabytes does not need its transcript built
+    /// to be listed: the row comes from the document and the log's index, and
+    /// the projection waits until a reader asks for the session itself.
+    pub fn defer(&mut self, id: SessionId) {
+        self.deferred.insert(id);
+    }
+
+    /// Whether a session is indexed but not projected.
+    pub fn deferred(&self, id: SessionId) -> bool {
+        self.deferred.contains(&id)
+    }
+
+    /// The sessions waiting for a projection.
+    pub fn deferred_ids(&self) -> Vec<SessionId> {
+        self.deferred.iter().copied().collect()
+    }
+
+    /// Stop waiting: the session is gone or was projected elsewhere.
+    pub fn undefer(&mut self, id: SessionId) {
+        self.deferred.remove(&id);
     }
 
     pub fn session(&self, id: SessionId) -> Option<&SessionProjection> {
@@ -569,12 +724,19 @@ impl Projections {
     }
 
     pub fn summaries(&self) -> Vec<SessionSummary> {
+        self.summaries_with(Vec::new())
+    }
+
+    /// Visible rows plus the deferred rows the caller built from the store's
+    /// index, so a chat too big to project still has a list row.
+    pub fn summaries_with(&self, extra: Vec<SessionSummary>) -> Vec<SessionSummary> {
         let mut summaries: Vec<_> = self
             .sessions
             .values()
             .filter(|projection| !projection.trashed && !projection.archived)
             .map(SessionProjection::summary)
             .collect();
+        summaries.extend(extra.into_iter().filter(|summary| !summary.archived));
         // Pinned rows first, then newest activity: the desktop's sidebar
         // sorts by the same two keys, so a star moves a chat to the top in
         // every client at once.
@@ -592,12 +754,18 @@ impl Projections {
     /// A parked session is out of every list including this one - the bin is
     /// the one reader that asks for a parked chat.
     pub fn archived(&self) -> Vec<SessionSummary> {
+        self.archived_with(Vec::new())
+    }
+
+    /// Archived rows plus the deferred sessions that are archived.
+    pub fn archived_with(&self, extra: Vec<SessionSummary>) -> Vec<SessionSummary> {
         let mut summaries: Vec<_> = self
             .sessions
             .values()
             .filter(|projection| projection.archived && !projection.trashed)
             .map(SessionProjection::summary)
             .collect();
+        summaries.extend(extra.into_iter().filter(|summary| summary.archived));
         summaries.sort_by_key(|summary| std::cmp::Reverse(summary.updated_at));
         summaries
     }

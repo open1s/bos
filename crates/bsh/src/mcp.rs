@@ -215,6 +215,13 @@ pub(crate) struct McpPool {
 }
 
 impl McpPool {
+    /// The connected servers' names, sorted.
+    pub(crate) fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.servers.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
     /// Reconcile the pool with the servers the settings now name.
     ///
     /// A server whose connection signature is unchanged keeps its live process;

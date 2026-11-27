@@ -49,19 +49,19 @@ pub(crate) mod ink {
     pub(crate) const PANEL: Color = Color::Rgb(0x0d, 0x17, 0x26);
     pub(crate) const RAISED: Color = Color::Rgb(0x16, 0x3d, 0x68);
     /// Text, and the metadata that recedes beside it.
-    pub(crate) const TEXT: Color = Color::Rgb(0xdc, 0xe7, 0xf7);
-    pub(crate) const MUTED: Color = Color::Rgb(0x82, 0x94, 0xad);
+    pub(crate) const TEXT: Color = Color::Rgb(0xe6, 0xed, 0xf3);
+    pub(crate) const MUTED: Color = Color::Rgb(0x8b, 0x94, 0x9e);
     /// The four status hues the concept paints with.
-    pub(crate) const BLUE: Color = Color::Rgb(0x59, 0xa8, 0xff);
+    pub(crate) const BLUE: Color = Color::Rgb(0x58, 0xa6, 0xff);
     /// The send button fill from the composer concept.
     pub(crate) const BUTTON: Color = Color::Rgb(0x16, 0x78, 0xe8);
     /// The composer outline from the workspace concept.
     pub(crate) const COMPOSER_BORDER: Color = Color::Rgb(0x28, 0x79, 0xc8);
-    pub(crate) const GREEN: Color = Color::Rgb(0x35, 0xd6, 0xa1);
-    pub(crate) const AMBER: Color = Color::Rgb(0xff, 0xb4, 0x54);
+    pub(crate) const GREEN: Color = Color::Rgb(0x3f, 0xb9, 0x50);
+    pub(crate) const AMBER: Color = Color::Rgb(0xd2, 0x99, 0x22);
     /// The brand mark's stroke, and the violet a reader's own turn wears.
     pub(crate) const BRAND: Color = Color::Rgb(0x43, 0xb8, 0xff);
-    pub(crate) const VIOLET: Color = Color::Rgb(0x8d, 0x6c, 0xff);
+    pub(crate) const VIOLET: Color = Color::Rgb(0xbc, 0x8c, 0xff);
     /// The indigo strokes used by inactive navigation icons.
     pub(crate) const NAV_ICON: Color = Color::Rgb(0x7c, 0x93, 0xff);
     /// The cyan used by the selected navigation icon.
@@ -69,7 +69,7 @@ pub(crate) mod ink {
     /// A failure. The concept draws no failing sample, so this is the one hue it
     /// does not name: the same rigour as its amber, one step past it, because a
     /// failure that reads as "waiting" teaches the reader the wrong thing.
-    pub(crate) const RED: Color = Color::Rgb(0xff, 0x6b, 0x6b);
+    pub(crate) const RED: Color = Color::Rgb(0xf8, 0x51, 0x49);
 }
 
 /// What one row of the frame is about.
@@ -738,7 +738,7 @@ const KEYS: &[&str] = &[
     "^P go",
     "@ files",
     "^D quit",
-    "PgUp/PgDn scroll",
+    "PgUp/PgDn page",
     "^N/^B sessions",
     "^T new session",
     "^Y approve",
@@ -758,6 +758,7 @@ fn footer_groups(footer: Footer) -> &'static [&'static str] {
             "↑↓ Navigate",
             "Enter Select",
             "Esc Close",
+            "Ctrl-O rail letters",
             "Alt+V Toggle sidebar",
         ],
         // The approval is the frame's own warning card; the footer answers
@@ -945,9 +946,9 @@ mod tests {
         assert_eq!(chosen.fg, Some(ink::TEXT));
         assert_eq!(chosen.bg, Some(ink::RAISED));
         // The hexes themselves are the mock's, not this module's invention.
-        assert_eq!(ink::TEXT, Color::Rgb(0xdc, 0xe7, 0xf7));
-        assert_eq!(ink::MUTED, Color::Rgb(0x82, 0x94, 0xad));
-        assert_eq!(ink::BLUE, Color::Rgb(0x59, 0xa8, 0xff));
+        assert_eq!(ink::TEXT, Color::Rgb(0xe6, 0xed, 0xf3));
+        assert_eq!(ink::MUTED, Color::Rgb(0x8b, 0x94, 0x9e));
+        assert_eq!(ink::BLUE, Color::Rgb(0x58, 0xa6, 0xff));
         assert_eq!(ink::BUTTON, Color::Rgb(0x16, 0x78, 0xe8));
         assert_eq!(ink::COMPOSER_BORDER, Color::Rgb(0x28, 0x79, 0xc8));
         assert_eq!(skin.style(Tone::Button).bg, Some(ink::BUTTON));
@@ -955,9 +956,9 @@ mod tests {
             skin.style(Tone::ComposerBorder).fg,
             Some(ink::COMPOSER_BORDER)
         );
-        assert_eq!(ink::GREEN, Color::Rgb(0x35, 0xd6, 0xa1));
-        assert_eq!(ink::AMBER, Color::Rgb(0xff, 0xb4, 0x54));
-        assert_eq!(ink::VIOLET, Color::Rgb(0x8d, 0x6c, 0xff));
+        assert_eq!(ink::GREEN, Color::Rgb(0x3f, 0xb9, 0x50));
+        assert_eq!(ink::AMBER, Color::Rgb(0xd2, 0x99, 0x22));
+        assert_eq!(ink::VIOLET, Color::Rgb(0xbc, 0x8c, 0xff));
         assert_eq!(ink::RAISED, Color::Rgb(0x16, 0x3d, 0x68));
         assert_eq!(ink::PAGE, Color::Rgb(0x0b, 0x14, 0x22));
         assert_eq!(ink::PANEL, Color::Rgb(0x0d, 0x17, 0x26));

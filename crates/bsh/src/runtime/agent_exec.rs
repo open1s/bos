@@ -29,14 +29,12 @@
 //! records neither per session yet, so a session cannot yet carry its own
 //! model the way a desktop chat does.
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::StreamExt;
-use react::llm::{Content, StreamToken};
+use react::llm::Content;
 
 use super::contract::{
     ApprovalRequest, ApprovalTarget, BrowserElementView, BrowserView, CatalogueView, ExtensionView,
@@ -44,13 +42,13 @@ use super::contract::{
     MemoryReport, MessageRole, ProviderModels, ReviewReport, SessionConfig, SessionConfigChange,
     SettingEdit, SettingsReport, SettingsRowView, SettingsSectionView, SkillView, SubagentReport,
     SubagentRunView, TaskAttemptView, TaskBoardReport, TaskDetailReport, TaskRowView,
-    TaskSectionView, TurnUsage, WorkspaceChangeView, WorkspaceDiffView, WorkspaceEntryView,
-    WorkspaceReport,
+    TaskSectionView, WorkspaceChangeView, WorkspaceDiffView, WorkspaceEntryView, WorkspaceReport,
 };
 use super::executor::{
-    CompactContext, CompactionOutput, TurnContext, TurnError, TurnExecutor, TurnOutput,
-    TurnProgress, apply_config_change,
+    CompactContext, CompactionOutput, ProgressHandle, TurnContext, TurnError, TurnExecutor,
+    TurnOutput, TurnProgress, apply_config_change,
 };
+use super::turn_core::{TurnObserver, TurnSpec, TurnTerminal, run_turn};
 use crate::i18n::Lang;
 use crate::settings::Settings;
 use crate::settings::global::ModelRef;
@@ -105,9 +103,18 @@ pub(crate) struct AgentExecutor {
     /// plain `RwLock` because every read is short and none crosses an `await`.
     settings: std::sync::RwLock<Settings>,
     /// The shell's credential store; the only source of a provider key.
-    vault: Vault,
+    ///
+    /// Reloaded with the settings before each turn, so a key added or replaced
+    /// in the window is the key the next terminal turn uses.
+    vault: std::sync::RwLock<Vault>,
     /// The MCP servers this build connected at open, shared by every turn.
-    mcp: crate::mcp::McpPool,
+    ///
+    /// Replaced when the settings name a different roster, so a server added or
+    /// removed in the window is the roster the next terminal turn sees.
+    mcp: Arc<std::sync::RwLock<crate::mcp::McpPool>>,
+    /// Incremented for each background roster rebuild, so an older rebuild can
+    /// never install itself over a newer one.
+    mcp_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Live background-job roster, shared by every turn of this Host: a job a
     /// previous turn started stays readable and killable by the next one.
     jobs: Arc<agent::jobs::JobRegistry>,
@@ -124,6 +131,20 @@ pub(crate) struct AgentExecutor {
     workspace: String,
     /// Language for the messages a client renders.
     lang: Lang,
+    /// When each session's previous turn was prepared, for the time context.
+    prepared: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// Policy decisions this Host's turns recorded, newest kept to a bound.
+    policy_log: Arc<std::sync::Mutex<Vec<agent::policy::PolicyAuditEntry>>>,
+    /// The policy snapshot the last build compiled, for the audit page.
+    policy_audit: Arc<std::sync::Mutex<Option<crate::state::PolicyAuditView>>>,
+    /// Whether a turn re-reads the shell's settings from disk first.
+    ///
+    /// A real Host shares the window's configuration files, so an edit the
+    /// window writes reaches the next terminal turn without restarting the
+    /// Host. A test that assembles an executor from explicit parts keeps its
+    /// snapshot: re-reading the reader's home from a unit test would make the
+    /// test depend on the machine it runs on.
+    reload_settings: bool,
 }
 
 impl AgentExecutor {
@@ -180,7 +201,9 @@ impl AgentExecutor {
                 failed.join(", ")
             );
         }
-        Self::with_parts(settings, vault, workspace, lang, mcp)
+        let mut executor = Self::with_parts(settings, vault, workspace, lang, mcp);
+        executor.reload_settings = true;
+        executor
     }
 
     /// Assemble an executor from parts that are already loaded.
@@ -193,13 +216,18 @@ impl AgentExecutor {
     ) -> Self {
         Self {
             settings: std::sync::RwLock::new(settings),
-            vault,
-            mcp,
+            vault: std::sync::RwLock::new(vault),
+            mcp: Arc::new(std::sync::RwLock::new(mcp)),
+            mcp_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             jobs: Arc::new(agent::jobs::JobRegistry::new()),
             subagents: Arc::new(crate::subagent::SubagentRegistry::default()),
             browser: Arc::new(crate::browser::BrowserHandle::new()),
             workspace,
             lang,
+            prepared: std::sync::Mutex::new(std::collections::HashMap::new()),
+            policy_log: Arc::new(std::sync::Mutex::new(Vec::new())),
+            policy_audit: Arc::new(std::sync::Mutex::new(None)),
+            reload_settings: false,
         }
     }
 
@@ -229,6 +257,93 @@ impl AgentExecutor {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Re-read the configuration files the window edits.
+    ///
+    /// The Host's workspace record is its own identity: if a reload no longer
+    /// names it (the registry was reset), the old snapshot stays rather than
+    /// silently switching every session to a derived workspace. MCP connections
+    /// and the vault are opened when the Host starts; a change to those still
+    /// takes a restart, because reconnecting a child process mid-turn is not a
+    /// settings read.
+    fn reload_settings(&self) {
+        if !self.reload_settings {
+            return;
+        }
+        let Some(root) = self.workspace_dir() else {
+            return;
+        };
+        let mut fresh = Settings::load();
+        let workspace_path = crate::settings::workspace::WorkspaceSettings::path(&root);
+        if workspace_path.exists() {
+            let Ok(workspace) =
+                crate::settings::workspace::WorkspaceSettings::load(&workspace_path)
+            else {
+                // A half-written or unreadable workspace document is not a
+                // reason to run this turn under defaults; the previous good
+                // snapshot is safer.
+                return;
+            };
+            fresh.workspace = workspace;
+        }
+        if !fresh
+            .global
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.id == self.workspace)
+        {
+            return;
+        }
+        fresh.global.general.active_workspace = self.workspace.clone();
+        *self
+            .vault
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Vault::new(fresh.vault_path());
+        // A roster change is a tool change, not only a document change: a server
+        // added, removed or reconfigured in the window is reconnected in the
+        // background, and a stale rebuild can never overwrite a newer one.
+        if mcp_roster_signature(&self.settings()) != mcp_roster_signature(&fresh) {
+            let generation = self
+                .mcp_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            let settings = fresh.clone();
+            let choice = SessionChoice {
+                workspace: Some(self.workspace.clone()),
+                ..SessionChoice::default()
+            };
+            let mcp = Arc::clone(&self.mcp);
+            let generation_slot = Arc::clone(&self.mcp_generation);
+            std::thread::spawn(move || {
+                if let Ok((pool, failed)) = connect_on_own_runtime(&settings, &choice) {
+                    if generation_slot.load(std::sync::atomic::Ordering::SeqCst) == generation
+                        && let Ok(mut slot) = mcp.write()
+                    {
+                        *slot = pool;
+                    }
+                    if !failed.is_empty() {
+                        log::warn!(
+                            "mcp servers unavailable after reload: {}",
+                            failed.join(", ")
+                        );
+                    }
+                }
+            });
+        }
+        *self.settings_mut() = fresh;
+    }
+
+    fn vault(&self) -> std::sync::RwLockReadGuard<'_, Vault> {
+        self.vault
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn mcp(&self) -> std::sync::RwLockReadGuard<'_, crate::mcp::McpPool> {
+        self.mcp
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// The settings this Host will write next.
     fn settings_mut(&self) -> std::sync::RwLockWriteGuard<'_, Settings> {
         self.settings
@@ -247,9 +362,12 @@ impl AgentExecutor {
         &self,
         config: &SessionConfig,
         session_id: super::ids::SessionId,
+        goal: Option<crate::model::Goal>,
         review: Option<Arc<crate::review::store::ReviewRuntime>>,
     ) -> crate::caps::BuiltAgent {
+        self.reload_settings();
         let mut settings = self.settings().clone();
+        let mcp = self.mcp();
         if !config.permission.trim().is_empty() {
             settings.workspace.agent.permission = config.permission.clone();
         }
@@ -264,15 +382,15 @@ impl AgentExecutor {
         let session = session_id.to_string();
         crate::caps::build_agent_for_session_with_subagents_jobs_and_review(
             &settings,
-            &self.vault,
+            &self.vault(),
             &choice,
-            &self.mcp,
+            &mcp,
             &session,
             &session,
             Arc::clone(&self.subagents),
             Arc::clone(&self.jobs),
             Arc::clone(&self.browser),
-            None,
+            goal,
             review,
         )
     }
@@ -553,6 +671,8 @@ impl AgentExecutor {
                     title: header.title,
                     prompt: header.prompt,
                     status: header.status.as_str().to_string(),
+                    phase: subagent_phase(header.status.as_str(), header.steps, header.pending)
+                        .to_string(),
                     started_at_ms: header.started_at,
                     finished_at_ms: header.finished_at,
                     estimated_tokens: header.estimated_tokens,
@@ -890,9 +1010,15 @@ impl AgentExecutor {
     /// known ids instead of drawing an empty pane.
     fn settings_report(&self, section: Option<&str>) -> SettingsReport {
         let settings = self.settings();
-        let roster = mcp_roster(&settings, &self.mcp);
-        let sections =
-            settings_sections(&settings, &self.vault, &self.workspace, &roster, self.lang);
+        let mcp = self.mcp();
+        let roster = mcp_roster(&settings, &mcp);
+        let sections = settings_sections(
+            &settings,
+            &self.vault(),
+            &self.workspace,
+            &roster,
+            self.lang,
+        );
         let Some(wanted) = section.map(str::trim).filter(|name| !name.is_empty()) else {
             return SettingsReport {
                 sections,
@@ -929,6 +1055,25 @@ impl AgentExecutor {
 /// The section names are the board's own (`running`, `queued`, `scheduled`,
 /// `history`), and an empty section still travels, so a client can state "no
 /// running task" instead of drawing nothing.
+/// The phase a client draws for one delegated run.
+///
+/// The registry records three states; a reader supervising a delegation needs
+/// the finer distinction the row's own facts support. A running run that has
+/// recorded no transcript row is still planning, one with rows is working, and
+/// one with prompts queued behind it is waiting on its current turn to settle.
+/// A settled run keeps its terminal word; a status the Host cannot classify is
+/// `idle` rather than a guess.
+fn subagent_phase(status: &str, steps: usize, pending: usize) -> &'static str {
+    match status.trim() {
+        "failed" => "failed",
+        "done" => "completed",
+        "running" if pending > 0 => "waiting",
+        "running" if steps == 0 => "planning",
+        "running" => "working",
+        _ => "idle",
+    }
+}
+
 /// One host status row as the protocol's extension view.
 ///
 /// The fallbacks are the desktop row's: a package that declares no display
@@ -963,6 +1108,15 @@ fn extension_view(status: &crate::extension::host::ExtensionStatus) -> Extension
                 |capability| crate::runtime::contract::ExtensionCapabilityView {
                     capability: capability.capability.clone(),
                     allowed: capability.allowed,
+                    state: if capability.allowed {
+                        if status.applied {
+                            "granted".to_string()
+                        } else {
+                            "available".to_string()
+                        }
+                    } else {
+                        "denied".to_string()
+                    },
                     scope: capability.scope.clone(),
                     reason: capability.reason.clone(),
                     risk: capability.risk.clone(),
@@ -1370,6 +1524,21 @@ fn connect_on_own_runtime(
 /// trust gate released it, since that gate is exactly what makes the pool see
 /// it. Tools and the failure reason come from the live pool, so a client never
 /// claims a tool the turn cannot call.
+fn mcp_roster_signature(settings: &Settings) -> String {
+    let mut rows: Vec<String> = settings
+        .mcp_servers()
+        .iter()
+        .map(|server| format!("{server:?}"))
+        .collect();
+    for server in crate::mcp::extension_servers(settings) {
+        rows.push(format!(
+            "{}:{}:{:?}",
+            server.name, server.server, server.transport
+        ));
+    }
+    rows.join("|")
+}
+
 fn mcp_roster(settings: &Settings, pool: &crate::mcp::McpPool) -> Vec<McpServerView> {
     let mut rows: Vec<McpServerView> = settings
         .mcp_servers()
@@ -1761,6 +1930,18 @@ fn credential_state(
 
 #[async_trait]
 impl TurnExecutor for AgentExecutor {
+    fn policy_audit(&self) -> Option<crate::state::PolicyAuditView> {
+        self.policy_audit.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    fn mcp_namespaces(&self) -> Vec<String> {
+        self.mcp().names()
+    }
+
+    fn policy_log(&self) -> Option<Arc<std::sync::Mutex<Vec<agent::policy::PolicyAuditEntry>>>> {
+        Some(Arc::clone(&self.policy_log))
+    }
+
     fn settings(&self, section: Option<&str>) -> SettingsReport {
         self.settings_report(section)
     }
@@ -1952,7 +2133,7 @@ impl TurnExecutor for AgentExecutor {
                 .map(|entry| entry.id)
                 .collect(),
             skills,
-            mcp: mcp_roster(&settings, &self.mcp),
+            mcp: mcp_roster(&settings, &self.mcp()),
             // The folder `open` resolved for this Host, read back from the
             // workspace record its id names: an attached client lists the tree
             // the file tools may touch instead of guessing from its own cwd.
@@ -1995,6 +2176,33 @@ impl TurnExecutor for AgentExecutor {
         Ok(next)
     }
 
+    /// Write the permission into the workspace document the window also reads.
+    ///
+    /// The value is validated against the contract's vocabulary here, before
+    /// the document is touched, so a typo is refused with the modes that are
+    /// accepted and nothing is half-written.
+    fn set_permission(&self, mode: &str) -> Result<(), String> {
+        let mode = mode.trim();
+        if !crate::runtime::contract::PERMISSION_MODES.contains(&mode) {
+            return Err(format!(
+                "unknown permission '{mode}'; one of {}",
+                crate::runtime::contract::PERMISSION_MODES.join(", ")
+            ));
+        }
+        let root = self.workspace_dir().ok_or_else(|| {
+            "this Host names no workspace directory, so its settings have nowhere to land"
+                .to_string()
+        })?;
+        let mut next = self.settings().clone();
+        next.workspace.agent.permission = mode.to_string();
+        next.save_for_root(&root)
+            .map_err(|error| format!("settings write failed: {error}"))?;
+        // The swap is under the same lock a reader takes, so a turn that starts
+        // during the write sees one permission or the other, never a blend.
+        *self.settings_mut() = next;
+        Ok(())
+    }
+
     /// Fold this session's older history with the same summarizer a desktop
     /// `/compact` runs.
     ///
@@ -2004,7 +2212,7 @@ impl TurnExecutor for AgentExecutor {
     /// span a client showed: a checkpoint is written from those rows, never
     /// from an engine transcript the Host does not hold.
     async fn compact(&self, context: CompactContext) -> Result<CompactionOutput, TurnError> {
-        let built = self.build(&context.config, context.session_id, None);
+        let built = self.build(&context.config, context.session_id, None, None);
         if let Some(error) = &built.credential_error {
             return Err(TurnError::new(error.message(self.lang)));
         }
@@ -2014,6 +2222,9 @@ impl TurnExecutor for AgentExecutor {
             ));
         }
         let agent = built.agent;
+        // Compaction reads the same text-only bridge the window's own fold
+        // reads: tool results are display-only rows in this harness, so the
+        // summarizer is handed the conversation, not the tool traffic.
         {
             let mut session = agent.session();
             session.restore_messages(Vec::new());
@@ -2061,7 +2272,24 @@ impl TurnExecutor for AgentExecutor {
         // at settle. A turn that wrote nothing leaves no manifest behind.
         let review = self.start_review(context.session_id);
         let _seal = review.clone().map(SealOnDrop);
-        let built = self.build(&context.config, context.session_id, review);
+        let built = self.build(
+            &context.config,
+            context.session_id,
+            context.goal.clone(),
+            review,
+        );
+        {
+            let mut log = self.policy_log.lock().expect("policy log");
+            log.extend(built.policy.denials());
+            log.extend(built.policy.advisories());
+            let over = log.len().saturating_sub(256);
+            if over > 0 {
+                log.drain(0..over);
+            }
+        }
+        if let Ok(mut slot) = self.policy_audit.lock() {
+            *slot = Some(crate::state::policy_audit_view(&built.policy));
+        }
         // No turn opens without a credential: a locked vault names itself
         // instead of sending the request unauthenticated.
         if let Some(error) = &built.credential_error {
@@ -2077,16 +2305,28 @@ impl TurnExecutor for AgentExecutor {
         // finding it in the audit log afterwards.
         let permission = built.effective.permission.effective.clone();
         if !crate::caps::is_confined(&permission) {
+            let action = ApprovalTarget {
+                tool: "turn".to_string(),
+                action: "execute".to_string(),
+                resource: Some(built.effective.root.clone()),
+            };
+            // The facts the operator decides with, taken from the build that
+            // would run rather than paraphrased: the permission and root it
+            // resolved, the action class the target names, and the agent the
+            // request came from.
             let request = ApprovalRequest {
                 summary: format!(
                     "run an unconfined turn ({permission}) with {} tools",
                     built.agent.all_tools().len()
                 ),
-                action: ApprovalTarget {
-                    tool: "turn".to_string(),
-                    action: "execute".to_string(),
-                    resource: Some(built.effective.root.clone()),
-                },
+                capability: Some(format!("{}.{}", action.tool, action.action)),
+                scope: Some(format!(
+                    "workspace {} · permission {permission}",
+                    built.effective.root
+                )),
+                requesting_agent: Some(built.agent.config().name.clone()),
+                risk: "critical".to_string(),
+                action,
                 expires_in_secs: TURN_APPROVAL_SECS,
             };
             let outcome = context.approvals.request(request).await.map_err(|error| {
@@ -2105,6 +2345,20 @@ impl TurnExecutor for AgentExecutor {
         // images. A terminal chat is not replayed as a thinner conversation
         // than the one the window would resume.
         crate::runtime::transcript::seed_session(&built.agent, &context.transcript);
+        // The context-pressure trigger the window runs before a turn streams.
+        // Pricing uses the same shared helper; the loop folds the span before
+        // the request streams. A failure or a no-op runs the turn unchanged.
+        let auto_retain = crate::runtime::compaction::auto_retain(
+            built.effective.llm_system_prompt().chars().count(),
+            built.tools_schema_chars,
+            &context.transcript,
+            &[
+                crate::model::ChatMessage::user(context.text.clone()),
+                crate::model::ChatMessage::assistant(),
+            ],
+            built.effective.context_budget,
+            built.effective.max_tokens,
+        );
 
         // The reader's line goes through the same composition a desktop turn
         // uses, so an @reference and plan mode read the same in a terminal as
@@ -2115,8 +2369,7 @@ impl TurnExecutor for AgentExecutor {
         // send, not while the reader types. The transcript keeps the line the
         // reader wrote; only the request the model reads carries the skill's
         // instructions.
-        let (content, _invoked) =
-            crate::skill_invocation::expand(&built.agent, Content::Text(text));
+        let (content, invoked) = crate::skill_invocation::expand(&built.agent, Content::Text(text));
         // The turn's context is the desktop's, assembled by the one shared
         // implementation: runtime facts, the working plan, workspace
         // instructions, memory recall and extension prompts ride in front of
@@ -2129,130 +2382,179 @@ impl TurnExecutor for AgentExecutor {
             .filter(|message| message.role == MessageRole::User)
             .count()
             + 1;
-        let time = crate::context::TimeFacts {
-            turn,
-            elapsed: None,
-        };
         let session = context.session_id.to_string();
-        crate::runtime::context_prepare::prepare(
-            &built.agent,
-            &content,
-            &facts,
-            &time,
-            built.memory_state.clone(),
-            built.persona_complete,
-            &session,
-            context.history.len(),
-        )
-        .await;
-        let mut answer = String::new();
-        // Text that has arrived but not yet been reported as activity.
-        let mut delta = String::new();
-        // Calls the model asked for and whose result has not arrived yet.
-        // The engine answers each call in order, but a parallel batch can
-        // interleave names, so pairing is by name, not by position alone.
-        let mut pending: VecDeque<(u64, String)> = VecDeque::new();
-        let mut steps = 0u64;
-        // Provider-reported usage, summed over the turn's model calls: a turn
-        // that calls three tools is four requests, and the desktop's usage
-        // pill counts the turn, not the last request.
-        let mut usage: Option<TurnUsage> = None;
+        let prepared_at = crate::runtime::clock::now();
+        let elapsed = self
+            .prepared
+            .lock()
+            .expect("the prepared-time map")
+            .insert(session.clone(), prepared_at)
+            .map(|previous| prepared_at.saturating_sub(previous));
+        let time = crate::context::TimeFacts { turn, elapsed };
+        let transcript_len = context.transcript.len();
+        // The window classifies the reader's own words before the stream; the
+        // Host installs the same action verdict, with the same bounded model
+        // second opinion for an unclassified message.
+        let intent_text = content.as_text().unwrap_or_default().to_string();
+        let mut intent = if intent_text.trim_start().starts_with("<goal_round>") {
+            react::llm::ActionIntent::Action
+        } else {
+            crate::intent::classify(&intent_text)
+        };
+        if intent == react::llm::ActionIntent::Unknown
+            && intent_text.trim().chars().count() >= 12
+            && !intent_text.contains("<extension_command")
+            && let Some(classified) = built.agent.classify_intent_with_model(&intent_text).await
+        {
+            intent = classified;
+        }
+        let auxiliary_usage = built.agent.take_auxiliary_usage().map(|usage| {
+            (
+                u64::from(usage.prompt_tokens),
+                u64::from(usage.completion_tokens),
+                u64::from(usage.cached_tokens),
+            )
+        });
+        built.agent.set_capability_turn(format!("turn-{turn}"));
         // The working plan lives in the agent's own store, which the
         // `update_plan` tool writes through. Holding the same store here is
         // what lets a turn report the plan the moment the model replaces it,
         // so the Host journals the model's list and not a copy of a tool call.
         let plan = built.agent.plan();
-        let mut stream = built.agent.stream(content);
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(StreamToken::Text(text)) => {
-                    answer.push_str(&text);
-                    delta.push_str(&text);
-                    if delta.chars().count() >= DELTA_CHARS {
-                        context.progress.emit(TurnProgress::AssistantText {
-                            text: std::mem::take(&mut delta),
-                        });
-                    }
-                }
-                // The engine keeps reasoning state in its own turn-local
-                // session; the transcript does not persist or replay it.
-                Ok(StreamToken::ReasoningContent(_) | StreamToken::ReasoningState(_)) => {}
-                // Every model call of the turn reports its own usage block; the
-                // turn's figure is their sum, which is what the desktop's
-                // accumulator does with the same stream.
-                Ok(StreamToken::Usage(reported)) => {
-                    let bucket = usage.get_or_insert_with(TurnUsage::default);
-                    bucket.prompt_tokens += u64::from(reported.prompt_tokens);
-                    bucket.completion_tokens += u64::from(reported.completion_tokens);
-                    bucket.cached_tokens += u64::from(
-                        reported
-                            .prompt_tokens_details
-                            .as_ref()
-                            .and_then(|details| details.cached_tokens)
-                            .unwrap_or(0),
-                    );
-                }
-                // The desktop transcript shows each call and its result; the
-                // Host journals the pair so any client, not only the one
-                // watching this turn, can render them.
-                Ok(StreamToken::ToolCall { name, args, .. }) => {
-                    steps += 1;
-                    let summary = summarize_arguments(&args);
-                    let arguments =
-                        cap(&serde_json::to_string(&args).unwrap_or_default(), ARGS_CAP);
-                    pending.push_back((steps, name.clone()));
-                    context.progress.emit(TurnProgress::ToolCallStarted {
-                        step: steps,
-                        tool: name,
-                        summary,
-                        args: arguments,
-                    });
-                }
-                Ok(StreamToken::ToolResult { name, output, ms }) => {
-                    // A result without a matching call still belongs to a
-                    // step of this turn: the engine may report a call the
-                    // client never saw because the call itself was dropped.
-                    let step = pending
-                        .iter()
-                        .position(|(_, tool)| tool == &name)
-                        .map(|index| pending.remove(index).unwrap().0)
-                        .unwrap_or_else(|| {
-                            steps += 1;
-                            steps
-                        });
-                    // A plan replacement is reported before the call's own
-                    // result: the panel a client draws then already holds the
-                    // steps the model just wrote, even while the call's
-                    // verdict is still the last thing in the journal.
-                    let is_plan = name == crate::runtime::PLAN_TOOL;
-                    context.progress.emit(TurnProgress::ToolCallFinished {
-                        step,
-                        tool: name,
-                        ok: tool_succeeded(&output),
-                        output: cap(&output, OUTPUT_CAP),
-                        duration_ms: ms,
-                    });
-                    if is_plan {
-                        context.progress.emit(TurnProgress::PlanUpdated {
-                            items: plan.items(),
-                        });
-                    }
-                }
-                Ok(StreamToken::Done | StreamToken::Stopped) => break,
-                Err(error) => return Err(TurnError::new(error)),
-            }
+        let mut observer = HostObserver {
+            progress: context.progress,
+            plan,
+            delta: String::new(),
+        };
+        // The Host has no stop flag of its own: cancellation is dropping this
+        // future, which the shared loop already honours. The flag exists so the
+        // summarizer's signal has the shape it expects and never trips.
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let spec = TurnSpec {
+            facts: &facts,
+            time,
+            memory_state: built.memory_state.clone(),
+            persona_complete: built.persona_complete,
+            session: &session,
+            transcript_len,
+            auto_retain,
+            intent: Some(intent),
+            auxiliary_usage,
+            stop: Some(&stop),
+        };
+        let outcome = run_turn(&built.agent, content, spec, &mut observer).await;
+        // A stream failure does not erase what the model already wrote: the
+        // window keeps the partial answer and reasoning on the row, and the
+        // stored session does too.
+        if let TurnTerminal::Failed(message) = &outcome.terminal {
+            return Err(TurnError::new(message).with_partial(TurnOutput {
+                text: outcome.text,
+                reasoning: outcome.reasoning,
+                parts: outcome.parts,
+                skills: invoked.clone(),
+                injections: outcome.injections.clone(),
+                auto_compaction: outcome.auto_compaction.clone(),
+                ..TurnOutput::default()
+            }));
         }
         // The tail of an answer is usually shorter than one frame's worth; a
         // reader watching the turn still gets it before the commit.
-        if !delta.is_empty() {
-            context
-                .progress
-                .emit(TurnProgress::AssistantText { text: delta });
+        observer.flush();
+        if matches!(outcome.terminal, TurnTerminal::Completed)
+            && let Some(capture) = &built.memory_capture
+        {
+            let evidence = agent::memory::capture::TurnEvidence {
+                user_text: intent_text.clone(),
+                assistant_text: outcome.text.clone(),
+                session: Some(session.clone()),
+                turn: Some(format!("t{turn}")),
+                tool_evidence: Vec::new(),
+            };
+            capture.spawn(&tokio::runtime::Handle::current(), evidence);
         }
         Ok(TurnOutput {
-            text: answer,
-            usage: usage.filter(|usage| !usage.is_empty()),
+            text: outcome.text,
+            usage: outcome.usage,
+            reasoning: outcome.reasoning,
+            parts: outcome.parts,
+            first_output: outcome.first_output,
+            model: built.effective.model.clone(),
+            skills: invoked,
+            injections: outcome.injections,
+            auto_compaction: outcome.auto_compaction,
+            goal: built.goal.as_ref().and_then(|store| store.snapshot()),
+            goal_fence: built.goal.as_ref().and_then(|store| store.fence()),
+            verify_command: built.effective.verify_command.clone(),
+            verification_missing: built
+                .goal
+                .as_ref()
+                .map(|_| crate::i18n::tr(self.lang, "goal.verificationMissing")),
         })
+    }
+}
+
+/// The Host's view of a shared turn: progress facts and the plan row.
+///
+/// It renders the loop's facts in the Host's vocabulary and never decides
+/// anything: the plan is read from the agent's own store, and a failed result's
+/// verdict is the same envelope test the transcript uses.
+struct HostObserver {
+    /// Where tool and text activity is reported.
+    progress: ProgressHandle,
+    /// The agent's working-plan store, read when a plan call returns.
+    plan: agent::tools::plan::PlanStore,
+    /// Text that has arrived but not yet been reported as activity.
+    delta: String,
+}
+
+impl HostObserver {
+    /// Report the text buffered so far as one activity frame.
+    fn flush(&mut self) {
+        if !self.delta.is_empty() {
+            self.progress.emit(TurnProgress::AssistantText {
+                text: std::mem::take(&mut self.delta),
+            });
+        }
+    }
+}
+
+impl TurnObserver for HostObserver {
+    fn text(&mut self, text: &str) {
+        self.delta.push_str(text);
+        if self.delta.chars().count() >= DELTA_CHARS {
+            self.flush();
+        }
+    }
+
+    fn tool_call(&mut self, step: u64, name: &str, args: &serde_json::Value) {
+        // The desktop transcript shows each call and its result; the Host
+        // journals the pair so any client, not only the one watching this
+        // turn, can render them.
+        self.progress.emit(TurnProgress::ToolCallStarted {
+            step,
+            tool: name.to_string(),
+            summary: summarize_arguments(args),
+            args: cap(&serde_json::to_string(args).unwrap_or_default(), ARGS_CAP),
+        });
+    }
+
+    fn tool_result(&mut self, step: u64, name: &str, output: &str, duration_ms: u64) {
+        self.progress.emit(TurnProgress::ToolCallFinished {
+            step,
+            tool: name.to_string(),
+            ok: tool_succeeded(output),
+            output: cap(output, OUTPUT_CAP),
+            duration_ms,
+        });
+        // A plan replacement is reported before the call's own result: the
+        // panel a client draws then already holds the steps the model just
+        // wrote, even while the call's verdict is still the last thing in the
+        // journal.
+        if name == crate::runtime::PLAN_TOOL {
+            self.progress.emit(TurnProgress::PlanUpdated {
+                items: self.plan.items(),
+            });
+        }
     }
 }
 
@@ -2366,6 +2668,37 @@ mod tests {
         });
         settings.workspace.agent.permission = permission.to_string();
         settings
+    }
+
+    /// A permission change is a workspace write, because that is where the
+    /// window keeps the value; an unknown mode is refused before the document
+    /// is touched.
+    #[test]
+    fn a_permission_change_is_written_to_the_workspace_document() {
+        let mut settings = model_settings(crate::caps::WORKSPACE_WRITE);
+        settings.save_root = Some(scratch("permission-home"));
+        let executor = executor(settings);
+        assert_eq!(
+            executor.default_config().permission,
+            crate::caps::WORKSPACE_WRITE
+        );
+        executor
+            .set_permission(crate::caps::READ_ONLY)
+            .expect("the mode is accepted");
+        assert_eq!(
+            executor.default_config().permission,
+            crate::caps::READ_ONLY,
+            "the next session and the next window turn read the stored value"
+        );
+        let refusal = executor
+            .set_permission("yolo")
+            .expect_err("an unknown mode is refused");
+        assert!(refusal.contains("unknown permission"), "{refusal}");
+        assert_eq!(
+            executor.default_config().permission,
+            crate::caps::READ_ONLY,
+            "a refused write leaves the stored value alone"
+        );
     }
 
     /// A Host's runtime and the query a client reads are one store: the
@@ -2596,6 +2929,7 @@ mod tests {
             history: Vec::new(),
             transcript: Vec::new(),
             config,
+            goal: None,
             approvals: ApprovalHandle::detached(),
             progress: crate::runtime::executor::ProgressHandle::detached(),
         }
@@ -3121,7 +3455,7 @@ mod tests {
         // reader sees are the names in the model's tool list.
         let executor =
             AgentExecutor::with_parts(settings, Vault::disabled(), workspace, Lang::En, pool);
-        let built = executor.build(&SessionConfig::default(), SessionId::new(), None);
+        let built = executor.build(&SessionConfig::default(), SessionId::new(), None, None);
         let names = built
             .agent
             .registry()
@@ -3455,5 +3789,23 @@ mod tests {
         // The browser is not fetched by a read: opening the pane reports the
         // page the tools left and starts no request of its own.
         assert!(view.error.is_none(), "{:?}", view.error);
+    }
+
+    #[test]
+    fn a_subagent_row_reports_the_phase_its_facts_support() {
+        assert_eq!(subagent_phase("running", 0, 0), "planning");
+        assert_eq!(subagent_phase("running", 3, 0), "working");
+        assert_eq!(
+            subagent_phase("running", 0, 2),
+            "waiting",
+            "queued prompts are the fact waiting describes"
+        );
+        assert_eq!(subagent_phase("done", 4, 0), "completed");
+        assert_eq!(subagent_phase("failed", 1, 0), "failed");
+        assert_eq!(
+            subagent_phase("restored", 0, 0),
+            "idle",
+            "an unclassified registry word is idle, not a guess"
+        );
     }
 }

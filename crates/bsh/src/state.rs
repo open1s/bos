@@ -14,14 +14,16 @@ use agent::tools::{GoalSettle, GoalStore};
 
 use crate::i18n::Lang;
 use crate::model::{
-    ChatMessage, CompactCommand, CompactOutcome, CompactionReport, MessageMeta, MessageUsage,
-    PlanItem, PlanStatus, PlanStore, Role, Session, SkillInvocation, ToolEvent,
+    ChatMessage, CompactCommand, CompactOutcome, CompactionReport,
+    GoalProgress as StoredGoalProgress, MessageMeta, MessageUsage, PlanItem, PlanStatus, PlanStore,
+    Role, Session, SkillInvocation, ToolEvent,
 };
 use crate::review::domain::{Change, Decision, FileDiff, Review, ReviewSnapshot};
 use crate::review::store::{ReviewRuntime, ReviewStore};
 use crate::runner::{AgentEvent, Runner};
 use crate::runtime::clock::{now, now_ms};
 use crate::runtime::format::context_share;
+use crate::runtime::goal_evidence::{command_is_edit, is_edit_tool};
 use crate::settings::Settings;
 use crate::store::Store;
 
@@ -121,7 +123,7 @@ struct PlanWatch {
 
 /// What a goal's rounds have done since its last change.
 #[derive(Default, Clone, Copy)]
-struct GoalProgress {
+struct GoalProgressCache {
     /// A file changed at some point and no later check has covered it.
     changed: bool,
     /// A check ran after the latest change.
@@ -245,229 +247,6 @@ fn plan_step_match(text: &str, evidence: &TurnEvidence) -> u8 {
     // and a step can span turns. A broad step needs its check.
     let _ = broad;
     0
-}
-
-/// A tool that changes a workspace file.
-fn is_edit_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "write_file" | "edit_file" | "patch" | "apply_patch" | "sed"
-    )
-}
-
-/// The command a bash call ran, lowered, or empty when its arguments do not
-/// parse.
-fn command_of(args: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(args)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("command")
-                .and_then(|cmd| cmd.as_str())
-                .map(str::to_lowercase)
-        })
-        .unwrap_or_default()
-}
-
-/// Whether a bash call's command is the project's own check.
-///
-/// The match is by RUNNER, not by one fixed sentence: `cargo nextest`, a
-/// workspace script, `npm run lint`, `just check` are all checks. A project
-/// whose command is none of them names it in `verify_command`, which matches
-/// exactly.
-fn command_is_check(args: &str, custom: Option<&str>) -> bool {
-    let command = command_of(args);
-    if command.is_empty() {
-        return false;
-    }
-    if let Some(custom) = custom.map(str::trim).filter(|custom| !custom.is_empty())
-        && command.contains(&custom.to_lowercase())
-    {
-        return true;
-    }
-    let verb = |word: &str| {
-        command
-            .split_whitespace()
-            .any(|token| token == word || token.starts_with(&format!("{word}:")))
-    };
-    let runners = [
-        "cargo",
-        "npm",
-        "pnpm",
-        "yarn",
-        "bun",
-        "deno",
-        "go",
-        "pytest",
-        "python",
-        "uv",
-        "make",
-        "just",
-        "task",
-        "mvn",
-        "gradle",
-        "./gradlew",
-        "dotnet",
-        "swift",
-        "xcodebuild",
-        "ctest",
-        "meson",
-        "bazel",
-        "hatch",
-        "tox",
-        "nox",
-        "phpunit",
-        "rspec",
-        "mix",
-    ];
-    let starts_with_runner = runners
-        .iter()
-        .any(|runner| command.trim_start().starts_with(runner));
-    let check_word = verb("test")
-        || verb("tests")
-        || verb("check")
-        || verb("lint")
-        || verb("clippy")
-        || verb("verify")
-        || verb("nextest")
-        || verb("pytest");
-    if starts_with_runner && check_word {
-        return true;
-    }
-    // A project script: `./scripts/check.sh`, `bash tools/verify`, `make` with
-    // no word still runs the project's default target and counts.
-    let first = command.split_whitespace().next().unwrap_or_default();
-    let script = first.contains("test")
-        || first.contains("check")
-        || first.contains("verify")
-        || first.contains("lint");
-    let bare_runner = matches!(command.trim(), "make" | "just" | "ctest" | "pytest");
-    script || bare_runner
-}
-
-/// Whether a bash call's command writes a workspace file.
-///
-/// The prompt forbids this path, but a round that used it still CHANGED the
-/// workspace; counting it as "no change" would block an honest round.
-fn command_is_edit(args: &str) -> bool {
-    let command = command_of(args);
-    if command.is_empty() {
-        return false;
-    }
-    let explicit = [
-        "sed -i",
-        "perl -i",
-        "tee ",
-        "cat >",
-        "<<",
-        "git apply",
-        "git checkout --",
-        "git restore",
-        "git reset --hard",
-        "patch ",
-        "mv ",
-        "cp ",
-        "rm ",
-        "touch ",
-        "mkdir ",
-        "truncate ",
-        "ln ",
-        "install ",
-        "cargo fmt",
-        "rustfmt",
-        "gofmt -w",
-        "prettier --write",
-        "prettier -w",
-        "eslint --fix",
-        "black ",
-        "isort ",
-        "clang-format -i",
-        "dprint fmt",
-        "ruff format",
-        "deno fmt",
-    ];
-    if explicit.iter().any(|mark| command.contains(mark)) {
-        return true;
-    }
-    // A language one-liner writes without any shell marker; name the calls
-    // that write, not the whole interpreter (an import-heavy reader must not
-    // count).
-    let python_writes = [
-        "write_text",
-        "write_bytes",
-        "os.remove",
-        "os.rename",
-        "os.replace",
-        "shutil.",
-        "subprocess",
-        "os.system",
-        "json.dump",
-        "toml.dump",
-        "yaml.dump",
-    ]
-    .iter()
-    .any(|write| command.contains(write));
-    // `open(...)` alone can read; a write mode literal in the same one-liner is
-    // what makes it an edit.
-    let python_open_write = command.contains("open(")
-        && ["'w'", "\"w\"", "'a'", "\"a\"", "'x'", "\"x\"", "'+'"]
-            .iter()
-            .any(|mode| command.contains(mode));
-    if command.contains("python") && (python_writes || python_open_write) {
-        return true;
-    }
-    if (command.contains("node") || command.contains("bun") || command.contains("deno"))
-        && [
-            "writefile",
-            "writefilesync",
-            "appendfile",
-            "unlink",
-            "rename",
-            "mkdir",
-            "rmdir",
-            "copyfile",
-            "shelljs",
-        ]
-        .iter()
-        .any(|write| command.contains(write))
-    {
-        return true;
-    }
-    redirect_writes_workspace(&command)
-}
-
-/// Whether a shell redirect names a workspace file rather than a log, a
-/// temporary file or the null device. `cargo test > /tmp/log` is the check, not
-/// an edit; `cargo test > out.txt` wrote a file.
-fn redirect_writes_workspace(command: &str) -> bool {
-    let tokens: Vec<&str> = command.split_whitespace().collect();
-    for (index, token) in tokens.iter().enumerate() {
-        if !matches!(
-            *token,
-            ">" | ">>" | "1>" | "1>>" | "2>" | "2>>" | "&>" | "&>>"
-        ) {
-            continue;
-        }
-        let Some(target) = tokens.get(index + 1) else {
-            continue;
-        };
-        let target = target.trim_matches('"').trim_matches('\'');
-        if target.starts_with("/dev/")
-            || target.starts_with("/tmp/")
-            || target.starts_with("$TMPDIR")
-            || target.eq_ignore_ascii_case("nul")
-            || matches!(
-                std::path::Path::new(target)
-                    .extension()
-                    .and_then(|ext| ext.to_str()),
-                Some("log" | "jsonl" | "out" | "err" | "tmp")
-            )
-        {
-            continue;
-        }
-        return true;
-    }
-    false
 }
 
 fn settle_ms(message: &mut ChatMessage, at: u64) {
@@ -758,6 +537,22 @@ pub(crate) struct Steering {
 }
 
 /// The last policy audit the shell drew, kept outside the policy's own locks.
+/// Snapshot one live policy for the audit page and the Host's own reads.
+pub(crate) fn policy_audit_view(policy: &agent::policy::PolicySet) -> PolicyAuditView {
+    PolicyAuditView {
+        denials: policy.denials(),
+        allows: policy.allows(),
+        denials_total: policy.denials_total(),
+        evaluator: policy.evaluator().to_string(),
+        permission: policy.data().permission.clone(),
+        preset: policy.data().preset.clone(),
+        presets_disabled: policy.data().presets_disabled,
+        error: policy.error().map(ToString::to_string),
+        advisories: policy.advisories(),
+        advisories_total: policy.advisories_total(),
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct PolicyAuditView {
     /// The bounded denial ring, oldest first.
@@ -959,6 +754,54 @@ pub(crate) struct PreparedSession {
     pub(crate) log_from: std::path::PathBuf,
 }
 
+/// The last-write stamp of the two documents that make the configuration.
+///
+/// A settings edit made by the terminal is a file write; the window notices it
+/// without parsing the documents on every frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct SettingsStamp {
+    global: Option<(u64, u64)>,
+    workspace: Option<(u64, u64)>,
+}
+
+fn file_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as u64;
+    Some((modified, meta.len()))
+}
+
+fn mcp_roster_snapshot(settings: &Settings) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = settings
+        .mcp_servers()
+        .iter()
+        .map(|server| (server.name.clone(), format!("{:?}", server.transport)))
+        .collect();
+    for server in crate::mcp::extension_servers(settings) {
+        rows.push((server.name, server.server));
+    }
+    rows.sort();
+    rows
+}
+
+/// The stamp of the documents a Settings would be read from now.
+fn current_settings_stamp(settings: &Settings) -> SettingsStamp {
+    let global = file_stamp(&crate::settings::settings_path());
+    let workspace = settings
+        .active_workspace()
+        .map(|workspace| {
+            file_stamp(&crate::settings::workspace::WorkspaceSettings::path(
+                std::path::Path::new(&workspace.root),
+            ))
+        })
+        .unwrap_or(None);
+    SettingsStamp { global, workspace }
+}
+
 pub(crate) struct AppState {
     /// Persisted sessions.
     pub(crate) store: Store,
@@ -967,6 +810,16 @@ pub(crate) struct AppState {
     /// A switch changed a persisted preference; write it on the next tick
     /// instead of inside the click.
     settings_dirty: bool,
+    /// Whether a turn/open re-reads the settings files the terminal also edits.
+    ///
+    /// The real window shares its configuration with a running Host; a test
+    /// assembled over an explicit store keeps its in-memory defaults, because
+    /// re-reading the developer's home would make the assertion machine-specific.
+    reload_settings: bool,
+    /// The settings files' last-write stamps when `settings` was last read.
+    settings_stamp: SettingsStamp,
+    /// The vault file's last-write stamp when `vault` was last read.
+    vault_stamp: Option<(u64, u64)>,
     /// Interface language.
     pub(crate) lang: Lang,
     /// The selected session.
@@ -978,9 +831,14 @@ pub(crate) struct AppState {
     /// Sessions whose current turn is a goal round (set by the round opener,
     /// cleared by a manual turn), for the no-progress gate.
     goal_rounds: std::collections::HashSet<String>,
+    /// The cross-process turn lock held by each live local turn.
+    ///
+    /// The Host writes the same lock file, so a chat cannot run in both
+    /// interfaces at once. Dropping the guard releases the OS lock.
+    turn_guards: HashMap<String, hostkit::coord::FileLock>,
     /// What the goal's rounds have done since its last change: a change must be
     /// followed by a check, in this round or a later one, before completion.
-    goal_progress: HashMap<String, GoalProgress>,
+    goal_progress: HashMap<String, GoalProgressCache>,
     /// The in-progress plan step and whether any check has run since it became
     /// current. A check in an earlier turn still covers the step it was run for.
     plan_watch: HashMap<String, PlanWatch>,
@@ -1350,16 +1208,7 @@ pub(crate) fn request_start(session: &Session) -> usize {
 /// keeps a streaming reply BELOW the marker it follows, and puts an idle
 /// compaction at the end where the command was issued.
 fn checkpoint_slot(session: &Session) -> usize {
-    session
-        .messages
-        .iter()
-        .rposition(|message| {
-            !message.text.is_empty()
-                || !message.reasoning.is_empty()
-                || !message.tools.is_empty()
-                || !message.images.is_empty()
-        })
-        .map_or(0, |index| index + 1)
+    crate::runtime::transcript::checkpoint_slot(session)
 }
 
 impl AppState {
@@ -1372,7 +1221,9 @@ impl AppState {
         // cannot reach. Attaching it to the workspace in use is the only thing
         // that can happen to it.
         store.rehome_orphans(&settings.global.general.active_workspace);
-        Self::assemble(store, settings)
+        let mut state = Self::assemble(store, settings);
+        state.reload_settings = true;
+        state
     }
 
     /// Build the state over an explicit store and the shipped defaults.
@@ -1399,6 +1250,9 @@ impl AppState {
             store,
             settings,
             settings_dirty: false,
+            reload_settings: false,
+            settings_stamp: SettingsStamp::default(),
+            vault_stamp: None,
             lang,
             sort: crate::store::SessionSort::default(),
 
@@ -1406,6 +1260,7 @@ impl AppState {
             collapsed: BTreeSet::new(),
             streams: HashMap::new(),
             goal_rounds: std::collections::HashSet::new(),
+            turn_guards: HashMap::new(),
             goal_progress: HashMap::new(),
             plan_watch: HashMap::new(),
             inflight_tails: HashMap::new(),
@@ -1575,6 +1430,8 @@ impl AppState {
         // without a reader action: .tpl files the reader copies. They are
         // written only when missing, so an edit is never overwritten.
         state.ensure_workspace_templates();
+        state.settings_stamp = current_settings_stamp(&state.settings);
+        state.vault_stamp = file_stamp(&state.settings.vault_path());
         state
     }
 
@@ -1583,7 +1440,11 @@ impl AppState {
         let valid = self
             .active_id
             .as_ref()
-            .map(|id| self.store.session(id).is_some())
+            .map(|id| {
+                crate::session_access::SessionRead::new(&self.store)
+                    .session(id)
+                    .is_some()
+            })
             .unwrap_or(false);
         if !valid {
             self.active_id = self
@@ -1608,7 +1469,7 @@ impl AppState {
         }
         self.active_id
             .as_ref()
-            .and_then(|id| self.store.session(id))
+            .and_then(|id| crate::session_access::SessionRead::new(&self.store).session(id))
     }
 
     /// What one session contributes to model resolution.
@@ -1713,6 +1574,66 @@ impl AppState {
     }
 
     /// Create a chat in the active workspace and select it.
+    /// Re-read chats another writer created or changed since the last tick.
+    ///
+    /// The Host shares this session store, so a chat the terminal created or
+    /// moved is a document here. A turn this window is running owns its row
+    /// until it settles; every other changed chat is reloaded so the sidebar
+    /// and the open transcript follow the other interface without a relaunch.
+    pub(crate) fn refresh_sessions_from_disk(&mut self) -> bool {
+        let (added, changed, missing) = self.store.refresh_sessions();
+        let mut touched = !added.is_empty();
+        for id in changed {
+            if self.streams.contains_key(&id) {
+                continue;
+            }
+            self.store.reload_session(&id);
+            self.plans.remove(&id);
+            self.goals.remove(&id);
+            touched = true;
+        }
+        if !missing.is_empty() {
+            // A document another writer trashed or purged is gone from every
+            // session directory. The bin is what tells the reader it can come
+            // back; the store row goes either way so the sidebar cannot offer a
+            // chat that no longer exists.
+            let binned: std::collections::HashSet<String> =
+                crate::trash::entries(&self.settings.trash_dir())
+                    .into_iter()
+                    .filter_map(|entry| {
+                        entry
+                            .envelope
+                            .payload
+                            .get("id")
+                            .and_then(|id| id.as_str())
+                            .map(str::to_string)
+                    })
+                    .collect();
+            for id in missing {
+                if self.streams.contains_key(&id) {
+                    continue;
+                }
+                let was_active = self.active_id.as_deref() == Some(id.as_str());
+                self.store.remove(&id);
+                self.plans.remove(&id);
+                self.goals.remove(&id);
+                if binned.contains(&id) || !was_active {
+                    touched = true;
+                }
+                if was_active {
+                    self.active_id = None;
+                    self.restore_session();
+                    touched = true;
+                }
+            }
+        }
+        if touched {
+            *self.breakdown_cache.borrow_mut() = BreakdownCache::default();
+            self.store.sort();
+        }
+        touched
+    }
+
     pub(crate) fn new_session(&mut self) -> Option<String> {
         self.settings.ensure_workspace();
         // A session is tagged with the workspace's stable id, which is the key
@@ -1728,7 +1649,7 @@ impl AppState {
             crate::i18n::tr(self.lang, "row.newChat").as_str(),
         );
         let id = session.id.clone();
-        let _ = self.store.save(&session);
+        let _ = crate::session_access::SessionRead::new(&self.store).save(&session);
         self.store.insert(session);
         self.active_id = Some(id.clone());
         self.subagent = None;
@@ -1866,7 +1787,10 @@ impl AppState {
             self.tab = Tab::Chat;
             return;
         }
-        if self.store.session(id).is_some() {
+        if crate::session_access::SessionRead::new(&self.store)
+            .session(id)
+            .is_some()
+        {
             self.store.rehydrate(id);
             self.active_id = Some(id.to_string());
             self.subagent = None;
@@ -1878,7 +1802,9 @@ impl AppState {
             // the restore filter name the same project the transcript is running
             // in. A turn resolves the session's own workspace regardless - this
             // is what keeps the VIEW from pointing at another one.
-            if let Some(workspace) = self.store.session(id).map(|s| s.workspace.clone())
+            if let Some(workspace) = crate::session_access::SessionRead::new(&self.store)
+                .session(id)
+                .map(|s| s.workspace.clone())
                 && !workspace.is_empty()
                 && self.settings.global.general.active_workspace != workspace
                 && self
@@ -2177,7 +2103,7 @@ impl AppState {
     /// The in-memory removal is deliberately NOT done here: a failed park must
     /// leave the session intact.
     pub(crate) fn prepare_delete_session(&mut self, id: &str) -> Option<PreparedSession> {
-        self.store.session(id)?;
+        crate::session_access::SessionRead::new(&self.store).session(id)?;
         if self.streams.contains_key(id) {
             self.stop(id);
         } else {
@@ -2190,7 +2116,9 @@ impl AppState {
         if self.streams.is_empty() {
             self.turn_started = None;
         }
-        let session = self.store.session(id)?.clone();
+        let session = crate::session_access::SessionRead::new(&self.store)
+            .session(id)?
+            .clone();
         let workspace_name = self
             .settings
             .global
@@ -2270,7 +2198,10 @@ impl AppState {
                     session.workspace = self.settings.global.general.active_workspace.clone();
                 }
                 let restored = session.id.clone();
-                if self.store.save(&session).is_err() {
+                if crate::session_access::SessionRead::new(&self.store)
+                    .save(&session)
+                    .is_err()
+                {
                     return false;
                 }
                 self.store.insert(session);
@@ -2394,7 +2325,7 @@ impl AppState {
     /// branch it would tie the control to a measurement rather than to the state
     /// of the conversation.
     pub(crate) fn can_branch_at(&self, id: &str, index: usize) -> bool {
-        let Some(session) = self.store.session(id) else {
+        let Some(session) = crate::session_access::SessionRead::new(&self.store).session(id) else {
             return false;
         };
         if self.is_streaming(id) {
@@ -2418,7 +2349,9 @@ impl AppState {
         if !self.can_branch_at(id, index) {
             return None;
         }
-        let mut forked = self.store.session(id)?.clone();
+        let mut forked = crate::session_access::SessionRead::new(&self.store)
+            .session(id)?
+            .clone();
         let branch_len = index + 1;
         forked.id = uuid::Uuid::new_v4().to_string();
         forked.title = self.branch_title(&forked.title, &forked.workspace);
@@ -2441,7 +2374,7 @@ impl AppState {
         // The log is copied first so the rows ABOVE the loaded window survive;
         // the save then rewrites it down to the branch point.
         self.store.copy_history(id, &forked_id);
-        let _ = self.store.save(&forked);
+        let _ = crate::session_access::SessionRead::new(&self.store).save(&forked);
         self.store.insert(forked);
         self.store.sort();
         Some(forked_id)
@@ -2467,7 +2400,7 @@ impl AppState {
             _ => title,
         };
         let mut highest = 1u32;
-        for other in &self.store.sessions {
+        for other in crate::session_access::SessionRead::new(&self.store).list() {
             if other.workspace != workspace {
                 continue;
             }
@@ -2495,7 +2428,9 @@ impl AppState {
     /// own file), laid out as a sibling: pin and archive do not follow it,
     /// because those are decisions about the original.
     pub(crate) fn fork_session(&mut self, id: &str) -> Option<String> {
-        let mut forked = self.store.session(id)?.clone();
+        let mut forked = crate::session_access::SessionRead::new(&self.store)
+            .session(id)?
+            .clone();
         forked.id = uuid::Uuid::new_v4().to_string();
         forked.created_at = now();
         forked.updated_at = forked.created_at;
@@ -2504,7 +2439,7 @@ impl AppState {
         let forked_id = forked.id.clone();
         // The copy carries the whole log, not just the window in memory.
         self.store.copy_history(id, &forked_id);
-        let _ = self.store.save(&forked);
+        let _ = crate::session_access::SessionRead::new(&self.store).save(&forked);
         self.store.insert(forked);
         self.store.sort();
         Some(forked_id)
@@ -2520,7 +2455,9 @@ impl AppState {
 
     /// A session's title, for the rename field to start from.
     pub(crate) fn session_title(&self, id: &str) -> Option<String> {
-        self.store.session(id).map(|session| session.title.clone())
+        crate::session_access::SessionRead::new(&self.store)
+            .session(id)
+            .map(|session| session.title.clone())
     }
     /// Fold or unfold a workspace's session list.
     pub(crate) fn toggle_collapse(&mut self, workspace: &str) {
@@ -2694,8 +2631,8 @@ impl AppState {
         // A sender dropped by a failed task is a turn that ended without its
         // terminal event. The journal already holds the tail, but this is the
         // one moment it can still be folded into the log.
-        if let Some(session) = self.store.session(id) {
-            let _ = self.store.save(session);
+        if let Some(session) = crate::session_access::SessionRead::new(&self.store).session(id) {
+            let _ = crate::session_access::SessionRead::new(&self.store).save(session);
         }
         true
     }
@@ -2704,7 +2641,7 @@ impl AppState {
         self.runner.stop(id);
         // A halted turn is still a turn the reader saw: say so in the log, with
         // what it had produced, so a halted request is not a dangling body.
-        if let Some(session) = self.store.session(id)
+        if let Some(session) = crate::session_access::SessionRead::new(&self.store).session(id)
             && let Some(message) = session.messages.last()
         {
             log::info!(
@@ -2726,6 +2663,7 @@ impl AppState {
         self.finish_review(id);
         self.inflight_tails.remove(id);
         self.journaled_at.remove(id);
+        self.turn_guards.remove(id);
         let stopped = now_ms();
         if let Some(session) = self.store.session_mut(id) {
             if let Some(message) = session.messages.last_mut() {
@@ -2744,8 +2682,8 @@ impl AppState {
             }
             session.updated_at = now();
         }
-        if let Some(session) = self.store.session(id) {
-            let _ = self.store.save(session);
+        if let Some(session) = crate::session_access::SessionRead::new(&self.store).session(id) {
+            let _ = crate::session_access::SessionRead::new(&self.store).save(session);
         }
     }
 
@@ -2761,7 +2699,11 @@ impl AppState {
         for id in running {
             self.stop(&id);
         }
-        let ids: Vec<String> = self.store.sessions.iter().map(|s| s.id.clone()).collect();
+        let ids: Vec<String> = crate::session_access::SessionRead::new(&self.store)
+            .list()
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
         let saved = ids.len();
         for id in ids {
             self.save_session(&id);
@@ -2870,7 +2812,7 @@ impl AppState {
         let parent = self
             .active_id
             .as_deref()
-            .and_then(|id| self.store.session(id));
+            .and_then(|id| crate::session_access::SessionRead::new(&self.store).session(id));
         let workspace = parent
             .map(|session| session.workspace.clone())
             .unwrap_or_default();
@@ -2900,7 +2842,7 @@ impl AppState {
         let parent_title = self
             .active_id
             .as_deref()
-            .and_then(|id| self.store.session(id))
+            .and_then(|id| crate::session_access::SessionRead::new(&self.store).session(id))
             .map(|session| session.title.clone())
             .unwrap_or_default();
         self.subagent = Some(SubagentView {
@@ -2984,8 +2926,12 @@ impl AppState {
     }
 
     fn save_subagent(&mut self, run: &crate::subagent::SubagentRun) {
-        let parent = self.store.session(&run.session).cloned();
-        let existing = self.store.session(&run.id).cloned();
+        let parent = crate::session_access::SessionRead::new(&self.store)
+            .session(&run.session)
+            .cloned();
+        let existing = crate::session_access::SessionRead::new(&self.store)
+            .session(&run.id)
+            .cloned();
         let workspace = parent
             .as_ref()
             .map(|session| session.workspace.clone())
@@ -3005,8 +2951,11 @@ impl AppState {
         session.messages = run.chat_messages();
         session.subagent = Some(run.meta());
         session.loaded = true;
-        let _ = self.store.save(&session);
-        if self.store.session(&run.id).is_some() {
+        let _ = crate::session_access::SessionRead::new(&self.store).save(&session);
+        if crate::session_access::SessionRead::new(&self.store)
+            .session(&run.id)
+            .is_some()
+        {
             if let Some(slot) = self.store.session_mut(&run.id) {
                 *slot = session;
             }
@@ -3111,6 +3060,23 @@ impl AppState {
         prompt: &str,
         images: &[String],
     ) -> Option<(Vec<ChatMessage>, usize)> {
+        // A terminal settings write is a file write; the next window turn uses
+        // the same configuration the Host just resolved.
+        self.refresh_settings_from_disk();
+        // The Host writes this same lock file. A chat already running a turn in
+        // the terminal is left alone: one transcript cannot have two writers.
+        // A second turn in the same window reuses the lock the first one holds;
+        // the composer and queue already refuse that path, and a test that
+        // folds two turns' events does not need a second OS lock.
+        let turn_guard = if self.turn_guards.contains_key(session_id) {
+            None
+        } else {
+            let Some(guard) = self.store.try_turn_lock(session_id) else {
+                self.notice("this chat is running a turn in the other interface");
+                return None;
+            };
+            Some(guard)
+        };
         // The ceiling belongs to the session the turn is FOR, not to whichever
         // chat happens to be on screen: the queue and the scheduler open turns
         // in other sessions.
@@ -3124,7 +3090,7 @@ impl AppState {
         // stay in the transcript but leave the context, behind a one-line note
         // that says how many there were.
         let transcript = {
-            let session = self.store.session(&id)?;
+            let session = crate::session_access::SessionRead::new(&self.store).session(&id)?;
             self.request_transcript(session)
         };
         {
@@ -3159,6 +3125,9 @@ impl AppState {
         self.turn_seen.insert(id.clone(), std::time::Instant::now());
         self.turn_started = Some(std::time::Instant::now());
         self.checkpoint_turn(&id, true);
+        if let Some(turn_guard) = turn_guard {
+            self.turn_guards.insert(id, turn_guard);
+        }
         Some((transcript, budget))
     }
 
@@ -3180,10 +3149,20 @@ impl AppState {
         if self.is_streaming(session_id) {
             return None;
         }
+        let turn_guard = if self.turn_guards.contains_key(session_id) {
+            None
+        } else {
+            let Some(guard) = self.store.try_turn_lock(session_id) else {
+                self.notice("this chat is running a turn in the other interface");
+                return None;
+            };
+            Some(guard)
+        };
         let budget = self.effective_in(session_id).context_budget;
         let opened = now_ms();
         let transcript = {
-            let session = self.store.session(session_id)?;
+            let session =
+                crate::session_access::SessionRead::new(&self.store).session(session_id)?;
             if !session.goal.as_ref()?.can_advance() {
                 return None;
             }
@@ -3204,7 +3183,9 @@ impl AppState {
         // The round's advance is a document fact, so only the document is
         // written here: writing the placeholder into the log too would make
         // the turn's terminal save rewrite the whole log to update one row.
-        if let Some(session) = self.store.session(session_id) {
+        if let Some(session) =
+            crate::session_access::SessionRead::new(&self.store).session(session_id)
+        {
             let _ = self.store.save_document(session);
         }
         self.inflight_tails.insert(session_id.to_string(), tail);
@@ -3214,6 +3195,9 @@ impl AppState {
             .insert(session_id.to_string(), std::time::Instant::now());
         self.turn_started = Some(std::time::Instant::now());
         self.checkpoint_turn(session_id, true);
+        if let Some(turn_guard) = turn_guard {
+            self.turn_guards.insert(session_id.to_string(), turn_guard);
+        }
         Some((transcript, budget))
     }
 
@@ -3230,7 +3214,9 @@ impl AppState {
     /// explicit clear stays a clear.
     pub(crate) fn attach_plan(&mut self, id: &str, store: PlanStore) {
         if store.items().is_empty()
-            && let Some(saved) = self.store.session(id).map(|session| session.plan.clone())
+            && let Some(saved) = crate::session_access::SessionRead::new(&self.store)
+                .session(id)
+                .map(|session| session.plan.clone())
             && !saved.is_empty()
         {
             store.replace(saved);
@@ -3259,7 +3245,7 @@ impl AppState {
             return None;
         }
         let id = self.active_id.as_deref()?;
-        let session = self.store.session(id)?;
+        let session = crate::session_access::SessionRead::new(&self.store).session(id)?;
         let stopped = session.messages.last().is_some_and(|message| {
             message.role == Role::Assistant
                 && message.meta.as_ref().is_some_and(|meta| meta.cancelled)
@@ -3640,7 +3626,21 @@ impl AppState {
         // followed by a check - in this round or a later one; otherwise the
         // goal blocks with the missing evidence named.
         self.record_goal_progress(id);
-        let progress = self.goal_progress.get(id).copied().unwrap_or_default();
+        let fence = store.fence()?;
+        // A fresh process has no in-memory cache; the durable record, keyed by
+        // the round's fence, is the same answer the earlier rounds wrote.
+        let progress = self.goal_progress.get(id).copied().unwrap_or_else(|| {
+            self.store
+                .goal_progress(id)
+                .filter(|progress| {
+                    progress.goal_id == fence.id && progress.revision == fence.revision
+                })
+                .map(|progress| GoalProgressCache {
+                    changed: progress.changed,
+                    verified: progress.verified,
+                })
+                .unwrap_or_default()
+        });
         let settle = match settle {
             GoalSettle::Complete if !(progress.changed && progress.verified) => {
                 GoalSettle::Blocked {
@@ -3655,7 +3655,6 @@ impl AppState {
         // bumps the durable revision (or replaces the identity), so a late
         // completion or blocker is discarded here instead of mutating a goal
         // the operator has since changed. None means "not applied".
-        let fence = store.fence()?;
         let changed = {
             let session = self.store.session_mut(id)?;
             let goal = session.goal.as_mut()?;
@@ -3675,6 +3674,7 @@ impl AppState {
         if changed {
             self.save_session(id);
             self.goal_progress.remove(id);
+            self.store.clear_goal_progress(id);
         }
         Some(settle)
     }
@@ -3688,6 +3688,7 @@ impl AppState {
     /// applied to the replacement.
     pub(crate) fn clear_goal(&mut self, id: &str) -> bool {
         self.goal_progress.remove(id);
+        self.store.clear_goal_progress(id);
         let Some(session) = self.store.session_mut(id) else {
             return false;
         };
@@ -3784,14 +3785,16 @@ impl AppState {
     /// answers - the priced, pairing-aware selection - so the gate cannot
     /// promise a compaction the selection then refuses.
     pub(crate) fn has_compactable_history(&self, id: &str) -> bool {
-        self.store.session(id).is_some_and(|session| {
-            // The SAME window the summarizer will be handed: a replayed
-            // checkpoint plus the rows after the boundary. Asking the whole
-            // on-screen transcript would promise a fold that the selection
-            // then refuses once every foldable row has already left context.
-            let window = self.request_transcript(session);
-            crate::caps::compactable_span(&window, Self::COMPACT_RETAIN).is_some()
-        })
+        crate::session_access::SessionRead::new(&self.store)
+            .session(id)
+            .is_some_and(|session| {
+                // The SAME window the summarizer will be handed: a replayed
+                // checkpoint plus the rows after the boundary. Asking the whole
+                // on-screen transcript would promise a fold that the selection
+                // then refuses once every foldable row has already left context.
+                let window = self.request_transcript(session);
+                crate::caps::compactable_span(&window, Self::COMPACT_RETAIN).is_some()
+            })
     }
 
     /// Mark one session's older history as folded into a checkpoint.
@@ -3889,16 +3892,7 @@ impl AppState {
     /// Because both halves are derived from the same durable record, the
     /// boundary and the summary cannot drift apart across a reload or a page.
     pub(crate) fn request_transcript(&self, session: &Session) -> Vec<ChatMessage> {
-        let start = request_start(session);
-        let mut transcript = Vec::with_capacity(
-            session.messages.len().saturating_sub(start)
-                + usize::from(replayed_checkpoint(session).is_some()),
-        );
-        if let Some(record) = replayed_checkpoint(session) {
-            transcript.push(replayed_checkpoint_message(record));
-        }
-        transcript.extend_from_slice(&session.messages[start..]);
-        transcript
+        crate::runtime::transcript::request_transcript(session)
     }
 
     /// The request transcript, minus the rows a send just appended.
@@ -3913,7 +3907,7 @@ impl AppState {
         id: &str,
         trailing: usize,
     ) -> Option<Vec<ChatMessage>> {
-        let session = self.store.session(id)?;
+        let session = crate::session_access::SessionRead::new(&self.store).session(id)?;
         let mut transcript = self.request_transcript(session);
         transcript.truncate(transcript.len().saturating_sub(trailing));
         Some(transcript)
@@ -4018,14 +4012,6 @@ impl AppState {
         self.compacting.contains(id)
     }
 
-    /// The share of the message budget an automatic compaction keeps verbatim.
-    ///
-    /// This is the shipped backend's `retainRatio` default (0.16 of the window
-    /// less the routed output reservation). bsh has no per-model capacity
-    /// metadata, so the workspace's `context_budget` is the ceiling that plays
-    /// the reference's resolved threshold role; 16% of it is the same tail.
-    pub(crate) const COMPACT_RETAIN_RATIO: f64 = 0.16;
-
     /// Whether the next request has reached the automatic compaction threshold,
     /// and the token tail to keep if it has.
     ///
@@ -4042,37 +4028,14 @@ impl AppState {
         budget: usize,
     ) -> Option<usize> {
         let effective = self.effective_in(id);
-        if budget == 0 {
-            return None;
-        }
-        let prompt_chars = effective.llm_system_prompt().chars().count();
-        let priced = crate::model::ContextBreakdown::price(
-            prompt_chars,
+        crate::runtime::compaction::auto_retain(
+            effective.llm_system_prompt().chars().count(),
             self.tools_schema_chars,
             transcript,
-        );
-        // begin_turn_in has already appended the user prompt and its assistant
-        // placeholder to the store, but the window handed to the runner
-        // predates them. Price them too, so the trigger sees the request the
-        // turn is actually about to send.
-        let appended = crate::model::ContextBreakdown::price(prompt_chars, 0, appended).messages;
-        // The reference reserves the reply before it decides: `W - O - B`.
-        // bsh used to compare against the whole window, so a 32k workspace
-        // ceiling let a 31k prompt through even though the request also asked
-        // for a reply cap - the coding default (16.8k) when nothing was
-        // configured, and whatever the reader set when something was.
-        let output_reserve = effective
-            .max_tokens
-            .map(|tokens| tokens as usize)
-            .unwrap_or(crate::settings::CODING_MAX_TOKENS as usize);
-        let ceiling = budget
-            .saturating_sub(output_reserve.saturating_add(1_024))
-            .min(budget / 5 * 4)
-            .max(1);
-        if priced.total() + appended < ceiling as u64 {
-            return None;
-        }
-        Some((budget as f64 * Self::COMPACT_RETAIN_RATIO) as usize)
+            appended,
+            budget,
+            effective.max_tokens,
+        )
     }
 
     /// Fold one automatic compaction into its session.
@@ -4353,7 +4316,7 @@ impl AppState {
         // The turn now writes into a NEW assistant row. The journal's base
         // follows it: continuing to journal the closed row would overwrite
         // the steering row on recovery.
-        if let Some(session) = self.store.session(id) {
+        if let Some(session) = crate::session_access::SessionRead::new(&self.store).session(id) {
             let tail = session.loaded_from + session.messages.len() - 1;
             self.inflight_tails.insert(id.to_string(), tail);
             self.journaled_at.remove(id);
@@ -4422,58 +4385,14 @@ impl AppState {
             self.record_prompt_injections(id, injections);
         }
         // An ask_user call presents its question as buttons on the assistant
-        // row: the call carries the shape, the result confirms it landed.
+        // row: the call carries the shape, the result confirms it landed. The
+        // parse is shared with the terminal's card, so the two interfaces
+        // cannot disagree about which items count as a question.
         if let AgentEvent::ToolCall { name, args } = &event
             && name == "ask_user"
-            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(args)
+            && let Some(block) = crate::model::QuestionBlock::from_tool_args(args)
         {
-            let questions: Vec<crate::model::QuestionItem> = parsed
-                .get("questions")
-                .and_then(|v| v.as_array())
-                .map(|list| {
-                    list.iter()
-                        .filter_map(|item| {
-                            let question = item
-                                .get("question")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .trim()
-                                .to_string();
-                            let options: Vec<String> = item
-                                .get("options")
-                                .and_then(|v| v.as_array())
-                                .map(|opts| {
-                                    opts.iter()
-                                        .filter_map(|v| v.as_str())
-                                        .map(|s| s.trim().to_string())
-                                        .filter(|s| !s.is_empty())
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            if question.is_empty() || options.len() < 2 {
-                                return None;
-                            }
-                            Some(crate::model::QuestionItem {
-                                question,
-                                options,
-                                multi_select: item
-                                    .get("multi_select")
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false),
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !questions.is_empty() {
-                self.pending_questions.insert(
-                    id.to_string(),
-                    crate::model::QuestionBlock {
-                        questions,
-                        answered: None,
-                    },
-                );
-            }
+            self.pending_questions.insert(id.to_string(), block);
         }
         if let AgentEvent::ToolResult { name, output, .. } = &event
             && name == "ask_user"
@@ -4533,6 +4452,9 @@ impl AppState {
             return;
         }
         let terminal = matches!(event, AgentEvent::Done | AgentEvent::Error(_));
+        if terminal {
+            self.turn_guards.remove(id);
+        }
         // A tool call or its result is a whole step, not a delta: losing it to
         // the throttle would drop more than the second since the last write.
         let structural = matches!(
@@ -4674,8 +4596,9 @@ impl AppState {
             // Persist the audit counters before the session is written: the
             // Audit tab reads them instead of walking the log.
             self.record_audit(id);
-            if let Some(session) = self.store.session(id) {
-                let _ = self.store.save(session);
+            if let Some(session) = crate::session_access::SessionRead::new(&self.store).session(id)
+            {
+                let _ = crate::session_access::SessionRead::new(&self.store).save(session);
             }
         } else {
             self.checkpoint_turn(id, structural);
@@ -4709,17 +4632,8 @@ impl AppState {
 
     /// Whether the round's last assistant row made a successful file edit.
     pub(crate) fn round_edits(&self, id: &str) -> bool {
-        self.round_tools(id).is_some_and(|tools| {
-            tools.iter().any(|tool| {
-                let changes = is_edit_tool(&tool.name)
-                    || (tool.name == "bash" && command_is_edit(&tool.args));
-                changes
-                    && tool
-                        .output
-                        .as_deref()
-                        .is_some_and(|output| !react::tool::ToolResult::text_is_error(output))
-            })
-        })
+        self.round_tools(id)
+            .is_some_and(|tools| crate::runtime::goal_evidence::edits(tools))
     }
 
     /// Fold this round's change and check into the goal's progress.
@@ -4858,19 +4772,31 @@ impl AppState {
         if verified {
             progress.verified = true;
         }
+        let (changed, verified) = (progress.changed, progress.verified);
+        // The evidence is durable and shared: the Host's goal gate reads the
+        // same record, and a restart does not forget an unchecked change.
+        if let Some(goal) = self
+            .store
+            .session(id)
+            .and_then(|session| session.goal.clone())
+        {
+            let stored = StoredGoalProgress {
+                goal_id: goal.id.clone(),
+                revision: goal.revision,
+                changed,
+                verified,
+            };
+            let _ = self.store.save_goal_progress(id, &stored);
+        }
     }
 
     /// Whether the round ran the project's check successfully.
     pub(crate) fn round_verified(&self, id: &str) -> bool {
         self.round_tools(id).is_some_and(|tools| {
-            tools.iter().any(|tool| {
-                tool.name == "bash"
-                    && tool
-                        .output
-                        .as_deref()
-                        .is_some_and(|output| !react::tool::ToolResult::text_is_error(output))
-                    && command_is_check(&tool.args, self.effective_in(id).verify_command.as_deref())
-            })
+            crate::runtime::goal_evidence::verified(
+                tools,
+                self.effective_in(id).verify_command.as_deref(),
+            )
         })
     }
 
@@ -4886,36 +4812,7 @@ impl AppState {
         let Some(session) = self.store.session_mut(id) else {
             return;
         };
-        let start = session
-            .audit
-            .upto
-            .saturating_sub(session.loaded_from)
-            .min(session.messages.len());
-        let mut turns = 0u64;
-        let mut calls = 0u64;
-        let mut ok = 0u64;
-        let mut failed = 0u64;
-        for (offset, message) in session.messages[start..].iter().enumerate() {
-            let first_of_log = session.audit.upto == 0 && offset == 0;
-            if first_of_log || (message.role == Role::User && !message.steering) {
-                turns += 1;
-            }
-            for tool in &message.tools {
-                calls += 1;
-                if let Some(output) = tool.output.as_deref() {
-                    if react::tool::ToolResult::text_is_error(output) {
-                        failed += 1;
-                    } else {
-                        ok += 1;
-                    }
-                }
-            }
-        }
-        session.audit.turns += turns;
-        session.audit.calls += calls;
-        session.audit.ok += ok;
-        session.audit.failed += failed;
-        session.audit.upto = session.loaded_from + session.messages.len();
+        crate::runtime::audit_count::record_session_audit(session);
     }
 
     /// Record the skill blocks a prompt's turn carried, for the transcript.
@@ -4935,10 +4832,7 @@ impl AppState {
             let Some(index) = session.messages.len().checked_sub(2) else {
                 return;
             };
-            if session.messages[index].role != Role::User {
-                return;
-            }
-            session.messages[index].skills = skills.to_vec();
+            crate::runtime::prompt_facts::record_skills(session, index, skills);
         }
         self.save_session(id);
     }
@@ -4961,35 +4855,7 @@ impl AppState {
             let Some(index) = session.messages.len().checked_sub(2) else {
                 return;
             };
-            if session.messages[index].role != Role::User {
-                return;
-            }
-            // Every injected block rides the turn that carried it, so the
-            // inject event never drops key info. The persona is injected every
-            // turn but rarely changes: store its full text only when it changes
-            // and carry an empty block otherwise (the transcript resolves it
-            // back to the stored text), so a long session does not keep a copy
-            // of the same system prompt on every row.
-            let mut recorded: Vec<crate::model::ContextInjection> =
-                Vec::with_capacity(injections.len());
-            for injection in injections {
-                if injection.kind == "persona" {
-                    if session.last_injected_persona.as_deref() == Some(injection.content.as_str())
-                    {
-                        recorded.push(crate::model::ContextInjection {
-                            kind: injection.kind.clone(),
-                            content: String::new(),
-                            source: injection.source.clone(),
-                        });
-                    } else {
-                        session.last_injected_persona = Some(injection.content.clone());
-                        recorded.push(injection.clone());
-                    }
-                } else {
-                    recorded.push(injection.clone());
-                }
-            }
-            session.messages[index].injections = recorded;
+            crate::runtime::prompt_facts::record_injections(session, index, injections);
         }
         self.save_session(id);
     }
@@ -5068,7 +4934,7 @@ impl AppState {
         if too_soon && (!force || bytes >= CHECKPOINT_LARGE_BYTES) {
             return;
         }
-        if let Some(session) = self.store.session(id)
+        if let Some(session) = crate::session_access::SessionRead::new(&self.store).session(id)
             && let Err(error) = self.store.checkpoint(session, tail)
         {
             log::warn!("session {id}: the in-flight turn could not be journaled: {error}");
@@ -5077,9 +4943,19 @@ impl AppState {
     }
 
     /// Persist one session.
-    pub(crate) fn save_session(&self, id: &str) {
-        if let Some(session) = self.store.session(id) {
-            let _ = self.store.save(session);
+    pub(crate) fn save_session(&mut self, id: &str) {
+        let error = crate::session_access::SessionRead::new(&self.store)
+            .session(id)
+            .and_then(|session| {
+                crate::session_access::SessionRead::new(&self.store)
+                    .save(session)
+                    .err()
+            });
+        if let Some(error) = error {
+            // A same-field edit made in the other interface is refused rather
+            // than overwritten; tell the reader instead of leaving the change
+            // silently on screen but not on disk.
+            self.notice(error.to_string());
         }
     }
 
@@ -5166,9 +5042,10 @@ impl AppState {
     ///
     /// Building this is index-only; the rows are decoded by the shell on the
     /// background executor, so the render path never touches the files.
-    pub(crate) fn begin_older_read(&self) -> Option<crate::store::OlderRead> {
-        let id = self.active_id.as_deref()?;
-        self.store.older_read(id, crate::store::WINDOW)
+    pub(crate) fn begin_older_read(&mut self) -> Option<crate::store::OlderRead> {
+        let id = self.active_id.clone()?;
+        crate::session_access::SessionAccess::new(&mut self.store)
+            .older_read(&id, crate::store::WINDOW)
     }
 
     /// Apply one decoded window above the loaded chat and bound the window.
@@ -5180,7 +5057,7 @@ impl AppState {
         keep_windows: usize,
     ) -> usize {
         let id = page.session.clone();
-        let added = self.store.apply_older(page);
+        let added = crate::session_access::SessionAccess::new(&mut self.store).apply_older(page);
         if added > 0 {
             self.store
                 .trim_front(&id, crate::store::WINDOW * keep_windows);
@@ -5428,18 +5305,7 @@ impl AppState {
     }
     /// Re-read the denial ring and counters into the pane's snapshot.
     pub(crate) fn refresh_policy_audit(&mut self) {
-        self.policy_audit = self.policy.as_ref().map(|policy| PolicyAuditView {
-            denials: policy.denials(),
-            allows: policy.allows(),
-            denials_total: policy.denials_total(),
-            evaluator: policy.evaluator().to_string(),
-            permission: policy.data().permission.clone(),
-            preset: policy.data().preset.clone(),
-            presets_disabled: policy.data().presets_disabled,
-            error: policy.error().map(ToString::to_string),
-            advisories: policy.advisories(),
-            advisories_total: policy.advisories_total(),
-        });
+        self.policy_audit = self.policy.as_ref().map(|policy| policy_audit_view(policy));
     }
 
     /// Empty the denial ring and reset the counters on the live policy.
@@ -5620,6 +5486,8 @@ impl AppState {
     /// Nothing the dialog edits reaches the agent until it is committed, which
     /// is what Cancel undoes: the copy is simply dropped.
     pub(crate) fn open_settings(&mut self) {
+        // The terminal may have written the configuration since the last visit.
+        self.refresh_settings_from_disk();
         self.draft = Some(self.settings.clone());
         self.settings_section = 0;
         self.overlay = Overlay::Settings;
@@ -5659,6 +5527,7 @@ impl AppState {
                 // A saved preset, permission or policy is a live-policy fact:
                 // rebake now so the terminal, the audit and the sandbox spec
                 // read the committed tree without waiting for a turn.
+                self.settings_stamp = current_settings_stamp(&self.settings);
                 self.rebake_policy();
                 Ok(())
             }
@@ -5671,6 +5540,83 @@ impl AppState {
                 Err(error)
             }
         }
+    }
+
+    /// Re-read the configuration files the terminal also edits.
+    ///
+    /// A settings write is a file write. The window checks the two documents'
+    /// stamps before opening the dialog and before a turn, so a model, persona,
+    /// permission or tool change made in bsh tui reaches the next window turn
+    /// without a relaunch. A dialog draft or a pending local write is never
+    /// overwritten: the reader's in-progress edit wins until it is saved or
+    /// cancelled.
+    pub(crate) fn refresh_settings_from_disk(&mut self) -> bool {
+        if !self.reload_settings || self.draft.is_some() || self.settings_dirty {
+            return false;
+        }
+        // The vault is a separate document. A key the terminal added or
+        // replaced reaches the window even when no settings row changed; an
+        // admin-unlocked vault is left alone, because replacing it would drop
+        // the unlock the reader is using to edit it.
+        let vault_touched = self.sync_vault_from_disk();
+        let stamp = current_settings_stamp(&self.settings);
+        if stamp == self.settings_stamp {
+            return vault_touched;
+        }
+        let before_mcp = mcp_roster_snapshot(&self.settings);
+        let mut fresh = Settings::load();
+        fresh.save_root = self.settings.save_root.clone();
+        // A corrupt or half-written global document must not wipe the workspace
+        // registry: without it every session loses its root and every file tool
+        // refuses. The old registry stays until a readable document replaces it.
+        if fresh.global.workspaces.is_empty() && !self.settings.global.workspaces.is_empty() {
+            fresh.global.workspaces = self.settings.global.workspaces.clone();
+            fresh.global.general.active_workspace =
+                self.settings.global.general.active_workspace.clone();
+        }
+        // The terminal may have edited the workspace document (permission,
+        // persona, instructions). It is a separate file from the global one, so
+        // it is read separately and a broken document keeps the previous copy.
+        if let Some(workspace) = fresh.active_workspace() {
+            let path = crate::settings::workspace::WorkspaceSettings::path(std::path::Path::new(
+                &workspace.root,
+            ));
+            if path.exists() {
+                let Ok(document) = crate::settings::workspace::WorkspaceSettings::load(&path)
+                else {
+                    return false;
+                };
+                fresh.workspace = document;
+            }
+        }
+        // Installed packages contribute model providers; a reload must see the
+        // same tree the launch build did, not only the document on disk.
+        crate::caps::refresh_plugin_providers(&mut fresh);
+        self.lang = Lang::from_locale(&fresh.global.general.lang);
+        self.settings = fresh;
+        if mcp_roster_snapshot(&self.settings) != before_mcp {
+            // The terminal may have added or removed a server: reconcile the
+            // live pool now, exactly as a save in this window does.
+            self.refresh_mcp();
+        }
+        self.settings_stamp = current_settings_stamp(&self.settings);
+        // A settings edit can move the vault path (a scratch redirect), so the
+        // new path is checked once more before the turn reads a credential.
+        self.sync_vault_from_disk();
+        true
+    }
+
+    /// Reload the vault when another process changed it and this window has not
+    /// unlocked it for editing.
+    fn sync_vault_from_disk(&mut self) -> bool {
+        let path = self.settings.vault_path();
+        let stamp = file_stamp(&path);
+        if stamp == self.vault_stamp || self.vault.is_unlocked() {
+            return false;
+        }
+        self.vault = crate::vault::Vault::new(path);
+        self.vault_stamp = stamp;
+        true
     }
 
     /// Commit ONE field: the permission mode the composer chip selected.
@@ -5695,6 +5641,7 @@ impl AppState {
         self.settings.ensure_workspace();
         match self.settings.save() {
             Ok(()) => {
+                self.settings_stamp = current_settings_stamp(&self.settings);
                 self.rebake_policy();
                 Ok(())
             }
@@ -8939,7 +8886,7 @@ mod tests {
             "16% of the ceiling is retained"
         );
         assert!(
-            (100.0 * super::AppState::COMPACT_RETAIN_RATIO) as usize == 16,
+            (100.0 * crate::runtime::compaction::RETAIN_RATIO) as usize == 16,
             "the ratio is the shipped backend's default"
         );
     }
@@ -9750,8 +9697,142 @@ mod tests {
         state
     }
 
+    /// A chat another writer created is a sidebar row without a relaunch.
+    #[test]
+    fn a_session_written_elsewhere_appears_without_a_relaunch() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("bsh-discover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut state = super::AppState::with_store(crate::store::Store::open_at(dir.clone()));
+        let before = state.store.sessions.len();
+        {
+            let mut other = crate::store::Store::open_at(dir);
+            let mut session = crate::model::Session::new("", "from the terminal");
+            session
+                .messages
+                .push(crate::model::ChatMessage::user("hello"));
+            other.save(&session).expect("the other writer saves");
+            other.insert(session);
+        }
+        assert!(state.refresh_sessions_from_disk());
+        assert_eq!(state.store.sessions.len(), before + 1);
+        assert!(
+            state
+                .store
+                .sessions
+                .iter()
+                .any(|session| session.title == "from the terminal")
+        );
+        assert!(
+            !state.refresh_sessions_from_disk(),
+            "a second tick finds nothing new"
+        );
+    }
+
+    /// A chat another writer changed is re-read into the window on its tick.
+    #[test]
+    fn a_session_changed_elsewhere_is_re_read() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("bsh-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut state = super::AppState::with_store(crate::store::Store::open_at(dir.clone()));
+        let id = state.new_session().expect("a session");
+        {
+            let mut other = crate::store::Store::open_at(dir.clone());
+            other.ensure_document(&id);
+            other.rehydrate(&id);
+            let mut session = other.session(&id).expect("the chat").clone();
+            session.title = "renamed elsewhere".to_string();
+            session.messages.push(crate::model::ChatMessage::user(
+                "a row from the other writer",
+            ));
+            session.updated_at = crate::runtime::clock::now() + 10;
+            other.save(&session).expect("the other writer saves");
+        }
+        assert!(state.refresh_sessions_from_disk());
+        let session = state.store.session(&id).expect("the row");
+        assert_eq!(session.title, "renamed elsewhere");
+        assert_eq!(session.messages.len(), 1);
+        assert_eq!(session.messages[0].text, "a row from the other writer");
+        assert!(!state.refresh_sessions_from_disk(), "nothing new to read");
+
+        // A goal/feedback write does not move updated_at; the document stamp
+        // is what still notices it.
+        {
+            let mut other = crate::store::Store::open_at(dir);
+            other.ensure_document(&id);
+            let mut session = other.session(&id).expect("the chat").clone();
+            session.feedback = Some("noted elsewhere".to_string());
+            other
+                .save_document(&session)
+                .expect("the other writer saves");
+        }
+        assert!(state.refresh_sessions_from_disk());
+        assert_eq!(
+            state
+                .store
+                .session(&id)
+                .expect("the row")
+                .feedback
+                .as_deref(),
+            Some("noted elsewhere")
+        );
+    }
+
+    /// A chat purged or trashed elsewhere leaves the window's session rows.
+    #[test]
+    fn a_session_removed_elsewhere_leaves_the_sidebar() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("bsh-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut state = super::AppState::with_store(crate::store::Store::open_at(dir.clone()));
+        let id = state.new_session().expect("a session");
+        {
+            let mut other = crate::store::Store::open_at(dir);
+            other.remove(&id);
+        }
+        assert!(state.refresh_sessions_from_disk());
+        assert!(
+            state.store.session(&id).is_none(),
+            "the removed row is gone"
+        );
+        assert_ne!(
+            state.active_id.as_deref(),
+            Some(id.as_str()),
+            "the removed chat is no longer open"
+        );
+    }
+
+    /// A turn the terminal owns is not opened twice by the window.
+    #[test]
+    fn a_terminal_turn_keeps_the_window_out_of_that_chat() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("bsh-turn-owned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut state = super::AppState::with_store(crate::store::Store::open_at(dir.clone()));
+        let id = state.active_id.clone().expect("the active session");
+        let terminal = crate::store::Store::open_at(dir);
+        let guard = terminal
+            .try_turn_lock(&id)
+            .expect("the terminal owns the turn");
+        assert!(
+            state.begin_turn_in(&id, "from the window").is_none(),
+            "the window refuses a chat the terminal is running"
+        );
+        drop(guard);
+        assert!(
+            state.begin_turn_in(&id, "from the window").is_some(),
+            "the chat opens once the terminal releases it"
+        );
+    }
+
     /// Selecting a chat keeps the other sessions' bounded windows - a fork or
     /// branch may still read them - while releasing their History page caches.
+
     #[test]
     fn selecting_a_chat_keeps_windows_and_evicts_history_caches() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

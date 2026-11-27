@@ -135,6 +135,9 @@ pub(crate) const MAX_INLINE_ROW_BYTES: usize = 32 * 1024 * 1024;
 /// streams one page at a time. `prefix` uses the same page walk, so no internal
 /// read allocates the history whole.
 pub(crate) const MAX_WINDOW_ROWS: usize = 8 * PAGE;
+
+/// Segments up to this size may be read for a list preview.
+const PREVIEW_SEGMENT_BYTES: u64 = 1_000_000;
 /// Row groups target this many bytes, so one huge tool output cannot make a
 /// multi-megabyte page group on its own.
 const ROW_GROUP_BYTES: usize = 4 * 1024 * 1024;
@@ -1037,6 +1040,36 @@ impl History {
     /// Messages written so far.
     pub(crate) fn len(&self) -> usize {
         self.rows
+    }
+
+    /// Bytes the segment files hold.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.messages
+            .iter()
+            .chain(self.trajectory.iter())
+            .filter_map(|segment| std::fs::metadata(&segment.path).ok())
+            .map(|meta| meta.len())
+            .sum()
+    }
+
+    /// The newest message's first line, when the segment is small.
+    pub(crate) fn newest_preview(&self) -> Option<String> {
+        let segment = self.messages.last()?;
+        let size = std::fs::metadata(&segment.path).ok()?.len();
+        if size > PREVIEW_SEGMENT_BYTES {
+            return None;
+        }
+        let rows = self.len();
+        if rows == 0 {
+            return None;
+        }
+        let message = self.reader().messages(rows - 1, 1).ok()?.pop()?;
+        let first = message.text.lines().next().unwrap_or_default().trim();
+        Some(if first.chars().count() > 80 {
+            format!("{}…", first.chars().take(80).collect::<String>())
+        } else {
+            first.to_string()
+        })
     }
 
     /// Pages this history holds.

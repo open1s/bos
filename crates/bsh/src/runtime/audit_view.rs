@@ -377,6 +377,35 @@ pub(crate) struct AuditTotals {
     pub(crate) duration_ms: u64,
 }
 
+/// Count the whole session without building its calls: turn and duration
+/// figures come from the skeletons, the rest from one pass over the tools.
+fn cheap_totals(turns: &[AuditTurn], session: &Session, mcp_namespaces: &[String]) -> AuditTotals {
+    let mut totals = AuditTotals {
+        turns: turns.len(),
+        refusals: turns.iter().map(|turn| turn.refusals.len()).sum(),
+        duration_ms: turns.iter().map(|turn| turn.duration_ms).sum(),
+        ..AuditTotals::default()
+    };
+    for message in &session.messages {
+        for tool in &message.tools {
+            totals.calls += 1;
+            match AuditCategory::classify_in(&tool.name, mcp_namespaces) {
+                AuditCategory::FileRead => totals.files_read += 1,
+                AuditCategory::FileWrite => totals.files_written += 1,
+                AuditCategory::Shell => totals.commands += 1,
+                AuditCategory::Browser => totals.browser += 1,
+                _ => {}
+            }
+            match outcome_of(tool.output.as_deref()) {
+                AuditOutcome::Ok => totals.succeeded += 1,
+                AuditOutcome::Failed => totals.failed += 1,
+                AuditOutcome::Pending => totals.pending += 1,
+            }
+        }
+    }
+    totals
+}
+
 /// Allowed policy decisions, counted per action.
 ///
 /// The policy ring counts allows instead of storing them: a turn makes
@@ -497,6 +526,19 @@ impl AuditView {
         denials: &[PolicyAuditEntry],
         mcp_namespaces: &[String],
     ) -> Self {
+        Self::build_window(session, denials, mcp_namespaces, 0, usize::MAX, false)
+    }
+
+    /// Build only the turns in `first..first + per`, with totals over the whole
+    /// session counted without materialising the other calls.
+    pub(crate) fn build_window(
+        session: &Session,
+        denials: &[PolicyAuditEntry],
+        mcp_namespaces: &[String],
+        first: usize,
+        per: usize,
+        light: bool,
+    ) -> Self {
         #[cfg(test)]
         AUDIT_BUILDS.with(|built| built.set(built.get() + 1));
         let mut turns: Vec<AuditTurn> = Vec::new();
@@ -514,9 +556,18 @@ impl AuditView {
             }
             let turn = turns.len() - 1;
             message_turn[index] = Some(turn);
+            if turn < first || turn >= first.saturating_add(per) {
+                continue;
+            }
             for (tool_index, tool) in message.tools.iter().enumerate() {
-                let (sandbox, sandbox_reason, network, diagnostic) =
-                    confinement_of(tool.output.as_deref());
+                // A page answers with what the list draws; the confinement and
+                // the preview text are the detail pane's business and are the
+                // expensive part of this build.
+                let (sandbox, sandbox_reason, network, diagnostic) = if light {
+                    (None, None, None, None)
+                } else {
+                    confinement_of(tool.output.as_deref())
+                };
                 turns[turn].calls.push(AuditCall {
                     tool: tool.name.clone(),
                     category: AuditCategory::classify_in(&tool.name, mcp_namespaces),
@@ -524,12 +575,16 @@ impl AuditView {
                     outcome: outcome_of(tool.output.as_deref()),
                     at: tool.at,
                     ms: tool.ms,
-                    preview: preview(
-                        tool.output
-                            .as_deref()
-                            .filter(|output| !output.trim().is_empty())
-                            .unwrap_or(&tool.args),
-                    ),
+                    preview: if light {
+                        String::new()
+                    } else {
+                        preview(
+                            tool.output
+                                .as_deref()
+                                .filter(|output| !output.trim().is_empty())
+                                .unwrap_or(&tool.args),
+                        )
+                    },
                     message: index,
                     tool_index,
                     sandbox,
@@ -605,6 +660,7 @@ impl AuditView {
                 reason: entry.reason.clone(),
             });
         }
+        let full = per >= turns.len();
         let mut view = AuditView {
             totals: AuditTotals {
                 turns: turns.len(),
@@ -613,7 +669,11 @@ impl AuditView {
             policy: AuditPolicy::default(),
             turns,
         };
-        view.totals = view.count();
+        view.totals = if full {
+            view.count()
+        } else {
+            cheap_totals(&view.turns, session, mcp_namespaces)
+        };
         view
     }
 

@@ -224,6 +224,20 @@ impl Picker {
         }
     }
 
+    /// Move the highlight to the row the list marks active, when it marks one.
+    ///
+    /// A value list opens on the value in force: a reader who presses Enter
+    /// without walking the list confirms what they already had, not the first
+    /// row of a menu they have not read. Lists without a ticked row - a
+    /// destination palette, the bin - keep their first row highlighted.
+    pub(crate) fn select_active(&mut self) -> bool {
+        let Some(at) = self.rows().iter().position(|item| item.active) else {
+            return false;
+        };
+        self.selected = at;
+        true
+    }
+
     /// The line above the rows.
     pub(crate) fn title(&self) -> &str {
         &self.title
@@ -472,6 +486,25 @@ mod tests {
                 },
             ],
         )
+    }
+
+    #[test]
+    fn a_list_moves_its_highlight_to_the_ticked_row_on_open() {
+        let mut modes = permission_items();
+        modes[1].active = true;
+        let mut picker = Picker::new("choose the approval mode", modes);
+        assert!(picker.select_active());
+        assert_eq!(
+            picker.selected(),
+            1,
+            "Enter confirms the value in force, not the first row"
+        );
+        let mut unmarked = Picker::new("choose the approval mode", permission_items());
+        assert!(
+            !unmarked.select_active(),
+            "no tick means nothing to move to"
+        );
+        assert_eq!(unmarked.selected(), 0, "the first row stays highlighted");
     }
 
     #[test]

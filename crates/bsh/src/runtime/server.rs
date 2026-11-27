@@ -538,6 +538,7 @@ async fn write_frame<W: AsyncWrite + Unpin>(
 ) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(frame)
         .map_err(|error| std::io::Error::other(format!("frame cannot be encoded: {error}")))?;
+    crate::runtime::host::host_trace(format!("frame {} bytes", bytes.len()));
     writer.write_all(&bytes).await?;
     writer.write_all(b"\n").await?;
     writer.flush().await

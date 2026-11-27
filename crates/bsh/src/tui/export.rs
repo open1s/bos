@@ -366,6 +366,7 @@ mod tests {
             message_id: MessageId::new(),
             role,
             text: text.to_string(),
+            reasoning: String::new(),
             at: at(second),
             execution_id: Some(ExecutionId::new()),
             compaction: false,
@@ -374,6 +375,8 @@ mod tests {
 
     fn session() -> SessionProjection {
         SessionProjection {
+            loaded_from: 0,
+            audit: Default::default(),
             session_id: SessionId::new(),
             version: 7,
             title: "Release the hounds".to_string(),

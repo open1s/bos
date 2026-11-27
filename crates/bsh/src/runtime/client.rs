@@ -28,6 +28,13 @@ use crate::runtime::ids::{ClientInstanceId, CommandId, HostInstanceId, SessionId
 /// How long one request may wait for its response.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The largest response this client accepts.
+///
+/// Request frames stay at the protocol's 1 MiB bound, but a `Session` response
+/// carries a transcript; one long chat can exceed a megabyte. The limit is a
+/// memory guard for a local socket, not a statement that a chat is small.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Client failures.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -155,7 +162,7 @@ impl RuntimeClient {
         std::thread::Builder::new()
             .name("bsh-runtime-client".to_string())
             .spawn(move || {
-                let max_frame = crate::runtime::contract::DEFAULT_MAX_FRAME_BYTES;
+                let max_frame = MAX_RESPONSE_BYTES;
                 loop {
                     match frames.next(&mut read_half, max_frame) {
                         Ok(Some(bytes)) => match serde_json::from_slice::<ServerFrame>(&bytes) {
@@ -240,6 +247,15 @@ impl RuntimeClient {
 
     /// Send one request and wait for its response.
     pub fn request(&self, request: Request) -> Result<Response, ClientError> {
+        self.request_within(request, REQUEST_TIMEOUT)
+    }
+
+    /// Send one request and wait at most `timeout`.
+    pub fn request_within(
+        &self,
+        request: Request,
+        timeout: Duration,
+    ) -> Result<Response, ClientError> {
         let request_id = self.inner.next_request.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = channel();
         self.inner
@@ -272,7 +288,7 @@ impl RuntimeClient {
                 return Err(error);
             }
         }
-        match rx.recv_timeout(REQUEST_TIMEOUT) {
+        match rx.recv_timeout(timeout) {
             Ok(response) => classify(response),
             Err(RecvTimeoutError::Timeout) => {
                 self.inner
@@ -708,11 +724,21 @@ impl RuntimeClient {
         session_id: Option<SessionId>,
         payload: QueryPayload,
     ) -> Result<QueryResult, ClientError> {
+        self.query_within(session_id, payload, REQUEST_TIMEOUT)
+    }
+
+    /// Read one projection, waiting at most `timeout`.
+    pub fn query_within(
+        &self,
+        session_id: Option<SessionId>,
+        payload: QueryPayload,
+        timeout: Duration,
+    ) -> Result<QueryResult, ClientError> {
         let envelope = QueryEnvelope {
             target: self.target(session_id),
             payload,
         };
-        match self.request(Request::Query(envelope))? {
+        match self.request_within(Request::Query(envelope), timeout)? {
             Response::Query(result) => Ok(result),
             Response::QueryRejected(rejection) => Err(rejection_error(rejection)),
             other => Err(ClientError::Contract(format!(
@@ -762,6 +788,193 @@ impl RuntimeClient {
             other => Err(ClientError::Contract(format!(
                 "unexpected query result {other:?}"
             ))),
+        }
+    }
+
+    /// One session's projection sized for a timeline.
+    ///
+    /// Same projection as [`Self::session`] with each tool call's arguments and
+    /// output cut to a preview. A client that paints one compact row per call -
+    /// the terminal transcript - never reads a long run's tool text, and
+    /// shipping it is what made a cold open of a big chat take tens of
+    /// seconds. The full record is one [`Self::call_detail`] away.
+    ///
+    /// A Host that predates the timeline form answers the full projection
+    /// instead: slower on a huge session, never wrong.
+    pub fn session_timeline(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<crate::runtime::contract::SessionProjection>, ClientError> {
+        self.session_timeline_within(session_id, REQUEST_TIMEOUT)
+    }
+
+    /// The timeline form of a session, waiting at most `timeout`.
+    pub(crate) fn session_timeline_page(
+        &self,
+        session_id: SessionId,
+        count: u64,
+        known: Option<u64>,
+        timeout: Duration,
+    ) -> Result<Option<crate::runtime::contract::SessionProjection>, ClientError> {
+        match self.query_within(
+            Some(session_id),
+            QueryPayload::SessionTimeline {
+                session_id,
+                count,
+                known,
+            },
+            timeout,
+        ) {
+            Ok(QueryResult::Session { session }) => Ok(session.map(|session| *session)),
+            Ok(other) => Err(ClientError::Contract(format!(
+                "unexpected query result {other:?}"
+            ))),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn session_timeline_within(
+        &self,
+        session_id: SessionId,
+        timeout: Duration,
+    ) -> Result<Option<crate::runtime::contract::SessionProjection>, ClientError> {
+        match self.query_within(
+            Some(session_id),
+            QueryPayload::SessionTimeline {
+                session_id,
+                count: 0,
+                known: None,
+            },
+            timeout,
+        ) {
+            Ok(QueryResult::Session { session }) => Ok(session.map(|session| *session)),
+            Ok(other) => Err(ClientError::Contract(format!(
+                "unexpected query result {other:?}"
+            ))),
+            Err(error) if older_host(&error) => self.session(session_id),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// One tool call's complete record, previews and all.
+    ///
+    /// The timeline projection carries a preview; a reader who opens the call's
+    /// detail pane asks for the record itself. `None` when the call is gone or
+    /// the Host predates the query, in which case the preview is what the pane
+    /// shows.
+    pub fn call_detail(
+        &self,
+        session_id: SessionId,
+        index: usize,
+    ) -> Result<Option<crate::runtime::contract::ToolCallView>, ClientError> {
+        match self.query(
+            Some(session_id),
+            QueryPayload::CallDetail { session_id, index },
+        ) {
+            Ok(QueryResult::CallDetail { call }) => Ok(call.map(|call| *call)),
+            Ok(other) => Err(ClientError::Contract(format!(
+                "unexpected query result {other:?}"
+            ))),
+            Err(error) if older_host(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The audit view of one session: turns, calls and policy refusals.
+    /// One page of the audit view: the turns in `page`, oldest first.
+    pub fn audit_page(
+        &self,
+        session_id: SessionId,
+        page: u64,
+    ) -> Result<Option<crate::runtime::audit_view::AuditView>, ClientError> {
+        match self.query(
+            Some(session_id),
+            QueryPayload::Audit {
+                session_id,
+                page: Some(page),
+            },
+        )? {
+            QueryResult::Audit { view } => Ok(view.map(|view| *view)),
+            other => Err(ClientError::Contract(format!(
+                "unexpected query result {other:?}"
+            ))),
+        }
+    }
+
+    pub fn audit_view(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<crate::runtime::audit_view::AuditView>, ClientError> {
+        match self.query(
+            Some(session_id),
+            QueryPayload::Audit {
+                session_id,
+                page: None,
+            },
+        )? {
+            QueryResult::Audit { view } => Ok(view.map(|view| *view)),
+            other => Err(ClientError::Contract(format!(
+                "unexpected query result {other:?}"
+            ))),
+        }
+    }
+
+    /// One page of a session's stored trajectory log, newest page first.
+    ///
+    /// The window's Trajectory tab pages the same Parquet rows; a terminal
+    /// reads them here so it can show the log beyond the message window it
+    /// holds.
+    pub fn trajectory_page(
+        &self,
+        session_id: SessionId,
+        page: usize,
+    ) -> Result<(Vec<crate::runtime::contract::TrajectoryRowView>, usize), ClientError> {
+        match self.query(
+            Some(session_id),
+            QueryPayload::TrajectoryPage { session_id, page },
+        )? {
+            QueryResult::Trajectory { rows, pages } => Ok((rows, pages)),
+            other => Err(ClientError::Contract(format!(
+                "unexpected query result {other:?}"
+            ))),
+        }
+    }
+
+    /// Load one older page of a session's stored transcript.
+    pub fn load_older(
+        &self,
+        session_id: SessionId,
+        count: usize,
+    ) -> Result<Option<crate::runtime::contract::SessionProjection>, ClientError> {
+        match self.query(
+            Some(session_id),
+            QueryPayload::LoadOlder { session_id, count },
+        )? {
+            QueryResult::Session { session } => Ok(session.map(|session| *session)),
+            other => Err(ClientError::Contract(format!(
+                "unexpected query result {other:?}"
+            ))),
+        }
+    }
+
+    /// Load one older page in the timeline form: previews, not whole calls.
+    ///
+    /// A Host that predates the form answers the full page instead.
+    pub fn load_older_timeline(
+        &self,
+        session_id: SessionId,
+        count: usize,
+    ) -> Result<Option<crate::runtime::contract::SessionProjection>, ClientError> {
+        match self.query(
+            Some(session_id),
+            QueryPayload::LoadOlderTimeline { session_id, count },
+        ) {
+            Ok(QueryResult::Session { session }) => Ok(session.map(|session| *session)),
+            Ok(other) => Err(ClientError::Contract(format!(
+                "unexpected query result {other:?}"
+            ))),
+            Err(error) if older_host(&error) => self.load_older(session_id, count),
+            Err(error) => Err(error),
         }
     }
 
@@ -1083,7 +1296,7 @@ fn write_request(writer: &mut Conn, request_id: u64, request: &Request) -> Resul
 
 fn read_welcome(frames: &mut FrameReader, reader: &mut Conn) -> Result<Welcome, ClientError> {
     let bytes = frames
-        .next(reader, crate::runtime::contract::DEFAULT_MAX_FRAME_BYTES)?
+        .next(reader, MAX_RESPONSE_BYTES)?
         .ok_or(ClientError::Closed)?;
     match serde_json::from_slice::<ServerFrame>(&bytes) {
         Ok(ServerFrame::Response(ResponseFrame {
@@ -1176,4 +1389,13 @@ impl FrameReader {
             self.buf.extend_from_slice(&chunk[..read]);
         }
     }
+}
+
+/// Whether an error is a Host that does not speak a newer query.
+///
+/// An older Host answers a query it never knew with a protocol rejection;
+/// anything else - a closed socket, a refused access - is a real failure and is
+/// not retried through a second call.
+fn older_host(error: &ClientError) -> bool {
+    matches!(error, ClientError::Protocol(_) | ClientError::Rejected(_))
 }

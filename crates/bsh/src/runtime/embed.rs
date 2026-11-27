@@ -1,11 +1,8 @@
 //! Starting the Runtime Host inside `bsh tui` (RFC-011, RFC-015).
 //!
-//! This module retains an in-process Host constructor for callers that
-//! explicitly want embedded ownership. `bsh tui` itself does NOT use it: the
-//! terminal client attaches to a standalone Host and starts `bsh host` as a
-//! separate process when no Host owns the data directory, so TUI exit cannot
-//! stop Host-owned work. The Host is served on the same local IPC endpoint and
-//! reached through the Application Contract like any other client.
+//! `bsh tui` uses this: the Host runs built into the terminal process when no
+//! other process owns the data directory, and is drained on quit. When another
+//! process already owns it, the terminal attaches and leaves it running.
 //!
 //! The lock, not a health probe, decides ownership. `RuntimeHost::open` refuses
 //! a data directory another Host holds, and that refusal is exactly the signal
@@ -13,9 +10,7 @@
 //! an advisory lock when its process ends, a killed `bsh tui` never leaves
 //! behind an owner that blocks the next one.
 //!
-//! An embedded Host shares its owner's process lifetime. `bsh tui` avoids that
-//! trade-off by spawning a standalone `bsh host`; callers using `Authority`
-//! directly own stopping it.
+//! An embedded Host shares its owner's process lifetime; the owner stops it.
 
 use std::time::{Duration, Instant};
 

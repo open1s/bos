@@ -136,6 +136,9 @@ pub struct TurnContext {
     pub transcript: Vec<crate::model::ChatMessage>,
     /// Configuration this session's turn runs with.
     pub config: SessionConfig,
+    /// The session's goal, when it has one, so the goal tools and their store
+    /// are attached exactly as the window attaches them.
+    pub goal: Option<crate::model::Goal>,
     /// Gate for operator approval of a concrete action.
     pub approvals: ApprovalHandle,
     /// Channel for the tool work this turn does.
@@ -167,6 +170,17 @@ pub struct CompactionOutput {
     pub folded: u64,
 }
 
+/// One automatic checkpoint installed before a turn streamed.
+#[derive(Debug, Clone)]
+pub struct AutoCompaction {
+    /// Checkpoint text the summarizer wrote.
+    pub summary: String,
+    /// Messages the checkpoint replaced.
+    pub folded: u64,
+    /// Estimated tokens in the replaced span.
+    pub before_tokens: usize,
+}
+
 /// A successful turn.
 #[derive(Debug, Clone, Default)]
 pub struct TurnOutput {
@@ -174,6 +188,39 @@ pub struct TurnOutput {
     pub text: String,
     /// Provider-reported usage for the turn, when the model reported one.
     pub usage: Option<TurnUsage>,
+    /// The turn's reasoning, when the model produced one.
+    ///
+    /// The window shows it in the answer's Thinking block, so the stored row
+    /// carries it even though a terminal does not draw it.
+    pub reasoning: String,
+    /// The order this turn's thinking, text and tool calls arrived in.
+    pub parts: Vec<crate::model::TurnPart>,
+    /// When the turn's first visible output arrived, in unix seconds.
+    pub first_output: Option<u64>,
+    /// The model this turn ran against, as the window records it per turn.
+    pub model: String,
+    /// The skills a `/name` gesture loaded into this turn's prompt.
+    ///
+    /// The window records these on the prompt row so the transcript shows what
+    /// the model received. The Host writes the same row fact back.
+    pub skills: Vec<crate::model::SkillInvocation>,
+    /// The context/persona blocks injected into this turn's prompt.
+    ///
+    /// Display-only rows the window records on the prompt; the Host writes the
+    /// same rows so a terminal turn and a window turn read alike.
+    pub injections: Vec<crate::model::ContextInjection>,
+    /// A checkpoint the context-pressure trigger installed before the turn.
+    pub auto_compaction: Option<AutoCompaction>,
+    /// The session's goal after the turn's goal tools ran, when it has one.
+    pub goal: Option<crate::model::Goal>,
+    /// The goal identity/revision this turn started under, so a late settlement
+    /// cannot overwrite a goal the reader edited or cleared meanwhile.
+    pub goal_fence: Option<agent::goal::GoalFence>,
+    /// The project's own check command, when the turn's effective settings name
+    /// one; the goal gate uses it to recognise a successful verification.
+    pub verify_command: Option<String>,
+    /// The localized sentence to attach when a completion lacks verification.
+    pub verification_missing: Option<String>,
 }
 
 /// A failed turn.
@@ -182,6 +229,12 @@ pub struct TurnOutput {
 pub struct TurnError {
     /// Detail safe to publish to clients.
     pub message: String,
+    /// What the turn produced before it failed.
+    ///
+    /// The window keeps a failed turn's partial answer and reasoning on its
+    /// row, so the Host stores the same rows instead of discarding work the
+    /// model already wrote.
+    pub partial: Option<Box<TurnOutput>>,
 }
 
 impl TurnError {
@@ -189,13 +242,37 @@ impl TurnError {
     pub fn new(message: impl ToString) -> Self {
         Self {
             message: message.to_string(),
+            partial: None,
         }
+    }
+
+    /// Attach the output the turn produced before it failed.
+    #[must_use]
+    pub fn with_partial(mut self, partial: TurnOutput) -> Self {
+        self.partial = Some(Box::new(partial));
+        self
     }
 }
 
 /// One turn executor implementation.
 #[async_trait]
 pub trait TurnExecutor: Send + Sync {
+    /// The policy snapshot the last build compiled, when it keeps one.
+    fn policy_audit(&self) -> Option<crate::state::PolicyAuditView> {
+        None
+    }
+
+    /// The MCP servers this executor connected.
+    fn mcp_namespaces(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Policy entries this executor recorded, when it keeps them.
+    fn policy_log(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<Vec<agent::policy::PolicyAuditEntry>>>> {
+        None
+    }
     /// Run one accepted turn. Cancellation is implemented by dropping this
     /// future, so an implementation must not rely on running destructors for
     /// durable side effects.
@@ -405,6 +482,16 @@ pub trait TurnExecutor: Send + Sync {
     ) -> Result<SessionConfig, String> {
         apply_config_change(current, change)
     }
+
+    /// Record a permission change where this executor keeps it.
+    ///
+    /// The window keeps the permission on the workspace, so a terminal's
+    /// change has to land in the same document or the next window turn would
+    /// run under the old one. An executor with no settings keeps the session
+    /// value only, which is why the default is a successful no-op.
+    fn set_permission(&self, _mode: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Apply one configuration patch, refusing a permission mode the contract does
@@ -591,6 +678,7 @@ mod tests {
             ],
             transcript: Vec::new(),
             config: crate::runtime::contract::SessionConfig::default(),
+            goal: None,
             approvals: ApprovalHandle::detached(),
             progress: ProgressHandle::detached(),
         };

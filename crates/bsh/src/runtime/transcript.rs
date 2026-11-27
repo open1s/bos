@@ -10,6 +10,59 @@ use agent::Agent;
 
 use crate::model::{ChatMessage, Role};
 
+/// The transcript slot a checkpoint event occupies.
+///
+/// The marker follows the last real row, not an empty answer placeholder, so a
+/// streaming reply stays below the checkpoint it follows.
+pub(crate) fn checkpoint_slot(session: &crate::model::Session) -> usize {
+    session
+        .messages
+        .iter()
+        .rposition(|message| {
+            !message.text.is_empty()
+                || !message.reasoning.is_empty()
+                || !message.tools.is_empty()
+                || !message.images.is_empty()
+        })
+        .map_or(0, |index| index + 1)
+}
+
+/// Where the next request's stored tail starts in the loaded window.
+///
+/// `Session.compacted` is a GLOBAL transcript index; the window can start at
+/// `loaded_from`, so the boundary is mapped into the loaded rows.
+pub(crate) fn request_start(session: &crate::model::Session) -> usize {
+    session
+        .compacted
+        .saturating_sub(session.loaded_from)
+        .min(session.messages.len())
+}
+
+/// The transcript one session's next request starts from.
+///
+/// The newest checkpoint replaces the folded span with one user-role summary,
+/// then the retained tail follows. The window and the Host both build the
+/// request here, so a compaction run in either interface shortens the next
+/// turn in both.
+pub(crate) fn request_transcript(
+    session: &crate::model::Session,
+) -> Vec<crate::model::ChatMessage> {
+    let start = request_start(session);
+    let checkpoint = (session.compacted > 0)
+        .then(|| session.compactions.last())
+        .flatten();
+    let mut transcript = Vec::with_capacity(
+        session.messages.len().saturating_sub(start) + usize::from(checkpoint.is_some()),
+    );
+    if let Some(record) = checkpoint {
+        transcript.push(crate::model::ChatMessage::user(
+            agent::agent::context::render_checkpoint(&record.summary),
+        ));
+    }
+    transcript.extend_from_slice(&session.messages[start..]);
+    transcript
+}
+
 /// The multimodal content one stored user row replays as.
 ///
 /// A row with images replays as the same block its live turn sent, which is how
@@ -121,6 +174,33 @@ pub(crate) fn seed_session_with(
 
 #[cfg(test)]
 mod tests {
+    use super::{request_start, request_transcript};
+
+    #[test]
+    fn the_request_replays_the_checkpoint_then_the_retained_tail() {
+        let mut session = crate::model::Session::new("", "compact");
+        for index in 0..4 {
+            session
+                .messages
+                .push(crate::model::ChatMessage::user(format!("row {index}")));
+        }
+        session.compactions.push(crate::model::CompactionRecord {
+            at: 1,
+            items: 2,
+            tokens: 0,
+            summary: "the folded summary".to_string(),
+            manual: true,
+            after: 2,
+        });
+        session.compacted = 2;
+        let transcript = request_transcript(&session);
+        assert_eq!(transcript.len(), 3);
+        assert!(transcript[0].text.contains("the folded summary"));
+        assert_eq!(transcript[1].text, "row 2");
+        assert_eq!(transcript[2].text, "row 3");
+        assert_eq!(request_start(&session), 2);
+    }
+
     use crate::model::ChatMessage;
 
     /// A user row with an image replays as the same multimodal block it was sent

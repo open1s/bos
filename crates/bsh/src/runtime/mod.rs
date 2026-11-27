@@ -45,11 +45,13 @@
 
 pub(crate) mod agent_exec;
 pub(crate) mod audit;
+pub(crate) mod audit_count;
 pub(crate) mod audit_view;
 pub(crate) mod authz;
 pub(crate) mod cli;
 pub(crate) mod client;
 pub(crate) mod clock;
+pub(crate) mod compaction;
 pub(crate) mod config;
 pub(crate) mod context_prepare;
 pub(crate) mod contract;
@@ -57,11 +59,13 @@ pub(crate) mod embed;
 pub(crate) mod endpoint;
 pub(crate) mod executor;
 pub(crate) mod format;
+pub(crate) mod goal_evidence;
 pub(crate) mod grammar;
 pub(crate) mod host;
 pub(crate) mod ids;
 pub(crate) mod journal;
 pub(crate) mod projection;
+pub(crate) mod prompt_facts;
 pub(crate) mod review;
 pub(crate) mod server;
 pub(crate) mod session_repo;
@@ -69,6 +73,7 @@ pub(crate) mod session_repo;
 pub(crate) mod test_support;
 pub(crate) mod transcript;
 pub(crate) mod turn;
+pub(crate) mod turn_core;
 
 use std::io::Write;
 

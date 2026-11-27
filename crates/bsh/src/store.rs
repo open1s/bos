@@ -649,6 +649,79 @@ struct SessionMeta {
     archived_at: Option<u64>,
 }
 
+/// The metadata a document write may have to merge with a peer's edit.
+///
+/// A turn save carries the whole session, including the title and pin/archive
+/// flags. If another interface changed one of those while the turn ran, the
+/// turn's copy is stale for that field; comparing against the base captured
+/// when the row was read lets the external value win only when this writer did
+/// not change it itself.
+#[derive(Debug, Clone)]
+struct MetaBase {
+    title: String,
+    pinned: bool,
+    archived_at: Option<u64>,
+    feedback: Option<String>,
+    plan: Vec<crate::model::PlanItem>,
+    goal: Option<crate::model::Goal>,
+}
+
+impl MetaBase {
+    fn of(session: &Session) -> Self {
+        Self {
+            title: session.title.clone(),
+            pinned: session.pinned,
+            archived_at: session.archived_at,
+            feedback: session.feedback.clone(),
+            plan: session.plan.clone(),
+            goal: session.goal.clone(),
+        }
+    }
+}
+
+/// A document's content stamp: mtime in nanoseconds and byte length.
+fn document_stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as u64;
+    Some((modified, meta.len()))
+}
+
+/// The metadata-only row a startup read or a discovery inserts.
+fn session_from_meta(meta: SessionMeta) -> Session {
+    Session {
+        id: meta.id,
+        title: meta.title,
+        created_at: meta.created_at,
+        updated_at: meta.updated_at,
+        workspace: meta.workspace,
+        provider: meta.provider,
+        model: meta.model,
+        agent_preset: meta.agent_preset,
+        subagent: meta.subagent,
+        messages: Vec::new(),
+        last_injected_persona: None,
+        plan: Vec::new(),
+        goal: None,
+        plan_mode: false,
+        audit: crate::model::SessionAudit::default(),
+        compacted: 0,
+        feedback: None,
+        pinned: meta.pinned,
+        archived_at: meta.archived_at,
+        archived: Vec::new(),
+        compactions: Vec::new(),
+        compact_command: None,
+        loaded_from: 0,
+        paged_from: None,
+        loaded: false,
+    }
+}
+
 /// The loaded set of sessions plus where each one is written.
 pub(crate) struct Store {
     /// Where a session goes when its workspace is unknown.
@@ -680,6 +753,18 @@ pub(crate) struct Store {
     /// is silently dropped and a caller can show the state instead of claiming
     /// a clean start.
     recovery: RecoveryReport,
+    /// The session directories' signature when discovery last ran.
+    last_discovery: Option<u64>,
+    /// The document stamp (mtime, length) last seen per session.
+    doc_stamps: RefCell<HashMap<String, Option<(u64, u64)>>>,
+    /// The metadata this store last read or wrote per session.
+    meta_base: RefCell<HashMap<String, MetaBase>>,
+    /// Sessions whose document moved and whose owner has not reloaded them yet.
+    ///
+    /// A live local turn owns its row, so a tick may have to report the same
+    /// foreign write until that turn settles. Keeping it pending is what makes
+    /// the post-turn tick apply it.
+    pending_refresh: RefCell<std::collections::HashSet<String>>,
 }
 
 impl Store {
@@ -709,6 +794,10 @@ impl Store {
             secrets: Vec::new(),
             inflight_locks: RefCell::new(HashMap::new()),
             recovery: RecoveryReport::default(),
+            last_discovery: None,
+            doc_stamps: RefCell::new(HashMap::new()),
+            meta_base: RefCell::new(HashMap::new()),
+            pending_refresh: RefCell::new(std::collections::HashSet::new()),
         };
         let dirs: Vec<PathBuf> = store.roots.values().cloned().collect();
         store.read(&dirs);
@@ -769,6 +858,10 @@ impl Store {
             secrets: Vec::new(),
             inflight_locks: RefCell::new(HashMap::new()),
             recovery: RecoveryReport::default(),
+            last_discovery: None,
+            doc_stamps: RefCell::new(HashMap::new()),
+            meta_base: RefCell::new(HashMap::new()),
+            pending_refresh: RefCell::new(std::collections::HashSet::new()),
         };
         store.read(&[]);
         store.sort();
@@ -809,40 +902,235 @@ impl Store {
                 else {
                     continue;
                 };
-                let session = Session {
-                    id: meta.id,
-                    title: meta.title,
-                    created_at: meta.created_at,
-                    updated_at: meta.updated_at,
-                    workspace: meta.workspace,
-                    provider: meta.provider,
-                    model: meta.model,
-                    agent_preset: meta.agent_preset,
-                    subagent: meta.subagent,
-                    messages: Vec::new(),
-                    last_injected_persona: None,
-                    plan: Vec::new(),
-                    goal: None,
-                    plan_mode: false,
-                    audit: crate::model::SessionAudit::default(),
-                    compacted: 0,
-                    feedback: None,
-                    pinned: meta.pinned,
-                    archived_at: meta.archived_at,
-                    archived: Vec::new(),
-                    compactions: Vec::new(),
-                    compact_command: None,
-                    loaded_from: 0,
-                    paged_from: None,
-                    loaded: false,
-                };
+                // A document's own workspace tag may be an id this process did
+                // not register (the window minted it, or the terminal resolved a
+                // different root). The directory it was read from is the
+                // authority for where it lives, so alias that tag to this
+                // directory: a list by physical root then finds it, and a save
+                // writes it back beside itself instead of the quarantine.
+                if dir.as_path() != quarantine.as_path() {
+                    self.roots
+                        .entry(meta.workspace.clone())
+                        .or_insert_with(|| dir.clone());
+                }
+                let session = session_from_meta(meta);
                 // No history file is opened at startup. The selected row is
                 // hydrated by `rehydrate`, which reads only its tail window; a
                 // list-only row carries no transcript at all.
+                self.doc_stamps
+                    .borrow_mut()
+                    .insert(session.id.clone(), document_stamp(&path));
+                self.meta_base
+                    .borrow_mut()
+                    .insert(session.id.clone(), MetaBase::of(&session));
                 self.sessions.push(session);
             }
         }
         self.dedupe_by_id();
+    }
+
+    pub(crate) fn refresh_sessions(&mut self) -> (Vec<Session>, Vec<String>, Vec<String>) {
+        let fingerprint = self.discovery_fingerprint();
+        if self.last_discovery == Some(fingerprint) && self.pending_refresh.borrow().is_empty() {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        self.last_discovery = Some(fingerprint);
+        let mut known: std::collections::HashMap<String, usize> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(index, session)| (session.id.clone(), index))
+            .collect();
+        let mut added = Vec::new();
+        let mut changed = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for dir in self.session_dirs() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(file) = fs::File::open(&path) else {
+                    continue;
+                };
+                let Ok(meta) = serde_json::from_reader::<_, SessionMeta>(BufReader::new(file))
+                else {
+                    continue;
+                };
+                if meta.id.is_empty() {
+                    continue;
+                }
+                if dir != self.quarantine {
+                    self.roots
+                        .entry(meta.workspace.clone())
+                        .or_insert_with(|| dir.clone());
+                }
+                seen.insert(meta.id.clone());
+                let Some(&index) = known.get(&meta.id) else {
+                    let session = session_from_meta(meta);
+                    known.insert(session.id.clone(), self.sessions.len());
+                    self.doc_stamps
+                        .borrow_mut()
+                        .insert(session.id.clone(), document_stamp(&path));
+                    added.push(session.clone());
+                    self.sessions.push(session);
+                    continue;
+                };
+                let stamp = document_stamp(&path);
+                let document_moved = self
+                    .doc_stamps
+                    .borrow()
+                    .get(&meta.id)
+                    .map_or(stamp.is_some(), |known| *known != stamp);
+                // A moved document stays "changed" until its owner reloads it.
+                // That is what keeps a chat a live local turn owns pending: the
+                // tick reports it, the caller skips the reload, and the first
+                // tick after the turn settles still has the move to apply.
+                if document_moved {
+                    self.pending_refresh.borrow_mut().insert(meta.id.clone());
+                } else {
+                    self.doc_stamps.borrow_mut().insert(meta.id.clone(), stamp);
+                }
+                let row = &mut self.sessions[index];
+                if document_moved
+                    || meta.updated_at > row.updated_at
+                    || meta.title != row.title
+                    || meta.pinned != row.pinned
+                    || meta.archived_at != row.archived_at
+                    || meta.workspace != row.workspace
+                {
+                    row.title = meta.title;
+                    row.updated_at = meta.updated_at;
+                    row.created_at = meta.created_at;
+                    row.workspace = meta.workspace;
+                    row.provider = meta.provider;
+                    row.model = meta.model;
+                    row.agent_preset = meta.agent_preset;
+                    row.subagent = meta.subagent;
+                    row.pinned = meta.pinned;
+                    row.archived_at = meta.archived_at;
+                    changed.push(meta.id);
+                }
+            }
+        }
+        // A known document that no directory holds was trashed or purged by
+        // another writer. Its owner decides which: the bin says whether the
+        // chat can come back.
+        let missing: Vec<String> = known
+            .keys()
+            .filter(|id| !seen.contains(*id))
+            .cloned()
+            .collect();
+        for id in &missing {
+            self.pending_refresh.borrow_mut().insert(id.clone());
+        }
+        if !added.is_empty() || !changed.is_empty() {
+            self.sort();
+        }
+        (added, changed, missing)
+    }
+
+    /// A cheap signature of the session directories.
+    pub(crate) fn discovery_fingerprint(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for dir in self.session_dirs() {
+            let modified = fs::metadata(&dir)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|elapsed| elapsed.as_nanos() as u64)
+                .unwrap_or(0);
+            let count = fs::read_dir(&dir)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|entry| {
+                            entry.path().extension().and_then(|ext| ext.to_str()) == Some("json")
+                        })
+                        .count() as u64
+                })
+                .unwrap_or(0);
+            modified.hash(&mut hasher);
+            count.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// Re-read one session's document and transcript from disk.
+    pub(crate) fn reload_session(&mut self, id: &str) {
+        let Some(index) = self.sessions.iter().position(|session| session.id == id) else {
+            return;
+        };
+        self.histories.borrow_mut().clear();
+        let session = &mut self.sessions[index];
+        session.loaded = false;
+        session.messages.clear();
+        session.loaded_from = 0;
+        session.paged_from = None;
+        self.pending_refresh.borrow_mut().remove(id);
+        self.ensure_document(id);
+        self.rehydrate(id);
+    }
+
+    /// The goal as the document on disk holds it, for a fenced settlement.
+    pub(crate) fn goal_from_document(&self, id: &str) -> Option<Option<crate::model::Goal>> {
+        let path = self.dir_for_id(id).join(format!("{id}.json"));
+        read_document_at(&path).map(|session| session.goal)
+    }
+
+    /// One session's durable goal-progress evidence.
+    pub(crate) fn goal_progress(&self, id: &str) -> Option<crate::model::GoalProgress> {
+        let path = self.goal_progress_path(id);
+        serde_json::from_slice(&fs::read(path).ok()?).ok()
+    }
+
+    /// Store the goal-progress evidence beside the session document.
+    pub(crate) fn save_goal_progress(
+        &self,
+        id: &str,
+        progress: &crate::model::GoalProgress,
+    ) -> anyhow::Result<()> {
+        let path = self.goal_progress_path(id);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_vec_pretty(progress)?;
+        hostkit::durable::commit(
+            &path,
+            &text,
+            hostkit::durable::Privacy::OwnerOnly,
+            &hostkit::durable::NoFaults,
+        )?;
+        Ok(())
+    }
+
+    /// Forget a settled round's evidence.
+    pub(crate) fn clear_goal_progress(&self, id: &str) {
+        let _ = fs::remove_file(self.goal_progress_path(id));
+    }
+
+    fn goal_progress_path(&self, id: &str) -> PathBuf {
+        self.dir_for_id(id).join(format!("{id}.progress"))
+    }
+
+    /// Claim the right to run this session's turn.
+    ///
+    /// The lock is a file beside the session document, so it is visible to the
+    /// other process too: a window turn and a terminal turn cannot run one chat
+    /// at the same time and overwrite each other's transcript. The OS drops the
+    /// lock when the holder exits, so a crash never leaves a chat permanently
+    /// busy.
+    pub(crate) fn try_turn_lock(&self, id: &str) -> Option<hostkit::coord::FileLock> {
+        let dir = self.dir_for_id(id);
+        fs::create_dir_all(&dir).ok()?;
+        // One file per session: the quarantine is shared by every session the
+        // store cannot place, so a bare `turn.lock` would make two unrelated
+        // chats refuse each other.
+        hostkit::coord::FileLock::try_acquire(&dir.join(format!("{id}.turn"))).ok()
     }
 
     /// Where one session is written: beside its workspace, else the quarantine.
@@ -989,6 +1277,10 @@ impl Store {
     }
 
     /// Look up a session by id.
+    pub(crate) fn list(&self) -> &[Session] {
+        &self.sessions
+    }
+
     pub(crate) fn session(&self, id: &str) -> Option<&Session> {
         self.sessions.iter().find(|s| s.id == id)
     }
@@ -1044,6 +1336,11 @@ impl Store {
             session.messages = document.messages;
         }
         session.loaded = true;
+        let base = MetaBase::of(session);
+        self.meta_base.borrow_mut().insert(id.to_string(), base);
+        self.doc_stamps
+            .borrow_mut()
+            .insert(id.to_string(), document_stamp(&path));
     }
 
     /// Look up a session by id for mutation.
@@ -1062,6 +1359,9 @@ impl Store {
             return false;
         };
         self.histories.borrow_mut().clear();
+        self.meta_base.borrow_mut().remove(id);
+        self.clear_goal_progress(id);
+        self.clear_goal_progress(id);
         // Every root is swept, not only the one this build resolved. A session
         // id is unique, so the same document under a second root is a stray
         // left by an earlier move between workspaces - and deleting only the
@@ -1092,7 +1392,7 @@ impl Store {
 
     /// Every directory a session document can live in: each registered
     /// workspace root, then the harness directory. A path appears once.
-    fn session_dirs(&self) -> Vec<PathBuf> {
+    pub(crate) fn session_dirs(&self) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = self.roots.values().cloned().collect();
         dirs.push(self.quarantine.clone());
         dirs.sort();
@@ -1131,6 +1431,13 @@ impl Store {
     /// Insert a session at the front.
     pub(crate) fn insert(&mut self, session: Session) {
         self.histories.borrow_mut().clear();
+        let path = self.dir_for(&session).join(format!("{}.json", session.id));
+        self.doc_stamps
+            .borrow_mut()
+            .insert(session.id.clone(), document_stamp(&path));
+        self.meta_base
+            .borrow_mut()
+            .insert(session.id.clone(), MetaBase::of(&session));
         self.sessions.insert(0, session);
     }
 
@@ -1144,8 +1451,11 @@ impl Store {
         let dir = self.dir_for(session);
         fs::create_dir_all(dir)?;
         let normalized = self.normalized(session);
-        self.write_document(&normalized, dir)?;
+        // The transcript lands first: a metadata conflict below refuses the
+        // document so neither writer silently overwrites the other, and a
+        // refused document must not also lose the turn's rows.
         self.save_history(&normalized, dir)?;
+        self.write_document(&normalized, dir)?;
         // A save has just committed the rows the journal was holding, so the
         // journal can go only when the log really covers it; a refused or
         // partial write must leave the journal for the next launch.
@@ -1206,7 +1516,74 @@ impl Store {
     fn write_document(&self, session: &Session, dir: &Path) -> anyhow::Result<()> {
         let mut document = session.clone();
         document.messages.clear();
+        fs::create_dir_all(dir)?;
+        // One document writer at a time: the read-merge-write below is atomic
+        // against the other interface, not just against this process's locks.
+        let _guard =
+            hostkit::coord::FileLock::acquire(&dir.join(format!("{}.document", session.id)))
+                .map_err(|error| anyhow::anyhow!("session document lock: {error}"))?;
         let path = dir.join(format!("{}.json", session.id));
+        // A metadata field this writer did not change, but a peer did while
+        // this session was loaded, follows the peer. A field this writer did
+        // change keeps the local value (last writer for that field).
+        if let Some(base) = self.meta_base.borrow().get(&session.id).cloned()
+            && let Some(disk) = read_document_at(&path)
+        {
+            // A field both writers changed cannot be resolved by silently
+            // picking one: the peer's edit would vanish. Refuse the document
+            // write and name the fields; the transcript is written first in
+            // `save`, so a refused metadata write never loses a turn.
+            let mut conflicts = Vec::new();
+            if document.title != base.title
+                && disk.title != base.title
+                && document.title != disk.title
+            {
+                conflicts.push("title");
+            }
+            if document.pinned != base.pinned
+                && disk.pinned != base.pinned
+                && document.pinned != disk.pinned
+            {
+                conflicts.push("pinned");
+            }
+            if document.archived_at != base.archived_at
+                && disk.archived_at != base.archived_at
+                && document.archived_at != disk.archived_at
+            {
+                conflicts.push("archived");
+            }
+            if document.feedback != base.feedback
+                && disk.feedback != base.feedback
+                && document.feedback != disk.feedback
+            {
+                conflicts.push("feedback");
+            }
+            if !conflicts.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "session {} metadata changed in the other interface: {}",
+                    session.id,
+                    conflicts.join(", ")
+                ));
+            }
+            if document.title == base.title && disk.title != base.title {
+                document.title = disk.title;
+            }
+            if document.pinned == base.pinned && disk.pinned != base.pinned {
+                document.pinned = disk.pinned;
+            }
+            if document.archived_at == base.archived_at && disk.archived_at != base.archived_at {
+                document.archived_at = disk.archived_at;
+            }
+            if document.feedback == base.feedback && disk.feedback != base.feedback {
+                document.feedback = disk.feedback;
+            }
+            if document.plan == base.plan && disk.plan != base.plan {
+                document.plan = disk.plan;
+            }
+            if document.goal == base.goal && disk.goal != base.goal {
+                document.goal = disk.goal;
+            }
+        }
         // A temporary left by a crash of the pre-commit writer is debris; the
         // commit below uses its own uniquely named one.
         let _ = fs::remove_file(path.with_extension("json.tmp"));
@@ -1219,6 +1596,17 @@ impl Store {
             hostkit::durable::Privacy::OwnerOnly,
             &hostkit::durable::NoFaults,
         )?;
+        self.doc_stamps
+            .borrow_mut()
+            .insert(session.id.clone(), document_stamp(&path));
+        // The base stays the OUTGOING row, not the merged document: if the row
+        // was not reloaded yet, a second local edit must still see the peer's
+        // value as external (the row field equals the base) and merge it again
+        // instead of writing the stale row back over it.
+        self.meta_base
+            .borrow_mut()
+            .insert(session.id.clone(), MetaBase::of(session));
+        self.pending_refresh.borrow_mut().remove(&session.id);
         Ok(())
     }
 
@@ -1307,6 +1695,12 @@ impl Store {
             && a.tools.iter().zip(&b.tools).all(|(left, right)| {
                 left.name == right.name && left.args == right.args && left.output == right.output
             })
+            // Display rows are part of the row too: a later save that only
+            // learned a skill block or an injected context block must rewrite
+            // the tail, or the window would open without it.
+            && a.parts == b.parts
+            && a.skills == b.skills
+            && a.injections == b.injections
     }
 
     /// One message with every string run through the secret scrubber.
@@ -1318,6 +1712,14 @@ impl Store {
         for tool in &mut rows.tools {
             tool.args = self.redact(&tool.args);
             tool.output = tool.output.as_deref().map(|text| self.redact(text));
+        }
+        // A skill block and an injected context block are quoted request text,
+        // so they pass through the same scrubber as the message itself.
+        for skill in &mut rows.skills {
+            skill.content = self.redact(&skill.content);
+        }
+        for injection in &mut rows.injections {
+            injection.content = self.redact(&injection.content);
         }
         rows
     }
@@ -1900,6 +2302,39 @@ impl Store {
         Some(History::dir_for(self.dir_for(session), id))
     }
 
+    /// The log's row count and a cheap newest-line preview.
+    pub(crate) fn history_summary(&self, id: &str) -> Option<(usize, Option<String>)> {
+        let history = self.history_for(id)?;
+        let rows = history.len();
+        let preview = if rows == 0 {
+            None
+        } else {
+            history.newest_preview()
+        };
+        Some((rows, preview))
+    }
+
+    /// Bytes the stored log holds.
+    pub(crate) fn history_bytes(&self, id: &str) -> u64 {
+        self.history_for(id)
+            .map(|history| history.bytes())
+            .unwrap_or(0)
+    }
+
+    /// One page of a session's stored trajectory log, and how many pages it
+    /// holds.
+    ///
+    /// The window's Trajectory tab reads the same Parquet rows through
+    /// [`History`]: pages count from the newest end, so page zero is newest.
+    pub(crate) fn trajectory_page(&self, id: &str, page: usize) -> (Vec<ToolRow>, usize) {
+        let Some(history) = self.history_for(id) else {
+            return (Vec::new(), 0);
+        };
+        let pages = history.trajectory_pages();
+        let rows = history.reader().trajectory_page(page).unwrap_or_default();
+        (rows, pages)
+    }
+
     /// Whether opening this history found a log worth rewriting once.
     pub(crate) fn history_needs_compaction(&self, id: &str) -> bool {
         let Some(path) = self.history_dir(id) else {
@@ -2022,7 +2457,6 @@ impl Store {
     /// The app reads through Store::older_read on the background executor; this
     /// is the seam the paging tests drive, so the row placement and the floor
     /// arithmetic are tested without a UI.
-    #[cfg(test)]
     pub(crate) fn load_older(&mut self, id: &str, len: usize) -> usize {
         let Some(read) = self.older_read(id, len) else {
             return 0;
@@ -3697,6 +4131,223 @@ mod raw_tests {
         );
         assert!(store.recovery_report().quarantined.is_empty());
         assert!(store.recovery_report().replayed.is_empty());
+    }
+
+    /// A document-only write is a change; the store's own write is not.
+    #[test]
+    fn refresh_sees_a_foreign_document_write_and_ignores_its_own() {
+        let dir = std::env::temp_dir().join(format!("bsh-refresh-stamps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("the scratch root");
+        let mut store = super::Store::open_at(dir.clone());
+        let mut session = crate::model::Session::new("", "watched");
+        store.save(&session).expect("the first save");
+        store.insert(session.clone());
+        let (_, changed, _) = store.refresh_sessions();
+        assert!(changed.is_empty(), "nothing foreign yet");
+        session.feedback = Some("mine".to_string());
+        store.save_document(&session).expect("the own save");
+        let (_, changed, _) = store.refresh_sessions();
+        assert!(changed.is_empty(), "an own save is not a foreign change");
+        let mut other = super::Store::open_at(dir);
+        other.ensure_document(&session.id);
+        let mut fresh = other.session(&session.id).expect("the chat").clone();
+        fresh.feedback = Some("theirs".to_string());
+        other.save_document(&fresh).expect("the foreign save");
+        let (_, changed, _) = store.refresh_sessions();
+        assert_eq!(changed, vec![session.id.clone()]);
+        // Until the owner reloads it, the move is still pending.
+        let (_, again, _) = store.refresh_sessions();
+        assert_eq!(again, vec![session.id.clone()]);
+        store.reload_session(&session.id);
+        let (_, done, _) = store.refresh_sessions();
+        assert!(done.is_empty(), "a reload clears the pending move");
+    }
+
+    /// A document tagged by the window is listed and written beside itself, not
+    /// into the quarantine, even when the Host resolved a different workspace id.
+    #[test]
+    fn a_foreign_workspace_tag_stays_in_its_own_directory() {
+        let base = std::env::temp_dir().join(format!("bsh-foreign-tag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).expect("the workspace root");
+        let sessions = super::sessions_dir(&root);
+        let quarantine = base.join("host-sessions");
+        {
+            let mut gui = super::Store::open_over(
+                &[("gui-id".to_string(), root.display().to_string())],
+                base.join("gui-quarantine"),
+            );
+            let mut session = crate::model::Session::new("gui-id", "from the window");
+            session
+                .messages
+                .push(crate::model::ChatMessage::user("hello"));
+            let id = session.id.clone();
+            gui.save(&session).expect("the window saves");
+            gui.insert(session);
+            std::fs::write(base.join("id"), &id).expect("the id side file");
+        }
+        let id = std::fs::read_to_string(base.join("id")).expect("the id");
+        let mut host = super::Store::open_over(
+            &[("host-id".to_string(), root.display().to_string())],
+            quarantine.clone(),
+        );
+        assert!(
+            host.sessions.iter().any(|session| session.id == id),
+            "the document is read whatever its tag"
+        );
+        host.ensure_document(&id);
+        let mut session = host.session(&id).expect("the chat").clone();
+        session.title = "saved by the terminal".to_string();
+        host.save(&session).expect("the terminal saves");
+        let written: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(sessions.join(format!("{id}.json"))).expect("the document"),
+        )
+        .expect("valid json");
+        assert_eq!(written["title"], "saved by the terminal");
+        assert!(
+            !quarantine.join(format!("{id}.json")).exists(),
+            "the save did not fall back to the quarantine"
+        );
+    }
+
+    /// A turn lock is per session and refuses a second writer, including one in
+    /// the same process.
+    #[test]
+    fn a_turn_lock_refuses_a_second_writer_until_released() {
+        let base = std::env::temp_dir().join(format!("bsh-turn-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let store = super::Store::open_at(base);
+        let first = store.try_turn_lock("first").expect("the first lock");
+        assert!(
+            store.try_turn_lock("first").is_none(),
+            "a second writer is refused"
+        );
+        let second = store
+            .try_turn_lock("second")
+            .expect("a different session has its own lock");
+        drop(first);
+        assert!(
+            store.try_turn_lock("first").is_some(),
+            "dropping the holder releases the lock"
+        );
+        drop(second);
+    }
+
+    /// A turn save merges metadata another writer changed while the turn ran;
+    /// a same-field edit is refused by `a_same_field_edit_is_refused...`.
+    #[test]
+    fn a_save_merges_a_peer_metadata_edit_but_keeps_its_own() {
+        let base = std::env::temp_dir().join(format!("bsh-meta-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("workspace");
+        std::fs::create_dir_all(&root).expect("the workspace");
+        let registry = [("ws".to_string(), root.display().to_string())];
+        let mut store = super::Store::open_over(&registry, base.join("quarantine"));
+        let mut session = crate::model::Session::new("ws", "original");
+        let id = session.id.clone();
+        session
+            .messages
+            .push(crate::model::ChatMessage::user("hello"));
+        store.save(&session).expect("the first save");
+        store.insert(session);
+
+        // A peer renames and pins while this store still holds the old row.
+        let mut peer = super::Store::open_over(&registry, base.join("peer-quarantine"));
+        peer.ensure_document(&id);
+        let mut changed = peer.session(&id).expect("the chat").clone();
+        changed.title = "renamed by the peer".to_string();
+        changed.pinned = true;
+        changed.archived_at = Some(7);
+        changed.feedback = Some("peer note".to_string());
+        changed.goal = Some(crate::model::Goal::new("peer goal", Some(3)).expect("a peer goal"));
+        peer.save_document(&changed).expect("the peer save");
+
+        let mut local = store.session(&id).expect("the local row").clone();
+        local
+            .messages
+            .push(crate::model::ChatMessage::user("a later turn"));
+        store.save(&local).expect("the turn save");
+
+        let document: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.join(".bsh/sessions").join(format!("{id}.json")))
+                .expect("the document"),
+        )
+        .expect("valid json");
+        assert_eq!(
+            document["title"], "renamed by the peer",
+            "the peer rename merges"
+        );
+        assert_eq!(document["pinned"], true, "the peer pin survives");
+        assert_eq!(document["archived_at"], 7, "the peer archive survives");
+        assert_eq!(document["feedback"], "peer note");
+        assert_eq!(document["goal"]["objective"], "peer goal");
+
+        // A second save from the same stale row must merge the peer again.
+        local
+            .messages
+            .push(crate::model::ChatMessage::user("yet another turn"));
+        store.save(&local).expect("the second turn save");
+        let document: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.join(".bsh/sessions").join(format!("{id}.json")))
+                .expect("the document"),
+        )
+        .expect("valid json");
+        assert_eq!(document["pinned"], true);
+        assert_eq!(document["archived_at"], 7);
+        assert!(
+            store.refresh_sessions().1.contains(&id),
+            "the local row is re-read after the merge"
+        );
+    }
+
+    /// A field both interfaces edited is refused, not silently overwritten.
+    #[test]
+    fn a_same_field_edit_is_refused_without_writing_the_document() {
+        let dir = std::env::temp_dir().join(format!("bsh-conflict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut first = super::Store::open_at(dir.clone());
+        let session = crate::model::Session::new("", "conflict");
+        first.save(&session).expect("the first save");
+        first.insert(session.clone());
+        let id = session.id.clone();
+
+        let mut second = super::Store::open_at(dir.clone());
+        second.refresh_sessions();
+        second.session_mut(&id).expect("the peer row").title = "peer title".to_string();
+        let peer = second.session(&id).expect("the peer session").clone();
+        second.save_document(&peer).expect("the peer save");
+
+        first.session_mut(&id).expect("the local row").title = "local title".to_string();
+        let local = first.session(&id).expect("the local session").clone();
+        let error = first.save(&local).expect_err("the conflict is refused");
+        assert!(error.to_string().contains("title"), "{error}");
+        let document: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.join(format!("{id}.json"))).expect("the document"),
+        )
+        .expect("valid json");
+        assert_eq!(document["title"], "peer title", "the peer edit survives");
+    }
+
+    /// Goal progress is one small durable file shared by both interfaces.
+    #[test]
+    fn goal_progress_round_trips_beside_the_session() {
+        let dir = std::env::temp_dir().join(format!("bsh-goal-progress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = super::Store::open_at(dir);
+        let progress = crate::model::GoalProgress {
+            goal_id: "goal-1".to_string(),
+            revision: 3,
+            changed: true,
+            verified: false,
+        };
+        store
+            .save_goal_progress("session-1", &progress)
+            .expect("the progress save");
+        assert_eq!(store.goal_progress("session-1"), Some(progress));
+        store.clear_goal_progress("session-1");
+        assert_eq!(store.goal_progress("session-1"), None);
     }
 
     #[test]

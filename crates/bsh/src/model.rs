@@ -8,6 +8,22 @@ use serde::{Deserialize, Serialize};
 pub(crate) use agent::goal::Goal;
 pub(crate) use agent::tools::{PlanItem, PlanStatus, PlanStore};
 
+/// The change-then-verify evidence one goal round has accumulated.
+///
+/// Stored beside the session document so the window and a terminal share one
+/// answer, and a restart does not forget that a change still needs a check.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GoalProgress {
+    /// The goal identity the evidence belongs to.
+    pub goal_id: String,
+    /// The revision the evidence was gathered under.
+    pub revision: u64,
+    /// A workspace change landed and no later check has covered it.
+    pub changed: bool,
+    /// A successful project check ran after the latest change.
+    pub verified: bool,
+}
+
 /// Who authored a chat message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -346,7 +362,7 @@ pub(crate) struct SkillInvocation {
 /// Display only, like SkillInvocation: the model received the text once, and
 /// the transcript draws it so what the model saw is what the bubble shows. The
 /// runner records these at the moment of injection.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ContextInjection {
     /// What was injected: persona, context or instructions.
     pub(crate) kind: String,
@@ -400,6 +416,52 @@ pub(crate) struct QuestionBlock {
     /// The reader's answers, once given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) answered: Option<String>,
+}
+
+impl QuestionBlock {
+    /// The card one `ask_user` call asked, from the tool's own arguments.
+    ///
+    /// The tool refuses a question with fewer than two options, so a malformed
+    /// item is dropped rather than drawn as a row a reader could not answer.
+    /// Both the window's runner and the Host parse through here, so a
+    /// terminal turn leaves the same card on the row.
+    pub(crate) fn from_tool_args(args: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(args.trim()).ok()?;
+        let questions = value.get("questions")?.as_array()?;
+        let asked: Vec<QuestionItem> = questions
+            .iter()
+            .filter_map(|item| {
+                let question = item.get("question")?.as_str()?.trim().to_string();
+                if question.is_empty() {
+                    return None;
+                }
+                let options: Vec<String> = item
+                    .get("options")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|option| option.as_str())
+                    .map(str::trim)
+                    .filter(|option| !option.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if options.len() < 2 {
+                    return None;
+                }
+                Some(QuestionItem {
+                    question,
+                    options,
+                    multi_select: item
+                        .get("multi_select")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                })
+            })
+            .collect();
+        (!asked.is_empty()).then_some(Self {
+            questions: asked,
+            answered: None,
+        })
+    }
 }
 
 /// One message in a conversation.
@@ -847,6 +909,18 @@ impl Session {
     }
 
     /// The title derived from the first prompt, else the localized default.
+    /// Whether one session title is the placeholder a composer generated.
+    ///
+    /// A chat the reader explicitly named keeps its name; only the clock name
+    /// the terminal writes and the untitled-chat label the window writes are
+    /// replaced by the first prompt.
+    pub(crate) fn title_is_placeholder(title: &str) -> bool {
+        let trimmed = title.trim();
+        trimmed.starts_with("Session ")
+            || trimmed == crate::i18n::tr(crate::i18n::Lang::En, "row.newChat")
+            || trimmed == crate::i18n::tr(crate::i18n::Lang::Zh, "row.newChat")
+    }
+
     pub(crate) fn title_from(text: &str, lang: crate::i18n::Lang) -> String {
         let line = text
             .lines()

@@ -10,11 +10,17 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::crossterm::execute;
+use ratatui::crossterm::style::Print;
 use ratatui::{DefaultTerminal, Frame};
+
+/// Button-event tracking with SGR coordinates: clicks and wheel, no motion.
+const MOUSE_ON: &str = "\x1b[?1002h\x1b[?1006h";
+/// The same modes off.
+const MOUSE_OFF: &str = "\x1b[?1002l\x1b[?1006l";
 
 /// One key the application understands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,8 +61,10 @@ pub(crate) enum Key {
     ScrollUp,
     /// Scroll the transcript down one wheel notch.
     ScrollDown,
-    /// Toggle the open session's plan mode.
+    /// Toggle the open session's plan mode, or walk the inspector's tabs.
     Tab,
+    /// Walk the inspector's tabs backwards.
+    BackTab,
     /// A control chord: `Ctrl('c')` for `^C`.
     Ctrl(char),
     /// An Alt chord: the navigation rail's destinations, as `Alt('j')`.
@@ -156,17 +164,12 @@ impl Terminal {
             inner,
             active: true,
         };
-        // Mouse capture is this client's own addition: without it the wheel
-        // never arrives as an event, and a long transcript could only be
-        // scrolled a page at a time. It is undone in `restore`.
-        if let Err(error) = execute!(io::stdout(), EnableMouseCapture) {
+        // Wheel and click events; plain motion is not tracked.
+        if let Err(error) = execute!(io::stdout(), Print(MOUSE_ON)) {
             terminal.restore();
             return Err(error);
         }
-        // Bracketed paste is the other: a terminal that is not asked sends a
-        // pasted block as keys, so a pasted newline would submit the first
-        // line of it. Being asked, it sends one `Paste` event instead, and
-        // this client inserts the whole block without sending anything.
+        // A pasted block arrives as one event, not as keys.
         if let Err(error) = execute!(io::stdout(), EnableBracketedPaste) {
             terminal.restore();
             return Err(error);
@@ -181,11 +184,25 @@ impl Terminal {
         Ok(())
     }
 
+    /// Drop the last frame so the next draw repaints every cell.
+    ///
+    /// ratatui diffs against the buffer it last sent; an emulator whose screen
+    /// drifted from that buffer would keep the stale cells, because the diff
+    /// has nothing to say about them. A clear resets both sides.
+    pub(crate) fn repaint(&mut self) -> io::Result<()> {
+        self.inner.clear()?;
+        Ok(())
+    }
+
     /// Wait at most `timeout` for one key; `None` means the timeout elapsed or
     /// the terminal was resized (both are "redraw, no input").
     pub(crate) fn next_key(&mut self, timeout: Duration) -> io::Result<Option<Key>> {
+        // After one event the wait is over: whatever follows is already in the
+        // queue, so polling with the full timeout again would let a flood of
+        // pointer moves hold the frame at ransom.
+        let mut wait = timeout;
         loop {
-            if !event::poll(timeout)? {
+            if !event::poll(wait)? {
                 return Ok(None);
             }
             match event::read()? {
@@ -215,6 +232,7 @@ impl Terminal {
                 Event::Paste(text) => return Ok(Some(Key::Paste(text))),
                 _ => {}
             }
+            wait = Duration::ZERO;
         }
     }
 
@@ -227,13 +245,13 @@ impl Terminal {
     /// purpose - the client repaints from the Host on the next frame, which is
     /// the whole point of keeping none here.
     pub(crate) fn hand_over<T>(&mut self, run: impl FnOnce() -> T) -> io::Result<T> {
-        let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
+        let _ = execute!(io::stdout(), DisableBracketedPaste, Print(MOUSE_OFF));
         ratatui::try_restore()?;
         self.active = false;
         let value = run();
         self.inner = ratatui::try_init()?;
         self.active = true;
-        if let Err(error) = execute!(io::stdout(), EnableMouseCapture) {
+        if let Err(error) = execute!(io::stdout(), Print(MOUSE_ON)) {
             self.restore();
             return Err(error);
         }
@@ -249,12 +267,8 @@ impl Terminal {
         if !self.active {
             return;
         }
-        // Mouse capture and the paste bracket are released before the screen
-        // is: `try_restore` undoes raw mode and the alternate screen but knows
-        // nothing about either, and a shell left in capture mode would swallow
-        // the reader's selection or print the bracket markers around a paste.
         let _ = execute!(io::stdout(), DisableBracketedPaste);
-        let _ = execute!(io::stdout(), DisableMouseCapture);
+        let _ = execute!(io::stdout(), Print(MOUSE_OFF));
         let _ = ratatui::try_restore();
         self.active = false;
     }
@@ -324,6 +338,7 @@ fn decode(key: KeyEvent) -> Option<Key> {
         KeyCode::PageUp => Some(Key::PageUp),
         KeyCode::PageDown => Some(Key::PageDown),
         KeyCode::Tab => Some(Key::Tab),
+        KeyCode::BackTab => Some(Key::BackTab),
         _ => None,
     }
 }

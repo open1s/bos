@@ -2156,6 +2156,114 @@ fn the_send_now_arrow_sends_normally_when_idle(cx: &mut TestAppContext) {
     cx.update(|_, cx| shell.update(cx, |shell, _| shell.state.stop(&id)));
 }
 
+/// A chat another client wrote is opened here and continued: the store is the
+/// only hand-off, the earlier turns come back as context, and the new turn
+/// lands in the same transcript the other client reads.
+#[gpui::test]
+fn a_chat_written_by_another_client_can_be_continued_here(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    // This exercises the real turn path: the runner wakes the GPUI pump from a
+    // worker thread, which the deterministic scheduler refuses.
+    cx.dispatcher.allow_parking();
+    // A bound-but-silent loopback keeps the send gate green without answering.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let port = listener
+        .local_addr()
+        .expect("the bound loopback address")
+        .port();
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let home = scratch_home("gui-resume-disk");
+        let _ = std::fs::remove_dir_all(&home);
+        // The other client's state: a document plus its transcript, then
+        // closed. Nothing of this process is involved.
+        let seeded = {
+            let mut state = AppState::with_store(Store::open_at(home.clone()));
+            let id = state.active_id.clone().expect("an active session");
+            let session = state.store.session_mut(&id).expect("the session");
+            session
+                .messages
+                .push(ChatMessage::user("typed in the terminal"));
+            let mut reply = ChatMessage::assistant();
+            reply.text = "answered in the terminal".to_string();
+            session.messages.push(reply);
+            let session = session.clone();
+            state.store.save(&session).expect("the other client's save");
+            id
+        };
+        // This client opens the same home, as a relaunch does.
+        let mut state = AppState::with_store(Store::open_at(home));
+        state.active_id = Some(seeded.clone());
+        let mut provider = crate::settings::global::Provider {
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            ..Default::default()
+        };
+        provider.models.insert(
+            "local".to_string(),
+            crate::settings::global::ModelEntry {
+                model: "local-id".to_string(),
+                ..Default::default()
+            },
+        );
+        state
+            .settings
+            .global
+            .providers
+            .insert("p".to_string(), provider);
+        state.select_model("local");
+        let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+        Harness { shell }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+    let (id, transcript) = cx.update(|_, cx| {
+        shell.update(cx, |shell, _| {
+            let id = shell.state.active_id.clone().expect("an active session");
+            let (transcript, _) = shell
+                .state
+                .begin_turn_in(&id, "continued in the window")
+                .expect("the turn opens on a chat another client wrote");
+            (id, transcript)
+        })
+    });
+    // The context the other client left is what the turn starts from. The
+    // returned transcript is the context BEFORE this turn's row, exactly the
+    // conversation handed to the model.
+    let texts: Vec<&str> = transcript
+        .iter()
+        .map(|message| message.text.as_str())
+        .collect();
+    assert!(
+        texts.contains(&"typed in the terminal"),
+        "the earlier turn is part of this turn's context: {texts:?}"
+    );
+    assert!(
+        texts.contains(&"answered in the terminal"),
+        "the earlier reply is part of it too: {texts:?}"
+    );
+    assert!(
+        !texts.contains(&"continued in the window"),
+        "the new prompt is the model's input, not a prior row: {texts:?}"
+    );
+    // And the new row is in the store both clients read.
+    let stored = cx.update(|_, cx| {
+        shell
+            .read(cx)
+            .state
+            .store
+            .session(&id)
+            .expect("the session")
+            .messages
+            .iter()
+            .map(|message| message.text.clone())
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        stored.iter().any(|text| text == "continued in the window"),
+        "the window's turn is in the shared transcript: {stored:?}"
+    );
+    cx.update(|_, cx| shell.update(cx, |shell, _| shell.state.stop(&id)));
+}
+
 /// The copy is the measured reference string in both locales, and the
 /// composer's placeholder states exactly when the chord can keep its promise.
 #[gpui::test]

@@ -1,11 +1,12 @@
 //! The inspector column: the mock's third column.
 //!
 //! The concept draws a rail of sessions, the conversation, and then a column of
-//! facts about what the workspace is doing: the runtime's health, the jobs it is
-//! running, the goal behind them and the last few events that landed. Every one
-//! of those is something the client already holds - the host's status, the open
-//! projection, the session list - so this module is a painting of state the app
-//! gathered, not a source of its own.
+//! facts about what the workspace is doing: the plan the model is working
+//! through, the runtime's health, the jobs it is running, the goal behind them
+//! and the last few events that landed. Every one of those is something the
+//! client already holds - the open projection, the host's status, the session
+//! list - so this module is a painting of state the app gathered, not a source
+//! of its own.
 //!
 //! It is a plain data structure in and rows out, so the layout can be checked
 //! without a terminal: [`lines`] answers exactly the rows a frame of a given
@@ -68,6 +69,38 @@ pub(crate) struct Goal {
     pub(crate) max_rounds: u32,
 }
 
+/// How many plan steps the column draws before it folds the rest into one
+/// counted row.
+///
+/// The column is a summary beside a conversation, not the document: a long plan
+/// still shows its state above the composer, where the desktop draws the same
+/// panel, so the inspector spends a handful of rows on the steps a reader
+/// supervising the turn needs and counts what it leaves out.
+const PLAN_STEPS: usize = 5;
+
+/// Where one step of the open session's plan stands.
+///
+/// The three states are the agent's own vocabulary - untouched, being worked
+/// on, finished - so the column never invents a fourth mark for a step the plan
+/// does not describe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepState {
+    /// Not started yet.
+    Pending,
+    /// The step the model is working on now.
+    Active,
+    /// Finished.
+    Done,
+}
+
+/// One step of the plan the model last wrote.
+pub(crate) struct Step {
+    /// The model's own words for the step.
+    pub(crate) text: String,
+    /// Where the step stands.
+    pub(crate) state: StepState,
+}
+
 /// One agent behind the open session's work.
 ///
 /// The concept's column names the agents and their states; a terminal has the
@@ -78,8 +111,11 @@ pub(crate) struct Agent {
     /// The short description the model supplied, or the run's id when it gave
     /// none.
     pub(crate) name: String,
-    /// The record's own lifecycle word: `running`, `done` or `failed`.
-    pub(crate) status: String,
+    /// The roster's phase: `planning`, `working`, `waiting`, `completed`,
+    /// `failed` or `idle`.
+    pub(crate) phase: String,
+    /// The parent run's label, or the conversation when the run is a root.
+    pub(crate) parent: Option<String>,
     /// How deep below the conversation the run sits: one is a direct child.
     pub(crate) depth: usize,
 }
@@ -108,6 +144,8 @@ pub(crate) struct Board {
     pub(crate) running: usize,
     /// How long the Host has been up.
     pub(crate) uptime: String,
+    /// The plan the model is working through, in the model's own order.
+    pub(crate) plan: Vec<Step>,
     /// Calls the open session is running.
     pub(crate) active: Vec<Active>,
     /// Durable tasks that are running or queued workspace-wide.
@@ -135,45 +173,83 @@ pub(crate) fn lines(board: &Board, width: usize, rows: usize) -> Vec<Row> {
     let inner = width.saturating_sub(2);
     let mut painted: Vec<Row> = Vec::new();
 
-    // System status: what the runtime is and whether it is well.
-    painted.push(title("SYSTEM STATUS"));
-    painted.push(pair("Runtime Host", &board.host, board.host_tone, inner));
-    painted.push(pair("Runtime", "Ratatui", Tone::Body, inner));
-    painted.push(pair("Uptime", &board.uptime, Tone::Body, inner));
-    painted.push(pair(
-        "Sessions",
-        &board.sessions.to_string(),
-        Tone::Body,
-        inner,
-    ));
-    // The roster's size, not its liveness: an agent the Host lists is one that
-    // can be assigned work, which is not the same fact as one executing now.
-    painted.push(pair(
-        "Agents",
-        &match board.agents.len() {
-            0 => "none".to_string(),
-            1 => "1 run".to_string(),
-            n => format!("{n} runs"),
-        },
-        match board.agents.is_empty() {
-            true => Tone::Muted,
-            false => Tone::Body,
-        },
-        inner,
-    ));
-    painted.push(pair(
-        "Jobs",
-        &match board.running {
-            0 => "idle".to_string(),
-            1 => "1 running".to_string(),
-            n => format!("{n} running"),
-        },
-        match board.running {
-            0 => Tone::Muted,
-            _ => Tone::Warn,
-        },
-        inner,
-    ));
+    // The plan opens the column when the session has one: it is the fact a
+    // reader supervising a turn reads first, and the model writes it as durable
+    // session state, so a client that attached late still draws the steps it
+    // last wrote. A session with no plan keeps the concept's runtime summary
+    // instead - an empty list is not news, and the header already carries the
+    // host's verdict.
+    if board.plan.is_empty() {
+        // System status: what the runtime is and whether it is well.
+        painted.push(title("SYSTEM STATUS"));
+        painted.push(pair("Runtime Host", &board.host, board.host_tone, inner));
+        painted.push(pair("Runtime", "Ratatui", Tone::Body, inner));
+        painted.push(pair("Uptime", &board.uptime, Tone::Body, inner));
+        painted.push(pair(
+            "Sessions",
+            &board.sessions.to_string(),
+            Tone::Body,
+            inner,
+        ));
+        // The roster's size, not its liveness: an agent the Host lists is one
+        // that can be assigned work, which is not the same fact as one
+        // executing now.
+        painted.push(pair(
+            "Agents",
+            &match board.agents.len() {
+                0 => "none".to_string(),
+                1 => "1 run".to_string(),
+                n => format!("{n} runs"),
+            },
+            match board.agents.is_empty() {
+                true => Tone::Muted,
+                false => Tone::Body,
+            },
+            inner,
+        ));
+        painted.push(pair(
+            "Jobs",
+            &match board.running {
+                0 => "idle".to_string(),
+                1 => "1 running".to_string(),
+                n => format!("{n} running"),
+            },
+            match board.running {
+                0 => Tone::Muted,
+                _ => Tone::Warn,
+            },
+            inner,
+        ));
+    } else {
+        let done = board
+            .plan
+            .iter()
+            .filter(|step| step.state == StepState::Done)
+            .count();
+        painted.push(title_count(
+            "PLAN",
+            &format!("{done}/{}", board.plan.len()),
+            Tone::Body,
+            inner,
+        ));
+        for step in board.plan.iter().take(PLAN_STEPS) {
+            let (glyph, mark_tone) = step_mark(step.state);
+            let text_tone = match step.state {
+                StepState::Done => Tone::Muted,
+                _ => Tone::Body,
+            };
+            painted.push(vec![
+                (format!("{glyph} "), mark_tone),
+                (truncate(&step.text, inner.saturating_sub(2)), text_tone),
+            ]);
+        }
+        if board.plan.len() > PLAN_STEPS {
+            painted.push(vec![(
+                format!("  … {} more", board.plan.len() - PLAN_STEPS),
+                Tone::Muted,
+            )]);
+        }
+    }
 
     // Active jobs: the calls the reader can watch happen.
     painted.push(blank());
@@ -244,10 +320,12 @@ pub(crate) fn lines(board: &Board, width: usize, rows: usize) -> Vec<Row> {
     if board.agents.is_empty() {
         painted.push(vec![("No agent yet".to_string(), Tone::Muted)]);
     }
-    for agent in board.agents.iter().take(3) {
-        let (glyph, tone) = match agent.status.as_str() {
-            "running" => ("●", Tone::Warn),
-            "done" => ("✓", Tone::Ok),
+    for agent in board.agents.iter().take(4) {
+        let (glyph, tone) = match agent.phase.as_str() {
+            "planning" => ("◌", Tone::Muted),
+            "working" => ("●", Tone::Warn),
+            "waiting" => ("?", Tone::Warn),
+            "completed" => ("✓", Tone::Ok),
             "failed" => ("!", Tone::Error),
             _ => ("·", Tone::Muted),
         };
@@ -260,10 +338,20 @@ pub(crate) fn lines(board: &Board, width: usize, rows: usize) -> Vec<Row> {
         };
         painted.push(pair(
             &format!("{glyph} {nest}{}", agent.name),
-            &agent.status,
+            &agent.phase,
             tone,
             inner,
         ));
+        // The parent names the branch the child hangs from; the indent alone
+        // says only how deep, not whose child it is.
+        if let Some(parent) = agent.parent.as_deref().filter(|parent| !parent.is_empty())
+            && agent.depth > 1
+        {
+            painted.push(vec![(
+                format!("  {}↳ {parent}", "  ".repeat(agent.depth.saturating_sub(2))),
+                Tone::Muted,
+            )]);
+        }
     }
 
     // The goal, when there is one: rounds are the one honest progress bar this
@@ -314,6 +402,32 @@ fn elapsed(now: DateTime<Utc>, started: DateTime<Utc>) -> String {
 /// A section's name: the mock sets these in the muted ink, uppercase.
 fn title(word: &str) -> Row {
     vec![(word.to_string(), Tone::Muted)]
+}
+
+/// A section's name with its progress held against the right edge, the way a
+/// fact's value is: a plan's count belongs to the block under it, not to a row
+/// of its own.
+fn title_count(word: &str, value: &str, tone: Tone, width: usize) -> Row {
+    let room = width.saturating_sub(1);
+    let gap = room.saturating_sub(cells(word) + cells(value)).max(1);
+    vec![
+        (word.to_string(), Tone::Muted),
+        (" ".repeat(gap), Tone::Muted),
+        (value.to_string(), tone),
+    ]
+}
+
+/// One plan step's mark: untouched, being worked on, or finished.
+///
+/// The mark is the one colour-only signal in the column - the words beside it
+/// carry the step - and it matches the block above the composer, so the two
+/// views of one plan are read the same way.
+fn step_mark(state: StepState) -> (char, Tone) {
+    match state {
+        StepState::Pending => ('○', Tone::Muted),
+        StepState::Active => ('●', Tone::Accent),
+        StepState::Done => ('✓', Tone::Ok),
+    }
 }
 
 /// A section heading with the reference design's keyboard-accessible
@@ -442,6 +556,7 @@ mod tests {
             sessions: 3,
             running: 1,
             uptime: "2h 14m".to_string(),
+            plan: Vec::new(),
             active: vec![Active {
                 tool: "shell.run".to_string(),
                 started: at(14, 30),
@@ -485,6 +600,72 @@ mod tests {
         assert!(painted.iter().any(|row| row == "ACTIVE CALLS"));
         assert!(painted.iter().any(|row| row == "SESSION AGENTS"));
         assert!(painted.iter().any(|row| row == "SESSION ACTIVITY"));
+    }
+
+    #[test]
+    fn a_plan_opens_the_column_in_place_of_the_runtime_summary() {
+        let mut board = board();
+        board.plan = vec![
+            Step {
+                text: "read the frame".to_string(),
+                state: StepState::Done,
+            },
+            Step {
+                text: "draw the plan".to_string(),
+                state: StepState::Active,
+            },
+            Step {
+                text: "check the width".to_string(),
+                state: StepState::Pending,
+            },
+        ];
+        let rows = lines(&board, 30, 24);
+        let painted = text(&rows);
+        assert!(
+            painted[0].starts_with("PLAN") && painted[0].ends_with("1/3"),
+            "the plan opens the column with its progress: {:?}",
+            painted[0]
+        );
+        assert!(painted.iter().any(|row| row == "✓ read the frame"));
+        assert!(painted.iter().any(|row| row == "● draw the plan"));
+        assert!(painted.iter().any(|row| row == "○ check the width"));
+        assert!(
+            !painted.iter().any(|row| row.contains("SYSTEM STATUS")),
+            "the plan takes the block the runtime summary held: {painted:?}"
+        );
+        // The mark carries the state in the ink as well as in the glyph, so a
+        // monochrome terminal and a colour one agree on what is running.
+        assert!(
+            rows.iter().any(|runs| runs
+                .iter()
+                .any(|(mark, tone)| mark == "● " && *tone == Tone::Accent)),
+            "the running step wears the accent: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|runs| runs
+                .iter()
+                .any(|(mark, tone)| mark == "✓ " && *tone == Tone::Ok)),
+            "a finished step wears the done ink: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_long_plan_folds_the_steps_the_column_does_not_draw() {
+        let mut board = board();
+        board.plan = (0..8)
+            .map(|step| Step {
+                text: format!("step {step}"),
+                state: StepState::Pending,
+            })
+            .collect();
+        let painted = text(&lines(&board, 30, 24));
+        let drawn = painted.iter().filter(|row| row.starts_with('○')).count();
+        assert_eq!(drawn, PLAN_STEPS, "the column draws the plan's own budget");
+        assert!(
+            painted.iter().any(|row| row.contains("… 3 more")),
+            "the steps left out are counted: {painted:?}"
+        );
+        assert!(painted[0].ends_with("0/8"), "{:?}", painted[0]);
     }
 
     #[test]
@@ -617,12 +798,14 @@ mod tests {
         board.agents = vec![
             Agent {
                 name: "probe".to_string(),
-                status: "running".to_string(),
+                phase: "working".to_string(),
+                parent: None,
                 depth: 1,
             },
             Agent {
                 name: "port the rail".to_string(),
-                status: "done".to_string(),
+                phase: "completed".to_string(),
+                parent: Some("probe".to_string()),
                 depth: 2,
             },
         ];
@@ -631,22 +814,25 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_is_marked_by_its_status_and_nested_by_its_depth() {
+    fn an_agent_is_marked_by_its_phase_and_nested_by_its_depth() {
         let mut board = board();
         board.agents = vec![
             Agent {
                 name: "port the rail".to_string(),
-                status: "running".to_string(),
+                phase: "working".to_string(),
+                parent: None,
                 depth: 1,
             },
             Agent {
                 name: "child".to_string(),
-                status: "done".to_string(),
+                phase: "completed".to_string(),
+                parent: Some("port the rail".to_string()),
                 depth: 2,
             },
             Agent {
                 name: "other".to_string(),
-                status: "failed".to_string(),
+                phase: "failed".to_string(),
+                parent: None,
                 depth: 1,
             },
         ];
@@ -655,13 +841,13 @@ mod tests {
             .iter()
             .find(|row| row.contains("port the rail"))
             .expect("the running agent is listed");
-        assert!(running.contains('●'), "running is marked: {running:?}");
+        assert!(running.contains('●'), "working is marked: {running:?}");
         let child = painted
             .iter()
             .find(|row| row.contains("child"))
             .expect("the child is listed");
         assert!(child.contains('└'), "a child sits deeper: {child:?}");
-        assert!(child.contains('✓'), "done is marked: {child:?}");
+        assert!(child.contains('✓'), "completed is marked: {child:?}");
         let failed = painted
             .iter()
             .find(|row| row.contains("other"))

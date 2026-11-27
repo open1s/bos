@@ -35,7 +35,8 @@ use crate::model::{
 };
 use crate::runtime::contract::{
     CompactionOutcomeView, GoalState, MessageRole, MessageView, PlanItemStatus, PlanItemView,
-    SessionConfig, SessionGoalView, SessionProjection, ToolCallStatus, ToolCallView, TurnUsage,
+    SessionConfig, SessionGoalView, SessionProjection, SessionSummary, ToolCallStatus,
+    ToolCallView, TurnUsage,
 };
 use crate::runtime::ids::{MessageId, SessionId};
 use crate::store::Store;
@@ -106,6 +107,154 @@ impl SessionRepo {
         &self.trash_dir
     }
 
+    /// Whether a session's tag resolves to this workspace's directory.
+    ///
+    /// The tag a document carries may be an id this process did not mint (the
+    /// window registered the folder under a different id, or the terminal
+    /// resolved a nested root). The directory the document lives in is the
+    /// authority for which workspace it belongs to, so this compares resolved
+    /// directories, not tag strings: a chat in `<root>/.bsh/sessions` is this
+    /// workspace's chat whatever its tag says.
+    fn in_workspace_dir(&self, workspace: &str) -> bool {
+        self.store.dir_for_workspace(workspace) == self.store.dir_for_workspace(&self.workspace)
+    }
+
+    /// New or changed session documents another writer created since the last
+    /// check, filtered to this workspace.
+    pub(crate) fn refresh_sessions(&mut self) -> (Vec<Session>, Vec<String>, Vec<String>) {
+        let (added, changed, missing) = self.store.refresh_sessions();
+        let added = added
+            .into_iter()
+            .filter(|session| self.in_workspace_dir(&session.workspace))
+            .collect();
+        let changed = changed
+            .into_iter()
+            .filter(|id| {
+                self.store
+                    .session(id)
+                    .is_some_and(|session| self.in_workspace_dir(&session.workspace))
+            })
+            .collect();
+        let missing = missing
+            .into_iter()
+            .filter(|id| {
+                self.store
+                    .session(id)
+                    .is_some_and(|session| self.in_workspace_dir(&session.workspace))
+            })
+            .collect();
+        (added, changed, missing)
+    }
+
+    /// Load one older page of the stored transcript into its window.
+    ///
+    /// This is the shared `Store` page the window reads; the Host calls the
+    /// same one and answers with the widened projection.
+    pub(crate) fn load_older(&mut self, id: &str, count: usize) -> usize {
+        crate::session_access::SessionAccess::new(&mut self.store).older(id, count)
+    }
+
+    /// A list row from the document and the log's index.
+    pub(crate) fn summary_of(&self, id: &str) -> Option<SessionSummary> {
+        let session = self.store.session(id)?;
+        let (message_count, preview) = self
+            .store
+            .history_summary(id)
+            .unwrap_or((session.messages.len(), None));
+        Some(SessionSummary {
+            session_id: id.parse().ok()?,
+            title: session.title.clone(),
+            version: 0,
+            updated_at: seconds(session.updated_at),
+            message_count,
+            preview,
+            active_execution: None,
+            pending_approvals: 0,
+            pinned: session.pinned,
+            archived: session.archived_at.is_some(),
+        })
+    }
+
+    /// Bytes a session's stored log holds, from file metadata only.
+    pub(crate) fn history_bytes(&self, id: &str) -> u64 {
+        self.store.history_bytes(id)
+    }
+
+    /// One page of a session's stored trajectory log, and the page count.
+    pub(crate) fn trajectory_page(
+        &mut self,
+        id: &str,
+        page: usize,
+    ) -> (Vec<crate::history::ToolRow>, usize) {
+        crate::session_access::SessionAccess::new(&mut self.store).trajectory_page(id, page)
+    }
+
+    /// The durable change-then-verify evidence for one session.
+    pub(crate) fn goal_progress(&self, id: &str) -> Option<crate::model::GoalProgress> {
+        self.store.goal_progress(id)
+    }
+
+    /// Persist the change-then-verify evidence for one session.
+    pub(crate) fn save_goal_progress(&self, id: &str, progress: &crate::model::GoalProgress) {
+        let _ = self.store.save_goal_progress(id, progress);
+    }
+
+    /// Forget a settled round's evidence.
+    pub(crate) fn clear_goal_progress(&self, id: &str) {
+        self.store.clear_goal_progress(id);
+    }
+
+    /// Claim the cross-process turn lock for one session.
+    pub(crate) fn try_turn_lock(&self, id: &str) -> Option<hostkit::coord::FileLock> {
+        self.store.try_turn_lock(id)
+    }
+
+    /// Apply the goal transition a turn's goal tools recorded.
+    ///
+    /// The fence is the goal identity/revision the turn started under. A reader
+    /// who edited, paused or cleared the goal while the turn ran has moved that
+    /// fence, and the late settlement is discarded rather than overwriting the
+    /// newer decision.
+    pub(crate) fn settle_goal_from_turn(
+        &mut self,
+        id: &str,
+        fence: &agent::goal::GoalFence,
+        next: &crate::model::Goal,
+    ) -> bool {
+        // The document is the authority for a late settlement: the turn's own
+        // save may have merged a goal the reader changed elsewhere, and the
+        // in-memory row can still be the pre-merge copy.
+        let Some(Some(disk_goal)) = self.store.goal_from_document(id) else {
+            return false;
+        };
+        if !disk_goal.is_current(fence) {
+            return false;
+        }
+        let Some(session) = self.store.session_mut(id) else {
+            return false;
+        };
+        let Some(goal) = session.goal.as_mut() else {
+            return false;
+        };
+        if !goal.is_current(fence) {
+            return false;
+        }
+        *goal = next.clone();
+        session.updated_at = crate::runtime::clock::now();
+        let session = session.clone();
+        self.store.save_document(&session).is_ok()
+    }
+
+    /// Re-read one session's document and transcript after another writer moved it.
+    pub(crate) fn reload_session(&mut self, id: &str) {
+        self.store.reload_session(id);
+    }
+
+    /// Forget a session the shared store no longer holds.
+    pub(crate) fn forget_session(&mut self, id: &str) {
+        self.store.remove(id);
+    }
+
     /// Every session this workspace holds, newest first.
     ///
     /// Rows start metadata-only; [Self::hydrate] reads one's document and
@@ -114,7 +263,7 @@ impl SessionRepo {
         self.store
             .sessions
             .iter()
-            .filter(|session| session.workspace == self.workspace)
+            .filter(|session| self.in_workspace_dir(&session.workspace))
             .collect()
     }
 
@@ -244,7 +393,7 @@ impl SessionRepo {
         crate::trash::entries(&self.trash_dir)
             .into_iter()
             .filter(|entry| {
-                entry.envelope.kind == "session" && entry.envelope.workspace == self.workspace
+                entry.envelope.kind == "session" && self.in_workspace_dir(&entry.envelope.workspace)
             })
             .collect()
     }
@@ -331,6 +480,14 @@ impl SessionRepo {
             return Err(SessionRepoError::Missing(id.to_string()));
         };
         let base = session.loaded_from + session.messages.len();
+        // The window names an empty session from its first prompt; the Host
+        // writes the same title so a terminal-created chat is not left as the
+        // clock name the composer gave it.
+        if session.messages.is_empty()
+            && crate::model::Session::title_is_placeholder(&session.title)
+        {
+            session.title = crate::model::Session::title_from(text, crate::i18n::Lang::En);
+        }
         session.messages.push(ChatMessage::user(text));
         session.messages.push(ChatMessage::assistant());
         session.updated_at = crate::runtime::clock::now();
@@ -394,12 +551,19 @@ impl SessionRepo {
     }
 
     /// Close the turn's answer row with its text and usage.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_turn(
         &mut self,
         id: &str,
         index: usize,
         text: &str,
         usage: Option<&TurnUsage>,
+        reasoning: &str,
+        parts: &[TurnPart],
+        first_output: Option<u64>,
+        model: &str,
+        skills: &[crate::model::SkillInvocation],
+        injections: &[crate::model::ContextInjection],
     ) -> Result<(), SessionRepoError> {
         let Some(session) = self.store.session_mut(id) else {
             return Err(SessionRepoError::Missing(id.to_string()));
@@ -408,12 +572,31 @@ impl SessionRepo {
             return Err(SessionRepoError::Missing(format!("{id} row {index}")));
         };
         row.text = text.to_string();
+        row.reasoning = reasoning.to_string();
+        row.parts = parts.to_vec();
+        // An ask_user call presents its questions on the assistant row, the
+        // same fact the window records when the tool result says it landed.
+        if row.question.is_none() {
+            let question = row
+                .tools
+                .iter()
+                .rev()
+                .find(|tool| {
+                    tool.name == "ask_user"
+                        && tool
+                            .output
+                            .as_deref()
+                            .is_some_and(|output| output.contains("presented"))
+                })
+                .and_then(|tool| crate::model::QuestionBlock::from_tool_args(&tool.args));
+            row.question = question;
+        }
         if let Some(usage) = usage {
             row.meta.get_or_insert_with(MessageMeta::default).usage = Some(MessageUsage {
                 prompt_tokens: usage.prompt_tokens,
                 completion_tokens: usage.completion_tokens,
                 cached_tokens: usage.cached_tokens,
-                ..MessageUsage::default()
+                model: model.to_string(),
             });
         }
         let finished = crate::runtime::clock::now();
@@ -421,8 +604,16 @@ impl SessionRepo {
         timing.ms = timing
             .start
             .map(|start| finished.saturating_sub(start).saturating_mul(1000));
+        timing.first_output = first_output;
         timing.start.get_or_insert(finished);
         session.updated_at = finished;
+        crate::runtime::prompt_facts::record_skills(session, index.saturating_sub(1), skills);
+        crate::runtime::prompt_facts::record_injections(
+            session,
+            index.saturating_sub(1),
+            injections,
+        );
+        crate::runtime::audit_count::record_session_audit(session);
         let session = session.clone();
         self.save(&session)
     }
@@ -447,6 +638,7 @@ impl SessionRepo {
             .map(|start| finished.saturating_sub(start).saturating_mul(1000));
         timing.start.get_or_insert(finished);
         session.updated_at = finished;
+        crate::runtime::audit_count::record_session_audit(session);
         let session = session.clone();
         let _ = self.save(&session);
     }
@@ -484,6 +676,7 @@ impl SessionRepo {
         };
         row.error = Some(error.to_string());
         session.updated_at = crate::runtime::clock::now();
+        crate::runtime::audit_count::record_session_audit(session);
         let session = session.clone();
         self.save(&session)
     }
@@ -590,19 +783,119 @@ impl SessionRepo {
         }
     }
 
+    /// Mark a manual `/compact` as running on the session document.
+    pub(crate) fn begin_compact_command(&mut self, id: &str) {
+        if let Some(session) = self.store.session_mut(id) {
+            session.compact_command = Some(crate::model::CompactCommand {
+                started_at: crate::runtime::clock::now(),
+                outcome: None,
+            });
+            let session = session.clone();
+            let _ = self.save_document(&session);
+        }
+    }
+
+    /// Record why a manual `/compact` failed, leaving its command row visible.
+    pub(crate) fn fail_compact_command(&mut self, id: &str, text: impl Into<String>) {
+        if let Some(session) = self.store.session_mut(id) {
+            let Some(command) = session.compact_command.as_mut() else {
+                return;
+            };
+            command.outcome = Some(crate::model::CompactOutcome {
+                text: text.into(),
+                error: true,
+            });
+            let session = session.clone();
+            let _ = self.save_document(&session);
+        }
+    }
+
+    /// Drop the `/compact` row once a checkpoint marker replaces it.
+    pub(crate) fn clear_compact_command(&mut self, id: &str) {
+        if let Some(session) = self.store.session_mut(id)
+            && session.compact_command.take().is_some()
+        {
+            let session = session.clone();
+            let _ = self.save_document(&session);
+        }
+    }
+
+    /// Record one automatic checkpoint that landed before a turn streamed.
+    pub(crate) fn record_automatic_compaction(
+        &mut self,
+        id: &str,
+        folded: u64,
+        before_tokens: usize,
+        summary: &str,
+    ) {
+        if let Some(session) = self.store.session_mut(id) {
+            let at = crate::runtime::clock::now();
+            let replayed = usize::from(session.compacted > 0 && !session.compactions.is_empty());
+            let folded = folded as usize;
+            let start = session.loaded_from.saturating_add(
+                session
+                    .messages
+                    .len()
+                    .saturating_sub(folded.saturating_sub(replayed)),
+            );
+            if start > session.compacted && start <= session.loaded_from + session.messages.len() {
+                session.compacted = start;
+                session.compact_command = None;
+                let after =
+                    session.loaded_from + crate::runtime::transcript::checkpoint_slot(session);
+                session.compactions.push(CompactionRecord {
+                    at,
+                    items: folded.saturating_sub(replayed),
+                    tokens: before_tokens,
+                    summary: summary.to_string(),
+                    manual: false,
+                    after,
+                });
+                session.updated_at = at;
+                let session = session.clone();
+                let _ = self.save_document(&session);
+            }
+        }
+    }
+
+    /// The projection's compaction view, from the stored records.
+    pub(crate) fn compaction_view(
+        &self,
+        id: &str,
+    ) -> Option<crate::runtime::contract::CompactionOutcomeView> {
+        let session = self.store.session(id)?;
+        session
+            .compactions
+            .last()
+            .map(|record| crate::runtime::contract::CompactionOutcomeView {
+                ok: true,
+                folded: record.items as u64,
+                summary: Some(record.summary.clone()),
+                error: None,
+                at: seconds(record.at),
+            })
+    }
+
     /// Record one landed compaction in the session's own history.
     pub(crate) fn record_compaction(&mut self, id: &str, folded: usize, summary: &str) {
         if let Some(session) = self.store.session_mut(id) {
             let at = crate::runtime::clock::now();
+            // `folded` is a count of rows, not a global index. The boundary is
+            // that count back from the end of the loaded window, exactly the
+            // span the summarizer was handed.
+            let start = session
+                .loaded_from
+                .saturating_add(session.messages.len().saturating_sub(folded));
+            let after = session.loaded_from + crate::runtime::transcript::checkpoint_slot(session);
             session.compactions.push(CompactionRecord {
                 at,
                 items: folded,
                 tokens: 0,
                 summary: summary.to_string(),
                 manual: true,
-                after: session.loaded_from + session.messages.len(),
+                after,
             });
-            session.compacted = session.compacted.max(folded);
+            session.compacted = session.compacted.max(start);
             session.updated_at = at;
             let session = session.clone();
             let _ = self.save_document(&session);
@@ -614,13 +907,44 @@ impl SessionRepo {
     /// The permission is the Host's own session permission, which the desktop
     /// keeps on the workspace rather than on the chat; a document that does
     /// not carry one takes the Host's.
+    /// The bounded timeline of the newest `count` messages.
+    pub(crate) fn timeline_page(
+        &self,
+        session: &Session,
+        permission: &str,
+        version: u64,
+        count: usize,
+    ) -> SessionProjection {
+        let split = session.messages.len().saturating_sub(count);
+        // No copy of the skipped messages: only the tail is mapped.
+        projection_from_session_slice(
+            session,
+            &session.messages[split..],
+            session.loaded_from + split,
+            permission,
+            version,
+            true,
+        )
+    }
+
+    /// The bounded timeline of a stored session, built without the full
+    /// projection's tool text.
+    pub(crate) fn timeline_of(
+        &self,
+        session: &Session,
+        permission: &str,
+        version: u64,
+    ) -> SessionProjection {
+        projection_from_session(session, permission, version, true)
+    }
+
     pub(crate) fn project(
         &self,
         session: &Session,
         permission: &str,
         version: u64,
     ) -> SessionProjection {
-        projection_from_session(session, permission, version)
+        projection_from_session(session, permission, version, false)
     }
 }
 
@@ -683,15 +1007,239 @@ fn message_id(session: &SessionId, row: usize) -> MessageId {
     MessageId::derived(&format!("{session}:{row}"))
 }
 
+/// How much of one call's arguments and output a timeline projection carries.
+///
+/// The transcript paints one compact row per call and at most three output
+/// lines; the detail pane asks for the one call it shows. Two kilobytes is
+/// comfortably more than either reader draws.
+pub(crate) const TIMELINE_TOOL_PREVIEW: usize = 2048;
+
+/// One stored call as the contract draws it.
+/// One stored call with its text cut to the timeline's preview.
+fn bounded_tool_call_view(call: &ToolEvent, step: usize, at: DateTime<Utc>) -> ToolCallView {
+    let keep_output = call
+        .output
+        .as_deref()
+        .is_some_and(react::tool::ToolResult::text_is_error);
+    let keep_args = call.name.contains("patch")
+        || call.name.contains("ask_user")
+        || call.name.contains("question");
+    let started_at = call.at.map(millis).unwrap_or(at);
+    let finished_at = call
+        .ms
+        .map(|ms| millis(started_at.timestamp_millis().max(0) as u64 + ms));
+    ToolCallView {
+        execution_id: None,
+        step: (step + 1) as u64,
+        tool: call.name.clone(),
+        summary: summarize(&call.args),
+        args: if keep_args {
+            preview_text(&call.args, TIMELINE_TOOL_PREVIEW)
+        } else {
+            omitted(&call.args)
+        },
+        status: match &call.output {
+            None => ToolCallStatus::Running,
+            Some(output) if react::tool::ToolResult::text_is_error(output) => {
+                ToolCallStatus::Failed
+            }
+            Some(_) => ToolCallStatus::Completed,
+        },
+        output: call.output.as_deref().map(|text| {
+            if keep_output {
+                preview_text(text, TIMELINE_TOOL_PREVIEW)
+            } else {
+                omitted(text)
+            }
+        }),
+        duration_ms: call.ms,
+        started_at,
+        finished_at,
+    }
+}
+
+fn tool_call_view(call: &ToolEvent, step: usize, at: DateTime<Utc>) -> ToolCallView {
+    let started_at = call.at.map(millis).unwrap_or(at);
+    let finished_at = call
+        .ms
+        .map(|ms| millis(started_at.timestamp_millis().max(0) as u64 + ms));
+    ToolCallView {
+        execution_id: None,
+        step: (step + 1) as u64,
+        tool: call.name.clone(),
+        summary: summarize(&call.args),
+        args: call.args.clone(),
+        status: match &call.output {
+            None => ToolCallStatus::Running,
+            Some(output) if react::tool::ToolResult::text_is_error(output) => {
+                ToolCallStatus::Failed
+            }
+            Some(_) => ToolCallStatus::Completed,
+        },
+        output: call.output.clone(),
+        duration_ms: call.ms,
+        started_at,
+        finished_at,
+    }
+}
+
+/// The instant a stored message was committed, the same fallback the
+/// projection uses for a record without timing.
+fn message_at(message: &ChatMessage, created_at: DateTime<Utc>) -> DateTime<Utc> {
+    message
+        .timing()
+        .and_then(|timing| timing.start)
+        .map(seconds)
+        .unwrap_or(created_at)
+}
+
+/// One stored call, complete, by its position in the projection's order.
+///
+/// The order is the projection's own - messages in stored order, each
+/// message's calls in step order - so a client that holds the timeline's index
+/// names the call the reader opened without the whole transcript being sent
+/// back.
+pub(crate) fn call_at(session: &Session, index: usize) -> Option<ToolCallView> {
+    let created_at = seconds(session.created_at);
+    let mut seen = 0usize;
+    for message in &session.messages {
+        if index < seen + message.tools.len() {
+            let step = index - seen;
+            let at = message_at(message, created_at);
+            return Some(tool_call_view(&message.tools[step], step, at));
+        }
+        seen += message.tools.len();
+    }
+    None
+}
+
+/// Cut every call's arguments and output to a preview, marking the cut.
+///
+/// A timeline paints one compact row per call; the full text is the detail
+/// pane's business, and that pane asks for the one call it shows. Without the
+/// cut a long run's projection carries tens of megabytes no timeline reads.
+/// The timeline form: only what a call's row draws.
+///
+/// Completed text is omitted with the marker (opening the row fetches it); a
+/// failed call keeps its output and a patch or question keeps its arguments.
+pub(crate) fn timeline_view(source: &SessionProjection) -> SessionProjection {
+    SessionProjection {
+        session_id: source.session_id,
+        version: source.version,
+        title: source.title.clone(),
+        created_at: source.created_at,
+        updated_at: source.updated_at,
+        messages: source.messages.clone(),
+        loaded_from: source.loaded_from,
+        audit: source.audit,
+        tool_calls: source.tool_calls.iter().map(timeline_call).collect(),
+        plan: source.plan.clone(),
+        executions: source.executions.clone(),
+        approvals: source.approvals.clone(),
+        config: source.config.clone(),
+        compaction: source.compaction.clone(),
+        goal: source.goal.clone(),
+        feedback: source.feedback.clone(),
+        trashed: source.trashed,
+        pinned: source.pinned,
+        archived: source.archived,
+    }
+}
+
+fn timeline_call(call: &ToolCallView) -> ToolCallView {
+    let keep_output = call.status == ToolCallStatus::Failed;
+    let keep_args = call.tool.contains("patch")
+        || call.tool.contains("ask_user")
+        || call.tool.contains("question");
+    ToolCallView {
+        execution_id: call.execution_id,
+        step: call.step,
+        tool: call.tool.clone(),
+        summary: call.summary.clone(),
+        args: if keep_args {
+            preview_text(&call.args, TIMELINE_TOOL_PREVIEW)
+        } else {
+            omitted(&call.args)
+        },
+        status: call.status,
+        output: call.output.as_deref().map(|text| {
+            if keep_output {
+                preview_text(text, TIMELINE_TOOL_PREVIEW)
+            } else {
+                omitted(text)
+            }
+        }),
+        duration_ms: call.duration_ms,
+        started_at: call.started_at,
+        finished_at: call.finished_at,
+    }
+}
+
+/// The omission marker, or empty for no text.
+fn omitted(text: &str) -> String {
+    if text.is_empty() {
+        String::new()
+    } else {
+        preview_text(text, 0)
+    }
+}
+
+pub(crate) fn bound_tool_text(projection: &mut SessionProjection, preview: usize) {
+    for call in &mut projection.tool_calls {
+        call.args = preview_text(&call.args, preview);
+        if let Some(output) = call.output.as_mut() {
+            *output = preview_text(output, preview);
+        }
+    }
+}
+
+/// The first `preview` characters of `text`, with a marker when it was cut.
+fn preview_text(text: &str, preview: usize) -> String {
+    let total = text.chars().count();
+    if total <= preview {
+        return text.to_string();
+    }
+    let mut kept: String = text.chars().take(preview).collect();
+    kept.push_str(&format!(
+        "\n{} {preview} of {total} chars]",
+        crate::runtime::contract::TOOL_PREVIEW_MARKER
+    ));
+    kept
+}
+
 /// Map the stored transcript onto the contract's read model.
-fn projection_from_session(session: &Session, permission: &str, version: u64) -> SessionProjection {
+fn projection_from_session(
+    session: &Session,
+    permission: &str,
+    version: u64,
+    bound: bool,
+) -> SessionProjection {
+    projection_from_session_slice(
+        session,
+        &session.messages,
+        session.loaded_from,
+        permission,
+        version,
+        bound,
+    )
+}
+
+/// Map one slice of the stored transcript, with the row number it starts at.
+fn projection_from_session_slice(
+    session: &Session,
+    stored: &[ChatMessage],
+    loaded_from: usize,
+    permission: &str,
+    version: u64,
+    bound: bool,
+) -> SessionProjection {
     let session_id: SessionId = session.id.parse().unwrap_or_else(|_| SessionId::new());
     let created_at = seconds(session.created_at);
     let updated_at = seconds(session.updated_at);
-    let mut messages = Vec::with_capacity(session.messages.len());
+    let mut messages = Vec::with_capacity(stored.len());
     let mut tool_calls = Vec::new();
-    for (offset, message) in session.messages.iter().enumerate() {
-        let row = session.loaded_from + offset;
+    for (offset, message) in stored.iter().enumerate() {
+        let row = loaded_from + offset;
         let at = message
             .timing()
             .and_then(|timing| timing.start)
@@ -704,6 +1252,7 @@ fn projection_from_session(session: &Session, permission: &str, version: u64) ->
                 Role::Assistant => MessageRole::Assistant,
             },
             text: message.text.clone(),
+            reasoning: message.reasoning.clone(),
             at,
             execution_id: None,
             compaction: false,
@@ -718,27 +1267,10 @@ fn projection_from_session(session: &Session, permission: &str, version: u64) ->
                 }),
         });
         for (step, call) in message.tools.iter().enumerate() {
-            let started_at = call.at.map(millis).unwrap_or(at);
-            let finished_at = call
-                .ms
-                .map(|ms| millis(started_at.timestamp_millis().max(0) as u64 + ms));
-            tool_calls.push(ToolCallView {
-                execution_id: None,
-                step: (step + 1) as u64,
-                tool: call.name.clone(),
-                summary: summarize(&call.args),
-                args: call.args.clone(),
-                status: match &call.output {
-                    None => ToolCallStatus::Running,
-                    Some(output) if react::tool::ToolResult::text_is_error(output) => {
-                        ToolCallStatus::Failed
-                    }
-                    Some(_) => ToolCallStatus::Completed,
-                },
-                output: call.output.clone(),
-                duration_ms: call.ms,
-                started_at,
-                finished_at,
+            tool_calls.push(if bound {
+                bounded_tool_call_view(call, step, at)
+            } else {
+                tool_call_view(call, step, at)
             });
         }
     }
@@ -753,6 +1285,13 @@ fn projection_from_session(session: &Session, permission: &str, version: u64) ->
             at: seconds(record.at),
         });
     SessionProjection {
+        loaded_from: session.loaded_from as u64,
+        audit: crate::runtime::contract::SessionAuditView {
+            turns: session.audit.turns,
+            calls: session.audit.calls,
+            ok: session.audit.ok,
+            failed: session.audit.failed,
+        },
         session_id,
         version,
         title: session.title.clone(),
@@ -921,4 +1460,323 @@ fn millis(at: u64) -> DateTime<Utc> {
     Utc.timestamp_millis_opt(at as i64)
         .single()
         .unwrap_or_else(Utc::now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Session;
+
+    /// A call is named by the position the timeline gives it: messages in
+    /// stored order, each message's calls in step order.
+    #[test]
+    fn a_call_is_found_by_its_position_in_the_timeline() {
+        let mut session = Session::new("ws", "calls");
+        session.messages.push(ChatMessage::user("first"));
+        let mut assistant = ChatMessage::assistant();
+        for (index, name) in ["read_file", "grep", "bash"].iter().enumerate() {
+            assistant.tools.push(ToolEvent {
+                name: name.to_string(),
+                args: format!("{{\"step\":{index}}}"),
+                output: Some("ok".to_string()),
+                ms: Some(3),
+                at: None,
+            });
+        }
+        session.messages.push(assistant);
+        let call = call_at(&session, 1).expect("the second call");
+        assert_eq!(call.tool, "grep", "the index counts calls in stored order");
+        assert_eq!(call.step, 2, "step is the call's place in its message");
+        assert_eq!(call.output.as_deref(), Some("ok"));
+        assert!(call_at(&session, 3).is_none(), "past the last call");
+    }
+
+    /// The wire form is a fraction of the projection.
+    #[test]
+    fn the_timeline_payload_is_a_fraction_of_the_projection() {
+        let mut session = Session::new("ws", "payload");
+        session.messages.push(crate::model::ChatMessage::user("go"));
+        let mut assistant = crate::model::ChatMessage::assistant();
+        let long = "x".repeat(2_000);
+        for _ in 0..2_000 {
+            assistant.tools.push(crate::model::ToolEvent {
+                name: "grep".to_string(),
+                args: long.clone(),
+                output: Some(long.clone()),
+                ms: Some(3),
+                at: None,
+            });
+        }
+        session.messages.push(assistant);
+        let projection = projection_from_session(&session, "workspace-write", 0, false);
+        let raw = serde_json::to_vec(&projection)
+            .expect("the projection encodes")
+            .len();
+        let view = timeline_view(&projection);
+        let wire = serde_json::to_vec(&view)
+            .expect("the timeline encodes")
+            .len();
+        assert!(
+            wire * 10 < raw,
+            "the timeline is {wire} bytes against {raw} for the projection"
+        );
+    }
+
+    #[test]
+    fn a_timeline_row_carries_only_what_the_row_draws() {
+        let mut session = Session::new("ws", "timeline");
+        session.messages.push(crate::model::ChatMessage::user("go"));
+        let mut assistant = crate::model::ChatMessage::assistant();
+        assistant.tools.push(crate::model::ToolEvent {
+            name: "grep".to_string(),
+            args: "{\"pattern\":\"x\"}".to_string(),
+            output: Some("y".repeat(5_000)),
+            ms: Some(3),
+            at: None,
+        });
+        assistant.tools.push(crate::model::ToolEvent {
+            name: "patch".to_string(),
+            args: "x".repeat(5_000),
+            output: Some("done".to_string()),
+            ms: None,
+            at: None,
+        });
+        session.messages.push(assistant);
+        let mut projection = projection_from_session(&session, "workspace-write", 0, false);
+        projection.tool_calls[0].status = ToolCallStatus::Failed;
+        let view = timeline_view(&projection);
+        let failed = &view.tool_calls[0];
+        assert!(
+            failed.output.as_deref().unwrap_or_default().len() > 100,
+            "a failed row keeps its output"
+        );
+        assert!(
+            failed
+                .args
+                .contains(crate::runtime::contract::TOOL_PREVIEW_MARKER),
+            "an omitted argument says it was omitted: {}",
+            failed.args
+        );
+        let patch = &view.tool_calls[1];
+        assert!(
+            patch.args.len() > 100,
+            "a patch row keeps the change it draws"
+        );
+        assert!(
+            patch
+                .output
+                .as_deref()
+                .unwrap_or_default()
+                .contains(crate::runtime::contract::TOOL_PREVIEW_MARKER),
+            "a completed output is omitted and says so"
+        );
+    }
+
+    #[test]
+    fn a_timeline_preview_cuts_text_and_says_so() {
+        let long = "é".repeat(30);
+        let cut = preview_text(&long, 10);
+        assert_eq!(
+            cut.chars().filter(|character| *character == 'é').count(),
+            10
+        );
+        assert!(
+            cut.contains(crate::runtime::contract::TOOL_PREVIEW_MARKER),
+            "{cut}"
+        );
+        assert!(cut.ends_with("10 of 30 chars]"), "{cut}");
+        assert_eq!(
+            preview_text("short", 10),
+            "short",
+            "a fitting text is whole"
+        );
+    }
+
+    /// A terminal turn writes the skills it loaded onto the prompt row, so the
+    /// window that opens the session later shows what the model received.
+    #[test]
+    fn finish_turn_records_the_prompt_skills() {
+        let base = std::env::temp_dir().join(format!("bsh-repo-skills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut store = Store::open_at(base.clone());
+        let mut session = Session::new("ws", "skills chat");
+        session
+            .messages
+            .push(crate::model::ChatMessage::user("/ship it"));
+        let mut assistant = crate::model::ChatMessage::assistant();
+        assistant.tools.push(crate::model::ToolEvent {
+            name: "ask_user".to_string(),
+            args: r#"{"questions":[{"question":"Ship?","options":["yes","no"]}]}"#.to_string(),
+            output: Some("questions presented".to_string()),
+            ms: None,
+            at: None,
+        });
+        session.messages.push(assistant);
+        store.save(&session).expect("the session");
+        store.insert(session.clone());
+        let mut repo = SessionRepo {
+            store,
+            workspace: "ws".to_string(),
+            workspace_name: "ws".to_string(),
+            trash_dir: base.join("trash"),
+        };
+        let skills = [crate::model::SkillInvocation {
+            name: "ship".to_string(),
+            content: "ship it carefully".to_string(),
+        }];
+        let injections = [crate::model::ContextInjection {
+            kind: "context".to_string(),
+            content: "AGENTS".to_string(),
+            source: "AGENTS.md".to_string(),
+        }];
+        repo.finish_turn(
+            &session.id,
+            1,
+            "done",
+            None,
+            "",
+            &[],
+            None,
+            "model",
+            &skills,
+            &injections,
+        )
+        .expect("the turn save");
+        let saved = repo.snapshot_of(&session.id).expect("the saved session");
+        assert_eq!(saved.messages[0].skills, skills);
+        assert_eq!(saved.messages[0].injections, injections);
+        let question = saved.messages[1]
+            .question
+            .as_ref()
+            .expect("the question row");
+        assert_eq!(question.questions[0].question, "Ship?");
+    }
+
+    /// The Host's compaction boundary is a global index, not the folded count.
+    #[test]
+    fn record_compaction_sets_the_global_boundary() {
+        let base = std::env::temp_dir().join(format!("bsh-repo-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut store = Store::open_at(base.clone());
+        let mut session = Session::new("ws", "compact chat");
+        for index in 0..4 {
+            session
+                .messages
+                .push(crate::model::ChatMessage::user(format!("row {index}")));
+        }
+        store.save(&session).expect("the session");
+        store.insert(session.clone());
+        let mut repo = SessionRepo {
+            store,
+            workspace: "ws".to_string(),
+            workspace_name: "ws".to_string(),
+            trash_dir: base.join("trash"),
+        };
+        repo.record_compaction(&session.id, 2, "summary");
+        let saved = repo.snapshot_of(&session.id).expect("the saved session");
+        assert_eq!(saved.compacted, 2);
+        assert_eq!(saved.compactions.last().expect("a record").after, 4);
+    }
+
+    /// An automatic checkpoint lands with manual=false and its own token count.
+    #[test]
+    fn record_automatic_compaction_marks_the_checkpoint_automatic() {
+        let base = std::env::temp_dir().join(format!("bsh-repo-auto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut store = Store::open_at(base.clone());
+        let mut session = Session::new("ws", "auto compact");
+        for index in 0..4 {
+            session
+                .messages
+                .push(crate::model::ChatMessage::user(format!("row {index}")));
+        }
+        store.save(&session).expect("the session");
+        store.insert(session.clone());
+        let mut repo = SessionRepo {
+            store,
+            workspace: "ws".to_string(),
+            workspace_name: "ws".to_string(),
+            trash_dir: base.join("trash"),
+        };
+        repo.record_automatic_compaction(&session.id, 2, 900, "auto summary");
+        let saved = repo.snapshot_of(&session.id).expect("the saved session");
+        assert_eq!(saved.compacted, 2);
+        let record = saved.compactions.last().expect("a record");
+        assert!(!record.manual);
+        assert_eq!(record.tokens, 900);
+        assert_eq!(record.items, 2);
+    }
+
+    /// A manual compaction's command row follows the window's lifecycle.
+    #[test]
+    fn the_compact_command_row_is_started_failed_and_cleared() {
+        let base = std::env::temp_dir().join(format!("bsh-repo-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut store = Store::open_at(base.clone());
+        let session = Session::new("ws", "compact command");
+        store.save(&session).expect("the session");
+        store.insert(session.clone());
+        let mut repo = SessionRepo {
+            store,
+            workspace: "ws".to_string(),
+            workspace_name: "ws".to_string(),
+            trash_dir: base.join("trash"),
+        };
+        repo.begin_compact_command(&session.id);
+        let saved = repo.snapshot_of(&session.id).expect("the session");
+        let command = saved.compact_command.as_ref().expect("the command row");
+        assert!(command.outcome.is_none());
+        repo.fail_compact_command(&session.id, "no history");
+        let saved = repo.snapshot_of(&session.id).expect("the session");
+        let outcome = saved
+            .compact_command
+            .as_ref()
+            .and_then(|command| command.outcome.as_ref())
+            .expect("the failure row");
+        assert!(outcome.error);
+        repo.clear_compact_command(&session.id);
+        let saved = repo.snapshot_of(&session.id).expect("the session");
+        assert!(saved.compact_command.is_none());
+    }
+
+    /// A goal settlement from a turn is applied only at the fence it started
+    /// under, and is then the durable copy the next build reads.
+    #[test]
+    fn a_turn_settles_its_goal_at_the_fence_it_started_under() {
+        let base = std::env::temp_dir().join(format!("bsh-repo-goal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("workspace");
+        std::fs::create_dir_all(&root).expect("the workspace");
+        let mut store = Store::open_over(
+            &[("ws".to_string(), root.display().to_string())],
+            base.join("quarantine"),
+        );
+        let mut session = Session::new("ws", "goal chat");
+        let goal = crate::model::Goal::new("finish it", Some(3)).expect("a goal");
+        let fence = agent::tools::GoalStore::new(goal.clone())
+            .fence()
+            .expect("a fence");
+        session.goal = Some(goal.clone());
+        let id = session.id.clone();
+        store.save(&session).expect("the session");
+        store.insert(session);
+
+        let mut repo = SessionRepo::open(
+            "ws",
+            "workspace",
+            &root,
+            base.join("quarantine"),
+            base.join("trash"),
+            Vec::new(),
+        );
+        let mut completed = goal;
+        assert!(completed.complete());
+        assert!(repo.settle_goal_from_turn(&id, &fence, &completed));
+        assert_eq!(
+            repo.snapshot_of(&id).expect("the chat").goal.unwrap().state,
+            agent::goal::GoalState::Completed
+        );
+        // A second, stale settlement cannot rewrite the completed goal.
+        assert!(!repo.settle_goal_from_turn(&id, &fence, &completed));
+    }
 }

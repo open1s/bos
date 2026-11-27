@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
+use crate::model::ChatMessage;
 use crate::runtime::authz::Principal;
 use crate::runtime::config::RuntimeConfig;
 use crate::runtime::contract::{
@@ -351,10 +352,180 @@ fn accepted(outcome: &CommandOutcome) -> OperationId {
     }
 }
 
+/// A second turn in one chat is refused while the first is still writing,
+/// including a writer in the other interface.
+#[tokio::test]
+async fn a_second_turn_in_one_session_is_refused_while_the_first_runs() {
+    let fix = Fixture::open_with(Arc::new(SlowExecutor)).await;
+    let session_id = fix.create_session("busy chat");
+    let first = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "first".to_string(),
+        },
+    );
+    accepted(&first);
+    let second = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "second".to_string(),
+        },
+    );
+    assert_eq!(
+        rejection(&second).code,
+        RejectionCode::Conflict,
+        "the running turn owns the chat"
+    );
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let third = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "third".to_string(),
+        },
+    );
+    accepted(&third);
+}
+
+/// A session's goal reaches the Host's build, so the goal tools the window
+/// attaches are attached in the terminal too.
+#[tokio::test]
+async fn the_host_build_sees_the_sessions_goal() {
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let fix = Fixture::open_with(Arc::new(GoalCapture(Arc::clone(&seen)))).await;
+    let session_id = fix.create_session("goal chat");
+    let set = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SetGoal {
+            session_id,
+            objective: "finish the shared backend".to_string(),
+        },
+    );
+    accepted(&set);
+    let send = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "continue".to_string(),
+        },
+    );
+    accepted(&send);
+    wait_until("the turn to record its goal", || {
+        seen.lock().unwrap().is_some()
+    })
+    .await;
+    let goal = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the turn ran")
+        .expect("the goal reached the build");
+    assert_eq!(goal.objective, "finish the shared backend");
+}
+
+/// The Host applies the same change-then-verify gate the window applies to a
+/// goal completion.
+#[tokio::test]
+async fn an_unverified_goal_completion_blocks_in_the_host() {
+    let fix = Fixture::open_with(Arc::new(UnverifiedCompletionExecutor)).await;
+    let session_id = fix.create_session("goal gate");
+    let set = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SetGoal {
+            session_id,
+            objective: "finish it".to_string(),
+        },
+    );
+    accepted(&set);
+    let send = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "continue".to_string(),
+        },
+    );
+    accepted(&send);
+    wait_until("the goal to settle", || {
+        matches!(
+            fix.query(Some(session_id), QueryPayload::Session { session_id }),
+            QueryResult::Session { session: Some(session) }
+                if session.goal.as_ref().is_some_and(|goal| goal.state == GoalState::Blocked)
+        )
+    })
+    .await;
+}
+
 fn rejection(outcome: &CommandOutcome) -> Rejection {
     match outcome {
         CommandOutcome::Rejected { rejection, .. } => rejection.clone(),
         other => panic!("command was accepted: {other:?}"),
+    }
+}
+
+/// A turn that stays live long enough to test a second writer.
+struct SlowExecutor;
+
+#[async_trait::async_trait]
+impl TurnExecutor for SlowExecutor {
+    async fn execute(&self, _context: TurnContext) -> Result<TurnOutput, TurnError> {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Ok(TurnOutput {
+            text: "slow answer".to_string(),
+            ..TurnOutput::default()
+        })
+    }
+}
+
+/// Captures the goal the Host hands a turn.
+struct GoalCapture(Arc<std::sync::Mutex<Option<Option<crate::model::Goal>>>>);
+
+#[async_trait::async_trait]
+impl TurnExecutor for GoalCapture {
+    async fn execute(&self, context: TurnContext) -> Result<TurnOutput, TurnError> {
+        *self.0.lock().unwrap() = Some(context.goal.clone());
+        Ok(TurnOutput {
+            text: "goal seen".to_string(),
+            ..TurnOutput::default()
+        })
+    }
+}
+
+/// Claims the goal is complete without changing or checking anything.
+struct UnverifiedCompletionExecutor;
+
+#[async_trait::async_trait]
+impl TurnExecutor for UnverifiedCompletionExecutor {
+    async fn execute(&self, context: TurnContext) -> Result<TurnOutput, TurnError> {
+        let original = context.goal.clone().expect("the session goal");
+        let fence = agent::tools::GoalStore::new(original.clone())
+            .fence()
+            .expect("a fence");
+        let mut completed = original;
+        assert!(completed.complete());
+        Ok(TurnOutput {
+            text: "done".to_string(),
+            goal: Some(completed),
+            goal_fence: Some(fence),
+            verify_command: Some("cargo test".to_string()),
+            verification_missing: Some("run the check first".to_string()),
+            ..TurnOutput::default()
+        })
     }
 }
 
@@ -389,7 +560,7 @@ async fn opening_the_host_reaches_ready_and_reports_a_consistent_status() {
 #[tokio::test]
 async fn an_accepted_turn_runs_to_completion_and_projects_both_messages() {
     let fix = Fixture::open().await;
-    let session_id = fix.create_session("first session");
+    let session_id = fix.create_session("Session 10:00");
 
     let sessions = match fix.query(None, QueryPayload::ListSessions) {
         QueryResult::Sessions { sessions } => sessions,
@@ -397,7 +568,7 @@ async fn an_accepted_turn_runs_to_completion_and_projects_both_messages() {
     };
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].session_id, session_id);
-    assert_eq!(sessions[0].title, "first session");
+    assert_eq!(sessions[0].title, "Session 10:00");
 
     let outcome = fix.command(
         Some(session_id),
@@ -426,6 +597,11 @@ async fn an_accepted_turn_runs_to_completion_and_projects_both_messages() {
 
     let projection = fix.session(session_id).expect("session exists");
     assert_eq!(projection.messages.len(), 2);
+    assert_eq!(
+        projection.title, "hello host",
+        "the first prompt names a placeholder chat"
+    );
+    assert_eq!(projection.audit.turns, 1, "the Host folds the turn's audit");
     assert_eq!(projection.messages[0].role, MessageRole::User);
     assert_eq!(projection.messages[0].text, "hello host");
     assert_eq!(projection.messages[0].execution_id, Some(execution_id));
@@ -627,6 +803,10 @@ async fn an_operator_decision_must_echo_the_pending_digest_and_wakes_the_executo
             action: "exec".to_string(),
             resource: Some("rm -rf target".to_string()),
         },
+        scope: Some("workspace /repo · write target".to_string()),
+        capability: Some("shell.exec".to_string()),
+        requesting_agent: Some("bsh".to_string()),
+        risk: "high".to_string(),
         expires_in_secs: 60,
     };
     let waiting = tokio::spawn(async move { handle.request(request).await });
@@ -645,6 +825,14 @@ async fn an_operator_decision_must_echo_the_pending_digest_and_wakes_the_executo
         }
     };
     assert_eq!(approval.execution_id, execution_id);
+    assert_eq!(
+        approval.scope.as_deref(),
+        Some("workspace /repo · write target"),
+        "the view carries the scope the operator is deciding"
+    );
+    assert_eq!(approval.capability.as_deref(), Some("shell.exec"));
+    assert_eq!(approval.requesting_agent.as_deref(), Some("bsh"));
+    assert_eq!(approval.risk, "high");
     assert_eq!(
         fix.session(session_id).expect("session exists").executions[0].status,
         ExecutionStatus::WaitingApproval
@@ -2407,4 +2595,767 @@ async fn a_parked_chat_round_trips_through_the_shared_bin() {
     assert_eq!(restored.title, "bin round trip");
     assert_eq!(restored.messages.len(), 2, "the transcript came back too");
     assert_eq!(restored.messages[0].text, "remember me");
+}
+
+/// A turn whose answer carries the display rows a window draws.
+///
+/// The Host stores the reasoning trace and the block order on the transcript,
+/// so a chat a terminal ran is one the window opens with its Thinking block
+/// intact. Injected context and skill blocks are display-only and, as in the
+/// window, are not written to the transcript.
+struct RichAnswerExecutor;
+
+#[async_trait::async_trait]
+impl TurnExecutor for RichAnswerExecutor {
+    async fn execute(&self, _context: TurnContext) -> Result<TurnOutput, TurnError> {
+        Ok(TurnOutput {
+            text: "the answer".to_string(),
+            reasoning: "the thinking".to_string(),
+            parts: vec![
+                crate::model::TurnPart::Thinking("the thinking".len()),
+                crate::model::TurnPart::Tool(0),
+                crate::model::TurnPart::Content("the answer".len()),
+            ],
+            usage: Some(crate::runtime::contract::TurnUsage {
+                prompt_tokens: 11,
+                completion_tokens: 7,
+                cached_tokens: 3,
+            }),
+            first_output: Some(1_700_000_000),
+            model: "test/fast".to_string(),
+            ..TurnOutput::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_turn_stores_the_rows_a_window_draws() {
+    let fix = Fixture::open_with(Arc::new(RichAnswerExecutor)).await;
+    let session_id = fix.create_session("rich answer");
+    let outcome = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "explain".to_string(),
+        },
+    );
+    let execution_id: ExecutionId = accepted(&outcome)
+        .to_string()
+        .parse()
+        .expect("the operation names an execution");
+    wait_until("the turn to finish", || {
+        fix.session(session_id).and_then(|session| {
+            session
+                .executions
+                .iter()
+                .find(|execution| execution.execution_id == execution_id)
+                .map(|execution| execution.status)
+        }) == Some(ExecutionStatus::Completed)
+    })
+    .await;
+
+    let root = std::fs::canonicalize(&fix.host.config().workspace_root).expect("canonical root");
+    let workspace = fix
+        .host
+        .config()
+        .session_workspace
+        .clone()
+        .unwrap_or_else(|| WorkspaceId::derived(&root.display().to_string()).to_string());
+    let mut store = crate::store::Store::open_over(
+        &[(workspace, root.display().to_string())],
+        fix._dir.path().join("quarantine"),
+    );
+    let id = session_id.to_string();
+    store.ensure_document(&id);
+    store.rehydrate(&id);
+    let session = store.session(&id).expect("the chat is stored");
+    let answer = session.messages.last().expect("the answer row");
+    assert_eq!(answer.text, "the answer");
+    assert_eq!(answer.reasoning, "the thinking");
+    assert_eq!(answer.parts.len(), 3);
+    assert!(matches!(
+        answer.parts[0],
+        crate::model::TurnPart::Thinking(len) if len == "the thinking".len()
+    ));
+    assert!(matches!(answer.parts[1], crate::model::TurnPart::Tool(0)));
+    let usage = answer
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.usage.as_ref())
+        .expect("the turn's usage is stored");
+    assert_eq!(usage.prompt_tokens, 11);
+    assert_eq!(usage.model, "test/fast", "the per-turn model is stored");
+    assert_eq!(
+        answer.timing().and_then(|timing| timing.first_output),
+        Some(1_700_000_000),
+        "the window's time-to-first-output is stored"
+    );
+}
+
+/// A turn that fails after the model has written something.
+struct FailingAfterOutputExecutor;
+
+#[async_trait::async_trait]
+impl TurnExecutor for FailingAfterOutputExecutor {
+    async fn execute(&self, _context: TurnContext) -> Result<TurnOutput, TurnError> {
+        Err(
+            TurnError::new("the provider closed the stream").with_partial(TurnOutput {
+                text: "half a reply".to_string(),
+                reasoning: "a thought".to_string(),
+                parts: vec![
+                    crate::model::TurnPart::Thinking("a thought".len()),
+                    crate::model::TurnPart::Content("half a reply".len()),
+                ],
+                ..TurnOutput::default()
+            }),
+        )
+    }
+}
+
+#[tokio::test]
+async fn a_failed_turn_keeps_the_output_it_already_wrote() {
+    let fix = Fixture::open_with(Arc::new(FailingAfterOutputExecutor)).await;
+    let session_id = fix.create_session("failed after output");
+    let outcome = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "try".to_string(),
+        },
+    );
+    accepted(&outcome);
+    wait_until("the turn to fail", || {
+        fix.session(session_id)
+            .and_then(|session| session.executions.first().map(|execution| execution.status))
+            == Some(ExecutionStatus::Failed)
+    })
+    .await;
+
+    let root = std::fs::canonicalize(&fix.host.config().workspace_root).expect("canonical root");
+    let workspace = fix
+        .host
+        .config()
+        .session_workspace
+        .clone()
+        .unwrap_or_else(|| WorkspaceId::derived(&root.display().to_string()).to_string());
+    let mut store = crate::store::Store::open_over(
+        &[(workspace, root.display().to_string())],
+        fix._dir.path().join("quarantine"),
+    );
+    let id = session_id.to_string();
+    store.ensure_document(&id);
+    store.rehydrate(&id);
+    let answer = store
+        .session(&id)
+        .expect("the chat is stored")
+        .messages
+        .last()
+        .expect("the answer row");
+    assert_eq!(answer.text, "half a reply", "the partial answer survives");
+    assert_eq!(answer.reasoning, "a thought");
+    assert_eq!(
+        answer.error.as_deref(),
+        Some("the provider closed the stream")
+    );
+    assert_eq!(answer.parts.len(), 2);
+}
+
+/// A chat created by the window while the Host runs is listed without a restart.
+#[tokio::test]
+async fn a_session_created_while_the_host_runs_is_discovered() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace_root = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    let root = std::fs::canonicalize(&workspace_root).unwrap();
+    let workspace = "running-workspace".to_string();
+    let mut config = RuntimeConfig::with_data_dir(dir.path().join("runtime"));
+    config.workspace_root = workspace_root;
+    config.echo = true;
+    config.session_workspace = Some(workspace.clone());
+    let host = RuntimeHost::open(config).await.expect("the Host opens");
+    let ctx = host.connection(Principal::local(host.local_uid()));
+    {
+        let mut store = crate::store::Store::open_over(
+            &[(workspace.clone(), root.display().to_string())],
+            dir.path().join("quarantine"),
+        );
+        let mut session = crate::model::Session::new(&workspace, "written after the Host opened");
+        session
+            .messages
+            .push(crate::model::ChatMessage::user("hello from the window"));
+        store
+            .save(&session)
+            .expect("the window's store accepts the chat");
+        store.insert(session);
+    }
+    let target = Target {
+        workspace_id: host.workspace_id(),
+        session_id: None,
+    };
+    let response = host.handle_request(
+        &ctx,
+        Request::Query(QueryEnvelope {
+            target,
+            payload: QueryPayload::ListSessions,
+        }),
+    );
+    let Response::Query(QueryResult::Sessions { sessions }) = response.response else {
+        panic!("the list query was refused");
+    };
+    assert_eq!(sessions.len(), 1, "the new chat is listed");
+    assert_eq!(sessions[0].title, "written after the Host opened");
+}
+
+/// A chat another writer changed while the Host runs is re-read on the next query.
+#[tokio::test]
+async fn a_session_changed_while_the_host_runs_is_refreshed() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace_root = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    let root = std::fs::canonicalize(&workspace_root).unwrap();
+    let workspace = "refresh-workspace".to_string();
+    let mut config = RuntimeConfig::with_data_dir(dir.path().join("runtime"));
+    config.workspace_root = workspace_root;
+    config.echo = true;
+    config.session_workspace = Some(workspace.clone());
+    let host = RuntimeHost::open(config).await.expect("the Host opens");
+    let ctx = host.connection(Principal::local(host.local_uid()));
+    let target = Target {
+        workspace_id: host.workspace_id(),
+        session_id: None,
+    };
+    let response = host.handle_request(
+        &ctx,
+        Request::Command(CommandEnvelope {
+            command_id: CommandId::new(),
+            client_instance_id: ctx.client_instance_id,
+            target,
+            expected_version: None,
+            payload: CommandPayload::CreateSession {
+                title: "before the other writer".to_string(),
+            },
+        }),
+    );
+    let Response::Command(outcome) = response.response else {
+        panic!("the creation was refused");
+    };
+    let session_id: SessionId = accepted(&outcome)
+        .to_string()
+        .parse()
+        .expect("the operation names a session");
+    {
+        let mut store = crate::store::Store::open_over(
+            &[(workspace, root.display().to_string())],
+            dir.path().join("quarantine"),
+        );
+        let id = session_id.to_string();
+        store.ensure_document(&id);
+        store.rehydrate(&id);
+        let mut session = store.session(&id).expect("the chat").clone();
+        session.title = "renamed by the other writer".to_string();
+        session.messages.push(crate::model::ChatMessage::user(
+            "a row from the other writer",
+        ));
+        session.updated_at = crate::runtime::clock::now() + 10;
+        store.save(&session).expect("the other writer saves");
+    }
+    let target = Target {
+        workspace_id: host.workspace_id(),
+        session_id: Some(session_id),
+    };
+    let response = host.handle_request(
+        &ctx,
+        Request::Query(QueryEnvelope {
+            target,
+            payload: QueryPayload::Session { session_id },
+        }),
+    );
+    let Response::Query(QueryResult::Session {
+        session: Some(session),
+    }) = response.response
+    else {
+        panic!("the session query was refused");
+    };
+    assert_eq!(session.title, "renamed by the other writer");
+    assert_eq!(session.messages.len(), 1);
+    assert_eq!(session.messages[0].text, "a row from the other writer");
+}
+
+/// A chat purged by another writer leaves every list.
+#[tokio::test]
+async fn a_session_purged_elsewhere_leaves_the_host_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace_root = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    let root = std::fs::canonicalize(&workspace_root).unwrap();
+    let workspace = "purge-workspace".to_string();
+    let mut config = RuntimeConfig::with_data_dir(dir.path().join("runtime"));
+    config.workspace_root = workspace_root;
+    config.echo = true;
+    config.session_workspace = Some(workspace.clone());
+    let host = RuntimeHost::open(config).await.expect("the Host opens");
+    let ctx = host.connection(Principal::local(host.local_uid()));
+    let target = Target {
+        workspace_id: host.workspace_id(),
+        session_id: None,
+    };
+    let response = host.handle_request(
+        &ctx,
+        Request::Command(CommandEnvelope {
+            command_id: CommandId::new(),
+            client_instance_id: ctx.client_instance_id,
+            target,
+            expected_version: None,
+            payload: CommandPayload::CreateSession {
+                title: "purged elsewhere".to_string(),
+            },
+        }),
+    );
+    let Response::Command(outcome) = response.response else {
+        panic!("the creation was refused");
+    };
+    let session_id: SessionId = accepted(&outcome)
+        .to_string()
+        .parse()
+        .expect("the operation names a session");
+    {
+        let mut store = crate::store::Store::open_over(
+            &[(workspace.clone(), root.display().to_string())],
+            dir.path().join("quarantine"),
+        );
+        store.remove(&session_id.to_string());
+    }
+    let target = Target {
+        workspace_id: host.workspace_id(),
+        session_id: None,
+    };
+    let response = host.handle_request(
+        &ctx,
+        Request::Query(QueryEnvelope {
+            target,
+            payload: QueryPayload::ListSessions,
+        }),
+    );
+    let Response::Query(QueryResult::Sessions { sessions }) = response.response else {
+        panic!("the list query was refused");
+    };
+    assert!(sessions.is_empty(), "a purged chat is not listed");
+}
+
+/// A chat parked by another writer moves into this Host's bin.
+#[tokio::test]
+async fn a_session_trashed_elsewhere_lands_in_the_host_bin() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace_root = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    let root = std::fs::canonicalize(&workspace_root).unwrap();
+    let workspace = "trash-workspace".to_string();
+    let mut config = RuntimeConfig::with_data_dir(dir.path().join("runtime"));
+    config.workspace_root = workspace_root;
+    config.echo = true;
+    config.session_workspace = Some(workspace.clone());
+    let host = RuntimeHost::open(config).await.expect("the Host opens");
+    let ctx = host.connection(Principal::local(host.local_uid()));
+    let target = Target {
+        workspace_id: host.workspace_id(),
+        session_id: None,
+    };
+    let response = host.handle_request(
+        &ctx,
+        Request::Command(CommandEnvelope {
+            command_id: CommandId::new(),
+            client_instance_id: ctx.client_instance_id,
+            target,
+            expected_version: None,
+            payload: CommandPayload::CreateSession {
+                title: "trashed elsewhere".to_string(),
+            },
+        }),
+    );
+    let Response::Command(outcome) = response.response else {
+        panic!("the creation was refused");
+    };
+    let session_id: SessionId = accepted(&outcome)
+        .to_string()
+        .parse()
+        .expect("the operation names a session");
+    {
+        let mut store = crate::store::Store::open_over(
+            &[(workspace.clone(), root.display().to_string())],
+            dir.path().join("quarantine"),
+        );
+        let id = session_id.to_string();
+        store.ensure_document(&id);
+        store.rehydrate(&id);
+        let session = store.session(&id).expect("the chat").clone();
+        let session_dir = store.dir_for_id(&id);
+        let log = crate::history::History::dir_for(&session_dir, &id);
+        crate::trash::park_session(
+            &session,
+            &workspace,
+            &dir.path().join("runtime").join("trash"),
+            &log,
+        )
+        .expect("the other writer parks the chat");
+        store.remove(&id);
+    }
+    let target = Target {
+        workspace_id: host.workspace_id(),
+        session_id: None,
+    };
+    let response = host.handle_request(
+        &ctx,
+        Request::Query(QueryEnvelope {
+            target,
+            payload: QueryPayload::ListSessions,
+        }),
+    );
+    let Response::Query(QueryResult::Sessions { sessions }) = response.response else {
+        panic!("the list query was refused");
+    };
+    assert!(sessions.is_empty(), "a parked chat leaves the list");
+
+    let target = Target {
+        workspace_id: host.workspace_id(),
+        session_id: None,
+    };
+    let response = host.handle_request(
+        &ctx,
+        Request::Query(QueryEnvelope {
+            target,
+            payload: QueryPayload::Trash,
+        }),
+    );
+    let Response::Query(QueryResult::Sessions { sessions }) = response.response else {
+        panic!("the bin query was refused");
+    };
+    assert_eq!(sessions.len(), 1, "the bin lists the parked chat");
+    assert_eq!(sessions[0].session_id, session_id);
+}
+
+/// A chat the window tagged under its own id is still listed when the Host
+/// resolved a different id for the same workspace directory.
+#[tokio::test]
+async fn a_window_tagged_session_is_listed_by_its_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace_root = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    let root = std::fs::canonicalize(&workspace_root).unwrap();
+    let window_workspace = "window-workspace".to_string();
+    let host_workspace = "host-workspace".to_string();
+    let id = {
+        let mut store = crate::store::Store::open_over(
+            &[(window_workspace.clone(), root.display().to_string())],
+            dir.path().join("window-quarantine"),
+        );
+        let mut session = crate::model::Session::new(&window_workspace, "the window's chat");
+        session
+            .messages
+            .push(crate::model::ChatMessage::user("hello from the window"));
+        let id = session.id.clone();
+        store.save(&session).expect("the window saves");
+        store.insert(session);
+        id
+    };
+    let mut config = RuntimeConfig::with_data_dir(dir.path().join("runtime"));
+    config.workspace_root = workspace_root;
+    config.echo = true;
+    config.session_workspace = Some(host_workspace);
+    let host = RuntimeHost::open(config).await.expect("the Host opens");
+    let ctx = host.connection(Principal::local(host.local_uid()));
+    let response = host.handle_request(
+        &ctx,
+        Request::Query(QueryEnvelope {
+            target: Target {
+                workspace_id: host.workspace_id(),
+                session_id: None,
+            },
+            payload: QueryPayload::ListSessions,
+        }),
+    );
+    let Response::Query(QueryResult::Sessions { sessions }) = response.response else {
+        panic!("the list query was refused");
+    };
+    assert_eq!(sessions.len(), 1, "the window's chat is listed");
+    assert_eq!(sessions[0].session_id.to_string(), id);
+    assert_eq!(sessions[0].title, "the window's chat");
+}
+
+/// The Host answers the same older page the window's Store applies.
+#[tokio::test]
+async fn loading_older_moves_the_projected_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let sessions = crate::store::sessions_dir(&workspace);
+    std::fs::create_dir_all(&sessions).unwrap();
+    let mut store = crate::store::Store::open_at(sessions);
+    let mut session = crate::model::Session::new("", "long chat");
+    for index in 0..(crate::store::WINDOW + 8) {
+        session
+            .messages
+            .push(crate::model::ChatMessage::user(format!("row {index}")));
+    }
+    let id = session.id.clone();
+    store.save(&session).expect("the long chat");
+    store.insert(session);
+
+    let config = runtime_config(&dir);
+    let host = RuntimeHost::open(config).await.expect("the Host opens");
+    let ctx = host.connection(Principal::local(host.local_uid()));
+    let session_id: SessionId = id.parse().expect("the session id");
+    let target = Target {
+        workspace_id: host.workspace_id(),
+        session_id: Some(session_id),
+    };
+    let first = host.handle_request(
+        &ctx,
+        Request::Query(QueryEnvelope {
+            target,
+            payload: QueryPayload::Session { session_id },
+        }),
+    );
+    let Response::Query(QueryResult::Session {
+        session: Some(first),
+    }) = first.response
+    else {
+        panic!("the session query was refused");
+    };
+    assert!(first.loaded_from > 0, "only the tail is loaded");
+
+    let target = Target {
+        workspace_id: host.workspace_id(),
+        session_id: Some(session_id),
+    };
+    let older = host.handle_request(
+        &ctx,
+        Request::Query(QueryEnvelope {
+            target,
+            payload: QueryPayload::LoadOlder {
+                session_id,
+                count: 100,
+            },
+        }),
+    );
+    let Response::Query(QueryResult::Session {
+        session: Some(older),
+    }) = older.response
+    else {
+        panic!("the older query was refused");
+    };
+    assert!(
+        older.loaded_from < first.loaded_from,
+        "the window moved back"
+    );
+    assert!(
+        older.messages.len() > first.messages.len(),
+        "older rows were prepended"
+    );
+    assert!(
+        older.messages.len() - first.messages.len() <= 100,
+        "no more than the requested page"
+    );
+}
+
+/// The timeline form answers a session with call previews, its page form
+/// answers the same way, and the detail query names a call whole. A terminal
+/// opens a chat through exactly these three.
+#[tokio::test]
+async fn a_timeline_projection_and_a_call_detail_answer_their_queries() {
+    let fix = Fixture::open().await;
+    let session_id = fix.create_session("timeline");
+    let timeline = match fix.query(
+        Some(session_id),
+        QueryPayload::SessionTimeline {
+            session_id,
+            count: 0,
+            known: None,
+        },
+    ) {
+        QueryResult::Session { session } => session.map(|session| *session),
+        other => panic!("timeline answered with {other:?}"),
+    }
+    .expect("the session exists");
+    assert_eq!(timeline.session_id, session_id);
+    assert!(timeline.tool_calls.is_empty(), "a new chat has no calls");
+    let call = match fix.query(
+        Some(session_id),
+        QueryPayload::CallDetail {
+            session_id,
+            index: 0,
+        },
+    ) {
+        QueryResult::CallDetail { call } => call,
+        other => panic!("detail answered with {other:?}"),
+    };
+    assert!(call.is_none(), "a chat with no calls has no first call");
+    let page = match fix.query(
+        Some(session_id),
+        QueryPayload::LoadOlderTimeline {
+            session_id,
+            count: 0,
+        },
+    ) {
+        QueryResult::Session { session } => session.map(|session| *session),
+        other => panic!("page answered with {other:?}"),
+    };
+    assert!(page.is_some(), "the page form answers the same session");
+}
+
+/// The stored trajectory log is served page by page, the same rows the
+/// window's Trajectory tab reads.
+#[tokio::test]
+async fn a_trajectory_page_answers_the_stored_log() {
+    let fix = Fixture::open().await;
+    let session_id = fix.create_session("trajectory");
+    let (rows, pages) = match fix.query(
+        Some(session_id),
+        QueryPayload::TrajectoryPage {
+            session_id,
+            page: 0,
+        },
+    ) {
+        QueryResult::Trajectory { rows, pages } => (rows, pages),
+        other => panic!("trajectory answered with {other:?}"),
+    };
+    assert!(rows.is_empty(), "a chat with no calls has no rows");
+    assert_eq!(pages, 0, "a chat with no calls has no pages");
+}
+
+/// A turn a terminal ran is in the store a window opens: the same workspace
+/// root, the same session document and the same Parquet transcript. This is the
+/// seam behind "start a chat in the terminal, continue it in the window".
+#[tokio::test]
+async fn a_terminal_turn_is_in_the_store_a_window_opens() {
+    let fix = Fixture::open().await;
+    let session_id = fix.create_session("shared chat");
+    accepted(&fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "hello from the terminal".to_string(),
+        },
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let projection = fix.session(session_id).expect("the session exists");
+        let settled = projection.executions.iter().all(|execution| {
+            !matches!(
+                execution.status,
+                ExecutionStatus::Queued
+                    | ExecutionStatus::Running
+                    | ExecutionStatus::WaitingApproval
+            )
+        });
+        if settled && !projection.messages.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the turn never settled"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The window's reader, opened over the workspace the Host served: the
+    // document is the row the sidebar lists, and the history is the transcript
+    // it opens.
+    let root = fix._dir.path().join("workspace");
+    let store = crate::store::Store::open_over(
+        &[(
+            fix.host.workspace_id().to_string(),
+            root.display().to_string(),
+        )],
+        root.join("trash"),
+    );
+    let document = store
+        .session(&session_id.to_string())
+        .expect("the window lists the chat the terminal made");
+    assert_eq!(document.title, "shared chat");
+    let dir = crate::history::History::dir_for(
+        &crate::store::sessions_dir(&root),
+        &session_id.to_string(),
+    );
+    let history = crate::history::History::open(dir);
+    let rows = history
+        .reader()
+        .messages(0, 10)
+        .expect("the stored transcript");
+    assert!(
+        rows.iter()
+            .any(|message| message.text.contains("hello from the terminal")),
+        "the terminal's turn is in the transcript a window reads: {:?}",
+        rows.iter().map(|message| &message.text).collect::<Vec<_>>()
+    );
+}
+
+/// A chat whose log is too large to project at discovery is still listed from
+/// the store's index, and its transcript is built only when the session
+/// itself is asked for.
+#[tokio::test]
+async fn a_large_chat_is_listed_before_its_transcript_is_projected() {
+    let fix = Fixture::open().await;
+    let seed = fix.create_session("seed");
+    let big = SessionId::new();
+    let mut inner = fix.host.core.lock();
+    let mut session = inner
+        .repo
+        .snapshot_of(&seed.to_string())
+        .expect("the seed chat");
+    session.id = big.to_string();
+    session.title = "huge chat".to_string();
+    session.messages.clear();
+    // Varied text, so the Parquet log really is over the deferral bound.
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    for turn in 0..12 {
+        let mut text = String::with_capacity(600_000);
+        for _ in 0..600_000 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            text.push(char::from(b'a' + (state >> 33) as u8 % 26));
+        }
+        let message = if turn % 2 == 0 {
+            ChatMessage::user(text)
+        } else {
+            let mut message = ChatMessage::assistant();
+            message.text = text;
+            message
+        };
+        session.messages.push(message);
+    }
+    inner.repo.save(&session).expect("the big log");
+    drop(inner);
+
+    let listed = match fix.query(None, QueryPayload::ListSessions) {
+        QueryResult::Sessions { sessions } => sessions,
+        other => panic!("list answered with {other:?}"),
+    };
+    assert!(
+        listed.iter().any(|row| row.title == "huge chat"),
+        "a deferred chat still has a list row: {:?}",
+        listed.iter().map(|row| &row.title).collect::<Vec<_>>()
+    );
+    {
+        let inner = fix.host.core.lock();
+        assert!(
+            inner.projections.deferred(big),
+            "the big chat is indexed, not projected"
+        );
+        assert!(
+            inner.projections.session(big).is_none(),
+            "no transcript was built for the list"
+        );
+    }
+    let projection = fix
+        .session(big)
+        .expect("the transcript is built when the session is asked for");
+    assert!(
+        projection.messages.len() >= 12,
+        "the deferred transcript is real"
+    );
 }
