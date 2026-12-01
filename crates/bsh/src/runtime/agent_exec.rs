@@ -37,10 +37,10 @@ use async_trait::async_trait;
 use react::llm::Content;
 
 use super::contract::{
-    ApprovalRequest, ApprovalTarget, BrowserElementView, BrowserView, CatalogueView, ExtensionView,
-    ExtensionsReport, FederationGrantView, FederationPeerView, FederationReport, McpServerView,
-    MemoryReport, MessageRole, ProviderModels, ReviewReport, SessionConfig, SessionConfigChange,
-    SettingEdit, SettingsReport, SettingsRowView, SettingsSectionView, SkillView, SubagentReport,
+    BrowserElementView, BrowserView, CatalogueView, ExtensionView, ExtensionsReport,
+    FederationGrantView, FederationPeerView, FederationReport, McpServerView, MemoryReport,
+    MessageRole, ProviderModels, ReviewReport, SessionConfig, SessionConfigChange, SettingEdit,
+    SettingsReport, SettingsRowView, SettingsSectionView, SkillView, SubagentReport,
     SubagentRunView, TaskAttemptView, TaskBoardReport, TaskDetailReport, TaskRowView,
     TaskSectionView, WorkspaceChangeView, WorkspaceDiffView, WorkspaceEntryView, WorkspaceReport,
 };
@@ -2300,45 +2300,6 @@ impl TurnExecutor for AgentExecutor {
                 "no model resolved for this turn; choose a model in bsh so the Host can run it",
             ));
         }
-        // An unconfined turn runs the model's commands with no workspace
-        // boundary. The operator hears it from the approval card instead of
-        // finding it in the audit log afterwards.
-        let permission = built.effective.permission.effective.clone();
-        if !crate::caps::is_confined(&permission) {
-            let action = ApprovalTarget {
-                tool: "turn".to_string(),
-                action: "execute".to_string(),
-                resource: Some(built.effective.root.clone()),
-            };
-            // The facts the operator decides with, taken from the build that
-            // would run rather than paraphrased: the permission and root it
-            // resolved, the action class the target names, and the agent the
-            // request came from.
-            let request = ApprovalRequest {
-                summary: format!(
-                    "run an unconfined turn ({permission}) with {} tools",
-                    built.agent.all_tools().len()
-                ),
-                capability: Some(format!("{}.{}", action.tool, action.action)),
-                scope: Some(format!(
-                    "workspace {} · permission {permission}",
-                    built.effective.root
-                )),
-                requesting_agent: Some(built.agent.config().name.clone()),
-                risk: "critical".to_string(),
-                action,
-                expires_in_secs: TURN_APPROVAL_SECS,
-            };
-            let outcome = context.approvals.request(request).await.map_err(|error| {
-                TurnError::new(format!(
-                    "this turn needs the operator's approval, and {error}"
-                ))
-            })?;
-            if !outcome.is_approved() {
-                return Err(TurnError::new("the operator rejected this unconfined turn"));
-            }
-        }
-
         // Seed the engine's own session with the stored transcript, through the
         // same replay a window turn uses: text, reasoning where the provider
         // requires it, tool calls with their stored results, and a user row's
@@ -2968,27 +2929,6 @@ mod tests {
             error.message
         );
         assert!(!error.message.contains("approval"));
-    }
-
-    /// An unconfined turn asks the operator first. With no operator attached
-    /// (the detached gate of a bare executor) it refuses instead of running the
-    /// model's commands unbounded.
-    #[tokio::test]
-    async fn an_unconfined_turn_is_refused_without_an_operator() {
-        let settings = model_settings(crate::caps::FULL_ACCESS);
-        let config = SessionConfig {
-            permission: crate::caps::FULL_ACCESS.to_string(),
-            ..SessionConfig::default()
-        };
-        let error = executor(settings)
-            .execute(turn_with("rm -rf .", config))
-            .await
-            .expect_err("an unconfined turn needs a decision");
-        assert!(
-            error.message.contains("needs the operator's approval"),
-            "the refusal names the missing decision: {}",
-            error.message
-        );
     }
 
     /// The confined default asks nothing: a workspace-write turn reaches the

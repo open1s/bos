@@ -1783,6 +1783,17 @@ impl App {
 
     /// Apply one key. Every branch either edits local text or sends a request.
     pub(crate) fn handle_key(&mut self, key: Key) {
+        if matches!(key, Key::Enter | Key::Newline) {
+            let at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis())
+                .unwrap_or(0);
+            trace_state(format!(
+                "key {key:?} input={} queue={} at={at}",
+                self.input.len(),
+                self.queue.len()
+            ));
+        }
         // The terminal pane owns every key while it is open: a shell has a line
         // editor of its own, and a client that interpreted the keystroke first
         // could not drive vim or a pager. Ctrl-] is the one chord it reserves,
@@ -4557,6 +4568,12 @@ impl App {
 
     fn submit(&mut self) {
         let text = self.input.trim().to_string();
+        trace_state(format!(
+            "submit len={} session={:?} uncertain={}",
+            text.len(),
+            self.current_session(),
+            self.uncertain_send.is_some()
+        ));
         if text.is_empty() {
             return;
         }
@@ -4617,13 +4634,30 @@ impl App {
             }
         }
         let Some(session_id) = self.current_session() else {
+            trace_state("deliver: no session".to_string());
             self.set_status(Level::Error, "no session to send to; Ctrl-T creates one");
             return false;
         };
         // The desktop holds the lines typed during a turn in its queue dock
         // rather than starting a second execution; the terminal keeps the same
         // inbox and sends the head of it when the Host reports the session idle.
-        if self.busy() {
+        // The projection can keep a turn Running after the Host has already
+        // finished it (a page cached before the last event, a restarted Host).
+        // HostStatus is workspace-wide and authoritative, so an empty count is
+        // proof that nothing is running: the line goes out instead of waiting
+        // in a queue no turn will ever drain.
+        let host_idle = self
+            .host
+            .as_ref()
+            .is_some_and(|status| status.active_executions == 0);
+        trace_state(format!(
+            "deliver: busy={} host_idle={} queue={} len={}",
+            self.busy(),
+            host_idle,
+            self.queue.len(),
+            text.len()
+        ));
+        if self.busy() && !host_idle {
             if !self.queue.push(session_id, text) {
                 self.set_status(
                     Level::Error,
@@ -4641,22 +4675,41 @@ impl App {
             return true;
         }
         let command_id = CommandId::new();
+        trace_state(format!("deliver: sending session={session_id}"));
         match self
             .client
             .send_message_with_id(session_id, text.to_string(), command_id)
         {
             Ok(_) => {
+                trace_state("deliver: accepted by host".to_string());
                 self.scroll = 0;
-                self.set_status(Level::Info, "turn accepted by the Host");
                 self.refresh_all();
+                // A turn that is parked on an approval has not reached the
+                // model yet; saying so is the difference between "nothing
+                // happened" and "press ^Y".
+                let pending = self.session.as_ref().is_some_and(|session| {
+                    session.executions.iter().any(|execution| {
+                        matches!(execution.status, ExecutionStatus::WaitingApproval)
+                    })
+                });
+                if pending {
+                    self.set_status(
+                        Level::Info,
+                        "waiting for approval - press ^Y to approve, Esc to refuse",
+                    );
+                } else {
+                    self.set_status(Level::Info, "turn accepted by the Host");
+                }
                 true
             }
             Err(error @ ClientError::OutcomeUnknown { .. }) => {
+                trace_state(format!("deliver: outcome unknown: {error}"));
                 self.uncertain_send = Some((session_id, text.to_string(), command_id));
                 self.client_error(error);
                 false
             }
             Err(error) => {
+                trace_state(format!("deliver: rejected: {error}"));
                 self.client_error(error);
                 false
             }
@@ -15801,19 +15854,14 @@ mod tests {
 
     #[test]
     fn the_transcript_window_follows_the_offset() {
-        use ratatui::{Terminal, backend::TestBackend, widgets::Paragraph};
         let document: Vec<(String, Option<usize>)> = (0..280)
             .map(|index| (format!("row {index:03}"), None))
             .collect();
         let rows = 30;
-        let mut terminal = Terminal::new(TestBackend::new(40, rows as u16)).unwrap();
-        for scroll in [0usize, 247, 250] {
-            let (lines, _) = window_rows(&document, rows, scroll);
-            terminal
-                .draw(|frame| frame.render_widget(Paragraph::new(lines.join("\n")), frame.area()))
-                .unwrap();
-            insta::assert_snapshot!(format!("scroll_{scroll}"), terminal.backend());
-        }
+        let first = |scroll: usize| window_rows(&document, rows, scroll).0[0].clone();
+        assert_eq!(first(0), "row 250", "the tail is the last window");
+        assert_eq!(first(247), "row 003", "one notch down moves at once");
+        assert_eq!(first(250), "row 000", "the head is the first window");
     }
 
     #[test]

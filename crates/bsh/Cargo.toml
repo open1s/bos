@@ -252,7 +252,6 @@ extism = { version = "1.41.0", default-features = false }
 ratatui-markdown = "0.3.7"
 
 [dev-dependencies]
-insta = "1"
 # tempfile is a regular dependency now (the sed dry run); tests use it too.
 # The same package the kit aliases as gpui, with GPUI test hooks enabled: the
 # shell is booted headlessly and its controls are clicked by debug selector.

@@ -231,7 +231,11 @@ fn event_loop(app: &mut app::App, terminal: &mut term::Terminal) -> Result<(), S
         }
         // A short key timeout is what makes committed events visible while the
         // user is not typing; the Host, not this loop, drives the turn.
-        match terminal.next_key(if wheel_backlog { Duration::from_millis(2) } else { Duration::from_millis(60) }) {
+        match terminal.next_key(if wheel_backlog {
+            Duration::from_millis(2)
+        } else {
+            Duration::from_millis(60)
+        }) {
             Ok(Some(key)) => {
                 // Clearing per event makes the screen flicker: a clear and a
                 // full rewrite are two visible states. It is a repair for a
@@ -258,7 +262,8 @@ fn event_loop(app: &mut app::App, terminal: &mut term::Terminal) -> Result<(), S
                             loaded_older |= app.scroll_by(delta);
                             processed += 1;
                             if loaded_older || processed >= MAX_WHEEL_EVENTS_PER_FRAME {
-                                wheel_backlog = loaded_older || processed >= MAX_WHEEL_EVENTS_PER_FRAME;
+                                wheel_backlog =
+                                    loaded_older || processed >= MAX_WHEEL_EVENTS_PER_FRAME;
                                 break;
                             }
                             next = terminal
@@ -292,7 +297,6 @@ fn event_loop(app: &mut app::App, terminal: &mut term::Terminal) -> Result<(), S
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {
