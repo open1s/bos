@@ -2457,8 +2457,12 @@ impl App {
                 self.recall(false);
                 self.sync_menu();
             }
-            Key::ScrollUp => self.scroll_transcript(SCROLL as isize),
-            Key::ScrollDown => self.scroll_transcript(-(SCROLL as isize)),
+            Key::ScrollUp => {
+                self.scroll_transcript(SCROLL as isize);
+            }
+            Key::ScrollDown => {
+                self.scroll_transcript(-(SCROLL as isize));
+            }
             // A page is the screen the reader is looking at, not a fixed
             // ten lines: the transcript pages the way every pager does.
             Key::PageUp => self.page_scroll(true),
@@ -6596,22 +6600,27 @@ impl App {
             && self.shell.is_none()
     }
 
-    /// Move the transcript by one wheel notch. The event loop drains a burst
-    /// before repainting but calls this in arrival order, preserving reversals
-    /// at either scroll boundary.
-    pub(crate) fn scroll_by(&mut self, delta: isize) {
+    /// Move the transcript by one wheel notch. The event loop coalesces only
+    /// a bounded run of same-direction notches and yields immediately on a
+    /// reversal, so rendering cannot be starved by a continuous wheel stream.
+    /// Apply one wheel notch. Returns true when loading an older page changed
+    /// the transcript, which is a frame boundary: do not start another blocking
+    /// history request from the same input burst.
+    pub(crate) fn scroll_by(&mut self, delta: isize) -> bool {
         if delta != 0 {
-            self.scroll_transcript(delta);
+            self.scroll_transcript(delta)
+        } else {
+            false
         }
     }
 
-    fn scroll_transcript(&mut self, delta: isize) {
+    fn scroll_transcript(&mut self, delta: isize) -> bool {
         // Reaching the oldest row asks the Host for the next stored page, the
         // way the window asks its own Store when the reader reaches the top.
         // The loaded window is the same history file in both interfaces.
         if delta > 0 && self.at_oldest_transcript_row() && self.load_older() {
             self.focus = None;
-            return;
+            return true;
         }
         // The offset is clamped at both ends: otherwise a key pressed against
         // the head or tail keeps growing it, and the next move back has to
@@ -6621,6 +6630,7 @@ impl App {
         let max = total.saturating_sub(rows);
         self.scroll = clamp_scroll_offset(self.scroll, delta, max);
         self.focus = None;
+        false
     }
 
     /// Whether the transcript is painted at its oldest row.
