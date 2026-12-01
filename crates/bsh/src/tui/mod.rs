@@ -258,7 +258,7 @@ fn event_loop(app: &mut app::App, terminal: &mut term::Terminal) -> Result<(), S
                             loaded_older |= app.scroll_by(delta);
                             processed += 1;
                             if loaded_older || processed >= MAX_WHEEL_EVENTS_PER_FRAME {
-                                wheel_backlog = processed >= MAX_WHEEL_EVENTS_PER_FRAME;
+                                wheel_backlog = loaded_older || processed >= MAX_WHEEL_EVENTS_PER_FRAME;
                                 break;
                             }
                             next = terminal
