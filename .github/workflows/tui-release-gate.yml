@@ -14,6 +14,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "scripts/ci/tui-release-gate.sh"
+      - ".github/workflows/tui-release-gate.yml"
   workflow_dispatch:
 
 jobs:
