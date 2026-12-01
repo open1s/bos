@@ -154,7 +154,7 @@ except BlockingIOError:
 except OSError:
     pass
 
-leaked = [report[1:] for report, _ in reports if report[1:] in output]
+leaked = [report[split:] for report, split in reports if report[split:] in output]
 if leaked:
     with open(capture, "wb") as handle:
         handle.write(output)
