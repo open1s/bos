@@ -354,6 +354,15 @@ fn page_step(body_rows: usize) -> isize {
     body_rows.saturating_sub(1).max(1) as isize
 }
 
+/// Apply one scroll notch while keeping the offset inside the document's range.
+///
+/// Wheel events must be clamped individually, in arrival order. Combining a
+/// burst before clamping lets no-op notches at an edge cancel the first notch
+/// that reverses direction.
+fn clamp_scroll_offset(offset: usize, delta: isize, max: usize) -> usize {
+    (offset as i128 + delta as i128).clamp(0, max as i128) as usize
+}
+
 /// The scroll offset that puts document row `doc` at the top of a window of
 /// `rows`, where zero means the newest row.
 fn rail_scroll(total: usize, rows: usize, doc: usize) -> usize {
@@ -6587,8 +6596,9 @@ impl App {
             && self.shell.is_none()
     }
 
-    /// Move the transcript by a net wheel delta: the loop sums a burst first,
-    /// so a flick is one move and one frame.
+    /// Move the transcript by one wheel notch. The event loop drains a burst
+    /// before repainting but calls this in arrival order, preserving reversals
+    /// at either scroll boundary.
     pub(crate) fn scroll_by(&mut self, delta: isize) {
         if delta != 0 {
             self.scroll_transcript(delta);
@@ -6609,7 +6619,7 @@ impl App {
         let rows = self.page_rows.get().max(1);
         let total = self.document.borrow().len();
         let max = total.saturating_sub(rows);
-        self.scroll = (self.scroll as isize + delta).clamp(0, max as isize) as usize;
+        self.scroll = clamp_scroll_offset(self.scroll, delta, max);
         self.focus = None;
     }
 
@@ -15790,6 +15800,28 @@ mod tests {
         scroll = (scroll as isize - 3).clamp(0, (total - rows) as isize) as usize;
         assert_eq!(scroll, 244);
         assert_eq!(window_bounds(total, rows, scroll).0, 6);
+    }
+
+    #[test]
+    fn wheel_reversal_takes_effect_on_the_first_notch_at_both_boundaries() {
+        let max = 250;
+
+        // Down at the bottom is a no-op, not a distance that a later Up must
+        // unwind. The first Up therefore moves immediately.
+        let mut offset = 0;
+        for _ in 0..10 {
+            offset = clamp_scroll_offset(offset, -3, max);
+        }
+        offset = clamp_scroll_offset(offset, 3, max);
+        assert_eq!(offset, 3);
+
+        // The same rule applies at the top in the opposite direction.
+        let mut offset = max;
+        for _ in 0..10 {
+            offset = clamp_scroll_offset(offset, 3, max);
+        }
+        offset = clamp_scroll_offset(offset, -3, max);
+        assert_eq!(offset, max - 3);
     }
 
     #[test]
