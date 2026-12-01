@@ -141,6 +141,17 @@ for report, split in reports:
     time.sleep(0.002)
     os.write(fd, report[split:])
 
+# Follow the fragmented cases with a single queued burst that alternates wheel
+# direction. 128 reports cross the event loop's per-frame budget exactly, so
+# this exercises reversal ordering and the backlog-yield path as well.
+burst = []
+for index in range(128):
+    button = 64 if index % 2 == 0 else 65
+    report = f"\\x1b[<{button};73;22M".encode("ascii")
+    burst.append(report)
+    reports.append((report, 1))
+os.write(fd, b"".join(burst))
+
 # Allow the event loop to dispatch and paint any leaked tail before inspecting
 # the PTY output. The report itself is input and must never be echoed by BSH.
 time.sleep(0.25)
@@ -217,7 +228,7 @@ with open(capture, "wb") as handle:
 if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
     raise SystemExit(f"tui-release-gate: the client exited with status {status}")
 
-print(f"fragmented SGR reports: PASS ({len(reports)} split cases, both directions)")
+print(f"SGR input: PASS ({len(reports)} assertions; split boundaries + 128-event reversal burst)")
 print("attach+render+exit: PASS")
 PY
 
