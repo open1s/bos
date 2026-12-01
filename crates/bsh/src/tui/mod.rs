@@ -223,23 +223,27 @@ fn event_loop(app: &mut app::App, terminal: &mut term::Terminal) -> Result<(), S
                 // full rewrite are two visible states. It is a repair for a
                 // drifted emulator, so it is asked for, not automatic.
                 repaint = key == term::Key::Ctrl('l');
-                // A wheel burst is one gesture: sum it and move once. Handing
-                // the events back one at a time paces the view at the frame
-                // rate, so a fast flick leaves a backlog the next gesture has
-                // to sit behind.
+                // Drain a wheel burst before the next frame, but apply each
+                // notch in arrival order. Summing first loses a reversal at a
+                // boundary: e.g. Down x10 + Up x1 becomes a net Down, which
+                // clamps to zero and discards the Up. scroll_by clamps each
+                // notch, so boundary no-ops cannot accumulate phantom distance
+                // and the first opposite-direction notch always takes effect.
                 if matches!(key, term::Key::ScrollUp | term::Key::ScrollDown)
                     && app.transcript_owns_wheel()
                 {
-                    let step = if key == term::Key::ScrollUp { 3 } else { -3 };
-                    let mut net = step;
-                    while let Ok(Some(next)) = terminal.next_key(Duration::from_millis(1)) {
-                        match next {
-                            term::Key::ScrollUp => net += 3,
-                            term::Key::ScrollDown => net -= 3,
+                    let mut next = Some(key);
+                    while let Some(event) = next {
+                        match event {
+                            term::Key::ScrollUp => app.scroll_by(3),
+                            term::Key::ScrollDown => app.scroll_by(-3),
                             other => app.handle_key(other),
                         }
+                        next = match terminal.next_key(Duration::from_millis(1)) {
+                            Ok(event) => event,
+                            Err(_) => None,
+                        };
                     }
-                    app.scroll_by(net);
                 } else {
                     app.handle_key(key);
                 }
