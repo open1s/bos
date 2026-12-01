@@ -147,7 +147,7 @@ for report, split in reports:
 burst = []
 for index in range(128):
     button = 64 if index % 2 == 0 else 65
-    report = f"\\x1b[<{button};73;22M".encode("ascii")
+    report = f"\x1b[<{button};73;22M".encode("ascii")
     burst.append(report)
     reports.append((report, 1))
 os.write(fd, b"".join(burst))
