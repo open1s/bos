@@ -6600,9 +6600,9 @@ impl App {
             && self.shell.is_none()
     }
 
-    /// Move the transcript by one wheel notch. The event loop drains a burst
-    /// before repainting but calls this in arrival order, preserving reversals
-    /// at either scroll boundary.
+    /// Move the transcript by one wheel notch. The event loop coalesces only
+    /// a bounded run of same-direction notches and yields immediately on a
+    /// reversal, so rendering cannot be starved by a continuous wheel stream.
     /// Apply one wheel notch. Returns true when loading an older page changed
     /// the transcript, which is a frame boundary: do not start another blocking
     /// history request from the same input burst.
