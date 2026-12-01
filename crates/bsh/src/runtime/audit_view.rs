@@ -526,7 +526,7 @@ impl AuditView {
         denials: &[PolicyAuditEntry],
         mcp_namespaces: &[String],
     ) -> Self {
-        Self::build_window(session, denials, mcp_namespaces, 0, usize::MAX, false)
+        Self::build_window(session, denials, mcp_namespaces, 0, usize::MAX, false, None)
     }
 
     /// Build only the turns in `first..first + per`, with totals over the whole
@@ -538,6 +538,7 @@ impl AuditView {
         first: usize,
         per: usize,
         light: bool,
+        totals: Option<AuditTotals>,
     ) -> Self {
         #[cfg(test)]
         AUDIT_BUILDS.with(|built| built.set(built.get() + 1));
@@ -669,10 +670,13 @@ impl AuditView {
             policy: AuditPolicy::default(),
             turns,
         };
-        view.totals = if full {
-            view.count()
-        } else {
-            cheap_totals(&view.turns, session, mcp_namespaces)
+        // A page build is given the session's totals once they are known: the
+        // call scan behind cheap_totals is the page's remaining cost, and the
+        // Host keeps one per (session, version).
+        view.totals = match totals {
+            Some(totals) => totals,
+            None if full => view.count(),
+            None => cheap_totals(&view.turns, session, mcp_namespaces),
         };
         view
     }
@@ -1035,25 +1039,20 @@ fn confinement_of(
     Option<String>,
     Option<String>,
 ) {
-    // Parsing a stored envelope is the expensive part of building the audit
-    // page, and it runs for every call: with thousands of calls whose outputs
-    // are large, one open (and, while a turn streams, one event) paid a JSON
-    // parse of the whole row. These four fields are the ONLY reason this
-    // function parses at all, and their keys appear verbatim in the envelope,
-    // so an output without them cannot answer and needs no parse.
-    let Some(value) = output
-        .filter(|text| text.contains("\"sandbox\"") || text.contains("\"network\""))
-        .and_then(crate::tool_output::payload)
+    // The four fields this page reads are quoted members of the stored row.
+    // Building the audit page once parsed the whole envelope per call, which
+    // dominated a long session's open; a key scan answers the same question
+    // without a JSON tree. The guard is the same one that made the parse rare:
+    // a row without either key cannot answer.
+    let Some(text) =
+        output.filter(|text| text.contains("\"sandbox\"") || text.contains("\"network\""))
     else {
         return (None, None, None, None);
     };
     let field = |key: &str| {
-        value
-            .get(key)
-            .and_then(|item| item.as_str())
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_string)
+        member_string(text, key)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
     };
     (
         field("sandbox"),
@@ -1069,6 +1068,15 @@ fn confinement_of(
 fn outcome_of(output: Option<&str>) -> AuditOutcome {
     match output {
         None => AuditOutcome::Pending,
+        // The verdict lives in the envelope's `status`/`success`, so a plain
+        // output needs no parse: it is Ok unless it carries the legacy prefix.
+        Some(output) if !output.contains("\"status\"") && !output.contains("\"success\"") => {
+            if output.starts_with("Error:") || output.starts_with("Error\u{ff1a}") {
+                AuditOutcome::Failed
+            } else {
+                AuditOutcome::Ok
+            }
+        }
         Some(output)
             if react::tool::ToolResult::text_is_error(output)
                 || output.starts_with("Error\u{ff1a}") =>
@@ -1098,6 +1106,15 @@ const TARGET_KEYS: [&str; 10] = [
 /// Shared with the terminal's AUDIT pane, so the desktop page and the TUI name
 /// a call's target by the same rule rather than by two similar ones.
 pub(crate) fn target_of(args: &str) -> String {
+    // The audit page builds one target per call, and a full JSON parse of the
+    // arguments was the bulk of that work on a long session. The keys are
+    // known, so the member is read in place; a value that is not a plain
+    // string falls back to the parse below.
+    for key in TARGET_KEYS {
+        if let Some(text) = member_string(args, key) {
+            return preview_bounded(&text, TARGET_LIMIT);
+        }
+    }
     let value: Option<serde_json::Value> = serde_json::from_str(args).ok();
     if let Some(value) = value {
         for key in TARGET_KEYS {
@@ -1110,6 +1127,38 @@ pub(crate) fn target_of(args: &str) -> String {
         }
     }
     preview_bounded(args, TARGET_LIMIT)
+}
+
+/// The string member `key` of a JSON object, read without parsing the rest.
+///
+/// Returns None when the member is absent or is not a quoted string, so the
+/// caller can fall back to a real parse for the unusual shapes.
+fn member_string(args: &str, key: &str) -> Option<String> {
+    let quoted = format!("\"{key}\"");
+    let mut from = 0;
+    while let Some(found) = args[from..].find(&quoted) {
+        let mut cursor = from + found + quoted.len();
+        let rest = &args[cursor..];
+        let trimmed = rest.trim_start();
+        cursor += rest.len() - trimmed.len();
+        if !trimmed.starts_with(':') {
+            from = cursor;
+            continue;
+        }
+        let after = trimmed[1..].trim_start();
+        let value = after.strip_prefix('\"')?;
+        let mut out = String::new();
+        let mut chars = value.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\"' => return Some(out),
+                '\\' => out.extend(chars.next()),
+                other => out.push(other),
+            }
+        }
+        return None;
+    }
+    None
 }
 
 /// The first string inside a JSON value, in the serializer's own order.
@@ -1348,6 +1397,50 @@ pub(crate) fn duration_text(ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn audit_build_timing() {
+        let mut session = Session::new("ws", "bench");
+        for turn in 0..50 {
+            session
+                .messages
+                .push(ChatMessage::user(format!("go {turn}")));
+            let mut assistant = ChatMessage::assistant();
+            for call in 0..40 {
+                assistant.tools.push(tool(
+                    "read_file",
+                    r#"{"path":"src/main.rs","limit":10}"#,
+                    Some(&format!(
+                        "{{\"status\":\"ok\",\"data\":{{\"sandbox\":\"workspace-write\",\"output\":\"{}x\"}}}}",
+                        "x".repeat(2000)
+                    )),
+                    5,
+                    turn * 100 + call,
+                ));
+            }
+            session.messages.push(assistant);
+        }
+        let started = std::time::Instant::now();
+        let view = AuditView::build(&session, &[], &[]);
+        println!(
+            "audit build {} calls in {:?}",
+            view.totals.calls,
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_target_is_read_without_parsing_the_arguments() {
+        assert_eq!(
+            target_of(r#"{"path":"src/main.rs","limit":10}"#),
+            "src/main.rs"
+        );
+        assert_eq!(target_of(r#"{"command":"cargo test"}"#), "cargo test");
+        assert_eq!(target_of(r#"{"path":"a\\b"}"#), r"a\b");
+    }
+
     use super::{
         AuditAllows, AuditCategory, AuditOutcome, AuditPolicy, AuditView, PREVIEW_LIMIT,
         TARGET_LIMIT, full_text, outcome_of, preview, preview_bounded, redact_secrets,

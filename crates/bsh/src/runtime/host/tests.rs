@@ -183,6 +183,7 @@ impl Fixture {
                 session_id,
                 status: ExecutionStatus::Running,
                 handle: None,
+                steer: super::SteerHandle::default(),
             },
         );
     }
@@ -340,6 +341,365 @@ impl TurnExecutor for StreamingExecutor {
         });
         Ok(TurnOutput {
             text: "streamed answer".to_string(),
+            ..TurnOutput::default()
+        })
+    }
+}
+
+/// An executor that leaves a steer sink behind, the way the real one does.
+///
+/// The agent's steer mailbox carries a sink, and that sink holds a progress
+/// sender. The Host keeps the mailbox on the execution record, which outlives
+/// the turn - so an executor that returns without handing the slot back leaves
+/// the progress channel open forever and the turn can never settle.
+struct SteersAndLeavesSink;
+
+#[async_trait::async_trait]
+impl TurnExecutor for SteersAndLeavesSink {
+    async fn execute(&self, context: TurnContext) -> Result<TurnOutput, TurnError> {
+        let progress = context.progress.clone();
+        let mailbox = Arc::new(agent::SteerMailbox::new());
+        mailbox.set_sink(Some(Arc::new(move |_ticket: u64| {
+            // The real sink reports the ticket to the Host; holding the sender
+            // is what matters here.
+            let _ = &progress;
+        })));
+        context.steer.attach(mailbox);
+        Ok(TurnOutput {
+            text: "answered".to_string(),
+            ..TurnOutput::default()
+        })
+    }
+}
+
+/// A finished turn settles even though its steer slot outlived it.
+///
+/// Measured: the real executor attaches the agent's mailbox and the Host keeps
+/// it on the execution record. The mailbox's sink holds a progress sender, so
+/// after the executor returned the pump's channel stayed open, `pump.await`
+/// never finished, and the turn sat at Running with a complete answer on screen
+/// until the reader cancelled it. The executor now detaches its slot when it
+/// ends.
+#[tokio::test]
+async fn a_turn_settles_even_though_its_steer_slot_outlives_it() {
+    let fix = Fixture::open_with(Arc::new(SteersAndLeavesSink)).await;
+    let session_id = fix.create_session("settles");
+    let outcome = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "hello".to_string(),
+        },
+    );
+    accepted(&outcome);
+    wait_until("the turn to settle", || {
+        fix.session(session_id).is_some_and(|session| {
+            session
+                .executions
+                .iter()
+                .any(|execution| execution.status == ExecutionStatus::Completed)
+        })
+    })
+    .await;
+    let session = fix.session(session_id).expect("the chat");
+    assert!(
+        session
+            .messages
+            .iter()
+            .any(|message| message.text == "answered"),
+        "the answer is the turn's"
+    );
+}
+
+/// An executor that streams part of an answer and then keeps working, so a
+/// cancel lands before the turn can commit.
+struct HaltingStreamExecutor;
+
+#[async_trait::async_trait]
+impl TurnExecutor for HaltingStreamExecutor {
+    async fn execute(&self, context: TurnContext) -> Result<TurnOutput, TurnError> {
+        context.progress.emit(TurnProgress::AssistantText {
+            text: "half an ".to_string(),
+        });
+        context.progress.emit(TurnProgress::AssistantText {
+            text: "answer".to_string(),
+        });
+        // Wait to be cancelled: this turn never reaches its own commit.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        Ok(TurnOutput {
+            text: "half an answer".to_string(),
+            ..TurnOutput::default()
+        })
+    }
+}
+
+/// Cancelling a turn keeps the answer it had already streamed.
+///
+/// A live answer is activity, not a durable fact, so a stop used to throw away
+/// everything that had arrived: the transcript closed the row as "stopped" with
+/// no text, and the reply the reader had watched stream disappeared with the
+/// spinner. The Host now keeps the pieces it forwards and writes them into the
+/// answer row when the turn is stopped.
+#[tokio::test]
+async fn a_cancelled_turn_keeps_what_it_streamed() {
+    let fix = Fixture::open_with(Arc::new(HaltingStreamExecutor)).await;
+    let session_id = fix.create_session("stop mid answer");
+    let outcome = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "hello".to_string(),
+        },
+    );
+    let execution_id: ExecutionId = accepted(&outcome)
+        .to_string()
+        .parse()
+        .expect("the operation names an execution");
+    wait_until("the streamed text to reach the Host", || {
+        fix.host
+            .core
+            .lock()
+            .live_text
+            .get(&execution_id)
+            .is_some_and(|text| text == "half an answer")
+    })
+    .await;
+
+    accepted(&fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::CancelExecution { execution_id },
+    ));
+    wait_until("the turn to settle as cancelled", || {
+        fix.session(session_id).and_then(|session| {
+            session
+                .executions
+                .iter()
+                .find(|execution| execution.execution_id == execution_id)
+                .map(|execution| execution.status)
+        }) == Some(ExecutionStatus::Cancelled)
+    })
+    .await;
+
+    let mut inner = fix.host.core.lock();
+    let stored = inner
+        .repo
+        .snapshot_of(&session_id.to_string())
+        .expect("the stored chat");
+    assert_eq!(
+        stored.messages[1].text, "half an answer",
+        "the words that arrived outlive the stop"
+    );
+    assert!(
+        stored.messages[1]
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.cancelled),
+        "the row still says the turn was stopped"
+    );
+    assert!(
+        inner.live_text.is_empty(),
+        "the live copy goes when the row is written"
+    );
+}
+
+/// A steered message becomes a durable user row at the step the turn took it,
+/// and the stored transcript keeps the same order.
+#[tokio::test]
+async fn a_steered_message_is_journaled_at_the_step_it_is_taken() {
+    let fix = Fixture::open_with(Arc::new(SteerExecutor)).await;
+    let session_id = fix.create_session("steer");
+    let execution_id: ExecutionId = accepted(&fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "start".to_string(),
+        },
+    ))
+    .as_str()
+    .parse()
+    .expect("the accepted operation names the execution");
+
+    // The executor publishes its mailbox just after the turn starts, so a
+    // steer that arrives a moment early is retried, exactly as a client would.
+    let mut accepted_steer = false;
+    for _ in 0..400 {
+        match fix.control(
+            Some(session_id),
+            ControlPayload::Steer {
+                execution_id,
+                text: "steer me".to_string(),
+            },
+        ) {
+            CommandOutcome::Accepted { .. } => {
+                accepted_steer = true;
+                break;
+            }
+            CommandOutcome::Rejected { rejection, .. }
+                if rejection.code == RejectionCode::Conflict =>
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            other => panic!("steer was refused: {other:?}"),
+        }
+    }
+    assert!(accepted_steer, "the running turn accepted the steer");
+
+    let mut session = None;
+    for _ in 0..600 {
+        let current = fix.session(session_id).expect("the session");
+        let finished = current.executions.iter().any(|execution| {
+            execution.execution_id == execution_id && execution.status == ExecutionStatus::Completed
+        });
+        if finished
+            && current
+                .messages
+                .iter()
+                .any(|message| message.text == "steer me")
+        {
+            session = Some(current);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let session = session.expect("the turn completed with the steered row");
+    let original = session
+        .messages
+        .iter()
+        .position(|message| message.text == "start")
+        .expect("the reader's first row");
+    let steered = session
+        .messages
+        .iter()
+        .position(|message| message.text == "steer me")
+        .expect("the steered row");
+    let answer = session
+        .messages
+        .iter()
+        .position(|message| message.text == "steered answer")
+        .expect("the answer row");
+    assert!(
+        original < steered && steered < answer,
+        "{:?}",
+        session.messages
+    );
+
+    let timeline = match fix.query(
+        Some(session_id),
+        QueryPayload::SessionTimeline {
+            session_id,
+            count: 32,
+            known: None,
+        },
+    ) {
+        QueryResult::Session {
+            session: Some(session),
+        } => *session,
+        other => panic!("timeline answered with {other:?}"),
+    };
+    let stored = timeline
+        .messages
+        .iter()
+        .position(|message| message.text == "steer me")
+        .expect("the steered row is in the stored transcript");
+    assert_eq!(
+        timeline
+            .messages
+            .iter()
+            .filter(|message| message.text == "steer me")
+            .count(),
+        1,
+        "the row is written once"
+    );
+    assert!(stored > 0, "the steered row follows the first user row");
+}
+
+/// A bounded timeline is built from the store, which cannot carry a running
+/// execution. The Host overlays the live projection, so the terminal sees the
+/// turn it must queue behind or steer into.
+#[tokio::test]
+async fn a_timeline_page_carries_the_live_execution_state() {
+    let fix = Fixture::open_with(Arc::new(SlowExecutor)).await;
+    let session_id = fix.create_session("live timeline");
+    let execution_id: ExecutionId = accepted(&fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "start".to_string(),
+        },
+    ))
+    .as_str()
+    .parse()
+    .expect("the accepted operation names the execution");
+
+    let mut live = false;
+    for _ in 0..400 {
+        let view = match fix.query(
+            Some(session_id),
+            QueryPayload::SessionTimeline {
+                session_id,
+                count: 32,
+                known: None,
+            },
+        ) {
+            QueryResult::Session {
+                session: Some(session),
+            } => *session,
+            other => panic!("timeline answered with {other:?}"),
+        };
+        if let Some(row) = view
+            .executions
+            .iter()
+            .find(|row| row.execution_id == execution_id)
+            && row.status == ExecutionStatus::Running
+        {
+            live = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        live,
+        "the timeline page carries the running execution it was built beside"
+    );
+}
+
+/// An executor that publishes a steer mailbox and reports the messages the
+/// Host pushes at its next step.
+struct SteerExecutor;
+
+#[async_trait::async_trait]
+impl TurnExecutor for SteerExecutor {
+    async fn execute(&self, context: TurnContext) -> Result<TurnOutput, TurnError> {
+        let mailbox = Arc::new(agent::SteerMailbox::new());
+        context.steer.attach(mailbox.clone());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let taken = mailbox.take();
+            if !taken.is_empty() {
+                for message in taken {
+                    context.progress.emit(TurnProgress::SteerTaken {
+                        ticket: message.ticket,
+                    });
+                }
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        Ok(TurnOutput {
+            text: "steered answer".to_string(),
             ..TurnOutput::default()
         })
     }
@@ -2526,6 +2886,153 @@ async fn a_restarted_host_replays_the_store() {
     assert!(session.messages[1].text.starts_with("[host echo "));
 }
 
+/// One turn, one clock: the prompt row and the answer row it opens carry the
+/// same start, so the transcript reads in order.
+///
+/// The Host used to leave both rows unstamped, so the prompt's heading fell
+/// back to the session's created_at while settlement stamped the answer with
+/// the turn's END - a chat whose two turns showed "made at 14:04:16, answered
+/// at 14:06:39, made at 14:04:16".
+#[tokio::test]
+async fn a_turn_stamps_its_clock_on_both_rows() {
+    let fix = Fixture::open().await;
+    let session_id = fix.create_session("one clock");
+    let outcome = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "hello".to_string(),
+        },
+    );
+    let execution_id: ExecutionId = accepted(&outcome)
+        .to_string()
+        .parse()
+        .expect("the operation names an execution");
+    wait_until("the turn to finish", || {
+        fix.session(session_id).and_then(|session| {
+            session
+                .executions
+                .iter()
+                .find(|execution| execution.execution_id == execution_id)
+                .map(|execution| execution.status)
+        }) == Some(ExecutionStatus::Completed)
+    })
+    .await;
+
+    let mut inner = fix.host.core.lock();
+    let stored = inner
+        .repo
+        .snapshot_of(&session_id.to_string())
+        .expect("the stored chat");
+    let started = |row: &crate::model::ChatMessage| row.timing().and_then(|timing| timing.start);
+    let prompt = started(&stored.messages[0]).expect("the prompt carries its turn's clock");
+    assert_eq!(
+        started(&stored.messages[1]),
+        Some(prompt),
+        "the answer shares the prompt's clock"
+    );
+    assert!(
+        prompt >= stored.created_at,
+        "the clock is the turn's, not the chat's: {prompt} < {}",
+        stored.created_at
+    );
+    assert!(
+        stored.messages[2..]
+            .iter()
+            .all(|row| started(row).is_none_or(|at| at >= prompt)),
+        "no later row reads earlier than the turn that opened it"
+    );
+}
+
+/// A chat the reader deleted is not re-created by the next launch.
+///
+/// The journal is a runtime record, not a second copy of the list: a session it
+/// folded whose document the store no longer holds was deleted, so recovery
+/// drops the row. Writing the document back ("the one-time migration") made
+/// every delete temporary - removing the workspace's `.bsh` brought the whole
+/// list back the moment a Host started, which is the sessions a reader saw
+/// appear on startup after a clean folder.
+#[tokio::test]
+async fn a_deleted_chat_is_not_recreated_by_the_next_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace_root = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    let mut config = RuntimeConfig::with_data_dir(dir.path().join("runtime"));
+    config.workspace_root = workspace_root.clone();
+    config.echo = true;
+    config.session_workspace = Some("deleted-workspace".to_string());
+
+    let session_id = {
+        let host = RuntimeHost::open(config.clone()).await.expect("first open");
+        let ctx = host.connection(Principal::local(host.local_uid()));
+        let response = host.handle_request(
+            &ctx,
+            Request::Command(CommandEnvelope {
+                command_id: CommandId::new(),
+                client_instance_id: ctx.client_instance_id,
+                target: Target {
+                    workspace_id: host.workspace_id(),
+                    session_id: None,
+                },
+                expected_version: None,
+                payload: CommandPayload::CreateSession {
+                    title: "deleted before the restart".to_string(),
+                },
+            }),
+        );
+        let Response::Command(outcome) = response.response else {
+            panic!("the creation was refused");
+        };
+        let session_id: SessionId = accepted(&outcome)
+            .to_string()
+            .parse()
+            .expect("the operation names a session");
+        wait_until("the document to land", || {
+            crate::store::sessions_dir(&workspace_root)
+                .join(format!("{session_id}.json"))
+                .is_file()
+        })
+        .await;
+        drop(host);
+        session_id
+    };
+
+    // The reader deletes the workspace's state: `rm -rf .bsh`.
+    std::fs::remove_dir_all(workspace_root.join(".bsh")).expect("the state folder");
+
+    let host = RuntimeHost::open(config).await.expect("second open");
+    let ctx = host.connection(Principal::local(host.local_uid()));
+    let response = host.handle_request(
+        &ctx,
+        Request::Query(QueryEnvelope {
+            target: Target {
+                workspace_id: host.workspace_id(),
+                session_id: None,
+            },
+            payload: QueryPayload::ListSessions,
+        }),
+    );
+    let Response::Query(QueryResult::Sessions { sessions }) = response.response else {
+        panic!("the session list was refused");
+    };
+    assert!(
+        sessions.is_empty(),
+        "the deleted chat is gone, not re-created: {sessions:?}"
+    );
+    assert!(
+        !crate::store::sessions_dir(&workspace_root)
+            .join(format!("{session_id}.json"))
+            .exists(),
+        "recovery wrote no document back"
+    );
+    assert!(
+        host.core.lock().projections.session(session_id).is_none(),
+        "the fold dropped the deleted chat"
+    );
+}
+
 /// A parked chat is moved into the shared bin and comes back whole.
 ///
 /// This is the desktop's delete, not a visibility flag: the store's document and
@@ -3203,6 +3710,65 @@ async fn a_timeline_projection_and_a_call_detail_answer_their_queries() {
         other => panic!("page answered with {other:?}"),
     };
     assert!(page.is_some(), "the page form answers the same session");
+}
+
+/// A timeline page cached before a command is not the answer after it.
+///
+/// The terminal refreshes by asking for the page it holds, naming the version
+/// it holds. A cached page wins that query only at the revision it was built
+/// from; otherwise a rename (or goal, model or feedback change) would be
+/// accepted by the Host and never appear - the client would keep receiving
+/// the pre-change rows on every refresh.
+#[tokio::test]
+async fn a_changed_session_is_not_answered_from_a_stale_timeline_page() {
+    let fix = Fixture::open().await;
+    let session_id = fix.create_session("before the rename");
+    let before = match fix.query(
+        Some(session_id),
+        QueryPayload::SessionTimeline {
+            session_id,
+            count: 32,
+            known: None,
+        },
+    ) {
+        QueryResult::Session {
+            session: Some(session),
+        } => *session,
+        other => panic!("timeline answered with {other:?}"),
+    };
+    assert_eq!(before.title, "before the rename");
+
+    accepted(&fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::RenameSession {
+            session_id,
+            title: "after the rename".to_string(),
+        },
+    ));
+
+    let after = match fix.query(
+        Some(session_id),
+        QueryPayload::SessionTimeline {
+            session_id,
+            count: 32,
+            known: Some(before.version),
+        },
+    ) {
+        QueryResult::Session {
+            session: Some(session),
+        } => *session,
+        other => panic!("the refresh answered with {other:?}"),
+    };
+    assert_eq!(
+        after.title, "after the rename",
+        "a page built at the old revision cannot answer the new one"
+    );
+    assert!(
+        after.version > before.version,
+        "the refreshed page carries the new revision"
+    );
 }
 
 /// The stored trajectory log is served page by page, the same rows the

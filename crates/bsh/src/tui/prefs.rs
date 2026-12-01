@@ -392,7 +392,7 @@ fn single_letter(name: &str) -> Option<char> {
 }
 
 fn default_quit() -> Chord {
-    Chord::Ctrl('d')
+    Chord::Ctrl('q')
 }
 fn default_palette() -> Chord {
     Chord::Ctrl('p')
@@ -558,7 +558,7 @@ mod tests {
     #[test]
     fn the_default_keymap_keeps_the_historical_bindings() {
         let keymap = Keymap::default();
-        assert_eq!(keymap.quit, Chord::Ctrl('d'));
+        assert_eq!(keymap.quit, Chord::Ctrl('q'));
         assert_eq!(keymap.palette, Chord::Ctrl('p'));
         assert_eq!(keymap.new_session, Chord::Ctrl('t'));
         assert_eq!(keymap.cycle_session, Chord::Ctrl('n'));
@@ -571,10 +571,10 @@ mod tests {
     #[test]
     fn a_remapped_chord_changes_which_action_a_key_dispatches() {
         let mut keymap = Keymap::default();
-        assert_eq!(keymap.action(&Key::Ctrl('d')), Some(KeyAction::Quit));
-        keymap.bind(KeyAction::Quit, Chord::Ctrl('q'));
-        assert_eq!(keymap.action(&Key::Ctrl('d')), None);
         assert_eq!(keymap.action(&Key::Ctrl('q')), Some(KeyAction::Quit));
+        keymap.bind(KeyAction::Quit, Chord::Ctrl('d'));
+        assert_eq!(keymap.action(&Key::Ctrl('q')), None);
+        assert_eq!(keymap.action(&Key::Ctrl('d')), Some(KeyAction::Quit));
         keymap.bind(KeyAction::Submit, Chord::Ctrl('s'));
         assert_eq!(keymap.action(&Key::Ctrl('s')), Some(KeyAction::Submit));
         assert_eq!(
@@ -589,9 +589,9 @@ mod tests {
     #[test]
     fn a_conflict_resolves_in_the_documented_order() {
         let mut keymap = Keymap::default();
-        keymap.bind(KeyAction::CycleSession, Chord::Ctrl('d'));
+        keymap.bind(KeyAction::CycleSession, Chord::Ctrl('q'));
         assert_eq!(
-            keymap.action(&Key::Ctrl('d')),
+            keymap.action(&Key::Ctrl('q')),
             Some(KeyAction::Quit),
             "quit is checked before the session walk"
         );

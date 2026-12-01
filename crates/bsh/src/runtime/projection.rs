@@ -146,6 +146,7 @@ impl Projections {
                         .entry(session_id)
                         .or_insert_with(|| SessionProjection {
                             loaded_from: 0,
+                            tool_offset: 0,
                             audit: Default::default(),
                             session_id,
                             version: event.sequence,
@@ -195,6 +196,7 @@ impl Projections {
                 };
                 projection.tool_calls.push(ToolCallView {
                     execution_id: event.execution_id,
+                    message_id: None,
                     step: *step,
                     tool: tool.clone(),
                     summary: crate::runtime::audit_view::redact_secrets(summary),
@@ -274,6 +276,30 @@ impl Projections {
                     projection.updated_at = event.occurred_at;
                 }
             }
+            EventPayload::SteerTaken { message_id, text } => {
+                let Some(projection) = self.sessions.get_mut(&session_id) else {
+                    return;
+                };
+                // A steered message is the reader's own row at the step the
+                // running turn took it: it sits after the tool calls that
+                // preceded that step and before the answer it influenced.
+                projection.messages.push(MessageView {
+                    message_id: *message_id,
+                    role: MessageRole::User,
+                    text: text.clone(),
+                    reasoning: String::new(),
+                    at: event.occurred_at,
+                    execution_id: event.execution_id,
+                    compaction: false,
+                    usage: None,
+                });
+                projection.version = event.sequence;
+                projection.updated_at = event.occurred_at;
+            }
+            // A withdrawal never reached the model, so the projection has no
+            // row for it; the event is what hands the text back to the client's
+            // queue.
+            EventPayload::SteerWithdrawn { .. } => {}
             EventPayload::TurnRequested {
                 message_id, text, ..
             } => {

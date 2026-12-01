@@ -376,6 +376,7 @@ mod tests {
     fn session() -> SessionProjection {
         SessionProjection {
             loaded_from: 0,
+            tool_offset: 0,
             audit: Default::default(),
             session_id: SessionId::new(),
             version: 7,
@@ -388,6 +389,7 @@ mod tests {
             ],
             tool_calls: vec![ToolCallView {
                 execution_id: Some(ExecutionId::new()),
+                message_id: None,
                 step: 1,
                 tool: "shell".to_string(),
                 summary: "cargo test".to_string(),

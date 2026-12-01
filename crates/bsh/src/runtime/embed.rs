@@ -12,6 +12,7 @@
 //!
 //! An embedded Host shares its owner's process lifetime; the owner stops it.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::runtime::config::RuntimeConfig;
@@ -67,6 +68,24 @@ impl Authority {
             Err(error) => Err(error),
         }
     }
+
+    /// Start the Host with an executor a test chose, or attach when another
+    /// process already owns the data directory.
+    ///
+    /// The terminal's own tests need a turn that stays running: production
+    /// executors answer or fail too fast to watch, so the frame painted
+    /// mid-answer - the live text - would never be exercised.
+    #[cfg(test)]
+    pub(crate) fn open_with_executor(
+        config: RuntimeConfig,
+        executor: Arc<dyn crate::runtime::executor::TurnExecutor>,
+        label: String,
+    ) -> Result<Self, HostError> {
+        match EmbeddedHost::start_with(config, Some((executor, label))) {
+            Ok(host) => Ok(Self::Started(host)),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// A Host that runs inside this process, served over local IPC.
@@ -80,13 +99,29 @@ impl EmbeddedHost {
     /// Open the Host for `config`, serve it, and return once a client could
     /// discover it.
     fn start(config: RuntimeConfig) -> Result<Self, HostError> {
+        Self::start_with(config, None)
+    }
+
+    /// The same lifecycle with an executor the caller chose, which is how a
+    /// test keeps a turn running long enough to paint.
+    fn start_with(
+        config: RuntimeConfig,
+        executor: Option<(Arc<dyn crate::runtime::executor::TurnExecutor>, String)>,
+    ) -> Result<Self, HostError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .map_err(|error| {
                 HostError::Config(format!("cannot start the async runtime: {error}"))
             })?;
-        let host = runtime.block_on(RuntimeHost::open(config.clone()))?;
+        let host = match executor {
+            Some((executor, label)) => runtime.block_on(RuntimeHost::open_with_executor(
+                config.clone(),
+                executor,
+                label,
+            ))?,
+            None => runtime.block_on(RuntimeHost::open(config.clone()))?,
+        };
         let server = runtime.spawn(IpcServer::new(host.clone()).serve());
         wait_until_published(&host, &config, &server)?;
         log::info!(

@@ -192,4 +192,4 @@ linker_messages = "allow"
 # boundary and emit the ESC prefix as a key. Pin the reviewed upstream-compatible
 # fix until it is released in crates.io; see the regression tests in this revision.
 [patch.crates-io]
-crossterm = { git = "https://github.com/openai-oss-forks/crossterm", rev = "37ca4a27a9424ec5dbe6451f48c339d7b45f8d63" }
+crossterm = { git = "https://github.com/openai-oss-forks/crossterm", rev = "6bdb2b44c7bd4cd3b7791f73df2b108188a76b8f" }

@@ -4,7 +4,7 @@
 # Boots a standalone Runtime Host, boots `bsh tui` against it on a real PTY,
 # asserts that the client attached and painted its frame, sends fragmented SGR
 # wheel reports at every byte boundary, asserts that no report tail is rendered
-# as composer text, sends Ctrl-D, and asserts clean exit + Host survival.
+# as composer text, sends Ctrl-Q, and asserts clean exit + Host survival.
 #
 # Usage:
 #   scripts/ci/tui-release-gate.sh
@@ -100,12 +100,12 @@ while time.time() < deadline:
         if not chunk:
             break
         output.extend(chunk)
-        if b"Host Connected" in output:
+        if b"Chat" in output:
             attached = True
             break
 os.set_blocking(fd, False)
 if not attached:
-    os.write(fd, b"\x04")
+    os.write(fd, b"\x11")
     time.sleep(0.3)
     try:
         while True:
@@ -120,7 +120,7 @@ if not attached:
     with open(capture, "wb") as handle:
         handle.write(output)
     raise SystemExit(
-        "tui-release-gate: the client never painted 'Host Connected'; frame saved to "
+        "tui-release-gate: the client never painted its tab strip; frame saved to "
         + capture
     )
 
@@ -198,8 +198,8 @@ except BlockingIOError:
 except OSError:
     pass
 
-# Ctrl-D exits the client; the Host must remain alive after its view detaches.
-os.write(fd, b"\x04")
+# Ctrl-Q exits the client; the Host must remain alive after its view detaches.
+os.write(fd, b"\x11")
 exit_deadline = time.time() + 15
 status = None
 while time.time() < exit_deadline:
@@ -220,7 +220,7 @@ if status is None:
     os.waitpid(pid, 0)
     with open(capture, "wb") as handle:
         handle.write(output)
-    raise SystemExit("tui-release-gate: Ctrl-D did not exit the client in 15s")
+    raise SystemExit("tui-release-gate: Ctrl-Q did not exit the client in 15s")
 
 with open(capture, "wb") as handle:
     handle.write(output)

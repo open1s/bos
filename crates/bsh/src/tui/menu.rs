@@ -209,7 +209,8 @@ struct Command {
 ///
 /// It is the TUI's own catalogue rather than a copy of the desktop's: every
 /// row here is a line `SlashCommand::parse` accepts, so the list never offers
-/// a command the terminal cannot run.
+/// a command the terminal cannot run. A typed query is ranked by
+/// [`crate::fuzzy`]'s score.
 const COMMANDS: &[Command] = &[
     Command {
         name: "/approve",
@@ -218,20 +219,32 @@ const COMMANDS: &[Command] = &[
         arguments: Arguments::None,
     },
     Command {
-        name: "/audit",
-        detail: "audit this session's tool calls, and what was refused",
-        bare: true,
-        arguments: Arguments::Free,
-    },
-    Command {
         name: "/browser",
         detail: "the page the agent's browser tools read",
         bare: true,
         arguments: Arguments::None,
     },
     Command {
+        name: "/cancel",
+        detail: "cancel the running turn, after a confirmation",
+        bare: true,
+        arguments: Arguments::None,
+    },
+    Command {
+        name: "/capabilities",
+        detail: "the approval mode and the servers a turn can call",
+        bare: true,
+        arguments: Arguments::None,
+    },
+    Command {
         name: "/compact",
         detail: "fold older history into one checkpoint",
+        bare: true,
+        arguments: Arguments::None,
+    },
+    Command {
+        name: "/conversation",
+        detail: "return to the conversation, closing any open pane",
         bare: true,
         arguments: Arguments::None,
     },
@@ -245,29 +258,20 @@ const COMMANDS: &[Command] = &[
         }]),
     },
     Command {
-        name: "/fork",
-        detail: "branch this session into a chat that opens with its transcript",
-        bare: true,
-        arguments: Arguments::None,
-    },
-    Command {
-        name: "/detail",
-        detail: "read one tool call's arguments and output",
-        bare: true,
-        arguments: Arguments::Words(&[Word {
-            text: "close",
-            detail: "back to the transcript",
-        }]),
-    },
-    Command {
-        name: "/diff",
-        detail: "compare the working copy, or one file, with its baseline",
+        name: "/deny",
+        detail: "refuse it, with a reason the Host records · `^R`",
         bare: true,
         arguments: Arguments::Free,
     },
     Command {
-        name: "/deny",
-        detail: "refuse it, with a reason the audit records · `^R`",
+        name: "/detail",
+        detail: "open one tool call's full record · Alt+I",
+        bare: true,
+        arguments: Arguments::Free,
+    },
+    Command {
+        name: "/diff",
+        detail: "compare the working copy, or one file, with its baseline",
         bare: true,
         arguments: Arguments::Free,
     },
@@ -315,6 +319,12 @@ const COMMANDS: &[Command] = &[
         detail: "reveal a previous row of this conversation by a word it carries",
         bare: false,
         arguments: Arguments::Free,
+    },
+    Command {
+        name: "/fork",
+        detail: "branch this session into a chat that opens with its transcript",
+        bare: true,
+        arguments: Arguments::None,
     },
     Command {
         name: "/goal",
@@ -366,6 +376,12 @@ const COMMANDS: &[Command] = &[
         arguments: Arguments::Free,
     },
     Command {
+        name: "/older",
+        detail: "load one older page of this session's stored history",
+        bare: true,
+        arguments: Arguments::None,
+    },
+    Command {
         name: "/permission",
         detail: "pick the approval mode from a list",
         bare: true,
@@ -385,12 +401,6 @@ const COMMANDS: &[Command] = &[
                 detail: "runs without asking",
             },
         ]),
-    },
-    Command {
-        name: "/skills",
-        detail: "list the registered skills, or search them",
-        bare: true,
-        arguments: Arguments::Free,
     },
     Command {
         name: "/plan",
@@ -414,35 +424,8 @@ const COMMANDS: &[Command] = &[
         arguments: Arguments::Free,
     },
     Command {
-        name: "/queue",
-        detail: "the lines waiting for the running turn",
-        bare: true,
-        arguments: Arguments::Words(&[Word {
-            text: "clear",
-            detail: "drop the waiting lines",
-        }]),
-    },
-    Command {
-        name: "/reconnect",
-        detail: "reattach to the Host and reconcile uncertain outcomes",
-        bare: true,
-        arguments: Arguments::None,
-    },
-    Command {
-        name: "/restore",
-        detail: "take one parked session back into the lists",
-        bare: false,
-        arguments: Arguments::Free,
-    },
-    Command {
         name: "/purge",
         detail: "drop one parked session for good",
-        bare: false,
-        arguments: Arguments::Free,
-    },
-    Command {
-        name: "/rename",
-        detail: "rename this session",
         bare: false,
         arguments: Arguments::Free,
     },
@@ -451,6 +434,39 @@ const COMMANDS: &[Command] = &[
         detail: "bring back the model's unanswered question, or say there is none",
         bare: true,
         arguments: Arguments::None,
+    },
+    Command {
+        name: "/queue",
+        detail: "the lines waiting for the running turn",
+        bare: true,
+        arguments: Arguments::Words(&[
+            Word {
+                text: "clear",
+                detail: "drop the waiting lines",
+            },
+            Word {
+                text: "steer",
+                detail: "send a waiting row into the running turn",
+            },
+        ]),
+    },
+    Command {
+        name: "/reconnect",
+        detail: "reattach to the Host and reconcile uncertain outcomes",
+        bare: true,
+        arguments: Arguments::None,
+    },
+    Command {
+        name: "/rename",
+        detail: "rename this session",
+        bare: false,
+        arguments: Arguments::Free,
+    },
+    Command {
+        name: "/restore",
+        detail: "take one parked session back into the lists",
+        bare: false,
+        arguments: Arguments::Free,
     },
     Command {
         name: "/review",
@@ -471,19 +487,34 @@ const COMMANDS: &[Command] = &[
         }]),
     },
     Command {
+        name: "/set",
+        detail: "write or clear one settings field the Host marks editable",
+        bare: true,
+        arguments: Arguments::Free,
+    },
+    Command {
         name: "/settings",
         detail: "the settings a turn resolves from, section by section",
         bare: true,
         arguments: Arguments::Free,
     },
-    // The write side of the rail above: one field, addressed by the key its row
-    // carries, so a terminal changes a setting the way the dialog does instead
-    // of editing the document by hand.
     Command {
-        name: "/set",
-        detail: "write or clear one settings field the Host marks editable",
+        name: "/skills",
+        detail: "list the registered skills, or search them",
         bare: true,
         arguments: Arguments::Free,
+    },
+    Command {
+        name: "/steer",
+        detail: "send one line into the running turn's next step",
+        bare: false,
+        arguments: Arguments::Free,
+    },
+    Command {
+        name: "/steps",
+        detail: "fold or expand the settled tool steps",
+        bare: true,
+        arguments: Arguments::None,
     },
     Command {
         name: "/subagents",
@@ -495,43 +526,72 @@ const COMMANDS: &[Command] = &[
         }]),
     },
     Command {
+        name: "/tasks",
+        detail: "list the workspace's tasks, open one by id, or `graph` for the tree",
+        bare: true,
+        arguments: Arguments::Words(&[
+            Word {
+                text: "graph",
+                detail: "the task tree",
+            },
+            Word {
+                text: "all",
+                detail: "every task the board holds",
+            },
+            Word {
+                text: "active",
+                detail: "work that has not finished",
+            },
+            Word {
+                text: "waiting",
+                detail: "work blocked on something outside it",
+            },
+            Word {
+                text: "completed",
+                detail: "work that succeeded",
+            },
+            Word {
+                text: "failed",
+                detail: "work that ended in an error",
+            },
+            Word {
+                text: "interrupted",
+                detail: "work that was stopped",
+            },
+        ]),
+    },
+    Command {
+        name: "/tools",
+        detail: "the tools this Host's servers offer, or search them",
+        bare: true,
+        arguments: Arguments::Free,
+    },
+    Command {
         name: "/trajectory",
         detail: "this session's typed event log: turns, messages and calls in order",
         bare: true,
         arguments: Arguments::None,
     },
     Command {
-        name: "/tasks",
-        detail: "list the workspace's tasks, open one by id, or `graph` for the tree",
+        name: "/trash",
+        detail: "open the bin, or park a session by its /sessions number",
         bare: true,
-        arguments: Arguments::Words(&[Word {
-            text: "graph",
-            detail: "the task tree",
-        }]),
-    },
-    Command {
-        name: "/activity",
-        detail: "chronological operational events for the open session",
-        bare: true,
-        arguments: Arguments::None,
-    },
-    Command {
-        name: "/terminal",
-        detail: "open a shell at the workspace root; Ctrl-] closes it",
-        bare: true,
-        arguments: Arguments::None,
+        arguments: Arguments::Free,
     },
     Command {
         name: "/tui",
         detail: "show or change this client's theme and command-palette key",
         bare: true,
-        arguments: Arguments::Free,
-    },
-    Command {
-        name: "/trash",
-        detail: "open the bin, or park a session by its /sessions number",
-        bare: true,
-        arguments: Arguments::Free,
+        arguments: Arguments::Words(&[
+            Word {
+                text: "theme",
+                detail: "the client's colour set",
+            },
+            Word {
+                text: "keymap",
+                detail: "the client's key bindings",
+            },
+        ]),
     },
     Command {
         name: "/usage",
@@ -1107,8 +1167,7 @@ mod tests {
                 user_only: false,
             },
             // A name no command owns, so the row this asserts on is the skill's
-            // own: `/audit` is a real command, and a command row would sit above
-            // it in the list.
+            // own; a command row would sit above it in the list.
             SkillView {
                 name: "log".to_string(),
                 description: "read the log".to_string(),

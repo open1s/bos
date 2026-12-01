@@ -2266,6 +2266,11 @@ impl TurnExecutor for AgentExecutor {
     }
 
     async fn execute(&self, context: TurnContext) -> Result<TurnOutput, TurnError> {
+        // The steer slot is published before the first model call, so a
+        // control that arrives while the turn is streaming finds the mailbox
+        // the engine drains at its next step rather than a closed gate.
+        let steer = context.steer.clone();
+        let steered_progress = context.progress.clone();
         // The turn's exact-change runtime: the file tools capture every write
         // through it, and [`SealOnDrop`] seals the changeset when this turn
         // ends - by an answer, a refusal or an error, the way the desktop seals
@@ -2278,6 +2283,10 @@ impl TurnExecutor for AgentExecutor {
             context.goal.clone(),
             review,
         );
+        steer.attach(std::sync::Arc::clone(built.agent.steers()));
+        built.agent.on_steered(move |ticket| {
+            steered_progress.emit(TurnProgress::SteerTaken { ticket });
+        });
         {
             let mut log = self.policy_log.lock().expect("policy log");
             log.extend(built.policy.denials());
@@ -2403,7 +2412,15 @@ impl TurnExecutor for AgentExecutor {
             auxiliary_usage,
             stop: Some(&stop),
         };
+        crate::runtime::host::host_trace(format!("turn {session} request returned"));
         let outcome = run_turn(&built.agent, content, spec, &mut observer).await;
+        // The one line that tells a settle hang from a stream hang: the stream
+        // has ended (with this verdict) and everything after it is Host work.
+        crate::runtime::host::host_trace(format!(
+            "turn {session} stream ended terminal={:?} chars={}",
+            outcome.terminal,
+            outcome.text.len()
+        ));
         // A stream failure does not erase what the model already wrote: the
         // window keeps the partial answer and reasoning on the row, and the
         // stored session does too.
@@ -2433,6 +2450,7 @@ impl TurnExecutor for AgentExecutor {
             };
             capture.spawn(&tokio::runtime::Handle::current(), evidence);
         }
+        crate::runtime::host::host_trace(format!("turn {session} executor returning"));
         Ok(TurnOutput {
             text: outcome.text,
             usage: outcome.usage,
@@ -2497,6 +2515,12 @@ impl TurnObserver for HostObserver {
             summary: summarize_arguments(args),
             args: cap(&serde_json::to_string(args).unwrap_or_default(), ARGS_CAP),
         });
+    }
+
+    fn steer_withdrawn(&mut self, ticket: u64) {
+        // The turn ended before another step could take it; the Host hands the
+        // message back to the client's queue instead of losing it.
+        self.progress.emit(TurnProgress::SteerWithdrawn { ticket });
     }
 
     fn tool_result(&mut self, step: u64, name: &str, output: &str, duration_ms: u64) {
@@ -2893,6 +2917,7 @@ mod tests {
             goal: None,
             approvals: ApprovalHandle::detached(),
             progress: crate::runtime::executor::ProgressHandle::detached(),
+            steer: crate::runtime::executor::SteerHandle::default(),
         }
     }
 

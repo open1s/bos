@@ -11,22 +11,22 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use chrono::{DateTime, Local, Utc};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::runtime::client::{ClientError, RuntimeClient, tui_info};
 use crate::runtime::contract::{
     ApprovalStatus, ApprovalView, BrowserElementView, BrowserView, CatalogueView, CommandOutcome,
-    Cursor, EventPayload, ExecutionActivity, ExecutionStatus, ExecutionView, ExtensionView,
-    ExtensionsReport, FederationGrantView, FederationPeerView, FederationReport, GoalState,
-    HostStatus, McpServerView, MemoryReport, MemoryView, MessageRole, MessageView,
-    PERMISSION_MODES, PlanItemStatus, PlanItemView, Response, ReviewChangeView, ReviewDiffView,
-    ReviewReport, ServerFrame, SessionConfig, SessionConfigChange, SessionProjection,
-    SessionSummary, SettingEdit, SettingsReport, SettingsRowView, SettingsSectionView, SkillView,
-    SubagentReport, SubagentRunView, SubscriptionClosedReason, TOOL_PREVIEW_MARKER,
-    TaskAttemptView, TaskBoardReport, TaskDetailReport, TaskRowView, ToolCallStatus, ToolCallView,
-    TurnUsage, WorkspaceChangeView, WorkspaceDiffView, WorkspaceEntryView, WorkspaceReport,
+    Cursor, EventPayload, ExecutionActivity, ExecutionStatus, ExtensionView, ExtensionsReport,
+    FederationGrantView, FederationPeerView, FederationReport, GoalState, HostStatus,
+    McpServerView, MemoryReport, MemoryView, MessageRole, MessageView, PERMISSION_MODES,
+    PlanItemStatus, PlanItemView, Response, ReviewChangeView, ReviewDiffView, ReviewReport,
+    ServerFrame, SessionConfig, SessionConfigChange, SessionProjection, SessionSummary,
+    SettingEdit, SettingsReport, SettingsRowView, SettingsSectionView, SkillView, SubagentReport,
+    SubagentRunView, SubscriptionClosedReason, TOOL_PREVIEW_MARKER, TaskAttemptView,
+    TaskBoardReport, TaskDetailReport, TaskRowView, ToolCallStatus, ToolCallView, TurnUsage,
+    WorkspaceChangeView, WorkspaceDiffView, WorkspaceEntryView, WorkspaceReport,
 };
 use crate::runtime::ids::{ApprovalId, CommandId, ExecutionId, SessionId};
 
@@ -36,9 +36,27 @@ use super::menu;
 use super::nav;
 use super::picker;
 use super::prefs::{Chord, KeyAction, Preferences, Theme};
-use super::shell::{self, Shell};
-use super::skin::{self, Footer, Painter, Skin, Tone};
+use super::skin::{Painter, Skin, Tone};
 use super::term::{self, Key};
+
+/// The turn rail's marks: the turn documents, the first one shown, the first
+/// row the stack starts on, and the rows between two marks.
+type RailMarks = Option<(Vec<usize>, usize, usize, usize)>;
+
+/// One turn as the rail's preview shows it: the reader's prompt and the
+/// answer that followed, with the instant the turn opened.
+pub(crate) struct TurnPreview {
+    /// What the reader asked.
+    pub(crate) user: String,
+    /// The answer that closed the turn, when one was written.
+    pub(crate) assistant: String,
+    /// When the turn opened.
+    pub(crate) at: DateTime<Utc>,
+}
+
+/// The cells the turn rail keeps at the right edge of the transcript: one
+/// cell of air beside a short three-cell line.
+const TURN_RAIL: usize = 2;
 
 /// Lines one page key moves through the transcript. The client paints against
 /// the cells it is about to fill, so a page is a fixed step here rather than a
@@ -64,24 +82,81 @@ const SUBAGENT_POLL_EVERY: u32 = 15;
 const SESSION_POLL_EVERY: u32 = 50;
 
 /// The command reference `/help` shows in the status row.
-const COMMANDS: &str = "commands: /new [title] · /sessions [number|text] · /older · \
-                        /sessions pin|unpin|archive|unarchive <number> · \
-                        /sessions archived · \
-                        /model [provider model] · /preset [id] · /permission [mode] · \
-                        (bare picks from a list) · /plan [on|off] · /goal <objective> · \
-                        /goal edit|pause|resume|clear · /compact · /fork · \
-                        /copy [number|id] · \
-                        /rename <title> · /editor · \
-                        /export [path] · /queue [clear] · /feedback [note|clear] · \
-                        /detail [number|close] · /mcp [server] · /capabilities · /skills [text] · \
-                        /memory [text] · /files [path] · /diff [path] · /extensions [text] · \
-                        /tasks [id|graph|active|waiting|completed|failed|interrupted] · /settings [section] · /set [key] [value] · \
-                        /federation · /browser · /subagents [n|all] · /activity · /audit [filter] · \
-                        /reconnect · \
-                        /tui theme <auto|ansi|mono|truecolor> · /tui keymap palette <ctrl+p|ctrl+g|ctrl+o|ctrl+q|alt+g|alt+o|alt+q> · \
-                        /find <text> · /review [change] · /questions · /trash [number] · \
-                        /restore <number> · /purge <number> · /usage · /terminal · \
-                        /approve · /deny [reason] — /help";
+///
+/// Every command the terminal parses is named here exactly once, grouped by
+/// what it acts on. The usage details live in the `/` completion list (and in
+/// each command's own usage line when it is typed wrong), because a help sheet
+/// that repeats them cannot fit the rows a terminal can spare. The lines are
+/// groups, not formatting: the renderer wraps each one to the frame.
+const COMMANDS: &str = "\
+sessions  /new /sessions /older /fork /rename
+session   /model /preset /permission /plan /goal /compact /cancel /queue /steer /copy /export /usage
+turn      /approve /deny /questions /editor /feedback
+workspace /files /diff /review /tasks /browser
+context   /skills /extensions /memory /mcp /tools /capabilities /federation /subagents /trajectory /find
+client    /settings /set /tui /reconnect /conversation /steps /detail /trash /restore /purge /help
+keys      Enter send · Ctrl-Enter steer · Tab complete · Esc back · ^C cancel · PgUp/PgDn page · ^Y approve · ^R search · ^Q quit";
+
+/// Every canonical command name the parser owns, for the tests that keep the
+/// sheet and the completion list honest. `/?` is `/help`'s alternate spelling,
+/// so it is covered by the parser arm rather than listed twice here.
+#[cfg(test)]
+const COMMAND_NAMES: &[&str] = &[
+    "/help",
+    "/model",
+    "/preset",
+    "/permission",
+    "/plan",
+    "/goal",
+    "/compact",
+    "/cancel",
+    "/queue",
+    "/steer",
+    "/copy",
+    "/approve",
+    "/deny",
+    "/new",
+    "/fork",
+    "/sessions",
+    "/older",
+    "/rename",
+    "/export",
+    "/editor",
+    "/feedback",
+    "/usage",
+    "/skills",
+    "/detail",
+    "/mcp",
+    "/memory",
+    "/find",
+    "/files",
+    "/diff",
+    "/tasks",
+    "/extensions",
+    "/federation",
+    "/browser",
+    "/subagents",
+    "/trajectory",
+    "/conversation",
+    "/steps",
+    "/tools",
+    "/capabilities",
+    "/review",
+    "/trash",
+    "/restore",
+    "/purge",
+    "/questions",
+    "/settings",
+    "/set",
+    "/tui",
+    "/reconnect",
+];
+
+/// The note a session load puts on the status row, and the one note that load
+/// may take away. A command that finished while the history was loading owns
+/// the row now; clearing it because a worker landed would erase the answer the
+/// reader just asked for.
+const LOADING_HISTORY: &str = "loading this session's history";
 
 /// Wide layouts get a session rail; narrow ones show only the transcript.
 ///
@@ -94,44 +169,14 @@ const SIDEBAR_MIN_WIDTH: usize = 80;
 ///
 /// The rail's click hit test measures from here, so it is named once rather
 /// than counted at two call sites.
-const BODY_TOP: usize = 2;
-
-/// The rows a frame needs before its header can state the secondary facts.
-///
-/// The specification collapses nonessential status labels under twenty-four
-/// rows so the active content keeps the screen. The brand, the open session's
-/// title and the host's verdict are what a reader navigates by and stay at
-/// every height; the configuration, goal, usage and session-count chips are
-/// what a taller frame can afford to state beside them.
-const SHORT_FRAME_ROWS: usize = 24;
-
-/// How many of the header's secondary facts a frame `height` rows tall states.
-///
-/// Under [`SHORT_FRAME_ROWS`] the header keeps its brand, its title and the
-/// host's verdict and drops the chips: at that height a chip costs the
-/// transcript a row it cannot spare, and the same facts are a `/settings` or a
-/// `/status` away.
-fn header_fact_count(height: usize) -> usize {
-    if height < SHORT_FRAME_ROWS { 0 } else { 4 }
-}
+const BODY_TOP: usize = 3;
 
 /// The session rail's width, when the frame is wide enough for two columns.
 ///
 /// The frame paints the rail with this width and the pointer hit-tests
 /// against it, so a click can never name a column the rail does not own.
 fn rail_width(width: usize) -> Option<usize> {
-    (width >= SIDEBAR_MIN_WIDTH).then(|| (width / 4).clamp(18, 30))
-}
-
-/// The rail width for the reader's expanded or icon-only navigation mode.
-fn rail_width_for(width: usize, collapsed: bool) -> Option<usize> {
-    (width >= SIDEBAR_MIN_WIDTH).then(|| {
-        if collapsed {
-            6
-        } else {
-            (width / 4).clamp(18, 30)
-        }
-    })
+    (width >= SIDEBAR_MIN_WIDTH).then(|| (width / 4).clamp(22, 30))
 }
 
 thread_local! {
@@ -168,31 +213,37 @@ fn trace_state(line: String) {
     });
 }
 
+/// The rail width for the expanded or compact navigation mode.
+fn rail_width_for(width: usize, collapsed: bool) -> Option<usize> {
+    (width >= SIDEBAR_MIN_WIDTH).then(|| {
+        if collapsed {
+            6
+        } else {
+            rail_width(width).unwrap_or(22)
+        }
+    })
+}
+
+/// The transcript width for the active navigation mode.
+fn transcript_width_for(width: usize, collapsed: bool) -> usize {
+    transcript_width_between(rail_width_for(width, collapsed), board::width(width), width)
+}
+
 /// The transcript column's width: the frame minus the rail, its separator and
 /// the inspector column when the frame is wide enough to carry one.
 ///
 /// The painter and the pointer both measure the column here, so a click can
 /// never name a row the transcript does not paint.
 fn transcript_width(width: usize) -> usize {
-    let left = match rail_width(width) {
-        Some(left) => left + 1,
-        None => 0,
-    };
-    let right = match board::width(width) {
-        Some(right) => right + 1,
-        None => 0,
-    };
-    width.saturating_sub(left + right)
+    transcript_width_between(rail_width(width), board::width(width), width)
 }
 
-/// The transcript width after accounting for the current navigation mode.
-fn transcript_width_for(width: usize, collapsed: bool) -> usize {
-    if !collapsed {
-        return transcript_width(width);
-    }
-    let left = rail_width_for(width, collapsed).map_or(0, |left| left + 1);
-    let right = board::width(width).map_or(0, |right| right + 1);
-    width.saturating_sub(left + right)
+/// The middle card's content width: the frame less each card's two borders and
+/// the gap between cards.
+fn transcript_width_between(rail: Option<usize>, board: Option<usize>, width: usize) -> usize {
+    let left = rail.map_or(0, |left| left + 3);
+    let right = board.map_or(0, |right| right + 3);
+    width.saturating_sub(left + right + 2)
 }
 
 /// The transcript row a click at `(row, column)` names, as an offset into the
@@ -206,8 +257,8 @@ fn transcript_offset(row: usize, column: usize, width: usize, body_rows: usize) 
         return None;
     }
     let left = match rail_width(width) {
-        Some(rail) => rail + 1,
-        None => 0,
+        Some(rail) => rail + 4,
+        None => 1,
     };
     // The column has to fall inside the transcript's own cells: left of it is
     // the rail or its separator, and past it is a column the frame never
@@ -218,7 +269,7 @@ fn transcript_offset(row: usize, column: usize, width: usize, body_rows: usize) 
     Some(row - BODY_TOP)
 }
 
-/// The transcript offset using the rail width that was active when painted.
+/// The transcript offset for the active navigation mode.
 fn transcript_offset_for(
     row: usize,
     column: usize,
@@ -232,45 +283,12 @@ fn transcript_offset_for(
     if row < BODY_TOP || row >= BODY_TOP + body_rows {
         return None;
     }
-    let left = rail_width_for(width, collapsed).map_or(0, |rail| rail + 1);
-    let transcript_width = transcript_width_for(width, collapsed);
-    if column < left || column >= left + transcript_width {
+    let left = rail_width_for(width, collapsed).map_or(1, |rail| rail + 4);
+    let width = transcript_width_for(width, collapsed);
+    if column < left || column >= left + width {
         return None;
     }
     Some(row - BODY_TOP)
-}
-
-/// The empty, rounded-corner composer frame shown around the editable rows.
-fn composer_border(width: usize, top: bool) -> String {
-    let horizontal = "─".repeat(width.saturating_sub(2));
-    if top {
-        format!("╭{horizontal}╮")
-    } else {
-        format!("╰{horizontal}╯")
-    }
-}
-
-/// A line inside the composer box, keeping the border and text within `width`.
-fn composer_box_runs(text: &str, width: usize, tone: Tone) -> Vec<(String, Tone)> {
-    let inner = width.saturating_sub(4);
-    let mut runs = vec![("│ ".to_string(), Tone::Accent)];
-    let used = if let Some(rest) = text.strip_prefix("› ") {
-        let marker = truncate("› ", inner);
-        let marker_width = cells(&marker);
-        runs.push((marker, Tone::Accent));
-        let content = truncate(rest, inner.saturating_sub(marker_width));
-        let used = marker_width + cells(&content);
-        runs.push((content, tone));
-        used
-    } else {
-        let content = truncate(text, inner);
-        let used = cells(&content);
-        runs.push((content, tone));
-        used
-    };
-    runs.push((" ".repeat(inner.saturating_sub(used)), tone));
-    runs.push((" │".to_string(), Tone::Accent));
-    runs
 }
 
 /// One block of transcript rows, each naming the tool call it draws.
@@ -280,6 +298,20 @@ const FOLD_BASE: usize = 1 << 40;
 
 fn targets(rows: Vec<String>, call: Option<usize>) -> Vec<(String, Option<usize>)> {
     rows.into_iter().map(|row| (row, call)).collect()
+}
+
+/// Append styled card rows to the document, recording each row's spans so the
+/// frame paints the inks the card builder chose instead of one guessed tone.
+fn push_painted(
+    lines: &mut Vec<(String, Option<usize>)>,
+    paints: &mut Vec<(usize, Vec<Span<'static>>)>,
+    rows: Vec<(String, Vec<Span<'static>>)>,
+    hit: Option<usize>,
+) {
+    for (text, spans) in rows {
+        paints.push((lines.len(), spans));
+        lines.push((text, hit));
+    }
 }
 
 /// The choice row a click on screen row `row` names, or `None` when the click
@@ -305,6 +337,23 @@ fn list_offset(
     }
     let index = start + slot;
     (index < shown).then_some(index)
+}
+
+/// One painted composer chip row: where it is, and what each chip runs.
+type ComposerPaint = (usize, Vec<(usize, usize, ComposerAction)>);
+
+/// The queue dock's buttons: block row, column start/end, and queue index.
+type QueueSlots = Vec<(usize, usize, usize, usize)>;
+
+/// What a composer chip does when clicked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ComposerAction {
+    /// Open the model picker.
+    Model,
+    /// Start a file reference.
+    Attach,
+    /// Reconnect to the Host.
+    Reconnect,
 }
 
 /// The row a click named, counted from the approval card's top edge, when the
@@ -379,6 +428,46 @@ pub(crate) fn without_controls(line: &str) -> String {
         .collect()
 }
 
+thread_local! {
+    /// Rows the last drawn pane holds before windowing; the scroll clamp reads
+    /// it, the way the transcript reads its own document length.
+    static PANE_LEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Publish the content length of the pane being drawn.
+fn set_pane_len(total: usize) {
+    PANE_LEN.with(|len| len.set(total));
+}
+
+/// The content length of the pane in the last frame.
+/// Clamp one pane offset to the content the pane last drew.
+fn clamp_pane(offset: usize, delta: isize, rows: usize) -> usize {
+    let rows = rows.max(2);
+    let max = pane_len().saturating_sub(rows - 1);
+    let next = (offset as isize + delta).clamp(0, max as isize) as usize;
+    trace_state(format!(
+        "pane scroll {offset} {delta:+} rows={rows} len={} max={max} -> {next}",
+        pane_len()
+    ));
+    next
+}
+
+fn pane_len() -> usize {
+    PANE_LEN.with(std::cell::Cell::get)
+}
+
+/// The one-based page a window starting at the start row shows, and the count.
+fn pager_position(total: usize, rows: usize, start: usize) -> (usize, usize) {
+    let rows = rows.max(1);
+    let pages = total.max(1).div_ceil(rows).max(1);
+    let page = start
+        .saturating_add(rows)
+        .min(total.max(1))
+        .div_ceil(rows)
+        .clamp(1, pages);
+    (page, pages)
+}
+
 fn window_bounds(total: usize, rows: usize, scroll: usize) -> (usize, usize) {
     let end = total.saturating_sub(scroll.min(total));
     (end.saturating_sub(rows), end)
@@ -400,19 +489,12 @@ fn window_rows(
     (texts, hits)
 }
 
-/// A styled frame: the lines a pane draws, and the cursor cell to place when the
-/// pane has one.
-///
-/// Every other document in this client is plain text; a shell's grid carries a
-/// colour per cell, so its frame cannot be.
-type ShellFrame = (Vec<Line<'static>>, Option<(usize, usize)>);
-
 /// How many composer rows a tall prompt may show before it scrolls.
 const MAX_COMPOSER_ROWS: usize = 6;
 
 /// What an empty composer says: the box's own invitation, in the muted ink a
 /// placeholder takes.
-const COMPOSER_HINT: &str = "Ask Bos to build, debug, or explain something";
+const COMPOSER_HINT: &str = "Send a message to BSH...";
 
 /// The row that marks a projection the Host is no longer answering for.
 ///
@@ -593,7 +675,6 @@ pub(crate) struct App {
     /// message rather than a draft of an existing chat.
     draft_session: Option<SessionId>,
     /// Whether the wide-layout navigation rail is reduced to its icon strip.
-    sidebar_collapsed: bool,
     /// The size of the frame last painted.
     ///
     /// A click arrives in screen cells, and only the layout that painted those
@@ -635,9 +716,6 @@ pub(crate) struct App {
     /// from the Host on open, because a turn's task tools write those records
     /// while this client is attached.
     tasks: Option<TasksPane>,
-    /// The conversation's audited tool calls, when the reader asked to see
-    /// them. Derived from the projection, so opening it sends no request.
-    audit: Option<AuditPane>,
     /// The extensions this build installed, when the reader asked to see them.
     /// Read from the Host on open, because a package can be installed or
     /// switched off while this client is attached.
@@ -685,21 +763,28 @@ pub(crate) struct App {
     /// approval mode in force and the servers that carry the tools a model can
     /// call. Read from the catalogue this client already fetched.
     capabilities: Option<CapabilitiesPane>,
-    /// The audit page being fetched, when one is.
-    audit_load: Option<AuditLoad>,
-    /// Rows the open pane drew in the last frame, for its scroll clamp.
-    pane_len: std::cell::Cell<usize>,
     /// The Host's MCP tools, when the reader asked for the roster.
     tools: Option<ToolsPane>,
+    /// Whether the rail is the compact icon column.
+    sidebar_collapsed: bool,
     /// Whether settled tool steps collapse to one summary row.
     fold_steps: bool,
     /// Folded runs the reader opened, by the run's first call index.
     expanded_folds: std::collections::HashSet<usize>,
+    /// Tool calls expanded in place on the timeline, by their global index.
+    expanded_calls: RefCell<std::collections::HashSet<usize>>,
+    /// Reasoning disclosures expanded in place, by the message's global row.
+    expanded_think: RefCell<std::collections::HashSet<usize>>,
+    /// The reasoning row in the document and the message it belongs to.
+    think_hits: RefCell<std::collections::HashMap<usize, usize>>,
+    /// The trajectory filter chips: their pane row and clickable columns.
+    trajectory_chips: RefCell<Option<TrajectoryChips>>,
+    /// Whether the last frame drew the Chat timeline (not a pane).
+    showing_timeline: Cell<bool>,
+    /// The pagination controls' click columns and the screen row they paint on.
+    pager_slots: RefCell<Vec<(usize, usize, PagerAction)>>,
+    pager_at: Cell<Option<usize>>,
 
-    /// The client's own shell, when the reader opened the terminal pane. A
-    /// terminal has no Ghostty surface to draw into, so this pane owns the pty
-    /// and paints its grid into the frame; `None` is the ordinary view.
-    shell: Option<Shell>,
     /// The prompt waiting for the reader's own editor, when `/editor` or `^X`
     /// asked for it.
     ///
@@ -760,6 +845,11 @@ pub(crate) struct App {
     /// reverse the row the reader picked. A pane scrolls its own way, so it
     /// records nothing here and the highlight simply is not painted.
     body_start: Cell<Option<usize>>,
+    /// The blank rows a short document leaves above its first painted row.
+    ///
+    /// Styles are keyed by document row, so the frame must know how many
+    /// leading rows belong to no document row at all.
+    body_fill: Cell<usize>,
     /// The transcript width and row budget the last frame used, so a paged
     /// history can measure the rows it prepended before the next render.
     page_width: Cell<usize>,
@@ -774,10 +864,21 @@ pub(crate) struct App {
     /// the screen and not a row of some other layout. A pane paints itself
     /// instead, so this is empty while one is open and no row is named.
     document: RefCell<Vec<(String, Option<usize>)>>,
-    /// Styled spans for the rows markdown rendered, by document row.
-    markdown_styles: RefCell<std::collections::HashMap<usize, Vec<Span<'static>>>>,
-    /// Each turn's first body row and the document row it paints.
-    turn_anchors: RefCell<Vec<(usize, usize)>>,
+    /// The styled spans of the transcript's card rows, keyed by document row.
+    ///
+    /// Cards carry several inks on one row - a green verdict, the action, a
+    /// muted argument, the clock - so a row is painted from the spans the card
+    /// builder wrote rather than from one tone guessed from its first glyph.
+    card_styles: RefCell<std::collections::HashMap<usize, Vec<Span<'static>>>>,
+    /// Each turn's header row in the document, oldest first.
+    turn_docs: RefCell<Vec<usize>>,
+    /// The rail's marks for the frame being painted: the turn documents,
+    /// the first one shown, the first row of the stack and the row stride.
+    rail_marks: RefCell<RailMarks>,
+    /// The turn each user message opened, with the answer that followed it.
+    turn_previews: RefCell<Vec<TurnPreview>>,
+    /// The turn under the pointer, when the pointer is on the rail.
+    hover_turn: Cell<Option<usize>>,
     /// The fingerprint of the state the document's rows were laid out from.
     ///
     /// A frame that only moves the cursor, scrolls or repaints the same state
@@ -787,6 +888,22 @@ pub(crate) struct App {
     transcript_key: RefCell<Option<u64>>,
     /// Turns typed while the open session was running, waiting their turn.
     queue: DraftQueue,
+    /// Lines handed to the running turn's next step, before it takes or hands
+    /// them back. Client state: the Host journals what it takes.
+    pending_steers: Vec<PendingSteer>,
+    /// The queued rows' steer buttons: block row, column start/end, and the
+    /// queue index the button steers.
+    queue_slots: RefCell<QueueSlots>,
+    /// The screen row where the queue block starts, set by the last frame.
+    queue_at: Cell<Option<usize>>,
+    /// Turns this client has sent but whose execution has not reached the
+    /// projection yet.
+    ///
+    /// A quick second Enter can arrive before the Host's TurnRequested event:
+    /// without this record the client sees an idle projection and sends again,
+    /// and the Host refuses the second turn. The entry keeps the composer
+    /// queueing until the execution it names becomes visible.
+    pending_sends: std::collections::HashMap<SessionId, ExecutionId>,
     /// The ask_user card, when a turn asked questions this client has not
     /// settled. Client state: the projection carries the call's arguments and
     /// the answers leave as an ordinary turn, so nothing here is durable.
@@ -801,6 +918,10 @@ pub(crate) struct App {
     /// card would answer the next request with a key press meant for the last
     /// one - and the next request is not always the milder of the two.
     approval_choice: Option<(ApprovalId, usize)>,
+    /// The composer's chips in the last painted frame: their row, and each
+    /// chip's columns with the action it runs.
+    composer_slots: std::cell::RefCell<Option<ComposerPaint>>,
+
     /// Where the approval card stood in the last painted frame.
     ///
     /// The card is built from the projection as it is painted, so the frame is
@@ -1300,28 +1421,131 @@ struct BrowserPane {
 /// describes streams in. Scrolling is measured from the newest row, the way a
 /// log's tail works: `back` is how many rows above the end the window sits, and
 /// zero means the pane follows the live end of the trajectory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PagerAction {
+    First,
+    Prev,
+    Next,
+    Last,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrajectoryFilter {
+    All,
+    Planning,
+    Tool,
+    Reasoning,
+    Error,
+}
+
+/// The pane row holding the filter chips, and each chip's column span.
+type TrajectoryChips = (usize, Vec<(usize, usize, TrajectoryFilter)>);
+
+type TrailBody = Vec<(String, Vec<Span<'static>>)>;
+type TrailHits = std::collections::HashMap<usize, usize>;
+
+struct TrajectoryCache {
+    key: TrailCacheKey,
+    body: Vec<(String, Vec<Span<'static>>)>,
+    /// Body row to tool-group key, for the header and its expanded body.
+    hits: std::collections::HashMap<usize, usize>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TrailCacheKey {
+    version: u64,
+    updated: i64,
+    loaded_from: u64,
+    messages: usize,
+    calls: usize,
+    plan: usize,
+    filter: u8,
+    width: usize,
+    /// The running turn's phase, and how much answer it has streamed. Both are
+    /// outside the projection, and both have to reopen the cache: a growing
+    /// answer is the one thing this body shows without a committed event.
+    running: u8,
+    live: usize,
+}
+
+impl TrailCacheKey {
+    /// The key for one body, including the live tail the projection cannot
+    /// carry: a running turn's phase and the length of the answer it has
+    /// streamed so far.
+    fn new(
+        session: Option<&SessionProjection>,
+        filter: TrajectoryFilter,
+        width: usize,
+        running: Option<(ExecutionStatus, usize)>,
+    ) -> Self {
+        let filter = match filter {
+            TrajectoryFilter::All => 0,
+            TrajectoryFilter::Planning => 1,
+            TrajectoryFilter::Tool => 2,
+            TrajectoryFilter::Reasoning => 3,
+            TrajectoryFilter::Error => 4,
+        };
+        let (running, live) = match running {
+            Some((status, chars)) => (
+                match status {
+                    ExecutionStatus::Queued => 1,
+                    ExecutionStatus::Running => 2,
+                    ExecutionStatus::WaitingApproval => 3,
+                    _ => 4,
+                },
+                chars,
+            ),
+            None => (0, 0),
+        };
+        let Some(session) = session else {
+            return Self {
+                version: 0,
+                updated: 0,
+                loaded_from: 0,
+                messages: 0,
+                calls: 0,
+                plan: 0,
+                filter,
+                width,
+                running,
+                live,
+            };
+        };
+        Self {
+            version: session.version,
+            updated: session.updated_at.timestamp_millis(),
+            loaded_from: session.loaded_from,
+            messages: session.messages.len(),
+            calls: session.tool_calls.len(),
+            plan: session.plan.len(),
+            filter,
+            width,
+            running,
+            live,
+        }
+    }
+}
+
 struct TrajectoryPane {
     /// Rows scrolled up from the newest row; zero follows the tail.
     back: usize,
+    /// Which event family the pane shows.
+    filter: TrajectoryFilter,
+    /// The painted event body, reused while the projection and width hold.
+    cache: RefCell<Option<TrajectoryCache>>,
+    /// Tool groups the reader opened, by global call index; closed by default.
+    expanded_tools: RefCell<std::collections::HashSet<usize>>,
+    /// Screen row to tool-group key for the rows the last frame painted.
+    tool_hits: RefCell<std::collections::HashMap<usize, usize>>,
     /// Whether the last frame painted the oldest loaded row, so a paging key
     /// can ask the Host for the next stored page.
     at_oldest: std::cell::Cell<bool>,
     /// The stored trajectory rows, newest page first.
     rows: Vec<crate::runtime::contract::TrajectoryRowView>,
-    /// Page the held rows start at, and how many the store has.
-    page: usize,
-    pages: usize,
     /// Rows the last frame drew, so the offset clamps at the end.
     body_len: std::cell::Cell<usize>,
-}
-
-/// One in-flight audit fetch: the Host builds the page off the UI thread.
-struct AuditLoad {
-    rx: std::sync::mpsc::Receiver<
-        Result<Option<crate::runtime::audit_view::AuditView>, ClientError>,
-    >,
-    /// True when the page goes above the held turns instead of replacing.
-    prepend: bool,
+    /// Event rows the last frame could show, between header and verdict.
+    view_rows: std::cell::Cell<usize>,
 }
 
 /// The workspace's capabilities: what this Host can do on the reader's behalf,
@@ -1345,29 +1569,6 @@ struct CapabilitiesPane {
     scroll: usize,
     /// Host-reported extension contributions, when available.
     extensions: Option<ExtensionsReport>,
-}
-
-/// The terminal's Audit pane: what this conversation actually did.
-///
-/// The desktop's AUDIT page is derived, not stored: it is counted from the
-/// session's own tool-call rows. The terminal holds the same projection, so this
-/// pane answers the same question with no Host query at all - the category,
-/// target, outcome and cost of every call, plus the approvals an operator
-/// refused. Like the memory and detail panes it replaces the transcript's rows.
-struct AuditPane {
-    /// Text this pane filters on; `None` lists every call.
-    filter: Option<String>,
-    /// Rows scrolled down from the pane's first body row.
-    scroll: usize,
-    /// Whether the last frame painted the oldest loaded row.
-    at_oldest: std::cell::Cell<bool>,
-    /// The shared audit view, when the Host answered.
-    view: Option<crate::runtime::audit_view::AuditView>,
-    /// Page held by `view`, and how many the totals name.
-    page: usize,
-    pages: usize,
-    /// Rows the last frame drew, so a scroll can tell when it reached the end.
-    body_len: std::cell::Cell<usize>,
 }
 
 impl App {
@@ -1395,7 +1596,6 @@ impl App {
             skin: Skin::with_preference(preferences.theme),
             preferences,
             draft_session: None,
-            sidebar_collapsed: false,
             frame: Cell::new((0, 0)),
             input: String::new(),
             history: PromptHistory::default(),
@@ -1409,7 +1609,6 @@ impl App {
             diff: None,
             tasks: None,
             review: None,
-            audit: None,
             extensions: None,
             federation: None,
             browser: None,
@@ -1421,14 +1620,19 @@ impl App {
             dashboard_ticks: 0,
             trajectory: None,
             capabilities: None,
-            audit_load: None,
-            pane_len: std::cell::Cell::new(0),
             tools: None,
             // The desktop's default transcript view folds settled turns.
-            fold_steps: true,
+            sidebar_collapsed: false,
+            fold_steps: false,
             expanded_folds: std::collections::HashSet::new(),
+            expanded_calls: RefCell::new(std::collections::HashSet::new()),
+            expanded_think: RefCell::new(std::collections::HashSet::new()),
+            think_hits: RefCell::new(std::collections::HashMap::new()),
+            trajectory_chips: RefCell::new(None),
+            showing_timeline: Cell::new(false),
+            pager_slots: RefCell::new(Vec::new()),
+            pager_at: Cell::new(None),
 
-            shell: None,
             edit_request: None,
             settings: None,
             applied: 0,
@@ -1441,18 +1645,27 @@ impl App {
             menu_slots: RefCell::new(None),
             rail_slots: RefCell::new(Vec::new()),
             body_start: Cell::new(None),
+            body_fill: Cell::new(0),
             page_width: Cell::new(0),
             page_rows: Cell::new(0),
             focus: None,
             document: RefCell::new(Vec::new()),
-            markdown_styles: RefCell::new(std::collections::HashMap::new()),
-            turn_anchors: RefCell::new(Vec::new()),
+            card_styles: RefCell::new(std::collections::HashMap::new()),
+            turn_docs: RefCell::new(Vec::new()),
+            rail_marks: RefCell::new(None),
+            turn_previews: RefCell::new(Vec::new()),
+            hover_turn: Cell::new(None),
             transcript_key: RefCell::new(None),
             queue: DraftQueue::default(),
+            pending_steers: Vec::new(),
+            queue_slots: RefCell::new(Vec::new()),
+            queue_at: Cell::new(None),
+            pending_sends: std::collections::HashMap::new(),
             question: None,
             question_dismissed: None,
             approval_choice: None,
             approval_paint: Cell::new(None),
+            composer_slots: std::cell::RefCell::new(None),
             flushing: false,
             uncertain_send: None,
             cancel_pending: None,
@@ -1631,7 +1844,6 @@ impl App {
         // an event arrives: a quiet Host and a slow store must still resolve.
         self.poll_session_load();
         self.poll_older_load();
-        self.poll_audit_load();
         // The offset never outlives a frame: the document in hand says how far
         // it may go, so the next move back never spends itself unwinding a
         // distance the view never travelled.
@@ -1668,6 +1880,16 @@ impl App {
                                 Level::Error,
                                 format!("compaction failed, history unchanged: {error}"),
                             );
+                        }
+                        EventPayload::SteerTaken { text, .. } => {
+                            if let Some(session_id) = event.session_id {
+                                self.note_steer_taken(session_id, text);
+                            }
+                        }
+                        EventPayload::SteerWithdrawn { text } => {
+                            if let Some(session_id) = event.session_id {
+                                self.note_steer_withdrawn(session_id, text);
+                            }
                         }
                         _ => {}
                     }
@@ -1726,6 +1948,13 @@ impl App {
             // per committed event and never two overlapping turns.
             self.flush_queue();
         }
+        // A steer whose turn ended without a withdrawal fact goes back to the
+        // queue instead of sitting in the dock forever. The Host normally
+        // sends SteerWithdrawn first; this covers a disconnect or an older
+        // Host.
+        if quiet {
+            self.restore_pending_steers();
+        }
         match closed {
             Some(SubscriptionClosedReason::HostShutdown) => {
                 self.set_status(Level::Error, "the Runtime Host is shutting down");
@@ -1778,11 +2007,32 @@ impl App {
         if quiet && self.dashboard_ticks.is_multiple_of(SUBAGENT_POLL_EVERY) {
             self.poll_dashboard_tasks();
         }
+        // A queued line can outlive the event that freed its session: the
+        // quick-input burst can push it after the turn already committed, and
+        // then no committed event follows. The check is cheap and only runs
+        // while a line waits, so the queue never strands on a quiet Host.
+        if quiet && !self.queue.is_empty() {
+            self.flush_queue();
+        }
         Ok(())
     }
 
     /// Apply one key. Every branch either edits local text or sends a request.
     pub(crate) fn handle_key(&mut self, key: Key) {
+        if matches!(key, Key::ScrollUp | Key::ScrollDown) {
+            trace_state(format!(
+                "wheel {key:?} traj={} tasks={} sub={} tools={} cap={} files={} set={} detail={} mem={}",
+                self.trajectory.is_some(),
+                self.tasks.is_some(),
+                self.subagents.is_some(),
+                self.tools.is_some(),
+                self.capabilities.is_some(),
+                self.files.is_some(),
+                self.settings.is_some(),
+                self.detail.is_some(),
+                self.memory.is_some()
+            ));
+        }
         if matches!(key, Key::Enter | Key::Newline) {
             let at = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1793,22 +2043,6 @@ impl App {
                 self.input.len(),
                 self.queue.len()
             ));
-        }
-        // The terminal pane owns every key while it is open: a shell has a line
-        // editor of its own, and a client that interpreted the keystroke first
-        // could not drive vim or a pager. Ctrl-] is the one chord it reserves,
-        // because the shell would otherwise receive it as an escape byte.
-        if self.shell.is_some() {
-            if key == Key::Ctrl(']') {
-                self.close_terminal();
-                return;
-            }
-            if let Some(bytes) = shell::encode(&key)
-                && let Some(shell) = self.shell.as_mut()
-            {
-                shell.write(&bytes);
-            }
-            return;
         }
         // Ctrl-O arms the rail for one keystroke. The rail's letters normally
         // ride `Alt`, a chord a terminal that composes `Option` into
@@ -2177,40 +2411,8 @@ impl App {
                 _ => {}
             }
         }
-        // The audit pane owns the same keys: Escape returns to the transcript,
-        // Up/Down walk the rows, and typing still reaches the composer so
-        // `/audit <text>` narrows the list without closing it first.
-        if self.audit.is_some() {
-            match &key {
-                Key::Escape => {
-                    self.close_audit();
-                    return;
-                }
-                Key::Up | Key::ScrollUp => {
-                    self.scroll_audit(-(SCROLL as isize));
-                    return;
-                }
-                Key::Down | Key::ScrollDown => {
-                    self.scroll_audit(SCROLL as isize);
-                    return;
-                }
-                Key::PageUp => {
-                    let at_oldest = self.audit.as_ref().is_some_and(|pane| pane.at_oldest.get());
-                    if at_oldest && self.load_older() {
-                        return;
-                    }
-                    self.scroll_audit(-(PAGE as isize));
-                    return;
-                }
-                Key::PageDown => {
-                    self.scroll_audit(PAGE as isize);
-                    return;
-                }
-                _ => {}
-            }
-        }
-        // The capabilities pane owns the scrolling keys while it is open, the
-        // way the audit beside it does: a roster of servers and their tools is
+        // The capabilities pane owns the scrolling keys while it is open: a
+        // roster of servers and their tools is
         // taller than the body, so Escape returns to the transcript and the
         // page keys walk the list.
         if self.capabilities.is_some() {
@@ -2350,6 +2552,19 @@ impl App {
         if self.question_key(&key) {
             return;
         }
+        // Hovering the turn rail is not a key action: it only moves the
+        // preview, and the frame redraws from the pointer's cell.
+        if let Key::Move { row, column } = key {
+            self.hover(row, column);
+            return;
+        }
+        // The design's quit chord. The configurable quit binding still works
+        // beside it, so a reader on an older preference keeps Ctrl-D and the
+        // footer teaches the chord the design prints.
+        if key == Key::Ctrl('q') || key == Key::Ctrl('d') {
+            self.quit = true;
+            return;
+        }
         // The client's keymap owns the actions a preference may rebind. The
         // modal panes above have already had the key: a remapped submit chord
         // still lands in the composer below, and Enter still opens a file row
@@ -2386,6 +2601,9 @@ impl App {
             }
         }
         match &key {
+            // Ctrl-Enter steers the draft instead of queueing it; with no
+            // running turn it is the ordinary submit it always was.
+            Key::CtrlEnter => self.steer_input(),
             // `?` on an empty prompt asks what the reader can press. The answer
             // is the status row, the same place `/help` puts the commands: a
             // terminal has no popup to spare for a reference the reader reads
@@ -2401,6 +2619,7 @@ impl App {
                 self.sync_menu();
             }
             Key::Char(character) => {
+                self.clear_info_status();
                 self.input.insert(self.cursor, *character);
                 self.cursor += character.len_utf8();
                 self.sync_menu();
@@ -2422,6 +2641,7 @@ impl App {
                 trace_state("escape".to_string());
                 self.menu.close();
                 self.cancel_pending = None;
+                self.clear_info_status();
             }
             Key::Left => {
                 if let Some((index, _)) = self.input[..self.cursor].char_indices().next_back() {
@@ -2493,10 +2713,19 @@ impl App {
             Key::Tab => self.toggle_plan(),
             // The palette itself, the session walk, creation, quitting and
             // cancellation are the keymap's; the defaults stay Ctrl-P, Ctrl-N,
-            // Ctrl-B, Ctrl-T, Ctrl-D and Ctrl-C so nothing a reader already
+            // Ctrl-B, Ctrl-T, Ctrl-Q and Ctrl-C so nothing a reader already
             // knows stops working.
             Key::Ctrl('y') => self.decide_approval(true, None),
-            Key::Ctrl('r') => self.decide_approval(false, None),
+            // Ctrl-R rejects an approval while one waits; on the ordinary
+            // screen it is the design's global search, which lists every chat
+            // in the workspace with the picker's search box.
+            Key::Ctrl('r') => {
+                if self.pending_approval().is_some() {
+                    self.decide_approval(false, None);
+                } else {
+                    self.open_picker(picker::Kind::Session);
+                }
+            }
             Key::Ctrl('l') => self.refresh_all(),
             // The Option-free door to the rail's letters: the next key names a
             // destination, the way `Alt` plus that letter does where the
@@ -2526,13 +2755,13 @@ impl App {
             // The rail's own chords: `Alt` plus the letter each destination
             // prints. A chord no destination claims falls through as nothing,
             // which is what the terminal did with it before the rail existed.
-            Key::Alt('v') => self.toggle_sidebar(),
             Key::Alt('r') => self.reconnect(),
+            Key::Alt('v') => self.toggle_sidebar(),
             Key::Alt(character) => self.open_destination(*character),
             // A chord whose action was rebound elsewhere reaches here only
             // when no pane claimed it; it does nothing rather than falling
             // back to the binding the reader replaced.
-            Key::Enter | Key::Newline | Key::BackTab => {}
+            Key::Enter | Key::Newline | Key::BackTab | Key::Move { .. } => {}
         }
     }
 
@@ -2541,6 +2770,72 @@ impl App {
     /// Rows leave here painted rather than plain: [`Painter`] decides what each
     /// row is *about*, so a tone is never guessed at a call site and a reader
     /// whose terminal takes no colour keeps every shape the tone implies.
+    /// The tab strip: the four documents the client shows, each with the glyph
+    /// the design gives it. The open one wears the accent and an underline.
+    fn tab_line(&self, width: usize) -> Vec<Span<'static>> {
+        let chat = self.trajectory.is_none() && self.files.is_none() && self.diff.is_none();
+        let tabs = [
+            ("◉", "Chat", chat),
+            ("⚙", "Trajectory", self.trajectory.is_some()),
+            ("▤", "Files", self.files.is_some()),
+            ("✎", "Diff", self.diff.is_some()),
+        ];
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for (index, (glyph, name, active)) in tabs.into_iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::styled("  /  ", self.skin.style(Tone::Muted)));
+            }
+            let style = if active {
+                self.skin.style(Tone::TabActive)
+            } else {
+                self.skin.style(Tone::Muted)
+            };
+            spans.push(Span::styled(format!("{glyph} {name}"), style));
+        }
+        let used: usize = spans.iter().map(|span| cells(&span.content)).sum();
+        spans.push(Span::styled(
+            " ".repeat(width.saturating_sub(used)),
+            self.skin.style(Tone::Body),
+        ));
+        spans
+    }
+
+    /// The agent-mode line held over the inspector, exactly where the design
+    /// puts it: right-aligned above the third card.
+    fn agent_mode_line(&self, width: usize) -> Vec<Span<'static>> {
+        let tone = if self.offline.is_some() {
+            Tone::Error
+        } else {
+            match self.host.as_ref().map(|status| &status.phase) {
+                Some(phase) if format!("{phase:?}").eq_ignore_ascii_case("failed") => Tone::Error,
+                Some(_) => Tone::Ok,
+                None => Tone::Warn,
+            }
+        };
+        let fixed = cells("● Agent Mode   |   Workspace: ");
+        let mut name = self.workspace_name();
+        if width > fixed {
+            name = truncate(&name, width - fixed);
+        } else {
+            name = String::new();
+        }
+        let mut spans = vec![
+            Span::styled("●", self.skin.style(tone)),
+            Span::styled(" Agent Mode", self.skin.style(tone)),
+            Span::styled("   |   ", self.skin.style(Tone::Muted)),
+            Span::styled("Workspace: ", self.skin.style(Tone::Muted)),
+            Span::styled(name, self.skin.style(Tone::Body)),
+        ];
+        let used: usize = spans.iter().map(|span| cells(&span.content)).sum();
+        if used < width {
+            spans.insert(
+                0,
+                Span::styled(" ".repeat(width - used), self.skin.style(Tone::Body)),
+            );
+        }
+        spans
+    }
+
     pub(crate) fn render(
         &self,
         width: usize,
@@ -2548,162 +2843,467 @@ impl App {
     ) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
         let width = width.max(40);
         let height = height.max(8);
-        // Remember the cells this frame is about to fill: a click names a
-        // screen row, and only this layout knows which session is painted
-        // there.
         self.frame.set((width, height));
-        // The composer is measured before the body: a multi-line prompt takes
-        // rows from the transcript instead of pushing the frame past the
-        // terminal and scrolling the header away.
-        let (input_rows, cursor) = self.input_block(width.saturating_sub(4));
-        let (menu_rows, menu_slots) = self.menu_lines(width);
-        // The choice list is measured with the popup: it sits where a list
-        // attached to the composer sits, so its rows come out of the body's.
-        let picker_rows = self.picker_lines(width);
-        // The queue dock sits directly above the composer, so a line waiting
-        // for the running turn is visible where it would be typed rather than
-        // hidden behind the transcript.
-        let queue_rows = self.queue_lines(width);
-        // The question card sits where the answer is typed, so its rows come
-        // out of the transcript's budget like the plan block's.
-        let question_rows = self.card_rows(width);
-        let body_rows = self.body_rows(width, height);
 
-        let mut chrome = Painter::new(self.skin);
-        let mut lines: Vec<Line<'static>> = Vec::with_capacity(height);
-        // The first row is the concept's header bar: the brand mark and the
-        // facts this frame was painted from on the left, the host's own verdict
-        // held against the right edge, which is where the mock puts it.
-        let verdict = self.host_verdict();
-        lines.push(chrome.runs(&header_bar(&self.header_runs(), &verdict, width)));
-        lines.push(chrome.tone(&rule(width), Tone::Muted));
+        // The three cards: the rail, the conversation and the inspector. The
+        // inspector starts one row down, leaving the design its agent-mode
+        // line above the card.
+        let rail_inner = rail_width_for(width, self.sidebar_collapsed);
+        let board_inner = rail_inner.and_then(|_| board::width(width));
+        let text_width = transcript_width_for(width, self.sidebar_collapsed);
+        // The transcript keeps the last two cells of its card for the turn
+        // rail; the words wrap inside what is left.
+        let content_width = text_width.saturating_sub(TURN_RAIL);
+        let rail_outer = rail_inner.map(|inner| inner + 2);
+        let board_outer = board_inner.map(|inner| inner + 2);
+        let mid_outer = text_width + 2;
+        let middle_left = rail_outer.map_or(0, |outer| outer + 1);
 
-        let sidebar = rail_width_for(width, self.sidebar_collapsed);
-        let right_width = transcript_width_for(width, self.sidebar_collapsed);
-        // The inspector column, when the frame has room for it: the concept's
-        // third column, painted from state this client already holds.
-        let inspector = match sidebar {
-            Some(_) => board::width(width),
-            None => None,
-        };
-        let inspector_lines = inspector.map(|w| board::lines(&self.board(), w, body_rows));
-        // The rail spends its first row on its own name, so the list under it
-        // gets the rest of the column.
-        let rail = sidebar.map(|left_width| nav::lines(&self.nav(), left_width, body_rows));
-        // The transcript keeps the column's last cell as a gutter: a line that
-        // ran up against the column's rule would read as if the rule were the
-        // line's own last character.
-        let text_width = right_width.saturating_sub(1);
-        self.page_width.set(text_width);
-        self.page_rows.set(body_rows.saturating_sub(1));
-        let (mut right_lines, _) = self.transcript(text_width, body_rows.saturating_sub(1));
-        // A tool's output can carry the raw escapes of the program that wrote
-        // it; printed as cells they reach the emulator and change its modes
-        // (the mouse report among them), after which the wheel never reaches
-        // this client again. Rows are text, so every control character but a
-        // tab is dropped before it can be painted.
-        for line in &mut right_lines {
+        // The composer is its own card at the bottom, under a gap, exactly as
+        // the design sets it apart from the conversation.
+        let comp_content = mid_outer.saturating_sub(4).max(8);
+        let (input_rows, cursor) = self.input_block(comp_content);
+        let comp_h = (input_rows.len() + 2)
+            .min(height.saturating_sub(5).max(3))
+            .max(3);
+        let input_rows: Vec<String> = input_rows.into_iter().take(comp_h - 2).collect();
+        let comp_top = height - comp_h;
+        let mid_h = comp_top.saturating_sub(1).max(4);
+        let transcript_budget = mid_h.saturating_sub(4).max(1);
+
+        let question_rows = self.card_rows(text_width);
+        let queue_rows = self.queue_lines(text_width);
+        let picker_rows = self.picker_lines(text_width);
+        let (menu_rows, menu_slots) = self.menu_lines(text_width);
+        let (prompt_rows, choices_at) = self.prompt_lines(self.skin, text_width, height);
+        let reserved = prompt_rows.len()
+            + question_rows.len()
+            + queue_rows.len()
+            + picker_rows.len()
+            + menu_rows.len();
+        let transcript_rows = transcript_budget.saturating_sub(reserved).max(1);
+        self.page_width.set(content_width);
+        self.page_rows.set(transcript_rows);
+        let (mut body, _) = self.transcript(content_width, transcript_rows);
+        for line in &mut body {
             if line.chars().any(|c| c.is_control() && c != '\t') {
                 *line = without_controls(line);
             }
         }
-        right_lines.insert(0, self.conversation_tab(text_width));
-        right_lines.resize(body_rows, String::new());
-        right_lines.truncate(body_rows);
-        // Each column is its own document, so each gets its own painter: the
-        // tone a transcript row hands to its wrapped continuation must not leak
-        // into the session list beside it.
-        let mut left = Painter::new(self.skin);
-        let mut right = Painter::new(self.skin);
-        let mut far = Painter::new(self.skin);
-        // The rail's own rows are painted from their runs: the column decided
-        // what each row is - a destination, a heading, the workspace's verdict
-        // - where it wrote it, so the frame does not classify them again.
+        body.resize(transcript_rows, String::new());
+        body.truncate(transcript_rows);
+
+        // The turn rail: one mark per user turn, the turn at the top of the
+        // viewport (or the newest when following the tail) picked out. More
+        // turns than rows scrolls a window of marks around the active one.
+        let (turn_docs, rail_first, rail_top, rail_stride, rail_active) = {
+            let docs = self.turn_docs.borrow();
+            let count = docs.len();
+            if count == 0 {
+                (Vec::new(), 0, 0, 1, 0)
+            } else {
+                let start = self.body_start.get().unwrap_or(0);
+                let active = if self.scroll == 0 {
+                    count - 1
+                } else {
+                    docs.iter().position(|doc| *doc >= start).unwrap_or(0)
+                };
+                // The marks stack tightly, one row apart. A stack that fits
+                // is centred in the rail; one that overflows scrolls a window
+                // around the active turn.
+                let (first, top) = if count <= transcript_rows {
+                    (0, (transcript_rows - count) / 2)
+                } else {
+                    (
+                        active
+                            .saturating_sub(transcript_rows / 2)
+                            .min(count - transcript_rows),
+                        0,
+                    )
+                };
+                let stride = 1;
+                (docs.clone(), first, top, stride, active)
+            }
+        };
+        *self.rail_marks.borrow_mut() = if turn_docs.is_empty() {
+            None
+        } else {
+            Some((turn_docs.clone(), rail_first, rail_top, rail_stride))
+        };
+
+        let rail = rail_inner.map(|inner| nav::lines(&self.nav(), inner, height - 2));
+        let board =
+            board_inner.map(|inner| board::lines(&self.board(), inner, height.saturating_sub(5)));
         *self.rail_slots.borrow_mut() = rail
             .as_ref()
             .map(|(_, hits)| hits.clone())
             .unwrap_or_default();
-        // The row a `/find` revealed is painted as a bar while it is still on
-        // screen: a jump whose landing the reader cannot see is not a reveal.
-        let focus_row = self
-            .focus
-            .zip(self.body_start.get())
-            .and_then(|(focus, start)| focus.checked_sub(start).map(|row| row + 1))
-            .filter(|row| *row < body_rows);
-        self.turn_anchors.borrow_mut().clear();
-        for row in 0..body_rows {
-            let tone = tone_of_row(&right_lines[row]);
-            let turn = row > 0 && tone == Tone::User;
-            if turn {
-                let doc = self.body_start.get().unwrap_or(0) + row - 1;
-                self.turn_anchors.borrow_mut().push((row, doc));
+
+        // The middle card's scrollable transcript, and the docks that sit
+        // under it in the order the reader typed them.
+        let mut middle_rows: Vec<Vec<Span<'static>>> = Vec::with_capacity(mid_h);
+        let mut section = 3usize;
+        for r in 0..mid_h {
+            if r == 0 || r == mid_h - 1 {
+                continue;
             }
-            // Only the transcript column takes the bar: the rail beside it still
-            // means "the open session".
-            let right_row = match focus_row {
-                Some(focus) if focus == row => {
-                    right.tone(&pad(&right_lines[row], text_width), Tone::Select)
-                }
-                _ if row == 0 => right.tone(&pad(&right_lines[row], text_width), Tone::Select),
-                _ => {
-                    let styled = self.body_start.get().and_then(|start| {
-                        let doc = start + row.saturating_sub(1);
-                        self.markdown_styles.borrow().get(&doc).cloned()
-                    });
-                    match styled {
-                        Some(spans) if !spans.is_empty() => Line::from(spans),
-                        _ => right.tone(&pad(&right_lines[row], text_width), tone),
+            if r == 1 {
+                middle_rows.push(self.tab_line(text_width));
+                section = 3;
+                continue;
+            }
+            if r == 2 {
+                middle_rows.push(vec![Span::styled(
+                    "─".repeat(text_width),
+                    self.skin.style(Tone::Border),
+                )]);
+                continue;
+            }
+            let index = r - section;
+            let mut row: Vec<Span<'static>> = if index < transcript_rows {
+                // The blank rows above a short document belong to no document
+                // row: their spans must not borrow the first row's card.
+                let fill = self.body_fill.get();
+                let doc =
+                    (index >= fill).then(|| self.body_start.get().unwrap_or(0) + index - fill);
+                let tone = tone_of_row(&body[index]);
+                let focus_row = self
+                    .focus
+                    .zip(self.body_start.get())
+                    .and_then(|(focus, start)| focus.checked_sub(start).map(|row| row + fill + 3))
+                    .filter(|row| *row < mid_h);
+                if focus_row == Some(r) {
+                    vec![Span::styled(
+                        pad(&body[index], content_width),
+                        self.skin.style(Tone::Select),
+                    )]
+                } else if let Some(spans) =
+                    doc.and_then(|doc| self.card_styles.borrow().get(&doc).cloned())
+                {
+                    let mut spans = spans;
+                    let used: usize = spans.iter().map(|span| cells(&span.content)).sum();
+                    if used == 0 {
+                        vec![Span::styled(
+                            " ".repeat(content_width),
+                            self.skin.style(Tone::Body),
+                        )]
+                    } else {
+                        if used < content_width {
+                            spans.push(Span::styled(
+                                " ".repeat(content_width - used),
+                                self.skin.style(Tone::Body),
+                            ));
+                        }
+                        spans
                     }
+                } else {
+                    vec![Span::styled(
+                        pad(&body[index], content_width),
+                        self.skin.style(tone),
+                    )]
                 }
-            };
-            let mut right_row = right_row;
-            let mark = if turn { "▏" } else { " " };
-            right_row
-                .spans
-                .push(Span::styled(mark, self.skin.style(Tone::Muted)));
-            let mut line = match sidebar {
-                Some(_) => {
-                    // The column paints exactly `body_rows` rows, so a row it
-                    // did not name is still one of its own - and a row it did
-                    // name carries the name a click acts on.
-                    let painted = rail.as_ref().and_then(|(rows, _)| rows.get(row));
-                    let column = match painted {
-                        Some(runs) => left.runs(runs),
-                        None => left.blank(),
+            } else {
+                let offset = index - transcript_rows;
+                if offset < question_rows.len() {
+                    vec![Span::styled(
+                        pad(&question_rows[offset], text_width),
+                        self.skin.style(tone_of_row(&question_rows[offset])),
+                    )]
+                } else if offset < question_rows.len() + queue_rows.len() {
+                    let at = offset - question_rows.len();
+                    let row = &queue_rows[at];
+                    let tone = tone_of_row(row);
+                    // The right-aligned arrow is an action, not part of the
+                    // prompt: paint it in the accent ink every other clickable
+                    // control uses.
+                    if let Some(button) = row.rfind('↑') {
+                        let mut spans = vec![
+                            Span::styled(row[..button].to_string(), self.skin.style(tone)),
+                            Span::styled(row[button..].to_string(), self.skin.style(Tone::Accent)),
+                        ];
+                        let used = cells(row);
+                        if used < text_width {
+                            spans.push(Span::styled(
+                                " ".repeat(text_width - used),
+                                self.skin.style(Tone::Body),
+                            ));
+                        }
+                        spans
+                    } else {
+                        vec![Span::styled(pad(row, text_width), self.skin.style(tone))]
+                    }
+                } else if offset < question_rows.len() + queue_rows.len() + picker_rows.len() {
+                    let at = offset - question_rows.len() - queue_rows.len();
+                    let tone = if picker_rows[at].starts_with('›') {
+                        Tone::Select
+                    } else {
+                        Tone::Body
                     };
-                    let mut spans = column.spans;
-                    spans.push(Span::styled("│", self.skin.style(Tone::Muted)));
-                    spans.extend(right_row.spans);
-                    Line::from(spans)
+                    vec![Span::styled(
+                        pad(&picker_rows[at], text_width),
+                        self.skin.style(tone),
+                    )]
+                } else if offset
+                    < question_rows.len() + queue_rows.len() + picker_rows.len() + menu_rows.len()
+                {
+                    let at = offset - question_rows.len() - queue_rows.len() - picker_rows.len();
+                    menu_rows[at].spans.clone()
+                } else if offset
+                    < question_rows.len()
+                        + queue_rows.len()
+                        + picker_rows.len()
+                        + menu_rows.len()
+                        + prompt_rows.len()
+                {
+                    let at = offset
+                        - question_rows.len()
+                        - queue_rows.len()
+                        - picker_rows.len()
+                        - menu_rows.len();
+                    prompt_rows[at].spans.clone()
+                } else {
+                    vec![Span::styled(
+                        " ".repeat(text_width),
+                        self.skin.style(Tone::Body),
+                    )]
                 }
-                None => right_row,
             };
-            // The middle column is filled to its own width before the inspector
-            // is placed: the fill is the gutter the transcript leaves empty,
-            // and a column is a fixed place.
-            let used: usize = line.spans.iter().map(|span| cells(&span.content)).sum();
-            let column_width = right_width + sidebar.map_or(0, |left| left + 1);
-            if used < column_width {
-                line.spans.push(Span::raw(" ".repeat(column_width - used)));
-            }
-            // The inspector is the frame's right edge, so the conversation is
-            // padded to its own width first: a row that stopped short would
-            // move the column beside it, and a column is a fixed place.
-            if let (Some(_), Some(board_rows)) = (inspector, inspector_lines.as_ref()) {
-                line.spans
-                    .push(Span::styled("│", self.skin.style(Tone::Muted)));
-                let mut painted = far.runs(&board_rows[row]).spans;
-                line.spans.append(&mut painted);
-                // The column is the frame's last, but a row shorter than it
-                // would leave the frame ragged, so it is filled to its width.
-                let used: usize = line.spans.iter().map(|span| cells(&span.content)).sum();
-                if used < width {
-                    line.spans.push(Span::raw(" ".repeat(width - used)));
+            if index < transcript_rows {
+                // The rail's marks are rounded pills: the idle turns in a deep
+                // blue, the current turn in cyan and the turn under the
+                // pointer on the raised fill. A thin line threads the gaps.
+                let at = index
+                    .checked_sub(rail_top)
+                    .filter(|relative| relative % rail_stride == 0)
+                    .map(|relative| relative / rail_stride + rail_first);
+                match at.filter(|at| *at < turn_docs.len()) {
+                    Some(at) => {
+                        let tone = if self.hover_turn.get() == Some(at) {
+                            Tone::Select
+                        } else if at == rail_active {
+                            Tone::Cyan
+                        } else {
+                            Tone::RailMark
+                        };
+                        let style = self.skin.style(tone);
+                        row.push(Span::styled(" ", self.skin.style(Tone::Body)));
+                        row.push(Span::styled("─", style));
+                    }
+                    None => row.push(Span::styled(
+                        " ".repeat(TURN_RAIL),
+                        self.skin.style(Tone::Body),
+                    )),
                 }
             }
-            // A row wider than the frame would wrap in the terminal and shift
-            // every row under it, so the frame's own invariant is checked where
-            // the rows are assembled.
+            middle_rows.push(row);
+        }
+
+        // The docks' screen rows, for a click: a menu row names the command it
+        // paints, and a prompt row may name an approval choice.
+        let dock_top = 3 + transcript_rows;
+        self.queue_at
+            .set((!queue_rows.is_empty()).then_some(dock_top + question_rows.len()));
+        let menu_top = dock_top + question_rows.len() + queue_rows.len() + picker_rows.len();
+        let prompt_top = menu_top + menu_rows.len();
+        *self.menu_slots.borrow_mut() = (!menu_rows.is_empty()).then_some((menu_top, menu_slots));
+        self.picker_at.set(
+            (!picker_rows.is_empty()).then_some(dock_top + question_rows.len() + queue_rows.len()),
+        );
+        self.approval_paint
+            .set(choices_at.map(|choices| ApprovalPaint {
+                top: prompt_top,
+                rows: prompt_rows.len(),
+                choices,
+            }));
+        self.pager_at
+            .set((!self.pager_slots.borrow().is_empty()).then_some(prompt_top));
+
+        // The composer card, painted under the conversation.
+        let composer_border = self.skin.style(Tone::ComposerBorder);
+        let hint = format!("> {COMPOSER_HINT}");
+        let mut composer_rows: Vec<Vec<Span<'static>>> = Vec::with_capacity(comp_h);
+        composer_rows.push(vec![Span::styled(
+            format!("╭{}╮", "─".repeat(mid_outer.saturating_sub(2))),
+            composer_border,
+        )]);
+        let mut chip_slots: Vec<(usize, usize, ComposerAction)> = Vec::new();
+        for (index, row) in input_rows.iter().enumerate() {
+            let shown = if index == 0 && self.input.is_empty() {
+                hint.clone()
+            } else {
+                row.clone()
+            };
+            let (marker, rest) = match shown.strip_prefix("> ") {
+                Some(rest) => ("> ", rest.to_string()),
+                None => ("  ", shown.trim_start_matches(' ').to_string()),
+            };
+            let chips = " Agent ▾   ⊕   ⟳";
+            let chips_width = cells(chips);
+            let mut spans: Vec<Span<'static>> = vec![
+                Span::styled("│ ", composer_border),
+                Span::styled(marker.to_string(), self.skin.style(Tone::Accent)),
+            ];
+            let content_width = comp_content.saturating_sub(cells(marker));
+            let show_chips = index == 0 && content_width >= chips_width + 8;
+            let text_width_left = if show_chips {
+                content_width.saturating_sub(chips_width)
+            } else {
+                content_width
+            };
+            let rest = truncate(&rest, text_width_left);
+            let tone = if index == 0 && self.input.is_empty() {
+                Tone::Muted
+            } else {
+                Tone::Body
+            };
+            let used = cells(marker) + cells(&rest);
+            spans.push(Span::styled(rest, self.skin.style(tone)));
+            if show_chips {
+                spans.push(Span::styled(
+                    " ".repeat(comp_content.saturating_sub(used + chips_width)),
+                    self.skin.style(Tone::Body),
+                ));
+                let base = middle_left + 2 + comp_content - chips_width;
+                spans.push(Span::styled(" Agent ▾ ", self.skin.style(Tone::Accent)));
+                spans.push(Span::styled("  ⊕   ⟳", self.skin.style(Tone::Muted)));
+                chip_slots.push((base + 1, base + 7, ComposerAction::Model));
+                chip_slots.push((base + 11, base + 12, ComposerAction::Attach));
+                chip_slots.push((base + 15, base + 16, ComposerAction::Reconnect));
+            } else {
+                spans.push(Span::styled(
+                    " ".repeat(comp_content.saturating_sub(used)),
+                    self.skin.style(Tone::Body),
+                ));
+            }
+            spans.push(Span::styled(" │", composer_border));
+            composer_rows.push(spans);
+        }
+        composer_rows.push(vec![Span::styled(
+            format!("╰{}╯", "─".repeat(mid_outer.saturating_sub(2))),
+            composer_border,
+        )]);
+        *self.composer_slots.borrow_mut() =
+            (!chip_slots.is_empty()).then_some((comp_top + 1, chip_slots));
+
+        // Compose the three cards row by row.
+        let mut left = Painter::new(self.skin);
+        let mut far = Painter::new(self.skin);
+        let mut lines: Vec<Line<'static>> = Vec::with_capacity(height);
+        for r in 0..height {
+            let mut spans: Vec<Span> = Vec::new();
+            if let Some(outer) = rail_outer {
+                if r == 0 {
+                    spans.push(Span::styled(
+                        format!("╭{}╮", "─".repeat(outer - 2)),
+                        self.skin.style(Tone::Border),
+                    ));
+                } else if r == height - 1 {
+                    spans.push(Span::styled(
+                        format!("╰{}╯", "─".repeat(outer - 2)),
+                        self.skin.style(Tone::Border),
+                    ));
+                } else {
+                    spans.push(Span::styled("│", self.skin.style(Tone::Border)));
+                    if let Some((rows, _)) = rail.as_ref()
+                        && let Some(row) = rows.get(r - 1)
+                    {
+                        spans.extend(left.runs(row).spans);
+                    } else {
+                        spans.push(Span::styled(
+                            " ".repeat(outer - 2),
+                            self.skin.style(Tone::Body),
+                        ));
+                    }
+                    spans.push(Span::styled("│", self.skin.style(Tone::Border)));
+                }
+                spans.push(Span::raw(" "));
+            }
+            if r == 0 {
+                spans.push(Span::styled(
+                    format!("╭{}╮", "─".repeat(mid_outer - 2)),
+                    self.skin.style(Tone::Border),
+                ));
+            } else if r == mid_h - 1 {
+                spans.push(Span::styled(
+                    format!("╰{}╯", "─".repeat(mid_outer - 2)),
+                    self.skin.style(Tone::Border),
+                ));
+            } else if r < mid_h {
+                spans.push(Span::styled("│", self.skin.style(Tone::Border)));
+                let row = middle_rows.get(r - 1).cloned().unwrap_or_else(|| {
+                    vec![Span::styled(
+                        " ".repeat(text_width),
+                        self.skin.style(Tone::Body),
+                    )]
+                });
+                spans.extend(row);
+                spans.push(Span::styled("│", self.skin.style(Tone::Border)));
+            } else if r == comp_top - 1 {
+                spans.push(Span::raw(" ".repeat(mid_outer)));
+            } else {
+                let at = (r - comp_top).min(composer_rows.len().saturating_sub(1));
+                spans.extend(composer_rows.get(at).cloned().unwrap_or_default());
+            }
+            if board_outer.is_some() {
+                spans.push(Span::raw(" "));
+            }
+            if let Some(outer) = board_outer {
+                // The agent-mode strip is its own card above the inspector,
+                // exactly as the design draws it: a rounded band holding the
+                // host verdict and the workspace, then the inspector card
+                // directly under it with both cards sharing their edges.
+                if r == 0 || r == 2 || r == 3 {
+                    let (left, right) = if r == 2 {
+                        ('╰', '╯')
+                    } else {
+                        ('╭', '╮')
+                    };
+                    spans.push(Span::styled(
+                        format!("{left}{}{right}", "─".repeat(outer - 2)),
+                        self.skin.style(Tone::Border),
+                    ));
+                } else if r == 1 {
+                    spans.push(Span::styled("│ ", self.skin.style(Tone::Border)));
+                    spans.extend(self.agent_mode_line(outer - 4));
+                    spans.push(Span::styled(" │", self.skin.style(Tone::Border)));
+                } else if r == height - 1 {
+                    spans.push(Span::styled(
+                        format!("╰{}╯", "─".repeat(outer - 2)),
+                        self.skin.style(Tone::Border),
+                    ));
+                } else {
+                    spans.push(Span::styled("│", self.skin.style(Tone::Border)));
+                    if let Some(rows) = board.as_ref() {
+                        if let Some(row) = rows.get(r - 4) {
+                            let mut painted = far.runs(row).spans;
+                            let used: usize = painted.iter().map(|span| cells(&span.content)).sum();
+                            if used < outer - 2 {
+                                painted.push(Span::styled(
+                                    " ".repeat(outer - 2 - used),
+                                    self.skin.style(Tone::Body),
+                                ));
+                            }
+                            spans.extend(painted);
+                        } else {
+                            spans.push(Span::styled(
+                                " ".repeat(outer - 2),
+                                self.skin.style(Tone::Body),
+                            ));
+                        }
+                    } else {
+                        spans.push(Span::styled(
+                            " ".repeat(outer - 2),
+                            self.skin.style(Tone::Body),
+                        ));
+                    }
+                    spans.push(Span::styled("│", self.skin.style(Tone::Border)));
+                }
+            }
+            let mut line = Line::from(spans);
+            let used: usize = line.spans.iter().map(|span| cells(&span.content)).sum();
+            if used < width {
+                line.spans.push(Span::raw(" ".repeat(width - used)));
+            }
             clip_line(&mut line, width);
             debug_assert!(
                 line.spans
@@ -2715,186 +3315,55 @@ impl App {
             );
             lines.push(line);
         }
-        // Both column builders always return `body_rows` entries, so the frame
-        // keeps a fixed height while events arrive.
-        lines.push(chrome.tone(&rule(width), Tone::Muted));
-        for row in &queue_rows {
-            lines.push(chrome.row(row));
-        }
-        // The desktop draws its question card inside the transcript; a terminal
-        // answers with the next line of the prompt, so the card is drawn where
-        // that line is about to be typed.
-        for row in &question_rows {
-            lines.push(chrome.row(row));
-        }
-        // The row above the composer is the approval card when something waits
-        // on a keystroke, and metadata otherwise: a refusal is an error and a
-        // note the reader asked for is dim.
-        //
-        // The card is built from the projection as it is painted, so this is
-        // the only place that knows which screen row carried which verdict: a
-        // click names a screen row, and it is answered from what stands there.
-        let (prompt_rows, choices_at) = self.prompt_lines(self.skin, width, height);
-        self.approval_paint
-            .set(choices_at.map(|choices| ApprovalPaint {
-                top: lines.len(),
-                rows: prompt_rows.len(),
-                choices,
-            }));
-        lines.extend(prompt_rows);
-        // The popup sits between the status row and the composer, so it reads
-        // as an attachment to what is being typed rather than as transcript.
-        // A choice list stands in the same place, one row per choice.
-        //
-        // The list's top row is recorded for the pointer: a click arrives as a
-        // screen row, and this is the only record of which choice stood there.
-        self.picker_at
-            .set((!picker_rows.is_empty()).then_some(lines.len()));
-        for row in &picker_rows {
-            let tone = if row.starts_with('›') {
-                Tone::Select
-            } else {
-                Tone::Body
-            };
-            lines.push(chrome.tone(row, tone));
-        }
-        // The popup is drawn as the card it was built as: its title, its rows
-        // and its keys. The frame records where the card stood and which
-        // candidate each of its rows carries, so a click on a row commits the
-        // row the reader saw and a click on the title or a heading commits
-        // nothing.
-        *self.menu_slots.borrow_mut() =
-            (!menu_rows.is_empty()).then_some((lines.len(), menu_slots));
-        lines.extend(menu_rows);
-        lines.push(chrome.tone(&composer_border(width, true), Tone::ComposerBorder));
-        let input_row = lines.len();
-        for row in &input_rows {
-            // The prompt's first row is introduced by the composer's marker; a
-            // wrapped or scrolled row is prose and nothing else.
-            if row.starts_with("› ") && self.input.is_empty() {
-                // An empty composer offers the mock's own invitation: someone
-                // who has just opened a session is told what the box is for.
-                let text = composer_hint(width.saturating_sub(4))
-                    .into_iter()
-                    .map(|(text, _)| text)
-                    .collect::<String>();
-                lines.push(chrome.runs(&composer_box_runs(&text, width, Tone::Muted)));
-            } else {
-                lines.push(chrome.runs(&composer_box_runs(row, width, Tone::Body)));
-            }
-        }
-        lines.push(chrome.tone(&composer_border(width, false), Tone::ComposerBorder));
-        // The last row is the concept's status bar: what the frame is set to at
-        // the left edge, the keys this state needs at the right. A row too
-        // narrow for both keeps the keys, which are the half that changes what
-        // the reader can do next.
-        let keys = skin::footer_text(self.footer(), width);
-        let mode = self.layout_chip();
-        lines.push(chrome.runs(&status_bar(&mode, &keys, width)));
-        for line in &mut lines {
-            clip_line(line, width);
-        }
-        let column = cursor.1.saturating_add(2).min(width.saturating_sub(1));
-        (lines, Some((input_row + cursor.0, column)))
-    }
 
-    /// The terminal pane's frame, when a shell is open.
-    ///
-    /// The ordinary renderer answers with plain strings: every other document
-    /// in this client is text. A shell's grid carries a colour per cell, so
-    /// the pane returns styled lines and the cursor cell the frame should
-    /// place - the shell, not this client, decides where the cursor is.
-    pub(crate) fn shell_lines(&mut self, width: usize, height: usize) -> Option<ShellFrame> {
-        let width = width.max(1);
-        let height = height.max(2);
-        // One row for the rule and one for the hint; the grid takes the rest.
-        let grid_rows = height - 2;
-        let shell = self.shell.as_mut()?;
-        shell.resize(grid_rows as u16, width as u16);
-        let cells = shell.cells();
-        let mut lines = Vec::with_capacity(height);
-        let mut cursor = None;
-        for (row, cells) in cells.iter().enumerate().take(grid_rows) {
-            // Runs of one style become one span: a screen is mostly its
-            // default colours, and a span per cell would hand ratatui a
-            // hundred widgets per row on every frame.
-            let mut spans = Vec::new();
-            let mut run: Option<(Style, String)> = None;
-            for (column, cell) in cells.iter().enumerate() {
-                // The shell's program sits on this cell; the frame puts the
-                // terminal's own cursor there instead of guessing.
-                if cell.cursor {
-                    cursor = Some((row, column.min(width.saturating_sub(1))));
-                }
-                let style = Style::default().fg(rgb(cell.fg)).bg(rgb(cell.bg));
-                // A blank cell is a space, not nothing: the grid's columns
-                // have to line up or a prompt shifts under the cursor.
-                let text = if cell.text.is_empty() {
-                    " ".to_string()
-                } else {
-                    cell.text.clone()
-                };
-                match &mut run {
-                    Some((current, buffer)) if *current == style => buffer.push_str(&text),
-                    _ => {
-                        if let Some((current, buffer)) = run.take() {
-                            spans.push(Span::styled(buffer, current));
+        // The turn rail's hover card floats over the transcript, to the left
+        // of the marks, and leaves them visible for the next click.
+        if let Some(index) = self.hover_turn.get()
+            && let Some(preview) = self.turn_previews.borrow().get(index)
+            && let Some((_, first, top, stride)) = self.rail_marks.borrow().clone()
+            && index >= first
+        {
+            let card_w = 52.min(content_width.saturating_sub(2)).max(20);
+            if card_w + 2 < content_width {
+                let card = turn_tooltip(preview, index, card_w, self.skin);
+                let height = card.len();
+                let mark_row = 3 + top + (index - first) * stride;
+                if height + 2 < mid_h {
+                    let top = mark_row
+                        .saturating_sub(height / 2)
+                        .clamp(3, mid_h.saturating_sub(height + 1));
+                    let left = middle_left + 1 + content_width.saturating_sub(card_w);
+                    // Clear one cell of air around the card first: the
+                    // transcript behind it must not read as part of its
+                    // border.
+                    let clear = card_w + 1;
+                    let clear_left = left.saturating_sub(1);
+                    let clear_width = clear.min(width.saturating_sub(clear_left));
+                    for row in top.saturating_sub(1)..=(top + height) {
+                        if let Some(line) = lines.get_mut(row) {
+                            overlay_line(
+                                line,
+                                clear_left,
+                                clear_width,
+                                vec![Span::styled(
+                                    " ".repeat(clear_width),
+                                    self.skin.page_style(),
+                                )],
+                            );
                         }
-                        run = Some((style, text));
+                    }
+                    for (offset, (_, spans)) in card.into_iter().enumerate() {
+                        if let Some(line) = lines.get_mut(top + offset) {
+                            overlay_line(line, left, card_w, spans);
+                        }
                     }
                 }
             }
-            if let Some((current, buffer)) = run {
-                spans.push(Span::styled(buffer, current));
-            }
-            lines.push(Line::from(spans));
         }
-        // A grid shorter than the frame (a shell that resized itself down)
-        // still keeps the hint on the frame's last row.
-        while lines.len() < grid_rows {
-            lines.push(Line::from(String::new()));
-        }
-        // The hint row is the shell's own chrome, painted from the same skin as
-        // the rest of the client so the pane does not switch vocabulary.
-        let mut painter = Painter::new(self.skin);
-        lines.push(painter.tone(&rule(width), Tone::Muted));
-        lines.push(painter.tone(&truncate(&shell.hint(), width), Tone::Muted));
-        Some((lines, cursor))
+        let column = (middle_left + 2 + cursor.1).min(width.saturating_sub(1));
+        let cursor_row = comp_top + 1 + cursor.0;
+        (lines, Some((cursor_row, column)))
     }
-
-    /// Open the client's shell in place of the transcript.
-    ///
-    /// The desktop offers the same pane as a tab over its right panel. A
-    /// terminal has no Ghostty surface, so this runs the software terminal
-    /// every platform shares and starts the shell at the workspace root the
-    /// Host serves. One shell per client: asking again reports the live one
-    /// rather than orphaning a second.
-    fn terminal_command(&mut self) {
-        if let Some(shell) = self.shell.as_mut() {
-            let hint = shell.hint();
-            self.set_status(Level::Info, hint);
-            return;
-        }
-        match Shell::spawn(24, 80, self.workspace.as_deref()) {
-            Ok(mut shell) => {
-                let hint = shell.hint();
-                self.shell = Some(shell);
-                // The shell paints the whole frame, so a pane left behind it
-                // would come back looking stale after Ctrl-].
-                self.settings = None;
-                self.set_status(Level::Info, hint);
-            }
-            Err(error) => self.set_status(Level::Error, format!("terminal: {error}")),
-        }
-    }
-
-    /// Close the shell and give the frame back to the transcript.
-    fn close_terminal(&mut self) {
-        if self.shell.take().is_some() {
-            self.set_status(Level::Info, "terminal closed");
-        }
-    }
-
     /// Read what the Host's settings resolve to and open the Settings pane.
     ///
     /// The query is asked on every open rather than cached from attach: the
@@ -2926,7 +3395,6 @@ impl App {
                 self.files = None;
                 self.diff = None;
                 self.tasks = None;
-                self.audit = None;
                 self.extensions = None;
                 self.review = None;
                 self.federation = None;
@@ -3016,12 +3484,7 @@ impl App {
         let Some(pane) = self.settings.as_mut() else {
             return;
         };
-        pane.scroll = clamp_scroll(
-            pane.scroll,
-            delta,
-            self.page_rows.get(),
-            self.pane_len.get(),
-        );
+        pane.scroll = clamp_pane(pane.scroll, delta, self.page_rows.get());
     }
 
     /// Follow the composer into the completion list.
@@ -3224,128 +3687,13 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// The header bar's left half: the brand mark, the client's name, then the
-    /// facts this frame was painted from.
-    ///
-    /// The concept's header is one bar - its mark, its name, its destinations -
-    /// with the connection state at the right edge. A terminal has one row for
-    /// all of it, so the facts the desktop draws in chips above the transcript
-    /// take the destinations' place, and the open session is painted in the ink
-    /// the mock paints the destination the reader is on.
-    fn header_runs(&self) -> Vec<(String, Tone)> {
-        let title = match &self.session {
-            Some(session) => session.title.clone(),
-            None => "no session".to_string(),
-        };
-        // The desktop shows the model, preset, permission and plan chips above
-        // the transcript; the terminal shows the same facts on one line.
-        let config = self
-            .session
+    /// The workspace's own name, as the header and the rail print it.
+    fn workspace_name(&self) -> String {
+        self.workspace
             .as_ref()
-            .map(|session| config_summary(&session.config))
-            .unwrap_or_else(|| "no configuration".to_string());
-        // The desktop's goal panel is one more fact above the transcript; the
-        // terminal shows its state and round counter on the header line.
-        let goal = self
-            .session
-            .as_ref()
-            .and_then(|session| session.goal.as_ref())
-            .map(|goal| {
-                let state = format!("{:?}", goal.state).to_lowercase();
-                format!("goal {state} {}/{}", goal.rounds, goal.max_rounds)
-            })
-            .unwrap_or_else(|| "no goal".to_string());
-        // The desktop's stat pills under the composer total the session's
-        // turns; the terminal states the same figure on the line that already
-        // carries the model, permission and plan chips.
-        let usage = self
-            .session
-            .as_ref()
-            .and_then(session_usage)
-            .map(|usage| usage_chip(&usage))
-            .unwrap_or_else(|| "no usage".to_string());
-        let mut runs: Vec<(String, Tone)> = vec![
-            // The concept's compact brand mark; the redundant product subtitle
-            // is omitted to leave room for session facts.
-            ("⬡ BSH".to_string(), Tone::Chip),
-            ("   ".to_string(), Tone::Body),
-            (title, Tone::Accent),
-        ];
-        let facts = [
-            config,
-            goal,
-            usage,
-            format!("{} session(s)", self.sessions.len()),
-        ];
-        let kept = header_fact_count(self.frame.get().1);
-        for fact in facts.into_iter().take(kept) {
-            runs.push((" · ".to_string(), Tone::Muted));
-            runs.push((fact, Tone::Muted));
-        }
-        runs
-    }
-
-    /// The conversation tab row that sits above its timeline.
-    ///
-    /// The session title and its resolved model belong to this tab, where the
-    /// design places the open conversation, rather than being squeezed into the
-    /// global navigation bar.
-    fn conversation_tab(&self, width: usize) -> String {
-        let title = self
-            .session
-            .as_ref()
-            .map(|session| session.title.as_str())
-            .unwrap_or("New conversation");
-        let model = self
-            .session
-            .as_ref()
-            .and_then(|session| session.config.model.as_deref())
-            .unwrap_or_default();
-        let mut left = format!("▣ Conversation  ·  {title}");
-        if !model.is_empty() {
-            left.push_str(&format!("  ·  {model}"));
-        }
-        let right = "◷";
-        let left = truncate(&left, width.saturating_sub(cells(right) + 1));
-        format!(
-            "{left}{}{}",
-            " ".repeat(width.saturating_sub(cells(&left) + cells(right))),
-            right
-        )
-    }
-
-    /// The host's verdict, in the concept's own words and hue.
-    ///
-    /// The mock paints a green dot and "Host Connected" at its header's right
-    /// edge; the terminal says the same thing in the same place - amber while
-    /// the host is still coming up, red once it has failed - and names the
-    /// activity only when there is one, so an idle host stays one word.
-    fn host_verdict(&self) -> (String, Tone) {
-        if self.offline.is_some() {
-            return (
-                "● Offline · stale · Alt+R reconnect  Ⓤ".to_string(),
-                Tone::Error,
-            );
-        }
-        let Some(status) = self.host.as_ref() else {
-            return ("● Host Unknown  Ⓤ".to_string(), Tone::Error);
-        };
-        let phase = format!("{:?}", status.phase).to_lowercase();
-        let (word, tone) = match phase.as_str() {
-            "ready" => ("Host Connected", Tone::Ok),
-            "failed" => ("Host Failed", Tone::Error),
-            "stopped" => ("Host Stopped", Tone::Warn),
-            "draining" => ("Host Draining", Tone::Warn),
-            // Initializing and recovering both mean "not open for work yet", and
-            // both are a wait rather than a verdict.
-            _ => ("Host Starting", Tone::Warn),
-        };
-        let activity = format!("{:?}", status.activity).to_lowercase();
-        if activity == "idle" {
-            (format!("● {word}  Ⓤ"), tone)
-        } else {
-            (format!("● {word} · {activity}  Ⓤ"), tone)
-        }
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "no workspace".to_string())
     }
 
     /// The status bar's left half: what this frame is set to.
@@ -3361,155 +3709,84 @@ impl App {
     /// session list, the open projection - so the column costs the Host no
     /// request and cannot disagree with the panes beside it.
     fn board(&self) -> board::Board {
-        let now = Utc::now();
-        let (host, host_tone) = if self.offline.is_some() {
-            ("Offline · stale".to_string(), Tone::Error)
-        } else {
-            match self.host.as_ref() {
-                Some(status) => match format!("{:?}", status.phase).to_lowercase().as_str() {
-                    "ready" => ("Healthy".to_string(), Tone::Ok),
-                    "failed" => ("Failed".to_string(), Tone::Error),
-                    "stopped" | "draining" => ("Stopped".to_string(), Tone::Warn),
-                    _ => ("Starting".to_string(), Tone::Warn),
-                },
-                None => ("Unknown".to_string(), Tone::Error),
-            }
+        let mut plan = Vec::new();
+        let mut task = None;
+        let mut runtime = board::Runtime {
+            model: "default".to_string(),
+            preset: "default".to_string(),
+            permission: "default".to_string(),
+            tokens: None,
+            cache_hit: None,
+            input: None,
+            cache_read: None,
+            output: None,
+            duration: "-".to_string(),
         };
-        // HostStatus is workspace-wide and authoritative. Counting loaded
-        // session summaries misses sessions the client has not opened and can
-        // therefore under-report work running outside this conversation.
-        let running = self
-            .host
-            .as_ref()
-            .map_or(0, |status| status.active_executions);
-        let uptime = self.host.as_ref().map_or_else(
-            || "unknown".to_string(),
-            |status| elapsed_label(now, status.started_at),
-        );
-        let mut active: Vec<board::Active> = Vec::new();
-        let mut jobs: Vec<board::Job> = Vec::new();
-        let mut agents: Vec<board::Agent> = Vec::new();
-        let mut recent: Vec<board::Recent> = Vec::new();
-        let mut goal = None;
-        let mut plan: Vec<board::Step> = Vec::new();
         if let Some(session) = self.session.as_ref() {
-            // A turn waiting on an approval is not running: its calls are held
-            // where they stand, and the column says which fact is queued.
-            let waiting = session
-                .executions
-                .last()
-                .is_some_and(|execution| execution.status == ExecutionStatus::WaitingApproval);
-            active.extend(
-                session
-                    .tool_calls
-                    .iter()
-                    .filter(|call| call.status == ToolCallStatus::Running)
-                    .rev()
-                    .map(|call| board::Active {
-                        tool: call.tool.clone(),
-                        started: call.started_at,
-                        waiting,
-                    }),
-            );
-            for message in session.messages.iter().rev().take(6) {
-                let (what, tone) = match (message.compaction, message.role) {
-                    (true, _) => ("compaction checkpoint".to_string(), Tone::Muted),
-                    (false, MessageRole::User) => ("message from you".to_string(), Tone::User),
-                    (false, MessageRole::Assistant) => {
-                        ("message from the model".to_string(), Tone::Body)
-                    }
-                };
-                recent.push(board::Recent {
-                    at: message.at,
-                    what,
-                    tone,
-                });
-            }
-            for call in session.tool_calls.iter().rev().take(6) {
-                let (word, tone) = match call.status {
-                    ToolCallStatus::Running => ("running", Tone::Warn),
-                    ToolCallStatus::Completed => ("done", Tone::Ok),
-                    ToolCallStatus::Failed => ("failed", Tone::Error),
-                };
-                recent.push(board::Recent {
-                    at: call.finished_at.unwrap_or(call.started_at),
-                    what: format!("{} {word}", call.tool),
-                    tone,
-                });
-            }
-            recent.sort_by_key(|recent| std::cmp::Reverse(recent.at));
-            recent.truncate(4);
-            goal = session.goal.as_ref().map(|goal| board::Goal {
-                objective: goal.objective.clone(),
-                rounds: goal.rounds,
-                max_rounds: goal.max_rounds,
-            });
             plan = plan_steps(&session.plan);
-        }
-        // The roster the rail's Agents block reads. Newest first, because a
-        // reader watching a delegation cares about the child that just started
-        // more than the one that finished an hour ago.
-        if let Some(report) = self.agents.as_ref() {
-            // The roster is already in parent-before-child order, so the rail
-            // keeps it: reversing would put a child above the run it hangs
-            // from, and the column would read as a flat list again.
-            for run in &report.runs {
-                let parent = report
-                    .runs
-                    .iter()
-                    .find(|candidate| candidate.id == run.parent)
-                    .map(|candidate| match candidate.title.trim() {
-                        "" => candidate.id.clone(),
-                        title => title.to_string(),
-                    });
-                agents.push(board::Agent {
-                    name: match run.title.trim() {
-                        "" => run.id.clone(),
-                        title => title.to_string(),
-                    },
-                    phase: subagent_state(run).to_string(),
-                    parent,
-                    depth: run.depth,
+            if let Some(model) = session
+                .config
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+            {
+                runtime.model = model.to_string();
+            }
+            if let Some(preset) = session
+                .config
+                .preset
+                .as_deref()
+                .map(str::trim)
+                .filter(|preset| !preset.is_empty())
+            {
+                runtime.preset = preset.to_string();
+            }
+            if !session.config.permission.trim().is_empty() {
+                runtime.permission = session.config.permission.trim().to_string();
+            }
+            if let Some(usage) = session_usage(session) {
+                runtime.tokens = Some(crate::runtime::format::exact_tokens(usage.total()));
+                runtime.input = Some(crate::runtime::format::exact_tokens(usage.uncached_input()));
+                runtime.cache_read =
+                    Some(crate::runtime::format::exact_tokens(usage.cached_tokens));
+                runtime.output = Some(crate::runtime::format::exact_tokens(
+                    usage.completion_tokens,
+                ));
+                runtime.cache_hit = crate::runtime::format::cache_hit_percent(
+                    usage.cached_tokens,
+                    usage.prompt_tokens,
+                )
+                .map(|percent| format!("{percent}%"));
+            }
+            if let Some(last) = session.executions.last() {
+                let (state, tone) = match last.status {
+                    ExecutionStatus::Completed => ("Completed", Tone::Ok),
+                    ExecutionStatus::Failed => ("Failed", Tone::Error),
+                    ExecutionStatus::Interrupted => ("Interrupted", Tone::Warn),
+                    ExecutionStatus::NeedsIntervention => ("Needs intervention", Tone::Error),
+                    ExecutionStatus::Cancelled => ("Cancelled", Tone::Muted),
+                    _ => ("Running", Tone::Accent),
+                };
+                let end = last.finished_at.unwrap_or_else(chrono::Utc::now);
+                let span = (end - last.started_at).num_milliseconds().max(0) as f64 / 1000.0;
+                let elapsed = format!("{span:.1}s");
+                runtime.duration = elapsed.clone();
+                task = Some(board::Task {
+                    state: state.to_string(),
+                    tone,
+                    elapsed,
+                    files: changed_files(session),
+                    phases: turn_phases(session, last),
                 });
             }
-        }
-        if let Some(report) = self.dashboard_tasks.as_ref() {
-            jobs.extend(
-                report
-                    .sections
-                    .iter()
-                    .filter(|section| matches!(section.section.as_str(), "running" | "queued"))
-                    .flat_map(|section| {
-                        section.rows.iter().map(|task| board::Job {
-                            id: short(&task.id),
-                            title: task.title.clone(),
-                            status: if task.status.is_empty() {
-                                section.section.clone()
-                            } else {
-                                task.status.clone()
-                            },
-                            attempts: task.attempts,
-                        })
-                    }),
-            );
         }
         board::Board {
-            host,
-            host_tone,
-            sessions: self.sessions.len(),
-            running,
-            uptime,
             plan,
-            active,
-            jobs,
-            jobs_loaded: self.dashboard_tasks.as_ref().is_some_and(tasks_ready),
-            agents,
-            goal,
-            recent,
-            now,
+            task,
+            runtime,
         }
     }
-
     /// The navigation rail's document: the destinations the concept names, the
     /// workspace's sessions under them, and the verdict at the foot.
     ///
@@ -3517,63 +3794,19 @@ impl App {
     /// the session list the Host sent, the host's phase - so the rail costs the
     /// Host no request and cannot disagree with the panes beside it.
     fn nav(&self) -> nav::Nav {
-        let (status, tone) = match self.host.as_ref() {
-            Some(host) => match format!("{:?}", host.phase).to_lowercase().as_str() {
-                "ready" => ("● BSH · Ready".to_string(), Tone::Ok),
-                "failed" => ("● BSH · Failed".to_string(), Tone::Error),
-                "stopped" | "draining" => ("● BSH · Stopping".to_string(), Tone::Warn),
-                _ => ("● BSH · Starting".to_string(), Tone::Warn),
-            },
-            None => ("● BSH · Unknown".to_string(), Tone::Error),
-        };
+        let workspace = self.workspace_name();
+        let current = self.current_session();
+        let sessions: Vec<(String, bool)> = self
+            .sessions
+            .iter()
+            .take(8)
+            .map(|session| (session.title.clone(), Some(session.session_id) == current))
+            .collect();
         nav::Nav {
-            active: self.destination(),
-            status: (status, tone),
-            version: env!("CARGO_PKG_VERSION"),
             collapsed: self.sidebar_collapsed,
+            workspace,
+            sessions,
         }
-    }
-
-    /// Toggle the wide-layout navigation rail without disturbing the draft.
-    fn toggle_sidebar(&mut self) {
-        if self.frame.get().0 >= SIDEBAR_MIN_WIDTH {
-            self.sidebar_collapsed = !self.sidebar_collapsed;
-        }
-    }
-
-    /// The destination the frame is on: the pane that has taken the body, or the
-    /// conversation itself when no pane has.
-    ///
-    /// The rail paints exactly one row as the reader's place, the way the
-    /// concept fills its own open destination. A pane with no destination - the
-    /// memory browser, a patch, a federation roster - is a document opened
-    /// *from* the conversation, so the frame stays on the conversation it was
-    /// opened over.
-    fn destination(&self) -> Option<nav::Hit> {
-        let hit = if self.picker.is_some() {
-            return None;
-        } else if self.tasks.is_some() {
-            nav::Hit::Workspace(1)
-        } else if self.subagents.is_some() {
-            nav::Hit::Workspace(2)
-        } else if self.tools.is_some() || self.extensions.is_some() {
-            nav::Hit::Workspace(3)
-        } else if self.capabilities.is_some() {
-            nav::Hit::Workspace(4)
-        } else if self.trajectory.is_some() {
-            nav::Hit::Workspace(5)
-        } else if self.audit.is_some() {
-            nav::Hit::Workspace(6)
-        } else if self.detail.is_some() {
-            nav::Hit::Panel(0)
-        } else if self.files.is_some() {
-            nav::Hit::Panel(1)
-        } else if self.settings.is_some() {
-            nav::Hit::Panel(2)
-        } else {
-            nav::Hit::Workspace(0)
-        };
-        Some(hit)
     }
 
     /// Open the destination a rail chord names.
@@ -3600,9 +3833,13 @@ impl App {
     }
 
     /// Run one rail row by its letter, the way the `Alt` chord does.
-    ///
-    /// `V` is the sidebar toggle the rail prints at its foot; every other
-    /// letter is a destination or a panel.
+    /// Toggle the wide navigation rail, keeping the draft.
+    fn toggle_sidebar(&mut self) {
+        if self.frame.get().0 >= SIDEBAR_MIN_WIDTH {
+            self.sidebar_collapsed = !self.sidebar_collapsed;
+        }
+    }
+
     fn open_rail(&mut self, letter: char) {
         if letter.eq_ignore_ascii_case(&'v') {
             self.toggle_sidebar();
@@ -3631,26 +3868,6 @@ impl App {
         }
     }
 
-    fn layout_chip(&self) -> String {
-        let (width, _) = self.frame.get();
-        let columns = match (
-            rail_width_for(width, self.sidebar_collapsed),
-            board::width(width),
-        ) {
-            // The inspector only paints beside a rail: the concept's third
-            // column is a column of the workspace, not of the conversation.
-            (Some(_), Some(_)) => 3,
-            (Some(_), None) => 2,
-            _ => 1,
-        };
-        let mode = if self.sidebar_collapsed {
-            "Collapsed"
-        } else {
-            "Adaptive"
-        };
-        format!("Mode: {mode}  |  Layout: {columns}-Column")
-    }
-
     /// The rows between the last rule and the input.
     ///
     /// A pending approval takes the place of the status line: the reader is
@@ -3667,6 +3884,7 @@ impl App {
         width: usize,
         height: usize,
     ) -> (Vec<Line<'static>>, Option<usize>) {
+        self.pager_slots.borrow_mut().clear();
         if let Some(approval) = self.pending_approval() {
             let pending = self.pending_approval_count();
             let budget = approval_budget(height);
@@ -3681,58 +3899,198 @@ impl App {
             );
             return (rows, Some(choices));
         }
-        let prompt = self.status_line(width);
+        // The pager keeps the row it has always had - the frame's pointer
+        // arithmetic reads that row - and the status is painted UNDER it, as
+        // the feedback the command just gave. A status that only a failed
+        // command could see was the bug this split fixes: an informational
+        // answer from a command (a help list, a usage total, a copied id) used
+        // to be drawn over by the pager and the reader saw nothing happen.
+        let mut rows: Vec<Line<'static>> = Vec::new();
+        if let Some(mut pager) = self.pager_line(width.saturating_sub(TURN_RAIL), skin) {
+            // The pager is centred in the writing column; the row still fills
+            // the card's content width, or the right border shifts inward.
+            let used: usize = pager.spans.iter().map(|span| cells(&span.content)).sum();
+            if used < width {
+                pager.spans.push(Span::styled(
+                    " ".repeat(width - used),
+                    skin.style(Tone::Body),
+                ));
+            }
+            rows.push(pager);
+        }
+        let prompt = self.status_rows(width);
+        if prompt.is_empty() {
+            return (rows, None);
+        }
         let tone = match self.status.as_ref().map(|(level, _)| *level) {
             Some(Level::Error) => Tone::Error,
             Some(Level::Info) | None => Tone::Muted,
         };
-        let rows = vec![if prompt.is_empty() {
-            Line::from(String::new())
-        } else {
-            Line::from(Span::styled(prompt, skin.style(tone)))
-        }];
+        // The status is a short notice most of the time; a reference list
+        // (/help, ?) is the one that wraps. The pager already took a row, so
+        // cheap notices stay one row and the list is allowed the rest. The
+        // cap keeps a help sheet from eating the conversation it explains.
+        let budget = height.saturating_sub(BODY_TOP + 2).clamp(1, 14);
+        for (index, line) in prompt.iter().take(budget).enumerate() {
+            let cut = if index + 1 == budget && prompt.len() > budget {
+                truncate(&format!("{line} …"), width)
+            } else {
+                line.clone()
+            };
+            // The row fills the writing column, like the pager above it: a
+            // short span would leave the card's right border to the line's own
+            // style instead of the card's.
+            let used = cells(&cut);
+            let mut spans = vec![Span::styled(cut, skin.style(tone))];
+            if used < width {
+                spans.push(Span::styled(
+                    " ".repeat(width - used),
+                    skin.style(Tone::Body),
+                ));
+            }
+            rows.push(Line::from(spans));
+        }
         (rows, None)
     }
 
-    /// How many rows [`App::prompt_lines`] is about to paint.
-    ///
-    /// The body's budget is measured before the prompt is painted, so this is
-    /// all the layout needs from the card. It is the card's height and not its
-    /// text, and that height does not follow the clock: the time left rides the
-    /// title row, which truncates instead of growing.
-    fn prompt_height(&self, width: usize, height: usize) -> usize {
-        match self.pending_approval() {
-            Some(approval) => {
-                let pending = self.pending_approval_count();
-                let budget = approval_budget(height);
-                approval_card(
-                    approval,
-                    pending,
-                    Utc::now(),
-                    self.skin,
-                    width,
-                    budget,
-                    self.approval_choice(),
-                )
-                .0
-                .len()
+    /// Move the Chat or Trajectory view by one page, or to its ends.
+    fn pager(&mut self, action: PagerAction) {
+        if self.trajectory.is_some() {
+            if action == PagerAction::Prev
+                && self
+                    .trajectory
+                    .as_ref()
+                    .is_some_and(|pane| pane.at_oldest.get() || pane.back == usize::MAX)
+                && self.load_older()
+            {
+                return;
             }
-            None => 1,
+            let view = self
+                .trajectory
+                .as_ref()
+                .map(|pane| pane.view_rows.get().max(1))
+                .unwrap_or(1);
+            let total = self
+                .trajectory
+                .as_ref()
+                .map(|pane| pane.body_len.get())
+                .unwrap_or(0);
+            let max = total.saturating_sub(view);
+            let Some(pane) = self.trajectory.as_mut() else {
+                return;
+            };
+            let current = if pane.back == usize::MAX {
+                max
+            } else {
+                pane.back.min(max)
+            };
+            pane.back = match action {
+                PagerAction::First => max,
+                PagerAction::Prev => current.saturating_add(view).min(max),
+                PagerAction::Next => current.saturating_sub(view),
+                PagerAction::Last => 0,
+            };
+            return;
         }
+        let rows = self.page_rows.get().max(1);
+        let total = self.document.borrow().len();
+        let max = total.saturating_sub(rows);
+        if action == PagerAction::Prev && self.scroll >= max && self.load_older() {
+            return;
+        }
+        self.scroll = match action {
+            PagerAction::First => max,
+            PagerAction::Prev => self.scroll.saturating_add(rows).min(max),
+            PagerAction::Next => self.scroll.saturating_sub(rows),
+            PagerAction::Last => 0,
+        };
     }
 
-    /// The last status line, narrowed to the frame it is painted into.
-    fn status_line(&self, width: usize) -> String {
-        match &self.status {
-            Some((level, message)) => {
-                let prefix = match level {
-                    Level::Info => "",
-                    Level::Error => "error: ",
-                };
-                truncate(&format!("{prefix}{message}"), width)
+    /// The tool group a pointer on a trajectory body row names.
+    fn trajectory_tool_hit(&self, row: usize) -> Option<usize> {
+        let pane = self.trajectory.as_ref()?;
+        pane.tool_hits.borrow().get(&row).copied()
+    }
+
+    /// The bottom pagination bar: first, previous, page number, next, last.
+    ///
+    /// Chat measures pages from its document and scroll; Trajectory from its
+    /// event body and tail offset. The bar uses the status row, so it costs no
+    /// transcript line.
+    fn pager_line(&self, width: usize, skin: Skin) -> Option<Line<'static>> {
+        let (total, rows, start) = if let Some(pane) = self.trajectory.as_ref() {
+            let rows = pane.view_rows.get().max(1);
+            let total = pane.body_len.get();
+            let start = total
+                .saturating_sub(rows)
+                .saturating_sub(pane.back.min(total));
+            (total, rows, start)
+        } else if self.showing_timeline.get() {
+            let total = self.document.borrow().len();
+            let rows = self.page_rows.get().max(1);
+            let (start, _) = window_bounds(total, rows, self.scroll);
+            (total, rows, start)
+        } else {
+            return None;
+        };
+        let (page, pages) = pager_position(total, rows, start);
+        let labels = ["|<", "<", ">", ">|"];
+        let count = format!("{page}/{pages}");
+        let parts: [(&str, Option<PagerAction>); 5] = [
+            (labels[0], Some(PagerAction::First)),
+            (labels[1], Some(PagerAction::Prev)),
+            (count.as_str(), None),
+            (labels[2], Some(PagerAction::Next)),
+            (labels[3], Some(PagerAction::Last)),
+        ];
+        let mut text = String::new();
+        let mut slots = Vec::new();
+        for (index, (part, action)) in parts.iter().enumerate() {
+            if index > 0 {
+                text.push_str("   ");
             }
-            None => String::new(),
+            let at = cells(&text);
+            text.push_str(part);
+            if let Some(action) = action {
+                slots.push((at, at + cells(part), *action));
+            }
         }
+        let used = cells(&text);
+        if used > width {
+            return None;
+        }
+        let pad = (width - used) / 2;
+        let mut spans = vec![Span::styled(" ".repeat(pad), skin.style(Tone::Body))];
+        for (index, (part, action)) in parts.iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::styled("   ".to_string(), skin.style(Tone::Body)));
+            }
+            let tone = if action.is_some() {
+                Tone::Accent
+            } else {
+                Tone::Strong
+            };
+            spans.push(Span::styled((*part).to_string(), skin.style(tone)));
+        }
+        let trailing = width.saturating_sub(pad + used);
+        if trailing > 0 {
+            spans.push(Span::styled(" ".repeat(trailing), skin.style(Tone::Body)));
+        }
+        *self.pager_slots.borrow_mut() = slots
+            .into_iter()
+            .map(|(a, b, action)| (a + pad, b + pad, action))
+            .collect();
+        Some(Line::from(spans))
+    }
+
+    /// The last status, wrapped to the frame it is painted into.
+    ///
+    /// A command's answer is a sentence most of the time and a reference list
+    /// when the reader asked for one, so the notice wraps instead of being cut:
+    /// `/help` and `?` are only useful when every row they name is on
+    /// screen. The caller caps how many rows it will spend.
+    fn status_rows(&self, width: usize) -> Vec<String> {
+        status_rows(self.status.as_ref(), width)
     }
 
     /// How many approvals the open session is waiting on.
@@ -3754,49 +4112,6 @@ impl App {
             .max(1)
     }
 
-    /// Which keys this frame's footer should offer, given what is on screen.
-    ///
-    /// The order is the order of obligation: an approval waits on a keystroke,
-    /// a question card waits on an answer, an open popup or pane owns the next
-    /// key, and only then does a running turn decide that a line would queue.
-    fn footer(&self) -> Footer {
-        if self.pending_approval().is_some() {
-            Footer::Approval
-        } else if self.question.is_some() {
-            Footer::Question
-        } else if self.picker.is_some() {
-            Footer::Picker
-        } else if self.menu.open() {
-            Footer::Menu
-        } else if self.pane_open() {
-            Footer::Pane
-        } else if self.busy() {
-            Footer::Busy
-        } else {
-            Footer::Idle
-        }
-    }
-
-    /// Whether a pane has taken the body. Every pane closes on Escape and
-    /// scrolls on its own keys, so the footer says so once rather than once per
-    /// pane.
-    fn pane_open(&self) -> bool {
-        self.detail.is_some()
-            || self.memory.is_some()
-            || self.files.is_some()
-            || self.diff.is_some()
-            || self.tasks.is_some()
-            || self.audit.is_some()
-            || self.extensions.is_some()
-            || self.review.is_some()
-            || self.federation.is_some()
-            || self.subagents.is_some()
-            || self.browser.is_some()
-            || self.trajectory.is_some()
-            || self.capabilities.is_some()
-            || self.settings.is_some()
-    }
-
     /// The queue dock: the lines the reader typed while a turn was running.
     ///
     /// The desktop keeps those lines in its queue dock above the composer
@@ -3805,7 +4120,14 @@ impl App {
     /// Host journals the turns it accepted, so a line waiting here is text the
     /// reader has not sent yet.
     fn queue_lines(&self, width: usize) -> Vec<String> {
-        queue_block(&self.queue, width)
+        let (rows, slots) = queue_block(
+            &self.queue,
+            &self.pending_steers,
+            self.current_session(),
+            width,
+        );
+        *self.queue_slots.borrow_mut() = slots;
+        rows
     }
 
     /// The composer rows and the row and column the terminal cursor sits on.
@@ -3820,27 +4142,37 @@ impl App {
     /// against the same arithmetic that painted the row under it, even while
     /// a plan block, a queued line or a question card is up.
     fn body_rows(&self, width: usize, height: usize) -> usize {
-        let (input_rows, _) = self.input_block(width.saturating_sub(4));
-        let menu_rows = self.menu_lines(width).0;
-        let picker_rows = self.picker_lines(width);
-        let queue_rows = self.queue_lines(width);
-        let question_rows = self.card_rows(width);
-        // The prompt is measured with the popup: an approval card is tall, and
-        // its rows come out of the transcript's budget like the question card's.
-        let prompt_rows = self.prompt_height(width, height);
-        let quick_rows = 0;
-        height
+        let text_width = transcript_width_for(width, self.sidebar_collapsed);
+        let mid_outer = text_width + 2;
+        let (input_rows, _) = self.input_block(mid_outer.saturating_sub(4).max(8));
+        let comp_h = (input_rows.len() + 2)
+            .min(height.saturating_sub(5).max(3))
+            .max(3);
+        let comp_top = height.saturating_sub(comp_h);
+        let mid_h = comp_top.saturating_sub(1).max(4);
+        // The card body holds the transcript and every dock under it: the two
+        // edges, the tab row and the rule under it are what it does not hold.
+        let budget = mid_h.saturating_sub(4).max(1);
+        let menu_rows = self.menu_lines(text_width).0;
+        let picker_rows = self.picker_lines(text_width);
+        let prompt_rows = self.prompt_lines(self.skin, text_width, height).0;
+        let queue_rows = self.queue_lines(text_width);
+        let question_rows = self.card_rows(text_width);
+        budget
             .saturating_sub(
-                input_rows.len()
-                    + menu_rows.len()
+                menu_rows.len()
                     + picker_rows.len()
+                    + prompt_rows.len()
                     + queue_rows.len()
-                    + question_rows.len()
-                    + prompt_rows
-                    + 6
-                    + quick_rows,
+                    + question_rows.len(),
             )
             .max(1)
+    }
+
+    /// The rows the transcript itself may paint: the card body less the
+    /// docks that sit under it.
+    fn transcript_rows(&self, width: usize, height: usize) -> usize {
+        self.body_rows(width, height)
     }
 
     /// The transcript column: the rows it paints and, for each row, the tool
@@ -3854,11 +4186,17 @@ impl App {
         // the timeline: nothing on it is a document row `/find` could name.
         let quiet = |lines: Vec<String>| {
             self.body_start.set(None);
-            self.pane_len.set(lines.len());
+            self.body_fill.set(0);
             self.document.borrow_mut().clear();
-            // A pane's rows are its own: the last transcript's markdown spans
-            // must not paint over them by row number.
-            self.markdown_styles.borrow_mut().clear();
+            // A pane's rows are its own: the last transcript's markdown and
+            // card spans must not paint over them by row number.
+            self.card_styles.borrow_mut().clear();
+            self.turn_docs.borrow_mut().clear();
+            self.turn_previews.borrow_mut().clear();
+            self.think_hits.borrow_mut().clear();
+            self.hover_turn.set(None);
+            self.showing_timeline.set(false);
+            *self.rail_marks.borrow_mut() = None;
             // A pane's rows are not a timeline: the next timeline frame lays
             // out again rather than windowing a document it did not build.
             *self.transcript_key.borrow_mut() = None;
@@ -3870,9 +4208,21 @@ impl App {
             return quiet(settings_pane(pane, width, rows));
         }
         // The trajectory pane replaces the timeline while it is open: the
-        // reader asked for the typed event log, so that is what the body shows.
-        if let Some(pane) = self.trajectory.as_ref() {
-            return quiet(trajectory_pane(pane, self.session.as_ref(), width, rows));
+        // reader asked for the execution trace, so that is what the body shows.
+        if self.trajectory.is_some() {
+            let (lines, paints) = self.trajectory_lines(width, rows);
+            self.body_start.set(None);
+            self.body_fill.set(0);
+            self.document.borrow_mut().clear();
+            *self.card_styles.borrow_mut() = paints.into_iter().collect();
+            self.turn_docs.borrow_mut().clear();
+            self.turn_previews.borrow_mut().clear();
+            self.think_hits.borrow_mut().clear();
+            self.hover_turn.set(None);
+            self.showing_timeline.set(false);
+            *self.rail_marks.borrow_mut() = None;
+            *self.transcript_key.borrow_mut() = None;
+            return (lines, vec![None; rows]);
         }
         if let Some(pane) = self.tools.as_ref() {
             return quiet(tools_pane(pane, &self.catalogue, width, rows));
@@ -3919,12 +4269,6 @@ impl App {
         if let Some(pane) = self.diff.as_ref() {
             return quiet(diff_pane(pane, width, rows));
         }
-        // The memory pane replaces the timeline while it is open, like the
-        // detail pane: the reader asked to read the store, so the store is what
-        // the body shows.
-        if let Some(pane) = self.audit.as_ref() {
-            return quiet(audit_pane(pane, self.session.as_ref(), width, rows));
-        }
         if let Some(pane) = self.extensions.as_ref() {
             return quiet(extensions_pane(pane, width, rows));
         }
@@ -3955,14 +4299,34 @@ impl App {
         let key = self.timeline_key(width);
         if self.transcript_key.borrow().as_ref() == Some(&key) {
             let document = self.document.borrow();
-            let start = window_bounds(document.len(), rows, self.scroll).0;
+            // The live answer is not a document row - the commit replaces it -
+            // so a cached frame has to append it too. Returning the document
+            // alone drew the tail for exactly one frame (the one whose key
+            // changed when the text arrived) and then dropped it, which is a
+            // reply that exists and never appears.
+            let tail = self.live_tail(width, rows);
+            let live_rows = tail.as_ref().map_or(0, |(count, _)| *count);
+            let doc_rows = rows.saturating_sub(live_rows);
+            let (start, end) = window_bounds(document.len(), doc_rows, self.scroll);
             self.body_start.set(Some(start));
-            return window_rows(&document, rows, self.scroll);
+            self.body_fill.set(doc_rows.saturating_sub(end - start));
+            self.showing_timeline.set(true);
+            let mut window = window_rows(&document, doc_rows, self.scroll);
+            if let Some((_, live)) = tail {
+                window.extend(targets(live, None));
+            }
+            return window;
         }
         let mut lines: Vec<(String, Option<usize>)> = Vec::new();
+        let mut paints: Vec<(usize, Vec<Span<'static>>)> = Vec::new();
         // Styles belong to the document being rebuilt: a pane, the hero or a
-        // loading frame must not inherit the markdown spans of the last one.
-        self.markdown_styles.borrow_mut().clear();
+        // loading frame must not inherit the spans of the last one.
+
+        self.card_styles.borrow_mut().clear();
+        self.turn_docs.borrow_mut().clear();
+        self.turn_previews.borrow_mut().clear();
+        self.think_hits.borrow_mut().clear();
+        let skin = self.skin;
         match &self.session {
             // No session is the same card with the other first fact: the
             // folder still names where a turn would run, and the key that
@@ -3992,24 +4356,28 @@ impl App {
                     entries.push((index, 0, message.at, Entry::Message(message), None));
                 }
                 for (index, call) in session.tool_calls.iter().enumerate() {
-                    let anchor = session
-                        .messages
-                        .iter()
-                        .rposition(|message| {
-                            message.role == MessageRole::Assistant && message.at <= call.started_at
-                        })
-                        .or_else(|| {
-                            session
-                                .messages
-                                .iter()
-                                .rposition(|message| message.at <= call.started_at)
-                        })
-                        .unwrap_or(0);
+                    let anchor = tool_anchor(session, call);
                     entries.push((anchor, 1, call.started_at, Entry::Tool(call), Some(index)));
                 }
                 entries.sort_by_key(|(anchor, kind, at, _, _)| (*anchor, *kind, *at));
                 let mut pending: Vec<(ToolCallView, usize)> = Vec::new();
-                for (_, _, _, entry, hit) in entries {
+                let mut plan_emitted = false;
+                let mut changes_emitted = false;
+                let mut seen_calls = 0usize;
+                let files = changed_files(session);
+                // The patch calls' own clock, summed for the closing card.
+                let patch_ms = session
+                    .tool_calls
+                    .iter()
+                    .filter(|call| call.tool == "patch" || call.tool == "apply_patch")
+                    .filter_map(|call| call.duration_ms)
+                    .sum::<u64>();
+                let patch_span = if patch_ms == 0 {
+                    "-".to_string()
+                } else {
+                    format!("{:.1}s", patch_ms as f64 / 1000.0)
+                };
+                for (message_index, _, _, entry, hit) in entries {
                     match entry {
                         Entry::Message(message) => {
                             flush_folded(
@@ -4019,41 +4387,142 @@ impl App {
                                 self.fold_steps,
                                 &self.expanded_folds,
                             );
+                            // The design heads each turn with who spoke and when.
+                            if !message.compaction {
+                                match message.role {
+                                    MessageRole::User => {
+                                        self.turn_docs.borrow_mut().push(lines.len());
+                                        self.turn_previews.borrow_mut().push(TurnPreview {
+                                            user: message.text.clone(),
+                                            assistant: String::new(),
+                                            at: message.at,
+                                        });
+                                    }
+                                    MessageRole::Assistant if !message.text.trim().is_empty() => {
+                                        if let Some(last) =
+                                            self.turn_previews.borrow_mut().last_mut()
+                                        {
+                                            last.assistant = message.text.clone();
+                                        }
+                                    }
+                                    MessageRole::Assistant => {}
+                                }
+                                push_painted(
+                                    &mut lines,
+                                    &mut paints,
+                                    vec![message_heading(message, skin, width)],
+                                    None,
+                                );
+                            }
                             match (message.compaction, message.role) {
                                 // A checkpoint is a rule, not a speaker.
                                 (true, _) => lines
                                     .extend(targets(checkpoint_rows(&message.text, width), None)),
-                                // The user's own words sit at the right edge, as
-                                // the desktop draws its bubble.
-                                (false, MessageRole::User) => {
-                                    lines.extend(targets(user_rows(&message.text, width), None))
-                                }
-                                // The assistant answers full width, indented the
-                                // way the desktop's turn column is.
+                                // The user's own words sit in the raised bubble
+                                // the design draws under the name.
+                                (false, MessageRole::User) => push_painted(
+                                    &mut lines,
+                                    &mut paints,
+                                    user_bubble(&message.text, width, skin),
+                                    None,
+                                ),
+                                // The assistant answers in a full-width bubble.
                                 (false, MessageRole::Assistant) => {
-                                    lines.extend(targets(
-                                        think_rows(&message.reasoning, width),
-                                        None,
-                                    ));
+                                    if message.text.trim().is_empty()
+                                        && let Some(note) =
+                                            interrupted_note(session, message, width)
                                     {
-                                        let styled = markdown_lines(&message.text, width);
-                                        let start = lines.len();
-                                        let mut styles = self.markdown_styles.borrow_mut();
-                                        for (offset, line) in styled.into_iter().enumerate() {
-                                            let text: String = line
-                                                .spans
-                                                .iter()
-                                                .map(|span| span.content.as_ref())
-                                                .collect();
-                                            styles.insert(start + offset, line.spans);
+                                        lines.push((note, None));
+                                    }
+                                    // Reasoning is a disclosure in place: the
+                                    // header toggles, the body opens under it.
+                                    if !message.reasoning.trim().is_empty() {
+                                        let key = session.loaded_from as usize + message_index;
+                                        let expanded = self.expanded_think.borrow().contains(&key);
+                                        for (text, spans) in
+                                            thinking_rows(&message.reasoning, expanded, width, skin)
+                                        {
+                                            self.think_hits.borrow_mut().insert(lines.len(), key);
+                                            paints.push((lines.len(), spans));
                                             lines.push((text, None));
                                         }
+                                    }
+                                    // The closing apply-changes card sits between
+                                    // the calls and the answer that summarises
+                                    // them, exactly where the design puts it.
+                                    if !changes_emitted
+                                        && !files.is_empty()
+                                        && seen_calls >= session.tool_calls.len()
+                                        && !message.text.trim().is_empty()
+                                    {
+                                        push_painted(
+                                            &mut lines,
+                                            &mut paints,
+                                            card_inset(
+                                                changes_card(
+                                                    &files,
+                                                    &patch_span,
+                                                    width.saturating_sub(4),
+                                                    skin,
+                                                ),
+                                                width,
+                                                skin,
+                                            ),
+                                            None,
+                                        );
+                                        changes_emitted = true;
+                                    }
+                                    // The assistant's words start at the
+                                    // column's left edge; no bubble pad shifts
+                                    // them away from the avatar above.
+                                    let styled = markdown_lines(&message.text, width);
+                                    for line in styled {
+                                        let text: String = line
+                                            .spans
+                                            .iter()
+                                            .map(|span| span.content.as_ref())
+                                            .collect();
+                                        let mut spans: Vec<Span<'static>> = Vec::new();
+                                        spans.extend(line.spans.into_iter().map(|span| {
+                                            let style = skin.bubble(span.style);
+                                            Span::styled(span.content.to_string(), style)
+                                        }));
+                                        let used: usize =
+                                            spans.iter().map(|span| cells(&span.content)).sum();
+                                        if used < width {
+                                            spans.push(Span::styled(
+                                                " ".repeat(width - used),
+                                                skin.style(Tone::Bubble),
+                                            ));
+                                        }
+                                        paints.push((lines.len(), spans));
+                                        lines.push((text, None));
                                     }
                                 }
                             }
                             lines.push((String::new(), None));
                         }
                         Entry::Tool(call) => {
+                            seen_calls += 1;
+                            if !plan_emitted && !session.plan.is_empty() {
+                                push_painted(
+                                    &mut lines,
+                                    &mut paints,
+                                    card_inset(
+                                        plan_card(&session.plan, width.saturating_sub(4), skin),
+                                        width,
+                                        skin,
+                                    ),
+                                    None,
+                                );
+                                plan_emitted = true;
+                            }
+                            // A patch call's files are the closing card's
+                            // content, so the call itself does not repeat them.
+                            let patch = call.tool == "patch" || call.tool == "apply_patch";
+                            if patch && !patch_files(&call.args).is_empty() {
+                                continue;
+                            }
                             if self.fold_steps && call.status != ToolCallStatus::Running {
                                 pending.push((call.clone(), hit.unwrap_or(usize::MAX)));
                                 continue;
@@ -4065,7 +4534,16 @@ impl App {
                                 self.fold_steps,
                                 &self.expanded_folds,
                             );
-                            lines.extend(targets(tool_lines(call, width), hit));
+                            let expanded = hit.is_some_and(|index| {
+                                let offset = session.tool_offset as usize;
+                                self.expanded_calls.borrow().contains(&(offset + index))
+                            });
+                            push_painted(
+                                &mut lines,
+                                &mut paints,
+                                call_card(call, width, skin, expanded),
+                                hit,
+                            );
                         }
                     }
                 }
@@ -4076,15 +4554,33 @@ impl App {
                     self.fold_steps,
                     &self.expanded_folds,
                 );
-                if let Some(card) = changes_card(session, width) {
-                    lines.push((String::new(), None));
-                    lines.extend(targets(card, None));
+                if !plan_emitted && !session.plan.is_empty() {
+                    push_painted(
+                        &mut lines,
+                        &mut paints,
+                        card_inset(
+                            plan_card(&session.plan, width.saturating_sub(4), skin),
+                            width,
+                            skin,
+                        ),
+                        None,
+                    );
+                }
+                if !changes_emitted && !files.is_empty() {
+                    push_painted(
+                        &mut lines,
+                        &mut paints,
+                        card_inset(
+                            changes_card(&files, &patch_span, width.saturating_sub(4), skin),
+                            width,
+                            skin,
+                        ),
+                        None,
+                    );
                 }
                 for execution in &session.executions {
                     match execution.status {
-                        ExecutionStatus::Failed
-                        | ExecutionStatus::Interrupted
-                        | ExecutionStatus::NeedsIntervention => {
+                        ExecutionStatus::Failed | ExecutionStatus::NeedsIntervention => {
                             let detail = execution.detail.as_deref().unwrap_or("no detail");
                             lines.extend(targets(
                                 wrap(
@@ -4098,6 +4594,12 @@ impl App {
                                 None,
                             ));
                         }
+                        // A Host drain/restart interrupts executions that the
+                        // reader did not fail: three restarts would otherwise
+                        // paint three identical red rows over the transcript.
+                        // The task board and the execution detail still carry
+                        // the fact for anyone diagnosing it.
+                        ExecutionStatus::Interrupted => {}
                         ExecutionStatus::Queued | ExecutionStatus::Running => {
                             let live = self.live.as_ref().filter(|live| {
                                 live.session == session.session_id
@@ -4143,9 +4645,34 @@ impl App {
         // The document is kept for `/find`: the rows the reader searches are
         // exactly the rows this frame painted, so a hit names a row of the
         // screen rather than a row of some other wrapping.
-        // The live answer is a tail block; scrolling back drops it.
+        let tail = self.live_tail(width, rows);
+        let live_rows = tail.as_ref().map_or(0, |(count, _)| *count);
+        let doc_rows = rows.saturating_sub(live_rows);
+        let (start, end) = window_bounds(lines.len(), doc_rows, self.scroll);
+        self.body_start.set(Some(start));
+        self.body_fill.set(doc_rows.saturating_sub(end - start));
+        *self.card_styles.borrow_mut() = paints.into_iter().collect();
+        *self.transcript_key.borrow_mut() = Some(key);
+        let document = self.document.replace(lines);
+        let mut window = window_rows(&document, doc_rows, self.scroll);
+        drop(document);
+        if let Some((_, live)) = tail {
+            window.extend(targets(live, None));
+        }
+        self.showing_timeline.set(true);
+        window
+    }
+
+    /// The live answer as the tail block a running turn paints, with its row
+    /// count.
+    ///
+    /// One gate for both the rebuilt and the cached frame: the text belongs to
+    /// the open session's live execution, it is not the document's, and a
+    /// reader who scrolled back is not shown it (the tail is the newest row).
+    fn live_tail(&self, width: usize, rows: usize) -> Option<(usize, Vec<String>)> {
         let live = self.live.as_ref().filter(|live| {
             !live.text.is_empty()
+                && self.scroll == 0
                 && self.session.as_ref().is_some_and(|session| {
                     session.session_id == live.session
                         && session.executions.iter().any(|execution| {
@@ -4156,25 +4683,9 @@ impl App {
                                 )
                         })
                 })
-        });
-        let live_rows = live
-            .map(|live| message_rows("  ", &live.text, width).len())
-            .filter(|count| *count < rows)
-            .unwrap_or(0);
-        let doc_rows = rows.saturating_sub(live_rows);
-        let start = window_bounds(lines.len(), doc_rows, self.scroll).0;
-        self.body_start.set(Some(start));
-        *self.transcript_key.borrow_mut() = Some(key);
-        let document = self.document.replace(lines);
-        let mut window = window_rows(&document, doc_rows, self.scroll);
-        drop(document);
-        if live_rows > 0
-            && self.scroll == 0
-            && let Some(live) = live
-        {
-            window.extend(targets(message_rows("  ", &live.text, width), None));
-        }
-        window
+        })?;
+        let painted = message_rows("  ", &live.text, width);
+        (painted.len() < rows).then_some((painted.len(), painted))
     }
 
     /// A fingerprint of everything the timeline's rows are built from.
@@ -4297,6 +4808,8 @@ impl App {
         self.close_detail();
         self.question = None;
         self.question_dismissed = None;
+        self.expanded_calls.borrow_mut().clear();
+        self.expanded_think.borrow_mut().clear();
         self.refresh_session();
     }
 
@@ -4314,12 +4827,8 @@ impl App {
             );
             return;
         };
+        let title = self.sessions[index].title.clone();
         self.select(index);
-        let title = self
-            .session
-            .as_ref()
-            .map(|session| session.title.clone())
-            .unwrap_or_default();
         self.set_status(Level::Info, format!("opened session: {title}"));
     }
 
@@ -4330,6 +4839,32 @@ impl App {
         let len = self.sessions.len();
         let next = (self.selected as i32 + delta).rem_euclid(len as i32) as usize;
         self.select(next);
+    }
+
+    /// Track the pointer over the turn rail, so its mark can show the turn it
+    /// belongs to.
+    fn hover(&mut self, row: usize, column: usize) {
+        let (width, _) = self.frame.get();
+        let text_width = transcript_width_for(width, self.sidebar_collapsed);
+        let content_width = text_width.saturating_sub(TURN_RAIL);
+        let middle_left = rail_width_for(width, self.sidebar_collapsed).map_or(0, |rail| rail + 3);
+        let rail_left = middle_left + 1 + content_width;
+        let rail_right = middle_left + 1 + text_width;
+        let rows = self.page_rows.get().max(1);
+        if column >= rail_left
+            && column < rail_right
+            && row >= 3
+            && row < 3 + rows
+            && let Some((docs, first, top, stride)) = self.rail_marks.borrow().clone()
+            && let Some(at) = (row - 3)
+                .checked_sub(top)
+                .map(|relative| (relative + stride / 2) / stride + first)
+            && at < docs.len()
+        {
+            self.hover_turn.set(Some(at));
+            return;
+        }
+        self.hover_turn.set(None);
     }
 
     /// Open the session a click on the rail names, or the call a click on a
@@ -4355,94 +4890,208 @@ impl App {
         if self.click_menu(row) {
             return;
         }
+        // The composer's chips: each one runs the action it draws.
+        let slots = self.composer_slots.borrow().clone();
+        if let Some((chip_row, chips)) = slots
+            && chip_row == row
+        {
+            for (start, end, action) in chips {
+                if column >= start && column < end {
+                    match action {
+                        ComposerAction::Model => self.open_picker(picker::Kind::Model),
+                        ComposerAction::Attach => {
+                            self.input.push('@');
+                            self.cursor = self.input.len();
+                        }
+                        ComposerAction::Reconnect => self.reconnect(),
+                    }
+                    return;
+                }
+            }
+        }
         let (width, height) = self.frame.get();
         let body_rows = self.body_rows(width, height);
-        let left_width = rail_width_for(width, self.sidebar_collapsed).map_or(0, |left| left + 1);
-        if row == BODY_TOP
-            && board::width(width).is_some()
-            && column
-                >= left_width
-                    + transcript_width_for(width, self.sidebar_collapsed).saturating_sub(5)
-            && column < left_width + transcript_width_for(width, self.sidebar_collapsed)
+        // The tab strip: each tab opens the document it names.
+        let middle_left = rail_width_for(width, self.sidebar_collapsed).map_or(0, |rail| rail + 3);
+        let local = column.checked_sub(middle_left + 1).unwrap_or(usize::MAX);
+        if self.pager_at.get() == Some(row) {
+            let slots = self.pager_slots.borrow().clone();
+            if let Some(action) = slots
+                .iter()
+                .find_map(|(start, end, action)| (*start..*end).contains(&local).then_some(*action))
+            {
+                self.pager(action);
+                return;
+            }
+        }
+        // A queue row's right-aligned button steers that one line. The frame
+        // records where it painted each button, so a click names the same row
+        // the reader saw even while the queue above it is moving.
+        if let Some(top) = self.queue_at.get() {
+            let slots = self.queue_slots.borrow().clone();
+            if let Some(&(_, _, _, index)) = slots.iter().find(|&&(offset, start, end, _)| {
+                top + offset == row && (start..end).contains(&local)
+            }) {
+                self.steer_queue_item(index);
+                return;
+            }
+        }
+        if row == 1 && local < transcript_width_for(width, self.sidebar_collapsed) {
+            let command = match local {
+                0..=5 => Some("/conversation"),
+                11..=22 => Some("/trajectory"),
+                28..=34 => Some("/files"),
+                40..=45 => Some("/diff"),
+                _ => None,
+            };
+            if let Some(command) = command.and_then(SlashCommand::parse) {
+                self.run_command(command);
+                return;
+            }
+        }
+        // A trajectory tool group opens or closes in place: every row of the
+        // call and its result names the same group.
+        if self.trajectory.is_some()
+            && let Some(key) = self.trajectory_tool_hit(row)
         {
-            self.run_destination(0);
+            if let Some(pane) = self.trajectory.as_ref() {
+                let mut expanded = pane.expanded_tools.borrow_mut();
+                if !expanded.remove(&key) {
+                    expanded.insert(key);
+                }
+            }
+            if let Some(pane) = self.trajectory.as_mut() {
+                *pane.cache.borrow_mut() = None;
+            }
             return;
         }
-        // The rail's rows name destinations and sessions, and the frame that
+        // The trajectory header's filter chips name the event family the
+        // reader wants; the pane rebuilds immediately, at the same scroll.
+        if self.trajectory.is_some()
+            && let Some((chip_row, slots)) = self.trajectory_chips.borrow().clone()
+            && row == 3 + chip_row
+        {
+            let hit = slots.iter().find_map(|(start, end, filter)| {
+                (*start..*end).contains(&local).then_some(*filter)
+            });
+            if let Some(filter) = hit {
+                if let Some(pane) = self.trajectory.as_mut() {
+                    pane.filter = filter;
+                }
+                *self.transcript_key.borrow_mut() = None;
+                return;
+            }
+        }
+        // The rail's rows name sessions and the brand, and the frame that
         // painted them is the only thing that knows which is which: a row it
         // recorded as carrying no name - a heading, the column's air - answers
         // a click with nothing.
         if let Some(sidebar) = rail_width_for(width, self.sidebar_collapsed)
-            && column < sidebar
-            && row >= BODY_TOP
-            && row < BODY_TOP + body_rows
+            && column >= 1
+            && column <= sidebar
+            && row >= 1
+            && row + 1 < height
         {
-            let offset = row - BODY_TOP;
+            let offset = row - 1;
             let hit = self.rail_slots.borrow().get(offset).copied().flatten();
             match hit {
                 Some(nav::Hit::Toggle) => self.toggle_sidebar(),
-                Some(nav::Hit::Workspace(index)) => self.run_destination(index),
-                Some(nav::Hit::Panel(index)) => self.run_panel(index),
+                Some(nav::Hit::Session(index)) => {
+                    if let Some(session) = self.sessions.get(index).map(|s| s.session_id) {
+                        let id = session.to_string();
+                        self.open_session(&id);
+                    }
+                }
+                Some(nav::Hit::NewSession) => {
+                    self.create_session(None);
+                }
                 None => {}
             }
             return;
         }
+        // The inspector shares the agent-mode band's edges; its sections open
+        // the pane they summarise.
         if let Some(panel_width) = board::width(width)
-            && column >= width.saturating_sub(panel_width)
-            && row >= BODY_TOP
-            && row < BODY_TOP + body_rows
+            && column >= width.saturating_sub(panel_width + 2)
+            && column < width.saturating_sub(1)
+            && row >= 4
+            && row + 1 < height
         {
-            let board_rows = board::lines(&self.board(), panel_width, body_rows);
+            let board_rows = board::lines(&self.board(), panel_width, height.saturating_sub(5));
             let text = board_rows
-                .get(row - BODY_TOP)
+                .get(row - 4)
                 .into_iter()
                 .flatten()
                 .map(|(text, _)| text.as_str())
                 .collect::<String>();
-            if text.contains("SESSION AGENTS") {
-                self.run_destination(2);
+            if text.contains("Changed Files") {
+                self.run_panel(1);
                 return;
             }
-            if text.contains("ACTIVE JOBS") {
-                self.run_destination(1);
-                return;
-            }
-            if text.contains("SESSION ACTIVITY") {
+            if text.contains("Activity") {
                 self.run_destination(5);
                 return;
             }
         }
-        let Some(offset) =
-            transcript_offset_for(row, column, width, body_rows, self.sidebar_collapsed)
-        else {
-            return;
-        };
-        // The frame and the pointer read the same document, so the row under
-        // the pointer names the call that row paints - or nothing, if the row
-        // is prose, blank, or part of a pane.
-        let (_, hits) = self.transcript(
-            transcript_width_for(width, self.sidebar_collapsed),
-            body_rows,
-        );
-        let Some(transcript_offset) = offset.checked_sub(1) else {
-            return;
-        };
-        // The transcript's last cell is its turn rail: a click there jumps to
-        // the nearest turn instead of opening a call.
-        let left = rail_width_for(width, self.sidebar_collapsed).map_or(0, |rail| rail + 1);
-        let gutter = left + transcript_width_for(width, self.sidebar_collapsed).saturating_sub(1);
-        if column == gutter {
-            let anchors = self.turn_anchors.borrow();
-            let Some((_, doc)) = anchors.iter().min_by_key(|(row, _)| row.abs_diff(offset)) else {
-                return;
-            };
-            let total = self.document.borrow().len();
-            let rows = self.page_rows.get().max(1);
-            self.scroll = rail_scroll(total, rows, *doc);
-            drop(anchors);
+        // The transcript card's last two cells are the turn rail: a click on
+        // a mark scrolls the turn it marks to the top, the way the GUI's turn
+        // navigator does.
+        let text_width = transcript_width_for(width, self.sidebar_collapsed);
+        let content_width = text_width.saturating_sub(TURN_RAIL);
+        let middle_left = rail_width_for(width, self.sidebar_collapsed).map_or(0, |rail| rail + 3);
+        let rail_left = middle_left + 1 + content_width;
+        let rail_right = middle_left + 1 + text_width;
+        if column >= rail_left && column < rail_right && row >= 3 && row < 3 + body_rows {
+            if let Some((docs, first, top, stride)) = self.rail_marks.borrow().clone()
+                && let Some(doc) = (row - 3)
+                    .checked_sub(top)
+                    .map(|relative| (relative + stride / 2) / stride + first)
+                    .and_then(|at| docs.get(at))
+            {
+                let total = self.document.borrow().len();
+                let rows = self.page_rows.get().max(1);
+                self.scroll = rail_scroll(total, rows, *doc);
+            }
             return;
         }
-        let Some(Some(index)) = hits.get(transcript_offset).copied() else {
+        let Some(offset) = transcript_offset_for(
+            row,
+            column,
+            width,
+            self.transcript_rows(width, height),
+            self.sidebar_collapsed,
+        ) else {
+            return;
+        };
+        // A reasoning disclosure owns its rows: clicking the header or the
+        // body opens or closes it in place.
+        let fill = self.body_fill.get();
+        if offset >= fill
+            && let Some(key) = self.body_start.get().and_then(|start| {
+                self.think_hits
+                    .borrow()
+                    .get(&(start + offset - fill))
+                    .copied()
+            })
+        {
+            let mut expanded = self.expanded_think.borrow_mut();
+            if !expanded.remove(&key) {
+                expanded.insert(key);
+            }
+            drop(expanded);
+            *self.transcript_key.borrow_mut() = None;
+            return;
+        }
+        // The frame and the pointer read the same document, so the row under
+        // the pointer names the call that row paints - or nothing, if the row
+        // is prose, blank, or part of a pane. The transcript is laid out at
+        // the writing width, the card width less the turn rail: using the
+        // full inner width here would rebuild different wrapping and shift
+        // every hit by a row.
+        let content_width =
+            transcript_width_for(width, self.sidebar_collapsed).saturating_sub(TURN_RAIL);
+        let (_, hits) = self.transcript(content_width, body_rows);
+        let Some(Some(index)) = hits.get(offset).copied() else {
             return;
         };
         // A folded run's summary row opens the run instead of a call.
@@ -4450,11 +5099,23 @@ impl App {
             self.expanded_folds.insert(anchor);
             return;
         }
-        // Clicking the call the pane already shows is not a change.
-        if self.detail == Some(index) {
-            return;
+        let expanded = self.toggle_call(index);
+        if expanded {
+            // Keep the card the reader opened in view: its top becomes the
+            // first row of the timeline instead of being pushed off the top
+            // by the record it just unfolded.
+            let fill = self.body_fill.get();
+            let doc = self
+                .body_start
+                .get()
+                .and_then(|start| offset.checked_sub(fill).map(|row| start + row));
+            if let Some(doc) = doc {
+                let rows = self.page_rows.get().max(1);
+                let _ = self.transcript(content_width, rows);
+                let total = self.document.borrow().len();
+                self.scroll = rail_scroll(total, rows, doc);
+            }
         }
-        self.open_detail(index);
     }
 
     /// Route a click to the approval card, and report whether it was the
@@ -4567,6 +5228,7 @@ impl App {
     }
 
     fn submit(&mut self) {
+        self.clear_info_status();
         let text = self.input.trim().to_string();
         trace_state(format!(
             "submit len={} session={:?} uncertain={}",
@@ -4586,8 +5248,18 @@ impl App {
         // session it is about to send into rather than answering that first
         // message with a chord to press first. A slash line is not a turn - it
         // configures a session - so it is left to the parser below.
-        if !text.starts_with('/') && self.current_session().is_none() {
-            self.create_session(None);
+        //
+        // The line goes into a chat the reader already has whenever there is
+        // one: a launch that mints a chat here is what put a fresh row at the
+        // top of the list for every start whose first line arrived before the
+        // projection did. Only a workspace with no chat at all creates one, and
+        // then a create that is not adopted leaves the prompt where the reader
+        // typed it instead of letting the next Enter mint a second chat. The
+        // new chat is left untitled, so the Host names it from this first
+        // prompt once the turn runs (`Session::title_from`), exactly as the
+        // window's own first send does.
+        if !text.starts_with('/') && !self.open_or_create_session() {
+            return;
         }
         // A slash line changes the session's configuration; it is never sent
         // to the model, the way the desktop's own commands are not.
@@ -4650,14 +5322,24 @@ impl App {
             .host
             .as_ref()
             .is_some_and(|status| status.active_executions == 0);
+        let host_busy = self
+            .host
+            .as_ref()
+            .is_some_and(|status| status.active_executions > 0);
+        let awaiting = self.pending_sends.contains_key(&session_id);
         trace_state(format!(
-            "deliver: busy={} host_idle={} queue={} len={}",
+            "deliver: busy={} host_idle={} host_busy={} awaiting={} queue={} len={}",
             self.busy(),
             host_idle,
+            host_busy,
+            awaiting,
             self.queue.len(),
             text.len()
         ));
-        if self.busy() && !host_idle {
+        // A quick second Enter can beat the first turn's projection update.
+        // The pending execution record and the Host's own active count both
+        // make that second line wait instead of racing the running turn.
+        if queue_before_sending(self.busy(), host_idle, host_busy, awaiting) {
             if !self.queue.push(session_id, text) {
                 self.set_status(
                     Level::Error,
@@ -4680,8 +5362,9 @@ impl App {
             .client
             .send_message_with_id(session_id, text.to_string(), command_id)
         {
-            Ok(_) => {
+            Ok(outcome) => {
                 trace_state("deliver: accepted by host".to_string());
+                self.remember_sent(session_id, &outcome);
                 self.scroll = 0;
                 self.refresh_all();
                 // A turn that is parked on an approval has not reached the
@@ -4911,7 +5594,9 @@ impl App {
             SlashCommand::Help => self.set_status(Level::Info, COMMANDS),
             SlashCommand::Tui(preference) => self.tui_preference(preference),
             SlashCommand::Reconnect => self.reconnect(),
-            SlashCommand::New(title) => self.create_session(title),
+            SlashCommand::New(title) => {
+                self.create_session(title);
+            }
             // The prompt goes to the reader's own editor, which is a change to
             // client state only: nothing is sent until Enter sends it.
             SlashCommand::Editor => self.edit_composer(),
@@ -4987,9 +5672,10 @@ impl App {
                 // The desktop's `/plan <task>` enters plan mode AND sends the
                 // task, so the model receives a plan-first request rather than
                 // a mode switch the reader has to send again. A terminal with
-                // no session yet creates the one it is about to configure.
-                if self.current_session().is_none() {
-                    self.create_session(None);
+                // no session yet opens the newest one, or creates the chat it
+                // is about to configure when the workspace has none.
+                if !self.open_or_create_session() {
+                    return;
                 }
                 self.configure(
                     SessionConfigChange {
@@ -5030,6 +5716,7 @@ impl App {
             SlashCommand::Rename(Some(title)) => self.rename(title),
             SlashCommand::Export(path) => self.export(path),
             SlashCommand::Queue(argument) => self.queue_command(argument.as_deref()),
+            SlashCommand::Steer(text) => self.steer_command(&text),
             SlashCommand::Feedback(argument) => self.feedback_command(argument.as_deref()),
             SlashCommand::Detail(argument) => self.detail_command(argument.as_deref()),
             SlashCommand::UsageShow => self.usage_command(),
@@ -5069,11 +5756,9 @@ impl App {
             SlashCommand::Trash(argument) => self.trash_command(argument.as_deref()),
             SlashCommand::Restore(argument) => self.restore_command(argument.as_deref()),
             SlashCommand::Purge(argument) => self.purge_command(argument.as_deref()),
-            SlashCommand::Terminal => self.terminal_command(),
             SlashCommand::Questions => self.questions_command(),
             SlashCommand::Settings(argument) => self.settings_command(argument.as_deref()),
             SlashCommand::Set { key, value } => self.set_command(key.as_deref(), value.as_deref()),
-            SlashCommand::Audit(argument) => self.audit_command(argument.as_deref()),
             SlashCommand::Find(text) => self.find_command(&text),
         }
     }
@@ -5157,7 +5842,7 @@ impl App {
                 ..ExtensionsReport::default()
             },
         });
-        // One pane at a time, like `/audit` and `/memory`.
+        // One pane at a time, like `/memory`.
         self.settings = None;
         self.detail = None;
         self.memory = None;
@@ -5197,12 +5882,7 @@ impl App {
 
     fn scroll_tools(&mut self, delta: isize) {
         if let Some(pane) = self.tools.as_mut() {
-            pane.scroll = clamp_scroll(
-                pane.scroll,
-                delta,
-                self.page_rows.get(),
-                self.pane_len.get(),
-            );
+            pane.scroll = clamp_pane(pane.scroll, delta, self.page_rows.get());
         }
     }
 
@@ -5216,12 +5896,7 @@ impl App {
     /// height, so a short roster never scrolls away from its first row.
     fn scroll_capabilities(&mut self, delta: isize) {
         if let Some(pane) = self.capabilities.as_mut() {
-            pane.scroll = clamp_scroll(
-                pane.scroll,
-                delta,
-                self.page_rows.get(),
-                self.pane_len.get(),
-            );
+            pane.scroll = clamp_pane(pane.scroll, delta, self.page_rows.get());
         }
     }
 
@@ -5246,11 +5921,7 @@ impl App {
             return;
         }
         let Some(filter) = argument.map(str::trim).filter(|filter| !filter.is_empty()) else {
-            let rows: Vec<String> = skills.iter().map(skill_row).collect();
-            self.set_status(
-                Level::Info,
-                format!("{} skills: {}", skills.len(), rows.join(" · ")),
-            );
+            self.set_status(Level::Info, skills_preview(skills));
             return;
         };
         // One exact name opens the skill; anything else is a search of the
@@ -5268,20 +5939,30 @@ impl App {
             .filter(|skill| skill_matches(skill, filter))
             .collect();
         match hits.as_slice() {
-            [] => {
-                let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
-                self.set_status(
-                    Level::Error,
-                    format!("no skill matches '{filter}'; known: {}", names.join(", ")),
-                );
-            }
+            [] => self.set_status(
+                Level::Error,
+                format!(
+                    "no skill matches '{filter}'; /skills lists {} of this workspace",
+                    skills.len()
+                ),
+            ),
             [skill] => self.set_status(Level::Info, skill_detail(skill)),
             many => {
-                let rows: Vec<String> = many.iter().map(|skill| skill_row(skill)).collect();
-                self.set_status(
-                    Level::Info,
-                    format!("skills matching '{filter}': {}", rows.join(" · ")),
+                let shown: Vec<String> = many
+                    .iter()
+                    .take(SKILLS_PREVIEW)
+                    .map(|skill| skill_row(skill))
+                    .collect();
+                let more = many.len().saturating_sub(shown.len());
+                let mut line = format!(
+                    "{} skill(s) match '{filter}': {}",
+                    many.len(),
+                    shown.join(" · ")
                 );
+                if more > 0 {
+                    line.push_str(&format!(" · … and {more} more"));
+                }
+                self.set_status(Level::Info, line);
             }
         }
     }
@@ -5341,10 +6022,9 @@ impl App {
                     selection: 0,
                     scroll: 0,
                 });
-                // One pane at a time, like `/memory`, `/audit` and `/detail`: the
+                // One pane at a time, like `/memory` and `/detail`: the
                 // reader asked to browse the workspace, so the transcript yields.
                 self.memory = None;
-                self.audit = None;
                 self.detail = None;
                 self.tasks = None;
                 self.extensions = None;
@@ -5378,12 +6058,7 @@ impl App {
                 pane.selection = pane.selection.saturating_add_signed(delta).min(len - 1);
             }
         } else {
-            pane.scroll = clamp_scroll(
-                pane.scroll,
-                delta,
-                self.page_rows.get(),
-                self.pane_len.get(),
-            );
+            pane.scroll = clamp_pane(pane.scroll, delta, self.page_rows.get());
         }
     }
 
@@ -5437,7 +6112,6 @@ impl App {
                 // One pane at a time, like `/files` and `/review`: the reader
                 // asked to compare the working copy, so the transcript yields.
                 self.memory = None;
-                self.audit = None;
                 self.detail = None;
                 self.tasks = None;
                 self.extensions = None;
@@ -5469,12 +6143,7 @@ impl App {
             return;
         };
         if diff_is_patch(&pane.view) {
-            pane.scroll = clamp_scroll(
-                pane.scroll,
-                delta,
-                self.page_rows.get(),
-                self.pane_len.get(),
-            );
+            pane.scroll = clamp_pane(pane.scroll, delta, self.page_rows.get());
             return;
         }
         let len = pane.view.changes.len();
@@ -5520,31 +6189,227 @@ impl App {
     /// toward the live tail. Zero follows the tail again, which is where a
     /// reader who scrolled all the way down expects to land.
     fn scroll_trajectory(&mut self, delta: isize) {
-        if delta > 0
-            && let Some(session_id) = self.current_session()
-            && let Some(pane) = self.trajectory.as_mut()
-            && pane.at_oldest.get()
-            && pane.page + 1 < pane.pages
-        {
-            let next = pane.page + 1;
-            match self.client.trajectory_page(session_id, next) {
-                Ok((mut older, _)) => {
-                    // The store pages back in time: older rows go above.
-                    older.extend(std::mem::take(&mut pane.rows));
-                    pane.rows = older;
-                    pane.page = next;
-                }
-                Err(error) => self.client_error(error),
-            }
+        // At the first event an upward key asks the timeline for its next
+        // older page. The page is read off the event loop, and the pane stays
+        // at the top of what it holds until the merge lands.
+        let at_top = self
+            .trajectory
+            .as_ref()
+            .is_some_and(|pane| pane.at_oldest.get());
+        if delta > 0 && at_top && self.load_older() {
+            return;
         }
         let Some(pane) = self.trajectory.as_mut() else {
             return;
         };
-        let rows = self.page_rows.get().max(1);
-        let max = pane.body_len.get().saturating_sub(rows.saturating_sub(1));
+        let max = pane
+            .body_len
+            .get()
+            .saturating_sub(pane.view_rows.get().max(1));
+        // The pane opens at the first event, where `back` is unbounded. A
+        // downward key starts from the top and moves toward the newer end;
+        // an upward key is already there.
+        if pane.back == usize::MAX {
+            pane.back = if delta < 0 {
+                max.saturating_sub(delta.unsigned_abs())
+            } else {
+                max
+            };
+            return;
+        }
         // Clamp like the transcript: a key held at the top must not grow a
         // distance the view then has to unwind.
         pane.back = (pane.back as isize + delta).clamp(0, max as isize) as usize;
+    }
+
+    /// Build the painted event body once per projection, filter and width.
+    /// The turn still running in the open session, with the text it has
+    /// streamed so far.
+    ///
+    /// A running turn is not in the projection's transcript yet, so without
+    /// this the trajectory body showed only the prompt and the calls that had
+    /// already settled, and said nothing about the turn in progress.
+    fn running_turn(&self) -> Option<RunningTurn<'_>> {
+        let session = self.session.as_ref()?;
+        let execution = session.executions.iter().rev().find(|execution| {
+            matches!(
+                execution.status,
+                ExecutionStatus::Queued
+                    | ExecutionStatus::Running
+                    | ExecutionStatus::WaitingApproval
+            )
+        })?;
+        Some(RunningTurn {
+            status: execution.status,
+            started_at: execution.started_at,
+            text: self
+                .live
+                .as_ref()
+                .filter(|live| live.execution == execution.execution_id)
+                .map(|live| live.text.as_str())
+                .unwrap_or(""),
+        })
+    }
+
+    fn build_trajectory_body(
+        &self,
+        width: usize,
+        filter: TrajectoryFilter,
+    ) -> (TrailBody, TrailHits) {
+        let skin = self.skin;
+        let expanded = self
+            .trajectory
+            .as_ref()
+            .map(|pane| pane.expanded_tools.borrow().clone())
+            .unwrap_or_default();
+        let rows = self
+            .trajectory
+            .as_ref()
+            .map(|pane| pane.rows.as_slice())
+            .unwrap_or(&[]);
+        let events = match self.session.as_ref() {
+            Some(session) => {
+                let running = self.running_turn();
+                trail_events(session, filter, rows, running)
+            }
+            None => Vec::new(),
+        };
+        let mut body: Vec<(String, Vec<Span<'static>>)> = Vec::new();
+        if events.is_empty() {
+            body.push((
+                "  no events match this filter".to_string(),
+                vec![Span::styled(
+                    "  no events match this filter".to_string(),
+                    skin.style(Tone::Muted),
+                )],
+            ));
+            return (body, std::collections::HashMap::new());
+        }
+        trail_body_rows(&events, width, skin, &expanded)
+    }
+
+    /// The trajectory pane as the design paints it: a fixed header with
+    /// filter chips, a scrolling execution timeline, and the closing verdict.
+    fn trajectory_lines(
+        &self,
+        width: usize,
+        rows: usize,
+    ) -> (Vec<String>, Vec<(usize, Vec<Span<'static>>)>) {
+        let width = width.max(20);
+        let rows = rows.max(1);
+        let Some(pane) = self.trajectory.as_ref() else {
+            return (vec![String::new(); rows], Vec::new());
+        };
+        let filter = pane.filter;
+        let skin = self.skin;
+        let mut header: Vec<(String, Vec<Span<'static>>)> = Vec::new();
+        let title = "Execution Trajectory";
+        let (chips_text, chips_spans, mut slots) = trail_filter_chips(filter, skin);
+        let title_width = cells(title);
+        let chips_width = cells(&chips_text);
+        let mut chip_row = 0;
+        if title_width + chips_width + 2 <= width {
+            let pad = width.saturating_sub(title_width + chips_width);
+            let mut spans = vec![Span::styled(title.to_string(), skin.style(Tone::Cyan))];
+            spans.push(Span::styled(" ".repeat(pad), skin.style(Tone::Body)));
+            spans.extend(chips_spans);
+            header.push((format!("{title}{}{chips_text}", " ".repeat(pad)), spans));
+            for slot in &mut slots {
+                slot.0 += title_width + pad;
+                slot.1 += title_width + pad;
+            }
+        } else {
+            let mut spans = vec![Span::styled(title.to_string(), skin.style(Tone::Cyan))];
+            spans.push(Span::styled(
+                " ".repeat(width.saturating_sub(title_width)),
+                skin.style(Tone::Body),
+            ));
+            header.push((title.to_string(), spans));
+            let mut spans = chips_spans;
+            let used = chips_width;
+            spans.push(Span::styled(
+                " ".repeat(width.saturating_sub(used)),
+                skin.style(Tone::Body),
+            ));
+            header.push((chips_text, spans));
+            chip_row = 1;
+        }
+        if width >= 70 {
+            let subtitle = "Full execution trace of this task, from planning to completion.";
+            let subtitle = truncate(subtitle, width);
+            header.push((
+                subtitle.clone(),
+                vec![Span::styled(subtitle, skin.style(Tone::Muted))],
+            ));
+        }
+        header.push((
+            "─".repeat(width),
+            vec![Span::styled("─".repeat(width), skin.style(Tone::Border))],
+        ));
+        *self.trajectory_chips.borrow_mut() = Some((chip_row, slots));
+
+        // The event body is the expensive part: wrapping every message and
+        // output is cached until the projection, filter or width changes.
+        let key = TrailCacheKey::new(
+            self.session.as_ref(),
+            filter,
+            width,
+            self.running_turn()
+                .map(|running| (running.status, running.text.len())),
+        );
+        let cached = pane
+            .cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|cache| cache.key == key);
+        if !cached {
+            let (body, hits) = self.build_trajectory_body(width, filter);
+            *pane.cache.borrow_mut() = Some(TrajectoryCache { key, body, hits });
+        }
+        let cache = pane.cache.borrow();
+        let body: &[(String, Vec<Span<'static>>)] = cache
+            .as_ref()
+            .map(|cache| cache.body.as_slice())
+            .unwrap_or(&[]);
+        let header_rows = header.len();
+        let body_rows = rows.saturating_sub(header_rows).max(1);
+        let total = body.len();
+        let start = total.saturating_sub(body_rows).saturating_sub(pane.back);
+        let end = (start + body_rows).min(total);
+        pane.body_len.set(total);
+        pane.view_rows.set(body_rows);
+        pane.at_oldest.set(start == 0);
+        let mut screen_hits = std::collections::HashMap::new();
+        if let Some(cache) = cache.as_ref() {
+            for row in 0..end - start {
+                if let Some(key) = cache.hits.get(&(start + row)) {
+                    screen_hits.insert(3 + header_rows + row, *key);
+                }
+            }
+        }
+        *pane.tool_hits.borrow_mut() = screen_hits;
+
+        let mut lines: Vec<(String, Vec<Span<'static>>)> = Vec::new();
+        lines.extend(header);
+        for row in &body[start..end] {
+            lines.push(row.clone());
+        }
+        for _ in end - start..body_rows {
+            lines.push((
+                String::new(),
+                vec![Span::styled(String::new(), skin.style(Tone::Body))],
+            ));
+        }
+        let mut texts = Vec::with_capacity(rows);
+        let mut paints = Vec::new();
+        for (index, (text, spans)) in lines.into_iter().take(rows).enumerate() {
+            texts.push(text);
+            if !spans.is_empty() {
+                paints.push((index, spans));
+            }
+        }
+        texts.resize(rows, String::new());
+        (texts, paints)
     }
 
     /// Open the session's trajectory.
@@ -5553,41 +6418,43 @@ impl App {
     /// way the desktop's Trajectory tab is built from the same transcript and
     /// call records: no query is sent, and a turn that is still running keeps
     /// appending to the log as its events are committed. One pane at a time,
-    /// like `/audit` and `/detail`.
+    /// like `/detail`.
     fn trajectory_command(&mut self) {
         if self.session.is_none() {
             self.set_status(Level::Info, "no session open — Ctrl-T creates one");
             return;
         }
         let mut rows = Vec::new();
-        let mut pages = 0usize;
         let started = std::time::Instant::now();
         if let Some(session_id) = self.current_session()
-            && let Ok((page_rows, total_pages)) = self.client.trajectory_page(session_id, 0)
+            && let Ok((page_rows, _)) = self.client.trajectory_page(session_id, 0)
         {
             rows = page_rows;
-            pages = total_pages;
         }
         trace_state(format!(
-            "activity page {}ms rows={} pages={pages}",
+            "activity page {}ms rows={}",
             started.elapsed().as_millis(),
             rows.len()
         ));
         let summary = trajectory_summary(self.session.as_ref());
         self.settings = None;
         self.trajectory = Some(TrajectoryPane {
-            back: 0,
+            // The design opens at the start of the task, not its tail; the
+            // first render clamps this to the top of the body.
+            back: usize::MAX,
+            filter: TrajectoryFilter::All,
+            cache: RefCell::new(None),
+            expanded_tools: RefCell::new(std::collections::HashSet::new()),
+            tool_hits: RefCell::new(std::collections::HashMap::new()),
             at_oldest: std::cell::Cell::new(false),
             rows,
-            page: 0,
-            pages,
             body_len: std::cell::Cell::new(0),
+            view_rows: std::cell::Cell::new(1),
         });
         self.memory = None;
         self.files = None;
         self.diff = None;
         self.tasks = None;
-        self.audit = None;
         self.detail = None;
         self.extensions = None;
         self.review = None;
@@ -5653,7 +6520,6 @@ impl App {
                 self.memory = None;
                 self.files = None;
                 self.diff = None;
-                self.audit = None;
                 self.detail = None;
                 self.extensions = None;
                 self.review = None;
@@ -5690,7 +6556,6 @@ impl App {
                 self.files = None;
                 self.diff = None;
                 self.tasks = None;
-                self.audit = None;
                 self.detail = None;
                 self.extensions = None;
                 self.review = None;
@@ -5712,12 +6577,7 @@ impl App {
         let Some(pane) = self.federation.as_mut() else {
             return;
         };
-        pane.scroll = clamp_scroll(
-            pane.scroll,
-            delta,
-            self.page_rows.get(),
-            self.pane_len.get(),
-        );
+        pane.scroll = clamp_pane(pane.scroll, delta, self.page_rows.get());
     }
 
     /// Read the Host browser's page and open the Browser pane.
@@ -5737,7 +6597,6 @@ impl App {
                 self.files = None;
                 self.diff = None;
                 self.tasks = None;
-                self.audit = None;
                 self.detail = None;
                 self.extensions = None;
                 self.review = None;
@@ -5766,7 +6625,6 @@ impl App {
         self.subagents = None;
         self.files = None;
         self.diff = None;
-        self.audit = None;
         self.extensions = None;
         self.review = None;
         self.memory = None;
@@ -5786,12 +6644,7 @@ impl App {
         let Some(pane) = self.browser.as_mut() else {
             return;
         };
-        pane.scroll = clamp_scroll(
-            pane.scroll,
-            delta,
-            self.page_rows.get(),
-            self.pane_len.get(),
-        );
+        pane.scroll = clamp_pane(pane.scroll, delta, self.page_rows.get());
     }
 
     /// The delegated child runs this view answers for.
@@ -5800,7 +6653,7 @@ impl App {
     /// graph and counts them in the header, from the registry the `subagent`
     /// tool writes inside the turn's own process. A client that attached to the
     /// Host has no registry to read, so this pane is a query rather than a
-    /// count of the transcript the way `/audit` is.
+    /// count of the transcript.
     ///
     /// No argument reads the open session's lineage - the children this
     /// conversation delegated - `all` reads every run the Host holds, and a
@@ -5890,12 +6743,7 @@ impl App {
             return;
         };
         if pane.open.is_some() {
-            pane.scroll = clamp_scroll(
-                pane.scroll,
-                delta,
-                self.page_rows.get(),
-                self.pane_len.get(),
-            );
+            pane.scroll = clamp_pane(pane.scroll, delta, self.page_rows.get());
             return;
         }
         let len = pane.report.runs.len();
@@ -6021,6 +6869,13 @@ impl App {
         let session = self.sessions[number - 1].clone();
         match self.client.trash_session(session.session_id) {
             Ok(_) => {
+                self.refresh_all();
+                if let Err(error) = self.refresh_trash() {
+                    self.client_error(error);
+                }
+                // The answer is written after the refresh: parking the open
+                // chat selects another one, and that load's own note must not
+                // outlive the command the reader just ran.
                 self.set_status(
                     Level::Info,
                     format!(
@@ -6028,10 +6883,6 @@ impl App {
                         session.title
                     ),
                 );
-                self.refresh_all();
-                if let Err(error) = self.refresh_trash() {
-                    self.client_error(error);
-                }
             }
             // A refusal is the Host's, not this client's: a turn in flight is
             // the one reason parking is unsafe, and its words are the answer.
@@ -6102,6 +6953,10 @@ impl App {
         };
         match self.client.restore_session(session.session_id) {
             Ok(_) => {
+                self.refresh_all();
+                if let Err(error) = self.refresh_trash() {
+                    self.client_error(error);
+                }
                 self.set_status(
                     Level::Info,
                     format!(
@@ -6109,10 +6964,6 @@ impl App {
                         session.title
                     ),
                 );
-                self.refresh_all();
-                if let Err(error) = self.refresh_trash() {
-                    self.client_error(error);
-                }
             }
             Err(error) => self.client_error(error),
         }
@@ -6129,14 +6980,14 @@ impl App {
         };
         match self.client.purge_session(session.session_id) {
             Ok(_) => {
-                self.set_status(
-                    Level::Info,
-                    format!("purged '{}' · the transcript is gone", session.title),
-                );
                 self.refresh_all();
                 if let Err(error) = self.refresh_trash() {
                     self.client_error(error);
                 }
+                self.set_status(
+                    Level::Info,
+                    format!("purged '{}' · the transcript is gone", session.title),
+                );
             }
             Err(error) => self.client_error(error),
         }
@@ -6148,12 +6999,7 @@ impl App {
         let Some(pane) = self.tasks.as_mut() else {
             return;
         };
-        pane.scroll = clamp_scroll(
-            pane.scroll,
-            delta,
-            self.page_rows.get(),
-            self.pane_len.get(),
-        );
+        pane.scroll = clamp_pane(pane.scroll, delta, self.page_rows.get());
     }
 
     /// Read the extension host's roster and open the Extensions pane.
@@ -6184,7 +7030,6 @@ impl App {
                 self.files = None;
                 self.diff = None;
                 self.tasks = None;
-                self.audit = None;
                 self.detail = None;
                 self.review = None;
                 self.federation = None;
@@ -6205,12 +7050,7 @@ impl App {
     /// short roster never scrolls away from its first row.
     fn scroll_extensions(&mut self, delta: isize) {
         if let Some(pane) = self.extensions.as_mut() {
-            pane.scroll = clamp_scroll(
-                pane.scroll,
-                delta,
-                self.page_rows.get(),
-                self.pane_len.get(),
-            );
+            pane.scroll = clamp_pane(pane.scroll, delta, self.page_rows.get());
         }
     }
 
@@ -6252,7 +7092,6 @@ impl App {
                 self.files = None;
                 self.diff = None;
                 self.tasks = None;
-                self.audit = None;
                 self.extensions = None;
                 self.detail = None;
                 self.federation = None;
@@ -6294,12 +7133,7 @@ impl App {
             return;
         };
         if pane.report.diff.is_some() {
-            pane.scroll = clamp_scroll(
-                pane.scroll,
-                delta,
-                self.page_rows.get(),
-                self.pane_len.get(),
-            );
+            pane.scroll = clamp_pane(pane.scroll, delta, self.page_rows.get());
             return;
         }
         let len = pane.report.changes.len();
@@ -6397,7 +7231,11 @@ impl App {
     /// skipped when the record is already whole, and a failed fetch leaves the
     /// preview in place - the pane still says what the call was.
     fn fetch_call_detail(&mut self, index: usize) {
-        let Some(session_id) = self.session.as_ref().map(|session| session.session_id) else {
+        let Some((session_id, offset)) = self
+            .session
+            .as_ref()
+            .map(|session| (session.session_id, session.tool_offset as usize))
+        else {
             return;
         };
         let preview = self
@@ -6408,7 +7246,9 @@ impl App {
         if !preview {
             return;
         }
-        match self.client.call_detail(session_id, index) {
+        // The projection's tool list is local to its loaded page; the Host
+        // addresses one call by its position in the stored transcript.
+        match self.client.call_detail(session_id, offset + index) {
             Ok(Some(full)) => {
                 if let Some(session) = self.session.as_mut()
                     && let Some(call) = session.tool_calls.get_mut(index)
@@ -6421,13 +7261,44 @@ impl App {
         }
     }
 
+    /// Expand or collapse one tool call in place on the timeline.
+    ///
+    /// The card grows into its own record - state, input and output - instead
+    /// of replacing the conversation with the Inspector. The Inspector stays
+    /// one command away for the full, scrollable record.
+    fn toggle_call(&mut self, index: usize) -> bool {
+        let Some(offset) = self
+            .session
+            .as_ref()
+            .map(|session| session.tool_offset as usize)
+        else {
+            return false;
+        };
+        let key = offset + index;
+        let expanding = {
+            let mut expanded = self.expanded_calls.borrow_mut();
+            if expanded.contains(&key) {
+                expanded.remove(&key);
+                false
+            } else {
+                expanded.insert(key);
+                true
+            }
+        };
+        if expanding {
+            self.fetch_call_detail(index);
+        }
+        // The card's height changed, so the timeline has to lay out again.
+        *self.transcript_key.borrow_mut() = None;
+        expanding
+    }
+
     fn open_detail(&mut self, index: usize) {
         let total = self
             .session
             .as_ref()
             .map_or(0, |session| session.tool_calls.len());
         self.memory = None;
-        self.audit = None;
         self.tasks = None;
         self.extensions = None;
         self.review = None;
@@ -6481,7 +7352,6 @@ impl App {
                 // One pane at a time: the reader asked for memory, so the call
                 // detail they had open yields rather than hiding the rows.
                 self.detail = None;
-                self.audit = None;
                 self.files = None;
                 self.diff = None;
                 self.tasks = None;
@@ -6505,122 +7375,7 @@ impl App {
     /// own height, so a short report never scrolls away from its first row.
     fn scroll_memory(&mut self, delta: isize) {
         if let Some(pane) = self.memory.as_mut() {
-            pane.scroll = clamp_scroll(
-                pane.scroll,
-                delta,
-                self.page_rows.get(),
-                self.pane_len.get(),
-            );
-        }
-    }
-
-    /// Open or narrow the Audit pane: the terminal's form of the desktop's
-    /// AUDIT page.
-    ///
-    /// Nothing is asked of the Host: the page is derived from the projection
-    /// this client already holds, which is what makes it agree with the
-    /// transcript row for row. A filter is free text, so a reader can ask for
-    /// one tool, one path or one category without a separate syntax.
-    fn audit_command(&mut self, argument: Option<&str>) {
-        let filter = argument
-            .map(str::trim)
-            .filter(|argument| !argument.is_empty());
-        // The page is built on a worker: a big view must not hold the keys.
-        self.audit_load = None;
-        if let Some(session_id) = self.current_session() {
-            let client = self.client.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(client.audit_page(session_id, u64::MAX));
-            });
-            self.audit_load = Some(AuditLoad { rx, prepend: false });
-        }
-        let summary = match self.session.as_ref() {
-            Some(session) => audit_summary(session, filter),
-            None => "no session open · Ctrl-T creates one".to_string(),
-        };
-        self.settings = None;
-        self.audit = Some(AuditPane {
-            filter: filter.map(str::to_string),
-            scroll: 0,
-            at_oldest: std::cell::Cell::new(false),
-            view: None,
-            page: 0,
-            pages: 0,
-            body_len: std::cell::Cell::new(0),
-        });
-        // One pane at a time, like `/memory` and `/detail`.
-        self.memory = None;
-        self.files = None;
-        self.diff = None;
-        self.tasks = None;
-        self.extensions = None;
-        self.detail = None;
-        self.review = None;
-        self.federation = None;
-        self.trajectory = None;
-        self.set_status(Level::Info, summary);
-    }
-
-    /// Leave the Audit pane and keep whatever the composer holds.
-    fn close_audit(&mut self) {
-        self.audit = None;
-        self.set_status(Level::Info, "audit closed");
-    }
-
-    /// Walk the Audit pane's rows; the pane itself clamps the offset to its own
-    /// height, so a short audit never scrolls away from its first row.
-    fn scroll_audit(&mut self, delta: isize) {
-        let page_rows = self.page_rows.get().max(1);
-        // Scrolling up at the first row asks for the page above it on a
-        // worker, so the keys never wait on the Host's build.
-        if delta < 0
-            && self.audit_load.is_none()
-            && self
-                .audit
-                .as_ref()
-                .is_some_and(|pane| pane.scroll == 0 && pane.page > 0)
-        {
-            let previous = self
-                .audit
-                .as_ref()
-                .map_or(0, |pane| pane.page.saturating_sub(1));
-            if let Some(id) = self.current_session() {
-                let client = self.client.clone();
-                let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    let _ = tx.send(client.audit_page(id, previous as u64));
-                });
-                self.audit_load = Some(AuditLoad { rx, prepend: true });
-            }
-            return;
-        }
-        let Some(pane) = self.audit.as_mut() else {
-            return;
-        };
-        let max = pane
-            .body_len
-            .get()
-            .saturating_sub(page_rows.saturating_sub(1));
-        let at_end = pane.scroll >= max;
-        pane.scroll = (pane.scroll as isize + delta).clamp(0, max as isize) as usize;
-        if delta > 0 && at_end && pane.page + 1 < pane.pages {
-            let next = pane.page + 1;
-            let Some(id) = self.current_session() else {
-                return;
-            };
-            match self.client.audit_page(id, next as u64) {
-                Ok(Some(more)) => {
-                    if let Some(pane) = self.audit.as_mut()
-                        && let Some(view) = pane.view.as_mut()
-                    {
-                        view.turns.extend(more.turns);
-                        pane.page = next;
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => self.client_error(error),
-            }
+            pane.scroll = clamp_pane(pane.scroll, delta, self.page_rows.get());
         }
     }
 
@@ -6637,46 +7392,6 @@ impl App {
     fn page_scroll(&mut self, up: bool) {
         let step = page_step(self.page_rows.get());
         self.scroll_transcript(if up { step } else { -step });
-    }
-
-    /// Whether an open pane owns the wheel instead of the transcript.
-    pub(crate) fn pane_owns_wheel(&self) -> bool {
-        self.audit.is_some()
-            || self.trajectory.is_some()
-            || self.tools.is_some()
-            || self.capabilities.is_some()
-            || self.tasks.is_some()
-            || self.subagents.is_some()
-            || self.settings.is_some()
-            || self.files.is_some()
-            || self.diff.is_some()
-            || self.detail.is_some()
-            || self.memory.is_some()
-            || self.federation.is_some()
-            || self.extensions.is_some()
-            || self.review.is_some()
-    }
-
-    /// Whether the transcript itself is what a wheel notch should move.
-    pub(crate) fn transcript_owns_wheel(&self) -> bool {
-        !self.pane_owns_wheel()
-            && !self.menu.open()
-            && self.picker.is_none()
-            && self.shell.is_none()
-    }
-
-    /// Move the transcript by one wheel notch. The event loop coalesces only
-    /// a bounded run of same-direction notches and yields immediately on a
-    /// reversal, so rendering cannot be starved by a continuous wheel stream.
-    /// Apply one wheel notch. Returns true when loading an older page changed
-    /// the transcript, which is a frame boundary: do not start another blocking
-    /// history request from the same input burst.
-    pub(crate) fn scroll_by(&mut self, delta: isize) -> bool {
-        if delta != 0 {
-            self.scroll_transcript(delta)
-        } else {
-            false
-        }
     }
 
     fn scroll_transcript(&mut self, delta: isize) -> bool {
@@ -6784,6 +7499,11 @@ impl App {
                 self.scroll = self.scroll.saturating_add(added_rows);
                 self.focus = None;
                 self.close_detail();
+                if let Some(pane) = self.trajectory.as_mut() {
+                    // The new page begins above the old first event; keep the
+                    // reader at the top and let the cache rebuild.
+                    pane.back = usize::MAX;
+                }
                 self.set_status(
                     Level::Info,
                     format!("loaded {added} older row(s); window begins at {loaded_from}"),
@@ -6913,7 +7633,12 @@ impl App {
     fn queue_command(&mut self, argument: Option<&str>) {
         match argument {
             None => {
-                if self.queue.is_empty() {
+                let steering = self
+                    .pending_steers
+                    .iter()
+                    .filter(|pending| Some(pending.session) == self.current_session())
+                    .count();
+                if self.queue.is_empty() && steering == 0 {
                     self.set_status(Level::Info, "nothing is queued for this turn");
                     return;
                 }
@@ -6930,13 +7655,14 @@ impl App {
                     .map(|(index, line)| format!("{}. {}", index + 1, queue_preview(line)))
                     .collect::<Vec<_>>()
                     .join(" · ");
-                self.set_status(
-                    Level::Info,
-                    format!(
-                        "queued {} line(s) for session {session}: {rows}",
-                        self.queue.len()
-                    ),
+                let mut line = format!(
+                    "queued {} line(s) for session {session}: {rows}",
+                    self.queue.len()
                 );
+                if steering > 0 {
+                    line.push_str(&format!(" · steering {steering} into the running turn"));
+                }
+                self.set_status(Level::Info, line);
             }
             Some("clear") => {
                 let dropped = self.queue.len();
@@ -6946,11 +7672,285 @@ impl App {
                     format!("queue cleared: {dropped} line(s) dropped"),
                 );
             }
+            Some("steer") => self.steer_queued(),
+            Some(argument) if argument.starts_with("steer ") => {
+                match argument
+                    .trim_start_matches("steer ")
+                    .trim()
+                    .parse::<usize>()
+                {
+                    Ok(number) if number > 0 => self.steer_queue_item(number - 1),
+                    _ => self.set_status(
+                        Level::Error,
+                        "usage: /queue steer [number]; /queue lists the rows",
+                    ),
+                }
+            }
             Some(other) => self.set_status(
                 Level::Error,
-                format!("usage: /queue · /queue clear (not '{other}')"),
+                format!("usage: /queue · /queue clear · /queue steer [number] (not '{other}')"),
             ),
         }
+    }
+
+    /// The live execution of the open session, when one is still running.
+    ///
+    /// Steering is addressed by execution identity, not by session: a queued
+    /// line belongs to the turn that was running when the reader typed it.
+    fn live_execution(&self) -> Option<(SessionId, ExecutionId)> {
+        let session = self.session.as_ref()?;
+        let execution = session
+            .executions
+            .iter()
+            .rev()
+            .find(|execution| unfinished(execution.status))?;
+        Some((session.session_id, execution.execution_id))
+    }
+
+    /// Put one typed line into the running turn's next step.
+    ///
+    /// This is the typed form of the desktop queue dock's Steer row: the line
+    /// leaves the queue and is handed to the live execution, which journals it
+    /// as a user row at the step that takes it. With no live turn the command
+    /// refuses rather than pretending a new turn was steered.
+    fn steer_command(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            self.set_status(Level::Error, "usage: /steer <text>");
+            return;
+        }
+        let Some((session_id, execution_id)) = self.live_execution() else {
+            self.set_status(
+                Level::Error,
+                "no running turn to steer; send the line as a normal message instead",
+            );
+            return;
+        };
+        match self
+            .client
+            .steer(session_id, execution_id, text.to_string())
+        {
+            Ok(_) => {
+                self.pending_steers.push(PendingSteer {
+                    session: session_id,
+                    text: text.to_string(),
+                });
+                self.set_status(
+                    Level::Info,
+                    "steering: the running turn takes the message at its next step",
+                );
+            }
+            Err(error) => self.client_error(error),
+        }
+    }
+
+    /// Ctrl-Enter: steer the draft, or the queue when the draft is empty.
+    ///
+    /// With no running turn this is a normal submit, so the chord a reader
+    /// already uses for "send" keeps working when there is nothing to steer
+    /// into.
+    fn steer_input(&mut self) {
+        // The chord is a submit-like gesture, so a half-typed completion card
+        // must not stay over a line that is about to leave.
+        self.menu.close();
+        let text = self.input.trim().to_string();
+        if text.is_empty() {
+            self.steer_queued();
+            return;
+        }
+        if self.live_execution().is_none() {
+            if self.deliver(&text) {
+                self.clear_composer();
+            }
+            return;
+        }
+        let before = self.pending_steers.len();
+        self.steer_command(&text);
+        if self.pending_steers.len() > before {
+            self.clear_composer();
+        }
+    }
+
+    /// Hand every waiting queue line to the running turn, oldest first.
+    ///
+    /// A line the Host refuses goes back to the head of the queue, so a full
+    /// inbox or a turn that ended between the pop and the control never loses
+    /// the reader's text. The queue belongs to one session, so this refuses a
+    /// queue that belongs elsewhere rather than moving another chat's lines.
+    /// Steer one row of the dock, addressed by its queue index.
+    ///
+    /// A refused line goes back at the same position: the reader aimed at
+    /// that row, and a failure must not silently reorder the queue under them.
+    fn steer_queue_item(&mut self, index: usize) {
+        let Some((session_id, execution_id)) = self.live_execution() else {
+            self.set_status(
+                Level::Error,
+                "no running turn to steer; /queue lists what waits",
+            );
+            return;
+        };
+        if self.queue.session() != Some(session_id) {
+            self.set_status(
+                Level::Error,
+                "the queue belongs to another session; open it first",
+            );
+            return;
+        }
+        let Some(text) = self.queue.take(index) else {
+            self.set_status(
+                Level::Error,
+                format!("no queued line {}; /queue lists what waits", index + 1),
+            );
+            return;
+        };
+        match self.client.steer(session_id, execution_id, text.clone()) {
+            Ok(_) => {
+                self.pending_steers.push(PendingSteer {
+                    session: session_id,
+                    text,
+                });
+                self.set_status(
+                    Level::Info,
+                    format!(
+                        "steering queued line {}; the turn takes it at its next step",
+                        index + 1
+                    ),
+                );
+            }
+            Err(error) => {
+                self.queue.insert_at(index, text);
+                self.client_error(error);
+            }
+        }
+    }
+
+    fn steer_queued(&mut self) {
+        let Some((session_id, execution_id)) = self.live_execution() else {
+            self.set_status(
+                Level::Error,
+                "no running turn to steer; /queue lists what waits",
+            );
+            return;
+        };
+        if self.queue.session() != Some(session_id) {
+            self.set_status(
+                Level::Error,
+                "the queue belongs to another session; open it first",
+            );
+            return;
+        }
+        let lines = self.queue.drain();
+        if lines.is_empty() {
+            self.set_status(Level::Info, "nothing is queued to steer");
+            return;
+        }
+        let mut accepted = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        let mut failure = None;
+        for text in lines {
+            match self.client.steer(session_id, execution_id, text.clone()) {
+                Ok(_) => {
+                    self.pending_steers.push(PendingSteer {
+                        session: session_id,
+                        text,
+                    });
+                    accepted += 1;
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    failed.push(text);
+                }
+            }
+        }
+        // Put the refused lines back in their original order. Requeue inserts
+        // at the head, so walking backwards restores the order the reader
+        // typed them in.
+        for text in failed.into_iter().rev() {
+            self.queue.requeue(text);
+        }
+        match failure {
+            Some(error) => {
+                self.client_error(error);
+                if accepted > 0 {
+                    self.set_status(
+                        Level::Info,
+                        format!(
+                            "steered {accepted} line(s); {} returned to the queue",
+                            self.queue.len()
+                        ),
+                    );
+                }
+            }
+            None => self.set_status(
+                Level::Info,
+                format!("steered {accepted} line(s) into the running turn"),
+            ),
+        }
+    }
+
+    /// Drop one pending steer the Host says the turn took.
+    fn note_steer_taken(&mut self, session_id: SessionId, text: &str) {
+        if let Some(index) = self
+            .pending_steers
+            .iter()
+            .position(|pending| pending.session == session_id && pending.text == text)
+        {
+            self.pending_steers.remove(index);
+            self.set_status(Level::Info, "the running turn took the steered message");
+        }
+    }
+
+    /// Put one pending steer back in the queue when the turn hands it back.
+    fn note_steer_withdrawn(&mut self, session_id: SessionId, text: &str) {
+        if let Some(index) = self
+            .pending_steers
+            .iter()
+            .position(|pending| pending.session == session_id && pending.text == text)
+        {
+            self.pending_steers.remove(index);
+            if self.current_session() == Some(session_id) {
+                self.queue.requeue(text.to_string());
+            }
+            self.set_status(
+                Level::Info,
+                "the turn ended before taking the steered message; it is back in the queue",
+            );
+        }
+    }
+
+    /// Return every pending steer to the queue when its turn is gone.
+    ///
+    /// The normal path is the Host's SteerWithdrawn event; this is the safety
+    /// net for a disconnected or older Host that never sent it, so a line is
+    /// never stranded in the dock.
+    fn restore_pending_steers(&mut self) {
+        if self.live_execution().is_some() {
+            return;
+        }
+        let Some(session_id) = self.current_session() else {
+            return;
+        };
+        let restored: Vec<String> = self
+            .pending_steers
+            .iter()
+            .filter(|pending| pending.session == session_id)
+            .map(|pending| pending.text.clone())
+            .collect();
+        if restored.is_empty() {
+            return;
+        }
+        self.pending_steers
+            .retain(|pending| pending.session != session_id);
+        for text in restored.into_iter().rev() {
+            self.queue.requeue(text);
+        }
+        self.set_status(
+            Level::Info,
+            format!(
+                "{} steered message(s) returned to the queue",
+                self.queue.len()
+            ),
+        );
     }
 
     /// List the workspace's sessions, or open one by number or by a filter.
@@ -7019,12 +8019,8 @@ impl App {
                 );
                 return;
             }
+            let title = self.sessions[number - 1].title.clone();
             self.select(number - 1);
-            let title = self
-                .session
-                .as_ref()
-                .map(|session| session.title.clone())
-                .unwrap_or_default();
             self.set_status(Level::Info, format!("opened session {number}: {title}"));
             return;
         }
@@ -7098,6 +8094,14 @@ impl App {
         };
         match answer {
             Ok(_) => {
+                self.refresh_all();
+                // The archived list the reader may be holding has a new
+                // membership, so it is re-read instead of edited here.
+                if matches!(verb, "archive" | "unarchive")
+                    && let Err(error) = self.refresh_archived()
+                {
+                    self.client_error(error);
+                }
                 self.set_status(
                     Level::Info,
                     match verb {
@@ -7110,14 +8114,6 @@ impl App {
                         _ => format!("unarchived session {number}: {}", target.title),
                     },
                 );
-                self.refresh_all();
-                // The archived list the reader may be holding has a new
-                // membership, so it is re-read instead of edited here.
-                if matches!(verb, "archive" | "unarchive")
-                    && let Err(error) = self.refresh_archived()
-                {
-                    self.client_error(error);
-                }
             }
             // A refusal is the Host's: a turn in flight is the one reason
             // archiving is unsafe, and its words are the answer.
@@ -7468,53 +8464,6 @@ impl App {
         );
     }
 
-    /// Send one patch and report the Host's verdict.
-    ///
-    /// The projection is re-read either way: a rejected command changes
-    /// Adopt the audit page when its worker answers.
-    fn poll_audit_load(&mut self) {
-        let Some(load) = self.audit_load.take() else {
-            return;
-        };
-        match load.rx.try_recv() {
-            Ok(Ok(Some(view))) => {
-                let pages = view
-                    .totals
-                    .turns
-                    .div_ceil(crate::runtime::contract::AUDIT_PAGE);
-                if let Some(pane) = self.audit.as_mut() {
-                    match pane.view.as_mut() {
-                        Some(held) if load.prepend => {
-                            // Keep the reader on the row they were reading: the
-                            // rows above it grow by exactly the new body length.
-                            let before = pane.body_len.get();
-                            let width = self.page_width.get();
-                            let mut turns = view.turns;
-                            turns.extend(std::mem::take(&mut held.turns));
-                            held.turns = turns;
-                            pane.page = pane.page.saturating_sub(1);
-                            if width > 0 {
-                                let after =
-                                    audit_view_body(held, pane.filter.as_deref(), width).len();
-                                pane.scroll =
-                                    pane.scroll.saturating_add(after.saturating_sub(before));
-                            }
-                        }
-                        _ => {
-                            pane.view = Some(view);
-                            pane.pages = pages;
-                            pane.page = pages.saturating_sub(1);
-                        }
-                    }
-                }
-            }
-            Ok(Ok(None)) => {}
-            Ok(Err(error)) => self.client_error(error),
-            Err(std::sync::mpsc::TryRecvError::Empty) => self.audit_load = Some(load),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
-        }
-    }
-
     /// Re-read the open session now, ignoring the version gate.
     fn force_refresh_session(&mut self) {
         let Some(session_id) = self.current_session() else {
@@ -7614,25 +8563,82 @@ impl App {
         );
     }
 
-    /// A title is free text the reader typed, like `/rename`'s; no title names
-    /// the session after the clock, which is what `Ctrl-T` and bare `/new` do.
+    /// Put the reader in a chat, creating one only when the workspace has none.
+    ///
+    /// The newest row is the chat the sidebar draws first, so a terminal that
+    /// holds chats but has none open lands on the row the reader would have
+    /// clicked instead of starting another conversation. Creating a chat while
+    /// one already existed is what gave a start its own row the moment the first
+    /// line beat the projection; a mint here is reserved for a workspace with
+    /// nothing to open. `false` only when the Host would not give the client a
+    /// chat at all, which the caller reports by leaving the prompt where it is.
+    fn open_or_create_session(&mut self) -> bool {
+        if self.current_session().is_some() {
+            return true;
+        }
+        if !self.sessions.is_empty() {
+            // The newest row, not whichever one the list happens to start
+            // with: it is the chat the restore would have opened, and the one
+            // the reader last worked in.
+            let newest = self
+                .sessions
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, session)| session.updated_at)
+                .map(|(index, _)| index)
+                .unwrap_or(0);
+            self.select(newest);
+            if self.current_session().is_some() {
+                return true;
+            }
+        }
+        self.create_session(None)
+    }
+
+    /// A title is free text the reader typed, like `/rename`'s; no title means
+    /// the untitled-chat label, which is what `Ctrl-T` and bare `/new` take.
     /// Either way the row is what the Host created: the client refreshes and
     /// opens the session it was handed rather than inventing one locally.
-    fn create_session(&mut self, title: Option<String>) {
+    ///
+    /// Returns whether a chat is open afterwards. An unadopted create used to
+    /// return silently, and the next line the reader typed minted another chat
+    /// because `current_session` still answered `None` - so one conversation
+    /// that failed to open a turn left a row per attempt. A list that has not
+    /// caught up with the command is read once more before that is believed,
+    /// and a create this client still cannot list is said out loud instead.
+    fn create_session(&mut self, title: Option<String>) -> bool {
         let title = session_title(title.as_deref());
         match self.client.create_session(title) {
             Ok(session_id) => {
                 self.refresh_all();
-                if let Some(index) = self
+                let mut index = self
                     .sessions
                     .iter()
-                    .position(|session| session.session_id == session_id)
-                {
-                    self.select(index);
+                    .position(|session| session.session_id == session_id);
+                if index.is_none() {
+                    // The list a create is answered from is a projection of
+                    // committed events, so it can lag the command by a read.
+                    self.refresh_all();
+                    index = self
+                        .sessions
+                        .iter()
+                        .position(|session| session.session_id == session_id);
                 }
+                let Some(index) = index else {
+                    self.set_status(
+                        Level::Error,
+                        "the Host created a session this client cannot list yet; /reconnect",
+                    );
+                    return false;
+                };
+                self.select(index);
                 self.set_status(Level::Info, "session created");
+                true
             }
-            Err(error) => self.client_error(error),
+            Err(error) => {
+                self.client_error(error);
+                false
+            }
         }
     }
 
@@ -7682,8 +8688,10 @@ impl App {
         }
     }
 
-    /// `/cancel` opens a contextual confirmation; `/cancel confirm` commits the
-    /// Host cancellation. Ctrl-C is not bound to cancellation.
+    /// `/cancel` opens a contextual confirmation and `/cancel confirm` commits
+    /// the Host cancellation. The cancel chord - Ctrl-C by default, rebindable
+    /// with `/tui keymap cancel` - runs the same two steps, so a stray press can
+    /// never stop a turn silently.
     fn cancel_command(&mut self, argument: Option<&str>) {
         let Some(session) = self.session.as_ref() else {
             self.set_status(Level::Info, "no session open · Ctrl-T creates one");
@@ -7820,7 +8828,7 @@ impl App {
             self.set_status(Level::Info, "no pending approval in this session");
             return;
         };
-        // The note is the operator's reason, and the Host audits it beside the
+        // The note is the operator's reason, and the Host records it beside the
         // verdict: a reader who typed one is told it went, not just that the
         // action stopped.
         let sent = note
@@ -7850,13 +8858,45 @@ impl App {
     /// The projection is the only authority: a streamed delta can arrive after
     /// the commit that ended the turn, so a client that trusted the stream
     /// would queue behind a turn that no longer exists.
+    /// Drop the optimistic send record once the projection carries the
+    /// execution it names. A terminal execution counts too: the turn is over,
+    /// and the queue may drain.
+    fn settle_pending_send(&mut self, session: &SessionProjection) {
+        if self
+            .pending_sends
+            .get(&session.session_id)
+            .is_some_and(|execution| {
+                session
+                    .executions
+                    .iter()
+                    .any(|row| row.execution_id == *execution)
+            })
+        {
+            self.pending_sends.remove(&session.session_id);
+        }
+    }
+
+    /// Record the execution a successful send names, so a quick next line
+    /// queues even before the projection carries it.
+    fn remember_sent(&mut self, session_id: SessionId, outcome: &CommandOutcome) {
+        if let CommandOutcome::Accepted { operation_id, .. } = outcome
+            && let Ok(execution_id) = operation_id.as_str().parse::<ExecutionId>()
+        {
+            self.pending_sends.insert(session_id, execution_id);
+        }
+    }
+
     fn busy(&self) -> bool {
-        self.session.as_ref().is_some_and(|session| {
+        if self.session.as_ref().is_some_and(|session| {
             session
                 .executions
                 .iter()
                 .any(|execution| unfinished(execution.status))
-        })
+        }) {
+            return true;
+        }
+        self.current_session()
+            .is_some_and(|session| self.pending_sends.contains_key(&session))
     }
 
     /// Send the head of the queue once its session is idle again.
@@ -7885,7 +8925,8 @@ impl App {
             .send_message_with_id(session_id, text.clone(), command_id);
         self.flushing = false;
         match sent {
-            Ok(_) => {
+            Ok(outcome) => {
+                self.remember_sent(session_id, &outcome);
                 let status = match self.queue.len() {
                     0 => "queued turn sent".to_string(),
                     waiting => format!("queued turn sent; {waiting} still waiting"),
@@ -7971,7 +9012,10 @@ impl App {
             known,
             std::time::Duration::from_secs(10),
         ) {
-            Ok(Some(session)) => self.session = Some(session),
+            Ok(Some(session)) => {
+                self.settle_pending_send(&session);
+                self.session = Some(session);
+            }
             // Unchanged since the held version: keep the rows on screen.
             Ok(None) => {}
             Err(error) => self.client_error(error),
@@ -8005,7 +9049,7 @@ impl App {
         self.session = None;
         self.live = None;
         trace_state(format!("load start id={session_id:?}"));
-        self.set_status(Level::Info, "loading this session's history");
+        self.set_status(Level::Info, LOADING_HISTORY);
     }
 
     /// Adopt a loaded session when its worker answers.
@@ -8022,6 +9066,9 @@ impl App {
                 }
                 match result {
                     Ok(session) => {
+                        if let Some(loaded) = &session {
+                            self.settle_pending_send(loaded);
+                        }
                         self.session = session;
                         trace_state(format!(
                             "load landed id={session_id:?} msgs={:?}",
@@ -8029,7 +9076,14 @@ impl App {
                         ));
                         // The loading note was this load's own; the transcript
                         // on screen is the answer, so the note goes with it.
-                        self.status = None;
+                        // A command that answered while the worker ran owns
+                        // the row now, so only the note itself is cleared.
+                        if matches!(
+                            self.status.as_ref(),
+                            Some((Level::Info, message)) if message == LOADING_HISTORY
+                        ) {
+                            self.status = None;
+                        }
                         self.after_session_refresh();
                         self.sync_draft_session();
                         // The reads skipped while the load held the Host are
@@ -8129,6 +9183,20 @@ impl App {
         self.status = Some((level, message.into()));
     }
 
+    /// Drop an informational notice as soon as the reader acts again.
+    ///
+    /// The status row is a dialog with one dismiss gesture: typing the next
+    /// line, submitting it, or pressing Escape. A failure stays until another
+    /// line replaces it, because the reader has to see what went wrong.
+    fn clear_info_status(&mut self) {
+        if matches!(
+            self.status.as_ref().map(|(level, _)| *level),
+            Some(Level::Info)
+        ) {
+            self.status = None;
+        }
+    }
+
     fn client_error(&mut self, error: ClientError) {
         // A dropped connection closes the socket, not the frame: what is on
         // screen is the last thing the Host said, and a reader who lost the
@@ -8143,7 +9211,7 @@ impl App {
 
     fn keymap_text(&self) -> String {
         format!(
-            "keys: {} · Alt+C/J/A/T/P/L/U panes (or Ctrl-O then the letter) · Alt+I inspector · Alt+F files · Alt+S settings · Ctrl-O V sidebar · Tab completion · Esc back · PgUp/PgDn page · ^L refresh · / commands · @ files",
+            "keys: {} · Ctrl-Enter steer · Alt+C/J/A/T/P/L/U panes (or Ctrl-O then the letter) · Alt+I inspector · Alt+F files · Alt+S settings · Ctrl-O V sidebar · Tab completion · Esc back · PgUp/PgDn page · ^L refresh · / commands · @ files",
             self.preferences.keymap.text()
         )
     }
@@ -8196,6 +9264,155 @@ impl App {
     }
 }
 
+/// A turn that ended without a reply says so instead of leaving a blank
+/// assistant header the reader has to interpret.
+fn interrupted_note(
+    session: &SessionProjection,
+    message: &MessageView,
+    width: usize,
+) -> Option<String> {
+    let execution = message.execution_id.and_then(|id| {
+        session
+            .executions
+            .iter()
+            .find(|execution| execution.execution_id == id)
+    })?;
+    if !matches!(
+        execution.status,
+        ExecutionStatus::Failed | ExecutionStatus::NeedsIntervention
+    ) {
+        return None;
+    }
+    let what = execution
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|detail| !detail.is_empty())
+        .unwrap_or("turn interrupted before a reply");
+    Some(format!("  ✗ {}", truncate(what, width.saturating_sub(4))))
+}
+
+/// The message a call belongs to.
+///
+/// A call carries the execution that made it; using that first keeps an old
+/// call from surfacing under a new turn when the two clocks disagree (or when
+/// the new turn has only its empty assistant header). Time is the fallback
+/// for records written before executions were tagged, and a legacy call is
+/// never attached to a tagged turn that began after its own.
+fn tool_anchor(session: &SessionProjection, call: &ToolCallView) -> usize {
+    let user_before = |index: usize| {
+        session.messages[..index]
+            .iter()
+            .rposition(|message| message.role == MessageRole::User)
+    };
+    if let Some(parent) = &call.message_id {
+        // The stored parent is exact even when every message clock is the
+        // session's creation time - which is the case for older records. A
+        // parent outside the loaded page must not fall through to a clock
+        // comparison, or it would join the newest assistant again.
+        if let Some(index) = session
+            .messages
+            .iter()
+            .position(|message| &message.message_id == parent)
+        {
+            let answer = session.messages[index].role == MessageRole::Assistant
+                && !session.messages[index].text.trim().is_empty();
+            if answer && let Some(user) = user_before(index) {
+                return user;
+            }
+            return index;
+        }
+        return session
+            .messages
+            .iter()
+            .rposition(|message| message.role == MessageRole::User && message.at <= call.started_at)
+            .unwrap_or(0);
+    }
+    if let Some(execution) = call.execution_id {
+        let same = |message: &&MessageView| message.execution_id == Some(execution);
+        let before = session
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| message.role == MessageRole::Assistant)
+            .filter(|(_, message)| same(message) && message.at <= call.started_at)
+            .map(|(index, _)| index)
+            .next_back();
+        if let Some(index) = before {
+            let answer = !session.messages[index].text.trim().is_empty();
+            if answer && let Some(user) = user_before(index) {
+                return user;
+            }
+            return index;
+        }
+        // The execution is known but its assistant message is not in the
+        // loaded page yet. The call still follows the user turn that asked
+        // for it, rather than jumping above that turn.
+        if let Some(user) = session
+            .messages
+            .iter()
+            .rposition(|message| message.role == MessageRole::User && message.at <= call.started_at)
+        {
+            return user;
+        }
+        return session
+            .messages
+            .iter()
+            .position(|message| {
+                message.role == MessageRole::Assistant && message.execution_id == Some(execution)
+            })
+            .or_else(|| {
+                session
+                    .messages
+                    .iter()
+                    .position(|message| message.execution_id == Some(execution))
+            })
+            .unwrap_or(0);
+    }
+    let anchor = session
+        .messages
+        .iter()
+        .rposition(|message| {
+            message.role == MessageRole::Assistant && message.at <= call.started_at
+        })
+        .or_else(|| {
+            session
+                .messages
+                .iter()
+                .rposition(|message| message.at <= call.started_at)
+        })
+        .unwrap_or(0);
+    // A user turn newer than the last assistant opens the turn the call
+    // belongs to; a call in flight must not be painted above it.
+    if let Some(user) = session
+        .messages
+        .iter()
+        .rposition(|message| message.role == MessageRole::User && message.at <= call.started_at)
+        && user > anchor
+    {
+        return user;
+    }
+    if session
+        .messages
+        .get(anchor)
+        .is_some_and(|message| message.execution_id.is_some())
+    {
+        // An untagged call is older than the tagged turns around it; the last
+        // untagged assistant before this turn is the closest owner it has.
+        return session
+            .messages
+            .iter()
+            .enumerate()
+            .take(anchor)
+            .filter(|(_, message)| message.role == MessageRole::Assistant)
+            .filter(|(_, message)| message.execution_id.is_none())
+            .map(|(index, _)| index)
+            .next_back()
+            .unwrap_or(0);
+    }
+    anchor
+}
+
 /// One row of the transcript timeline.
 #[derive(Clone, Copy)]
 enum Entry<'a> {
@@ -8206,15 +9423,6 @@ enum Entry<'a> {
 /// One ordered row: its message anchor, message-before-call rank, time, and
 /// the row itself with the call it draws.
 type RowEntry<'a> = (usize, u8, DateTime<Utc>, Entry<'a>, Option<usize>);
-
-impl Entry<'_> {
-    fn at(&self) -> DateTime<Utc> {
-        match self {
-            Self::Message(message) => message.at,
-            Self::Tool(call) => call.started_at,
-        }
-    }
-}
 
 /// One client-side command typed into the prompt.
 ///
@@ -8286,6 +9494,8 @@ enum SlashCommand {
     Skills(Option<String>),
     /// The lines waiting for the running turn; `clear` drops them.
     Queue(Option<String>),
+    /// Put one line into a running turn's next step instead of behind it.
+    Steer(String),
     /// The session's feedback note; no argument reads it, `clear` drops it.
     Feedback(Option<String>),
     /// Settle the pending approval in favour of the action.
@@ -8296,7 +9506,7 @@ enum SlashCommand {
     Approve,
     /// Refuse the pending approval, with the reader's reason when they gave one.
     ///
-    /// The desktop dialog's deny box writes a note the Host audits beside the
+    /// The desktop dialog's deny box writes a note the Host records beside the
     /// verdict. A terminal has no box to open, so the rest of the line is that
     /// note: `/deny the target is production` refuses and says why.
     Deny(Option<String>),
@@ -8309,8 +9519,6 @@ enum SlashCommand {
     Mcp(Option<String>),
     /// The workspace's durable memories; text runs the hybrid recall.
     Memory(Option<String>),
-    /// The session's audited tool calls; text filters the list.
-    Audit(Option<String>),
     /// Reveal the rows of this conversation that contain the text.
     ///
     /// A long conversation is a document a terminal can only walk a screen at
@@ -8367,8 +9575,6 @@ enum SlashCommand {
     Restore(Option<String>),
     /// Drop one bin row for good, addressed by the number `/trash` printed.
     Purge(Option<String>),
-    /// The client's own shell, in place of the transcript.
-    Terminal,
     /// The model's unanswered `ask_user` question, brought back after Escape
     /// put it aside.
     Questions,
@@ -8423,11 +9629,9 @@ impl SlashCommand {
                 | Self::Trajectory
                 | Self::Review(_)
                 | Self::Memory(_)
-                | Self::Audit(_)
                 | Self::Tools(_)
                 | Self::Capabilities
                 | Self::Detail(_)
-                | Self::Terminal
         )
     }
 
@@ -8581,12 +9785,6 @@ impl SlashCommand {
                 "" => Some(Self::Usage("usage: /find <text>")),
                 text => Some(Self::Find(text.to_string())),
             },
-            // A filter is free text for the same reason: it may carry a path
-            // with spaces, and an empty one lists every audited call.
-            "/audit" => match rest {
-                "" => Some(Self::Audit(None)),
-                filter => Some(Self::Audit(Some(filter.to_string()))),
-            },
             // A path is free text, like `/export`'s, and it is resolved by the
             // Host: an empty one opens the workspace root the Host serves.
             "/files" => match rest {
@@ -8637,10 +9835,6 @@ impl SlashCommand {
                 None => Some(Self::Trajectory),
                 _ => Some(Self::Usage("usage: /trajectory")),
             },
-            "/activity" => match words.next() {
-                None => Some(Self::Trajectory),
-                _ => Some(Self::Usage("usage: /activity")),
-            },
             // The roster is the whole workspace's, so it takes no argument: the
             // servers carry what they carry, and the mode is the open
             // session's.
@@ -8667,7 +9861,7 @@ impl SlashCommand {
                 "" => None,
                 filter => Some(filter.to_string()),
             })),
-            // A filter is free text, like `/audit`'s: it searches the ids and
+            // A filter is free text: it searches the ids and
             // the display names the extension host reports.
             "/extensions" => match rest {
                 "" => Some(Self::Extensions(None)),
@@ -8717,10 +9911,19 @@ impl SlashCommand {
             "/queue" => match rest {
                 "" => Some(Self::Queue(None)),
                 "clear" => Some(Self::Queue(Some("clear".to_string()))),
-                _ => Some(Self::Usage("usage: /queue · /queue clear")),
+                "steer" => Some(Self::Queue(Some("steer".to_string()))),
+                rest if rest.starts_with("steer ") => Some(Self::Queue(Some(rest.to_string()))),
+                _ => Some(Self::Usage(
+                    "usage: /queue · /queue clear · /queue steer [number]",
+                )),
+            },
+            "/steer" => match rest {
+                "" => Some(Self::Usage("usage: /steer <text>")),
+                text => Some(Self::Steer(text.to_string())),
             },
             // A title is free text, like `/rename`'s: the rest of the line
-            // names the new session, and an empty one names it after the clock.
+            // names the new session, and an empty one leaves it untitled so the
+            // Host names it from the first prompt.
             "/new" => match rest {
                 "" => Some(Self::New(None)),
                 title => Some(Self::New(Some(title.to_string()))),
@@ -8756,10 +9959,6 @@ impl SlashCommand {
             },
             // The pane is the client's own shell, so it takes no argument: the
             // program is whatever the reader's login shell is.
-            "/terminal" => match words.next() {
-                None => Some(Self::Terminal),
-                _ => Some(Self::Usage("usage: /terminal")),
-            },
             // A section is a name, and an empty argument lists the whole rail:
             // the pane redraws itself from the Host either way, because the
             // settings a turn uses move when the desktop edits them.
@@ -8884,6 +10083,17 @@ impl PromptHistory {
     }
 }
 
+/// One line handed to the running turn, not yet taken or handed back.
+///
+/// The session is kept so a switch does not show one chat's steer in another
+/// chat's dock; the text is what the Host's SteerTaken/SteerWithdrawn events
+/// name.
+#[derive(Debug, Clone)]
+struct PendingSteer {
+    session: SessionId,
+    text: String,
+}
+
 /// The lines typed while a turn was running, waiting their turn.
 ///
 /// The desktop holds them in its queue dock and drains one per finished turn;
@@ -8939,6 +10149,26 @@ impl DraftQueue {
         self.session = None;
     }
 
+    /// Take every line, oldest first, keeping the session so a refused steer
+    /// can put one back without losing which chat it waits for.
+    fn drain(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.lines)
+    }
+
+    /// Take one line by its queue index, keeping the session for a requeue.
+    fn take(&mut self, index: usize) -> Option<String> {
+        if index >= self.lines.len() {
+            return None;
+        }
+        Some(self.lines.remove(index))
+    }
+
+    /// Put a refused line back at the position the reader aimed at.
+    fn insert_at(&mut self, index: usize, text: String) {
+        let at = index.min(self.lines.len());
+        self.lines.insert(at, text);
+    }
+
     /// Take the oldest line. An emptied queue forgets its session, so the next
     /// push may belong to whichever session the reader opens.
     fn pop(&mut self) -> Option<String> {
@@ -8957,6 +10187,16 @@ impl DraftQueue {
     fn requeue(&mut self, text: String) {
         self.lines.insert(0, text);
     }
+}
+
+/// Whether a submitted line waits for the running turn instead of sending.
+///
+/// The pending execution record is what makes a quick second Enter queue even
+/// when the Host status still says idle; the Host's own active count covers a
+/// projection that has not caught up; the projection covers a stale Host
+/// status. Only a definitively idle projection plus an idle Host sends at once.
+fn queue_before_sending(busy: bool, host_idle: bool, host_busy: bool, awaiting: bool) -> bool {
+    awaiting || host_busy || (busy && !host_idle)
 }
 
 /// Whether an execution still holds its session, the one predicate both
@@ -9123,7 +10363,7 @@ fn composer(input: &str, cursor: usize, width: usize) -> (Vec<String>, (usize, u
         .iter()
         .enumerate()
         .map(|(offset, text)| {
-            let prefix = if top + offset == 0 { "› " } else { "  " };
+            let prefix = if top + offset == 0 { "> " } else { "  " };
             truncate(&format!("{prefix}{text}"), width)
         })
         .collect();
@@ -9133,9 +10373,10 @@ fn composer(input: &str, cursor: usize, width: usize) -> (Vec<String>, (usize, u
 /// The composer's row when nothing has been typed: the marker it always
 /// carries, then the box's own invitation in the muted ink a placeholder takes,
 /// so it cannot be mistaken for a line the reader wrote.
+#[cfg(test)]
 fn composer_hint(width: usize) -> Vec<(String, Tone)> {
     vec![
-        ("› ".to_string(), Tone::Accent),
+        ("> ".to_string(), Tone::Accent),
         (
             truncate(COMPOSER_HINT, width.saturating_sub(2)),
             Tone::Muted,
@@ -9151,7 +10392,6 @@ fn composer_hint(width: usize) -> Vec<(String, Tone)> {
 fn plan_steps(plan: &[PlanItemView]) -> Vec<board::Step> {
     plan.iter()
         .map(|item| board::Step {
-            text: item.text.clone(),
             state: match item.status {
                 PlanItemStatus::Pending => board::StepState::Pending,
                 PlanItemStatus::InProgress => board::StepState::Active,
@@ -9497,12 +10737,22 @@ fn queue_preview(text: &str) -> String {
 /// numbered so `/queue` and `/queue clear` can name them, and past
 /// [`MAX_QUEUE_ROWS`] the rest fold into one counted row so the dock can never
 /// take the transcript's rows.
-fn queue_block(queue: &DraftQueue, width: usize) -> Vec<String> {
-    if queue.is_empty() {
-        return Vec::new();
+fn queue_block(
+    queue: &DraftQueue,
+    steering: &[PendingSteer],
+    session: Option<SessionId>,
+    width: usize,
+) -> (Vec<String>, QueueSlots) {
+    let steering: Vec<&PendingSteer> = steering
+        .iter()
+        .filter(|pending| Some(pending.session) == session)
+        .collect();
+    if queue.is_empty() && steering.is_empty() {
+        return (Vec::new(), Vec::new());
     }
     let total = queue.len();
-    let mut lines = Vec::with_capacity(MAX_QUEUE_ROWS + 2);
+    let mut lines = Vec::with_capacity(MAX_QUEUE_ROWS + 4);
+    let mut slots = Vec::new();
     if total > 1 {
         lines.push(truncate(
             &format!("queued {total} · sends when the turn ends"),
@@ -9510,34 +10760,87 @@ fn queue_block(queue: &DraftQueue, width: usize) -> Vec<String> {
         ));
     }
     let shown = total.min(MAX_QUEUE_ROWS);
-    lines.extend(
-        queue
-            .lines()
-            .iter()
-            .take(shown)
-            .enumerate()
-            .map(|(index, line)| {
-                truncate(&format!("  {}. {}", index + 1, queue_preview(line)), width)
-            }),
-    );
+    for (index, line) in queue.lines().iter().take(shown).enumerate() {
+        let row = lines.len();
+        let (text, button) = queue_row(index, line, width);
+        if let Some((start, end)) = button {
+            slots.push((row, start, end, index));
+        }
+        lines.push(text);
+    }
     if total > shown {
         lines.push(truncate(&format!("  … {} more", total - shown), width));
     }
-    lines
+    if !steering.is_empty() {
+        let count = steering.len();
+        lines.push(truncate(
+            &if count == 1 {
+                "steering · the running turn takes it at its next step".to_string()
+            } else {
+                format!("steering {count} · the running turn takes them at its next step")
+            },
+            width,
+        ));
+        for pending in steering.iter().take(MAX_QUEUE_ROWS) {
+            lines.push(truncate(
+                &format!("  ~ {}", queue_preview(&pending.text)),
+                width,
+            ));
+        }
+        if count > MAX_QUEUE_ROWS {
+            lines.push(truncate(
+                &format!("  … {} more steering", count - MAX_QUEUE_ROWS),
+                width,
+            ));
+        }
+    }
+    (lines, slots)
+}
+
+/// One queued line with its per-row steer button: an arrow, no word.
+///
+/// The button is right-aligned so the prompt text never moves it: a reader
+/// aiming at the same column in every row finds the same target. A frame too
+/// narrow for both drops the button rather than truncating the prompt into it.
+fn queue_row(index: usize, line: &str, width: usize) -> (String, Option<(usize, usize)>) {
+    // The leading cell is hit area, not label: the row says what it is, so the
+    // button only has to be findable and clickable - one printed glyph, two
+    // cells to aim at, ending flush with the row.
+    const BUTTON: &str = " ↑";
+    let button = cells(BUTTON);
+    let label = format!("  {}. {}", index + 1, queue_preview(line));
+    let room = width.saturating_sub(button + 1);
+    if room < 8 {
+        return (truncate(&label, width), None);
+    }
+    let label = truncate(&label, room);
+    let pad = width.saturating_sub(cells(&label) + button);
+    (
+        format!("{label}{}{BUTTON}", " ".repeat(pad)),
+        Some((width - button, width)),
+    )
 }
 
 /// The title a new session carries: the reader's own words, trimmed, or the
-/// clock when nothing was typed.
+/// untitled-chat label when nothing was typed.
 ///
 /// The Host refuses an empty title, so whitespace is no title here rather than
 /// a command the Host would reject; a title's own inner spaces stay where the
 /// reader put them, the same as `/rename`'s.
+///
+/// No clock name. A chat titled after the minute it was opened is one the
+/// reader cannot recognise, and every launch that opened one left another such
+/// row in the list: the labels `Session 10:35` piling up beside real chats were
+/// all this sentence. The fallback is the window's own placeholder, which the
+/// Host already replaces with the first prompt
+/// (`Session::title_is_placeholder`), so a chat still gains the reader's own
+/// name as soon as a turn runs.
 fn session_title(title: Option<&str>) -> String {
     title
         .map(str::trim)
         .filter(|title| !title.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("Session {}", chrono::Local::now().format("%H:%M")))
+        .unwrap_or_else(|| crate::i18n::tr(crate::i18n::Lang::En, "row.newChat"))
 }
 
 /// One skill row: the `/` gesture that invokes it, marked when its manifest
@@ -9573,6 +10876,24 @@ fn skill_detail(skill: &SkillView) -> String {
 /// The desktop's skill field ranks by name and description; the terminal has
 /// one status row instead of a list, so a case-insensitive substring of either
 /// half is what it can honour - and it stays predictable enough to type.
+/// The most skill names one status line carries before it says how many more
+/// there are. The `/` completion list is the place a reader searches the whole
+/// catalogue; a listing that joins every name into one status line costs more
+/// rows than a terminal can spare and is cut before its end anyway.
+const SKILLS_PREVIEW: usize = 12;
+
+/// The bare `/skills` answer: how many the workspace has, the first names, and
+/// where the rest can be found.
+fn skills_preview(skills: &[SkillView]) -> String {
+    let shown: Vec<String> = skills.iter().take(SKILLS_PREVIEW).map(skill_row).collect();
+    let more = skills.len().saturating_sub(shown.len());
+    let mut line = format!("{} skill(s): {}", skills.len(), shown.join(" · "));
+    if more > 0 {
+        line.push_str(&format!(" · … and {more} more; /skills <text> searches"));
+    }
+    line
+}
+
 fn skill_matches(skill: &SkillView, filter: &str) -> bool {
     let filter = filter.to_lowercase();
     skill.name.to_lowercase().contains(&filter)
@@ -9602,12 +10923,22 @@ fn invoked_skill<'a>(text: &str, skills: &'a [SkillView]) -> Option<&'a SkillVie
 /// is exactly what that reader needs.
 fn unknown_line(head: &str) -> String {
     match crate::skill_invocation::leading_skill_name(head) {
-        Some(name) => {
+        // A name this client deliberately retired is a command typo, not a
+        // misspelt skill, so it goes to the command sheet rather than the
+        // skill list.
+        Some(name) if !RETIRED_COMMANDS.contains(&name.as_str()) => {
             format!("no skill '{name}' is registered — /skills lists them, /help the commands")
         }
-        None => format!("unknown command '{head}' — {COMMANDS}"),
+        _ => format!("unknown command '{head}' — /help lists the commands"),
     }
 }
+
+/// Slash names this client deliberately retired.
+///
+/// They are still shaped like a skill gesture, so without this list the
+/// unknown-line reader would answer a removed command with "no skill ... is
+/// registered" instead of pointing at the command sheet.
+const RETIRED_COMMANDS: [&str; 3] = ["activity", "audit", "terminal"];
 
 /// One roster row: a server's name and its state.
 fn mcp_row(server: &McpServerView) -> String {
@@ -10043,7 +11374,10 @@ fn tools_body(catalogue: &CatalogueView, filter: Option<&str>, width: usize) -> 
         }
     }
     if rows.is_empty() {
-        rows.push("no MCP tool matches this filter".to_string());
+        rows.push(match filter {
+            Some(filter) => format!("no MCP tool matches '{filter}'"),
+            None => "no MCP tools are configured; /mcp lists the servers".to_string(),
+        });
     }
     rows
 }
@@ -10058,6 +11392,7 @@ fn tools_pane(
     let body_rows = rows.saturating_sub(1);
     let body = tools_body(catalogue, pane.filter.as_deref(), width);
     let total = body.len();
+    set_pane_len(total);
     let start = pane.scroll.min(total.saturating_sub(body_rows));
     let end = (start + body_rows).min(total);
     let mut lines = Vec::with_capacity(rows);
@@ -10081,6 +11416,7 @@ fn capabilities_pane(
     let body_rows = rows.saturating_sub(1);
     let body = capabilities_body(catalogue, session, pane.extensions.as_ref(), width);
     let total = body.len();
+    set_pane_len(total);
     let start = pane.scroll.min(total.saturating_sub(body_rows));
     let end = (start + body_rows).min(total);
     let mut lines = Vec::with_capacity(rows);
@@ -10206,6 +11542,7 @@ fn memory_pane(pane: &MemoryPane, width: usize, rows: usize) -> Vec<String> {
     let body_rows = rows.saturating_sub(1);
     let body = memory_body(&pane.report, pane.query.as_deref(), width, Utc::now());
     let total = body.len();
+    set_pane_len(total);
     let start = pane.scroll.min(total.saturating_sub(body_rows));
     let end = (start + body_rows).min(total);
     let mut lines = Vec::with_capacity(rows);
@@ -10439,6 +11776,7 @@ fn settings_pane(pane: &SettingsPane, width: usize, rows: usize) -> Vec<String> 
     let body_rows = rows.saturating_sub(1);
     let body = settings_body(&pane.report, pane.section.as_deref(), width);
     let total = body.len();
+    set_pane_len(total);
     let start = pane.scroll.min(total.saturating_sub(body_rows));
     let end = (start + body_rows).min(total);
     let mut lines = Vec::with_capacity(rows);
@@ -10674,6 +12012,7 @@ fn files_pane(pane: &FilesPane, width: usize, rows: usize) -> Vec<String> {
     let body_rows = rows.saturating_sub(1);
     let body = files_body(&pane.report, pane.selection, width);
     let total = body.len();
+    set_pane_len(total);
     let start = if files_is_listing(&pane.report) {
         pane.selection
             .saturating_sub(body_rows.saturating_sub(1))
@@ -10870,6 +12209,7 @@ fn diff_pane(pane: &DiffPane, width: usize, rows: usize) -> Vec<String> {
     let body_rows = rows.saturating_sub(1);
     let body = diff_body(&pane.view, pane.selection, width);
     let total = body.len();
+    set_pane_len(total);
     let start = if diff_is_patch(&pane.view) {
         pane.scroll.min(total.saturating_sub(body_rows))
     } else {
@@ -11514,6 +12854,7 @@ fn tasks_pane(pane: &TasksPane, width: usize, rows: usize) -> Vec<String> {
     let body_rows = rows.saturating_sub(1);
     let body = tasks_body(pane, width, Utc::now());
     let total = body.len();
+    set_pane_len(total);
     let start = pane.scroll.min(total.saturating_sub(body_rows));
     let end = (start + body_rows).min(total);
     let mut lines = Vec::with_capacity(rows);
@@ -11521,26 +12862,6 @@ fn tasks_pane(pane: &TasksPane, width: usize, rows: usize) -> Vec<String> {
     lines.extend(body[start..end].iter().cloned());
     lines.resize(rows, String::new());
     lines
-}
-
-/// The Trajectory pane's title: which session's log this is, how much it holds,
-/// and whether the window follows the live end or sits further back.
-fn trajectory_title(pane: &TrajectoryPane, session: Option<&SessionProjection>) -> String {
-    let Some(session) = session else {
-        return "trajectory · no session · Esc closes".to_string();
-    };
-    let calls = session.tool_calls.len();
-    let events = session.messages.len() + calls;
-    let following = if pane.back == 0 {
-        "following the newest row"
-    } else {
-        "scrolled back"
-    };
-    format!(
-        "trajectory · {} · {} turn(s) · {events} event(s) · {calls} call(s) · {following} · Up/Down scrolls · Esc closes",
-        session.title.trim(),
-        session.executions.len()
-    )
 }
 
 /// One duration, at the precision a log row needs: milliseconds under a second,
@@ -11562,6 +12883,7 @@ fn trajectory_duration(ms: u64) -> String {
 }
 
 /// Host uptime as elapsed wall time, rounded down to its largest useful unit.
+#[cfg(test)]
 fn elapsed_label(now: DateTime<Utc>, started: DateTime<Utc>) -> String {
     let seconds = (now - started).num_seconds().max(0) as u64;
     match seconds {
@@ -11597,244 +12919,789 @@ fn trajectory_clock(at: DateTime<Utc>) -> String {
 }
 
 /// A turn's state, in the word the transcript and the desktop both use for it.
-fn execution_word(status: ExecutionStatus) -> &'static str {
-    match status {
-        ExecutionStatus::Queued => "queued",
-        ExecutionStatus::Running => "running",
-        ExecutionStatus::WaitingApproval => "waiting",
-        ExecutionStatus::Completed => "done",
-        ExecutionStatus::Failed => "failed",
-        ExecutionStatus::Cancelled => "cancelled",
-        ExecutionStatus::Interrupted => "interrupted",
-        ExecutionStatus::NeedsIntervention => "needs intervention",
-    }
+enum TrailEvent {
+    User {
+        at: DateTime<Utc>,
+        text: String,
+    },
+    Assistant {
+        at: DateTime<Utc>,
+        text: String,
+    },
+    Reasoning {
+        at: DateTime<Utc>,
+        text: String,
+    },
+    Plan {
+        at: DateTime<Utc>,
+        steps: Vec<(String, bool)>,
+    },
+    ToolCall {
+        key: usize,
+        at: DateTime<Utc>,
+        tool: String,
+        args: String,
+        summary: String,
+        status: ToolCallStatus,
+        ms: Option<u64>,
+    },
+    ToolResult {
+        key: usize,
+        at: DateTime<Utc>,
+        output: Option<String>,
+        status: ToolCallStatus,
+    },
+    Files {
+        at: DateTime<Utc>,
+        files: Vec<(String, usize, usize)>,
+        added: usize,
+        removed: usize,
+    },
+    Final {
+        at: DateTime<Utc>,
+        text: String,
+    },
+    Error {
+        at: DateTime<Utc>,
+        text: String,
+    },
+    /// The turn that is still running: how it stands and what it has written
+    /// so far. Always the last row of the body - it is the live end of the
+    /// timeline, not a fact with a settled position.
+    Running {
+        at: DateTime<Utc>,
+        status: ExecutionStatus,
+        text: String,
+    },
 }
 
-/// A turn's header row: its number, when it started, how long it ran and how it
-/// stands, with the Host's own failure detail when there is one.
-///
-/// The span of a turn that has not finished is measured to `now`, so a running
-/// turn reads as "8.2s" and grows while the client watches it rather than
-/// claiming a duration the Host has not recorded yet.
-fn trajectory_turn_row(index: usize, execution: &ExecutionView, end: DateTime<Utc>) -> String {
-    let mut line = format!(
-        "▸ turn {index} · {} · {} · {}",
-        trajectory_clock(execution.started_at),
-        trajectory_duration((end - execution.started_at).num_milliseconds().max(0) as u64),
-        execution_word(execution.status)
-    );
-    if let Some(detail) = execution
-        .detail
-        .as_deref()
-        .map(str::trim)
-        .filter(|detail| !detail.is_empty())
-    {
-        line.push_str(&format!(" · {detail}"));
-    }
-    line
+/// The running turn as the pane needs it: its phase, when it opened and the
+/// answer it has streamed so far.
+struct RunningTurn<'a> {
+    status: ExecutionStatus,
+    started_at: DateTime<Utc>,
+    text: &'a str,
 }
 
-/// One event row inside a turn: the clock it happened at, then what it was.
-///
-/// A message is folded to its first line, because the transcript already draws
-/// the whole of it and a log row answers "when did the model speak" rather than
-/// repeating the speech. A call carries its step, name, verdict and duration,
-/// which is the same record `/audit` shows without the turn grouping.
-fn trajectory_event_row(entry: &Entry, width: usize) -> String {
-    let line = match entry {
-        Entry::Message(message) => {
-            let speaker = match (message.compaction, message.role) {
-                (true, _) => "checkpoint",
-                (false, MessageRole::User) => "you",
-                (false, MessageRole::Assistant) => "bsh",
-            };
-            let head = message.text.lines().next().unwrap_or_default().trim();
-            match head.is_empty() {
-                true => format!("  {} {speaker}", trajectory_clock(message.at)),
-                false => format!("  {} {speaker} · {head}", trajectory_clock(message.at)),
-            }
+/// The All / Planning / Tool / Reasoning / Error chips and their click cells.
+fn trail_filter_chips(
+    active: TrajectoryFilter,
+    skin: Skin,
+) -> (
+    String,
+    Vec<Span<'static>>,
+    Vec<(usize, usize, TrajectoryFilter)>,
+) {
+    const FILTERS: [(TrajectoryFilter, &str); 5] = [
+        (TrajectoryFilter::All, "All"),
+        (TrajectoryFilter::Planning, "Planning"),
+        (TrajectoryFilter::Tool, "Tool"),
+        (TrajectoryFilter::Reasoning, "Reasoning"),
+        (TrajectoryFilter::Error, "Error"),
+    ];
+    let mut text = String::new();
+    let mut spans = Vec::new();
+    let mut slots = Vec::new();
+    for (index, (filter, label)) in FILTERS.iter().enumerate() {
+        if index > 0 {
+            text.push(' ');
+            spans.push(Span::styled(" ".to_string(), skin.style(Tone::Body)));
         }
-        Entry::Tool(call) => {
-            let mut line = format!(
-                "  {} #{} {} · {}",
-                trajectory_clock(call.started_at),
-                call.step,
-                call.tool.trim(),
-                status_word(call.status)
-            );
-            if let Some(ms) = call.duration_ms {
-                line.push_str(&format!(" · {}", trajectory_duration(ms)));
-            }
-            let summary = call.summary.trim();
-            if !summary.is_empty() {
-                line.push_str(&format!(" · {summary}"));
-            }
-            line
-        }
-    };
-    truncate(&line, width)
+        let start = cells(&text);
+        let chip = format!(" {label} ");
+        let width = cells(&chip);
+        let tone = if *filter == active {
+            Tone::FilterActive
+        } else {
+            Tone::FilterChip
+        };
+        text.push_str(&chip);
+        spans.push(Span::styled(chip, skin.style(tone)));
+        slots.push((start, start + width, *filter));
+    }
+    text.push_str("  ⌄");
+    spans.push(Span::styled("  ⌄".to_string(), skin.style(Tone::Muted)));
+    (text, spans, slots)
 }
 
-/// The Trajectory pane's body: one section per turn, oldest first, each holding
-/// that turn's messages and calls in the order they were committed.
-///
-/// Every row is the projection's own record - a message's `at`, a call's
-/// `started_at` and `duration_ms`, an execution's span - so a turn cannot show
-/// an event the Host did not journal. Events the projection kept without a turn
-/// (a message written before the first turn, a call whose execution fell off
-/// the projection) are kept under their own heading rather than dropped: a log
-/// with a hole in it is worse than a log with an odd section.
-fn trajectory_body(
-    session: Option<&SessionProjection>,
-    width: usize,
-    now: DateTime<Utc>,
-) -> Vec<String> {
-    let Some(session) = session else {
-        return wrap("  ", "no session open — Ctrl-T creates one", width);
-    };
-    let mut executions: Vec<&ExecutionView> = session.executions.iter().collect();
-    executions.sort_by_key(|execution| execution.started_at);
-    let mut lines: Vec<String> = Vec::new();
-    for (index, execution) in executions.iter().enumerate() {
-        let end = execution.finished_at.unwrap_or(now);
-        lines.push(truncate(
-            &trajectory_turn_row(index + 1, execution, end),
-            width,
-        ));
-        let mut entries: Vec<Entry> = session
-            .messages
-            .iter()
-            .filter(|message| message.execution_id == Some(execution.execution_id))
-            .map(Entry::Message)
-            .chain(
-                session
-                    .tool_calls
-                    .iter()
-                    .filter(|call| call.execution_id == Some(execution.execution_id))
-                    .map(Entry::Tool),
-            )
-            .collect();
-        entries.sort_by_key(Entry::at);
-        for entry in &entries {
-            lines.push(trajectory_event_row(entry, width));
-        }
-    }
-    let known = |id: Option<ExecutionId>| {
-        id.is_some_and(|id| {
-            executions
-                .iter()
-                .any(|execution| execution.execution_id == id)
-        })
-    };
-    let mut loose: Vec<Entry> = session
-        .messages
-        .iter()
-        .filter(|message| !known(message.execution_id))
-        .map(Entry::Message)
-        .chain(
-            session
-                .tool_calls
-                .iter()
-                .filter(|call| !known(call.execution_id))
-                .map(Entry::Tool),
-        )
-        .collect();
-    if !loose.is_empty() {
-        loose.sort_by_key(Entry::at);
-        if !lines.is_empty() {
-            lines.push(String::new());
-        }
-        lines.push(truncate(
-            &format!("▸ no turn · {} event(s)", loose.len()),
-            width,
-        ));
-        for entry in &loose {
-            lines.push(trajectory_event_row(entry, width));
-        }
-    }
-    if lines.is_empty() {
-        return wrap(
-            "  ",
-            "this session holds no event yet; the first line the reader sends opens a turn",
-            width,
-        );
-    }
-    lines
-}
-
-/// The Trajectory pane: its title, then the body windowed to `rows`.
-///
-/// The window is measured from the tail, so `back == 0` shows the newest rows
-/// and a reader who scrolled up keeps their place as new events arrive; a body
-/// shorter than the pane never scrolls away from its top.
-fn trajectory_pane(
-    pane: &TrajectoryPane,
-    session: Option<&SessionProjection>,
-    width: usize,
-    rows: usize,
-) -> Vec<String> {
-    let rows = rows.max(1);
-    let body_rows = rows.saturating_sub(1);
-    let body = if pane.rows.is_empty() {
-        trajectory_body(session, width, Utc::now())
-    } else {
-        let mut lines = Vec::new();
-        for row in &pane.rows {
-            let failed = row
-                .output
-                .as_deref()
-                .is_some_and(react::tool::ToolResult::text_is_error);
-            let (mark, word) = match (&row.output, failed) {
-                (None, _) => ("…", "running"),
-                (Some(_), true) => ("✗", "failed"),
-                (Some(_), false) => ("✓", "done"),
-            };
-            let ms = row.ms.map(|ms| format!(" · {ms}ms")).unwrap_or_default();
-            if !lines.is_empty() {
-                lines.push(String::new());
+/// Derive the design's execution events from the projection.
+fn trail_events(
+    session: &SessionProjection,
+    filter: TrajectoryFilter,
+    rows: &[crate::runtime::contract::TrajectoryRowView],
+    running: Option<RunningTurn<'_>>,
+) -> Vec<TrailEvent> {
+    let mut events = Vec::new();
+    let final_idx = session.messages.iter().rposition(|message| {
+        message.role == MessageRole::Assistant && !message.text.trim().is_empty()
+    });
+    for (index, message) in session.messages.iter().enumerate() {
+        match message.role {
+            MessageRole::User if filter == TrajectoryFilter::All => {
+                events.push(TrailEvent::User {
+                    at: message.at,
+                    text: message.text.clone(),
+                });
             }
-            let start = lines.len();
-            lines.extend(wrap(
-                "",
-                &format!("{mark} {} · {word}{ms}", row.name),
-                width,
-            ));
-            let indent = if row.name == "bash" || row.name == "shell" {
-                "  $ "
-            } else {
-                "  "
-            };
-            lines.extend(wrap(indent, &truncate(&row.args, 160), width));
-            if let Some(output) = &row.output {
-                for line in output.lines().take(2) {
-                    let line = line.trim_end();
-                    if !line.is_empty() {
-                        lines.extend(wrap("  ↳ ", line, width));
-                    }
+            MessageRole::Assistant => {
+                if !message.reasoning.trim().is_empty()
+                    && matches!(filter, TrajectoryFilter::All | TrajectoryFilter::Reasoning)
+                {
+                    events.push(TrailEvent::Reasoning {
+                        at: message.at,
+                        text: message.reasoning.clone(),
+                    });
+                }
+                if filter == TrajectoryFilter::All
+                    && Some(index) != final_idx
+                    && !message.text.trim().is_empty()
+                {
+                    events.push(TrailEvent::Assistant {
+                        at: message.at,
+                        text: message.text.clone(),
+                    });
                 }
             }
-            // One gutter bar down the whole card, so a wrapped argument stays
-            // visibly inside it.
-            for line in lines[start..].iter_mut() {
-                *line = format!("▏{line}");
-            }
+            _ => {}
         }
-        lines
-    };
-    let total = body.len();
-    pane.body_len.set(total);
-    let max_start = total.saturating_sub(body_rows);
-    let start = max_start.saturating_sub(pane.back);
-    pane.at_oldest.set(start == 0);
-    let end = (start + body_rows).min(total);
-    let mut lines = Vec::with_capacity(rows);
-    lines.push(truncate(&trajectory_title(pane, session), width));
-    lines.extend(body[start..end].iter().cloned());
-    lines.resize(rows, String::new());
-    lines
+    }
+    let first_at = session
+        .messages
+        .first()
+        .map(|message| message.at)
+        .unwrap_or(session.created_at);
+    let plan_at = session
+        .executions
+        .last()
+        .map(|execution| execution.started_at)
+        .or_else(|| session.tool_calls.first().map(|call| call.started_at))
+        .unwrap_or(first_at);
+    if matches!(filter, TrajectoryFilter::All | TrajectoryFilter::Planning)
+        && !session.plan.is_empty()
+    {
+        events.push(TrailEvent::Plan {
+            at: plan_at,
+            steps: session
+                .plan
+                .iter()
+                .map(|step| (step.text.clone(), step.status == PlanItemStatus::Completed))
+                .collect(),
+        });
+    }
+    if matches!(
+        filter,
+        TrajectoryFilter::All | TrajectoryFilter::Tool | TrajectoryFilter::Error
+    ) {
+        // The Host's trajectory page and the projection's call list are both
+        // in call order. Queue one row per tool name so a previewed call can
+        // borrow the matching page row without guessing from timestamps.
+        let mut row_queues: std::collections::HashMap<
+            String,
+            std::collections::VecDeque<&crate::runtime::contract::TrajectoryRowView>,
+        > = std::collections::HashMap::new();
+        for row in rows {
+            row_queues
+                .entry(row.name.clone())
+                .or_default()
+                .push_back(row);
+        }
+        let outputs: Vec<Option<String>> = session
+            .tool_calls
+            .iter()
+            .map(|call| {
+                row_queues
+                    .get_mut(&call.tool)
+                    .and_then(|queue| queue.pop_front())
+                    .and_then(|row| row.output.clone())
+                    .or_else(|| call.output.clone())
+            })
+            .collect();
+        for (index, call) in session.tool_calls.iter().enumerate() {
+            if call.tool == "patch" || call.tool == "apply_patch" {
+                continue;
+            }
+            let failed = call.status == ToolCallStatus::Failed;
+            if filter == TrajectoryFilter::Error && !failed {
+                continue;
+            }
+            let key = session.tool_offset as usize + index;
+            events.push(TrailEvent::ToolCall {
+                key,
+                at: call.started_at,
+                tool: call.tool.clone(),
+                args: call.args.clone(),
+                summary: call.summary.clone(),
+                status: call.status,
+                ms: call.duration_ms,
+            });
+            let output = outputs.get(index).cloned().flatten();
+            events.push(TrailEvent::ToolResult {
+                key,
+                at: call.finished_at.unwrap_or(call.started_at),
+                output,
+                status: call.status,
+            });
+        }
+    }
+    let files = changed_files(session);
+    if matches!(filter, TrajectoryFilter::All | TrajectoryFilter::Tool) && !files.is_empty() {
+        let added = files.iter().map(|(_, added, _)| added).sum();
+        let removed = files.iter().map(|(_, _, removed)| removed).sum();
+        let at = session
+            .tool_calls
+            .iter()
+            .filter(|call| call.tool == "patch" || call.tool == "apply_patch")
+            .filter_map(|call| call.finished_at)
+            .max()
+            .or_else(|| session.executions.last().and_then(|e| e.finished_at))
+            .unwrap_or(plan_at);
+        events.push(TrailEvent::Files {
+            at,
+            files,
+            added,
+            removed,
+        });
+    }
+    if filter == TrajectoryFilter::All
+        && let Some(message) = final_idx.and_then(|index| session.messages.get(index))
+    {
+        events.push(TrailEvent::Final {
+            at: message.at,
+            text: message.text.clone(),
+        });
+    }
+    if filter == TrajectoryFilter::Error
+        && let Some(execution) = session.executions.last()
+        && matches!(
+            execution.status,
+            ExecutionStatus::Failed | ExecutionStatus::NeedsIntervention
+        )
+    {
+        events.push(TrailEvent::Error {
+            at: execution.finished_at.unwrap_or(execution.started_at),
+            text: execution
+                .detail
+                .clone()
+                .unwrap_or_else(|| format!("{:?}", execution.status).to_lowercase()),
+        });
+    }
+    // Collected by kind, shown by clock: the pane is a timeline, and the
+    // closing verdict's reasoning happened after every call above it.
+    order_trail_events(&mut events);
+    // The turn still running is the live end of the timeline: it goes last,
+    // after the sort, and it carries the answer as it arrives - the pane used
+    // to show nothing about a running turn until it committed.
+    if let Some(running) = running
+        && filter == TrajectoryFilter::All
+    {
+        events.push(TrailEvent::Running {
+            at: running.started_at,
+            status: running.status,
+            text: running.text.to_string(),
+        });
+    }
+    events
 }
 
-/// The `/trajectory` status line: the log's numbers and how to leave it.
+/// When an event happened, whatever kind it is.
+fn trail_event_at(event: &TrailEvent) -> DateTime<Utc> {
+    match event {
+        TrailEvent::User { at, .. }
+        | TrailEvent::Assistant { at, .. }
+        | TrailEvent::Reasoning { at, .. }
+        | TrailEvent::Plan { at, .. }
+        | TrailEvent::ToolCall { at, .. }
+        | TrailEvent::ToolResult { at, .. }
+        | TrailEvent::Files { at, .. }
+        | TrailEvent::Final { at, .. }
+        | TrailEvent::Error { at, .. }
+        | TrailEvent::Running { at, .. } => *at,
+    }
+}
+
+/// Put the collected facts in the order they happened.
+///
+/// The pane reads as a timeline, and collecting walks the projection by kind -
+/// messages, then the plan, then tool calls, then the closing verdict - which
+/// is not the order the turn happened in: the final answer's reasoning is
+/// written on the last message yet happened after every tool call, so it used
+/// to open the body with a clock later than everything under it. Sorting by the
+/// clock is stable, so a prompt, its reasoning and its answer that share one
+/// turn clock keep the order they were read in.
+fn order_trail_events(events: &mut [TrailEvent]) {
+    events.sort_by_key(trail_event_at);
+}
+
+fn trail_time(at: DateTime<Utc>) -> String {
+    at.with_timezone(&chrono::Local)
+        .format("%H:%M:%S")
+        .to_string()
+}
+
+fn trail_event_rows(
+    event: &TrailEvent,
+    width: usize,
+    skin: Skin,
+    expanded: bool,
+) -> Vec<(String, Vec<Span<'static>>)> {
+    let mut rows = Vec::new();
+    match event {
+        TrailEvent::User { at, text } => {
+            rows.push(pane_header(
+                width,
+                vec![
+                    ("◉".to_string(), Tone::Cyan),
+                    ("  User Input".to_string(), Tone::Strong),
+                    (format!("  {}", trail_time(*at)), Tone::Muted),
+                ],
+                Vec::new(),
+                skin,
+            ));
+            rows.extend(pane_markdown_body(
+                width,
+                markdown_lines(text, width.saturating_sub(4)),
+                skin,
+            ));
+        }
+        TrailEvent::Assistant { at, text } => {
+            rows.push(pane_header(
+                width,
+                vec![
+                    ("✦".to_string(), Tone::Cyan),
+                    ("  Assistant".to_string(), Tone::Strong),
+                    (format!("  {}", trail_time(*at)), Tone::Muted),
+                ],
+                Vec::new(),
+                skin,
+            ));
+            rows.extend(pane_markdown_body(
+                width,
+                markdown_lines(text, width.saturating_sub(4)),
+                skin,
+            ));
+        }
+        TrailEvent::Reasoning { at, text } => {
+            rows.push(pane_header(
+                width,
+                vec![
+                    ("◈".to_string(), Tone::Warn),
+                    ("  Reasoning".to_string(), Tone::Strong),
+                    (format!("  {}", trail_time(*at)), Tone::Muted),
+                ],
+                Vec::new(),
+                skin,
+            ));
+            rows.extend(pane_body(
+                width,
+                text_rows(text, width.saturating_sub(5), Tone::Muted)
+                    .into_iter()
+                    .take(4)
+                    .collect(),
+                skin,
+            ));
+        }
+        TrailEvent::Plan { at, steps } => {
+            rows.push(pane_header(
+                width,
+                vec![
+                    ("✔".to_string(), Tone::Ok),
+                    ("  Planning".to_string(), Tone::Strong),
+                    (format!("  {}", trail_time(*at)), Tone::Muted),
+                    (format!("  · {} steps", steps.len()), Tone::Muted),
+                ],
+                vec![("⌄".to_string(), Tone::Muted)],
+                skin,
+            ));
+            let body: Vec<Vec<(String, Tone)>> = steps
+                .iter()
+                .enumerate()
+                .map(|(index, (text, _))| vec![(format!("{}. {}", index + 1, text), Tone::Body)])
+                .collect();
+            rows.extend(pane_body(width, body, skin));
+        }
+        TrailEvent::ToolCall {
+            key: _,
+            at,
+            tool,
+            args,
+            summary,
+            status,
+            ms,
+        } => {
+            let (badge, tone) = match status {
+                ToolCallStatus::Completed => (" Success ", Tone::BadgeOk),
+                ToolCallStatus::Failed => (" Failed ", Tone::BadgeError),
+                ToolCallStatus::Running => (" Running ", Tone::BadgeBusy),
+            };
+            let mut right = vec![
+                (badge.to_string(), tone),
+                (
+                    format!(
+                        "  {}",
+                        ms.map(|ms| format!("{:.1}s", ms as f64 / 1000.0))
+                            .unwrap_or_else(|| "-".to_string())
+                    ),
+                    Tone::Muted,
+                ),
+            ];
+            if right.iter().map(|(text, _)| cells(text)).sum::<usize>() > width / 2 {
+                right.truncate(1);
+            }
+            right.push((
+                format!("  {}", if expanded { "⌃" } else { "⌄" }),
+                Tone::Muted,
+            ));
+            rows.push(pane_header(
+                width,
+                vec![
+                    ("▶".to_string(), Tone::Accent),
+                    ("  Tool Call".to_string(), Tone::Strong),
+                    (format!("  {}", trail_time(*at)), Tone::Muted),
+                    (format!("  · {tool}"), Tone::Muted),
+                ],
+                right,
+                skin,
+            ));
+            if expanded {
+                let command = trail_command(tool, args, summary);
+                let body = if command.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![vec![(command, Tone::Body)]]
+                };
+                rows.extend(pane_body(width, body, skin));
+            }
+        }
+        TrailEvent::ToolResult {
+            key: _,
+            at,
+            output,
+            status,
+        } => {
+            let icon = match status {
+                ToolCallStatus::Completed => ("✔", Tone::Ok),
+                ToolCallStatus::Failed => ("✗", Tone::Error),
+                ToolCallStatus::Running => ("▶", Tone::Accent),
+            };
+            rows.push(pane_header(
+                width,
+                vec![
+                    (icon.0.to_string(), icon.1),
+                    ("  Tool Result".to_string(), Tone::Strong),
+                    (format!("  {}", trail_time(*at)), Tone::Muted),
+                ],
+                vec![(
+                    if expanded {
+                        "⌃".to_string()
+                    } else {
+                        "⌄".to_string()
+                    },
+                    Tone::Muted,
+                )],
+                skin,
+            ));
+            let lines = output
+                .as_deref()
+                .map(|output| match call_preview_text(output) {
+                    true => vec![vec![("output unavailable".to_string(), Tone::Muted)]],
+                    false => text_rows(output, width.saturating_sub(5), Tone::Body)
+                        .into_iter()
+                        .map(|runs| {
+                            let tone = runs
+                                .iter()
+                                .map(|(text, _)| text.as_str())
+                                .collect::<String>();
+                            if tone.contains("Finished")
+                                || tone.contains("Compiling")
+                                || tone.contains("success")
+                            {
+                                vec![(tone, Tone::Ok)]
+                            } else if tone.contains("error") || tone.contains("failed") {
+                                vec![(tone, Tone::Error)]
+                            } else {
+                                runs
+                            }
+                        })
+                        .collect(),
+                })
+                .unwrap_or_default();
+            if expanded {
+                rows.extend(pane_body(width, lines, skin));
+            }
+        }
+        TrailEvent::Files {
+            at,
+            files,
+            added,
+            removed,
+        } => {
+            rows.push(pane_header(
+                width,
+                vec![
+                    ("✎".to_string(), Tone::User),
+                    ("  File Changes".to_string(), Tone::Strong),
+                    (format!("  {}", trail_time(*at)), Tone::Muted),
+                    (format!("  · {} files", files.len()), Tone::Muted),
+                ],
+                vec![
+                    (format!("+{added}"), Tone::Add),
+                    (format!(" -{removed}"), Tone::Remove),
+                ],
+                skin,
+            ));
+        }
+        TrailEvent::Final { at, text } => {
+            rows.push(pane_header(
+                width,
+                vec![
+                    ("✔".to_string(), Tone::Ok),
+                    ("  Final Result".to_string(), Tone::Strong),
+                    (format!("  {}", trail_time(*at)), Tone::Muted),
+                ],
+                Vec::new(),
+                skin,
+            ));
+            rows.extend(pane_markdown_body(
+                width,
+                markdown_lines(text, width.saturating_sub(4)),
+                skin,
+            ));
+        }
+        TrailEvent::Running { at, status, text } => {
+            let phase = match status {
+                ExecutionStatus::Queued => "queued",
+                ExecutionStatus::WaitingApproval => "waiting for a decision",
+                _ => "running",
+            };
+            rows.push(pane_header(
+                width,
+                vec![
+                    ("⟳".to_string(), Tone::Warn),
+                    ("  Running".to_string(), Tone::Strong),
+                    (format!("  {}", trail_time(*at)), Tone::Muted),
+                    (format!("  · {phase}"), Tone::Muted),
+                ],
+                Vec::new(),
+                skin,
+            ));
+            if !text.trim().is_empty() {
+                rows.extend(pane_markdown_body(
+                    width,
+                    markdown_lines(text, width.saturating_sub(4)),
+                    skin,
+                ));
+            }
+        }
+        TrailEvent::Error { at, text } => {
+            rows.push(pane_header(
+                width,
+                vec![
+                    ("✗".to_string(), Tone::Error),
+                    ("  Error".to_string(), Tone::Strong),
+                    (format!("  {}", trail_time(*at)), Tone::Muted),
+                ],
+                Vec::new(),
+                skin,
+            ));
+            rows.extend(pane_body(
+                width,
+                text_rows(text, width.saturating_sub(5), Tone::Error),
+                skin,
+            ));
+        }
+    }
+    rows
+}
+
+/// Paint a run of events, keeping each call and its result in one group.
+fn trail_body_rows(
+    events: &[TrailEvent],
+    width: usize,
+    skin: Skin,
+    expanded_tools: &std::collections::HashSet<usize>,
+) -> (TrailBody, TrailHits) {
+    let mut body = Vec::new();
+    let mut hits = std::collections::HashMap::new();
+    for (index, event) in events.iter().enumerate() {
+        let key = match event {
+            TrailEvent::ToolCall { key, .. } | TrailEvent::ToolResult { key, .. } => Some(*key),
+            _ => None,
+        };
+        let expanded = key.map(|key| expanded_tools.contains(&key)).unwrap_or(true);
+        let start = body.len();
+        body.extend(trail_event_rows(event, width, skin, expanded));
+        if let Some(key) = key {
+            for row in start..body.len() {
+                hits.insert(row, key);
+            }
+        }
+        let grouped = events
+            .get(index + 1)
+            .is_some_and(|next| trail_same_group(event, next));
+        if index + 1 < events.len() && !grouped {
+            body.push(pane_gap(width, skin));
+        }
+    }
+    (body, hits)
+}
+
+/// A call and the result immediately behind it are one visual group.
+fn trail_same_group(first: &TrailEvent, second: &TrailEvent) -> bool {
+    matches!(
+        (first, second),
+        (TrailEvent::ToolCall { .. }, TrailEvent::ToolResult { .. })
+    )
+}
+
+fn call_preview_text(output: &str) -> bool {
+    output.contains(TOOL_PREVIEW_MARKER)
+}
+
+fn trail_command(tool: &str, args: &str, summary: &str) -> String {
+    if matches!(tool, "bash" | "shell" | "exec" | "run" | "run_command") {
+        let command = raw_json_field(args, "command").unwrap_or_else(|| summary.to_string());
+        if command.trim().is_empty() {
+            String::new()
+        } else {
+            format!("$ {}", command.trim())
+        }
+    } else if !summary.trim().is_empty() {
+        summary.trim().to_string()
+    } else {
+        block_text(args)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+}
+
+fn text_rows(text: &str, width: usize, tone: Tone) -> Vec<Vec<(String, Tone)>> {
+    let mut rows = Vec::new();
+    for line in block_text(text).lines() {
+        for piece in wrap("", line.trim_end(), width) {
+            rows.push(vec![(piece, tone)]);
+        }
+    }
+    rows
+}
+
+fn pane_header(
+    width: usize,
+    mut left: Vec<(String, Tone)>,
+    right: Vec<(String, Tone)>,
+    skin: Skin,
+) -> (String, Vec<Span<'static>>) {
+    let right_width: usize = right.iter().map(|(text, _)| cells(text)).sum();
+    clip_runs(&mut left, width.saturating_sub(right_width + 1));
+    let left_width: usize = left.iter().map(|(text, _)| cells(text)).sum();
+    let right_width: usize = right.iter().map(|(text, _)| cells(text)).sum();
+    let pad = width.saturating_sub(left_width + right_width);
+    let mut text = String::new();
+    for (part, _) in &left {
+        text.push_str(part);
+    }
+    text.push_str(&" ".repeat(pad));
+    for (part, _) in &right {
+        text.push_str(part);
+    }
+    let mut spans: Vec<Span<'static>> = left
+        .into_iter()
+        .map(|(part, tone)| Span::styled(part, skin.style(tone)))
+        .collect();
+    spans.push(Span::styled(" ".repeat(pad), skin.style(Tone::Body)));
+    spans.extend(
+        right
+            .into_iter()
+            .map(|(part, tone)| Span::styled(part, skin.style(tone))),
+    );
+    (text, spans)
+}
+
+/// Markdown as trajectory card rows: the renderer's spans keep their ink and
+/// sit on the event body's raised fill.
+fn pane_markdown_body(
+    width: usize,
+    lines: Vec<Line<'static>>,
+    skin: Skin,
+) -> Vec<(String, Vec<Span<'static>>)> {
+    let inner = width.saturating_sub(4);
+    let mut rows = Vec::new();
+    for line in lines {
+        let (spans, _) = split_spans_at(&line.spans, inner);
+        let mut text = String::from("│  ");
+        let mut out = vec![
+            Span::styled("│", skin.style(Tone::RailMark)),
+            Span::styled("  ", skin.style(Tone::Border)),
+        ];
+        let mut used = 0usize;
+        for span in spans {
+            let content = without_controls(span.content.as_ref());
+            if content.is_empty() {
+                continue;
+            }
+            text.push_str(&content);
+            used += cells(&content);
+            out.push(Span::styled(content, skin.bubble(span.style)));
+        }
+        let pad = inner.saturating_sub(used);
+        text.push_str(&" ".repeat(pad));
+        text.push(' ');
+        out.push(Span::styled(
+            " ".repeat(pad),
+            skin.bubble(skin.style(Tone::Body)),
+        ));
+        out.push(Span::styled(" ".to_string(), skin.style(Tone::Body)));
+        rows.push((text, out));
+    }
+    rows
+}
+
+fn pane_body(
+    width: usize,
+    rows: Vec<Vec<(String, Tone)>>,
+    skin: Skin,
+) -> Vec<(String, Vec<Span<'static>>)> {
+    let inner = width.saturating_sub(4);
+    let mut painted = Vec::new();
+    for mut runs in rows {
+        clip_runs(&mut runs, inner);
+        let used: usize = runs.iter().map(|(text, _)| cells(text)).sum();
+        let pad = inner.saturating_sub(used);
+        let mut text = String::from("│  ");
+        for (part, _) in &runs {
+            text.push_str(part);
+        }
+        text.push_str(&" ".repeat(pad));
+        text.push(' ');
+        let mut spans = vec![
+            Span::styled("│", skin.style(Tone::RailMark)),
+            Span::styled("  ", skin.style(Tone::Border)),
+        ];
+        spans.extend(
+            runs.into_iter()
+                .map(|(part, tone)| Span::styled(part, skin.bubble(skin.style(tone)))),
+        );
+        spans.push(Span::styled(
+            " ".repeat(pad),
+            skin.bubble(skin.style(Tone::Body)),
+        ));
+        spans.push(Span::styled(" ".to_string(), skin.style(Tone::Body)));
+        painted.push((text, spans));
+    }
+    painted
+}
+
+fn pane_gap(width: usize, skin: Skin) -> (String, Vec<Span<'static>>) {
+    (
+        format!("│{}", " ".repeat(width.saturating_sub(1))),
+        vec![
+            Span::styled("│", skin.style(Tone::RailMark)),
+            Span::styled(" ".repeat(width.saturating_sub(1)), skin.style(Tone::Body)),
+        ],
+    )
+}
+
 fn trajectory_summary(session: Option<&SessionProjection>) -> String {
     let Some(session) = session else {
         return "trajectory · no session open — Ctrl-T creates one".to_string();
@@ -12126,6 +13993,7 @@ fn federation_pane(pane: &FederationPane, width: usize, rows: usize) -> Vec<Stri
     let body_rows = rows.saturating_sub(1);
     let body = federation_body(&pane.report, width, Utc::now());
     let total = body.len();
+    set_pane_len(total);
     let start = pane.scroll.min(total.saturating_sub(body_rows));
     let end = (start + body_rows).min(total);
     let mut lines = Vec::with_capacity(rows);
@@ -12507,6 +14375,7 @@ fn subagents_pane(pane: &SubagentsPane, width: usize, rows: usize) -> Vec<String
     let body_rows = rows.saturating_sub(1);
     let body = subagents_body(pane, width, Utc::now());
     let total = body.len();
+    set_pane_len(total);
     let start = pane.scroll.min(total.saturating_sub(body_rows));
     let end = (start + body_rows).min(total);
     let mut lines = Vec::with_capacity(rows);
@@ -12722,6 +14591,7 @@ fn browser_pane(pane: &BrowserPane, width: usize, rows: usize) -> Vec<String> {
     let body_rows = rows.saturating_sub(1);
     let body = browser_body(&pane.view, width);
     let total = body.len();
+    set_pane_len(total);
     let start = pane.scroll.min(total.saturating_sub(body_rows));
     let end = (start + body_rows).min(total);
     let mut lines = Vec::with_capacity(rows);
@@ -12910,6 +14780,7 @@ fn extensions_pane(pane: &ExtensionsPane, width: usize, rows: usize) -> Vec<Stri
     let body_rows = rows.saturating_sub(1);
     let body = extensions_body(&pane.report, pane.filter.as_deref(), width);
     let total = body.len();
+    set_pane_len(total);
     let start = pane.scroll.min(total.saturating_sub(body_rows));
     let end = (start + body_rows).min(total);
     let mut lines = Vec::with_capacity(rows);
@@ -12928,6 +14799,7 @@ fn review_pane(pane: &ReviewPane, width: usize, rows: usize) -> Vec<String> {
     let body_rows = rows.saturating_sub(1);
     let (body, focus) = review_body(pane, width);
     let total = body.len();
+    set_pane_len(total);
     // A diff opens at its top and moves only when the reader scrolls; the list
     // follows its highlight, so walking the rows never leaves the selected
     // change off screen - the desktop's list scrolls to its selected row for
@@ -13336,357 +15208,6 @@ fn extensions_summary(report: &ExtensionsReport, filter: Option<&str>) -> String
     line
 }
 
-/// The word the terminal prints for a call's family: the desktop AUDIT page's
-/// own categories, so the two surfaces name a call the same way.
-fn audit_category_word(category: crate::runtime::audit_view::AuditCategory) -> &'static str {
-    use crate::runtime::audit_view::AuditCategory;
-    match category {
-        AuditCategory::FileRead => "read",
-        AuditCategory::FileWrite => "write",
-        AuditCategory::Shell => "shell",
-        AuditCategory::Network => "network",
-        AuditCategory::Browser => "browser",
-        AuditCategory::Mcp => "mcp",
-        AuditCategory::Subagent => "subagent",
-        AuditCategory::Other => "other",
-    }
-}
-
-/// Where one call stands in the audit's vocabulary. A call with no result yet
-/// is pending, which is not the same answer as a call that failed.
-fn audit_outcome_word(status: ToolCallStatus) -> &'static str {
-    match status {
-        ToolCallStatus::Running => "pending",
-        ToolCallStatus::Completed => "ok",
-        ToolCallStatus::Failed => "failed",
-    }
-}
-
-/// The 1-based turn a call belongs to, when the projection still holds the
-/// execution that made it.
-fn audit_turn_of(session: &SessionProjection, call: &ToolCallView) -> Option<usize> {
-    let id = call.execution_id?;
-    session
-        .executions
-        .iter()
-        .position(|execution| execution.execution_id == id)
-        .map(|index| index + 1)
-}
-
-/// Whether a call answers the pane's filter: its tool, target, category or
-/// outcome, matched without case. Free text rather than a query language, so a
-/// path with spaces is one filter like any other.
-fn audit_matches(call: &ToolCallView, filter: &str) -> bool {
-    let filter = filter.to_lowercase();
-    let category = audit_category_word(crate::runtime::audit_view::AuditCategory::classify(
-        &call.tool,
-    ));
-    let target = crate::runtime::audit_view::target_of(&call.args);
-    let outcome = audit_outcome_word(call.status);
-    call.tool.to_lowercase().contains(&filter)
-        || target.to_lowercase().contains(&filter)
-        || category.contains(&filter)
-        || outcome.contains(&filter)
-}
-
-/// One audited call: the tool and what it touched, then its family, outcome and
-/// cost on the same line, with the bounded preview beneath it.
-///
-/// The preview is the audit module's own redacted, flattened cut - the terminal
-/// does not render an unbounded output or invent a second redaction rule for
-/// it.
-fn audit_row(session: &SessionProjection, call: &ToolCallView, width: usize) -> Vec<String> {
-    let category = audit_category_word(crate::runtime::audit_view::AuditCategory::classify(
-        &call.tool,
-    ));
-    let target = crate::runtime::audit_view::target_of(&call.args);
-    let mut line = String::from("• ");
-    if let Some(turn) = audit_turn_of(session, call) {
-        line.push_str(&format!("T{turn} "));
-    }
-    line.push_str(call.tool.trim());
-    if !target.is_empty() {
-        line.push(' ');
-        line.push_str(&target);
-    }
-    line.push_str(&format!(
-        " · {category} · {}",
-        audit_outcome_word(call.status)
-    ));
-    if let Some(ms) = call.duration_ms {
-        line.push_str(&format!(" · {ms}ms"));
-    }
-    let mut rows = vec![truncate(&line, width)];
-    let preview = crate::runtime::audit_view::preview(
-        call.output
-            .as_deref()
-            .filter(|output| !output.trim().is_empty())
-            .unwrap_or(&call.args),
-    );
-    if !preview.is_empty() {
-        rows.extend(wrap("  ", &preview, width));
-    }
-    rows
-}
-
-/// The Audit pane's body: every call the projection holds, the filter's answer,
-/// and the approvals an operator refused.
-///
-/// The page is derived exactly the way the desktop's is - from the session's
-/// own tool-call rows - so a call the transcript shows cannot be missing here.
-fn audit_body(
-    session: Option<&SessionProjection>,
-    filter: Option<&str>,
-    width: usize,
-) -> Vec<String> {
-    let Some(session) = session else {
-        return wrap("  ", "no session open — Ctrl-T creates one", width);
-    };
-    let mut lines: Vec<String> = Vec::new();
-    let mut matched = 0usize;
-    for call in &session.tool_calls {
-        if filter.is_some_and(|filter| !audit_matches(call, filter)) {
-            continue;
-        }
-        matched += 1;
-        lines.extend(audit_row(session, call, width));
-    }
-    if matched == 0 {
-        match filter {
-            Some(filter) => lines.extend(wrap(
-                "  ",
-                &format!("no audited call matched \"{filter}\""),
-                width,
-            )),
-            None => lines.extend(wrap("  ", "this session has made no tool call yet", width)),
-        }
-    }
-    // What was refused is half the page's question: a call that an operator
-    // rejected never reached the transcript's tool rows, so the approval is the
-    // only record of it.
-    let refused: Vec<&ApprovalView> = session
-        .approvals
-        .iter()
-        .filter(|approval| approval.status == ApprovalStatus::Rejected)
-        .collect();
-    if !refused.is_empty() {
-        lines.push(String::new());
-        lines.push(truncate(&format!("refused · {}", refused.len()), width));
-        for approval in refused {
-            let resource = approval
-                .action
-                .resource
-                .as_deref()
-                .unwrap_or(&approval.summary);
-            lines.push(truncate(
-                &format!(
-                    "✕ {} {} · {}",
-                    approval.action.tool.trim(),
-                    approval.action.action.trim(),
-                    resource.trim()
-                ),
-                width,
-            ));
-        }
-    }
-    lines
-}
-
-/// The Audit pane's title row: what it shows and how to leave.
-fn audit_title(pane: &AuditPane, session: Option<&SessionProjection>) -> String {
-    let total = session.map_or(0, |session| session.tool_calls.len());
-    match pane.filter.as_deref() {
-        Some(filter) => {
-            format!("audit · filter \"{filter}\" · {total} call(s) · Up/Down scrolls · Esc closes")
-        }
-        None => format!("audit · {total} call(s) · Up/Down scrolls · Esc closes"),
-    }
-}
-
-/// The Audit pane: its title, then the body windowed to `rows`.
-///
-/// The title stays on the first row while the body scrolls, so a reader who
-/// scrolled into a long conversation still knows what they are reading and how
-/// to get back to the transcript.
-fn audit_pane(
-    pane: &AuditPane,
-    session: Option<&SessionProjection>,
-    width: usize,
-    rows: usize,
-) -> Vec<String> {
-    let rows = rows.max(1);
-    let body_rows = rows.saturating_sub(1);
-    let body = match pane.view.as_ref() {
-        Some(view) => audit_view_body(view, pane.filter.as_deref(), width),
-        None => audit_body(session, pane.filter.as_deref(), width),
-    };
-    let total = body.len();
-    pane.body_len.set(total);
-    let start = pane.scroll.min(total.saturating_sub(body_rows));
-    pane.at_oldest.set(start == 0);
-    let end = (start + body_rows).min(total);
-    let mut lines = Vec::with_capacity(rows);
-    lines.push(truncate(&audit_title(pane, session), width));
-    lines.extend(body[start..end].iter().cloned());
-    lines.resize(rows, String::new());
-    lines
-}
-
-/// Rows from the shared audit view: one heading per turn, one row per call
-/// or refusal the filter keeps.
-fn audit_view_body(
-    view: &crate::runtime::audit_view::AuditView,
-    filter: Option<&str>,
-    width: usize,
-) -> Vec<String> {
-    let needle = filter.map(|filter| filter.to_lowercase());
-    let mut rows = Vec::new();
-    // The desktop's summary line: what the whole page adds up to.
-    let totals = &view.totals;
-    rows.push(truncate(
-        &format!(
-            "{} turn(s) · {} call(s) · {} read · {} write · {} command · {} refused · {} failed · {:.1}s",
-            totals.turns,
-            totals.calls,
-            totals.files_read,
-            totals.files_written,
-            totals.commands,
-            totals.refusals,
-            totals.failed,
-            totals.duration_ms as f64 / 1000.0
-        ),
-        width,
-    ));
-    let policy = &view.policy;
-    if !policy.permission.is_empty() {
-        rows.push(truncate(
-            &format!(
-                "policy · {} · {} · allows {} · denials {}",
-                policy.permission, policy.evaluator, policy.allows.total, policy.denials_total
-            ),
-            width,
-        ));
-    }
-    rows.push(String::new());
-    for turn in &view.turns {
-        let mut events = Vec::new();
-        for call in &turn.calls {
-            let hay = format!("{} {} {}", call.tool, call.target, call.preview).to_lowercase();
-            if needle.as_ref().is_some_and(|needle| !hay.contains(needle)) {
-                continue;
-            }
-            let ms = call.ms.map(|ms| format!(" · {ms}ms")).unwrap_or_default();
-            let mark = match call.outcome {
-                crate::runtime::audit_view::AuditOutcome::Ok => "✓",
-                crate::runtime::audit_view::AuditOutcome::Failed => "✗",
-                crate::runtime::audit_view::AuditOutcome::Pending => "…",
-            };
-            let tool = truncate(&call.tool, 18);
-            events.extend(wrap(
-                "  ",
-                &format!("{mark} {tool:<18} {}{ms}", call.target),
-                width,
-            ));
-        }
-        for refusal in &turn.refusals {
-            let hay =
-                format!("{} {} {}", refusal.tool, refusal.target, refusal.action).to_lowercase();
-            if needle.as_ref().is_some_and(|needle| !hay.contains(needle)) {
-                continue;
-            }
-            events.extend(wrap(
-                "  ",
-                &format!(
-                    "⛔ {} · {} · {}",
-                    refusal.tool, refusal.action, refusal.target
-                ),
-                width,
-            ));
-        }
-        if !events.is_empty() {
-            if !rows.is_empty() {
-                rows.push(String::new());
-            }
-            let span = if turn.duration_ms > 0 {
-                format!(" · {:.1}s", turn.duration_ms as f64 / 1000.0)
-            } else {
-                String::new()
-            };
-            let start = rows.len();
-            let at = turn
-                .started_at
-                .and_then(|ms| {
-                    chrono::TimeZone::timestamp_millis_opt(&chrono::Local, ms as i64).single()
-                })
-                .map(|time| format!(" · {}", time.format("%H:%M")))
-                .unwrap_or_default();
-            let failed = turn.calls.iter().any(|call| {
-                matches!(
-                    call.outcome,
-                    crate::runtime::audit_view::AuditOutcome::Failed
-                )
-            }) || !turn.refusals.is_empty();
-            let running = turn.calls.iter().any(|call| {
-                matches!(
-                    call.outcome,
-                    crate::runtime::audit_view::AuditOutcome::Pending
-                )
-            });
-            let (mark, word) = if running {
-                ("…", "running")
-            } else if failed {
-                ("✗", "failed")
-            } else {
-                ("✓", "done")
-            };
-            rows.push(truncate(
-                &format!(
-                    "{mark} Turn {}{at} · {word} · {} call(s){span}",
-                    turn.index,
-                    turn.calls.len()
-                ),
-                width,
-            ));
-            rows.extend(events);
-            // One bar per turn, from its heading through its calls.
-            for row in rows[start..].iter_mut() {
-                *row = format!("▏{row}");
-            }
-        }
-    }
-    rows
-}
-
-/// The `/audit` status line: how many calls the page holds, how many were
-/// refused, and what the filter answered.
-fn audit_summary(session: &SessionProjection, filter: Option<&str>) -> String {
-    // The durable counters the window's AUDIT page reads, not a recount of
-    // only the transcript window this client happens to hold.
-    let calls = session.audit.calls as usize;
-    let turns = session.audit.turns as usize;
-    let refused = session
-        .approvals
-        .iter()
-        .filter(|approval| approval.status == ApprovalStatus::Rejected)
-        .count();
-    let mut line = match filter {
-        Some(filter) => {
-            let hits = session
-                .tool_calls
-                .iter()
-                .filter(|call| audit_matches(call, filter))
-                .count();
-            format!("audit · {hits} of {calls} call(s) match \"{filter}\"")
-        }
-        None => format!("audit · {calls} call(s) in {turns} turn(s)"),
-    };
-    if refused > 0 {
-        line.push_str(&format!(" · {refused} refused"));
-    }
-    line.push_str(" · Esc closes · Up/Down scrolls");
-    line
-}
-
 /// The card an empty session opens on: the desktop's hero, as terminal rows.
 ///
 /// A window opens on a hero that says where the reader is - the folder the
@@ -13755,6 +15276,135 @@ fn config_summary(config: &SessionConfig) -> String {
 /// the same rows rather than keeping a counter that a reload would lose. A
 /// provider that reports more cached tokens than prompt tokens is reporting
 /// nonsense, and the desktop's own sum clamps that rather than carrying it.
+/// The files the session patched, with the rows each patch added and removed.
+/// What the turn spent its time on: planning before the first call, the tools
+/// themselves, the patches, and the wait after the last one.
+fn turn_phases(
+    session: &SessionProjection,
+    last: &crate::runtime::contract::ExecutionView,
+) -> Vec<board::Phase> {
+    let calls: Vec<&ToolCallView> = session
+        .tool_calls
+        .iter()
+        .filter(|call| call.started_at >= last.started_at)
+        .collect();
+    if calls.is_empty() {
+        return Vec::new();
+    }
+    let end = last.finished_at.unwrap_or_else(chrono::Utc::now);
+    let first = calls
+        .iter()
+        .map(|call| call.started_at)
+        .min()
+        .unwrap_or(end);
+    let planning = (first - last.started_at).num_milliseconds().max(0);
+    let mut patched = 0i64;
+    let mut calls_ms = 0i64;
+    for call in &calls {
+        let span = call.duration_ms.unwrap_or(0) as i64;
+        calls_ms += span;
+        if call.tool == "patch" || call.tool == "apply_patch" {
+            patched += span;
+        }
+    }
+    let last_end = calls
+        .iter()
+        .filter_map(|call| call.finished_at)
+        .max()
+        .unwrap_or(first);
+    let review = (end - last_end).num_milliseconds().max(0);
+    let span = |ms: i64| format!("{:.1}s", ms as f64 / 1000.0);
+    let mut phases = vec![
+        ("Planning".to_string(), span(planning)),
+        ("Tool Calls".to_string(), span(calls_ms - patched)),
+        ("Applying Changes".to_string(), span(patched)),
+        ("Review & Finalize".to_string(), span(review)),
+    ];
+    // The design marks finished phases green and the one in flight blue. A
+    // terminal run is finished; a live one has its last phase in flight and
+    // everything before it done; an abandoned run leaves the rest pending.
+    let live = matches!(
+        last.status,
+        ExecutionStatus::Queued | ExecutionStatus::Running | ExecutionStatus::WaitingApproval
+    );
+    let abandoned = matches!(
+        last.status,
+        ExecutionStatus::Failed
+            | ExecutionStatus::Interrupted
+            | ExecutionStatus::NeedsIntervention
+            | ExecutionStatus::Cancelled
+    );
+    let count = phases.len();
+    phases
+        .drain(..)
+        .enumerate()
+        .map(|(index, (name, span))| {
+            let state = if live {
+                if index + 1 == count {
+                    board::PhaseState::Active
+                } else {
+                    board::PhaseState::Done
+                }
+            } else if abandoned {
+                if index + 1 == count {
+                    board::PhaseState::Pending
+                } else {
+                    board::PhaseState::Done
+                }
+            } else {
+                board::PhaseState::Done
+            };
+            board::Phase { name, span, state }
+        })
+        .collect()
+}
+
+fn changed_files(session: &SessionProjection) -> Vec<(String, usize, usize)> {
+    use std::collections::BTreeMap;
+    let mut files: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for call in &session.tool_calls {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&call.args) else {
+            continue;
+        };
+        let Some(patch) = value.get("patch").and_then(|patch| patch.as_str()) else {
+            continue;
+        };
+        let mut file: Option<String> = None;
+        for line in patch.lines() {
+            if let Some(rest) = line
+                .strip_prefix("+++ b/")
+                .or_else(|| line.strip_prefix("+++ "))
+            {
+                file = Some(rest.trim().to_string());
+                continue;
+            }
+            if let Some(rest) = line
+                .strip_prefix("*** Update File: ")
+                .or_else(|| line.strip_prefix("*** Add File: "))
+            {
+                file = Some(rest.trim().to_string());
+                continue;
+            }
+            if line.starts_with("+++") || line.starts_with("---") || line.starts_with("***") {
+                continue;
+            }
+            let Some(path) = &file else {
+                continue;
+            };
+            let entry = files.entry(path.clone()).or_default();
+            if line.starts_with('+') {
+                entry.0 += 1;
+            } else if line.starts_with('-') {
+                entry.1 += 1;
+            }
+        }
+    }
+    files
+        .into_iter()
+        .map(|(path, (added, removed))| (path, added, removed))
+        .collect()
+}
+
 fn session_usage(session: &SessionProjection) -> Option<TurnUsage> {
     let mut total = TurnUsage::default();
     for usage in session.messages.iter().filter_map(|message| message.usage) {
@@ -13763,18 +15413,6 @@ fn session_usage(session: &SessionProjection) -> Option<TurnUsage> {
         total.cached_tokens += usage.cached_tokens.min(usage.prompt_tokens);
     }
     (!total.is_empty()).then_some(total)
-}
-
-/// The header's usage chip: the desktop's pill in one fragment.
-///
-/// It shows the compact total the pill shows, plus the cache share when the
-/// provider reported one; `/usage` is where the exact figures are.
-fn usage_chip(usage: &TurnUsage) -> String {
-    let total = crate::runtime::format::human_tokens(usage.total());
-    match crate::runtime::format::cache_hit_percent(usage.cached_tokens, usage.prompt_tokens) {
-        Some(percent) => format!("usage {total} · {percent}% cached"),
-        None => format!("usage {total}"),
-    }
 }
 
 /// The answer `/copy` puts on the clipboard: the `from_end`-th message the
@@ -14503,6 +16141,38 @@ fn pending_question(session: &SessionProjection) -> Option<(usize, Vec<AskedQues
     if call.status != ToolCallStatus::Completed {
         return None;
     }
+    // An ask ends its turn. Work after the call means the turn moved on -
+    // the model continued on its own, or the reader answered and the next
+    // step began - so the card is history, not a live question.
+    if index + 1 < session.tool_calls.len() {
+        return None;
+    }
+    // A later execution is a later turn: the question belonged to the turn
+    // that already ended.
+    if let Some(execution) = call.execution_id
+        && let Some(position) = session
+            .executions
+            .iter()
+            .position(|view| view.execution_id == execution)
+        && position + 1 < session.executions.len()
+    {
+        return None;
+    }
+    if let Some(parent) = &call.message_id
+        && let Some(parent) = session
+            .messages
+            .iter()
+            .position(|message| &message.message_id == parent)
+        && session
+            .messages
+            .iter()
+            .skip(parent + 1)
+            .any(|message| message.role == MessageRole::User)
+    {
+        // A reader turn after the assistant that asked is the answer. Order,
+        // not clocks: stored transcripts may leave every message time equal.
+        return None;
+    }
     if session
         .messages
         .iter()
@@ -14633,47 +16303,6 @@ fn flush_folded(
     pending.clear();
 }
 
-/// The desktop's closing card: the files the session's patches touched, and
-/// the lines they added and removed.
-fn changes_card(
-    session: &crate::runtime::contract::SessionProjection,
-    width: usize,
-) -> Option<Vec<String>> {
-    let mut files = 0usize;
-    let mut added = 0usize;
-    let mut removed = 0usize;
-    for call in &session.tool_calls {
-        if call.status != ToolCallStatus::Completed {
-            continue;
-        }
-        for line in call.args.lines() {
-            if line.starts_with("*** Update File:") || line.starts_with("*** Add File:") {
-                files += 1;
-            } else if line.starts_with('+') && !line.starts_with("+++") {
-                added += 1;
-            } else if line.starts_with('-') && !line.starts_with("---") {
-                removed += 1;
-            }
-        }
-    }
-    if files == 0 && added == 0 && removed == 0 {
-        return None;
-    }
-    Some(wrap(
-        "± ",
-        &format!("{files} file(s) · +{added} −{removed}"),
-        width,
-    ))
-}
-
-/// One pane offset moved by `delta` and clamped to the rows the pane last drew,
-/// so a key held at the head or tail never grows a phantom distance.
-fn clamp_scroll(offset: usize, delta: isize, rows: usize, len: usize) -> usize {
-    let rows = rows.max(2);
-    let max = len.saturating_sub(rows - 1);
-    (offset as isize + delta).clamp(0, max as isize) as usize
-}
-
 /// The tone a transcript row paints in, read from the shape it was built
 /// with: a right-aligned prompt, an indented answer, a step, a rule.
 fn tone_of_row(text: &str) -> Tone {
@@ -14700,6 +16329,745 @@ fn tone_of_row(text: &str) -> Tone {
     }
 }
 
+/// Inset a card's rows from the transcript's edges, the way the design leaves
+/// air around every execution card instead of running its border into the
+/// column's own.
+fn card_inset(
+    rows: Vec<(String, Vec<Span<'static>>)>,
+    width: usize,
+    skin: Skin,
+) -> Vec<(String, Vec<Span<'static>>)> {
+    rows.into_iter()
+        .map(|(text, mut spans)| {
+            let text = format!("  {text}");
+            spans.insert(0, Span::styled("  ".to_string(), skin.style(Tone::Body)));
+            let used: usize = spans.iter().map(|span| cells(&span.content)).sum();
+            if used < width {
+                spans.push(Span::styled(
+                    " ".repeat(width - used),
+                    skin.style(Tone::Body),
+                ));
+            }
+            (text, spans)
+        })
+        .collect()
+}
+
+/// Split a run list at a cell boundary, keeping every span's style.
+fn split_spans_at(spans: &[Span<'static>], at: usize) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
+    let mut prefix = Vec::new();
+    let mut suffix = Vec::new();
+    let mut used = 0usize;
+    let mut split = false;
+    for span in spans {
+        if split {
+            suffix.push(span.clone());
+            continue;
+        }
+        let width = cells(&span.content);
+        if used + width <= at {
+            prefix.push(span.clone());
+            used += width;
+            continue;
+        }
+        let remaining = at.saturating_sub(used);
+        let (head, tail) = cut_cells(&span.content, remaining);
+        if !head.is_empty() {
+            prefix.push(Span::styled(head, span.style));
+        }
+        if !tail.is_empty() {
+            suffix.push(Span::styled(tail, span.style));
+        }
+        split = true;
+    }
+    (prefix, suffix)
+}
+
+/// Split text at a cell boundary without the ellipsis a truncation adds.
+fn cut_cells(text: &str, limit: usize) -> (String, String) {
+    let mut used = 0usize;
+    for (index, character) in text.char_indices() {
+        let width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if used + width > limit {
+            return (text[..index].to_string(), text[index..].to_string());
+        }
+        used += width;
+    }
+    (text.to_string(), String::new())
+}
+
+/// Replace the cells [start, start + width) of a painted row with a floating
+/// card, keeping the spans on either side.
+fn overlay_line(line: &mut Line<'static>, start: usize, width: usize, overlay: Vec<Span<'static>>) {
+    let (prefix, rest) = split_spans_at(&line.spans, start);
+    let (_, suffix) = split_spans_at(&rest, width);
+    line.spans = prefix;
+    line.spans.extend(overlay);
+    line.spans.extend(suffix);
+}
+
+/// The turn under the pointer as a small card: who spoke when, the prompt and
+/// the answer that closed it.
+fn turn_tooltip(
+    preview: &TurnPreview,
+    index: usize,
+    width: usize,
+    skin: Skin,
+) -> Vec<(String, Vec<Span<'static>>)> {
+    let at = preview
+        .at
+        .with_timezone(&chrono::Local)
+        .format("%H:%M")
+        .to_string();
+    let title = format!(" TURN {}  ·  {at}", index + 1);
+    let mut rows = vec![
+        card_top(width, skin),
+        card_line(
+            width,
+            vec![(title, Tone::Cyan)],
+            vec![("jump ↵".to_string(), Tone::Muted)],
+            skin,
+        ),
+    ];
+    let prompt: Vec<String> = wrap("", preview.user.trim(), width.saturating_sub(6))
+        .into_iter()
+        .take(2)
+        .collect();
+    for line in prompt {
+        rows.push(card_line(
+            width,
+            vec![(" ".to_string(), Tone::Body), (line, Tone::Body)],
+            Vec::new(),
+            skin,
+        ));
+    }
+    let answer = preview.assistant.trim();
+    let answer = match answer.is_empty() {
+        true => "no reply yet".to_string(),
+        false => answer.to_string(),
+    };
+    let answer_rows: Vec<String> = wrap("", &answer, width.saturating_sub(6))
+        .into_iter()
+        .take(2)
+        .collect();
+    for line in answer_rows {
+        rows.push(card_line(
+            width,
+            vec![(line, Tone::Muted)],
+            Vec::new(),
+            skin,
+        ));
+    }
+    rows.push(card_bottom(width, skin));
+    rows
+}
+/// How long a call took, in the design's one-decimal seconds. A running call
+/// measures against the clock the frame is painted at.
+fn card_span(call: &ToolCallView) -> String {
+    let ms = call
+        .duration_ms
+        .filter(|ms| *ms > 0)
+        .or_else(|| {
+            call.finished_at
+                .map(|finished| (finished - call.started_at).num_milliseconds().max(0) as u64)
+        })
+        .unwrap_or_else(|| (Utc::now() - call.started_at).num_milliseconds().max(0) as u64);
+    if ms == 0 {
+        "-".to_string()
+    } else if ms < 100 {
+        "<0.1s".to_string()
+    } else {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    }
+}
+
+/// The design's verb for a tool call: what the card leads with.
+fn tool_verb(tool: &str) -> String {
+    let verb = match tool {
+        "read_file" | "read" | "read_many_files" => "Read",
+        "write_file" | "create_file" | "edit_file" | "update_file" | "delete_file" => "Update",
+        "patch" | "apply_patch" => "Apply changes",
+        "bash" | "shell" | "exec" | "run" | "run_command" => "Run",
+        "grep" | "rg" | "search" | "search_files" => "Search",
+        "glob" | "list_dir" | "list_files" | "ls" => "List",
+        "web_fetch" | "fetch" | "http_get" => "Fetch",
+        "web_search" => "Search web",
+        "update_plan" => "Plan",
+        "ask_user" => "Ask",
+        "spawn_subagent" | "subagent" => "Delegate",
+        _ => return tool.replace('_', " "),
+    };
+    verb.to_string()
+}
+
+/// The files a patch call names, with the rows it added and removed.
+fn patch_files(args: &str) -> Vec<(String, usize, usize)> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(args) else {
+        return Vec::new();
+    };
+    let Some(patch) = value.get("patch").and_then(|patch| patch.as_str()) else {
+        return Vec::new();
+    };
+    use std::collections::BTreeMap;
+    let mut files: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut file: Option<String> = None;
+    for line in patch.lines() {
+        if let Some(rest) = line
+            .strip_prefix("+++ b/")
+            .or_else(|| line.strip_prefix("+++ "))
+        {
+            file = Some(rest.trim().to_string());
+            continue;
+        }
+        if line.starts_with("+++") || line.starts_with("---") {
+            continue;
+        }
+        let Some(path) = &file else {
+            continue;
+        };
+        let entry = files.entry(path.clone()).or_default();
+        if line.starts_with('+') {
+            entry.0 += 1;
+        } else if line.starts_with('-') {
+            entry.1 += 1;
+        }
+    }
+    files
+        .into_iter()
+        .map(|(path, (added, removed))| (path, added, removed))
+        .collect()
+}
+
+/// The card's top edge, in the design's quiet border ink.
+fn card_top(width: usize, skin: Skin) -> (String, Vec<Span<'static>>) {
+    let text = format!("╭{}╮", "─".repeat(width.saturating_sub(2)));
+    (
+        text.clone(),
+        vec![Span::styled(text, skin.card(skin.style(Tone::Border)))],
+    )
+}
+
+/// The card's bottom edge.
+fn card_bottom(width: usize, skin: Skin) -> (String, Vec<Span<'static>>) {
+    let text = format!("╰{}╯", "─".repeat(width.saturating_sub(2)));
+    (
+        text.clone(),
+        vec![Span::styled(text, skin.card(skin.style(Tone::Border)))],
+    )
+}
+
+/// Clip runs to width cells, dropping whatever no longer fits.
+fn clip_runs(runs: &mut Vec<(String, Tone)>, width: usize) {
+    let mut left = width;
+    let mut clipped: Vec<(String, Tone)> = Vec::new();
+    for (text, tone) in runs.drain(..) {
+        let text = truncate(&text, left);
+        left = left.saturating_sub(cells(&text));
+        if !text.is_empty() {
+            clipped.push((text, tone));
+        }
+        if left == 0 {
+            break;
+        }
+    }
+    *runs = clipped;
+}
+
+/// One row inside a card: the border, one cell of air, the left runs, the
+/// right runs held against the far edge, and the closing border.
+fn card_line(
+    width: usize,
+    mut left: Vec<(String, Tone)>,
+    mut right: Vec<(String, Tone)>,
+    skin: Skin,
+) -> (String, Vec<Span<'static>>) {
+    let inner = width.saturating_sub(4);
+    let right_width: usize = right.iter().map(|(text, _)| cells(text)).sum();
+    let left_budget = inner.saturating_sub(right_width + 1);
+    clip_runs(&mut left, left_budget);
+    clip_runs(&mut right, inner);
+    let left_width: usize = left.iter().map(|(text, _)| cells(text)).sum();
+    let right_width: usize = right.iter().map(|(text, _)| cells(text)).sum();
+    let pad = inner.saturating_sub(left_width + right_width);
+    let mut text = String::from("│ ");
+    for (part, _) in &left {
+        text.push_str(part);
+    }
+    text.push_str(&" ".repeat(pad));
+    for (part, _) in &right {
+        text.push_str(part);
+    }
+    text.push_str(" │");
+    let mut spans: Vec<Span<'static>> =
+        vec![Span::styled("│ ", skin.card(skin.style(Tone::Border)))];
+    spans.extend(
+        left.into_iter()
+            .map(|(part, tone)| Span::styled(part, skin.card(skin.style(tone)))),
+    );
+    spans.push(Span::styled(
+        " ".repeat(pad),
+        skin.card(skin.style(Tone::Body)),
+    ));
+    spans.extend(
+        right
+            .into_iter()
+            .map(|(part, tone)| Span::styled(part, skin.card(skin.style(tone)))),
+    );
+    spans.push(Span::styled(" │", skin.card(skin.style(Tone::Border))));
+    (text, spans)
+}
+
+fn nested_box(
+    width: usize,
+    rows: Vec<Vec<(String, Tone)>>,
+    skin: Skin,
+) -> Vec<(String, Vec<Span<'static>>)> {
+    let inset = 3usize;
+    // The nested card sits three cells in from each edge of the outer card,
+    // inside the outer card's own borders.
+    let nested = width.saturating_sub(inset * 2 + 2).max(4);
+    let mut painted = Vec::new();
+    let top_text = format!(
+        "{}╭{}╮{}",
+        " ".repeat(inset),
+        "─".repeat(nested.saturating_sub(2)),
+        " ".repeat(inset)
+    );
+    painted.push((
+        top_text.clone(),
+        vec![
+            Span::styled(" ".repeat(inset), skin.inset(skin.style(Tone::Body))),
+            Span::styled(
+                format!("╭{}╮", "─".repeat(nested.saturating_sub(2))),
+                skin.inset(skin.style(Tone::Border)),
+            ),
+            Span::styled(" ".repeat(inset), skin.inset(skin.style(Tone::Body))),
+        ],
+    ));
+    for row in rows {
+        let mut runs = row;
+        clip_runs(&mut runs, nested.saturating_sub(4));
+        let used: usize = runs.iter().map(|(text, _)| cells(text)).sum();
+        let pad = nested.saturating_sub(4).saturating_sub(used);
+        let mut text = format!("{}│ ", " ".repeat(inset));
+        for (part, _) in &runs {
+            text.push_str(part);
+        }
+        text.push_str(&" ".repeat(pad));
+        text.push_str(" │");
+        text.push_str(&" ".repeat(inset));
+        let mut spans: Vec<Span<'static>> = vec![
+            Span::styled(" ".repeat(inset), skin.inset(skin.style(Tone::Body))),
+            Span::styled("│ ", skin.inset(skin.style(Tone::Border))),
+        ];
+        spans.extend(
+            runs.into_iter()
+                .map(|(part, tone)| Span::styled(part, skin.inset(skin.style(tone)))),
+        );
+        spans.push(Span::styled(
+            " ".repeat(pad),
+            skin.inset(skin.style(Tone::Body)),
+        ));
+        spans.push(Span::styled(" │", skin.inset(skin.style(Tone::Border))));
+        spans.push(Span::styled(
+            " ".repeat(inset),
+            skin.inset(skin.style(Tone::Body)),
+        ));
+        painted.push((text, spans));
+    }
+    let bottom_text = format!(
+        "{}╰{}╯{}",
+        " ".repeat(inset),
+        "─".repeat(nested.saturating_sub(2)),
+        " ".repeat(inset)
+    );
+    painted.push((
+        bottom_text.clone(),
+        vec![
+            Span::styled(" ".repeat(inset), skin.inset(skin.style(Tone::Body))),
+            Span::styled(
+                format!("╰{}╯", "─".repeat(nested.saturating_sub(2))),
+                skin.inset(skin.style(Tone::Border)),
+            ),
+            Span::styled(" ".repeat(inset), skin.inset(skin.style(Tone::Body))),
+        ],
+    ));
+    painted
+}
+
+/// The speaker row above a turn: the avatar, the name and the clock.
+fn message_heading(
+    message: &MessageView,
+    skin: Skin,
+    width: usize,
+) -> (String, Vec<Span<'static>>) {
+    let avatar = match message.role {
+        MessageRole::User => "◉",
+        MessageRole::Assistant => "✦",
+    };
+    let at = message
+        .at
+        .with_timezone(&chrono::Local)
+        .format("%H:%M:%S")
+        .to_string();
+    // The avatar carries the role; the design does not repeat its name.
+    let text = format!("{avatar}  {at}");
+    let mut spans = vec![
+        Span::styled(avatar.to_string(), skin.style(Tone::Cyan)),
+        Span::styled(format!("  {at}"), skin.style(Tone::Muted)),
+    ];
+    // The reader's own turn sits on the right; the assistant's on the left.
+    if message.role == MessageRole::User {
+        let pad = width.saturating_sub(cells(&text));
+        if pad > 0 {
+            let mut right = vec![Span::styled(" ".repeat(pad), skin.style(Tone::Body))];
+            right.append(&mut spans);
+            return (format!("{}{text}", " ".repeat(pad)), right);
+        }
+    }
+    (text, spans)
+}
+
+/// A user turn as the design's bubble: a raised fill inset under the name.
+fn user_bubble(text: &str, width: usize, skin: Skin) -> Vec<(String, Vec<Span<'static>>)> {
+    // Wrap first, so the bubble hugs the longest painted line. The reader's
+    // lines end against the same right edge; only the longest needs no lead.
+    let cap = ((width * 82 / 100).max(4))
+        .min(width.saturating_sub(1))
+        .max(1);
+    let lines = wrap("", text, cap);
+    let widest = lines.iter().map(|line| cells(line)).max().unwrap_or(0);
+    let bubble = widest.min(width).max(1);
+    let left = width.saturating_sub(bubble);
+    let mut rows = Vec::new();
+    for line in lines {
+        let line = line.trim_end().to_string();
+        let lead = bubble.saturating_sub(cells(&line));
+        let mut text_row = String::new();
+        text_row.push_str(&" ".repeat(left));
+        text_row.push_str(&" ".repeat(lead));
+        text_row.push_str(&line);
+        let spans: Vec<Span<'static>> = vec![
+            Span::styled(" ".repeat(left), skin.style(Tone::Body)),
+            Span::styled(" ".repeat(lead), skin.style(Tone::Bubble)),
+            Span::styled(line, skin.style(Tone::Bubble)),
+        ];
+        rows.push((text_row, spans));
+    }
+    rows
+}
+
+/// A plan card: the finished checklist the design shows above the calls.
+fn plan_card(plan: &[PlanItemView], width: usize, skin: Skin) -> Vec<(String, Vec<Span<'static>>)> {
+    let done = plan
+        .iter()
+        .filter(|step| step.status == PlanItemStatus::Completed)
+        .count();
+    let _ = done;
+    let (text, spans) = card_line(
+        width,
+        vec![
+            (" ✔".to_string(), Tone::Ok),
+            (" Plan".to_string(), Tone::Strong),
+            (format!("  {} steps", plan.len()), Tone::Muted),
+        ],
+        Vec::new(),
+        skin,
+    );
+    let mut rows = vec![
+        card_top(width, skin),
+        (text, spans),
+        card_bottom(width, skin),
+    ];
+    rows.push((
+        String::new(),
+        vec![Span::styled(String::new(), skin.style(Tone::Body))],
+    ));
+    rows
+}
+
+/// A shell command as the short phrase the design puts on its card: the first
+/// step that is not a directory change, so a reader sees what the call does
+/// rather than the scaffold it runs in.
+fn command_brief(command: &str) -> String {
+    let mut brief = command;
+    for segment in command.split("&&") {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        if segment.starts_with("cd ") || segment.starts_with("cd\t") {
+            continue;
+        }
+        brief = segment;
+        break;
+    }
+    truncate(brief, 56)
+}
+
+/// One tool call as the design's execution card: its verdict, verb, argument,
+/// clock and, when the reader expands it, its own record in place.
+fn call_card(
+    call: &ToolCallView,
+    width: usize,
+    skin: Skin,
+    expanded: bool,
+) -> Vec<(String, Vec<Span<'static>>)> {
+    let (glyph, tone) = match call.status {
+        ToolCallStatus::Running => ("▶", Tone::Accent),
+        ToolCallStatus::Completed => ("✔", Tone::Ok),
+        ToolCallStatus::Failed => ("✗", Tone::Error),
+    };
+    let verb = tool_verb(&call.tool);
+    let patch = patch_files(&call.args);
+    let argument = if call.tool == "patch" || call.tool == "apply_patch" {
+        match patch.len() {
+            0 => String::new(),
+            1 => patch[0].0.clone(),
+            n => format!("{n} files"),
+        }
+    } else if matches!(
+        call.tool.as_str(),
+        "bash" | "shell" | "exec" | "run" | "run_command"
+    ) {
+        command_brief(call.summary.trim())
+    } else {
+        call.summary.trim().to_string()
+    };
+    let span = card_span(call);
+    let chevron = if expanded { "⌃" } else { "⌄" };
+    let clock = format!("{span}  {chevron}");
+    let (text, spans) = card_line(
+        width,
+        vec![
+            (format!(" {glyph}"), tone),
+            (format!(" {verb}"), Tone::Strong),
+            (format!("  {argument}"), Tone::Muted),
+        ],
+        vec![(clock, Tone::Muted)],
+        skin,
+    );
+    let mut rows = vec![card_top(width, skin), (text, spans)];
+    if expanded {
+        // The call's own record, in place: its state and clock, then the
+        // input and the output behind the card. The full Inspector stays one
+        // command away for a scrollable read.
+        let started = call
+            .started_at
+            .with_timezone(&chrono::Local)
+            .format("%H:%M:%S")
+            .to_string();
+        rows.push(card_line(
+            width,
+            vec![
+                (format!("  {}", status_word(call.status)), tone),
+                (format!("  step {}", call.step), Tone::Muted),
+                (format!("  {started}"), Tone::Muted),
+            ],
+            Vec::new(),
+            skin,
+        ));
+        if !call.args.trim().is_empty() && !call_is_preview(call) {
+            rows.push(card_line(
+                width,
+                vec![(" input".to_string(), Tone::Muted)],
+                Vec::new(),
+                skin,
+            ));
+            rows.extend(nested_box(
+                width,
+                block_rows(&call.args, width.saturating_sub(10), 6),
+                skin,
+            ));
+        }
+        if let Some(output) = &call.output
+            && !call_is_preview(call)
+        {
+            rows.push(card_line(
+                width,
+                vec![(" output".to_string(), Tone::Muted)],
+                Vec::new(),
+                skin,
+            ));
+            rows.extend(nested_box(
+                width,
+                block_rows(output, width.saturating_sub(10), usize::MAX),
+                skin,
+            ));
+        } else if call_is_preview(call) {
+            rows.push(card_line(
+                width,
+                vec![("  full record unavailable".to_string(), Tone::Muted)],
+                Vec::new(),
+                skin,
+            ));
+        }
+        if !patch.is_empty() {
+            rows.push(card_line(
+                width,
+                vec![(" files".to_string(), Tone::Muted)],
+                Vec::new(),
+                skin,
+            ));
+            let files: Vec<Vec<(String, Tone)>> = patch
+                .iter()
+                .map(|(path, added, removed)| {
+                    vec![
+                        ("+".to_string(), Tone::Add),
+                        (format!("  {path}"), Tone::Body),
+                        (format!("  +{added}"), Tone::Add),
+                        (format!(" -{removed}"), Tone::Remove),
+                    ]
+                })
+                .collect();
+            rows.extend(nested_box(width, files, skin));
+        }
+    }
+    rows.push(card_bottom(width, skin));
+    rows.push((
+        String::new(),
+        vec![Span::styled(String::new(), skin.style(Tone::Body))],
+    ));
+    rows
+}
+
+/// Pull one string field out of a JSON-like record even when the text carries
+/// raw newlines inside the value (the Host stores long tool output that way).
+fn raw_json_field(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = text.find(&needle)? + needle.len();
+    let mut out = String::new();
+    let mut escaped = false;
+    for character in text[start..].chars() {
+        if escaped {
+            out.push(match character {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                '"' => '"',
+                '\\' => '\\',
+                other => other,
+            });
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == '"' {
+            break;
+        } else {
+            out.push(character);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// A call's stored text as the reader should see it: a JSON envelope's
+/// payload where there is one, pretty JSON otherwise, and decoded escapes for
+/// plain text.
+fn block_text(text: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        if let Some(content) = value
+            .get("data")
+            .and_then(|data| data.get("content"))
+            .and_then(|content| content.as_str())
+        {
+            return content.to_string();
+        }
+        if let Some(output) = value.get("output").and_then(|output| output.as_str()) {
+            return output.to_string();
+        }
+        if (value.is_object() || value.is_array())
+            && let Ok(pretty) = serde_json::to_string_pretty(&value)
+        {
+            return pretty;
+        }
+    }
+    // Tool records whose content carries raw newlines are not valid JSON; the
+    // envelope still names the payload, so take it directly.
+    if let Some(content) = raw_json_field(text, "content") {
+        return content;
+    }
+    if let Some(output) = raw_json_field(text, "output") {
+        return output;
+    }
+    text.replace(r#"\r\n"#, "\n")
+        .replace(r#"\n"#, "\n")
+        .replace(r#"\t"#, "\t")
+        .replace(r#"\r"#, "")
+}
+
+/// Text as nested-card rows: wrapped to the inset, capped, and marked when
+/// the cap cut it. Control characters are removed before they reach a cell.
+fn block_rows(text: &str, width: usize, cap: usize) -> Vec<Vec<(String, Tone)>> {
+    let text = block_text(text).replace('\t', "    ");
+    let mut rows: Vec<Vec<(String, Tone)>> = Vec::new();
+    for line in text.lines() {
+        if rows.len() >= cap {
+            continue;
+        }
+        let line = without_controls(line.trim_end());
+        for piece in wrap("", &line, width) {
+            if rows.len() >= cap {
+                break;
+            }
+            rows.push(vec![(piece, Tone::Body)]);
+        }
+    }
+    let total = text.lines().count();
+    if total > cap {
+        rows.push(vec![(
+            format!("… {} more line(s)", total - cap),
+            Tone::Muted,
+        )]);
+    }
+    rows
+}
+
+/// The closing card: the files the turn patched and the rows it added or
+/// removed, exactly where the design puts it before the last answer.
+fn changes_card(
+    files: &[(String, usize, usize)],
+    span: &str,
+    width: usize,
+    skin: Skin,
+) -> Vec<(String, Vec<Span<'static>>)> {
+    let (text, spans) = card_line(
+        width,
+        vec![
+            (" ✔".to_string(), Tone::Ok),
+            (" Apply changes".to_string(), Tone::Strong),
+            (
+                format!(
+                    "  ({} file{})",
+                    files.len(),
+                    if files.len() == 1 { "" } else { "s" }
+                ),
+                Tone::Muted,
+            ),
+        ],
+        vec![(format!("{span}  ⌄"), Tone::Muted)],
+        skin,
+    );
+    let rows: Vec<Vec<(String, Tone)>> = files
+        .iter()
+        .map(|(path, added, removed)| {
+            vec![
+                ("+".to_string(), Tone::Add),
+                (format!("  {path}"), Tone::Body),
+                (format!("  +{added}"), Tone::Add),
+                (format!(" -{removed}"), Tone::Remove),
+            ]
+        })
+        .collect();
+    let mut painted = vec![card_top(width, skin), (text, spans)];
+    painted.extend(nested_box(width, rows, skin));
+    painted.push(card_bottom(width, skin));
+    painted.push((
+        String::new(),
+        vec![Span::styled(String::new(), skin.style(Tone::Body))],
+    ));
+    painted
+}
+
 fn tool_lines(call: &ToolCallView, width: usize) -> Vec<String> {
     let (marker, verdict) = match call.status {
         ToolCallStatus::Running => ("⚙ ", "running"),
@@ -14711,15 +17079,24 @@ fn tool_lines(call: &ToolCallView, width: usize) -> Vec<String> {
     } else {
         format!(" {}", call.summary)
     };
+    // The card's right edge carries the clock and the disclosure, the way the
+    // design puts the duration across from the action.
     let duration = call
         .duration_ms
-        .map(|ms| format!(" · {ms}ms"))
+        .map(|ms| format!("{ms}ms"))
         .unwrap_or_default();
-    let mut lines = wrap(
-        marker,
-        &format!("{}{summary}{duration} · {verdict}", call.tool),
-        width,
-    );
+    let chevron = if call.output.is_some() { " ⌄" } else { "" };
+    let right = format!("{duration}{chevron}");
+    let left = format!("{marker}{}{summary}", call.tool);
+    let left_width = width.saturating_sub(cells(&right) + 1);
+    let left = truncate(&left, left_width);
+    let mut lines = vec![format!(
+        "{left}{}{right}",
+        " ".repeat(width.saturating_sub(cells(&left) + cells(&right)))
+    )];
+    if lines[0].trim().is_empty() {
+        lines = vec![verdict.to_string()];
+    }
     // A failed call's output is the reader's next question; a completed one's
     // can be long, so only the failure expands.
     if call.status == ToolCallStatus::Failed
@@ -15209,90 +17586,7 @@ fn status_word(status: ToolCallStatus) -> &'static str {
     }
 }
 
-/// A 0xRRGGBB colour as a ratatui colour (the shell grid's cells).
-fn rgb(color: u32) -> Color {
-    Color::Rgb(
-        ((color >> 16) & 0xFF) as u8,
-        ((color >> 8) & 0xFF) as u8,
-        (color & 0xFF) as u8,
-    )
-}
-
 /// One horizontal rule, exactly `width` cells.
-fn rule(width: usize) -> String {
-    "─".repeat(width)
-}
-
-/// The concept's header bar: the brand and the frame's facts on the left, the
-/// host's verdict against the right edge.
-///
-/// The mock reserves its right edge for the connection state, so a reader finds
-/// that fact in the same place whether they are looking at the concept or the
-/// terminal. When the two halves do not both fit, the facts give way first: the
-/// verdict is one word, and the facts are all re-derivable from the transcript.
-fn header_bar(
-    left: &[(String, Tone)],
-    right: &(String, Tone),
-    width: usize,
-) -> Vec<(String, Tone)> {
-    let right_width = cells(&right.0);
-    // A row narrower than the verdict itself has no edge to align to: the state
-    // is cut to what the row holds, because half of it is still the truth.
-    if right_width >= width {
-        return vec![(truncate(&right.0, width), right.1)];
-    }
-    // The gap that keeps the verdict off the facts even when the row is full.
-    let room = width.saturating_sub(right_width + 3);
-    let mut runs = fit_runs(left, room);
-    let used: usize = runs.iter().map(|(text, _)| cells(text)).sum();
-    let gap = width.saturating_sub(used + right_width);
-    if gap > 0 {
-        runs.push((" ".repeat(gap), Tone::Body));
-    }
-    runs.push((right.0.clone(), right.1));
-    runs
-}
-
-/// The concept's status bar: what the frame is set to at the left edge, the keys
-/// this state needs at the right.
-///
-/// A row too narrow for both keeps the keys: the mode describes the frame, and
-/// the keys change what the reader can do next.
-fn status_bar(mode: &str, keys: &str, width: usize) -> Vec<(String, Tone)> {
-    let used = cells(mode) + cells(keys);
-    if used + 3 > width {
-        return vec![(keys.to_string(), Tone::Muted)];
-    }
-    vec![
-        (mode.to_string(), Tone::Muted),
-        (" ".repeat(width - used), Tone::Body),
-        (keys.to_string(), Tone::Muted),
-    ]
-}
-
-/// The longest prefix of `runs` that fits `room` cells, the last one cut.
-///
-/// A bar is chrome, so a fact that does not fit is dropped rather than wrapped:
-/// a wrapped header would take a body row from the transcript.
-fn fit_runs(runs: &[(String, Tone)], room: usize) -> Vec<(String, Tone)> {
-    let mut fitted: Vec<(String, Tone)> = Vec::new();
-    let mut used = 0usize;
-    for (text, tone) in runs {
-        let needed = cells(text);
-        if used + needed <= room {
-            used += needed;
-            fitted.push((text.clone(), *tone));
-            continue;
-        }
-        let left = room.saturating_sub(used);
-        if left > 1 {
-            fitted.push((truncate(text, left), *tone));
-        }
-        break;
-    }
-    fitted
-}
-
 /// The width of `text` in terminal cells.
 ///
 /// A row is measured in the cells the terminal paints, not in characters: a
@@ -15408,6 +17702,22 @@ fn short(value: &str) -> String {
 
 /// Wrap `text` to `width` cells under `prefix`, breaking at spaces first and
 /// mid-word only when a single word cannot fit.
+/// One status message as the rows the frame paints, wrapped to its width.
+///
+/// The projection is a free function so a test can prove a reference list fits
+/// without constructing a connected client; [`App::status_rows`] is the thin
+/// reader of the live field.
+fn status_rows(status: Option<&(Level, String)>, width: usize) -> Vec<String> {
+    let Some((level, message)) = status else {
+        return Vec::new();
+    };
+    let prefix = match level {
+        Level::Info => "",
+        Level::Error => "error: ",
+    };
+    wrap(prefix, message, width)
+}
+
 fn wrap(prefix: &str, text: &str, width: usize) -> Vec<String> {
     let indent = " ".repeat(cells(prefix));
     wrap_rows(prefix, &indent, text, width)
@@ -15492,37 +17802,73 @@ const FENCE_GUTTER: &str = "│";
 /// through [`prose`], so a heading and a list arrive as a heading and a list
 /// instead of as the marks that wrote them.
 /// The user's turn: right-aligned rows, capped at the desktop's 82% bubble.
-/// The model's reasoning, as the desktop's disclosure row: a header naming
-/// the part and its first line, then the text indented under it.
-fn think_rows(reasoning: &str, width: usize) -> Vec<String> {
+/// The model's reasoning as the desktop's disclosure row: a header naming
+/// the part and its first line, then, when the reader opens it, the text
+/// indented under it.
+fn thinking_rows(
+    reasoning: &str,
+    expanded: bool,
+    width: usize,
+    skin: Skin,
+) -> Vec<(String, Vec<Span<'static>>)> {
     let reasoning = reasoning.trim();
     if reasoning.is_empty() {
         return Vec::new();
     }
-    let first = reasoning.lines().next().unwrap_or_default().trim();
-    let mut rows = wrap("▸ Think · ", first, width);
-    let mut shown = 0usize;
-    for line in reasoning.lines().skip(1).take(8) {
-        rows.extend(wrap("  ", line.trim_end(), width));
-        shown += 1;
+    let summary = reasoning
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default()
+        .trim();
+    let marker = if expanded { "▾" } else { "▸" };
+    let label = " Thinking";
+    let prefix_width = 1 + cells(label) + if summary.is_empty() { 0 } else { 3 };
+    let summary = truncate(summary, width.saturating_sub(prefix_width));
+    let text = if summary.is_empty() {
+        format!("{marker}{label}")
+    } else {
+        format!("{marker}{label} · {summary}")
+    };
+    let mut spans = vec![
+        Span::styled(marker.to_string(), skin.style(Tone::Accent)),
+        Span::styled(label.to_string(), skin.style(Tone::Strong)),
+    ];
+    if !summary.is_empty() {
+        spans.push(Span::styled(" · ".to_string(), skin.style(Tone::Muted)));
+        spans.push(Span::styled(summary, skin.style(Tone::Muted)));
     }
-    let rest = reasoning.lines().count().saturating_sub(shown + 1);
-    if rest > 0 {
-        rows.push(format!("  … {rest} more line(s)"));
+    let mut rows = vec![(text, spans)];
+    if expanded {
+        const CAP: usize = 40;
+        let mut shown = 0usize;
+        for line in reasoning.lines() {
+            for piece in wrap("  ", line.trim_end(), width) {
+                if shown >= CAP {
+                    break;
+                }
+                rows.push((
+                    piece.clone(),
+                    vec![Span::styled(piece, skin.style(Tone::Muted))],
+                ));
+                shown += 1;
+            }
+            if shown >= CAP {
+                break;
+            }
+        }
+        let total = reasoning.lines().count();
+        if total > CAP {
+            let rest = total - CAP;
+            rows.push((
+                format!("  … {rest} more line(s)"),
+                vec![Span::styled(
+                    format!("  … {rest} more line(s)"),
+                    skin.style(Tone::Muted),
+                )],
+            ));
+        }
     }
     rows
-}
-
-fn user_rows(text: &str, width: usize) -> Vec<String> {
-    let inner = (width * 82 / 100).max(16).min(width);
-    wrap("", text, inner)
-        .into_iter()
-        .map(|row| {
-            let row = row.trim_end().to_string();
-            let pad = width.saturating_sub(cells(&row));
-            format!("{}{row}", " ".repeat(pad))
-        })
-        .collect()
 }
 
 /// A checkpoint, drawn as a rule with the condensed history under it.
@@ -16215,8 +18561,25 @@ mod tests {
             SlashCommand::parse("/queue"),
             Some(SlashCommand::Queue(None))
         );
+        assert_eq!(
+            SlashCommand::parse("/queue steer"),
+            Some(SlashCommand::Queue(Some("steer".to_string())))
+        );
+        assert_eq!(
+            SlashCommand::parse("/queue steer 2"),
+            Some(SlashCommand::Queue(Some("steer 2".to_string())))
+        );
+        assert_eq!(
+            SlashCommand::parse("/steer go left"),
+            Some(SlashCommand::Steer("go left".to_string())),
+            "a steer is the reader's text, spaces included"
+        );
+        assert!(matches!(
+            SlashCommand::parse("/steer"),
+            Some(SlashCommand::Usage(_))
+        ));
         // The verdicts: approving takes nothing, and refusing keeps the reader's
-        // reason whole, because that sentence is the note the audit records.
+        // reason whole, because that sentence is the note the Host records.
         assert_eq!(SlashCommand::parse("/approve"), Some(SlashCommand::Approve));
         assert!(matches!(
             SlashCommand::parse("/approve now"),
@@ -16850,6 +19213,7 @@ mod tests {
         let at = Utc::now();
         let mut call = ToolCallView {
             execution_id: None,
+            message_id: None,
             step: 1,
             tool: "shell".to_string(),
             summary: "ls -la".to_string(),
@@ -16861,16 +19225,22 @@ mod tests {
             finished_at: None,
         };
         let running = tool_lines(&call, 60);
-        assert_eq!(running[0], "⚙ shell ls -la · running");
+        assert!(running[0].starts_with("⚙ shell ls -la"));
+        assert!(
+            !running[0].contains("ms"),
+            "a running call has no clock yet"
+        );
 
         call.status = ToolCallStatus::Completed;
         call.duration_ms = Some(12);
-        assert_eq!(tool_lines(&call, 60)[0], "✓ shell ls -la · 12ms · done");
+        let done = &tool_lines(&call, 60)[0];
+        assert!(done.starts_with("✓ shell ls -la"));
+        assert!(done.trim_end().ends_with("12ms"));
 
         call.status = ToolCallStatus::Failed;
         call.output = Some("exit 1\nno such file\nmore detail".to_string());
         let failed = tool_lines(&call, 60);
-        assert_eq!(failed[0], "✗ shell ls -la · 12ms · failed");
+        assert!(failed[0].starts_with("✗ shell ls -la"));
         assert_eq!(failed[1], "  exit 1");
         assert_eq!(failed.len(), 4, "three output rows, never the whole log");
     }
@@ -16882,6 +19252,7 @@ mod tests {
             "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-let old = 1;\n+let new = 2;\n";
         let call = ToolCallView {
             execution_id: None,
+            message_id: None,
             step: 2,
             tool: "patch".to_string(),
             summary: "src/lib.rs".to_string(),
@@ -16893,7 +19264,8 @@ mod tests {
             finished_at: Some(at),
         };
         let lines = tool_lines(&call, 60);
-        assert_eq!(lines[0], "✓ patch src/lib.rs · 4ms · done");
+        assert!(lines[0].starts_with("✓ patch src/lib.rs"));
+        assert!(lines[0].trim_end().ends_with("4ms"));
         assert_eq!(lines[1], "  - let old = 1;");
         assert_eq!(lines[2], "  + let new = 2;");
 
@@ -16954,7 +19326,7 @@ mod tests {
         // cursor lands on the row holding the character it precedes.
         let (rows, cursor) = composer(&"x".repeat(30), 20, 12);
         assert_eq!(rows.len(), 3, "ten cells per row");
-        assert_eq!(rows[0], "› xxxxxxxxxx");
+        assert_eq!(rows[0], "> xxxxxxxxxx");
         assert_eq!(rows[1], "  xxxxxxxxxx");
         // Twenty characters fill two rows exactly, so the cursor waits at the
         // end of the second one; the character it precedes opens the third.
@@ -16966,12 +19338,12 @@ mod tests {
         // it is at the block's second row, column zero.
         let input = "one\ntwo";
         let (rows, cursor) = composer(input, "one\n".len(), 12);
-        assert_eq!(rows, vec!["› one".to_string(), "  two".to_string()]);
+        assert_eq!(rows, vec!["> one".to_string(), "  two".to_string()]);
         assert_eq!(cursor, (1, 2));
 
         // An empty prompt is one row with the marker, cursor right after it.
         let (rows, cursor) = composer("", 0, 12);
-        assert_eq!(rows, vec!["› ".to_string()]);
+        assert_eq!(rows, vec!["> ".to_string()]);
         assert_eq!(cursor, (0, 2));
     }
 
@@ -16980,23 +19352,23 @@ mod tests {
     #[test]
     fn an_empty_composer_offers_the_boxes_own_invitation() {
         let runs = composer_hint(80);
-        assert_eq!(runs[0], ("› ".to_string(), Tone::Accent));
+        assert_eq!(runs[0], ("> ".to_string(), Tone::Accent));
         assert_eq!(
             runs[1].1,
             Tone::Muted,
             "the words are dimmer than the marker"
         );
-        assert!(runs[1].0.starts_with("Ask Bos"), "{:?}", runs[1].0);
+        assert!(runs[1].0.starts_with("Send a message"), "{:?}", runs[1].0);
         // A narrow frame keeps the marker and clips the words to the room the
         // marker leaves, rather than pushing the row past the frame.
         let narrow = composer_hint(12);
         let used: usize = narrow.iter().map(|(text, _)| cells(text)).sum();
         assert!(used <= 12, "{narrow:?} overflows a 12-cell frame");
-        assert_eq!(narrow[0].0, "› ");
+        assert_eq!(narrow[0].0, "> ");
         assert!(narrow[1].0.ends_with('…'), "{:?}", narrow[1].0);
         // The hint is the empty box's alone: a typed line paints its own words.
         let (rows, _) = composer("hi", 2, 12);
-        assert_eq!(rows, vec!["› hi".to_string()]);
+        assert_eq!(rows, vec!["> hi".to_string()]);
     }
 
     /// Home and End are line gestures on a multi-line draft: the cursor lands
@@ -17115,7 +19487,7 @@ mod tests {
         // The bottom of the block is where typing happens; the top rows are
         // reachable again by moving the cursor up.
         let (rows, cursor) = composer(&input, 0, 20);
-        assert_eq!(rows[0], "› line0");
+        assert_eq!(rows[0], "> line0");
         assert_eq!(cursor, (0, 2));
     }
 
@@ -17134,14 +19506,25 @@ mod tests {
         assert_eq!(queue.session(), Some(one));
         assert_eq!(queue.len(), 2);
 
-        let lines = queue_block(&queue, 60);
+        let (lines, slots) = queue_block(&queue, &[], None, 60);
+        assert_eq!(lines[0], "queued 2 · sends when the turn ends");
+        assert!(lines[1].starts_with("  1. first"), "{:?}", lines[1]);
+        assert!(lines[2].starts_with("  2. second line"), "{:?}", lines[2]);
+        for line in &lines[1..] {
+            assert!(
+                line.ends_with('↑'),
+                "a row carries its button, and only its arrow: {line:?}"
+            );
+            assert!(
+                !line.contains("steer"),
+                "the button carries no word: {line:?}"
+            );
+            assert_eq!(cells(line), 60);
+        }
         assert_eq!(
-            lines,
-            vec![
-                "queued 2 · sends when the turn ends".to_string(),
-                "  1. first".to_string(),
-                "  2. second line".to_string(),
-            ]
+            slots,
+            vec![(1, 58, 60, 0), (2, 58, 60, 1)],
+            "each button names the queue row it steers"
         );
 
         // Pop takes the oldest line; sending its refused dispatch puts it back
@@ -17160,8 +19543,43 @@ mod tests {
         assert!(queue.push(two, "new session"), "and may belong to another");
 
         // One waiting line draws no count header, the desktop's own rule.
-        let lines = queue_block(&queue, 60);
-        assert_eq!(lines, vec!["  1. new session".to_string()]);
+        let (lines, slots) = queue_block(&queue, &[], None, 60);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("  1. new session"), "{:?}", lines[0]);
+        assert!(
+            lines[0].ends_with('↑'),
+            "the row ends on the arrow: {:?}",
+            lines[0]
+        );
+        assert!(
+            !lines[0].contains("steer"),
+            "the button carries no word: {:?}",
+            lines[0]
+        );
+        assert_eq!(slots, vec![(0, 58, 60, 0)]);
+
+        // A steered line sits in the same dock, under the queue, with its own
+        // header: it is no longer waiting, and it must not be flushed as if it
+        // were.
+        let steering = [PendingSteer {
+            session: two,
+            text: "take this turn".to_string(),
+        }];
+        let (lines, slots) = queue_block(&DraftQueue::default(), &steering, Some(two), 60);
+        assert_eq!(
+            lines,
+            vec![
+                "steering · the running turn takes it at its next step".to_string(),
+                "  ~ take this turn".to_string(),
+            ]
+        );
+        assert!(slots.is_empty(), "a steering row has no button");
+        assert!(
+            queue_block(&DraftQueue::default(), &steering, Some(one), 60)
+                .0
+                .is_empty(),
+            "another session's steer is not drawn in this dock"
+        );
 
         // Past its cap the dock folds the rest into one counted row. A single
         // waiting line plus the five pushed above is three rows and three
@@ -17169,7 +19587,7 @@ mod tests {
         for index in 0..MAX_QUEUE_ROWS + 2 {
             assert!(queue.push(two, &format!("line {index}")));
         }
-        let lines = queue_block(&queue, 60);
+        let (lines, _) = queue_block(&queue, &[], None, 60);
         assert_eq!(lines.len(), MAX_QUEUE_ROWS + 2, "header, rows, one count");
         assert_eq!(
             lines.last().map(String::as_str),
@@ -17190,6 +19608,22 @@ mod tests {
         let preview = queue_preview(&long);
         assert_eq!(preview.chars().count(), QUEUE_PREVIEW_CHARS + 1);
         assert!(preview.ends_with('…'), "the cut is marked: {preview}");
+    }
+
+    /// A quick second Enter must queue, not race the Host's first turn.
+    #[test]
+    fn a_pending_send_queues_the_next_line() {
+        // Fresh client, nothing running: send.
+        assert!(!queue_before_sending(false, true, false, false));
+        // The first Enter is accepted but its execution is not in the
+        // projection yet: the next line waits.
+        assert!(queue_before_sending(false, true, false, true));
+        // The Host says a turn is active even when the projection is stale.
+        assert!(queue_before_sending(false, true, true, false));
+        // The projection is busy while the Host status is stale: queue.
+        assert!(queue_before_sending(true, false, false, false));
+        // A busy projection and a busy Host are still one queued line.
+        assert!(queue_before_sending(true, false, true, false));
     }
 
     #[test]
@@ -17260,6 +19694,104 @@ mod tests {
         }
     }
 
+    /// The sheet is the terminal's whole command vocabulary: every name the
+    /// parser owns is on it, and every slash token on it is a name the parser
+    /// owns. A command added to the parser but not the sheet is invisible to
+    /// the reader who opens `/help`; a name left on the sheet after its parser
+    /// arm was removed is a promise that answers "unknown command".
+    #[test]
+    fn the_help_sheet_names_every_command_the_terminal_owns() {
+        let words: Vec<&str> = COMMANDS.split_whitespace().collect();
+        assert_eq!(
+            SlashCommand::parse("/?"),
+            Some(SlashCommand::Help),
+            "the sheet names /help; the question mark is its other spelling"
+        );
+        for name in COMMAND_NAMES {
+            assert!(
+                words.contains(name),
+                "/help does not name {name}; the parser still runs it"
+            );
+            assert!(
+                SlashCommand::parse(name)
+                    .is_some_and(|command| !matches!(command, SlashCommand::Unknown(_))),
+                "/help names {name}, but the parser does not know it"
+            );
+        }
+        for word in words.iter().filter(|word| word.starts_with('/')) {
+            assert!(
+                SlashCommand::parse(word)
+                    .is_some_and(|command| !matches!(command, SlashCommand::Unknown(_))),
+                "/help names {word}, but the parser does not know it"
+            );
+        }
+    }
+
+    /// A help sheet is a list, not one cut line: every command has to survive
+    /// the frame it is painted into. The wrap is the one the status row uses,
+    /// so this pins the projection rather than a rendering detail.
+    #[test]
+    fn a_reference_list_wraps_instead_of_being_cut() {
+        let rows = status_rows(Some(&(Level::Info, COMMANDS.to_string())), 60);
+        assert!(
+            rows.len() > COMMANDS.lines().count(),
+            "a narrow frame wraps each group: {rows:?}"
+        );
+        assert!(
+            rows.iter().all(|row| cells(row) <= 60),
+            "no status row outgrows the frame: {rows:?}"
+        );
+        let joined = rows.join(" ");
+        let words: Vec<&str> = joined.split_whitespace().collect();
+        for name in COMMAND_NAMES {
+            assert!(words.contains(name), "the wrapped sheet lost {name}");
+        }
+        assert_eq!(
+            status_rows(Some(&(Level::Error, "boom".to_string())), 20),
+            vec!["error: boom".to_string()],
+            "a failure keeps its prefix and one row when it fits"
+        );
+    }
+
+    /// The `/` list is the typed door to the same vocabulary, so a command the
+    /// parser owns and the sheet names should also be one keystroke away in
+    /// the completion card.
+    #[test]
+    fn the_completion_list_offers_every_command_the_help_sheet_names() {
+        let offered: Vec<&str> = super::menu::command_rows_for_test()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        for name in COMMAND_NAMES {
+            assert!(
+                offered.contains(name),
+                "the / list does not offer {name}; /help names it"
+            );
+        }
+        for name in &offered {
+            assert!(
+                COMMAND_NAMES.contains(name),
+                "the / list offers {name}, which the help inventory does not know"
+            );
+        }
+    }
+
+    /// The Tools pane is the `/tools` answer even when the Host has no server
+    /// to list: an empty roster names the command that lists the servers,
+    /// while a filtered miss says it was the filter that found nothing.
+    #[test]
+    fn an_empty_tool_roster_names_the_command_that_lists_the_servers() {
+        let catalogue = crate::runtime::contract::CatalogueView::default();
+        assert_eq!(
+            tools_body(&catalogue, None, 80),
+            vec!["no MCP tools are configured; /mcp lists the servers".to_string()]
+        );
+        assert_eq!(
+            tools_body(&catalogue, Some("find"), 80),
+            vec!["no MCP tool matches 'find'".to_string()]
+        );
+    }
+
     #[test]
     fn the_skills_command_reads_the_catalogue_the_palette_ranks() {
         let catalogued = |name: &str, description: &str, user_only: bool| SkillView {
@@ -17283,6 +19815,25 @@ mod tests {
             skill_detail(&quiet),
             "/quiet · model may invoke",
             "an empty description draws no empty field"
+        );
+
+        // A workspace with a catalogue larger than one status line names the
+        // first rows and says how many the search can still find; joining
+        // every name into the row would be cut before its end.
+        let many: Vec<SkillView> = (0..30)
+            .map(|index| catalogued(&format!("skill-{index}"), "does a thing", false))
+            .collect();
+        let preview = skills_preview(&many);
+        assert!(preview.contains("30 skill(s)"), "{preview}");
+        assert!(preview.contains("/skill-0"), "{preview}");
+        assert!(
+            !preview.contains("/skill-12"),
+            "the preview stops: {preview}"
+        );
+        assert!(preview.contains("and 18 more"), "{preview}");
+        assert!(
+            preview.contains("/skills <text> searches"),
+            "the rest stays reachable: {preview}"
         );
 
         // The search reads both halves without case, like the palette field:
@@ -17314,13 +19865,21 @@ mod tests {
         );
 
         // The Host refuses an empty title, so the terminal never sends one: a
-        // blank or whitespace title is the clock's name instead.
+        // blank or whitespace title falls back to the window's untitled label,
+        // never to a clock name. A chat called "Session 10:35" is one the
+        // reader cannot recognise, and one was left in the list per launch.
         assert_eq!(session_title(Some("  ship it  ")), "ship it");
-        assert!(
-            session_title(Some("   ")).starts_with("Session "),
+        let untitled = crate::i18n::tr(crate::i18n::Lang::En, "row.newChat");
+        assert_eq!(
+            session_title(Some("   ")),
+            untitled,
             "whitespace is no title"
         );
-        assert!(session_title(None).starts_with("Session "));
+        assert_eq!(session_title(None), untitled, "no title is the labels own");
+        assert!(
+            !session_title(None).starts_with("Session "),
+            "a new chat is never named after the clock"
+        );
     }
 
     /// A `/name` line the parser does not own is a TURN when the catalogue
@@ -17374,8 +19933,15 @@ mod tests {
         );
         assert_eq!(
             unknown_line("/usr/bin"),
-            format!("unknown command '/usr/bin' — {COMMANDS}")
+            "unknown command '/usr/bin' — /help lists the commands".to_string()
         );
+        for retired in ["/activity", "/audit", "/terminal"] {
+            assert_eq!(
+                unknown_line(retired),
+                format!("unknown command '{retired}' — /help lists the commands"),
+                "a removed command is not reported as a missing skill"
+            );
+        }
     }
 
     /// The rail's rows are the slots a click reads: the frame records what each
@@ -17383,16 +19949,16 @@ mod tests {
     #[test]
     fn a_rail_click_reads_the_row_the_frame_painted() {
         let rail = nav::Nav {
-            active: Some(nav::Hit::Workspace(0)),
-            status: ("● BSH · Ready".to_string(), Tone::Ok),
-            version: "0.1.0",
             collapsed: false,
+            workspace: "bos".to_string(),
+            sessions: vec![("Chat 1".to_string(), true)],
         };
         let (painted, hits) = nav::lines(&rail, 24, 24);
         // One slot per painted row, so a click inside the body - counted from
         // the same top the painter counted from - never reads past the rail.
         assert_eq!(hits.len(), painted.len());
         assert_eq!(hits.len(), 24);
+        assert_eq!(hits[0], Some(nav::Hit::Toggle));
         let text = |row: &nav::Row| -> String {
             row.iter()
                 .map(|(text, _)| text.as_str())
@@ -17400,14 +19966,14 @@ mod tests {
         };
         let heading = painted
             .iter()
-            .position(|row| text(row).contains("Panels"))
-            .expect("the rail heads its panels");
+            .position(|row| text(row).contains("SESSIONS"))
+            .expect("the rail heads its sessions");
         assert_eq!(hits[heading], None, "a heading names nothing");
-        let rule = painted
+        let open = painted
             .iter()
-            .position(|row| text(row).chars().all(|character| character == '─'))
-            .expect("the rail rules its sections");
-        assert_eq!(hits[rule], None, "a rule names nothing");
+            .position(|row| text(row).contains("Chat 1"))
+            .expect("the open session is painted");
+        assert_eq!(hits[open], Some(nav::Hit::Session(0)));
     }
 
     /// The concept's adaptive table, measured: below eighty cells the frame is
@@ -17425,7 +19991,7 @@ mod tests {
             );
             assert_eq!(
                 transcript_width(width),
-                width,
+                width - 2,
                 "{width} spends the whole frame on the transcript"
             );
         }
@@ -17440,15 +20006,15 @@ mod tests {
                 "{width} opens the inspector on demand, not by default"
             );
             let rail = rail_width(width).unwrap_or(0);
-            assert_eq!(transcript_width(width), width - rail - 1, "{width}");
+            assert_eq!(transcript_width(width), width - rail - 5, "{width}");
         }
-        for width in [120, 159, 160, 200] {
+        for width in [128, 159, 160, 200] {
             let rail = rail_width(width).expect("the widest band keeps its rail");
             let board = board::width(width).expect("a wide frame carries the inspector");
             // Each column keeps the mock's own floor and the two separators are
             // paid for once, so the transcript is the rest of the frame - and
             // the rest is still a readable document.
-            let used = rail + board + 2;
+            let used = rail + board + 8;
             assert_eq!(transcript_width(width), width - used, "{width}");
             assert!(
                 transcript_width(width) >= 60,
@@ -17459,34 +20025,12 @@ mod tests {
     }
 
     #[test]
-    fn a_collapsed_sidebar_releases_width_to_the_transcript() {
+    fn a_compact_rail_releases_width_to_the_transcript() {
         assert_eq!(rail_width_for(160, true), Some(6));
-        assert_eq!(transcript_width_for(160, true), 120);
-        assert_eq!(transcript_offset_for(2, 7, 160, 20, true), Some(0));
-        assert_eq!(transcript_offset_for(2, 6, 160, 20, true), None);
+        assert_eq!(transcript_width_for(160, true), 110);
+        assert_eq!(transcript_offset_for(3, 10, 160, 20, true), Some(0));
+        assert_eq!(transcript_offset_for(3, 9, 160, 20, true), None);
         assert_eq!(rail_width_for(79, true), None);
-    }
-
-    /// A frame under twenty-four rows states the facts a reader navigates by
-    /// and leaves the label chips off: the brand, the open session's title and
-    /// the host's verdict survive, the configuration, goal, usage and session
-    /// count are what a taller frame affords.
-    #[test]
-    fn a_short_frame_keeps_the_title_and_drops_the_label_chips() {
-        for height in [8, 16, 23] {
-            assert_eq!(
-                header_fact_count(height),
-                0,
-                "{height} rows leaves the chips off"
-            );
-        }
-        for height in [24, 40, 80] {
-            assert_eq!(
-                header_fact_count(height),
-                4,
-                "{height} rows states every fact"
-            );
-        }
     }
 
     /// The transcript column owns every body column the rail does not: the
@@ -17494,24 +20038,24 @@ mod tests {
     /// no transcript row.
     #[test]
     fn a_click_names_a_transcript_row_only_inside_the_column() {
-        // A hundred-column frame draws a twenty-five-cell rail and a
-        // seventy-four-cell transcript after the separator at column 25.
-        assert_eq!(transcript_width(100), 74);
-        assert_eq!(transcript_offset(2, 26, 100, 20), Some(0));
+        // A hundred-column frame draws its rail and inspector, and the
+        // transcript is what is left between the three cards.
+        assert_eq!(transcript_width(100), 70);
+        assert_eq!(transcript_offset(3, 29, 100, 20), Some(0));
         assert_eq!(
-            transcript_offset(21, 99, 100, 20),
+            transcript_offset(22, 98, 100, 20),
             Some(19),
             "the body's last row is the transcript's"
         );
         assert_eq!(
-            transcript_offset(2, 25, 100, 20),
+            transcript_offset(3, 28, 100, 20),
             None,
             "the separator column belongs to neither column"
         );
         assert_eq!(
-            transcript_offset(1, 30, 100, 20),
+            transcript_offset(0, 30, 100, 20),
             None,
-            "the header is not a row"
+            "the card's top edge is not a row"
         );
         assert_eq!(
             transcript_offset(2, 0, 100, 20),
@@ -17519,78 +20063,18 @@ mod tests {
             "the rail is not the transcript"
         );
         assert_eq!(
-            transcript_offset(22, 30, 100, 20),
+            transcript_offset(24, 30, 100, 20),
             None,
             "a row below the body is the composer's"
         );
         // A narrow frame paints no rail, so its whole row is the transcript's.
-        assert_eq!(transcript_width(60), 60);
-        assert_eq!(transcript_offset(2, 0, 60, 20), Some(0));
+        assert_eq!(transcript_width(60), 58);
+        assert_eq!(transcript_offset(3, 1, 60, 20), Some(0));
         // A column past the frame's own cells is not painted, so it names
         // nothing even though it falls right of the rail.
-        assert_eq!(transcript_offset(2, 100, 100, 20), None);
+        assert_eq!(transcript_offset(3, 100, 100, 20), None);
         // Before the first frame is painted there is no column to name.
-        assert_eq!(transcript_offset(2, 0, 0, 20), None);
-    }
-
-    /// The concept's header bar holds the host's verdict against the right edge,
-    /// and gives up its facts rather than the verdict when the row is narrow.
-    #[test]
-    fn the_header_bar_keeps_the_hosts_verdict_at_the_right_edge() {
-        let left = vec![
-            ("◆ BSH".to_string(), Tone::Chip),
-            ("   ".to_string(), Tone::Body),
-            ("tui".to_string(), Tone::Accent),
-            (" · model".to_string(), Tone::Muted),
-        ];
-        let verdict = ("● Host Connected".to_string(), Tone::Ok);
-        // A wide row paints the whole bar: every fact, then the verdict, ending
-        // exactly at the frame's last cell.
-        let runs = header_bar(&left, &verdict, 100);
-        let text: String = runs.iter().map(|(text, _)| text.as_str()).collect();
-        assert_eq!(cells(&text), 100, "the bar fills the row it owns");
-        assert!(text.starts_with("◆ BSH"), "{text:?}");
-        assert!(!text.contains("Bos Shell"), "redundant subtitle is omitted");
-        assert_eq!(
-            runs.last().map(|(text, _)| text.as_str()),
-            Some(verdict.0.as_str())
-        );
-        assert_eq!(runs.last().map(|(_, tone)| *tone), Some(Tone::Ok));
-        // A narrow row drops the facts and keeps the verdict whole: the state of
-        // the host is the one thing the reader cannot read elsewhere on screen.
-        let runs = header_bar(&left, &verdict, 32);
-        let text: String = runs.iter().map(|(text, _)| text.as_str()).collect();
-        assert_eq!(cells(&text), 32);
-        assert!(text.ends_with("● Host Connected"), "{text:?}");
-        assert!(
-            !text.contains("· model"),
-            "the last fact gave way: {text:?}"
-        );
-        // So narrow that not even the verdict fits: what is left is the truth
-        // about the host, cut, and no fact at all.
-        let runs = header_bar(&left, &("● Host Connected".to_string(), Tone::Ok), 12);
-        let text: String = runs.iter().map(|(text, _)| text.as_str()).collect();
-        assert!(text.starts_with("● Host"), "{text:?}");
-        assert!(cells(&text) <= 12);
-    }
-
-    /// The concept's status bar names the mode at one edge and the keys at the
-    /// other, and keeps the keys when the row cannot hold both.
-    #[test]
-    fn the_status_bar_trades_its_mode_for_the_keys_it_cannot_lose() {
-        let mode = "Mode: Adaptive · Layout: 2-column";
-        let keys = "Enter send · ^C ^C quit";
-        let runs = status_bar(mode, keys, 80);
-        let text: String = runs.iter().map(|(text, _)| text.as_str()).collect();
-        assert_eq!(cells(&text), 80, "the bar fills the row it owns");
-        assert!(text.starts_with(mode), "{text:?}");
-        assert!(text.ends_with(keys), "{text:?}");
-        // A row with no room for both is the keys alone: the mode describes the
-        // frame, the keys change what the reader can do next.
-        let runs = status_bar(mode, keys, 30);
-        let text: String = runs.iter().map(|(text, _)| text.as_str()).collect();
-        assert_eq!(text, keys);
-        assert!(cells(&text) <= 30);
+        assert_eq!(transcript_offset(3, 0, 0, 20), None);
     }
 
     /// The hits a click reads are the rows the frame paints: a row that draws
@@ -17871,20 +20355,6 @@ mod tests {
         );
     }
 
-    /// The terminal pane's grammar: `/terminal` takes no argument, because the
-    /// program is the reader's own login shell.
-    #[test]
-    fn the_terminal_command_takes_no_argument() {
-        assert_eq!(
-            SlashCommand::parse("/terminal"),
-            Some(SlashCommand::Terminal)
-        );
-        assert!(matches!(
-            SlashCommand::parse("/terminal zsh"),
-            Some(SlashCommand::Usage(_))
-        ));
-    }
-
     #[test]
     fn truncation_marks_what_it_drops() {
         assert_eq!(truncate("session one", 6), "sessi…");
@@ -18051,7 +20521,7 @@ mod tests {
         }
         // Where the description cannot be whole it is still on the row, cut
         // against the edge it ran out of.
-        let (lines, _) = menu_lines(&menu, Skin::plain(), 72);
+        let (lines, _) = menu_lines(&menu, Skin::plain(), 60);
         let row = painted(&lines[2]);
         assert!(
             row.trim_end_matches('│').ends_with('…'),
@@ -18186,6 +20656,14 @@ mod tests {
         still.messages = vec![said];
         assert!(pending_question(&still).is_some());
 
+        // The model continued with another tool after asking: the turn moved
+        // on, so the card must not come back on the next visit.
+        let continued = projection(vec![
+            asked.clone(),
+            call("bash", ToolCallStatus::Completed, "{}", None),
+        ]);
+        assert!(pending_question(&continued).is_none());
+
         // A failed call, or a session whose newest call is another tool.
         let failed = projection(vec![call("ask_user", ToolCallStatus::Failed, ASKED, None)]);
         assert!(pending_question(&failed).is_none());
@@ -18246,52 +20724,10 @@ mod tests {
         );
     }
 
-    /// The audit summary totals the durable counters, not only loaded rows.
-    #[test]
-    fn audit_summary_uses_the_stored_counters() {
-        let mut session = projection(Vec::new());
-        session.audit = crate::runtime::contract::SessionAuditView {
-            turns: 3,
-            calls: 8,
-            ok: 6,
-            failed: 2,
-        };
-        let line = audit_summary(&session, None);
-        assert!(line.contains("8 call(s) in 3 turn(s)"), "{}", line);
-    }
-
     /// `/older` is a parsed command, not a skill name or an unknown line.
     #[test]
     fn older_is_a_parsed_command() {
         assert_eq!(SlashCommand::parse("/older"), Some(SlashCommand::Older));
-    }
-
-    /// One call as the Host projects it, with the fields a detail pane reads.
-    #[test]
-    fn the_audit_filter_narrows_the_rows_and_says_so() {
-        let grep = call(
-            "grep",
-            ToolCallStatus::Completed,
-            r#"{"pattern":"x"}"#,
-            Some("ok"),
-        );
-        let read = call("read_file", ToolCallStatus::Completed, "{}", Some("ok"));
-        let session = projection(vec![grep, read]);
-        let pane = AuditPane {
-            filter: Some("grep".to_string()),
-            scroll: 0,
-            at_oldest: std::cell::Cell::new(false),
-            view: None,
-            page: 0,
-            pages: 0,
-            body_len: std::cell::Cell::new(0),
-        };
-        let lines = audit_pane(&pane, Some(&session), 120, 8);
-        assert_eq!(lines.len(), 8);
-        assert!(lines[0].contains("filter \"grep\""), "{}", lines[0]);
-        let body = lines.join("\n");
-        assert!(body.contains("grep"), "{body}");
-        assert!(!body.contains("read_file"), "{body}");
     }
 
     #[test]
@@ -18345,58 +20781,6 @@ mod tests {
         let lines = subagents_pane(&pane, 100, 6);
         assert_eq!(lines.len(), 6);
         assert!(lines[0].contains("child run"), "{}", lines[0]);
-    }
-
-    #[test]
-    fn the_audit_view_rows_name_each_turn_and_its_calls() {
-        let mut session = crate::model::Session::new("ws", "audit");
-        session.messages.push(crate::model::ChatMessage::user("go"));
-        let mut assistant = crate::model::ChatMessage::assistant();
-        assistant.tools.push(crate::model::ToolEvent {
-            name: "read_file".to_string(),
-            args: r#"{"path":"docs/x"}"#.to_string(),
-            output: Some("ok".to_string()),
-            ms: Some(12),
-            at: None,
-        });
-        session.messages.push(assistant);
-        let view = crate::runtime::audit_view::AuditView::build(&session, &[], &[]);
-        let pane = AuditPane {
-            filter: None,
-            scroll: 0,
-            at_oldest: std::cell::Cell::new(false),
-            view: Some(view.clone()),
-            page: 0,
-            pages: 0,
-            body_len: std::cell::Cell::new(0),
-        };
-        let lines = audit_pane(&pane, None, 120, 8);
-        assert_eq!(lines.len(), 8);
-        let body = lines.join(
-            "
-",
-        );
-        assert!(body.contains("Turn 1"), "{body}");
-        assert!(body.contains("read_file"), "{body}");
-        let filtered = AuditPane {
-            filter: Some("nope".to_string()),
-            scroll: 0,
-            at_oldest: std::cell::Cell::new(false),
-            view: Some(view),
-            page: 0,
-            pages: 0,
-            body_len: std::cell::Cell::new(0),
-        };
-        let lines = audit_pane(&filtered, None, 120, 4);
-        assert!(
-            !lines
-                .join(
-                    "
-"
-                )
-                .contains("read_file"),
-            "an unmatched filter drops the rows: {lines:?}"
-        );
     }
 
     #[test]
@@ -18478,25 +20862,22 @@ mod tests {
 
     #[test]
     fn the_changes_card_counts_patch_files() {
-        let patched = call(
-            "patch",
-            ToolCallStatus::Completed,
-            "*** Begin Patch
-*** Update File: a.rs
-+x
--y
-*** End Patch",
-            Some("ok"),
-        );
+        let args = serde_json::json!({
+            "patch": "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+y"
+        })
+        .to_string();
+        let patched = call("patch", ToolCallStatus::Completed, &args, Some("ok"));
         let session = projection(vec![patched]);
-        let card = changes_card(&session, 80).expect("a card");
-        let text = card.join(
-            "
-",
-        );
-        assert!(text.contains("1 file(s)"), "{text}");
+        let files = changed_files(&session);
+        let card = changes_card(&files, "1.2s", 80, Skin::plain());
+        let text = card
+            .iter()
+            .map(|(row, _)| row.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("(1 file)"), "{text}");
         assert!(text.contains("+1"), "{text}");
-        assert!(text.contains("−1"), "{text}");
+        assert!(text.contains("-1"), "{text}");
     }
 
     #[test]
@@ -18509,6 +20890,7 @@ mod tests {
     fn call(tool: &str, status: ToolCallStatus, args: &str, output: Option<&str>) -> ToolCallView {
         ToolCallView {
             execution_id: None,
+            message_id: None,
             step: 1,
             tool: tool.to_string(),
             summary: format!("{tool} ran"),
@@ -18525,6 +20907,7 @@ mod tests {
     fn projection(calls: Vec<ToolCallView>) -> SessionProjection {
         SessionProjection {
             loaded_from: 0,
+            tool_offset: 0,
             audit: Default::default(),
             session_id: SessionId::new(),
             version: 1,
@@ -18745,30 +21128,8 @@ mod tests {
         assert_eq!(total.cached_tokens, 9_000, "the second turn is clamped");
         assert_eq!(total.uncached_input(), 5_000);
         assert_eq!(total.total(), 14_300);
-        assert_eq!(
-            usage_chip(&total),
-            "usage 14.3K · 64% cached",
-            "the chip carries the pill's compact total and cache share"
-        );
         // A turn that read no cache at all is a 0% hit, the figure the desktop
         // pill also prints; only a prompt with no tokens has no share to claim.
-        assert_eq!(
-            usage_chip(&TurnUsage {
-                prompt_tokens: 900,
-                cached_tokens: 0,
-                completion_tokens: 40,
-            }),
-            "usage 940 · 0% cached"
-        );
-        assert_eq!(
-            usage_chip(&TurnUsage {
-                prompt_tokens: 0,
-                cached_tokens: 0,
-                completion_tokens: 40,
-            }),
-            "usage 40",
-            "no prompt input is unknown, not zero"
-        );
 
         // A session whose turns reported nothing has no total to show, and the
         // header says so instead of drawing a zero.
@@ -20934,22 +23295,6 @@ mod tests {
         );
     }
 
-    /// One projected turn, with the span a log row measures.
-    fn turn(
-        status: ExecutionStatus,
-        started_at: DateTime<Utc>,
-        finished_at: Option<DateTime<Utc>>,
-        detail: Option<&str>,
-    ) -> ExecutionView {
-        ExecutionView {
-            execution_id: ExecutionId::new(),
-            status,
-            started_at,
-            finished_at,
-            detail: detail.map(str::to_string),
-        }
-    }
-
     /// One projected message placed precisely in time and in a turn.
     fn timed_message(
         role: MessageRole,
@@ -20969,181 +23314,469 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_trajectory_groups_turns_and_keeps_events_without_one() {
-        // The log parses bare and refuses an argument like every other command
-        // with no argument of its own.
-        assert_eq!(
-            SlashCommand::parse("/trajectory"),
-            Some(SlashCommand::Trajectory)
-        );
-        assert!(matches!(
-            SlashCommand::parse("/trajectory 2"),
-            Some(SlashCommand::Usage(_))
-        ));
+    /// The pane follows the newest row until the reader scrolls back, and a
+    /// scroll past the top lands on the first row instead of a blank frame.
 
-        let start = DateTime::from_timestamp(1_700_000_000, 0).expect("a real instant");
-        let session_id = SessionId::new();
-        let first = turn(
-            ExecutionStatus::Completed,
-            start,
-            Some(start + chrono::Duration::milliseconds(1_500)),
-            None,
-        );
-        let second = turn(
-            ExecutionStatus::Failed,
-            start + chrono::Duration::seconds(60),
-            Some(start + chrono::Duration::seconds(62)),
-            Some("the provider refused the call"),
-        );
-        let mut call = call("read_file", ToolCallStatus::Completed, "{}", None);
-        call.execution_id = Some(second.execution_id);
-        call.step = 2;
-        call.duration_ms = Some(12);
-        call.started_at = start + chrono::Duration::seconds(61);
+    #[test]
+    fn a_call_is_painted_before_the_answer_it_produced() {
+        let start = Utc::now();
+        let turn = ExecutionId::new();
+        let mut call = call("bash", ToolCallStatus::Completed, "{}", Some("output"));
+        call.execution_id = Some(turn);
         let mut session = projection(vec![call]);
-        session.session_id = session_id;
-        session.title = "Trajectory".to_string();
-        session.executions = vec![second.clone(), first.clone()];
+        let user = timed_message(MessageRole::User, "call ls", start, Some(turn));
+        let answer = timed_message(
+            MessageRole::Assistant,
+            "This is the repo.",
+            start + chrono::Duration::seconds(2),
+            Some(turn),
+        );
+        session.tool_calls[0].message_id = Some(answer.message_id);
+        session.messages = vec![user, answer];
+        assert_eq!(
+            tool_anchor(&session, &session.tool_calls[0]),
+            0,
+            "the call sits between the user turn and the answer"
+        );
+    }
+
+    #[test]
+    fn an_inflight_call_stays_below_the_turn_that_asked_for_it() {
+        let start = Utc::now();
+        let old = ExecutionId::new();
+        let now = ExecutionId::new();
+        let mut call = call("bash", ToolCallStatus::Running, "{}", None);
+        call.execution_id = Some(now);
+        call.message_id = None;
+        call.started_at = start + chrono::Duration::seconds(30);
+        let mut session = projection(vec![call]);
         session.messages = vec![
+            timed_message(MessageRole::Assistant, "old", start, Some(old)),
             timed_message(
                 MessageRole::User,
-                "read the file\nand a second line",
-                start,
-                Some(first.execution_id),
+                "call ls",
+                start + chrono::Duration::seconds(20),
+                Some(now),
+            ),
+        ];
+        assert_eq!(tool_anchor(&session, &session.tool_calls[0]), 1);
+    }
+
+    #[test]
+    fn a_failed_turn_says_why_the_reply_is_missing() {
+        let start = Utc::now();
+        let execution = ExecutionId::new();
+        let mut session = projection(Vec::new());
+        session.executions = vec![crate::runtime::contract::ExecutionView {
+            execution_id: execution,
+            status: ExecutionStatus::Failed,
+            started_at: start,
+            finished_at: Some(start),
+            detail: Some("the provider refused".to_string()),
+        }];
+        let message = timed_message(MessageRole::Assistant, "", start, Some(execution));
+        let note = interrupted_note(&session, &message, 80).expect("a note");
+        assert!(note.contains("the provider refused"), "{note}");
+        // A Host drain is lifecycle noise, not the turn's failure: the
+        // transcript stays quiet about it, so a restart does not paint a red
+        // row for every execution it interrupted.
+        session.executions[0].status = ExecutionStatus::Interrupted;
+        session.executions[0].detail = Some(
+            "Host drained after its in-flight grace; external side effects are unknown".into(),
+        );
+        assert!(interrupted_note(&session, &message, 80).is_none());
+        session.executions[0].status = ExecutionStatus::Completed;
+        assert!(interrupted_note(&session, &message, 80).is_none());
+    }
+
+    #[test]
+    fn a_user_heading_sits_over_the_right_bubble() {
+        let at = Utc::now();
+        let user = timed_message(MessageRole::User, "hello", at, None);
+        let (text, _) = message_heading(&user, Skin::plain(), 80);
+        assert_eq!(cells(&text), 80);
+        assert!(
+            text.trim_start().starts_with("◉  "),
+            "the user heading is right-aligned: {text:?}"
+        );
+        assert!(!text.contains("User"), "{text:?}");
+        let assistant = timed_message(MessageRole::Assistant, "hi", at, None);
+        let (text, _) = message_heading(&assistant, Skin::plain(), 80);
+        assert!(text.starts_with("✦  "), "{text:?}");
+        assert!(!text.contains("Assistant"), "{text:?}");
+    }
+
+    #[test]
+    fn the_pager_measures_pages_from_the_window() {
+        assert_eq!(pager_position(0, 24, 0), (1, 1));
+        assert_eq!(pager_position(100, 24, 0), (1, 5));
+        assert_eq!(pager_position(100, 24, 24), (2, 5));
+        assert_eq!(pager_position(100, 24, 76), (5, 5));
+        assert_eq!(pager_position(100, 24, 200), (5, 5));
+    }
+
+    #[test]
+    fn a_trajectory_body_renders_markdown() {
+        let lines = markdown_lines("**bold** and code_span", 70);
+        let rows = pane_markdown_body(80, lines, Skin::plain());
+        let text = rows_text(&rows);
+        assert!(text.contains("bold"), "{text}");
+        assert!(text.contains("code_span"), "{text}");
+        assert!(!text.contains("**"), "{text}");
+        for (row, _) in &rows {
+            assert!(cells(row) <= 80, "row over 80 cells: {row:?}");
+        }
+    }
+
+    #[test]
+    fn a_user_bubble_starts_with_its_first_character() {
+        let rows = user_bubble("hello", 80, Skin::plain());
+        let (text, spans) = &rows[0];
+        let lead = text.len() - text.trim_start().len();
+        assert_eq!(
+            lead, 75,
+            "a five-cell word hugs the 80-cell right edge: {text:?}"
+        );
+        assert_eq!(text.len(), 80);
+        assert!(
+            spans.iter().any(|span| span.content == "hello"),
+            "the first painted cell is the reader's word: {spans:?}"
+        );
+        let rows = user_bubble("a\nlonger", 80, Skin::plain());
+        for (text, _) in &rows {
+            assert_eq!(
+                cells(text),
+                80,
+                "every line ends at the same edge: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_follows_its_stored_parent_even_when_all_clocks_agree() {
+        let start = Utc::now();
+        let mut call = call(
+            "read_file",
+            ToolCallStatus::Completed,
+            "{}",
+            Some("old output"),
+        );
+        call.started_at = start;
+        let mut session = projection(vec![call]);
+        let old = timed_message(MessageRole::Assistant, "old answer", start, None);
+        let parent = old.message_id;
+        session.messages = vec![
+            old,
+            timed_message(MessageRole::User, "1+2+3", start, None),
+            timed_message(MessageRole::Assistant, "", start, None),
+        ];
+        session.tool_calls[0].message_id = Some(parent);
+        assert_eq!(tool_anchor(&session, &session.tool_calls[0]), 0);
+        session.tool_calls[0].message_id = Some(crate::runtime::ids::MessageId::new());
+        assert_eq!(
+            tool_anchor(&session, &session.tool_calls[0]),
+            1,
+            "a parent outside the page follows the user turn that asked for it"
+        );
+    }
+
+    #[test]
+    fn an_old_call_stays_under_its_own_turn() {
+        let start = Utc::now();
+        let old_turn = ExecutionId::new();
+        let new_turn = ExecutionId::new();
+        let mut call = call(
+            "read_file",
+            ToolCallStatus::Completed,
+            "{}",
+            Some("old output"),
+        );
+        call.execution_id = Some(old_turn);
+        call.started_at = start + chrono::Duration::seconds(30);
+        let mut session = projection(vec![call]);
+        session.messages = vec![
+            timed_message(MessageRole::Assistant, "old answer", start, Some(old_turn)),
+            timed_message(
+                MessageRole::User,
+                "1+2+3",
+                start + chrono::Duration::seconds(20),
+                Some(new_turn),
             ),
             timed_message(
                 MessageRole::Assistant,
-                "done",
-                start + chrono::Duration::seconds(1),
-                Some(first.execution_id),
+                "",
+                start + chrono::Duration::seconds(20),
+                Some(new_turn),
             ),
+        ];
+        assert_eq!(
+            tool_anchor(&session, &session.tool_calls[0]),
+            0,
+            "the old call belongs to the old assistant, not the new empty turn"
+        );
+    }
+
+    #[test]
+    fn an_untagged_call_does_not_join_a_tagged_turn() {
+        let start = Utc::now();
+        let new_turn = ExecutionId::new();
+        let mut call = call(
+            "read_file",
+            ToolCallStatus::Completed,
+            "{}",
+            Some("old output"),
+        );
+        call.execution_id = None;
+        call.started_at = start + chrono::Duration::seconds(30);
+        let mut session = projection(vec![call]);
+        session.messages = vec![
+            timed_message(MessageRole::Assistant, "old answer", start, None),
             timed_message(
                 MessageRole::User,
-                "an approval nobody ran",
-                start - chrono::Duration::seconds(5),
+                "1+2+3",
+                start + chrono::Duration::seconds(20),
+                Some(new_turn),
+            ),
+            timed_message(
+                MessageRole::Assistant,
+                "",
+                start + chrono::Duration::seconds(20),
+                Some(new_turn),
+            ),
+        ];
+        assert_eq!(tool_anchor(&session, &session.tool_calls[0]), 0);
+    }
+
+    #[test]
+    fn a_call_and_its_result_share_one_group() {
+        let start = Utc::now();
+        let call_event = TrailEvent::ToolCall {
+            key: 1,
+            at: start,
+            tool: "bash".to_string(),
+            args: "{}".to_string(),
+            summary: String::new(),
+            status: ToolCallStatus::Completed,
+            ms: Some(1),
+        };
+        let result_event = TrailEvent::ToolResult {
+            key: 1,
+            at: start,
+            output: Some("done".to_string()),
+            status: ToolCallStatus::Completed,
+        };
+        assert!(trail_same_group(&call_event, &result_event));
+        assert!(!trail_same_group(&result_event, &call_event));
+        let user = TrailEvent::User {
+            at: start,
+            text: "hello".to_string(),
+        };
+        assert!(!trail_same_group(&user, &call_event));
+    }
+
+    #[test]
+    fn a_collapsed_tool_group_keeps_its_headers_and_hits() {
+        let start = Utc::now();
+        let events = vec![
+            TrailEvent::ToolCall {
+                key: 7,
+                at: start,
+                tool: "bash".to_string(),
+                args: "{}".to_string(),
+                summary: "cargo check".to_string(),
+                status: ToolCallStatus::Completed,
+                ms: Some(2),
+            },
+            TrailEvent::ToolResult {
+                key: 7,
+                at: start,
+                output: Some("Finished dev".to_string()),
+                status: ToolCallStatus::Completed,
+            },
+        ];
+        let (rows, hits) = trail_body_rows(
+            &events,
+            80,
+            Skin::plain(),
+            &std::collections::HashSet::new(),
+        );
+        let text = rows_text(&rows);
+        assert!(text.contains("Tool Call"), "{text}");
+        assert!(text.contains("Tool Result"), "{text}");
+        assert!(!text.contains("Finished dev"), "{text}");
+        assert!(hits.values().all(|key| *key == 7));
+        let opened = std::collections::HashSet::from([7]);
+        let (rows, _) = trail_body_rows(&events, 80, Skin::plain(), &opened);
+        assert!(rows_text(&rows).contains("Finished dev"));
+    }
+
+    #[test]
+    fn a_call_and_result_are_painted_without_a_gap() {
+        let start = Utc::now();
+        let events = vec![
+            TrailEvent::ToolCall {
+                key: 1,
+                at: start,
+                tool: "bash".to_string(),
+                args: "{}".to_string(),
+                summary: "cargo check".to_string(),
+                status: ToolCallStatus::Completed,
+                ms: Some(2),
+            },
+            TrailEvent::ToolResult {
+                key: 1,
+                at: start,
+                output: Some("Finished dev".to_string()),
+                status: ToolCallStatus::Completed,
+            },
+            TrailEvent::User {
+                at: start,
+                text: "next".to_string(),
+            },
+        ];
+        let (rows, _) = trail_body_rows(
+            &events,
+            80,
+            Skin::plain(),
+            &std::collections::HashSet::new(),
+        );
+        let call = rows
+            .iter()
+            .position(|(text, _)| text.contains("Tool Call"))
+            .expect("the call header");
+        let result = rows
+            .iter()
+            .position(|(text, _)| text.contains("Tool Result"))
+            .expect("the result header");
+        let user = rows
+            .iter()
+            .position(|(text, _)| text.contains("User Input"))
+            .expect("the next group");
+        let gap = |text: &str| {
+            text.starts_with('│') && text.chars().skip(1).all(|character| character == ' ')
+        };
+        assert!(result > call);
+        assert!(
+            !rows[call + 1..result].iter().any(|(text, _)| gap(text)),
+            "the call and result share one group: {rows:?}"
+        );
+        assert!(
+            rows[result + 1..user].iter().any(|(text, _)| gap(text)),
+            "the group has one gap after its result: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn trajectory_filters_keep_their_own_event_family() {
+        let start = Utc::now();
+        let mut session = projection(vec![call(
+            "bash",
+            ToolCallStatus::Completed,
+            "{\"command\":\"cargo check\"}",
+            Some("Finished dev"),
+        )]);
+        session.messages = vec![
+            timed_message(MessageRole::User, "hello", start, None),
+            timed_message(
+                MessageRole::Assistant,
+                "all done",
+                start + chrono::Duration::seconds(1),
                 None,
             ),
         ];
-
-        let body =
-            trajectory_body(Some(&session), 200, start + chrono::Duration::seconds(63)).join("\n");
-        // The turns are ordered by when they started, not by the order the
-        // projection happened to list them in. The clock is read in the
-        // reader's zone, so the test names the turns rather than their times.
+        session.plan = vec![PlanItemView {
+            text: "check".to_string(),
+            status: PlanItemStatus::Completed,
+        }];
+        let all = trail_events(&session, TrajectoryFilter::All, &[], None);
         assert!(
-            body.find("▸ turn 1") < body.find("▸ turn 2"),
-            "the turns are chronological: {body}"
+            all.iter()
+                .any(|event| matches!(event, TrailEvent::User { .. }))
         );
-        assert!(body.contains("· 1.5s · done"), "{body}");
         assert!(
-            body.contains("· 2.0s · failed · the provider refused the call"),
-            "{body}"
+            all.iter()
+                .any(|event| matches!(event, TrailEvent::Plan { .. }))
         );
-        // A message is its first line only: the transcript carries the rest.
-        assert!(body.contains("you · read the file"), "{body}");
-        assert!(!body.contains("and a second line"), "{body}");
-        assert!(body.contains("bsh · done"), "{body}");
-        assert!(body.contains("#2 read_file · done · 12ms"), "{body}");
-        // The message with no execution keeps its own section instead of
-        // disappearing from the record.
-        assert!(body.contains("▸ no turn · 1 event(s)"), "{body}");
-        assert!(body.contains("an approval nobody ran"), "{body}");
-
-        let summary = trajectory_summary(Some(&session));
-        assert!(summary.contains("2 turn(s)"), "{summary}");
-        assert!(summary.contains("4 event(s)"), "{summary}");
-        assert!(summary.contains("Esc closes"), "{summary}");
-        assert!(trajectory_summary(None).contains("no session open"));
         assert!(
-            trajectory_body(None, 80, start)
-                .join("\n")
-                .contains("no session open")
+            all.iter()
+                .any(|event| matches!(event, TrailEvent::Final { .. }))
         );
+        let planning = trail_events(&session, TrajectoryFilter::Planning, &[], None);
+        assert_eq!(planning.len(), 1);
+        assert!(matches!(planning[0], TrailEvent::Plan { .. }));
+        let tools = trail_events(&session, TrajectoryFilter::Tool, &[], None);
+        assert!(tools.iter().all(|event| matches!(
+            event,
+            TrailEvent::ToolCall { .. } | TrailEvent::ToolResult { .. } | TrailEvent::Files { .. }
+        )));
+        assert!(
+            tools
+                .iter()
+                .any(|event| matches!(event, TrailEvent::ToolCall { .. }))
+        );
+        assert!(trail_events(&session, TrajectoryFilter::Reasoning, &[], None).is_empty());
     }
 
-    /// A duration keeps the precision its row needs, and a running turn is
-    /// measured to now rather than given a finish it has not reported.
+    /// The trajectory paints the turn that is still running.
+    ///
+    /// A running turn is not in the projection: its prompt is, its calls are,
+    /// its answer is not. The pane used to show nothing about the turn in
+    /// progress until it committed, so the body now ends with a Running row
+    /// carrying the answer as it arrives.
     #[test]
-    fn a_turn_reads_its_span_at_a_useful_precision() {
-        assert_eq!(trajectory_duration(0), "0ms");
-        assert_eq!(trajectory_duration(12), "12ms");
-        assert_eq!(trajectory_duration(999), "999ms");
-        assert_eq!(trajectory_duration(1_000), "1.0s");
-        assert_eq!(trajectory_duration(1_949), "1.9s");
-        assert_eq!(trajectory_duration(59_800), "59.8s");
-        assert_eq!(trajectory_duration(60_000), "1m 00s");
-        assert_eq!(trajectory_duration(3_600_000), "1h 00m");
-        let start = Utc::now() - chrono::Duration::seconds(8);
-        let running = turn(ExecutionStatus::Running, start, None, None);
-        let row = trajectory_turn_row(3, &running, Utc::now());
-        assert!(row.starts_with("▸ turn 3 · "), "{row}");
-        assert!(row.contains("· running"), "{row}");
-        assert!(
-            row.contains("8.") && row.contains('s'),
-            "a running turn is measured to now: {row}"
-        );
-        assert_eq!(execution_word(ExecutionStatus::WaitingApproval), "waiting");
-        // A clock is a wall clock, not a date: three fields, same zone as the reader.
-        assert_eq!(trajectory_clock(running.started_at).len(), 8);
-    }
-
-    /// The pane follows the newest row until the reader scrolls back, and a
-    /// scroll past the top lands on the first row instead of a blank frame.
-    #[test]
-    fn the_trajectory_pane_follows_the_tail_and_clamps_its_scroll() {
-        let start = Utc::now();
-        let execution = turn(ExecutionStatus::Completed, start, Some(start), None);
+    fn the_trajectory_paints_the_turn_that_is_still_running() {
         let mut session = projection(Vec::new());
-        session.title = "Tail".to_string();
-        session.executions = vec![execution.clone()];
-        session.messages = (0..12)
-            .map(|index| {
-                timed_message(
-                    MessageRole::Assistant,
-                    &format!("row {index}"),
-                    start + chrono::Duration::milliseconds(index as i64),
-                    Some(execution.execution_id),
-                )
-            })
-            .collect();
-
-        let following = TrajectoryPane {
-            back: 0,
-            at_oldest: std::cell::Cell::new(false),
-            rows: Vec::new(),
-            page: 0,
-            pages: 0,
-            body_len: std::cell::Cell::new(0),
+        let execution = ExecutionId::new();
+        let start = Utc::now() - chrono::Duration::seconds(3);
+        session
+            .messages
+            .push(timed_message(MessageRole::User, "hello", start, None));
+        session.executions = vec![crate::runtime::contract::ExecutionView {
+            execution_id: execution,
+            status: ExecutionStatus::Running,
+            started_at: start,
+            finished_at: None,
+            detail: None,
+        }];
+        let running = RunningTurn {
+            status: ExecutionStatus::Running,
+            started_at: start,
+            text: "half an answer",
         };
-        let title = trajectory_title(&following, Some(&session));
-        assert!(title.contains("trajectory · Tail · 1 turn(s)"), "{title}");
-        assert!(title.contains("following the newest row"), "{title}");
-        let lines = trajectory_pane(&following, Some(&session), 60, 6);
-        assert_eq!(lines.len(), 6, "the pane fills the body exactly");
-        assert!(lines[0].starts_with("trajectory · Tail"), "{}", lines[0]);
-        assert!(
-            lines.iter().any(|row| row.contains("row 11")),
-            "the window is the tail of the log: {lines:?}"
-        );
-
-        let back = TrajectoryPane {
-            back: 100,
-            at_oldest: std::cell::Cell::new(false),
-            rows: Vec::new(),
-            page: 0,
-            pages: 0,
-            body_len: std::cell::Cell::new(0),
+        let events = trail_events(&session, TrajectoryFilter::All, &[], Some(running));
+        let Some(TrailEvent::Running { text, status, .. }) = events.last() else {
+            panic!("the running turn closes the body");
         };
-        let title = trajectory_title(&back, Some(&session));
-        assert!(
-            title.contains("scrolled back"),
-            "the title says the window moved: {title}"
+        assert_eq!(*status, ExecutionStatus::Running);
+        assert_eq!(text, "half an answer");
+        let rows = trail_event_rows(events.last().expect("an event"), 60, Skin::plain(), false);
+        let painted: Vec<&str> = rows.iter().map(|(text, _)| text.as_str()).collect();
+        let painted = painted.join("\n");
+        assert!(painted.contains("Running"), "{painted}");
+        assert!(painted.contains("half an answer"), "{painted}");
+    }
+
+    #[test]
+    fn the_trajectory_cache_follows_the_page_filter_and_width() {
+        let mut session = projection(Vec::new());
+        session.loaded_from = 0;
+        let base = TrailCacheKey::new(Some(&session), TrajectoryFilter::All, 80, None);
+        assert_eq!(
+            base,
+            TrailCacheKey::new(Some(&session), TrajectoryFilter::All, 80, None)
         );
-        let lines = trajectory_pane(&back, Some(&session), 60, 6);
-        assert!(
-            lines.iter().any(|row| row.contains("turn 1")),
-            "a scroll past the top lands on the first row: {lines:?}"
+        assert_ne!(
+            base,
+            TrailCacheKey::new(Some(&session), TrajectoryFilter::Tool, 80, None)
+        );
+        assert_ne!(
+            base,
+            TrailCacheKey::new(Some(&session), TrajectoryFilter::All, 81, None)
+        );
+        session.loaded_from = 16;
+        assert_ne!(
+            base,
+            TrailCacheKey::new(Some(&session), TrajectoryFilter::All, 80, None)
         );
     }
 
@@ -21824,7 +24457,6 @@ mod tests {
         assert_eq!(plan[0].state, board::StepState::Done);
         assert_eq!(plan[1].state, board::StepState::Active);
         assert_eq!(plan[2].state, board::StepState::Pending);
-        assert_eq!(plan[1].text, "draw the plan");
         assert!(
             plan_steps(&[]).is_empty(),
             "a session without a plan draws none"
@@ -21843,7 +24475,6 @@ mod tests {
                 Some(item.key.to_ascii_lowercase())
             );
         }
-        assert_eq!(rail_chord(&Key::Char('v')), Some('v'), "the sidebar toggle");
         // Anything that is not text cancels the door rather than running it.
         assert_eq!(rail_chord(&Key::Escape), None);
         assert_eq!(rail_chord(&Key::Ctrl('o')), None);
@@ -21862,6 +24493,253 @@ mod tests {
             "the help prints the binding in force, not the default: {text}"
         );
     }
+    /// The rows of one card as plain text, for the design checks.
+    fn rows_text(rows: &[(String, Vec<Span<'static>>)]) -> String {
+        rows.iter()
+            .map(|(row, _)| row.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_execution_card_names_the_action_argument_and_clock() {
+        let args = serde_json::json!({"path": "docs/rfcs/tui-design.md"}).to_string();
+        let mut call = call("read_file", ToolCallStatus::Completed, &args, None);
+        call.summary = "docs/rfcs/tui-design.md".to_string();
+        let card = call_card(&call, 90, Skin::plain(), false);
+        let text = rows_text(&card);
+        assert!(text.contains("Read"), "{text}");
+        assert!(text.contains("docs/rfcs/tui-design.md"), "{text}");
+        assert!(text.contains("s  ⌄"), "{text}");
+        for (row, _) in &card {
+            assert!(cells(row) <= 90, "card row over 90 cells: {row:?}");
+        }
+    }
+
+    #[test]
+    fn the_thinking_disclosure_opens_and_closes_in_place() {
+        let collapsed = thinking_rows("first line\nsecond line", false, 80, Skin::plain());
+        let text = rows_text(&collapsed);
+        assert_eq!(collapsed.len(), 1, "{text}");
+        assert!(text.contains("Thinking · first line"), "{text}");
+        assert!(!text.contains("second line"), "{text}");
+        let opened = thinking_rows("first line\nsecond line", true, 80, Skin::plain());
+        let text = rows_text(&opened);
+        assert!(text.contains("▾ Thinking"), "{text}");
+        assert!(text.contains("second line"), "{text}");
+        for (row, _) in &opened {
+            assert!(cells(row) <= 80, "thinking row over 80 cells: {row:?}");
+        }
+    }
+
+    #[test]
+    fn an_expanded_card_shows_its_record_in_place() {
+        let args = serde_json::json!({"path": "docs/rfcs/tui-design.md"}).to_string();
+        let mut call = call(
+            "read_file",
+            ToolCallStatus::Completed,
+            &args,
+            Some(
+                "first line
+second line",
+            ),
+        );
+        call.summary = "docs/rfcs/tui-design.md".to_string();
+        let card = call_card(&call, 90, Skin::plain(), true);
+        let text = rows_text(&card);
+        assert!(text.contains("input"), "{text}");
+        assert!(text.contains("output"), "{text}");
+        assert!(text.contains("first line"), "{text}");
+        assert!(text.contains("second line"), "{text}");
+        assert!(!text.contains("/detail"), "{text}");
+        for (row, _) in &card {
+            assert!(cells(row) <= 90, "card row over 90 cells: {row:?}");
+        }
+    }
+
+    #[test]
+    fn the_plan_card_counts_the_steps_the_model_wrote() {
+        let plan = vec![
+            PlanItemView {
+                text: "one".to_string(),
+                status: PlanItemStatus::Completed,
+            },
+            PlanItemView {
+                text: "two".to_string(),
+                status: PlanItemStatus::Pending,
+            },
+            PlanItemView {
+                text: "three".to_string(),
+                status: PlanItemStatus::Pending,
+            },
+        ];
+        let card = plan_card(&plan, 90, Skin::plain());
+        let text = rows_text(&card);
+        assert!(text.contains("Plan"), "{text}");
+        assert!(text.contains("3 steps"), "{text}");
+    }
+
+    #[test]
+    fn the_apply_changes_card_lists_each_file_with_its_counts() {
+        let files = vec![
+            ("crates/tui/src/app.rs".to_string(), 45, 12),
+            ("crates/tui/src/ui/mod.rs".to_string(), 31, 8),
+        ];
+        let card = changes_card(&files, "1.2s", 90, Skin::plain());
+        let text = rows_text(&card);
+        assert!(text.contains("Apply changes"), "{text}");
+        assert!(text.contains("(2 files)"), "{text}");
+        assert!(text.contains("crates/tui/src/app.rs"), "{text}");
+        assert!(text.contains("+45"), "{text}");
+        assert!(text.contains("-12"), "{text}");
+    }
+
+    #[test]
+    fn an_expanded_read_shows_the_file_not_its_envelope() {
+        let args = serde_json::json!({"path": "notes.txt"}).to_string();
+        let output = "{\"status\":\"success\",\"data\":{\"path\":\"notes.txt\",\"content\":\"first line\nsecond line\"}}";
+        let mut call = call("read_file", ToolCallStatus::Completed, &args, Some(output));
+        call.summary = "notes.txt".to_string();
+        let card = call_card(&call, 90, Skin::plain(), true);
+        let text = rows_text(&card);
+        assert!(text.contains("first line"), "{text}");
+        assert!(text.contains("second line"), "{text}");
+        assert!(!text.contains("status"), "{text}");
+    }
+
+    #[test]
+    fn the_turn_tooltip_names_the_turn_and_keeps_its_cells() {
+        let preview = TurnPreview {
+            user: "hello".to_string(),
+            assistant: "Hello! Ready when you are.".to_string(),
+            at: Utc::now(),
+        };
+        let rows = turn_tooltip(&preview, 2, 52, Skin::plain());
+        let text = rows_text(&rows);
+        assert!(text.contains("TURN 3"), "{text}");
+        assert!(text.contains("hello"), "{text}");
+        assert!(text.contains("Ready when you are"), "{text}");
+        for (row, _) in &rows {
+            assert!(cells(row) <= 52, "tooltip row over 52 cells: {row:?}");
+        }
+    }
+}
+
+/// A running turn paints the answer it has already streamed.
+///
+/// The live text is not a durable row: it lives only in the client's buffer
+/// until the turn commits. A turn that keeps working after its reply arrived
+/// is therefore the case where the reader sees nothing at all unless this
+/// path paints - exactly the report of a reply that exists but never shows.
+#[test]
+fn a_running_turn_paints_the_text_it_streams() {
+    use crate::runtime::config::RuntimeConfig;
+    use crate::runtime::embed::Authority;
+    use crate::runtime::executor::{
+        TurnContext, TurnError, TurnExecutor, TurnOutput, TurnProgress,
+    };
+
+    /// Streams an answer, then keeps working so the frame under test is the
+    /// one painted before the commit.
+    struct Streams;
+
+    #[async_trait::async_trait]
+    impl TurnExecutor for Streams {
+        async fn execute(&self, context: TurnContext) -> Result<TurnOutput, TurnError> {
+            context.progress.emit(TurnProgress::AssistantText {
+                text: "half an ".to_string(),
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            context.progress.emit(TurnProgress::AssistantText {
+                text: "answer".to_string(),
+            });
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            Ok(TurnOutput {
+                text: "half an answer".to_string(),
+                ..TurnOutput::default()
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("a workspace");
+    let data_dir = dir.path().join("runtime");
+    let mut config = RuntimeConfig::with_data_dir(&data_dir);
+    config.workspace_root = workspace.clone();
+    config.shutdown_grace = std::time::Duration::ZERO;
+    let Authority::Started(host) =
+        Authority::open_with_executor(config, std::sync::Arc::new(Streams), "streams".to_string())
+            .expect("a Host for the scratch dir")
+    else {
+        panic!("a fresh data directory must start a Host");
+    };
+
+    let mut app =
+        App::connect(&data_dir, None, Some(workspace.clone())).expect("the terminal attaches");
+    app.input = "hello".to_string();
+    app.cursor = app.input.len();
+    app.submit();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut painted = String::new();
+    while std::time::Instant::now() < deadline {
+        app.pump().expect("the client pumps");
+        let (lines, _) = app.render(80, 24);
+        painted = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if painted.contains("half an answer") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let (probe, _) = app.transcript(80, 12);
+    assert!(
+        painted.contains("half an answer"),
+        "the streamed answer is on screen while the turn runs:\n{painted}\nlive={:?}\nexecutions={:?}\ntranscript={probe:?}",
+        app.live.as_ref().map(|live| live.text.clone()),
+        app.session.as_ref().map(|session| {
+            session
+                .executions
+                .iter()
+                .map(|execution| (execution.execution_id.to_string(), execution.status))
+                .collect::<Vec<_>>()
+        })
+    );
+    assert!(
+        app.live.as_ref().is_some_and(|live| !live.text.is_empty()),
+        "the client holds the streamed text"
+    );
+
+    // A frame that changes nothing is served from the cached document; the
+    // live tail must still be appended, or the answer is on screen for one
+    // frame and gone for every frame after it.
+    let (lines, _) = app.render(80, 24);
+    let again = lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        again.contains("half an answer"),
+        "a cached frame keeps the live answer:\n{again}"
+    );
+
+    drop(app);
+    host.stop();
 }
 
 #[test]
@@ -21891,18 +24769,202 @@ fn an_empty_subagent_roster_still_draws_its_title() {
     assert!(lines[0].starts_with("subagents"), "{}", lines[0]);
 }
 
+/// Starting the terminal must not mint a chat.
+///
+/// The reported bug was one new row per `bsh tui` start: the list grew with
+/// `Session 10:35`, `Session 14:01`, ... until the sidebar was mostly rows the
+/// reader never made. A launch attaches to what the Host already holds, so the
+/// only chat a start may add is one the reader asked for - and a line typed into
+/// an empty workspace opens exactly one chat, not one per line.
 #[test]
-fn an_empty_audit_pane_keeps_its_title_and_rows() {
-    let pane = AuditPane {
-        filter: None,
-        scroll: 0,
-        at_oldest: std::cell::Cell::new(false),
-        view: None,
-        page: 0,
-        pages: 0,
-        body_len: std::cell::Cell::new(0),
+fn attaching_and_writing_opens_at_most_one_chat() {
+    use crate::runtime::config::RuntimeConfig;
+    use crate::runtime::embed::Authority;
+
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("a workspace");
+    let data_dir = dir.path().join("runtime");
+    let mut config = RuntimeConfig::with_data_dir(&data_dir);
+    config.workspace_root = workspace.clone();
+    config.echo = true;
+    config.shutdown_grace = std::time::Duration::ZERO;
+    let Authority::Started(host) = Authority::open(config).expect("a Host for the scratch dir")
+    else {
+        panic!("a fresh data directory must start a Host");
     };
-    let lines = audit_pane(&pane, None, 120, 6);
-    assert_eq!(lines.len(), 6);
-    assert!(lines[0].starts_with("audit · 0 call(s)"), "{}", lines[0]);
+
+    let mut app =
+        App::connect(&data_dir, None, Some(workspace.clone())).expect("the terminal attaches");
+    assert!(
+        app.sessions.is_empty(),
+        "a launch makes no chat: {} listed",
+        app.sessions.len()
+    );
+    assert!(
+        app.session.is_none(),
+        "nothing is open until the reader asks"
+    );
+
+    // The first line opens the chat it is about to send into.
+    app.input = "hello".to_string();
+    app.cursor = app.input.len();
+    app.submit();
+    assert_eq!(app.sessions.len(), 1, "one line, one chat");
+
+    // A second line is a turn in that chat, not another chat: a create the
+    // projection had not adopted used to leave a row per press of Enter.
+    app.input = "abc".to_string();
+    app.cursor = app.input.len();
+    app.submit();
+    assert_eq!(
+        app.sessions.len(),
+        1,
+        "the second line stays in the chat it was sent in"
+    );
+
+    drop(app);
+    host.stop();
+
+    // The next start must find that chat where the last one left it. A launch
+    // that lists nothing opens a new chat for the first line typed, so a reader
+    // who quits and comes back gets one more row every time - the pile in the
+    // reported screenshot.
+    let mut config = RuntimeConfig::with_data_dir(&data_dir);
+    config.workspace_root = workspace.clone();
+    config.echo = true;
+    config.shutdown_grace = std::time::Duration::ZERO;
+    let Authority::Started(host) = Authority::open(config).expect("the Host reopens") else {
+        panic!("the stopped Host must not keep the directory locked");
+    };
+    let mut app = App::connect(&data_dir, None, Some(workspace.clone()))
+        .expect("the terminal attaches again");
+    assert_eq!(
+        app.sessions.len(),
+        1,
+        "the stored chat is listed by the next launch"
+    );
+    assert_eq!(
+        app.current_session(),
+        Some(app.sessions[0].session_id),
+        "the stored chat is the one the next line goes into"
+    );
+    app.input = "third".to_string();
+    app.cursor = app.input.len();
+    app.submit();
+    assert_eq!(
+        app.sessions.len(),
+        1,
+        "a restart does not mint a chat for the first line"
+    );
+
+    // A chat the store already holds is never traded for a new one: a selection
+    // pointing past the list - the state a start is in before a refresh
+    // re-anchors it - opens the newest row instead.
+    app.selected = app.sessions.len() + 3;
+    assert_eq!(
+        app.current_session(),
+        None,
+        "the probe begins with no chat open"
+    );
+    app.input = "fourth".to_string();
+    app.cursor = app.input.len();
+    app.submit();
+    assert_eq!(
+        app.sessions.len(),
+        1,
+        "no chat is minted while the store holds one"
+    );
+
+    drop(app);
+    host.stop();
+
+    // Deleting the workspace's state is the reader's clean start. The Host's
+    // journal still folds those chats, and writing them back from it was what
+    // made a fresh folder sprout the old list on the first `bsh tui`; a start
+    // after the delete lists nothing and mints nothing until a line is typed.
+    std::fs::remove_dir_all(workspace.join(".bsh")).expect("the state folder");
+    let mut config = RuntimeConfig::with_data_dir(&data_dir);
+    config.workspace_root = workspace.clone();
+    config.echo = true;
+    config.shutdown_grace = std::time::Duration::ZERO;
+    let Authority::Started(host) = Authority::open(config).expect("the Host starts again") else {
+        panic!("the stopped Host must not keep the directory locked");
+    };
+    let app = App::connect(&data_dir, None, Some(workspace.clone()))
+        .expect("the terminal attaches to the emptied folder");
+    assert!(
+        app.sessions.is_empty(),
+        "a deleted list is not re-created from the journal: {} listed",
+        app.sessions.len()
+    );
+    assert_eq!(
+        std::fs::read_dir(crate::store::sessions_dir(&workspace))
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "json"))
+                    .count()
+            })
+            .unwrap_or(0),
+        0,
+        "recovery wrote no chat document back"
+    );
+    drop(app);
+    host.stop();
+}
+
+/// The trajectory body reads in the order things happened.
+///
+/// The facts are collected by kind, so the last message's reasoning used to
+/// open the pane with a clock a whole answer later than the tool calls under
+/// it. The body is a timeline, so it is ordered by that clock - and the sort is
+/// stable, so one turn's prompt, reasoning and answer keep their read order.
+#[test]
+fn the_trajectory_body_reads_in_time_order() {
+    let base = Utc::now();
+    let at = |seconds: i64| base + chrono::Duration::seconds(seconds);
+    let mut events = vec![
+        TrailEvent::Reasoning {
+            at: at(180),
+            text: "the reply's own thought".to_string(),
+        },
+        TrailEvent::ToolCall {
+            key: 0,
+            at: at(10),
+            tool: "web_search".to_string(),
+            args: String::new(),
+            summary: String::new(),
+            status: ToolCallStatus::Completed,
+            ms: Some(8_300),
+        },
+        TrailEvent::ToolResult {
+            key: 0,
+            at: at(18),
+            output: None,
+            status: ToolCallStatus::Completed,
+        },
+        TrailEvent::Final {
+            at: at(180),
+            text: "the answer".to_string(),
+        },
+    ];
+    order_trail_events(&mut events);
+    let times: Vec<i64> = events
+        .iter()
+        .map(|event| trail_event_at(event).timestamp() - base.timestamp())
+        .collect();
+    assert_eq!(
+        times,
+        vec![10, 18, 180, 180],
+        "the body reads by the clock: {times:?}"
+    );
+    assert!(
+        matches!(events[2], TrailEvent::Reasoning { .. }),
+        "the reply's reasoning sits just before it, not above the whole turn"
+    );
+    assert!(
+        matches!(events[3], TrailEvent::Final { .. }),
+        "the answer still closes the timeline"
+    );
 }

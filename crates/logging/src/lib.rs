@@ -126,6 +126,21 @@ pub fn auto_init_tracing() {
 /// Level resolution, rotation policy and stdout mirroring match
 /// [`auto_init_tracing`].
 pub fn auto_init_tracing_in(log_dir: impl AsRef<Path>, basename: &str) {
+    init_in(log_dir, basename, true);
+}
+
+/// Initialize the global logger into a file, with nothing mirrored to stdout.
+///
+/// A process whose stdout is the user interface - the terminal client draws its
+/// frame there - cannot afford a console copy: one log line lands in the middle
+/// of the screen. Same directory, file name, level resolution and rotation as
+/// [`auto_init_tracing_in`]; only the stdout duplication is absent.
+pub fn init_tracing_file_only(log_dir: impl AsRef<Path>, basename: &str) {
+    init_in(log_dir, basename, false);
+}
+
+/// The one builder both entry points share.
+fn init_in(log_dir: impl AsRef<Path>, basename: &str, mirror_stdout: bool) {
     let logdir = log_dir.as_ref();
 
     if std::fs::create_dir_all(logdir).is_err() {
@@ -188,7 +203,11 @@ pub fn auto_init_tracing_in(log_dir: impl AsRef<Path>, basename: &str) {
             },
             Cleanup::KeepLogFiles(10), // 保留 10 个文件
         )
-        .duplicate_to_stdout(flexi_logger::Duplicate::All) // 同步输出到控制台
+        .duplicate_to_stdout(if mirror_stdout {
+            flexi_logger::Duplicate::All
+        } else {
+            flexi_logger::Duplicate::None
+        })
         .format_for_files(short_format) // 文件日志详细
         .format_for_stdout(pretty_stdout);
 

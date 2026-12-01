@@ -641,6 +641,19 @@ impl RuntimeClient {
         )
     }
 
+    /// Put one text into a running turn's next-step inbox.
+    pub fn steer(
+        &self,
+        session_id: SessionId,
+        execution_id: crate::runtime::ids::ExecutionId,
+        text: String,
+    ) -> Result<CommandOutcome, ClientError> {
+        self.control(
+            Some(session_id),
+            ControlPayload::Steer { execution_id, text },
+        )
+    }
+
     /// Approve or reject a pending approval, echoing the digest the operator saw.
     pub fn decide_approval(
         &self,
@@ -877,45 +890,6 @@ impl RuntimeClient {
             ))),
             Err(error) if older_host(&error) => Ok(None),
             Err(error) => Err(error),
-        }
-    }
-
-    /// The audit view of one session: turns, calls and policy refusals.
-    /// One page of the audit view: the turns in `page`, oldest first.
-    pub fn audit_page(
-        &self,
-        session_id: SessionId,
-        page: u64,
-    ) -> Result<Option<crate::runtime::audit_view::AuditView>, ClientError> {
-        match self.query(
-            Some(session_id),
-            QueryPayload::Audit {
-                session_id,
-                page: Some(page),
-            },
-        )? {
-            QueryResult::Audit { view } => Ok(view.map(|view| *view)),
-            other => Err(ClientError::Contract(format!(
-                "unexpected query result {other:?}"
-            ))),
-        }
-    }
-
-    pub fn audit_view(
-        &self,
-        session_id: SessionId,
-    ) -> Result<Option<crate::runtime::audit_view::AuditView>, ClientError> {
-        match self.query(
-            Some(session_id),
-            QueryPayload::Audit {
-                session_id,
-                page: None,
-            },
-        )? {
-            QueryResult::Audit { view } => Ok(view.map(|view| *view)),
-            other => Err(ClientError::Contract(format!(
-                "unexpected query result {other:?}"
-            ))),
         }
     }
 

@@ -36,12 +36,12 @@ use crate::runtime::contract::{
     CursorExpired, EventEnvelope, EventPayload, ExecutionActivity, ExecutionStatus, GoalState,
     HostActivity, HostPhase, HostStatus, MessageRole, PlanItemStatus, PlanItemView, PrincipalView,
     ProtocolError, ProtocolErrorCode, QueryEnvelope, QueryPayload, QueryResult, Rejection,
-    RejectionCode, Request, Response, SessionConfig, SessionGoalView, SessionSummary, ShutdownMode,
-    Snapshot, Subscribe, Subscribed, TrajectoryRowView,
+    RejectionCode, Request, Response, SessionConfig, SessionGoalView, SessionProjection,
+    SessionSummary, ShutdownMode, Snapshot, Subscribe, Subscribed, TrajectoryRowView,
 };
 use crate::runtime::executor::{
-    CompactContext, HistoryMessage, ProgressHandle, TurnContext, TurnError, TurnExecutor,
-    TurnOutput, TurnProgress,
+    CompactContext, HistoryMessage, ProgressHandle, SteerHandle, SteerRefusal, TurnContext,
+    TurnError, TurnExecutor, TurnOutput, TurnProgress,
 };
 use crate::runtime::ids::{
     ActionDigest, ApprovalId, ClientInstanceId, CommandId, ExecutionId, HostInstanceId, MessageId,
@@ -149,6 +149,16 @@ struct ExecutionRecord {
     session_id: SessionId,
     status: ExecutionStatus,
     handle: Option<JoinHandle<()>>,
+    /// The running turn's steer slot; the executor attaches the mailbox once
+    /// its agent is built, and a control pushes through it.
+    steer: SteerHandle,
+}
+
+/// One steered message the Host has queued but the turn has not taken yet.
+struct PendingSteer {
+    execution_id: ExecutionId,
+    session_id: SessionId,
+    text: String,
 }
 
 struct ApprovalRecord {
@@ -168,6 +178,25 @@ fn request_session(request: &Request) -> Option<SessionId> {
         Request::Query(envelope) => envelope.target.session_id,
         _ => None,
     }
+}
+
+/// Add the live execution and approval state a stored timeline cannot carry.
+///
+/// The store owns messages, calls and configuration, but a running execution
+/// and a pending approval exist only in the Host's projection. The bounded
+/// timeline is built from the store, so without this overlay a terminal would
+/// see no running turn: quick input would race the Host and a steer would have
+/// no execution to address.
+fn with_live_state(
+    inner: &Inner,
+    session_id: SessionId,
+    mut view: SessionProjection,
+) -> SessionProjection {
+    if let Some(live) = inner.projections.session(session_id) {
+        view.executions = live.executions.clone();
+        view.approvals = live.approvals.clone();
+    }
+    view
 }
 
 /// The list rows for deferred sessions, built from the store's index.
@@ -210,6 +239,18 @@ struct Inner {
     /// Where a running turn's answer row sits in the stored transcript, so a
     /// tool fact lands on the row the turn is writing.
     turn_rows: HashMap<ExecutionId, TurnRow>,
+    /// The answer text each live turn has streamed so far.
+    ///
+    /// Activity frames are broadcast, never journalled, so this is the only
+    /// copy of a reply that has not committed yet. A turn stopped before its
+    /// commit writes it into the answer row, which is why cancelling no longer
+    /// erases the words the reader already saw.
+    live_text: HashMap<ExecutionId, String>,
+    /// Steered messages by ticket, until the turn takes or hands them back.
+    pending_steers: HashMap<u64, PendingSteer>,
+    /// The next ticket handed to a steer; it identifies the message in the
+    /// turn's progress facts.
+    next_steer_ticket: u64,
     ledger: HashMap<CommandId, LedgerEntry>,
     executions: HashMap<ExecutionId, ExecutionRecord>,
     approvals: HashMap<ApprovalId, ApprovalRecord>,
@@ -222,6 +263,8 @@ struct Inner {
     policy_log: Option<Arc<std::sync::Mutex<Vec<agent::policy::PolicyAuditEntry>>>>,
     /// The last built audit view, with the session version it describes.
     audit: Option<(SessionId, u64, crate::runtime::audit_view::AuditView)>,
+    /// The whole session's audit totals, kept beside the pages.
+    audit_totals: Option<(SessionId, u64, crate::runtime::audit_view::AuditTotals)>,
     audit_page: Option<(SessionId, u64, usize, crate::runtime::audit_view::AuditView)>,
     degraded: bool,
 }
@@ -381,12 +424,16 @@ impl RuntimeHost {
                 projections: Projections::new(),
                 repo,
                 turn_rows: HashMap::new(),
+                live_text: HashMap::new(),
+                pending_steers: HashMap::new(),
+                next_steer_ticket: 1,
                 ledger: HashMap::new(),
                 executions: HashMap::new(),
                 approvals: HashMap::new(),
                 turn_locks: HashMap::new(),
                 policy_log,
                 audit: None,
+                audit_totals: None,
                 audit_page: None,
                 degraded: false,
             }),
@@ -655,33 +702,40 @@ impl Core {
 
     /// Bring the journal-folded sessions and the shared store together.
     ///
-    /// Two directions, in this order:
+    /// The shared store - the workspace's `.bsh/sessions` - is the authority for
+    /// which chats EXIST, and the journal is the authority for what the runtime
+    /// did. So the direction is one way: a session the store holds is installed
+    /// into the fold, replacing the journal's copy of its content while keeping
+    /// the execution and approval records the fold produced. A chat the window
+    /// edited - a rename, a new turn, a goal - is therefore what the terminal
+    /// reads.
     ///
-    /// 1. A session the journal knows and the store does not is imported into
-    ///    the store. That is the one-time migration for a Host that predates
-    ///    the shared store; on a unified build it is also what makes a chat a
-    ///    crash left only in the journal visible to the window.
-    /// 2. A session the store has is installed into the projections, replacing
-    ///    the journal's copy of its CONTENT while keeping the runtime records
-    ///    the fold produced. A chat the window edited - a rename, a new turn, a
-    ///    goal - is therefore what the terminal reads.
+    /// A session the journal folded and the store does not hold was deleted.
+    /// It used to be imported back ("the one-time migration for a Host that
+    /// predates the shared store"), which made every delete temporary and, once
+    /// the journal outlived the store, re-created the whole list on the next
+    /// launch: removing the workspace's `.bsh` produced the same chats again
+    /// the moment a Host started, and the reader saw sessions they had deleted
+    /// appear on startup. Nothing legitimate lives only in the journal - a
+    /// chat's document is written when it is created, before any turn - so a
+    /// missing document means the reader removed it, and the fold drops the row.
     fn reconcile_session_store(&self, inner: &mut Inner) -> Result<(), HostError> {
         let journal_sessions = inner.projections.sessions();
         for projection in journal_sessions {
-            // A parked chat is intentionally out of the store; importing it back
-            // would resurrect a delete the reader already made.
+            // A parked chat is intentionally out of the store; it stays in the
+            // fold so the Host's own bin can still name it.
             if projection.trashed {
                 continue;
             }
             let id = projection.session_id.to_string();
-            let known = inner.repo.session(&id).is_some();
-            if known {
+            if inner.repo.session(&id).is_some() {
                 continue;
             }
-            let session = session_from_projection(&projection, inner.repo.workspace());
-            if let Err(error) = inner.repo.adopt(session) {
-                log::warn!("session {id}: could not be imported into the session store: {error}");
-            }
+            // Dropped, never written back: the store is the list of chats the
+            // reader has, and a launch that re-creates one is a launch that
+            // undoes a delete.
+            inner.projections.remove(projection.session_id);
+            log::debug!("session {id}: absent from the store; dropped from the recovered fold");
         }
 
         let ids: Vec<String> = inner
@@ -882,8 +936,16 @@ impl Core {
                     view
                 } else if count > 0 {
                     // A page already widened by the client's own scroll wins;
-                    // rebuilding would drop the rows above it.
-                    if let Some(view) = inner.projections.cached_timeline(session_id) {
+                    // rebuilding would drop the rows above it. It wins only at
+                    // the revision it was built from: a cached view older than
+                    // `current` would answer a changed chat with its old rows,
+                    // and then keep doing so on every refresh - the reader's
+                    // `/goal set`, `/rename` or `/model` would be accepted and
+                    // never appear.
+                    if let Some(view) = inner.projections.cached_timeline(session_id)
+                        && inner.projections.cached_timeline_version(session_id) == Some(current)
+                    {
+                        let view = with_live_state(&inner, session_id, view);
                         return Response::Query(QueryResult::Session {
                             session: Some(Box::new(view)),
                         });
@@ -894,11 +956,15 @@ impl Core {
                     // changes the next page instead of resurrecting the old one.
                     let version = current;
                     inner.repo.snapshot_of(&id).map(|session| {
-                        let view = inner.repo.timeline_page(
-                            &session,
-                            &permission,
-                            version,
-                            count as usize,
+                        let view = with_live_state(
+                            &inner,
+                            session_id,
+                            inner.repo.timeline_page(
+                                &session,
+                                &permission,
+                                version,
+                                count as usize,
+                            ),
                         );
                         inner
                             .projections
@@ -954,7 +1020,11 @@ impl Core {
                         // below this one and prepends them.
                         let mut page = session.clone();
                         page.messages.truncate(count);
-                        inner.repo.timeline_of(&page, &permission, version)
+                        with_live_state(
+                            &inner,
+                            session_id,
+                            inner.repo.timeline_of(&page, &permission, version),
+                        )
                     } else {
                         inner.repo.project(&session, &permission, version)
                     }
@@ -1017,6 +1087,14 @@ impl Core {
                         Some(view)
                     } else {
                         let started = std::time::Instant::now();
+                        let shared_totals = match inner.audit_totals.as_ref() {
+                            Some((id, cached, totals))
+                                if *id == session_id && *cached == version =>
+                            {
+                                Some(*totals)
+                            }
+                            _ => None,
+                        };
                         let view = inner.repo.snapshot_of(&id).map(|session| {
                             // u64::MAX names the newest page: the terminal
                             // opens at the tail of the log.
@@ -1035,13 +1113,24 @@ impl Core {
                                 (page as usize).saturating_mul(PER)
                             };
                             crate::runtime::audit_view::AuditView::build_window(
-                                &session, &denials, &mcp, first, PER, true,
+                                &session,
+                                &denials,
+                                &mcp,
+                                first,
+                                PER,
+                                true,
+                                shared_totals,
                             )
                         });
                         host_trace(format!("audit build {}ms", started.elapsed().as_millis()));
                         if let Some(view) = &view {
                             inner.audit_page =
                                 Some((session_id, version, page as usize, view.clone()));
+                            if inner.audit_totals.as_ref().is_none_or(|(id, cached, _)| {
+                                *id != session_id || *cached != version
+                            }) {
+                                inner.audit_totals = Some((session_id, version, view.totals));
+                            }
                         }
                         view.map(Box::new)
                     }
@@ -1059,8 +1148,24 @@ impl Core {
                             if *cached_id == session_id && *cached_version == version
                     );
                     if !cached {
-                        let built = inner.repo.snapshot_of(&id).map(|session| {
-                            crate::runtime::audit_view::AuditView::build(&session, &denials, &mcp)
+                        let started = std::time::Instant::now();
+                        let snapshot = inner.repo.snapshot_of(&id);
+                        host_trace(format!(
+                            "audit snapshot {}ms",
+                            started.elapsed().as_millis()
+                        ));
+                        let built = snapshot.map(|session| {
+                            let build = std::time::Instant::now();
+                            let view = crate::runtime::audit_view::AuditView::build(
+                                &session, &denials, &mcp,
+                            );
+                            host_trace(format!(
+                                "audit build {}ms turns={} calls={}",
+                                build.elapsed().as_millis(),
+                                view.totals.turns,
+                                view.totals.calls
+                            ));
+                            view
                         });
                         if let Some(view) = &built {
                             inner.audit = Some((session_id, version, view.clone()));
@@ -1746,6 +1851,7 @@ impl Core {
                         session_id: *session_id,
                         status: ExecutionStatus::Queued,
                         handle: None,
+                        steer: SteerHandle::default(),
                     },
                 );
                 inner.turn_locks.insert(*session_id, turn_lock);
@@ -2430,10 +2536,85 @@ impl Core {
         // The stored answer row closes too: a cancelled turn is a stopped row
         // in the transcript both interfaces read, not a row still streaming.
         if let Some(row) = inner.turn_rows.remove(&execution_id) {
-            inner.repo.cancel_turn(&row.session_id.to_string(), row.row);
+            // What the executor had already streamed belongs to the answer: a
+            // stop closes the row, it does not erase it.
+            let streamed = inner.live_text.remove(&execution_id).unwrap_or_default();
+            inner.repo.cancel_turn(
+                &row.session_id.to_string(),
+                row.row,
+                (!streamed.trim().is_empty()).then_some(streamed.as_str()),
+            );
         }
         inner.turn_locks.remove(session_id);
         Ok(())
+    }
+
+    /// Put one message into a live turn's next-step inbox.
+    ///
+    /// The Host mints the ticket and keeps the text until the turn reports it
+    /// taken or handed back: the ticket is what lets a progress fact name the
+    /// message without repeating it on the wire.
+    fn steer_execution(
+        &self,
+        inner: &mut Inner,
+        session_id: Option<SessionId>,
+        execution_id: ExecutionId,
+        text: &str,
+    ) -> Result<(), Rejection> {
+        let Some(session_id) = session_id else {
+            return Err(Self::refuse(
+                RejectionCode::InvalidRequest,
+                "steer must name a session",
+            ));
+        };
+        if text.trim().is_empty() {
+            return Err(Self::refuse(
+                RejectionCode::InvalidRequest,
+                "steered message is empty",
+            ));
+        }
+        let Some(record) = inner.executions.get(&execution_id) else {
+            return Err(Self::refuse(
+                RejectionCode::NotFound,
+                "no such execution to steer",
+            ));
+        };
+        if record.session_id != session_id {
+            return Err(Self::refuse(
+                RejectionCode::Conflict,
+                "execution belongs to another session",
+            ));
+        }
+        if !is_live(record.status) {
+            return Err(Self::refuse(
+                RejectionCode::Conflict,
+                "the turn has ended; /queue keeps the message for the next turn",
+            ));
+        }
+        let steer = record.steer.clone();
+        let ticket = inner.next_steer_ticket;
+        inner.next_steer_ticket = ticket.saturating_add(1);
+        match steer.steer(text.to_string(), ticket) {
+            Ok(()) => {
+                inner.pending_steers.insert(
+                    ticket,
+                    PendingSteer {
+                        execution_id,
+                        session_id,
+                        text: text.to_string(),
+                    },
+                );
+                Ok(())
+            }
+            Err(SteerRefusal::NotRunning) => Err(Self::refuse(
+                RejectionCode::Conflict,
+                "the turn is still starting; /queue keeps the message",
+            )),
+            Err(SteerRefusal::Full) => Err(Self::refuse(
+                RejectionCode::Conflict,
+                "the running turn's inbox is full; it will take the messages it holds first",
+            )),
+        }
     }
 
     fn control(&self, ctx: &ConnectionContext, envelope: ControlEnvelope) -> CommandOutcome {
@@ -2458,6 +2639,7 @@ impl Core {
         }
         let access = match &envelope.payload {
             ControlPayload::DecideApproval { .. } => Access::Approve,
+            ControlPayload::Steer { .. } => Access::Mutate,
             ControlPayload::Shutdown { .. } => Access::Shutdown,
         };
         if let Err(rejection) =
@@ -2482,6 +2664,15 @@ impl Core {
                 envelope.expected_version,
             ) {
                 Ok(outcome) => outcome,
+                Err(rejection) => Self::rejected(command_id, rejection),
+            },
+            ControlPayload::Steer { execution_id, text } => match self.steer_execution(
+                &mut inner,
+                envelope.target.session_id,
+                *execution_id,
+                text,
+            ) {
+                Ok(()) => Self::accepted(command_id, OperationId::new(execution_id)),
                 Err(rejection) => Self::rejected(command_id, rejection),
             },
             ControlPayload::Shutdown { mode } => {
@@ -2755,6 +2946,7 @@ impl Core {
         // fact is. An unbounded queue keeps a slow journal from stalling the
         // tool loop itself.
         let (progress_tx, progress_rx) = mpsc::unbounded_channel();
+        let steer = SteerHandle::default();
         let context = TurnContext {
             workspace_id: self.workspace_id,
             session_id: turn.session_id,
@@ -2770,6 +2962,7 @@ impl Core {
                 execution_id: turn.execution_id,
             }),
             progress: ProgressHandle::attached(progress_tx),
+            steer: steer.clone(),
         };
         let execution_id = turn.execution_id;
         let session_id = turn.session_id;
@@ -2784,6 +2977,7 @@ impl Core {
             return;
         }
         record.status = ExecutionStatus::Running;
+        record.steer = steer;
         if let Some(row) = turn.store_row {
             inner.turn_rows.insert(
                 execution_id,
@@ -2796,6 +2990,15 @@ impl Core {
         let handle = tokio::spawn(async move {
             let pump = core.pump_progress(session_id, execution_id, progress_rx);
             let outcome = core.executor.execute(context).await;
+            // Nothing can steer this turn any more, so its slot goes back now.
+            // The slot is the agent's mailbox, the mailbox carries the steer
+            // sink, and that sink holds a sender for this turn's progress
+            // channel: while the record keeps the mailbox, the channel stays
+            // open, the pump never finishes, and the turn sits at Running with
+            // a complete answer on screen until the reader cancels it.
+            if let Some(record) = core.lock().executions.get(&execution_id) {
+                record.steer.detach();
+            }
             // The executor dropped its progress handle when it answered, so
             // the pump drains and stops here. Waiting for it is what keeps a
             // tool result out of the journal after the turn's terminal fact.
@@ -2822,6 +3025,59 @@ impl Core {
         let core = Arc::clone(self);
         tokio::spawn(async move {
             while let Some(progress) = receiver.recv().await {
+                // A steered message becomes a durable user row at the step that
+                // took it. It is handled before the generic progress mapping
+                // because it also inserts the stored row and shifts the answer
+                // row index the rest of the pump writes through.
+                if let TurnProgress::SteerTaken { ticket } = &progress {
+                    let mut inner = core.lock();
+                    let Some(pending) = inner.pending_steers.remove(ticket) else {
+                        continue;
+                    };
+                    if let Some(row) = inner.turn_rows.get(&pending.execution_id).copied() {
+                        let id = row.session_id.to_string();
+                        match inner.repo.insert_steer(&id, row.row, &pending.text) {
+                            Ok(()) => {
+                                if let Some(row) = inner.turn_rows.get_mut(&pending.execution_id) {
+                                    row.row = row.row.saturating_add(1);
+                                }
+                            }
+                            Err(error) => {
+                                log::warn!(
+                                    "session {session_id}: the steered row was not stored: {error}"
+                                );
+                            }
+                        }
+                    }
+                    let draft = EventDraft::new(EventPayload::SteerTaken {
+                        message_id: MessageId::new(),
+                        text: pending.text,
+                    })
+                    .session(pending.session_id)
+                    .execution(pending.execution_id)
+                    .caused_by("executor");
+                    if let Err(error) = core.append_and_apply(&mut inner, draft) {
+                        core.fail_closed(&mut inner, &error);
+                        break;
+                    }
+                    continue;
+                }
+                if let TurnProgress::SteerWithdrawn { ticket } = &progress {
+                    let mut inner = core.lock();
+                    let Some(pending) = inner.pending_steers.remove(ticket) else {
+                        continue;
+                    };
+                    let draft =
+                        EventDraft::new(EventPayload::SteerWithdrawn { text: pending.text })
+                            .session(pending.session_id)
+                            .execution(pending.execution_id)
+                            .caused_by("executor");
+                    if let Err(error) = core.append_and_apply(&mut inner, draft) {
+                        core.fail_closed(&mut inner, &error);
+                        break;
+                    }
+                    continue;
+                }
                 let payload = match progress {
                     TurnProgress::ToolCallStarted {
                         step,
@@ -2850,6 +3106,10 @@ impl Core {
                     // The plan is durable session state, so it is journalled
                     // like a tool call instead of broadcast as activity: a
                     // client that reconnects reads the same list.
+                    // Handled above, before the generic mapping.
+                    TurnProgress::SteerTaken { .. } | TurnProgress::SteerWithdrawn { .. } => {
+                        continue;
+                    }
                     TurnProgress::PlanUpdated { items } => EventPayload::PlanUpdated {
                         plan: items
                             .into_iter()
@@ -2873,15 +3133,24 @@ impl Core {
                     // to whoever is watching and never reaches the journal:
                     // the turn's commit carries the whole text.
                     TurnProgress::AssistantText { text } => {
-                        let inner = core.lock();
-                        let live = inner
+                        let mut inner = core.lock();
+                        if !inner
                             .executions
                             .get(&execution_id)
-                            .is_some_and(|record| is_live(record.status));
-                        drop(inner);
-                        if !live {
+                            .is_some_and(|record| is_live(record.status))
+                        {
                             break;
                         }
+                        // Keep the words as they arrive. Activity is not
+                        // durable, so without this copy a turn that is stopped
+                        // before its commit leaves an empty answer row and the
+                        // reply the reader already watched stream vanishes.
+                        inner
+                            .live_text
+                            .entry(execution_id)
+                            .or_default()
+                            .push_str(&text);
+                        drop(inner);
                         let _ = core.activity_tx.send(ActivityEvent {
                             session_id,
                             execution_id,
@@ -2949,6 +3218,7 @@ impl Core {
         session_id: SessionId,
         outcome: Result<TurnOutput, TurnError>,
     ) {
+        host_trace(format!("settle {session_id} entered"));
         let mut inner = self.lock();
         let Some(record) = inner.executions.get(&execution_id) else {
             return;
@@ -2956,6 +3226,7 @@ impl Core {
         if !is_live(record.status) {
             // Cancelled or interrupted already committed a terminal fact; the
             // late result must not append a second one.
+            log::error!("session {session_id}: the turn settled after it was already terminal");
             return;
         }
         // What the stored answer row and the goal take, captured before the
@@ -3033,6 +3304,7 @@ impl Core {
         let draft = draft.session(session_id).execution(execution_id);
         match self.append_and_apply(&mut inner, draft) {
             Ok(_) => {
+                host_trace(format!("settle {session_id} committed"));
                 if let Some(record) = inner.executions.get_mut(&execution_id) {
                     record.status = status;
                     record.handle.take();
@@ -3041,6 +3313,9 @@ impl Core {
                 // turn replays and what the window shows, so a completed or
                 // failed turn is written down whichever interface asked for it.
                 if let Some(row) = inner.turn_rows.remove(&execution_id) {
+                    // The commit carries the whole answer, so the streamed copy
+                    // has done its job.
+                    inner.live_text.remove(&execution_id);
                     let id = row.session_id.to_string();
                     let written = match (completed, failed) {
                         (Some((text, usage, reasoning, parts, first_output, model)), _) => {
@@ -3357,7 +3632,12 @@ impl Core {
                 }
             }
             if let Some(row) = inner.turn_rows.remove(&execution_id) {
-                inner.repo.cancel_turn(&row.session_id.to_string(), row.row);
+                let streamed = inner.live_text.remove(&execution_id).unwrap_or_default();
+                inner.repo.cancel_turn(
+                    &row.session_id.to_string(),
+                    row.row,
+                    (!streamed.trim().is_empty()).then_some(streamed.as_str()),
+                );
             }
             inner.turn_locks.remove(&session_id);
         }

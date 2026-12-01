@@ -70,9 +70,10 @@ keys:
   Ctrl-N / Ctrl-P    next / previous session
   Ctrl-T             create a session
   Ctrl-C             not bound to job cancellation; use /cancel [confirm]
-  Ctrl-Y / Ctrl-R    approve / reject the oldest pending approval
+  Ctrl-Y             approve the oldest pending approval
+  Ctrl-R             global search; rejects an approval while one waits
   Up / Down          scroll the transcript
-  Ctrl-D             quit; a Host started by `bsh tui` keeps running, and a
+  Ctrl-Q             quit; a Host started by `bsh tui` keeps running, and a
                      Host owned by `bsh host` keeps running
 ";
 
@@ -169,7 +170,7 @@ fn build_config(options: HostOptions) -> Result<RuntimeConfig, String> {
     }
     // The final root, not the one the settings were read for: a `--workspace`
     // names the folder the sessions belong to.
-    resolve_session_workspace(&mut config, settings);
+    resolve_session_workspace(&mut config, &settings);
     if let Some(socket) = options.socket {
         config.socket_path = socket;
     }
@@ -179,12 +180,21 @@ fn build_config(options: HostOptions) -> Result<RuntimeConfig, String> {
 
 /// Tag the Host's sessions with the workspace the final root names.
 ///
-/// The registry is how the window decides which sessions belong under which
-/// workspace row. A Host that served a folder the registry did not know would
-/// write chats the window could never list, so the folder is registered here -
-/// the same act as opening it in the window - and a folder the registry already
-/// knows keeps its existing identity.
-fn resolve_session_workspace(config: &mut RuntimeConfig, mut settings: Settings) {
+/// A launch reads the registry, never writes it. The folder a shell happens to
+/// be started in - a build directory, a scratch checkout, whatever `cd` was
+/// left at - is a fact about the launch, not something the reader asked to keep
+/// in their workspace list, so the terminal (and the Host a subcommand starts)
+/// must not add a row for it. Every row a launch added that way is a workspace
+/// the window lists with a chat of its own under it, which is exactly the pile
+/// of temp workspaces and sessions a reader gets for starting a terminal.
+///
+/// A folder the window already registered keeps the id (and name) it gave it,
+/// so a chat made here is the window's chat under the window's row. A folder
+/// the registry does not know is served under the Host's derived identity
+/// instead: its chats stay in that folder's own store and out of the reader's
+/// list, the same as a scratch Host. Registering a folder is the window's
+/// gesture - opening it - and stays the reader's decision.
+fn resolve_session_workspace(config: &mut RuntimeConfig, settings: &Settings) {
     let root = config.canonical_workspace();
     let root_text = root.display().to_string();
     if let Some(workspace) = settings.global.workspaces.iter().find(|workspace| {
@@ -194,29 +204,14 @@ fn resolve_session_workspace(config: &mut RuntimeConfig, mut settings: Settings)
         config.session_workspace_name = workspace.name.clone();
         return;
     }
-    let name = root
+    // No row is minted here, so there is no id to tag the run with: the Host
+    // derives one from the root, and the chats it writes are that folder's
+    // alone.
+    config.session_workspace = None;
+    config.session_workspace_name = root
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| root_text.clone());
-    let id = settings.note_workspace(&name, &root_text);
-    // A scratch configuration keeps its registry in scratch space; a test build
-    // never writes the reader's global document.
-    let saved = if settings.save_root.is_some() || !cfg!(test) {
-        match settings.save_global() {
-            Ok(()) => true,
-            Err(error) => {
-                log::warn!("the workspace {root_text} could not be registered: {error}");
-                false
-            }
-        }
-    } else {
-        true
-    };
-    // An id the registry did not persist would tag this run's chats with a
-    // workspace the window can never name, so a failed registration falls back
-    // to the Host's derived identity instead.
-    config.session_workspace = saved.then_some(id);
-    config.session_workspace_name = name;
+        .unwrap_or(root_text);
 }
 
 /// Open the Host, serve until a stop signal, then drain it.
@@ -349,6 +344,14 @@ pub(crate) fn tui_main(args: &[String]) -> i32 {
     // the data directory already has one this call starts nothing.
     // The workspace to offer in the client's `@` list is the one the Host was
     // handed - the same root the window would open - not the shell's cwd.
+    // The terminal keeps a log of its own - FILE ONLY. Its stdout is the frame
+    // it draws, so a console copy of a log line lands in the middle of the
+    // screen (measured: the mirrored debug trail made a terminal unreadable).
+    // Only the window initialised logging before, so a stalled Host or a panic
+    // in a turn task left nothing to read at all.
+    let log_dir = crate::settings::dir().join("log");
+    let _ = std::fs::create_dir_all(&log_dir);
+    logging::init_tracing_file_only(&log_dir, "bsh");
     let config = tui_config(&options);
     let workspace =
         (!config.workspace_root.as_os_str().is_empty()).then(|| config.workspace_root.clone());
@@ -400,10 +403,10 @@ fn tui_config(options: &TuiOptions) -> RuntimeConfig {
     if let Some(root) = root {
         config.workspace_root = root;
     }
-    // The terminal serves the folder it was started in, so its chats are that
-    // folder's project chats: the same registration `open this folder` makes in
-    // the window, and the reason a chat made here appears in its sidebar.
-    resolve_session_workspace(&mut config, settings);
+    // The terminal serves the folder it was started in, and tags its sessions
+    // with that folder's existing workspace row when there is one: a launch
+    // never registers a row of its own.
+    resolve_session_workspace(&mut config, &settings);
     config.echo = options.echo;
     config
 }
@@ -713,11 +716,12 @@ mod tests {
         );
     }
 
-    /// A folder the registry does not know is registered once, and a folder it
-    /// knows keeps the identity (and name) the window gave it. This is what
-    /// makes a chat the terminal creates appear under the window's row.
+    /// A launch never mints a workspace row: the folder it serves is tagged
+    /// with the identity the window already gave it, or with none at all - the
+    /// Host's derived one - so starting a terminal in a scratch folder leaves
+    /// no workspace (and no chat row under one) in the reader's list.
     #[test]
-    fn the_served_folder_is_registered_with_a_stable_identity() {
+    fn the_served_folder_is_never_registered_by_a_launch() {
         let root = scratch("served-folder");
         let mut settings = Settings {
             save_root: Some(scratch("register-home")),
@@ -725,27 +729,29 @@ mod tests {
         };
         let mut first = RuntimeConfig::with_data_dir(scratch("first-host"));
         first.workspace_root = root.clone();
-        resolve_session_workspace(&mut first, settings.clone());
-        let id = first.session_workspace.clone().expect("a workspace id");
+        resolve_session_workspace(&mut first, &settings);
+        assert!(
+            first.session_workspace.is_none(),
+            "an unknown folder gets no workspace id: the Host derives one"
+        );
+        assert_eq!(
+            first.session_workspace_name,
+            root.file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .expect("the scratch root's leaf")
+        );
         assert_eq!(
             settings.global.workspaces.len(),
             0,
-            "the clone is untouched"
-        );
-        assert!(
-            settings
-                .global
-                .workspaces
-                .iter()
-                .all(|workspace| workspace.id != id),
-            "the original settings did not observe the clone's registration"
+            "the launch registered nothing"
         );
 
-        // Registering through the API and resolving again keeps that id.
+        // A folder the window registered keeps that id (and name): a chat the
+        // terminal makes here is the window's chat under the window's row.
         let named = settings.note_workspace("my project", &root.display().to_string());
         let mut second = RuntimeConfig::with_data_dir(scratch("second-host"));
         second.workspace_root = root;
-        resolve_session_workspace(&mut second, settings);
+        resolve_session_workspace(&mut second, &settings);
         assert_eq!(second.session_workspace.as_deref(), Some(named.as_str()));
         assert_eq!(second.session_workspace_name, "my project");
     }

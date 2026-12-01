@@ -5,6 +5,8 @@
 //! keeps the task handle, publishes durable boundaries, and lets a client
 //! disconnect without touching the task.
 
+use std::sync::{Arc, Mutex};
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -74,6 +76,17 @@ pub enum TurnProgress {
         /// The whole plan, in the model's order.
         items: Vec<agent::tools::plan::PlanItem>,
     },
+    /// The running turn took a steered message at its next step.
+    SteerTaken {
+        /// The ticket the Host queued the message under.
+        ticket: u64,
+    },
+    /// The turn ended before taking a steered message, so the Host hands it
+    /// back to the client's queue.
+    SteerWithdrawn {
+        /// The ticket the Host queued the message under.
+        ticket: u64,
+    },
 }
 
 /// The executor-facing seam for reporting tool work.
@@ -115,9 +128,76 @@ impl ProgressHandle {
     }
 }
 
+/// Why a steer was not accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteerRefusal {
+    /// The turn has not attached its agent's mailbox yet, or it already ended.
+    NotRunning,
+    /// The running turn's mailbox is full.
+    Full,
+}
+
+/// The Host's handle to a running turn's steer mailbox.
+///
+/// The executor attaches the mailbox it built its agent with; the Host keeps
+/// this handle in the execution record, so a control can put a message on the
+/// running turn without holding the agent. A turn that has not attached yet
+/// refuses rather than silently dropping the message.
+#[derive(Clone, Default)]
+pub struct SteerHandle {
+    mailbox: Arc<Mutex<Option<Arc<agent::SteerMailbox>>>>,
+}
+
+impl SteerHandle {
+    /// Publish the mailbox of the agent this turn built.
+    pub fn attach(&self, mailbox: Arc<agent::SteerMailbox>) {
+        *self
+            .mailbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(mailbox);
+    }
+
+    /// Drop the mailbox the turn published, once the turn can no longer be
+    /// steered.
+    ///
+    /// The Host keeps this handle on the execution record, and the record
+    /// outlives the turn. The mailbox carries the agent's steer sink, and that
+    /// sink holds a sender for the turn's progress channel - so leaving the
+    /// mailbox attached keeps the channel open after the executor is done, the
+    /// progress pump never sees it close, and the turn never settles: the
+    /// answer is on screen, the execution still reads Running, and only a
+    /// cancel ends it. A finished turn detaches; a steer that arrives after
+    /// that is refused as `NotRunning`, which is what it is.
+    pub fn detach(&self) {
+        *self
+            .mailbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    /// Queue one message for the running turn's next step.
+    pub fn steer(&self, text: String, ticket: u64) -> Result<(), SteerRefusal> {
+        let mailbox = self
+            .mailbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(SteerRefusal::NotRunning)?;
+        let message = agent::SteerMessage {
+            content: react::llm::Content::Text(text),
+            ticket,
+        };
+        if mailbox.push(message) {
+            Ok(())
+        } else {
+            Err(SteerRefusal::Full)
+        }
+    }
+}
+
 /// Everything an executor needs for one turn. It contains no Host handles other
-/// than the approval gate and the progress channel, so an executor cannot
-/// mutate session state directly.
+/// than the approval gate, the progress channel and the steer slot, so an
+/// executor cannot mutate session state directly.
 pub struct TurnContext {
     /// Workspace.
     pub workspace_id: WorkspaceId,
@@ -143,6 +223,9 @@ pub struct TurnContext {
     pub approvals: ApprovalHandle,
     /// Channel for the tool work this turn does.
     pub progress: ProgressHandle,
+    /// The running turn's next-step inbox, attached by the executor once its
+    /// agent is built.
+    pub steer: SteerHandle,
 }
 
 /// Everything an executor needs to fold one session's older history.
@@ -681,6 +764,7 @@ mod tests {
             goal: None,
             approvals: ApprovalHandle::detached(),
             progress: ProgressHandle::detached(),
+            steer: SteerHandle::default(),
         };
         let task = render_task(&context);
         assert!(task.starts_with("Conversation so far:\nUser: first\nAssistant: second"));

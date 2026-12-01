@@ -13,7 +13,7 @@ use super::ids::{
 };
 
 /// Protocol version negotiated on every connection.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Maximum size of one encoded frame accepted by an adapter.
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -453,6 +453,16 @@ pub enum ControlPayload {
         action_digest: ActionDigest,
         /// Optional operator note, audited.
         note: Option<String>,
+    },
+    /// Put one message into a running turn's next-step inbox.
+    ///
+    /// The turn takes it before deriving its next request, so the message lands
+    /// in the following model call - never in the request already streaming.
+    Steer {
+        /// The live execution to steer.
+        execution_id: ExecutionId,
+        /// The reader's text, taken verbatim.
+        text: String,
     },
     /// Ask the Host to drain and stop.
     Shutdown {
@@ -2117,6 +2127,24 @@ pub enum EventPayload {
         /// Payload hash.
         payload_hash: PayloadHash,
     },
+    /// A running turn took one steered message at its next step.
+    ///
+    /// The row is committed at the point the turn took it, before that step's
+    /// answer, so the transcript shows where the reader interjected.
+    SteerTaken {
+        /// Projected user message id.
+        message_id: MessageId,
+        /// The reader's text the turn took.
+        text: String,
+    },
+    /// A steered message was not taken before the turn ended.
+    ///
+    /// The turn never saw it, so the client puts it back in its own queue
+    /// instead of losing it.
+    SteerWithdrawn {
+        /// The text handed back to the client.
+        text: String,
+    },
     /// A turn produced its final assistant message. This event also commits
     /// `Completed`, so a crash cannot separate the text from its completion.
     TurnSucceeded {
@@ -2501,6 +2529,13 @@ pub struct ToolCallView {
     /// Execution whose turn made the call.
     #[serde(default)]
     pub execution_id: Option<ExecutionId>,
+    /// The assistant message whose turn requested the call.
+    ///
+    /// Stored transcripts may leave every message clock at the session's
+    /// creation time, so ownership cannot be recovered from timestamps; the
+    /// parent's id is the stable answer for the transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<MessageId>,
     /// Position of the call within its turn, counting from one.
     pub step: u64,
     /// Tool name.
@@ -2596,6 +2631,14 @@ pub struct SessionProjection {
     /// transcript is loaded and there is no older page.
     #[serde(default)]
     pub loaded_from: u64,
+    /// Tool calls the loaded window leaves out, counted from the start of the
+    /// stored transcript.
+    ///
+    /// A projection's tool list is local to its loaded window, while a call's
+    /// full record is addressed by its position in the stored transcript. A
+    /// client adds this figure before asking for one call's detail.
+    #[serde(default)]
+    pub tool_offset: u64,
     /// Durable audit counters for the whole conversation.
     #[serde(default)]
     pub audit: SessionAuditView,

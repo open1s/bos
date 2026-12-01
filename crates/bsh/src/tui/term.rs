@@ -17,10 +17,10 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::style::Print;
 use ratatui::{DefaultTerminal, Frame};
 
-/// Button-event tracking with SGR coordinates: clicks and wheel, no motion.
-const MOUSE_ON: &str = "\x1b[?1002h\x1b[?1006h";
+/// Any-event tracking with SGR coordinates: clicks, wheel and hover motion.
+const MOUSE_ON: &str = "\x1b[?1003h\x1b[?1006h";
 /// The same modes off.
-const MOUSE_OFF: &str = "\x1b[?1002l\x1b[?1006l";
+const MOUSE_OFF: &str = "\x1b[?1003l\x1b[?1006l";
 
 /// One key the application understands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +29,9 @@ pub(crate) enum Key {
     Char(char),
     /// Submit the input block.
     Enter,
+    /// Steer the typed line into the running turn; falls back to submit when
+    /// no turn is running.
+    CtrlEnter,
     /// Insert a line break in the input block.
     Newline,
     /// Delete the character before the cursor.
@@ -80,6 +83,11 @@ pub(crate) enum Key {
     /// The frame decides what is under the pointer - a row of the session
     /// rail - because only the client knows what it painted where.
     Click { row: usize, column: usize },
+    /// The pointer moved to one cell, in the frame's own coordinates.
+    ///
+    /// Only the frame knows what it painted under the pointer, so a move is
+    /// answered the way a click is: from the cells the last frame holds.
+    Move { row: usize, column: usize },
 }
 
 /// The most text one clipboard escape carries, in bytes.
@@ -208,6 +216,15 @@ impl Terminal {
             match event::read()? {
                 Event::Key(key) => {
                     if let Some(key) = decode(key) {
+                        // A rapid wheel burst can split an SGR mouse report in
+                        // the emulator/parser so it arrives as Escape followed
+                        // by its literal bytes (Codex #60814). Swallow that,
+                        // restore the mouse mode, and wait for a real key.
+                        if key == Key::Escape && Self::swallow_sgr_report()? {
+                            let _ = execute!(io::stdout(), Print(MOUSE_ON));
+                            wait = Duration::ZERO;
+                            continue;
+                        }
                         return Ok(Some(key));
                     }
                 }
@@ -225,6 +242,12 @@ impl Terminal {
                             column: usize::from(mouse.column),
                         }));
                     }
+                    MouseEventKind::Moved => {
+                        return Ok(Some(Key::Move {
+                            row: usize::from(mouse.row),
+                            column: usize::from(mouse.column),
+                        }));
+                    }
                     _ => {}
                 },
                 // A bracketed paste arrives as one event carrying its own
@@ -234,6 +257,34 @@ impl Terminal {
             }
             wait = Duration::ZERO;
         }
+    }
+
+    /// Consume the literal bytes of a mouse report that lost its ESC framing.
+    ///
+    /// Returns true when `Escape` was really the start of such a report; a plain
+    /// Escape with no `[` behind it is left to the caller.
+    fn swallow_sgr_report() -> io::Result<bool> {
+        if !event::poll(Duration::from_millis(1))? {
+            return Ok(false);
+        }
+        let Event::Key(first) = event::read()? else {
+            return Ok(false);
+        };
+        if !matches!(first.code, KeyCode::Char('[')) {
+            return Ok(false);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(20);
+        while std::time::Instant::now() < deadline {
+            if !event::poll(Duration::from_millis(1))? {
+                return Ok(true);
+            }
+            if let Event::Key(key) = event::read()?
+                && matches!(key.code, KeyCode::Char('M') | KeyCode::Char('m'))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(true)
     }
 
     /// Hand the terminal back for the length of `run`, then take it again.
@@ -250,6 +301,10 @@ impl Terminal {
         self.active = false;
         let value = run();
         self.inner = ratatui::try_init()?;
+        // The alternate screen may still hold what the program left there, and
+        // ratatui's diff would leave it standing for every cell the new frame
+        // also leaves blank. A clear resets both sides before the next draw.
+        self.inner.clear()?;
         self.active = true;
         if let Err(error) = execute!(io::stdout(), Print(MOUSE_ON)) {
             self.restore();
@@ -289,8 +344,8 @@ fn decode(key: KeyEvent) -> Option<Key> {
     }
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
-        // A control chord keeps its character: the shell pane forwards them as
-        // their C0 bytes, and its own close chord is Ctrl-], not a letter.
+        // A control chord keeps its character, so Ctrl-C arrives as
+        // `Ctrl('c')` rather than as a printable letter.
         KeyCode::Char(character) if control => Some(Key::Ctrl(character.to_ascii_lowercase())),
         // An Alt chord is the navigation rail's own gesture: the composer owns
         // the plain letters, so the destinations the rail advertises are reached
@@ -307,7 +362,7 @@ fn decode(key: KeyEvent) -> Option<Key> {
         // Ctrl-Enter is the explicit submit shortcut: a multiline composer can
         // insert newlines with Shift-Enter, and an explicit chord submits
         // without depending on single-line mode. It never inserts a newline.
-        KeyCode::Enter if control => Some(Key::Enter),
+        KeyCode::Enter if control => Some(Key::CtrlEnter),
         KeyCode::Enter => Some(Key::Enter),
         KeyCode::Backspace => Some(Key::Backspace),
         KeyCode::Delete => Some(Key::Delete),
@@ -356,7 +411,7 @@ mod tests {
             state: ratatui::crossterm::event::KeyEventState::empty(),
         };
         assert_eq!(decode(press(KeyModifiers::NONE)), Some(Key::Enter));
-        assert_eq!(decode(press(KeyModifiers::CONTROL)), Some(Key::Enter));
+        assert_eq!(decode(press(KeyModifiers::CONTROL)), Some(Key::CtrlEnter));
         assert_eq!(decode(press(KeyModifiers::SHIFT)), Some(Key::Newline));
     }
 

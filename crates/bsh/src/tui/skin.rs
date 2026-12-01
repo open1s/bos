@@ -64,6 +64,16 @@ pub(crate) mod ink {
     pub(crate) const VIOLET: Color = Color::Rgb(0xbc, 0x8c, 0xff);
     /// The indigo strokes used by inactive navigation icons.
     pub(crate) const NAV_ICON: Color = Color::Rgb(0x7c, 0x93, 0xff);
+    /// The card border the design draws around every column.
+    pub(crate) const BORDER: Color = Color::Rgb(0x25, 0x37, 0x4e);
+    /// The raised fill a message bubble and a card's nested body sit on.
+    pub(crate) const BUBBLE: Color = Color::Rgb(0x15, 0x1f, 0x2c);
+    /// The raised fill under an execution card.
+    pub(crate) const CARD: Color = Color::Rgb(0x0d, 0x17, 0x26);
+    /// The darker fill of a card's nested body.
+    pub(crate) const INSET: Color = Color::Rgb(0x08, 0x0f, 0x18);
+    /// An idle turn-rail mark: a deep blue that still reads on the page.
+    pub(crate) const RAIL_MARK: Color = Color::Rgb(0x3d, 0x6f, 0x9a);
     /// The cyan used by the selected navigation icon.
     pub(crate) const NAV_ICON_ACTIVE: Color = Color::Rgb(0x37, 0xcc, 0xe0);
     /// A failure. The concept draws no failing sample, so this is the one hue it
@@ -119,6 +129,26 @@ pub(crate) enum Tone {
     NavIcon,
     /// The active destination icon in the sidebar.
     NavIconActive,
+    /// A column's rounded border.
+    Border,
+    /// A section heading the design sets in cyan.
+    Cyan,
+    /// A message bubble: text on the raised fill.
+    Bubble,
+    /// An active session's icon or unread dot, on the selection fill.
+    SelectAccent,
+    /// An idle mark on the turn rail.
+    RailMark,
+    /// An inactive filter chip on a pane header.
+    FilterChip,
+    /// The selected filter chip.
+    FilterActive,
+    /// A succeeded call's filled badge.
+    BadgeOk,
+    /// A failed call's filled badge.
+    BadgeError,
+    /// A running call's filled badge.
+    BadgeBusy,
 }
 
 /// Whether this terminal takes colour, and what each [`Tone`] draws in.
@@ -177,6 +207,35 @@ impl Skin {
             Theme::Truecolor => Self {
                 colour: Colour::True,
             },
+        }
+    }
+
+    /// A markdown span inside a message bubble: the concept's text ink on the
+    /// raised bubble fill, at whatever weight the markdown gave it.
+    pub(crate) fn bubble(self, style: Style) -> Style {
+        match self.colour {
+            Colour::True => style.bg(ink::BUBBLE),
+            Colour::Ansi => style.bg(Color::Black),
+            Colour::None => style,
+        }
+    }
+
+    /// A span inside an execution card: the card's raised fill under the ink
+    /// the span already carries.
+    pub(crate) fn card(self, style: Style) -> Style {
+        match self.colour {
+            Colour::True => style.bg(ink::CARD),
+            Colour::Ansi => style.bg(Color::Black),
+            Colour::None => style,
+        }
+    }
+
+    /// A span inside a card's nested body: the darker inset fill.
+    pub(crate) fn inset(self, style: Style) -> Style {
+        match self.colour {
+            Colour::True => style.bg(ink::INSET),
+            Colour::Ansi => style.bg(Color::Black),
+            Colour::None => style,
         }
     }
 
@@ -351,6 +410,68 @@ impl Skin {
                     .bg(Color::Blue)
                     .add_modifier(Modifier::BOLD),
                 Colour::None => plain.add_modifier(Modifier::REVERSED | Modifier::BOLD),
+            },
+            // The card's own edge: a quiet blue-grey that separates the three
+            // columns without competing with their content.
+            Tone::Border => self.hue(ink::BORDER, Color::DarkGray, plain),
+            // The section headings the design paints in cyan.
+            Tone::Cyan => self.hue(ink::NAV_ICON_ACTIVE, Color::Cyan, bold),
+            // A message's bubble: the raised fill under the concept's text ink.
+            Tone::Bubble => match self.colour {
+                Colour::True => plain.fg(ink::TEXT).bg(ink::BUBBLE),
+                Colour::Ansi => plain.bg(Color::Black),
+                Colour::None => plain,
+            },
+            // An open session's icon and unread dot keep the cyan they wear on
+            // the selection fill instead of taking the row's text ink.
+            Tone::SelectAccent => match self.colour {
+                Colour::True => plain
+                    .fg(ink::NAV_ICON_ACTIVE)
+                    .bg(ink::RAISED)
+                    .add_modifier(Modifier::BOLD),
+                Colour::Ansi => plain
+                    .fg(Color::Cyan)
+                    .bg(Color::Blue)
+                    .add_modifier(Modifier::BOLD),
+                Colour::None => plain.add_modifier(Modifier::REVERSED | Modifier::BOLD),
+            },
+            Tone::RailMark => self.hue(ink::RAIL_MARK, Color::Blue, plain),
+            Tone::FilterChip => match self.colour {
+                Colour::True => plain.fg(ink::MUTED).bg(ink::CARD),
+                Colour::Ansi => plain.fg(Color::Gray).bg(Color::Black),
+                Colour::None => plain,
+            },
+            Tone::FilterActive => match self.colour {
+                Colour::True => plain
+                    .fg(Color::White)
+                    .bg(ink::BUTTON)
+                    .add_modifier(Modifier::BOLD),
+                Colour::Ansi => plain.fg(Color::White).bg(Color::Blue),
+                Colour::None => plain.add_modifier(Modifier::REVERSED | Modifier::BOLD),
+            },
+            Tone::BadgeOk => match self.colour {
+                Colour::True => plain
+                    .fg(ink::GREEN)
+                    .bg(Color::Rgb(0x11, 0x33, 0x24))
+                    .add_modifier(Modifier::BOLD),
+                Colour::Ansi => plain.fg(Color::Green).add_modifier(Modifier::BOLD),
+                Colour::None => plain.add_modifier(Modifier::BOLD),
+            },
+            Tone::BadgeError => match self.colour {
+                Colour::True => plain
+                    .fg(ink::RED)
+                    .bg(Color::Rgb(0x3a, 0x15, 0x1b))
+                    .add_modifier(Modifier::BOLD),
+                Colour::Ansi => plain.fg(Color::Red).add_modifier(Modifier::BOLD),
+                Colour::None => plain.add_modifier(Modifier::REVERSED | Modifier::BOLD),
+            },
+            Tone::BadgeBusy => match self.colour {
+                Colour::True => plain
+                    .fg(ink::BLUE)
+                    .bg(Color::Rgb(0x11, 0x2b, 0x44))
+                    .add_modifier(Modifier::BOLD),
+                Colour::Ansi => plain.fg(Color::Blue).add_modifier(Modifier::BOLD),
+                Colour::None => plain.add_modifier(Modifier::BOLD),
             },
         }
     }
@@ -751,9 +872,10 @@ const KEYS: &[&str] = &[
 /// The groups a state puts ahead of [`KEYS`].
 fn footer_groups(footer: Footer) -> &'static [&'static str] {
     match footer {
-        // Idle leads with the two gestures a reader at rest needs: send, and
-        // the way out. Ctrl-C is not bound to job cancellation; the quit chord
-        // is Ctrl-D. Cancellation is explicit via /cancel [confirm].
+        // Idle leads with the gestures a reader at rest needs: walking the
+        // frame and the way out. Stopping a running turn has its own state -
+        // `Footer::Busy` leads with "^C stops the turn" - and the chord is the
+        // configurable cancel binding, so this row does not repeat it.
         Footer::Idle => &[
             "↑↓ Navigate",
             "Enter Select",
@@ -764,7 +886,7 @@ fn footer_groups(footer: Footer) -> &'static [&'static str] {
         // The approval is the frame's own warning card; the footer answers
         // "and what do I press?" without repeating the target, and without
         // repeating the two chords the card already prints on its rows. A
-        // refusal can carry the reason it was refused - the Host audits it
+        // refusal can carry the reason it was refused - the Host records it
         // beside the decision - so the note is offered here, where the reader
         // decides.
         Footer::Approval => &[

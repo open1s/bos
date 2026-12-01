@@ -68,10 +68,10 @@ pub(crate) mod store;
 pub(crate) mod subagent;
 pub(crate) mod task_tools;
 pub(crate) mod terminal;
-// The software screen the terminal pane parses (issue #296): the Windows
-// desktop pane needs it, and so does the TUI's terminal view on every
-// platform - a terminal client hands no native view to a Metal surface, so it
-// paints these cells instead. Its VT parsing is unit-tested on every host.
+// The software screen the Windows terminal pane parses (issue #296). macOS
+// and Linux draw Ghostty's own surface, so only Windows needs this module in a
+// build; its VT parsing is still unit-tested on every host.
+#[cfg(any(windows, test))]
 pub(crate) mod terminal_grid;
 // The Windows pane's ConPTY host (issue #296); Windows-only.
 #[cfg(windows)]

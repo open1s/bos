@@ -25,8 +25,6 @@ const ICON_SLOT_WIDTH: usize = 2;
 
 /// One destination the rail offers.
 pub(crate) struct Item {
-    /// The glyph the concept draws in front of the name.
-    pub(crate) glyph: char,
     /// The destination's name, as the concept writes it.
     pub(crate) name: &'static str,
     /// The letter the rail prints at its right edge and the chord it stands
@@ -38,48 +36,36 @@ pub(crate) struct Item {
 }
 
 /// The workspace destinations, in the concept's own order.
-pub(crate) const WORKSPACE: [Item; 7] = [
+pub(crate) const WORKSPACE: [Item; 6] = [
     Item {
-        glyph: '▣',
         name: "Conversations",
         key: 'C',
         command: "/conversation",
     },
     Item {
-        glyph: '▤',
         name: "Jobs",
         key: 'J',
         command: "/tasks",
     },
     Item {
-        glyph: '♙',
         name: "Agents",
         key: 'A',
         command: "/subagents",
     },
     Item {
-        glyph: '⚒',
         name: "Tools",
         key: 'T',
         command: "/tools",
     },
     Item {
-        glyph: '⬡',
         name: "Capabilities",
         key: 'P',
         command: "/capabilities",
     },
     Item {
-        glyph: '◷',
         name: "Activity",
         key: 'L',
-        command: "/activity",
-    },
-    Item {
-        glyph: '▧',
-        name: "Audit",
-        key: 'U',
-        command: "/audit",
+        command: "/trajectory",
     },
 ];
 
@@ -87,19 +73,16 @@ pub(crate) const WORKSPACE: [Item; 7] = [
 /// own.
 pub(crate) const PANELS: [Item; 3] = [
     Item {
-        glyph: '▦',
         name: "Inspector",
         key: 'I',
         command: "/detail",
     },
     Item {
-        glyph: '▱',
         name: "Files",
         key: 'F',
         command: "/files",
     },
     Item {
-        glyph: '⚙',
         name: "Settings",
         key: 'S',
         command: "/settings",
@@ -128,7 +111,7 @@ pub(crate) struct Entry {
 /// answered with its own usage line: the palette says where a reader can go
 /// from here, and a row that only refuses is noise in a list this short. The
 /// order is the order a reader reaches for them.
-const ACTIONS: [Entry; 20] = [
+const ACTIONS: [Entry; 19] = [
     Entry {
         name: "New conversation",
         command: "/new",
@@ -164,10 +147,6 @@ const ACTIONS: [Entry; 20] = [
     Entry {
         name: "Usage",
         command: "/usage",
-    },
-    Entry {
-        name: "Open a terminal",
-        command: "/terminal",
     },
     Entry {
         name: "Review changes",
@@ -230,22 +209,20 @@ pub(crate) fn entries() -> Vec<Entry> {
 pub(crate) enum Hit {
     /// Expand or collapse the rail.
     Toggle,
-    /// A workspace destination, by index into [`WORKSPACE`].
-    Workspace(usize),
-    /// A panel, by index into [`PANELS`].
-    Panel(usize),
+    /// One of the open workspace's sessions, by index into [`Nav::sessions`].
+    Session(usize),
+    /// The row that starts a new session.
+    NewSession,
 }
 
 /// Everything the rail paints, gathered by the app.
 pub(crate) struct Nav {
-    /// The destination the frame is on, when it is on one.
-    pub(crate) active: Option<Hit>,
-    /// The workspace's verdict for the foot of the column.
-    pub(crate) status: (String, Tone),
-    /// The client's version, shown at the foot of the rail.
-    pub(crate) version: &'static str,
-    /// Whether the rail is an icon-only strip.
+    /// Whether the rail is the compact column.
     pub(crate) collapsed: bool,
+    /// The workspace this list belongs to.
+    pub(crate) workspace: String,
+    /// Session titles, oldest first, with the open one marked.
+    pub(crate) sessions: Vec<(String, bool)>,
 }
 
 /// The rows the rail paints on a column `width` cells wide and `rows` tall,
@@ -258,73 +235,128 @@ pub(crate) fn lines(nav: &Nav, width: usize, rows: usize) -> (Vec<Row>, Vec<Opti
         return compact_lines(nav, width, rows);
     }
     let mut painted: Vec<(Row, Option<Hit>)> = Vec::new();
+    // The brand row: the design opens the rail with its mark and wordmark.
     painted.push((
         vec![
-            (pad(" Workspace", width.saturating_sub(2)), Tone::Muted),
-            (" ‹".to_string(), Tone::Accent),
+            (" ".to_string(), Tone::Body),
+            ("✦".to_string(), Tone::User),
+            ("  BSH".to_string(), Tone::Cyan),
+            (
+                " ".repeat(width.saturating_sub(cells(" ❋  BSH"))),
+                Tone::Body,
+            ),
         ],
         Some(Hit::Toggle),
     ));
-    for (index, item) in WORKSPACE.iter().enumerate() {
+    painted.push((blank(width), None));
+    // WORKSPACE names the folder this session list belongs to.
+    painted.push((label("WORKSPACE", width), None));
+    let workspace = format!(" ▣ {}", nav.workspace);
+    painted.push((
+        vec![
+            (
+                pad(
+                    &truncate(&workspace, width.saturating_sub(2)),
+                    width.saturating_sub(2),
+                ),
+                Tone::Body,
+            ),
+            (" ›".to_string(), Tone::Muted),
+        ],
+        None,
+    ));
+    painted.push((blank(width), None));
+    // SESSIONS: the open folder's chats, the current one filled.
+    painted.push((
+        vec![
+            (" SESSIONS".to_string(), Tone::Cyan),
+            (
+                " ".repeat(width.saturating_sub(cells(" SESSIONS") + 1)),
+                Tone::Body,
+            ),
+            ("⌃".to_string(), Tone::Muted),
+        ],
+        None,
+    ));
+    let keys = [
+        ("?", "Help"),
+        ("/", "Search"),
+        ("Ctrl+R", "Global Search"),
+        ("Ctrl+C", "Interrupt"),
+        ("Ctrl+Q", "Quit"),
+    ];
+    let foot = rows.saturating_sub(keys.len() + 1);
+    for (index, (title, open)) in nav.sessions.iter().enumerate() {
+        if painted.len() + 2 > foot {
+            break;
+        }
+        painted.push((session_row(title, *open, width), Some(Hit::Session(index))));
+    }
+    if painted.len() + 1 < foot {
         painted.push((
-            item_row(item, width, nav.active == Some(Hit::Workspace(index))),
-            Some(Hit::Workspace(index)),
+            vec![(pad(" + New Session...", width), Tone::Muted)],
+            Some(Hit::NewSession),
         ));
     }
-    // The optional panels block, kept only when the destinations and the block
-    // itself fit under one column of the size the frame handed us.
-    let heading = 1usize;
-    let panels_block = heading + PANELS.len() + 1;
-    // Reserve the final two rows for version and readiness.
-    let budget = rows.saturating_sub(2);
-    let with_panels = painted.len() + panels_block <= budget;
-    if with_panels {
-        painted.push((section_rule(width), None));
-        painted.push((label("Panels", width), None));
-        for (index, item) in PANELS.iter().enumerate() {
-            painted.push((
-                item_row(item, width, nav.active == Some(Hit::Panel(index))),
-                Some(Hit::Panel(index)),
-            ));
-        }
-    }
-    // The column's foot: version and ready state, with the same fixed position
-    // on every frame.
-    let foot = rows.saturating_sub(2);
+    // The foot: the key list, the same rows on every frame.
     painted.truncate(foot);
     while painted.len() < foot {
         painted.push((blank(width), None));
     }
-    painted.push((
-        vec![(pad(&format!(" BSH v{}", nav.version), width), Tone::Muted)],
-        None,
-    ));
-    painted.push((
-        vec![(pad(&format!(" {}", nav.status.0), width), nav.status.1)],
-        None,
-    ));
+    painted.push((blank(width), None));
+    for (key, label) in keys {
+        painted.push((
+            vec![(pad(&format!(" {key:<6} {label}"), width), Tone::Muted)],
+            None,
+        ));
+    }
     let mut hits: Vec<Option<Hit>> = painted.iter().map(|(_, hit)| *hit).collect();
     let rows_out: Vec<Row> = painted.into_iter().map(|(row, _)| row).collect();
     hits.truncate(rows_out.len());
     (rows_out, hits)
 }
 
-/// The collapsed rail keeps every destination as a clickable icon and puts an
-/// expand control at its top edge.
+/// One session row: the chat glyph, its title, and the unread mark the design
+/// puts against the right edge of the row the reader is on.
+fn session_row(title: &str, open: bool, width: usize) -> Row {
+    let fill = if open { Tone::Select } else { Tone::Body };
+    let icon = if open {
+        Tone::SelectAccent
+    } else {
+        Tone::NavIcon
+    };
+    let dot = if open { "● " } else { "" };
+    // The glyph takes a fixed two-cell slot, so a title starts in the same
+    // column whether the icon is wide or narrow.
+    let leading = 2 + ICON_SLOT_WIDTH;
+    let dot_width = cells(dot);
+    let title_width = width.saturating_sub(leading + dot_width);
+    let title = truncate(title, title_width);
+    let title_pad = " ".repeat(title_width.saturating_sub(cells(&title)));
+    let used = leading + cells(&title) + cells(&title_pad) + dot_width;
+    vec![
+        (" ".to_string(), fill),
+        (icon_slot("◉"), icon),
+        (" ".to_string(), fill),
+        (title, fill),
+        (title_pad, fill),
+        (dot.to_string(), Tone::SelectAccent),
+        (" ".repeat(width.saturating_sub(used)), fill),
+    ]
+}
+
+/// The compact rail: the same brand, workspace and sessions as the wide one,
+/// drawn as icons. It carries no destinations the wide rail does not.
 fn compact_lines(nav: &Nav, width: usize, rows: usize) -> (Vec<Row>, Vec<Option<Hit>>) {
-    let mut painted = vec![(vec![(pad(" ›", width), Tone::Accent)], Some(Hit::Toggle))];
-    for (index, item) in WORKSPACE.iter().enumerate() {
-        painted.push((
-            compact_item(item, width, nav.active == Some(Hit::Workspace(index))),
-            Some(Hit::Workspace(index)),
-        ));
+    let mut painted: Vec<(Row, Option<Hit>)> = vec![
+        (vec![(pad(" ›", width), Tone::Accent)], Some(Hit::Toggle)),
+        (vec![(pad(" ✦", width), Tone::User)], None),
+        (vec![(pad(" ▣", width), Tone::Body)], None),
+    ];
+    for (index, (_, open)) in nav.sessions.iter().enumerate() {
+        painted.push((compact_session(*open, width), Some(Hit::Session(index))));
     }
-    for (index, item) in PANELS.iter().enumerate() {
-        painted.push((
-            compact_item(item, width, nav.active == Some(Hit::Panel(index))),
-            Some(Hit::Panel(index)),
-        ));
-    }
+    painted.push((vec![(pad(" +", width), Tone::Muted)], Some(Hit::NewSession)));
     painted.truncate(rows);
     while painted.len() < rows {
         painted.push((blank(width), None));
@@ -334,64 +366,23 @@ fn compact_lines(nav: &Nav, width: usize, rows: usize) -> (Vec<Row>, Vec<Option<
     (rows, hits)
 }
 
-/// One icon destination in the collapsed rail.
-fn compact_item(item: &Item, width: usize, active: bool) -> Row {
-    let icon = if active {
-        Tone::NavIconActive
+fn compact_session(open: bool, width: usize) -> Row {
+    let fill = if open { Tone::Select } else { Tone::Body };
+    let icon = if open {
+        Tone::SelectAccent
     } else {
         Tone::NavIcon
     };
-    let fill = if active { Tone::Select } else { Tone::Body };
-    let glyph = item.glyph.to_string();
     vec![
         (" ".to_string(), fill),
-        (icon_slot(&glyph), icon),
+        (icon_slot("◉"), icon),
         (" ".repeat(width.saturating_sub(1 + ICON_SLOT_WIDTH)), fill),
     ]
 }
 
-/// A section's name: the concept sets these in the muted ink, uppercase.
+/// A section's name: the design sets these in its cyan, uppercase.
 fn label(word: &str, width: usize) -> Row {
-    vec![(pad(&format!(" {word}"), width), Tone::Muted)]
-}
-
-/// A section divider within the rail, aligned with the vertical frame rules.
-fn section_rule(width: usize) -> Row {
-    vec![("─".repeat(width), Tone::Muted)]
-}
-
-/// One destination: its glyph and name on the left, its chord at the right
-/// edge - the row the reader is on drawn on the concept's raised fill.
-fn item_row(item: &Item, width: usize, active: bool) -> Row {
-    let fill = if active { Tone::Select } else { Tone::Body };
-    let icon = if active {
-        Tone::NavIconActive
-    } else {
-        Tone::NavIcon
-    };
-    let glyph = item.glyph.to_string();
-    let key = item.key.to_string();
-    let key_width = cells(&key);
-    // Reserve the leading cell, the icon slot, one cell of air and the chord
-    // before truncating the label, so a narrow rail can never push the chord
-    // past the column's right edge.
-    let reserved = 1 + ICON_SLOT_WIDTH + 1 + key_width;
-    let label_max = width.saturating_sub(reserved);
-    let label = truncate(&format!(" {}", item.name), label_max);
-    let used = 1 + ICON_SLOT_WIDTH + cells(&label);
-    let gap = width.saturating_sub(used + key_width).max(1);
-    let trailing = width.saturating_sub(used + gap + key_width);
-    let mut row: Row = vec![
-        (" ".to_string(), fill),
-        (icon_slot(&glyph), icon),
-        (label, fill),
-        (" ".repeat(gap), fill),
-        (key, if active { Tone::Select } else { Tone::Muted }),
-    ];
-    if trailing > 0 {
-        row.push((" ".repeat(trailing), fill));
-    }
-    row
+    vec![(pad(&format!(" {word}"), width), Tone::Cyan)]
 }
 
 /// Place each glyph in the same terminal-cell slot without letting wide
@@ -428,10 +419,9 @@ mod tests {
 
     fn nav() -> Nav {
         Nav {
-            active: Some(Hit::Workspace(0)),
-            status: ("● BSH · Ready".to_string(), Tone::Ok),
-            version: "0.1.0",
             collapsed: false,
+            workspace: "bos".to_string(),
+            sessions: Vec::new(),
         }
     }
 
@@ -448,103 +438,117 @@ mod tests {
     }
 
     #[test]
-    fn the_rail_names_every_destination_the_concept_names() {
-        let (rows, hits) = lines(&nav(), 30, 30);
+    fn the_rail_names_the_brand_workspace_and_sessions() {
+        let mut nav = nav();
+        nav.sessions = vec![("Chat 1".to_string(), true), ("Chat 2".to_string(), false)];
+        let (rows, hits) = lines(&nav, 30, 30);
         let painted = text(&rows);
-        for (index, item) in WORKSPACE.iter().enumerate() {
-            let row = painted
-                .iter()
-                .find(|row| row.contains(item.name))
-                .unwrap_or_else(|| panic!("{} is painted", item.name));
-            assert!(
-                row.contains(item.key),
-                "{} carries its chord: {row:?}",
-                item.name
-            );
-            assert_eq!(
-                hits[painted.iter().position(|r| r == row).unwrap()],
-                Some(Hit::Workspace(index))
-            );
-        }
-        assert!(painted.iter().any(|row| row.contains("Workspace")));
-        assert!(painted.iter().any(|row| row.contains("Panels")));
-        assert!(painted.iter().any(|row| row.contains("BSH v0.1.0")));
-    }
-
-    #[test]
-    fn the_open_destination_wears_the_selection_fill() {
-        let (rows, _) = lines(&nav(), 30, 30);
-        let active = &rows[1];
-        assert!(
-            active.iter().any(|(_, tone)| *tone == Tone::Select),
-            "the active destination is filled: {active:?}"
-        );
-        let other = &rows[2];
-        assert!(other.iter().all(|(_, tone)| *tone != Tone::Select));
-    }
-
-    #[test]
-    fn every_destination_a_row_paints_can_be_named() {
-        let (_, hits) = lines(&nav(), 30, 30);
-        assert_eq!(hits[1], Some(Hit::Workspace(0)));
-        // The panels sit under their own heading, whose row names nothing.
-        let panels_heading = hits
+        assert!(painted.iter().any(|row| row.contains("BSH")));
+        assert!(painted.iter().any(|row| row.contains("WORKSPACE")));
+        assert!(painted.iter().any(|row| row.contains("bos")));
+        assert!(painted.iter().any(|row| row.contains("SESSIONS")));
+        let open = painted
             .iter()
-            .position(|hit| *hit == Some(Hit::Panel(0)))
-            .expect("the panels are painted");
-        assert_eq!(hits[panels_heading - 1], None, "a heading names nothing");
+            .position(|row| row.contains("Chat 1"))
+            .unwrap();
+        assert_eq!(hits[open], Some(Hit::Session(0)));
+        let new = painted
+            .iter()
+            .position(|row| row.contains("New Session"))
+            .unwrap();
+        assert_eq!(hits[new], Some(Hit::NewSession));
+        assert!(painted.iter().any(|row| row.contains("Ctrl+Q Quit")));
     }
 
     #[test]
-    fn the_status_is_the_columns_last_row() {
+    fn the_open_session_wears_the_selection_fill() {
+        let mut nav = nav();
+        nav.sessions = vec![("Chat 1".to_string(), true), ("Chat 2".to_string(), false)];
+        let (rows, _) = lines(&nav, 30, 30);
+        let painted = text(&rows);
+        let open = painted
+            .iter()
+            .position(|row| row.contains("Chat 1"))
+            .unwrap();
+        assert!(
+            rows[open].iter().any(|(_, tone)| *tone == Tone::Select),
+            "the open session is filled: {:?}",
+            rows[open]
+        );
+        let other = painted
+            .iter()
+            .position(|row| row.contains("Chat 2"))
+            .unwrap();
+        assert!(rows[other].iter().all(|(_, tone)| *tone != Tone::Select));
+    }
+
+    #[test]
+    fn every_row_that_names_something_carries_its_hit() {
+        let mut nav = nav();
+        nav.sessions = vec![("Chat 1".to_string(), true)];
+        let (rows, hits) = lines(&nav, 30, 30);
+        assert_eq!(hits[0], Some(Hit::Toggle));
+        let painted = text(&rows);
+        let head = painted
+            .iter()
+            .position(|row| row.contains("SESSIONS"))
+            .unwrap();
+        assert_eq!(hits[head], None, "a heading names nothing");
+        let open = painted
+            .iter()
+            .position(|row| row.contains("Chat 1"))
+            .unwrap();
+        assert_eq!(hits[open], Some(Hit::Session(0)));
+    }
+
+    #[test]
+    fn the_footer_is_the_columns_last_rows() {
         for rows in [12usize, 20, 30, 60] {
             let (painted, _) = lines(&nav(), 30, rows);
             assert_eq!(painted.len(), rows, "the column keeps its height");
             let last = text(&painted).pop().unwrap();
             assert!(
-                last.contains("BSH · Ready"),
-                "the foot is the status: {last:?}"
+                last.contains("Ctrl+Q Quit"),
+                "the foot is the key list: {last:?}"
             );
         }
     }
 
     #[test]
-    fn a_short_frame_drops_the_panels_before_the_destinations() {
-        // A column too short for everything keeps every destination and gives
-        // up the panels block, because navigation outranks the documents that
-        // open over it.
-        let (rows, hits) = lines(&nav(), 30, 14);
+    fn a_short_frame_keeps_the_footer_and_drops_sessions() {
+        let mut nav = nav();
+        nav.sessions = (0..20).map(|i| (format!("Chat {i}"), false)).collect();
+        let (rows, hits) = lines(&nav, 30, 14);
+        assert_eq!(rows.len(), 14, "the column keeps its height");
         let painted = text(&rows);
-        assert!(painted.iter().any(|row| row.contains("Conversations")));
-        assert!(!painted.iter().any(|row| row.contains("Panels")));
+        assert!(painted.iter().any(|row| row.contains("Ctrl+Q Quit")));
+        assert!(!painted.iter().any(|row| row.contains("Chat 19")));
         assert!(
             hits.iter()
                 .flatten()
-                .all(|hit| matches!(hit, Hit::Toggle | Hit::Workspace(_) | Hit::Panel(_)))
+                .all(|hit| matches!(hit, Hit::Toggle | Hit::Session(_) | Hit::NewSession))
         );
     }
 
     #[test]
-    fn a_collapsed_rail_keeps_clickable_icons_and_an_expand_control() {
+    fn a_compact_rail_keeps_the_same_sections() {
         let mut nav = nav();
         nav.collapsed = true;
+        nav.sessions = vec![("Chat 1".to_string(), true)];
         let (rows, hits) = lines(&nav, 6, 16);
         assert_eq!(hits[0], Some(Hit::Toggle));
-        for (index, item) in WORKSPACE.iter().enumerate() {
-            assert!(
-                rows[index + 1]
-                    .iter()
-                    .any(|(text, _)| text.contains(item.glyph))
-            );
-            assert_eq!(hits[index + 1], Some(Hit::Workspace(index)));
-        }
-        for index in 0..PANELS.len() {
-            assert_eq!(hits[index + 1 + WORKSPACE.len()], Some(Hit::Panel(index)));
-        }
+        let painted = text(&rows);
+        assert!(painted.iter().any(|row| row.contains('✦')), "{painted:?}");
+        assert!(painted.iter().any(|row| row.contains('▣')), "{painted:?}");
+        assert!(painted.iter().any(|row| row.contains('◉')), "{painted:?}");
         assert!(
-            rows.iter()
-                .all(|row| cells(&text(std::slice::from_ref(row))[0]) <= 6)
+            hits.contains(&Some(Hit::Session(0))),
+            "the session is still clickable"
         );
+        assert!(hits.contains(&Some(Hit::NewSession)));
+        for row in &rows {
+            assert!(row.iter().map(|(text, _)| cells(text)).sum::<usize>() <= 6);
+        }
     }
 
     #[test]

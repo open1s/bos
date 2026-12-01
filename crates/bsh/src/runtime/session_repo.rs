@@ -488,12 +488,46 @@ impl SessionRepo {
         {
             session.title = crate::model::Session::title_from(text, crate::i18n::Lang::En);
         }
+        let opened = crate::runtime::clock::now();
         session.messages.push(ChatMessage::user(text));
         session.messages.push(ChatMessage::assistant());
-        session.updated_at = crate::runtime::clock::now();
+        // The two rows are one turn, so they carry one clock: the moment the
+        // turn opened. Without it a transcript heading fell back to the
+        // session's created_at for the prompt row, while settlement stamped
+        // `timing.start` on the answer row with the turn's END - so two turns
+        // read as "made at 14:04:16, answered at 14:06:39, made at 14:04:16",
+        // a later row above an earlier one. The window's own send path stamps
+        // both rows the same way; this is the terminal's half of it.
+        for row in session.messages.iter_mut().rev().take(2) {
+            row.timing_mut().start.get_or_insert(opened);
+        }
+        session.updated_at = opened;
         let session = session.clone();
         self.save(&session)?;
         Ok(base)
+    }
+
+    /// Insert one steered user row in front of the turn's answer row.
+    ///
+    /// The row is written where the running turn took the message, so the
+    /// transcript reads the interjection at the step it happened. The caller
+    /// owns the answer row index and shifts it after this insert.
+    pub(crate) fn insert_steer(
+        &mut self,
+        id: &str,
+        before: usize,
+        text: &str,
+    ) -> Result<(), SessionRepoError> {
+        let Some(session) = self.store.session_mut(id) else {
+            return Err(SessionRepoError::Missing(id.to_string()));
+        };
+        let at = before.min(session.messages.len());
+        session
+            .messages
+            .insert(at, crate::model::ChatMessage::steer(text));
+        session.updated_at = crate::runtime::clock::now();
+        let session = session.clone();
+        self.save(&session)
     }
 
     /// Record one tool call on the turn's answer row.
@@ -607,12 +641,15 @@ impl SessionRepo {
         timing.first_output = first_output;
         timing.start.get_or_insert(finished);
         session.updated_at = finished;
-        crate::runtime::prompt_facts::record_skills(session, index.saturating_sub(1), skills);
-        crate::runtime::prompt_facts::record_injections(
-            session,
-            index.saturating_sub(1),
-            injections,
-        );
+        // Steered rows may sit between the turn's opening user row and its
+        // answer row. Prompt facts belong on the opening row, so walk back past
+        // the interjections instead of assuming the row just above is it.
+        let opening = session.messages[..index.min(session.messages.len())]
+            .iter()
+            .rposition(|message| message.role == crate::model::Role::User && !message.steering)
+            .unwrap_or_else(|| index.saturating_sub(1));
+        crate::runtime::prompt_facts::record_skills(session, opening, skills);
+        crate::runtime::prompt_facts::record_injections(session, opening, injections);
         crate::runtime::audit_count::record_session_audit(session);
         let session = session.clone();
         self.save(&session)
@@ -623,7 +660,13 @@ impl SessionRepo {
     /// The desktop records a stop so the transcript can say so; the row is not
     /// replayed into the next request, because an empty assistant row is not a
     /// thing the model said.
-    pub(crate) fn cancel_turn(&mut self, id: &str, index: usize) {
+    /// Close a turn's answer row as stopped.
+    ///
+    /// `answer` is what the executor had streamed before the stop. A cancelled
+    /// turn never reaches its own commit, so the row would otherwise be empty:
+    /// the reply the reader watched arrive would disappear the moment they
+    /// pressed the cancel chord.
+    pub(crate) fn cancel_turn(&mut self, id: &str, index: usize, answer: Option<&str>) {
         let Some(session) = self.store.session_mut(id) else {
             return;
         };
@@ -631,6 +674,11 @@ impl SessionRepo {
             return;
         };
         let finished = crate::runtime::clock::now();
+        if row.text.trim().is_empty()
+            && let Some(answer) = answer.filter(|answer| !answer.trim().is_empty())
+        {
+            row.text = answer.to_string();
+        }
         row.meta.get_or_insert_with(MessageMeta::default).cancelled = true;
         let timing = row.timing_mut();
         timing.ms = timing
@@ -658,7 +706,7 @@ impl SessionRepo {
         }) else {
             return;
         };
-        self.cancel_turn(id, index);
+        self.cancel_turn(id, index, None);
     }
 
     /// Record why a turn failed on its answer row.
@@ -1016,7 +1064,12 @@ pub(crate) const TIMELINE_TOOL_PREVIEW: usize = 2048;
 
 /// One stored call as the contract draws it.
 /// One stored call with its text cut to the timeline's preview.
-fn bounded_tool_call_view(call: &ToolEvent, step: usize, at: DateTime<Utc>) -> ToolCallView {
+fn bounded_tool_call_view(
+    call: &ToolEvent,
+    step: usize,
+    at: DateTime<Utc>,
+    message_id: Option<MessageId>,
+) -> ToolCallView {
     let keep_output = call
         .output
         .as_deref()
@@ -1030,6 +1083,7 @@ fn bounded_tool_call_view(call: &ToolEvent, step: usize, at: DateTime<Utc>) -> T
         .map(|ms| millis(started_at.timestamp_millis().max(0) as u64 + ms));
     ToolCallView {
         execution_id: None,
+        message_id,
         step: (step + 1) as u64,
         tool: call.name.clone(),
         summary: summarize(&call.args),
@@ -1058,13 +1112,19 @@ fn bounded_tool_call_view(call: &ToolEvent, step: usize, at: DateTime<Utc>) -> T
     }
 }
 
-fn tool_call_view(call: &ToolEvent, step: usize, at: DateTime<Utc>) -> ToolCallView {
+fn tool_call_view(
+    call: &ToolEvent,
+    step: usize,
+    at: DateTime<Utc>,
+    message_id: Option<MessageId>,
+) -> ToolCallView {
     let started_at = call.at.map(millis).unwrap_or(at);
     let finished_at = call
         .ms
         .map(|ms| millis(started_at.timestamp_millis().max(0) as u64 + ms));
     ToolCallView {
         execution_id: None,
+        message_id,
         step: (step + 1) as u64,
         tool: call.name.clone(),
         summary: summarize(&call.args),
@@ -1106,7 +1166,7 @@ pub(crate) fn call_at(session: &Session, index: usize) -> Option<ToolCallView> {
         if index < seen + message.tools.len() {
             let step = index - seen;
             let at = message_at(message, created_at);
-            return Some(tool_call_view(&message.tools[step], step, at));
+            return Some(tool_call_view(&message.tools[step], step, at, None));
         }
         seen += message.tools.len();
     }
@@ -1131,6 +1191,7 @@ pub(crate) fn timeline_view(source: &SessionProjection) -> SessionProjection {
         updated_at: source.updated_at,
         messages: source.messages.clone(),
         loaded_from: source.loaded_from,
+        tool_offset: source.tool_offset,
         audit: source.audit,
         tool_calls: source.tool_calls.iter().map(timeline_call).collect(),
         plan: source.plan.clone(),
@@ -1153,6 +1214,7 @@ fn timeline_call(call: &ToolCallView) -> ToolCallView {
         || call.tool.contains("question");
     ToolCallView {
         execution_id: call.execution_id,
+        message_id: call.message_id,
         step: call.step,
         tool: call.tool.clone(),
         summary: call.summary.clone(),
@@ -1238,15 +1300,22 @@ fn projection_from_session_slice(
     let updated_at = seconds(session.updated_at);
     let mut messages = Vec::with_capacity(stored.len());
     let mut tool_calls = Vec::new();
+    // The clock the transcript reads, carried row to row. A stored row keeps
+    // its own time when it has one; a row written before prompts were stamped
+    // takes the last time shown rather than jumping back to the moment the
+    // chat was created, so an old transcript still reads in order.
+    let mut clock = created_at;
     for (offset, message) in stored.iter().enumerate() {
         let row = loaded_from + offset;
         let at = message
             .timing()
             .and_then(|timing| timing.start)
             .map(seconds)
-            .unwrap_or(created_at);
+            .unwrap_or(clock);
+        clock = clock.max(at);
+        let parent = message_id(&session_id, row);
         messages.push(MessageView {
-            message_id: message_id(&session_id, row),
+            message_id: parent,
             role: match message.role {
                 Role::User => MessageRole::User,
                 Role::Assistant => MessageRole::Assistant,
@@ -1268,9 +1337,9 @@ fn projection_from_session_slice(
         });
         for (step, call) in message.tools.iter().enumerate() {
             tool_calls.push(if bound {
-                bounded_tool_call_view(call, step, at)
+                bounded_tool_call_view(call, step, at, Some(parent))
             } else {
-                tool_call_view(call, step, at)
+                tool_call_view(call, step, at, Some(parent))
             });
         }
     }
@@ -1284,8 +1353,19 @@ fn projection_from_session_slice(
             error: None,
             at: seconds(record.at),
         });
+    // A page starts inside the stored transcript, so its tool list starts
+    // after every call the skipped messages hold. A call's full record is
+    // addressed by its position in the stored transcript, not in the page.
+    let skipped = session.messages.len().saturating_sub(stored.len());
+    let tool_offset: u64 = session
+        .messages
+        .iter()
+        .take(skipped)
+        .map(|message| message.tools.len() as u64)
+        .sum();
     SessionProjection {
-        loaded_from: session.loaded_from as u64,
+        loaded_from: loaded_from as u64,
+        tool_offset,
         audit: crate::runtime::contract::SessionAuditView {
             turns: session.audit.turns,
             calls: session.audit.calls,
@@ -1466,6 +1546,46 @@ fn millis(at: u64) -> DateTime<Utc> {
 mod tests {
     use super::*;
     use crate::model::Session;
+
+    /// A transcript written before prompts were stamped still reads in order.
+    ///
+    /// The clock a heading shows used to fall back to the session's created_at
+    /// for every unstamped row, so a chat whose rows were written at different
+    /// times painted them all at the minute it was created - and a later answer
+    /// stamped with its turn's end could sit above an earlier prompt.
+    #[test]
+    fn an_unstamped_row_takes_the_time_above_it() {
+        let mut session = Session::new("ws", "legacy");
+        // The turn opened 30 seconds after the chat was made; its answer row
+        // was never stamped; a later turn's row carries its own clock.
+        session.messages.push(ChatMessage::user("first"));
+        session.messages[0].timing_mut().start = Some(session.created_at + 30);
+        session.messages.push(ChatMessage::assistant());
+        session.messages.push(ChatMessage::assistant());
+        session.messages[2].timing_mut().start = Some(session.created_at + 60);
+
+        let projection =
+            projection_from_session_slice(&session, &session.messages, 0, "default", 0, false);
+        let at: Vec<i64> = projection
+            .messages
+            .iter()
+            .map(|message| message.at.timestamp())
+            .collect();
+        assert_eq!(
+            at[0],
+            session.created_at as i64 + 30,
+            "the prompt keeps its own turn's clock: {at:?}"
+        );
+        assert_eq!(
+            at[1], at[0],
+            "an unstamped row takes the time above it, not the chat's creation: {at:?}"
+        );
+        assert!(at[2] > at[1], "a stamped row keeps its own time: {at:?}");
+        assert!(
+            at.windows(2).all(|pair| pair[0] <= pair[1]),
+            "no row reads earlier than the one above it: {at:?}"
+        );
+    }
 
     /// A call is named by the position the timeline gives it: messages in
     /// stored order, each message's calls in step order.

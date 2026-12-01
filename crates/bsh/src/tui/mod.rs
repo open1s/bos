@@ -20,7 +20,6 @@ mod menu;
 mod nav;
 mod picker;
 mod prefs;
-mod shell;
 mod skin;
 mod term;
 
@@ -150,22 +149,8 @@ impl Drop for StderrLog {
     }
 }
 
-/// Maximum wheel events applied before yielding to the renderer.
-const MAX_WHEEL_EVENTS_PER_FRAME: usize = 128;
-
-fn wheel_delta(key: &term::Key) -> Option<isize> {
-    match key {
-        term::Key::ScrollUp => Some(3),
-        term::Key::ScrollDown => Some(-3),
-        _ => None,
-    }
-}
-
 fn event_loop(app: &mut app::App, terminal: &mut term::Terminal) -> Result<(), String> {
     let mut repaint = false;
-    // A long touchpad burst can outlive one frame's event budget. Keep polling
-    // promptly across those frames rather than sleeping for the idle timeout.
-    let mut wheel_backlog = false;
     loop {
         app.pump().map_err(|error| error.to_string())?;
         if repaint {
@@ -180,17 +165,6 @@ fn event_loop(app: &mut app::App, terminal: &mut term::Terminal) -> Result<(), S
                 // The frame owns the size, so the client never polls a resize:
                 // it lays out against the cells it is about to paint.
                 let area = frame.area();
-                // The shell pane paints styled cells instead of the text lines
-                // every other view returns, so it takes the frame first.
-                if let Some((lines, cursor)) =
-                    app.shell_lines(area.width as usize, area.height as usize)
-                {
-                    frame.render_widget(Paragraph::new(lines), area);
-                    if let Some((row, column)) = cursor {
-                        frame.set_cursor_position((column as u16, row as u16));
-                    }
-                    return;
-                }
                 // The renderer answers with painted rows: what a row is about
                 // was decided where the row was written, not here.
                 let (lines, cursor) = app.render(area.width as usize, area.height as usize);
@@ -231,59 +205,18 @@ fn event_loop(app: &mut app::App, terminal: &mut term::Terminal) -> Result<(), S
         }
         // A short key timeout is what makes committed events visible while the
         // user is not typing; the Host, not this loop, drives the turn.
-        match terminal.next_key(if wheel_backlog {
-            Duration::from_millis(2)
-        } else {
-            Duration::from_millis(60)
-        }) {
+        match terminal.next_key(Duration::from_millis(60)) {
             Ok(Some(key)) => {
                 // Clearing per event makes the screen flicker: a clear and a
                 // full rewrite are two visible states. It is a repair for a
                 // drifted emulator, so it is asked for, not automatic.
                 repaint = key == term::Key::Ctrl('l');
-                // Touchpads can leave a long sequence of wheel reports queued.
-                // Apply every report in arrival order: clamp each notch before
-                // applying the next one, so reversals at either document edge
-                // are not cancelled by movement that was already clamped away.
-                //
-                // Drain a bounded batch to keep frames responsive. If the
-                // budget is exhausted, the next frame polls after 2 ms instead
-                // of sleeping for the 60 ms idle timeout while reports remain.
-                if matches!(key, term::Key::ScrollUp | term::Key::ScrollDown)
-                    && app.transcript_owns_wheel()
-                {
-                    let mut processed = 0;
-                    let mut loaded_older = false;
-                    let mut next = Some(key);
-                    wheel_backlog = false;
-
-                    while let Some(event) = next {
-                        if let Some(delta) = wheel_delta(&event) {
-                            loaded_older |= app.scroll_by(delta);
-                            processed += 1;
-                            if loaded_older || processed >= MAX_WHEEL_EVENTS_PER_FRAME {
-                                wheel_backlog =
-                                    loaded_older || processed >= MAX_WHEEL_EVENTS_PER_FRAME;
-                                break;
-                            }
-                            next = terminal
-                                .next_key(Duration::ZERO)
-                                .map_err(|error| format!("terminal: {error}"))?;
-                        } else {
-                            repaint |= event == term::Key::Ctrl('l');
-                            app.handle_key(event);
-                            break;
-                        }
-                    }
-                } else {
-                    wheel_backlog = false;
-                    app.handle_key(key);
+                app.handle_key(key);
+                // Handle the rest of a burst before the next frame; the routing
+                // stays the app's, so a panel keeps the wheel it owns.
+                while let Ok(Some(next)) = terminal.next_key(Duration::ZERO) {
+                    app.handle_key(next);
                 }
-                // `^X` and `/editor` ask for the reader's own editor, which
-                // needs the whole screen: the loop hands the terminal back for
-                // exactly as long as that program runs, then hands the answer
-                // to the app, which keeps the prompt or replaces it. The app
-                // cannot do this itself - the terminal is the loop's.
                 if let Some(text) = app.take_edit_request() {
                     let outcome = terminal
                         .hand_over(|| editor::run(&text))
@@ -295,17 +228,5 @@ fn event_loop(app: &mut app::App, terminal: &mut term::Terminal) -> Result<(), S
             Ok(None) => {}
             Err(error) => return Err(format!("terminal: {error}")),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wheel_direction_maps_to_transcript_offset_direction() {
-        assert_eq!(wheel_delta(&term::Key::ScrollUp), Some(3));
-        assert_eq!(wheel_delta(&term::Key::ScrollDown), Some(-3));
-        assert_eq!(wheel_delta(&term::Key::Enter), None);
     }
 }

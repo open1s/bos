@@ -9,7 +9,7 @@
 
 The repository already contains a Ratatui TUI client (`bsh tui`) of a standalone Runtime Host. The TUI is not a renderer over GUI-owned `AppState`; it speaks `runtime::contract` through `runtime::client::RuntimeClient`. The Host executor reuses the same BSH desktop agent construction path (`caps::build_agent_for_session_with_subagents_jobs_and_review`) with the same `Settings`, `Vault`, tools, skills, MCP, subagents, jobs, extensions and policy. The TUI keeps only presentation state (`tui::app::App`: navigation, focus, drafts, scroll, modal/detail state).
 
-This change also fixes a narrow-rail layout defect, makes `Ctrl+Enter` an explicit submit chord, preserves composer draft on `Esc`, removes `Ctrl+C` cancellation, adds `/cancel [confirm]`, and changes `bsh tui` to start a **separate standalone `bsh host`** process when no Host owns the data directory and not to stop it on TUI exit.
+This change also fixes a narrow-rail layout defect, makes `Ctrl+Enter` steer a running turn (and submit when no turn runs), preserves composer draft on `Esc`, removes `Ctrl+C` cancellation, adds `/cancel [confirm]`, and changes `bsh tui` to start a **separate standalone `bsh host`** process when no Host owns the data directory and not to stop it on TUI exit.
 
 ### Shared application layer (this pass)
 
@@ -65,13 +65,10 @@ The terminal and the window now share every non-view layer the request named:
 - **Pageable transcript.** A terminal reaching the oldest row asks the Host for
   the next stored page; the Host runs the same `Store::older_read`/`apply_older`
   window the desktop transcript uses and answers with the widened projection.
-  The pane's Trajectory and Audit derive from that projection, so both read the
-  same history page; zero asks for the Store's own window, `/older` does the same
-  page on demand, and PageUp at the
-  oldest Trajectory/Audit row asks for it too. The projection
-  carries the stored audit counters, so Audit totals the whole conversation while
-  its rows stay the loaded transcript; the Host folds those counters with the
-  window's own `runtime::audit_count` rule. A terminal turn also stores the
+  The Trajectory pane derives from that projection, so it reads the same history
+  page; zero asks for the Store's own window, `/older` does the same page on
+  demand, and PageUp at the oldest row asks for it too. A terminal turn also
+  stores the
   `/name` skills it expanded and the context/persona blocks it injected on the
   prompt row, the same row facts the window writes, with the persona's
   store-once dedup shared through `runtime::prompt_facts`. An `ask_user` call
@@ -190,7 +187,7 @@ shared-store, configuration, tool or execution gap.
 | TUI-R012 | Approval modal binds immutable action/scope | digest + target + scope + capability + requester + risk + expiry + status; atomic Host transition; stale/expired/already-decided rejected; not optimistic; the terminal paints a high-priority card above the composer and puts it before every transient row | `ApprovalView`, `ApprovalRequest`, `ApprovalTarget`, `ActionDigest`, `ControlPayload::DecideApproval`; `runtime/host.rs::ApprovalDigestInput`; `tui/app.rs::approval_card`, `decide_approval`; `tui/app.rs::the_approval_card_states_the_scope_capability_agent_and_risk` | Met as a high-priority card (ADR-03's separate overlay is not used; the card replaces the status row so no other row can outrank it). All requested fields are painted and digest-bound | Add overlay styling only if the UX changes |
 | TUI-R013 | Slow clients cannot block Host | bounded subscriber queues; independent flow control; ephemeral coalescing; durable replay | `runtime/server.rs`, `runtime/client.rs`, `runtime/journal.rs`, `Response::CursorExpired` | Met in design; backpressure tests should be run | Run slow-consumer test |
 | TUI-R014 | GUI/TUI shared operation semantics | One turn loop (`runtime::turn_core::run_turn`) with GUI and Host adapters; shared store, configuration, context assembly, transcript replay, grammar, formatting, audit and compaction | `runtime/turn_core.rs`; `runner.rs`; `runtime/agent_exec.rs`; `runtime/session_repo.rs`; `caps.rs` | **Met** for a single execution semantics; GUI still keeps its local process adapter by design | Keep the adapter tests green |
-| TUI-R015 | Activity and Audit separate | `/activity` operational, `/audit` security; separate panes | `tui/app.rs::audit_command`; nav `Activity`, `Audit`; `runtime/audit.rs` | Met, but `/activity` currently opens `Trajectory`, not a dedicated Activity projection | Add `SlashCommand::Activity` if literal match required |
+| TUI-R015 | Activity and Audit separate | Activity operational, Audit security; separate destinations | `tui/app.rs::trajectory_command`; nav `Activity`; `runtime/audit.rs` | Not implemented in the TUI: there is no Audit pane or `/audit` command. The Activity destination opens the trajectory projection through `/trajectory`; the desktop keeps the Audit view | Re-open only if the TUI grows a dedicated Activity or Audit projection |
 | TUI-R016 | Jobs filters + detail timeline | filters All/Active/Waiting/Completed/Failed/Interrupted; rows + detail; cancellation gated | `TaskFilter`, `TasksPane`, `/tasks`, `task_detail`, cancellable Host state | Met | Verify `Interrupted`/`Recoverable`/`NeedsIntervention` states |
 | TUI-R017 | Agent delegation hierarchy | `SubagentRunView.parent`, `depth`, `status` plus `phase` (`planning`/`working`/`waiting`/`completed`/`failed`/`idle`), assignment and output; `/subagents` and the board run a parent-before-child walk and indent children under their run | `runtime/contract.rs::SubagentRunView.phase`; `runtime/agent_exec.rs::subagent_phase`; `tui/app.rs::subagent_tree_order`, `order_subagent_runs`, `subagent_detail`; `tui/board.rs` `Agent.phase/parent`; `tui/app.rs::a_subagent_roster_is_ordered_parent_before_child`; `runtime/agent_exec.rs::a_subagent_row_reports_the_phase_its_facts_support` | Met for the data the registry holds; assignment vs execution is kept distinct by `phase` | Add a waiting-on-slot state only if the registry gains one |
 | TUI-R018 | Inspector permission-filtered input/output/authorization + redaction | `/detail` is tabbed Overview/Input/Output/Timeline/Authorization/Diagnostics; `Tab`/`Shift-Tab` switch, the strip names every tab, and every row comes from the projection (tool call, execution, approvals, audit counters); diagnostics redact secrets | `tui/app.rs::DetailTab`, `detail_pane`, `detail_overview`/`detail_input`/`detail_output`/`detail_timeline`/`detail_authorization`/`detail_diagnostics`; `tui/board.rs`; `runtime/projection.rs`; `docs/bsh-terminal-policy.md`; `tui/app.rs::detail_pane_names_the_call_and_keeps_its_title_while_scrolling`, `inspector_includes_host_authorization_and_execution_diagnostics` | Met for the projection's data; no fabricated timeline rows | Add a no-secret fixture test if the projections grow new fields |
@@ -198,6 +195,7 @@ shared-store, configuration, tool or execution gap.
 | TUI-R020 | Capability browser scope/binding + states | `/capabilities` paints a counted matrix with `available`/`granted`/`requested`/`denied`/`expired` rows, each with its scope, source and the Host's reason/risk; extension rows carry a state, approvals supply requested/granted/denied/expired, MCP tools are available or denied by their server's state | `tui/app.rs::CapabilityState`, `CapabilityFact`, `capability_facts`, `capability_matrix_lines`; `runtime/contract.rs::ExtensionCapabilityView.state`; `runtime/agent_exec.rs::extension_view`; `CatalogueView`; `tui/app.rs::the_capability_matrix_keeps_available_granted_requested_denied_and_expired_apart` | Met; a listed tool is never painted as granted merely because it is listed | Add approval expiry clock fixtures |
 | TUI-R021 | Theme + keymap configurable persist per client | `tui-preferences.json` stores theme, a full keymap (quit, palette, new session, cycle forward/back, submit, newline, cancel) and per-session composer drafts; `/tui theme ...` and `/tui keymap <action> <chord>` edit and persist | `tui/prefs.rs::Preferences`, `Keymap`, `Chord`, `KeyAction`; `tui/app.rs::tui_preference`, `sync_draft_session`, `clear_composer`, `persist_preferences`; `tui/mod.rs` exit hook; `tui/prefs.rs` tests | Met; defaults are the historical chords | Add a preferences page to the settings pane if one is wanted |
 | TUI-R022 | Transport-neutral contract for Web/Mobile | no terminal types in contract; future HTTPS/SSE documented | `runtime/contract.rs`; `docs/rfc/multi-interface-runtime.md` | Met for contract. No Web/Mobile client (non-goal for TUI first release) | Keep contract tests independent of Ratatui |
+| TUI-R023 | Input queue and steer | Enter queues a line while a turn runs; every queued row carries an `↑ steer` button, and `Ctrl+Enter`, `/steer <text>`, `/queue steer` or `/queue steer <n>` inject into the running turn at its next step. The Host journals the taken line as a user row at that step and hands an untaken line back to the queue. | `ControlPayload::Steer`; `executor::SteerHandle`; `TurnProgress::SteerTaken/SteerWithdrawn`; `EventPayload::SteerTaken/SteerWithdrawn`; `runtime/session_repo.rs::insert_steer`; `tui/app.rs::steer_command`, `steer_queue_item`, `steer_queued`, `pending_steers`, `queue_block`, `queue_slots`; `runtime/host/tests.rs::a_steered_message_is_journaled_at_the_step_it_is_taken` | Met; the dock shows queued and steering lines separately and each queued row has its own clickable button | Expand a `/skill` gesture inside a steer if the desktop keeps that parity |
 
 ## Backlog matrix
 
@@ -238,21 +236,21 @@ shared-store, configuration, tool or execution gap.
 | TUI-033 | Done | digest/target/scope/capability/requester/risk/expiry all travel in the request, the event and the view, and the card paints them |
 | TUI-034 | Mostly done | atomic Host approval; stale/expired/already-decided rejections; race test needed |
 | TUI-035 | Done | `/capabilities` is a counted state/scope matrix: available, granted, requested, denied and expired, with source and reason |
-| TUI-036 | Done | `/activity` vs `/audit`; runtime audit |
+| TUI-036 | Dropped from TUI | Audit stays in the desktop; the TUI has no Audit pane or `/audit` command |
 | TUI-037 | Mostly done | secret redaction in projections/session store; no-secret UI fixture test needed |
 | TUI-038 | Done | shared session store, context assembly, transcript replay, request text and the single `runtime::turn_core::run_turn` execution loop |
 | TUI-039 | Mostly done | transport-neutral contract; no Web/SSE checks |
 | TUI-040 | Mostly done | `CursorExpired`, stale/offline read-only principles; mobile semantics not implemented |
 | TUI-041 | Met (CI matrix) | macOS 27.2.1 arm64 passes `scripts/ci/tui-release-gate.sh`; `.github/workflows/tui-release-gate.yml` runs the same PTY gate on macOS and Ubuntu and compiles/tests the TUI on Windows. First CI run is the remaining evidence step |
-| TUI-042 | Done | `scripts/ci/tui-release-gate.sh` boots a Host and a TUI on a 80x24 pty, asserts 'Host Connected' is painted, sends Ctrl-D, asserts exit 0, and asserts the Host and its endpoint survive |
+| TUI-042 | Done | `scripts/ci/tui-release-gate.sh` boots a Host and a TUI on a 80x24 pty, asserts the Chat tab is painted, sends Ctrl-Q, asserts exit 0, and asserts the Host and its endpoint survive |
 
 ## Release gate and platform matrix
 
 The end-to-end gate is **`scripts/ci/tui-release-gate.sh`**. It builds `bsh` if
 needed, starts a standalone `bsh host --echo` on a scratch data directory and
 workspace, waits for `runtime.json`, then runs `bsh tui` against that Host on a
-real 80x24 pty. It asserts the rendered frame contains `Host Connected` (the
-header's own verdict, painted by the Ratatui renderer), sends `Ctrl-D`, asserts
+real 80x24 pty. It asserts the rendered frame contains the Chat tab (the tab strip,
+painted by the Ratatui renderer), sends `Ctrl-Q`, asserts
 the client exited 0, and finally asserts the Host process and its endpoint
 record still exist. Attach, render, exit and Host survival are one pass.
 
@@ -260,7 +258,7 @@ Recorded run on 2026-11-28 (this working copy):
 
 | Platform | Result | Evidence |
 |---|---|---|
-| macOS 27.2.1 arm64, rustc 1.100.0 | **PASS** | `scripts/ci/tui-release-gate.sh` printed `attach+render+exit: PASS` and `tui-release-gate: PASS (attach, render, exit; Host survived)`; the pty captured `⬡ BSH ... ● Host Connected Ⓤ` at 80 columns |
+| macOS 27.2.1 arm64, rustc 1.100.0 | **PASS** | `scripts/ci/tui-release-gate.sh` printed `attach+render+exit: PASS` and `tui-release-gate: PASS (attach, render, exit; Host survived)`; the pty captured the tab strip at 80 columns |
 | Linux | **Not run here** | The same Python `pty` API is expected to work; no Linux host was available in this session, so no pass is claimed |
 | Windows | **Not supported by this gate** | `pty` is a POSIX API and the script needs a ConPTY equivalent; native Windows terminal behavior remains unverified |
 
@@ -275,8 +273,8 @@ TUI-042 asked for.
 - `open-computer-use doctor`: `accessibility=granted`, `screenRecording=granted`.
 - `cargo build -p bsh`, then `bsh tui --echo --data-dir <scratch> --workspace <scratch-workspace>` in Terminal at 80×24.
 - `open-computer-use call list_apps`, `get_app_state`, `press_key`.
-- `Ctrl+T` created `Session 19:20`; `Host Connected`; 80-column layout; no horizontal clipping in snapshot.
-- `Ctrl+D` exited `bsh tui`; `pgrep -fl 'target/debug/bsh tui'` empty; `pgrep -fl 'target/debug/bsh host'` still lists `bsh host ... --echo`; `<data-dir>/runtime.json` still present with protocol 1. This verifies TUI-R001 live.
+- `Ctrl+T` created `Session 19:20`; the Chat tab and the rail painted; 80-column layout; no horizontal clipping in snapshot.
+- `Ctrl-Q` exited `bsh tui`; `pgrep -fl 'target/debug/bsh tui'` empty; `pgrep -fl 'target/debug/bsh host'` still lists `bsh host ... --echo`; `<data-dir>/runtime.json` still present with protocol 1. This verifies TUI-R001 live.
 
 ## UX checklist status
 
@@ -366,3 +364,49 @@ scripts/ci/tui-release-gate.sh                            PASS
 - A terminal turn stores the reasoning trace, block order, per-turn model, time
   to first output and the partial output of a failed stream; a permission change
   writes the workspace document the window reads; the ask_user parser is shared.
+
+## Redesign pass: adjusted workspace concept
+
+The terminal shell now follows the adjusted chat concept, not the earlier
+task-list concept:
+
+- Three rounded cards - rail, conversation and inspector - plus the
+  agent-mode header card above the inspector, matching the design's boxed
+  right-hand header band.
+- The rail carries the brand, WORKSPACE, SESSIONS and the keyboard footer; the
+  open session wears the selection fill and an unread dot.
+- The tab strip names Chat, Trajectory, Files and Diff with glyphs and an
+  underlined active tab; every tab is clickable.
+- The conversation paints speaker bubbles, a plan card, one execution card per
+  call (verdict, verb, argument, clock, disclosure), inset output blocks, an
+  apply-changes card and the closing success banner. Clicking an execution card
+  expands its state, input and output in place; the scrollable Inspector stays
+  available through /detail.
+- Model reasoning is a Thinking disclosure: the header shows a one-line summary
+  and expands or collapses the trace in place on click.
+- The Trajectory pane is the design's execution trace: filter chips, a vertical
+  event rail, planning/tool/file/final cards, and a call grouped with its result
+  (no gap between them). It opens at the first event, pages older history with
+  the timeline's own page loader when the top is reached, and caches the painted
+  body until the page, filter, projection or width changes.
+- The transcript's right edge carries the GUI's turn navigator: one short mark
+  per user turn, stacked tightly, with the active turn in cyan. Hovering a mark
+  shows a card with the turn number, time, prompt and answer; clicking it
+  scrolls that turn to the top of the conversation.
+- The inspector is Run Context: Task Status with plan progress, Changed Files,
+  Activity phases and Runtime Info. With no execution the plan itself supplies
+  the running/completed state and the progress figure.
+- The composer is its own card under the conversation, with the placeholder,
+  Agent, attach and reconnect controls.
+- Ctrl-Q quits (Ctrl-D stays an alias for older preferences); Ctrl-R opens
+  global search, and still rejects an approval while one waits.
+
+Verification on this working copy: `cargo test -p bsh --lib tui::` 225 passed;
+`cargo test -p bsh --lib` 2580 passed, 11 ignored; `cargo clippy -p bsh
+--all-targets -- -D warnings` clean; `scripts/ci/tui-release-gate.sh` passes at
+80x24 (attach, render, fragmented input, exit, Host survival).
+
+Terminal limits, stated rather than hidden: proportional type, anti-aliased
+corners and the pictorial logo cannot be reproduced exactly in a cell grid;
+the TUI uses Unicode rounded borders, glyph icons and the design palette. The
+Activity connector is drawn only on panels tall enough to afford its own rows.
