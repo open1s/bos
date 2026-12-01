@@ -824,6 +824,8 @@ pub(crate) struct App {
     /// key. The handle is replaced on every switch, and a reply from a switch
     /// the reader already left is dropped by its generation.
     loading: Option<SessionLoad>,
+    /// An older transcript page being read without blocking input or painting.
+    older_load: Option<OlderPageLoad>,
     /// The generation the next load is stamped with.
     load_generation: u64,
     /// Whether Ctrl-O has armed the rail for the next keystroke.
@@ -843,6 +845,14 @@ struct SessionLoad {
     session_id: SessionId,
     /// Where the reply lands.
     rx: Receiver<(SessionId, Result<Option<SessionProjection>, ClientError>)>,
+}
+
+/// One older transcript page being fetched off the UI thread.
+struct OlderPageLoad {
+    session_id: SessionId,
+    before_messages: usize,
+    old_rows: usize,
+    rx: Receiver<Result<Option<SessionProjection>, ClientError>>,
 }
 
 /// Where the approval card stood in one painted frame.
@@ -1448,6 +1458,7 @@ impl App {
             cancel_pending: None,
             go_pending: false,
             loading: None,
+            older_load: None,
             load_generation: 0,
             quit: false,
         };
@@ -1619,6 +1630,7 @@ impl App {
         // A history worker's answer is checked on every frame, not only when
         // an event arrives: a quiet Host and a slow store must still resolve.
         self.poll_session_load();
+        self.poll_older_load();
         self.poll_audit_load();
         // The offset never outlives a frame: the document in hand says how far
         // it may go, so the next move back never spends itself unwinding a
@@ -6649,6 +6661,9 @@ impl App {
     /// reply carries the widened projection, and the scroll grows by the rows
     /// added above so the reader keeps the place they were reading.
     fn load_older(&mut self) -> bool {
+        if self.older_load.is_some() {
+            return true;
+        }
         let Some(session) = self.session.as_ref() else {
             return false;
         };
@@ -6656,11 +6671,9 @@ impl App {
             return false;
         }
         let session_id = session.session_id;
-        let before = session.messages.len();
-        // The held transcript is bounded: paging older rows must not grow the
-        // client's memory with the whole chat.
+        let before_messages = session.messages.len();
         const HELD_LIMIT: usize = 512;
-        if before >= HELD_LIMIT {
+        if before_messages >= HELD_LIMIT {
             self.set_status(
                 Level::Info,
                 format!("older rows are capped at {HELD_LIMIT} messages"),
@@ -6668,14 +6681,33 @@ impl App {
             return false;
         }
         let old_rows = self.document.borrow().len();
-        // Zero asks the Host for the Store's own window, the same page the
-        // desktop transcript loads.
-        // One page per scroll, not the Store's whole window: a small page
-        // keeps each reply under a megabyte on a chat with long turns.
-        match self.client.load_older_timeline(session_id, 16) {
-            Ok(Some(page)) => {
-                // The Host answers with the page it just loaded; the rows the
-                // reader already has come back on top of it.
+        let client = self.client.clone();
+        let (tx, rx) = channel();
+        // Store I/O must never run on the event-loop thread: touchpad reports
+        // continue arriving while a page is read, and reverse scrolling must
+        // remain actionable during that read.
+        std::thread::spawn(move || {
+            let _ = tx.send(client.load_older_timeline(session_id, 16));
+        });
+        self.older_load = Some(OlderPageLoad {
+            session_id,
+            before_messages,
+            old_rows,
+            rx,
+        });
+        true
+    }
+
+    /// Adopt an older transcript page when its worker answers.
+    fn poll_older_load(&mut self) {
+        let Some(load) = self.older_load.take() else {
+            return;
+        };
+        match load.rx.try_recv() {
+            Ok(Ok(Some(page))) => {
+                if self.current_session() != Some(load.session_id) {
+                    return;
+                }
                 let session = match self.session.take() {
                     Some(held) => {
                         let mut merged = page;
@@ -6685,17 +6717,14 @@ impl App {
                     }
                     None => page,
                 };
-                let added = session.messages.len().saturating_sub(before);
+                let added = session.messages.len().saturating_sub(load.before_messages);
                 let loaded_from = session.loaded_from;
                 self.session = Some(session);
-                // Measure the rows the page actually added in the same column
-                // the frame uses, not just the message count: one long message
-                // can add many rows, and the reader must keep their place.
                 let width = self.page_width.get();
                 let rows = self.page_rows.get();
                 let added_rows = if width > 0 && rows > 0 {
                     let _ = self.transcript(width, rows);
-                    self.document.borrow().len().saturating_sub(old_rows)
+                    self.document.borrow().len().saturating_sub(load.old_rows)
                 } else {
                     added
                 };
@@ -6706,13 +6735,11 @@ impl App {
                     Level::Info,
                     format!("loaded {added} older row(s); window begins at {loaded_from}"),
                 );
-                added > 0
             }
-            Ok(None) => false,
-            Err(error) => {
-                self.client_error(error);
-                false
-            }
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => self.client_error(error),
+            Err(TryRecvError::Empty) => self.older_load = Some(load),
+            Err(TryRecvError::Disconnected) => {}
         }
     }
 
@@ -7902,6 +7929,10 @@ impl App {
 
     /// Start reading one session's history on a worker thread.
     fn start_session_load(&mut self, session_id: SessionId) {
+        // A page reply belongs to the session it was requested for; dropping
+        // the receiver here prevents an old session's worker from holding the
+        // new session's pagination slot.
+        self.older_load = None;
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
         let client = self.client.clone();

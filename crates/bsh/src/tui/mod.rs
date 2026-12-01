@@ -151,7 +151,7 @@ impl Drop for StderrLog {
 }
 
 /// Maximum wheel events applied before yielding to the renderer.
-const MAX_WHEEL_EVENTS_PER_FRAME: usize = 8;
+const MAX_WHEEL_EVENTS_PER_FRAME: usize = 128;
 
 fn wheel_delta(key: &term::Key) -> Option<isize> {
     match key {
@@ -161,18 +161,11 @@ fn wheel_delta(key: &term::Key) -> Option<isize> {
     }
 }
 
-/// Continue coalescing only while the wheel keeps moving in its initial
-/// direction and the current frame has not reached its event budget.
-fn wheel_batch_should_continue(
-    direction: &term::Key,
-    next: &term::Key,
-    processed: usize,
-) -> bool {
-    processed < MAX_WHEEL_EVENTS_PER_FRAME && direction == next
-}
-
 fn event_loop(app: &mut app::App, terminal: &mut term::Terminal) -> Result<(), String> {
     let mut repaint = false;
+    // A long touchpad burst can outlive one frame's event budget. Keep polling
+    // promptly across those frames rather than sleeping for the idle timeout.
+    let mut wheel_backlog = false;
     loop {
         app.pump().map_err(|error| error.to_string())?;
         if repaint {
@@ -238,46 +231,47 @@ fn event_loop(app: &mut app::App, terminal: &mut term::Terminal) -> Result<(), S
         }
         // A short key timeout is what makes committed events visible while the
         // user is not typing; the Host, not this loop, drives the turn.
-        match terminal.next_key(Duration::from_millis(60)) {
+        match terminal.next_key(if wheel_backlog { Duration::from_millis(2) } else { Duration::from_millis(60) }) {
             Ok(Some(key)) => {
                 // Clearing per event makes the screen flicker: a clear and a
                 // full rewrite are two visible states. It is a repair for a
                 // drifted emulator, so it is asked for, not automatic.
                 repaint = key == term::Key::Ctrl('l');
-                // Coalesce a short run of same-direction wheel notches, but
-                // yield the frame on reversal, a non-wheel event, a history
-                // page load, or the batch limit. An unbounded drain starves
-                // drawing while the user scrolls continuously; it also makes
-                // reverse input wait behind an arbitrarily large wheel queue.
+                // Touchpads can leave a long sequence of wheel reports queued.
+                // Apply every report in arrival order: clamp each notch before
+                // applying the next one, so reversals at either document edge
+                // are not cancelled by movement that was already clamped away.
+                //
+                // Drain a bounded batch to keep frames responsive. If the
+                // budget is exhausted, the next frame polls after 2 ms instead
+                // of sleeping for the 60 ms idle timeout while reports remain.
                 if matches!(key, term::Key::ScrollUp | term::Key::ScrollDown)
                     && app.transcript_owns_wheel()
                 {
-                    let direction = key.clone();
-                    let mut processed = 1;
-                    let mut loaded_older = app.scroll_by(wheel_delta(&key).expect("wheel key"));
+                    let mut processed = 0;
+                    let mut loaded_older = false;
+                    let mut next = Some(key);
+                    wheel_backlog = false;
 
-                    while !loaded_older && processed < MAX_WHEEL_EVENTS_PER_FRAME {
-                        match terminal
-                            .next_key(Duration::ZERO)
-                            .map_err(|error| format!("terminal: {error}"))?
-                        {
-                            Some(next) => {
-                                if let Some(delta) = wheel_delta(&next) {
-                                    loaded_older = app.scroll_by(delta);
-                                    processed += 1;
-                                    if !wheel_batch_should_continue(&direction, &next, processed) {
-                                        break;
-                                    }
-                                } else {
-                                    repaint |= next == term::Key::Ctrl('l');
-                                    app.handle_key(next);
-                                    break;
-                                }
+                    while let Some(event) = next {
+                        if let Some(delta) = wheel_delta(&event) {
+                            loaded_older |= app.scroll_by(delta);
+                            processed += 1;
+                            if loaded_older || processed >= MAX_WHEEL_EVENTS_PER_FRAME {
+                                wheel_backlog = loaded_older || processed >= MAX_WHEEL_EVENTS_PER_FRAME;
+                                break;
                             }
-                            None => break,
+                            next = terminal
+                                .next_key(Duration::ZERO)
+                                .map_err(|error| format!("terminal: {error}"))?;
+                        } else {
+                            repaint |= event == term::Key::Ctrl('l');
+                            app.handle_key(event);
+                            break;
                         }
                     }
                 } else {
+                    wheel_backlog = false;
                     app.handle_key(key);
                 }
                 // `^X` and `/editor` ask for the reader's own editor, which
@@ -303,34 +297,6 @@ fn event_loop(app: &mut app::App, terminal: &mut term::Terminal) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn wheel_batch_yields_immediately_after_direction_reversal() {
-        assert!(wheel_batch_should_continue(
-            &term::Key::ScrollDown,
-            &term::Key::ScrollDown,
-            2,
-        ));
-        assert!(!wheel_batch_should_continue(
-            &term::Key::ScrollDown,
-            &term::Key::ScrollUp,
-            2,
-        ));
-    }
-
-    #[test]
-    fn wheel_batch_has_a_hard_per_frame_limit() {
-        assert!(wheel_batch_should_continue(
-            &term::Key::ScrollUp,
-            &term::Key::ScrollUp,
-            MAX_WHEEL_EVENTS_PER_FRAME - 1,
-        ));
-        assert!(!wheel_batch_should_continue(
-            &term::Key::ScrollUp,
-            &term::Key::ScrollUp,
-            MAX_WHEEL_EVENTS_PER_FRAME,
-        ));
-    }
 
     #[test]
     fn wheel_direction_maps_to_transcript_offset_direction() {
