@@ -7929,6 +7929,10 @@ impl App {
 
     /// Start reading one session's history on a worker thread.
     fn start_session_load(&mut self, session_id: SessionId) {
+        // A page reply belongs to the session it was requested for; dropping
+        // the receiver here prevents an old session's worker from holding the
+        // new session's pagination slot.
+        self.older_load = None;
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
         let client = self.client.clone();
