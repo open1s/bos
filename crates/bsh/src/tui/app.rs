@@ -2457,8 +2457,12 @@ impl App {
                 self.recall(false);
                 self.sync_menu();
             }
-            Key::ScrollUp => self.scroll_transcript(SCROLL as isize),
-            Key::ScrollDown => self.scroll_transcript(-(SCROLL as isize)),
+            Key::ScrollUp => {
+                self.scroll_transcript(SCROLL as isize);
+            }
+            Key::ScrollDown => {
+                self.scroll_transcript(-(SCROLL as isize));
+            }
             // A page is the screen the reader is looking at, not a fixed
             // ten lines: the transcript pages the way every pager does.
             Key::PageUp => self.page_scroll(true),
