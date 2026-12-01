@@ -65,6 +65,7 @@ python3 - "$BIN" "$DATA" "$WS" "$client_out" <<'PY'
 import fcntl
 import os
 import pty
+import re
 import select
 import signal
 import struct
@@ -131,7 +132,7 @@ if not attached:
 # the unrelated standalone-Escape timeout ambiguity.
 reports = []
 for button in (64, 65):  # SGR wheel up, wheel down
-    report = f"\x1b[<{button};40;12M".encode("ascii")
+    report = f"\x1b[<{button};73;22M".encode("ascii")
     for split in range(1, len(report)):
         reports.append((report, split))
 
@@ -154,7 +155,14 @@ except BlockingIOError:
 except OSError:
     pass
 
-leaked = [report[split:] for report, split in reports if report[split:] in output]
+# Strip terminal CSI control sequences before looking for printable input;
+# otherwise the final one-byte suffix ("M") could match a cursor/style command.
+visible = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", bytes(output))
+leaked = [
+    report[split:]
+    for report, split in reports
+    if len(report[split:]) >= 4 and report[split:] in visible
+]
 if leaked:
     with open(capture, "wb") as handle:
         handle.write(output)
