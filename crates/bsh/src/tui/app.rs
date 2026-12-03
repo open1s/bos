@@ -18,20 +18,22 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::runtime::client::{ClientError, RuntimeClient, tui_info};
 use crate::runtime::contract::{
     ApprovalStatus, ApprovalView, BrowserElementView, BrowserView, CatalogueView, CommandOutcome,
-    Cursor, EventPayload, ExecutionActivity, ExecutionStatus, ExtensionView, ExtensionsReport,
-    FederationGrantView, FederationPeerView, FederationReport, GoalState, HostStatus,
-    McpServerView, MemoryReport, MemoryView, MessageRole, MessageView, PERMISSION_MODES,
-    PlanItemStatus, PlanItemView, Response, ReviewChangeView, ReviewDiffView, ReviewReport,
-    ServerFrame, SessionConfig, SessionConfigChange, SessionProjection, SessionSummary,
-    SettingEdit, SettingsReport, SettingsRowView, SettingsSectionView, SkillView, SubagentReport,
-    SubagentRunView, SubscriptionClosedReason, TOOL_PREVIEW_MARKER, TaskAttemptView,
-    TaskBoardReport, TaskDetailReport, TaskRowView, ToolCallStatus, ToolCallView, TurnUsage,
-    WorkspaceChangeView, WorkspaceDiffView, WorkspaceEntryView, WorkspaceReport,
+    ContextInjectionView, Cursor, EventPayload, ExecutionActivity, ExecutionStatus, ExtensionView,
+    ExtensionsReport, FederationGrantView, FederationPeerView, FederationReport, GoalState,
+    HostStatus, ImageAttachment, JobOutputView, JobReport, JobRowView, McpServerView, MemoryReport,
+    MemoryView, MessageRole, MessageView, PERMISSION_MODES, PlanItemStatus, PlanItemView, Response,
+    ReviewChangeView, ReviewDiffView, ReviewReport, ServerFrame, SessionConfig,
+    SessionConfigChange, SessionProjection, SessionSummary, SettingEdit, SettingsReport,
+    SettingsRowView, SettingsSectionView, SkillView, SubagentReport, SubagentRunView,
+    SubscriptionClosedReason, TOOL_PREVIEW_MARKER, TaskAttemptView, TaskBoardReport,
+    TaskDetailReport, TaskRowView, ToolCallStatus, ToolCallView, TurnUsage, WorkspaceChangeView,
+    WorkspaceDiffView, WorkspaceEntryView, WorkspaceReport,
 };
 use crate::runtime::ids::{ApprovalId, CommandId, ExecutionId, SessionId};
 
 use super::board;
 use super::export;
+use super::images;
 use super::menu;
 use super::nav;
 use super::picker;
@@ -74,6 +76,14 @@ const SCROLL: usize = 3;
 /// query per paint for a roster that moves on the scale of a turn.
 const SUBAGENT_POLL_EVERY: u32 = 15;
 
+/// Painted frames between two re-reads of an open job roster.
+///
+/// A process settles inside the Host and no committed event carries that here,
+/// so the pane asks again; asking on every paint would spend a query per frame
+/// for a roster that moves on the scale of a command. Faster than the child-run
+/// cadence because a job's output ring keeps changing while its row is open.
+const JOB_POLL_EVERY: u32 = 10;
+
 /// Pumps between session-list refreshes.
 ///
 /// The Host and the window share one session store, so a chat either created is
@@ -91,11 +101,11 @@ const SESSION_POLL_EVERY: u32 = 50;
 const COMMANDS: &str = "\
 sessions  /new /sessions /older /fork /rename
 session   /model /preset /permission /plan /goal /compact /cancel /queue /steer /copy /export /usage
-turn      /approve /deny /questions /editor /feedback
+turn      /approve /deny /questions /editor /attach /feedback
 workspace /files /diff /review /tasks /browser
-context   /skills /extensions /memory /mcp /tools /capabilities /federation /subagents /trajectory /find
+context   /skills /extensions /memory /mcp /tools /capabilities /federation /jobs /subagents /trajectory /find
 client    /settings /set /tui /reconnect /conversation /steps /detail /trash /restore /purge /help
-keys      Enter send · Ctrl-Enter steer · Tab complete · Esc back · ^C cancel · PgUp/PgDn page · ^Y approve · ^R search · ^Q quit";
+keys      Enter send · Ctrl-Enter steer · Tab complete · Esc back · ^V attach · ^C cancel · PgUp/PgDn page · ^Y approve · ^R search · ^Q quit";
 
 /// Every canonical command name the parser owns, for the tests that keep the
 /// sheet and the completion list honest. `/?` is `/help`'s alternate spelling,
@@ -122,6 +132,7 @@ const COMMAND_NAMES: &[&str] = &[
     "/rename",
     "/export",
     "/editor",
+    "/attach",
     "/feedback",
     "/usage",
     "/skills",
@@ -135,6 +146,7 @@ const COMMAND_NAMES: &[&str] = &[
     "/extensions",
     "/federation",
     "/browser",
+    "/jobs",
     "/subagents",
     "/trajectory",
     "/conversation",
@@ -683,6 +695,13 @@ pub(crate) struct App {
     /// terminal's dimensions.
     frame: Cell<(usize, usize)>,
     input: String,
+    /// Pictures attached to this draft and not yet sent.
+    ///
+    /// The window's composer rail holds the same list. A paste of a picture
+    /// path, `Ctrl-V` on a copied picture and `/attach` all append here, Enter
+    /// sends the whole set with the words, and a turn that carries pictures
+    /// and no words is a turn like any other. Empty for a text-only draft.
+    attachments: Vec<ImageAttachment>,
     /// Lines this client submitted, recalled with Up/Down the way a shell
     /// recalls them.
     history: PromptHistory,
@@ -732,6 +751,11 @@ pub(crate) struct App {
     /// can read. Read from the Host on open, because the turn running beside
     /// this client may visit a page at any moment.
     browser: Option<BrowserPane>,
+    /// The live background jobs this Host's turns started, when the reader
+    /// asked for them: the desktop's header chip and its popover, as a
+    /// document. Read from the Host on open and re-read while anything runs,
+    /// because a job settles without any event this client subscribed to.
+    jobs: Option<JobsPane>,
     /// The conversation's delegated child runs, when the reader asked for
     /// them: the desktop's task-graph children and header list. Read from the
     /// Host on open and re-read while a child still runs, because a run
@@ -750,11 +774,12 @@ pub(crate) struct App {
     agents_ticks: u32,
     /// Pumps since the session list was last re-read from the Host.
     sessions_ticks: u32,
-    /// The latest workspace-wide durable task board, read for the dashboard
-    /// summary without querying the Host on every frame.
-    dashboard_tasks: Option<TaskBoardReport>,
-    /// Frames since the dashboard task summary was refreshed.
-    dashboard_ticks: u32,
+    /// The conversation's job roster as the tab line's chip states it.
+    ///
+    /// The desktop counts running jobs in its session header; a terminal has no
+    /// header row to spare, so the count rides at the right of the tab line
+    /// instead, read on the rail's same slow cadence rather than per frame.
+    job_chip: Option<JobReport>,
     /// The open session's trajectory, when the reader asked for it: every turn
     /// the Host ran with the messages and calls it produced. Derived from the
     /// projection, so opening it sends no request.
@@ -777,6 +802,11 @@ pub(crate) struct App {
     expanded_think: RefCell<std::collections::HashSet<usize>>,
     /// The reasoning row in the document and the message it belongs to.
     think_hits: RefCell<std::collections::HashMap<usize, usize>>,
+    /// Injected context blocks expanded in place, by the opening row and the
+    /// slot of the block on it.
+    expanded_inject: RefCell<std::collections::HashSet<(usize, usize)>>,
+    /// Each painted injection row and the block it discloses.
+    inject_hits: RefCell<std::collections::HashMap<usize, (usize, usize)>>,
     /// The trajectory filter chips: their pane row and clickable columns.
     trajectory_chips: RefCell<Option<TrajectoryChips>>,
     /// Whether the last frame drew the Chat timeline (not a pane).
@@ -934,7 +964,12 @@ pub(crate) struct App {
     /// dispatch from a nested refresh would race that line.
     flushing: bool,
     /// A turn whose Host acknowledgement was lost; retried with its original key.
-    uncertain_send: Option<(SessionId, String, CommandId)>,
+    ///
+    /// The pictures travel with the idempotency key: a retry that dropped them
+    /// would submit the same command id with a different payload, which the
+    /// Host refuses as a reuse of the key rather than silently sending half
+    /// the turn.
+    uncertain_send: Option<(SessionId, String, Vec<ImageAttachment>, CommandId)>,
     /// A cancellation awaiting explicit confirmation; Ctrl-C never cancels a
     /// Host job on its own.
     cancel_pending: Option<(SessionId, ExecutionId)>,
@@ -971,7 +1006,6 @@ struct SessionLoad {
 /// One older transcript page being fetched off the UI thread.
 struct OlderPageLoad {
     session_id: SessionId,
-    before_messages: usize,
     old_rows: usize,
     rx: Receiver<Result<Option<SessionProjection>, ClientError>>,
 }
@@ -1400,6 +1434,48 @@ struct SubagentsPane {
     scope: Option<SessionId>,
 }
 
+/// The terminal's Jobs pane: the desktop's header chip and its popover.
+///
+/// A background job is a process the model started and walked away from: the
+/// Host keeps its output in a bounded ring and its identity in a registry, and
+/// the desktop draws the roster in the header. A terminal draws the same
+/// roster from the same query, so the jobs a reader sees here are the jobs the
+/// window sees, including the ones started before this client attached.
+struct JobsPane {
+    /// What the Host answered: the roster, or the state that explains none.
+    report: JobReport,
+    /// The highlighted row, clamped where it is read so a roster that shrinks
+    /// as jobs are dropped cannot point past its last row.
+    selection: usize,
+    /// The job the reader opened, as an index into `report.jobs`: its output
+    /// tail, which a terminal cannot read from a popover.
+    open: Option<usize>,
+    /// What the Host answered for the open job's output.
+    ///
+    /// Held beside the roster rather than folded into it: the output is read
+    /// when the row is opened, then again on the pane's tick whenever the roster
+    /// says the ring grew, so a running job's tail keeps up without this client
+    /// reading the same bytes on every frame.
+    output: Option<JobOutputView>,
+    /// Rows scrolled down from the pane's first body row.
+    scroll: usize,
+    /// Paints since the last re-read. A job settles without a Host event this
+    /// client subscribed to, so a live pane asks again on a slow tick.
+    ticks: u32,
+    /// The conversation whose jobs this roster was read for: `None` is the
+    /// Host's whole roster, which is what `/jobs all` asks for.
+    scope: Option<SessionId>,
+}
+
+/// What `/jobs` was asked to do with the roster it read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobsRequest {
+    /// List the roster, or open one row's output.
+    List(Option<usize>),
+    /// Stop one row's process, or - with no row - every process the Host runs.
+    Kill(Option<usize>),
+}
+
 /// The terminal's Browser pane: the desktop's Browser tab.
 ///
 /// The desktop pane is a text view of the page the agent's browser tools read:
@@ -1598,6 +1674,7 @@ impl App {
             draft_session: None,
             frame: Cell::new((0, 0)),
             input: String::new(),
+            attachments: Vec::new(),
             history: PromptHistory::default(),
             cursor: 0,
             scroll: 0,
@@ -1612,12 +1689,12 @@ impl App {
             extensions: None,
             federation: None,
             browser: None,
+            jobs: None,
             subagents: None,
             agents: None,
             agents_ticks: 0,
             sessions_ticks: 0,
-            dashboard_tasks: None,
-            dashboard_ticks: 0,
+            job_chip: None,
             trajectory: None,
             capabilities: None,
             tools: None,
@@ -1628,6 +1705,8 @@ impl App {
             expanded_calls: RefCell::new(std::collections::HashSet::new()),
             expanded_think: RefCell::new(std::collections::HashSet::new()),
             think_hits: RefCell::new(std::collections::HashMap::new()),
+            expanded_inject: RefCell::new(std::collections::HashSet::new()),
+            inject_hits: RefCell::new(std::collections::HashMap::new()),
             trajectory_chips: RefCell::new(None),
             showing_timeline: Cell::new(false),
             pager_slots: RefCell::new(Vec::new()),
@@ -1718,8 +1797,8 @@ impl App {
         // held until the load lands, and a read here would wait behind it
         // before the first frame ever paints. The rail's slow reads wait too.
         if self.loading.is_none() {
-            self.poll_dashboard_tasks();
             self.poll_agents();
+            self.poll_job_chip();
         }
         Ok(())
     }
@@ -1751,13 +1830,15 @@ impl App {
 
     /// Retry one uncertain turn after reconnect, reusing its durable key.
     fn retry_uncertain_send(&mut self) {
-        let Some((session_id, text, command_id)) = self.uncertain_send.take() else {
+        let Some((session_id, text, pictures, command_id)) = self.uncertain_send.take() else {
             return;
         };
-        match self
-            .client
-            .send_message_with_id(session_id, text.clone(), command_id)
-        {
+        match self.client.send_message_with_id(
+            session_id,
+            text.clone(),
+            pictures.clone(),
+            command_id,
+        ) {
             Ok(_) => {
                 if self.current_session() == Some(session_id) && self.input == text {
                     self.input.clear();
@@ -1772,7 +1853,7 @@ impl App {
                 self.flush_queue();
             }
             Err(error @ ClientError::OutcomeUnknown { .. }) => {
-                self.uncertain_send = Some((session_id, text, command_id));
+                self.uncertain_send = Some((session_id, text, pictures, command_id));
                 self.client_error(error);
             }
             Err(error) => self.client_error(error),
@@ -1984,6 +2065,17 @@ impl App {
         // An open roster follows its runs while the reader watches: a child
         // that finishes shows the answer it produced without the pane being
         // re-opened, and a dropped re-read keeps the rows already on screen.
+        if let Some(pane) = self.jobs.as_mut() {
+            pane.ticks = pane.ticks.wrapping_add(1);
+        }
+        if quiet
+            && self
+                .jobs
+                .as_ref()
+                .is_some_and(|pane| pane.ticks.is_multiple_of(JOB_POLL_EVERY))
+        {
+            self.poll_jobs();
+        }
         if let Some(pane) = self.subagents.as_mut() {
             pane.ticks = pane.ticks.wrapping_add(1);
         }
@@ -2003,9 +2095,8 @@ impl App {
         if quiet && self.agents_ticks.is_multiple_of(SUBAGENT_POLL_EVERY) {
             self.poll_agents();
         }
-        self.dashboard_ticks = self.dashboard_ticks.wrapping_add(1);
-        if quiet && self.dashboard_ticks.is_multiple_of(SUBAGENT_POLL_EVERY) {
-            self.poll_dashboard_tasks();
+        if quiet && self.agents_ticks.is_multiple_of(SUBAGENT_POLL_EVERY) {
+            self.poll_job_chip();
         }
         // A queued line can outlive the event that freed its session: the
         // quick-input burst can push it after the turn already committed, and
@@ -2021,9 +2112,10 @@ impl App {
     pub(crate) fn handle_key(&mut self, key: Key) {
         if matches!(key, Key::ScrollUp | Key::ScrollDown) {
             trace_state(format!(
-                "wheel {key:?} traj={} tasks={} sub={} tools={} cap={} files={} set={} detail={} mem={}",
+                "wheel {key:?} traj={} tasks={} jobs={} sub={} tools={} cap={} files={} set={} detail={} mem={}",
                 self.trajectory.is_some(),
                 self.tasks.is_some(),
+                self.jobs.is_some(),
                 self.subagents.is_some(),
                 self.tools.is_some(),
                 self.capabilities.is_some(),
@@ -2382,6 +2474,39 @@ impl App {
         // run with Enter, the way the review pane walks its changed files.
         // Escape unwinds one document at a time - the open run first, then the
         // roster - so reading an answer never throws the list away.
+        // The job pane owns the scrolling keys and the kill chord while it is
+        // open, the way the child-run pane does: Escape returns to the
+        // transcript, Enter opens one job's output, and `k` stops a job that
+        // would otherwise outlive the reader's interest in it.
+        if self.jobs.is_some() {
+            match &key {
+                Key::Escape => {
+                    self.close_jobs();
+                    return;
+                }
+                Key::Up | Key::ScrollUp => {
+                    self.move_jobs(-(SCROLL as isize));
+                    return;
+                }
+                Key::Down | Key::ScrollDown => {
+                    self.move_jobs(SCROLL as isize);
+                    return;
+                }
+                Key::Enter => {
+                    self.open_jobs_selection();
+                    return;
+                }
+                Key::PageUp => {
+                    self.move_jobs(-(PAGE as isize));
+                    return;
+                }
+                Key::PageDown => {
+                    self.move_jobs(PAGE as isize);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.subagents.is_some() {
             match &key {
                 Key::Escape => {
@@ -2632,7 +2757,14 @@ impl App {
                 self.sync_menu();
             }
             Key::Backspace => {
-                self.backspace();
+                // With no words to erase, Backspace takes back the last
+                // picture: the rail is part of the draft, and the same key
+                // that undoes typing has to undo attaching.
+                if self.input.is_empty() && self.cursor == 0 {
+                    self.detach_last_picture();
+                } else {
+                    self.backspace();
+                }
                 self.sync_menu();
             }
             Key::Escape => {
@@ -2742,11 +2874,30 @@ impl App {
             Key::Ctrl('x') => self.edit_composer(),
             // A paste lands in the composer whole: its newlines are text, not
             // submits, so a multi-line block arrives as one edit.
+            //
+            // A block that names picture files is the terminal's drop target:
+            // dragging a file into a terminal pastes its path, and that path
+            // attaches the picture the window's drop would have attached. The
+            // words in the same block still land in the composer.
             Key::Paste(text) => {
-                self.input.insert_str(self.cursor, text);
-                self.cursor += text.len();
+                let (paths, words) = images::split_paste(text);
+                if paths.is_empty() {
+                    self.input.insert_str(self.cursor, text);
+                    self.cursor += text.len();
+                } else {
+                    self.attach_paths(&paths);
+                    if !words.is_empty() {
+                        self.input.insert_str(self.cursor, &words);
+                        self.cursor += words.len();
+                    }
+                }
                 self.sync_menu();
             }
+            // The chord a window's paste carries: read the native clipboard
+            // and attach the picture it holds. Text on the clipboard is not
+            // this chord's business - the terminal pastes that itself - so a
+            // clipboard with no picture is reported rather than guessed at.
+            Key::Ctrl('v') => self.paste_picture(),
             // A click is the session rail's gesture: the pointer picks the
             // row the rail painted, and the frame's own layout is what maps
             // those cells back to a session.
@@ -2793,10 +2944,20 @@ impl App {
             spans.push(Span::styled(format!("{glyph} {name}"), style));
         }
         let used: usize = spans.iter().map(|span| cells(&span.content)).sum();
-        spans.push(Span::styled(
-            " ".repeat(width.saturating_sub(used)),
-            self.skin.style(Tone::Body),
-        ));
+        let room = width.saturating_sub(used);
+        // The jobs chip is the desktop header's count, right-aligned in the one
+        // row a terminal has for it; a frame too narrow to hold it drops the
+        // chip rather than crowding the tabs the reader clicks.
+        match jobs_chip(self.job_chip.as_ref()).filter(|chip| cells(chip) + 2 <= room) {
+            Some(chip) => {
+                spans.push(Span::styled(
+                    " ".repeat(room - cells(&chip)),
+                    self.skin.style(Tone::Body),
+                ));
+                spans.push(Span::styled(chip, self.skin.style(Tone::Accent)));
+            }
+            None => spans.push(Span::styled(" ".repeat(room), self.skin.style(Tone::Body))),
+        }
         spans
     }
 
@@ -3126,9 +3287,34 @@ impl App {
             format!("╭{}╮", "─".repeat(mid_outer.saturating_sub(2))),
             composer_border,
         )]);
+        // The rail's rows come first, then the words: the pictures a turn will
+        // carry are what a reader checks before pressing Enter, so they sit
+        // where the window's composer tiles sit - above the words, inside the
+        // same card.
+        let rail_len = self
+            .attachment_rail(comp_content)
+            .len()
+            .min(input_rows.len());
         let mut chip_slots: Vec<(usize, usize, ComposerAction)> = Vec::new();
         for (index, row) in input_rows.iter().enumerate() {
-            let shown = if index == 0 && self.input.is_empty() {
+            if index < rail_len {
+                let rest = truncate(row, comp_content);
+                let used = cells(&rest);
+                composer_rows.push(vec![
+                    Span::styled("│ ", composer_border),
+                    Span::styled(rest, self.skin.style(Tone::Muted)),
+                    Span::styled(
+                        " ".repeat(comp_content.saturating_sub(used)),
+                        self.skin.style(Tone::Body),
+                    ),
+                    Span::styled(" │", composer_border),
+                ]);
+                continue;
+            }
+            // The invitation and the chips belong to the first WORD row, which
+            // is under the rail and not the card's first row.
+            let word_row = index - rail_len;
+            let shown = if word_row == 0 && self.input.is_empty() {
                 hint.clone()
             } else {
                 row.clone()
@@ -3144,14 +3330,14 @@ impl App {
                 Span::styled(marker.to_string(), self.skin.style(Tone::Accent)),
             ];
             let content_width = comp_content.saturating_sub(cells(marker));
-            let show_chips = index == 0 && content_width >= chips_width + 8;
+            let show_chips = word_row == 0 && content_width >= chips_width + 8;
             let text_width_left = if show_chips {
                 content_width.saturating_sub(chips_width)
             } else {
                 content_width
             };
             let rest = truncate(&rest, text_width_left);
-            let tone = if index == 0 && self.input.is_empty() {
+            let tone = if word_row == 0 && self.input.is_empty() {
                 Tone::Muted
             } else {
                 Tone::Body
@@ -3183,7 +3369,7 @@ impl App {
             composer_border,
         )]);
         *self.composer_slots.borrow_mut() =
-            (!chip_slots.is_empty()).then_some((comp_top + 1, chip_slots));
+            (!chip_slots.is_empty()).then_some((comp_top + 1 + rail_len, chip_slots));
 
         // Compose the three cards row by row.
         let mut left = Painter::new(self.skin);
@@ -4131,8 +4317,118 @@ impl App {
     }
 
     /// The composer rows and the row and column the terminal cursor sits on.
+    ///
+    /// The rail of attached pictures comes first, then the words: the rail is
+    /// where the window's composer draws its tiles, so the row a reader looks
+    /// at while typing says what the turn will carry. The cursor's row counts
+    /// past the rail, so the frame places it with the same arithmetic the card
+    /// height uses.
     fn input_block(&self, width: usize) -> (Vec<String>, (usize, usize)) {
-        composer(&self.input, self.cursor, width)
+        let mut rows = self.attachment_rail(width);
+        let shift = rows.len();
+        let (words, (row, column)) = composer(&self.input, self.cursor, width);
+        rows.extend(words);
+        (rows, (row + shift, column))
+    }
+
+    /// The attachment rail: one row per picture the draft carries, folded when
+    /// the list outgrows the card.
+    fn attachment_rail(&self, width: usize) -> Vec<String> {
+        images::rail_rows(&self.attachments, width)
+    }
+
+    /// Attach one picture to the draft, or say why it stays out of it.
+    ///
+    /// Every intake - a clipboard paste, a dropped path and `/attach` - ends
+    /// here, so the ceiling is enforced in one place and the status row always
+    /// answers the same way. Returns whether the picture joined the draft.
+    fn attach_picture(&mut self, image: ImageAttachment) -> bool {
+        let name = image.name.clone();
+        match images::attach(&mut self.attachments, image) {
+            Ok(()) => {
+                trace_state(format!(
+                    "attached: {} picture(s) on the draft",
+                    self.attachments.len()
+                ));
+                self.set_status(
+                    Level::Info,
+                    format!(
+                        "attached {name} · {} picture(s) on this turn; Enter sends them",
+                        self.attachments.len()
+                    ),
+                );
+                true
+            }
+            Err(why) => {
+                self.set_status(Level::Error, why);
+                false
+            }
+        }
+    }
+
+    /// Take the last picture off the draft, the composer rail's undo.
+    ///
+    /// The window's rail has a control per tile; a terminal's Backspace on an
+    /// empty composer is the same gesture, and it never eats a word, because a
+    /// composer with words in it is a composer with something else to erase.
+    fn detach_last_picture(&mut self) {
+        let Some(image) = self.attachments.pop() else {
+            return;
+        };
+        self.set_status(
+            Level::Info,
+            format!(
+                "took {} off the turn · {} picture(s) attached",
+                image.name,
+                self.attachments.len()
+            ),
+        );
+    }
+
+    /// Attach the picture the native clipboard holds, if it holds one.
+    ///
+    /// `Ctrl-V` in a terminal cannot deliver binary through bracketed paste -
+    /// the terminal sends text - so this is the one way the chord a window
+    /// uses for pasting can reach a copied picture. The pasteboard read is the
+    /// platform's, which means it is the pasteboard of the machine the
+    /// terminal runs on: over SSH that is the remote one, and a reader who
+    /// copied a picture on their own laptop is told the clipboard holds none
+    /// instead of being left to wonder.
+    fn paste_picture(&mut self) {
+        let Some(image) = images::clipboard() else {
+            self.set_status(
+                Level::Error,
+                "the clipboard holds no picture; Ctrl-V reads it, /attach <path> names a file",
+            );
+            return;
+        };
+        self.attach_picture(image);
+    }
+
+    /// Attach the picture files one pasted path or `/attach` argument names.
+    ///
+    /// Returns whether every named file joined the draft. A name that is not a
+    /// picture, or one the ceilings refuse, already put its reason in the
+    /// status row; the caller then leaves the line where the reader typed it.
+    fn attach_paths(&mut self, paths: &[PathBuf]) -> bool {
+        let mut joined = 0usize;
+        let mut all = !paths.is_empty();
+        for path in paths {
+            match images::from_path(path) {
+                Ok(image) => {
+                    if self.attach_picture(image) {
+                        joined += 1;
+                    } else {
+                        all = false;
+                    }
+                }
+                Err(why) => {
+                    self.set_status(Level::Error, why);
+                    all = false;
+                }
+            }
+        }
+        all && joined > 0
     }
 
     /// The rows the body gets once the composer and every dock around it have
@@ -4194,6 +4490,7 @@ impl App {
             self.turn_docs.borrow_mut().clear();
             self.turn_previews.borrow_mut().clear();
             self.think_hits.borrow_mut().clear();
+            self.inject_hits.borrow_mut().clear();
             self.hover_turn.set(None);
             self.showing_timeline.set(false);
             *self.rail_marks.borrow_mut() = None;
@@ -4218,6 +4515,7 @@ impl App {
             self.turn_docs.borrow_mut().clear();
             self.turn_previews.borrow_mut().clear();
             self.think_hits.borrow_mut().clear();
+            self.inject_hits.borrow_mut().clear();
             self.hover_turn.set(None);
             self.showing_timeline.set(false);
             *self.rail_marks.borrow_mut() = None;
@@ -4247,6 +4545,12 @@ impl App {
         // this node trusts, so the roster is what the body shows.
         if let Some(pane) = self.federation.as_ref() {
             return quiet(federation_pane(pane, width, rows));
+        }
+        // The job pane replaces it the same way: the reader asked what this
+        // Host is running in the background, so the roster is what the body
+        // shows.
+        if let Some(pane) = self.jobs.as_ref() {
+            return quiet(jobs_pane(pane, width, rows));
         }
         // The child-run pane replaces it the same way: the reader asked what
         // this conversation delegated, so the roster is what the body shows.
@@ -4326,6 +4630,7 @@ impl App {
         self.turn_docs.borrow_mut().clear();
         self.turn_previews.borrow_mut().clear();
         self.think_hits.borrow_mut().clear();
+        self.inject_hits.borrow_mut().clear();
         let skin = self.skin;
         match &self.session {
             // No session is the same card with the other first fact: the
@@ -4414,18 +4719,69 @@ impl App {
                                     None,
                                 );
                             }
+                            // The context the harness auto-injected is what the
+                            // request that answered this prompt carried, so it
+                            // sits above the prompt the way the window draws
+                            // it. One disclosure per source, opened by a click
+                            // on any of its rows.
+                            if message.role == MessageRole::User {
+                                let key = session.loaded_from as usize + message_index;
+                                for (slot, injection) in message.injections.iter().enumerate() {
+                                    // An empty persona block is a dedup
+                                    // reference: resolve it back to the last
+                                    // stored persona so the event still shows
+                                    // the text the model received.
+                                    let content = if injection.kind == "persona"
+                                        && injection.content.is_empty()
+                                    {
+                                        persona_injection(session, message_index)
+                                    } else {
+                                        injection.content.clone()
+                                    };
+                                    let expanded =
+                                        self.expanded_inject.borrow().contains(&(key, slot));
+                                    for (text, spans) in
+                                        injection_rows(injection, &content, expanded, width, skin)
+                                    {
+                                        self.inject_hits
+                                            .borrow_mut()
+                                            .insert(lines.len(), (key, slot));
+                                        paints.push((lines.len(), spans));
+                                        lines.push((text, None));
+                                    }
+                                }
+                            }
                             match (message.compaction, message.role) {
                                 // A checkpoint is a rule, not a speaker.
                                 (true, _) => lines
                                     .extend(targets(checkpoint_rows(&message.text, width), None)),
                                 // The user's own words sit in the raised bubble
-                                // the design draws under the name.
-                                (false, MessageRole::User) => push_painted(
-                                    &mut lines,
-                                    &mut paints,
-                                    user_bubble(&message.text, width, skin),
-                                    None,
-                                ),
+                                // the design draws under the name. The pictures
+                                // the turn carried ride above it, the way the
+                                // window draws its attachment row above the
+                                // bubble: the picture is what the turn opened
+                                // with, and the prompt reads under it.
+                                (false, MessageRole::User) => {
+                                    if !message.images.is_empty() {
+                                        let rows = images::turn_rows(&message.images, width);
+                                        for row in rows {
+                                            paints.push((
+                                                lines.len(),
+                                                vec![Span::styled(
+                                                    row.clone(),
+                                                    skin.style(Tone::Muted),
+                                                )],
+                                            ));
+                                            lines.push((row, None));
+                                        }
+                                    }
+                                    push_painted(
+                                        &mut lines,
+                                        &mut paints,
+                                        user_bubble(&message.text, width, skin),
+                                        None,
+                                    );
+                                }
                                 // The assistant answers in a full-width bubble.
                                 (false, MessageRole::Assistant) => {
                                     if message.text.trim().is_empty()
@@ -4653,9 +5009,12 @@ impl App {
         self.body_fill.set(doc_rows.saturating_sub(end - start));
         *self.card_styles.borrow_mut() = paints.into_iter().collect();
         *self.transcript_key.borrow_mut() = Some(key);
-        let document = self.document.replace(lines);
-        let mut window = window_rows(&document, doc_rows, self.scroll);
-        drop(document);
+        // Paint the document this frame just built, then keep it for the
+        // cached frames and for `/find`. `RefCell::replace` hands back the
+        // PREVIOUS rows, so a first frame - or the frame a commit lands on -
+        // painted the transcript as it stood before the change.
+        let mut window = window_rows(&lines, doc_rows, self.scroll);
+        *self.document.borrow_mut() = lines;
         if let Some((_, live)) = tail {
             window.extend(targets(live, None));
         }
@@ -4669,6 +5028,9 @@ impl App {
     /// One gate for both the rebuilt and the cached frame: the text belongs to
     /// the open session's live execution, it is not the document's, and a
     /// reader who scrolled back is not shown it (the tail is the newest row).
+    /// The block is bounded to the rows the frame can paint ([`stream_rows`]),
+    /// so a reply that streams past the screen keeps its newest lines visible
+    /// instead of vanishing until the turn commits.
     fn live_tail(&self, width: usize, rows: usize) -> Option<(usize, Vec<String>)> {
         let live = self.live.as_ref().filter(|live| {
             !live.text.is_empty()
@@ -4684,8 +5046,11 @@ impl App {
                         })
                 })
         })?;
-        let painted = message_rows("  ", &live.text, width);
-        (painted.len() < rows).then_some((painted.len(), painted))
+        // One document row stays in view: the reader's own prompt is the
+        // context for the answer under it.
+        let keep = rows.saturating_sub(1).max(1);
+        let painted = stream_rows(&live.text, width, keep);
+        (!painted.is_empty()).then_some((painted.len(), painted))
     }
 
     /// A fingerprint of everything the timeline's rows are built from.
@@ -4810,6 +5175,7 @@ impl App {
         self.question_dismissed = None;
         self.expanded_calls.borrow_mut().clear();
         self.expanded_think.borrow_mut().clear();
+        self.expanded_inject.borrow_mut().clear();
         self.refresh_session();
     }
 
@@ -5082,7 +5448,24 @@ impl App {
             *self.transcript_key.borrow_mut() = None;
             return;
         }
-        // The frame and the pointer read the same document, so the row under
+        // An injected context block is the same kind of disclosure: the reader
+        // opens the producer's block in place, the way the window does.
+        if offset >= fill
+            && let Some(key) = self.body_start.get().and_then(|start| {
+                self.inject_hits
+                    .borrow()
+                    .get(&(start + offset - fill))
+                    .copied()
+            })
+        {
+            let mut expanded = self.expanded_inject.borrow_mut();
+            if !expanded.remove(&key) {
+                expanded.insert(key);
+            }
+            drop(expanded);
+            *self.transcript_key.borrow_mut() = None;
+            return;
+        }
         // the pointer names the call that row paints - or nothing, if the row
         // is prose, blank, or part of a pane. The transcript is laid out at
         // the writing width, the card width less the turn rail: using the
@@ -5236,12 +5619,18 @@ impl App {
             self.current_session(),
             self.uncertain_send.is_some()
         ));
-        if text.is_empty() {
+        // A turn may be pictures alone: the window sends an attachment with no
+        // words, and the Host accepts one (its text check is "empty AND no
+        // pictures"). A draft with neither is not a turn.
+        if text.is_empty() && self.attachments.is_empty() {
             return;
         }
         // Every submitted line is recalled with Up/Down, commands included:
-        // retyping a slash line is the same nuisance as retyping a turn.
-        self.history.record(&text);
+        // retyping a slash line is the same nuisance as retyping a turn. A
+        // picture-only turn has no line to recall.
+        if !text.is_empty() {
+            self.history.record(&text);
+        }
         // A terminal opened on a folder with no session still has to take the
         // first line it is given: the desktop's window starts a conversation
         // from the message the reader sends, so the terminal creates the
@@ -5272,28 +5661,41 @@ impl App {
             if let SlashCommand::Unknown(_) = command
                 && invoked_skill(&text, &self.catalogue.skills).is_some()
             {
-                if self.deliver(&text) {
-                    self.clear_composer();
-                }
+                self.send_draft(&text);
                 return;
             }
             self.clear_composer();
             self.run_command(command);
             return;
         }
-        if self.deliver(&text) {
+        self.send_draft(&text);
+    }
+
+    /// Send the composer's draft: the words, and the pictures attached to it.
+    ///
+    /// The pictures are taken off the draft only when the send is accepted. A
+    /// refusal puts them back where the reader attached them, so a retry is the
+    /// same turn instead of a turn that quietly lost its pictures.
+    fn send_draft(&mut self, text: &str) -> bool {
+        let pictures = std::mem::take(&mut self.attachments);
+        let accepted = self.deliver(text, &pictures);
+        if accepted {
             self.clear_composer();
+        } else {
+            self.attachments = pictures;
         }
+        accepted
     }
 
     /// Send one line to the open session, or hold it in the queue while a turn
     /// runs. Returns whether the Host (or the queue) took it; a refusal leaves
     /// the caller's text in place so a retry is possible.
     ///
+    /// `pictures` are the images the line carries, empty for a text-only turn.
     /// The composer and the question card both end here: a choice the reader
     /// picked becomes the same text as one they typed, so the two gestures
     /// share one send path rather than two that could drift apart.
-    fn deliver(&mut self, text: &str) -> bool {
+    fn deliver(&mut self, text: &str, pictures: &[ImageAttachment]) -> bool {
         if self.uncertain_send.is_some() {
             // Reattach and replay the uncertain turn with its key.
             self.reconnect();
@@ -5340,17 +5742,22 @@ impl App {
         // The pending execution record and the Host's own active count both
         // make that second line wait instead of racing the running turn.
         if queue_before_sending(self.busy(), host_idle, host_busy, awaiting) {
-            if !self.queue.push(session_id, text) {
+            if !self.queue.push(session_id, text, pictures) {
                 self.set_status(
                     Level::Error,
                     "the queue belongs to another session; /queue clear drops it",
                 );
                 return false;
             }
+            let attached = if pictures.is_empty() {
+                String::new()
+            } else {
+                format!(" with {} picture(s)", pictures.len())
+            };
             self.set_status(
                 Level::Info,
                 format!(
-                    "queued ({} waiting); it sends when the running turn ends",
+                    "queued{attached} ({} waiting); it sends when the running turn ends",
                     self.queue.len()
                 ),
             );
@@ -5358,10 +5765,12 @@ impl App {
         }
         let command_id = CommandId::new();
         trace_state(format!("deliver: sending session={session_id}"));
-        match self
-            .client
-            .send_message_with_id(session_id, text.to_string(), command_id)
-        {
+        match self.client.send_message_with_id(
+            session_id,
+            text.to_string(),
+            pictures.to_vec(),
+            command_id,
+        ) {
             Ok(outcome) => {
                 trace_state("deliver: accepted by host".to_string());
                 self.remember_sent(session_id, &outcome);
@@ -5387,7 +5796,8 @@ impl App {
             }
             Err(error @ ClientError::OutcomeUnknown { .. }) => {
                 trace_state(format!("deliver: outcome unknown: {error}"));
-                self.uncertain_send = Some((session_id, text.to_string(), command_id));
+                self.uncertain_send =
+                    Some((session_id, text.to_string(), pictures.to_vec(), command_id));
                 self.client_error(error);
                 false
             }
@@ -5539,7 +5949,7 @@ impl App {
         let answer = card.answer();
         self.question_dismissed = Some(card.call);
         self.history.record(&answer);
-        if self.deliver(&answer) {
+        if self.deliver(&answer, &[]) {
             return;
         }
         self.question = Some(card);
@@ -5600,6 +6010,22 @@ impl App {
             // The prompt goes to the reader's own editor, which is a change to
             // client state only: nothing is sent until Enter sends it.
             SlashCommand::Editor => self.edit_composer(),
+            // A typed path resolves the way a pasted one does: `~`, quotes,
+            // `file://` and escaped spaces are the same names a drag produces,
+            // so one resolver serves both doors into the draft.
+            SlashCommand::Attach(argument) => {
+                let (paths, _) = images::split_paste(&argument);
+                if paths.is_empty() {
+                    self.set_status(
+                        Level::Error,
+                        format!(
+                            "{argument} names no picture file; /attach takes a path to a png, jpeg, webp or gif"
+                        ),
+                    );
+                } else {
+                    self.attach_paths(&paths);
+                }
+            }
             SlashCommand::Sessions(argument) => self.sessions_command(argument.as_deref()),
             SlashCommand::Older => {
                 if !self.load_older() {
@@ -5684,7 +6110,7 @@ impl App {
                     },
                     |config| config.plan_mode,
                 );
-                if self.deliver(&task) {
+                if self.deliver(&task, &[]) {
                     self.input.clear();
                     self.cursor = 0;
                 }
@@ -5728,6 +6154,7 @@ impl App {
             SlashCommand::Extensions(argument) => self.extensions_command(argument.as_deref()),
             SlashCommand::Federation => self.federation_command(),
             SlashCommand::Browser => self.browser_command(),
+            SlashCommand::Jobs(argument) => self.jobs_command(argument.as_deref()),
             SlashCommand::Subagents(argument) => self.subagents_command(argument.as_deref()),
             SlashCommand::Trajectory => self.trajectory_command(),
             SlashCommand::Conversation => {
@@ -6622,6 +7049,7 @@ impl App {
         self.tasks = None;
         self.federation = None;
         self.browser = None;
+        self.jobs = None;
         self.subagents = None;
         self.files = None;
         self.diff = None;
@@ -6645,6 +7073,363 @@ impl App {
             return;
         };
         pane.scroll = clamp_pane(pane.scroll, delta, self.page_rows.get());
+    }
+
+    /// The live background jobs this view answers for.
+    ///
+    /// The desktop draws these in the header - a chip that counts what is
+    /// running and a popover that lists it - from the registry the `bash` tool
+    /// writes inside the turn's own process. A client attached to the Host has
+    /// no registry to read, so this pane is a query, and the query is the
+    /// executor's own roster rather than a second reading of the transcript.
+    ///
+    /// No argument reads the open conversation's jobs, the way the desktop
+    /// header chip counts the conversation on screen, `all` reads every job the
+    /// Host holds, a number opens one job's captured output, and `kill` stops
+    /// one - or `kill all` the processes the whole Host still runs. The roster is
+    /// re-read while a job still runs ([`Self::poll_jobs`]), because a process
+    /// settles without any event this client subscribed to.
+    fn jobs_command(&mut self, argument: Option<&str>) {
+        let argument = argument.map(str::trim).filter(|text| !text.is_empty());
+        let all = argument.is_some_and(|text| text.eq_ignore_ascii_case("all"));
+        // `k` is not a pane key: the composer owns letters, so a reader types a
+        // command instead of losing a keypress while they write a message. The
+        // command spells out what it stops - `kill 2`, `kill all` - because a
+        // kill is not a default.
+        let request = match argument {
+            None => JobsRequest::List(None),
+            Some(_) if all => JobsRequest::List(None),
+            Some(text) => {
+                let lowered = text.to_ascii_lowercase();
+                match lowered.strip_prefix("kill") {
+                    Some(rest) if rest.trim().eq_ignore_ascii_case("all") => {
+                        JobsRequest::Kill(None)
+                    }
+                    Some(rest) => match rest.trim().parse::<usize>() {
+                        Ok(number) if number > 0 => JobsRequest::Kill(Some(number)),
+                        _ => {
+                            self.set_status(
+                                Level::Error,
+                                format!("'{text}' stops nothing · usage: /jobs kill <number|all>"),
+                            );
+                            return;
+                        }
+                    },
+                    None => match text.parse::<usize>() {
+                        Ok(number) if number > 0 => JobsRequest::List(Some(number)),
+                        _ => {
+                            self.set_status(
+                                Level::Error,
+                                format!(
+                                    "'{text}' is not a job number · usage: /jobs [number|all|kill <number|all>]"
+                                ),
+                            );
+                            return;
+                        }
+                    },
+                }
+            }
+        };
+        // The conversation is the filter the desktop chip uses: a reader who
+        // opened a chat asked about that chat's jobs, and only `all` asks the
+        // Host for every job it holds. `kill all` is the wide hammer a reader
+        // needs once the conversation a job belonged to is gone, so it reads the
+        // Host's whole roster and stops whatever still runs there.
+        let scope = match request {
+            JobsRequest::Kill(None) => None,
+            _ if all => None,
+            _ => self.session.as_ref().map(|session| session.session_id),
+        };
+        let report = match self.client.jobs(scope) {
+            Ok(report) => report,
+            Err(error) => {
+                self.client_error(error);
+                return;
+            }
+        };
+        // A kill acts on the roster that was just read, so the row a reader
+        // named is the row they saw, not a row from the previous pane.
+        if let JobsRequest::Kill(target) = request {
+            self.kill_jobs(&report, scope, target);
+            return;
+        }
+        let JobsRequest::List(number) = request else {
+            return;
+        };
+        let summary = jobs_summary(&report, all);
+        let mut pane = JobsPane {
+            report,
+            selection: 0,
+            open: None,
+            output: None,
+            scroll: 0,
+            ticks: 0,
+            scope,
+        };
+        if let Some(number) = number {
+            let total = pane.report.jobs.len();
+            if number == 0 || number > total {
+                self.set_status(
+                    Level::Error,
+                    format!("no job {number}; /jobs lists {total} in this view"),
+                );
+                return;
+            }
+            pane.selection = number - 1;
+            let id = pane.report.jobs[number - 1].job_id.clone();
+            pane.output = self.job_output(&id);
+            pane.open = Some(number - 1);
+        }
+        self.jobs = Some(pane);
+        self.set_status(Level::Info, summary);
+    }
+
+    /// Read one job's captured tail, or the state that explains why none came.
+    ///
+    /// The ring is bounded, so a read answers with what the bound kept: the
+    /// pane says how many bytes it dropped rather than printing a fragment as
+    /// if it were the whole output.
+    fn job_output(&self, id: &str) -> Option<JobOutputView> {
+        match self.client.job_output(id, None) {
+            Ok(output) => Some(output),
+            Err(error) => {
+                trace_state(format!("job output {id} failed: {error}"));
+                None
+            }
+        }
+    }
+
+    /// Leave the job pane, closing the output opened inside it first.
+    ///
+    /// One Escape unwinds one document, the way the files pane climbs out of a
+    /// file into its directory: a reader who opened a job to read its output is
+    /// not also asking for the roster to go away.
+    fn close_jobs(&mut self) {
+        let Some(pane) = self.jobs.as_mut() else {
+            return;
+        };
+        if pane.open.take().is_some() {
+            pane.output = None;
+            pane.scroll = 0;
+            self.set_status(Level::Info, "closed the output · /jobs lists the roster");
+            return;
+        }
+        self.jobs = None;
+        self.set_status(Level::Info, "jobs closed");
+    }
+
+    /// Walk the roster, or scroll the output that is open: the pane decides
+    /// which, the way the files pane decides between a listing and a document.
+    fn move_jobs(&mut self, delta: isize) {
+        let Some(pane) = self.jobs.as_mut() else {
+            return;
+        };
+        if pane.open.is_some() {
+            pane.scroll = clamp_pane(pane.scroll, delta, self.page_rows.get());
+            return;
+        }
+        let len = pane.report.jobs.len();
+        if len > 0 {
+            pane.selection = pane.selection.saturating_add_signed(delta).min(len - 1);
+        }
+    }
+
+    /// Open the highlighted job: the command it runs and the tail it wrote,
+    /// which a terminal has no popover to show.
+    fn open_jobs_selection(&mut self) {
+        // The row is read before the output is fetched: the read is the pane's
+        // and the fetch is the Host's, and holding a mutable borrow across it
+        // would make the pane borrow itself.
+        let Some((index, id, status)) = self.jobs.as_ref().and_then(|pane| {
+            let index = pane.selection.min(pane.report.jobs.len().checked_sub(1)?);
+            let job = &pane.report.jobs[index];
+            Some((index, job.job_id.clone(), job.status.clone()))
+        }) else {
+            self.set_status(Level::Info, "no background job to open in this view");
+            return;
+        };
+        let output = self.job_output(&id);
+        if let Some(pane) = self.jobs.as_mut() {
+            pane.selection = index;
+            pane.open = Some(index);
+            pane.output = output;
+            pane.scroll = 0;
+        }
+        self.set_status(
+            Level::Info,
+            format!(
+                "job {} · {status} · Up/Down scrolls · Esc closes",
+                index + 1
+            ),
+        );
+    }
+
+    /// Stop the job `/jobs kill` named, then show the roster that action left.
+    ///
+    /// The desktop popover's kill button is the same command on the same
+    /// registry: a process the model started can outlive the turn that asked
+    /// for it, and a terminal that could only watch it would leave the reader
+    /// with no way to free their machine. A refused kill states why - the job
+    /// settled, or the roster never held it - rather than reporting a stop that
+    /// never happened, and the roster is re-read afterwards so the row the
+    /// reader acted on shows the state their action produced.
+    fn kill_jobs(&mut self, report: &JobReport, scope: Option<SessionId>, target: Option<usize>) {
+        let doomed: Vec<(usize, String)> = match target {
+            Some(number) => {
+                let Some(job) = number
+                    .checked_sub(1)
+                    .and_then(|index| report.jobs.get(index))
+                else {
+                    self.set_status(
+                        Level::Error,
+                        format!(
+                            "no job {number}; /jobs lists {} in this view",
+                            report.jobs.len()
+                        ),
+                    );
+                    return;
+                };
+                if job.status != "running" {
+                    self.set_status(
+                        Level::Info,
+                        format!(
+                            "job {number} already {}; there is no process left to stop",
+                            job.status
+                        ),
+                    );
+                    return;
+                }
+                vec![(number, job.job_id.clone())]
+            }
+            // No row means every row that still runs: the reader asked for the
+            // wide hammer, and the count below says how much it hit.
+            None => report
+                .jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, job)| job.status == "running")
+                .map(|(index, job)| (index + 1, job.job_id.clone()))
+                .collect(),
+        };
+        if doomed.is_empty() {
+            self.set_status(Level::Info, "no running job to stop in this view");
+            return;
+        }
+        for (number, id) in &doomed {
+            match self.client.kill_job(scope, id) {
+                Ok(_) => trace_state(format!("stopped job {number} ({id})")),
+                Err(error) => {
+                    self.client_error(error);
+                    return;
+                }
+            }
+        }
+        // The commands were accepted by the Host, so the roster read before them
+        // is stale: read it again and leave it on screen, because the reader who
+        // stopped a process usually wants to see what is left running.
+        let summary = match self.client.jobs(scope) {
+            Ok(report) => {
+                let summary = format!(
+                    "stopped {} of {} job(s) · {}",
+                    doomed.len(),
+                    report.jobs.len(),
+                    jobs_counts(&report)
+                );
+                // Leave the highlight on the row that was stopped when the
+                // roster still holds it, so the reader's next Enter opens what
+                // they just acted on rather than the row above it.
+                let selection = target.unwrap_or(1).saturating_sub(1);
+                let mut pane = JobsPane {
+                    report,
+                    selection,
+                    open: None,
+                    output: None,
+                    scroll: 0,
+                    ticks: 0,
+                    scope,
+                };
+                pane.selection = pane.selection.min(pane.report.jobs.len().saturating_sub(1));
+                self.jobs = Some(pane);
+                summary
+            }
+            // The kill went through; only the re-read failed. Say what stopped
+            // and leave the roster that was on screen rather than blanking it.
+            Err(error) => {
+                trace_state(format!("roster re-read after kill failed: {error}"));
+                format!(
+                    "stopped {} job(s); the roster could not be re-read",
+                    doomed.len()
+                )
+            }
+        };
+        self.set_status(Level::Info, summary);
+    }
+
+    /// Re-read an open roster while a job still runs, and the tail of the one
+    /// book the reader opened.
+    ///
+    /// A job's state moves inside the Host's process and no event carries it to
+    /// this client, so the pane asks again on a slow tick: a job that finished
+    /// shows its outcome without the reader re-opening the pane, and a job that
+    /// kept writing shows the bytes it wrote. A dropped re-read keeps the rows
+    /// that are on screen - the next tick asks again, and a refused query is not
+    /// a reason to blank a document the reader is reading.
+    fn poll_jobs(&mut self) {
+        let Some(scope) = self.jobs.as_ref().map(|pane| pane.scope) else {
+            return;
+        };
+        let Ok(report) = self.client.jobs(scope) else {
+            return;
+        };
+        // The open row is remembered by its job, not by its index: a roster that
+        // dropped its oldest entry moves every row up one, and following the
+        // index would silently open the neighbour's output.
+        let open_id = self.jobs.as_ref().and_then(|pane| {
+            let index = pane.open?;
+            pane.report.jobs.get(index).map(|job| job.job_id.clone())
+        });
+        if let Some(pane) = self.jobs.as_mut() {
+            pane.report = report;
+            let last = pane.report.jobs.len().saturating_sub(1);
+            pane.selection = pane.selection.min(last);
+            pane.open = open_id
+                .as_ref()
+                .and_then(|id| pane.report.jobs.iter().position(|job| &job.job_id == id));
+            if pane.open.is_none() {
+                pane.output = None;
+                pane.scroll = 0;
+            }
+        }
+        // An open output is a tail: a running job keeps writing into its ring, so
+        // the pane re-reads it whenever the roster says the ring holds a
+        // different count. A settled job answers the same size twice and stops
+        // costing a query.
+        let stale = self.jobs.as_ref().and_then(|pane| {
+            let index = pane.open?;
+            let job = pane.report.jobs.get(index)?;
+            // The ring's held bytes alone stop changing once it is full, so the
+            // dropped count is half the fingerprint: a full ring that keeps
+            // writing is still a tail the reader should see move. A read that
+            // failed last tick is retried, and a job the roster dropped is
+            // re-pointed by the block above.
+            let changed = pane.output.as_ref().is_none_or(|output| {
+                job.output_len != output.bytes || job.output_dropped != output.dropped
+            });
+            changed.then(|| (index, job.job_id.clone()))
+        });
+        if let Some((index, id)) = stale {
+            let output = self.job_output(&id);
+            if let Some(pane) = self.jobs.as_mut()
+                && pane.open == Some(index)
+                && pane
+                    .report
+                    .jobs
+                    .get(index)
+                    .is_some_and(|job| job.job_id == id)
+            {
+                pane.output = output;
+            }
+        }
     }
 
     /// The delegated child runs this view answers for.
@@ -6807,13 +7592,16 @@ impl App {
         }
     }
 
-    /// Refresh the dashboard's workspace-wide Jobs preview from the Host.
+    /// Re-read the open conversation's job roster for the tab line's chip.
     ///
-    /// The rail is painted on every frame, so its source is cached and queried
-    /// on the same slow cadence as the agent roster instead of blocking render.
-    fn poll_dashboard_tasks(&mut self) {
-        if let Ok(report) = self.client.tasks() {
-            self.dashboard_tasks = Some(report);
+    /// The chip is the desktop header's count in the one place a terminal has
+    /// for it, and it reads the pane's own query: a chip that disagreed with
+    /// `/jobs` would be the worse surface. A failed read keeps the count that is
+    /// already there, the way the rail keeps its agent rows.
+    fn poll_job_chip(&mut self) {
+        let scope = self.session.as_ref().map(|session| session.session_id);
+        if let Ok(report) = self.client.jobs(scope) {
+            self.job_chip = Some(report);
         }
     }
 
@@ -7454,12 +8242,15 @@ impl App {
         // Store I/O must never run on the event-loop thread: touchpad reports
         // continue arriving while a page is read, and reverse scrolling must
         // remain actionable during that read.
+        //
+        // One page is the Store's own window, not a screen: the reply carries
+        // the whole widened window either way, so asking for sixteen rows at a
+        // time would ship a few hundred rows sixteen times to add them once.
         std::thread::spawn(move || {
-            let _ = tx.send(client.load_older_timeline(session_id, 16));
+            let _ = tx.send(client.load_older_timeline(session_id, 0));
         });
         self.older_load = Some(OlderPageLoad {
             session_id,
-            before_messages,
             old_rows,
             rx,
         });
@@ -7476,16 +8267,35 @@ impl App {
                 if self.current_session() != Some(load.session_id) {
                     return;
                 }
-                let session = match self.session.take() {
+                // What the page added is the rows above the held window: the
+                // reply carries the whole widened window, so its length is the
+                // window's size, not the number of rows the reader just gained.
+                let added = match self.session.as_ref() {
                     Some(held) => {
-                        let mut merged = page;
-                        merged.messages.extend(held.messages);
-                        merged.tool_calls.extend(held.tool_calls);
-                        merged
+                        usize::try_from(held.loaded_from.saturating_sub(page.loaded_from))
+                            .unwrap_or(usize::MAX)
                     }
+                    None => page.messages.len(),
+                };
+                let session = match self.session.as_ref() {
+                    // The page begins where the held window begins, so it is
+                    // the rows above it: one document, not two overlapping
+                    // windows. A page that does not adjoin the held rows (the
+                    // transcript changed while the read ran) is dropped rather
+                    // than stitched to rows it never met.
+                    Some(held) => match prepend_older_page(held, &page) {
+                        Some(merged) => merged,
+                        None => {
+                            self.set_status(
+                                Level::Error,
+                                "the older page no longer adjoins the loaded window; scroll again",
+                            );
+                            return;
+                        }
+                    },
                     None => page,
                 };
-                let added = session.messages.len().saturating_sub(load.before_messages);
+                debug_assert!(added <= session.messages.len());
                 let loaded_from = session.loaded_from;
                 self.session = Some(session);
                 let width = self.page_width.get();
@@ -7652,7 +8462,7 @@ impl App {
                     .lines()
                     .iter()
                     .enumerate()
-                    .map(|(index, line)| format!("{}. {}", index + 1, queue_preview(line)))
+                    .map(|(index, line)| format!("{}. {}", index + 1, line.preview()))
                     .collect::<Vec<_>>()
                     .join(" · ");
                 let mut line = format!(
@@ -7759,9 +8569,18 @@ impl App {
             return;
         }
         if self.live_execution().is_none() {
-            if self.deliver(&text) {
-                self.clear_composer();
-            }
+            self.send_draft(&text);
+            return;
+        }
+        // A steer is a text control: the running turn's request was built when
+        // it started, so there is nowhere for a picture to go. The pictures
+        // stay on the draft, and the status row says why the chord did nothing
+        // rather than sending half a turn.
+        if !self.attachments.is_empty() {
+            self.set_status(
+                Level::Error,
+                "a running turn cannot take pictures; Enter queues them for the next turn, or Backspace on an empty line removes them",
+            );
             return;
         }
         let before = self.pending_steers.len();
@@ -7796,18 +8615,37 @@ impl App {
             );
             return;
         }
-        let Some(text) = self.queue.take(index) else {
+        let Some(line) = self.queue.take(index) else {
             self.set_status(
                 Level::Error,
                 format!("no queued line {}; /queue lists what waits", index + 1),
             );
             return;
         };
-        match self.client.steer(session_id, execution_id, text.clone()) {
+        // A steer is text: the running turn's request was built when it
+        // started, so a picture attached to a waiting line has nowhere to go.
+        // Refusing the row leaves it queued as a whole turn instead of sending
+        // half of it and dropping the pictures on the floor.
+        if !line.pictures.is_empty() {
+            let count = line.pictures.len();
+            self.queue.insert_at(index, line);
+            self.set_status(
+                Level::Info,
+                format!(
+                    "queued line {} carries {count} picture(s); it sends as its own turn when this one ends",
+                    index + 1
+                ),
+            );
+            return;
+        }
+        match self
+            .client
+            .steer(session_id, execution_id, line.text.clone())
+        {
             Ok(_) => {
                 self.pending_steers.push(PendingSteer {
                     session: session_id,
-                    text,
+                    text: line.text,
                 });
                 self.set_status(
                     Level::Info,
@@ -7818,7 +8656,7 @@ impl App {
                 );
             }
             Err(error) => {
-                self.queue.insert_at(index, text);
+                self.queue.insert_at(index, line);
                 self.client_error(error);
             }
         }
@@ -7845,9 +8683,18 @@ impl App {
             return;
         }
         let mut accepted = 0usize;
-        let mut failed: Vec<String> = Vec::new();
+        let mut failed: Vec<QueuedLine> = Vec::new();
         let mut failure = None;
-        for text in lines {
+        let mut held_pictures = 0usize;
+        for line in lines {
+            // A steer has no room for pictures, so a picture turn stays queued
+            // and sends itself once this one ends; only the words can steer.
+            if !line.pictures.is_empty() {
+                held_pictures += 1;
+                failed.push(line);
+                continue;
+            }
+            let QueuedLine { text, .. } = line;
             match self.client.steer(session_id, execution_id, text.clone()) {
                 Ok(_) => {
                     self.pending_steers.push(PendingSteer {
@@ -7858,15 +8705,18 @@ impl App {
                 }
                 Err(error) => {
                     failure = Some(error);
-                    failed.push(text);
+                    failed.push(QueuedLine {
+                        text,
+                        pictures: Vec::new(),
+                    });
                 }
             }
         }
         // Put the refused lines back in their original order. Requeue inserts
         // at the head, so walking backwards restores the order the reader
         // typed them in.
-        for text in failed.into_iter().rev() {
-            self.queue.requeue(text);
+        for line in failed.into_iter().rev() {
+            self.queue.requeue(line);
         }
         match failure {
             Some(error) => {
@@ -7881,6 +8731,12 @@ impl App {
                     );
                 }
             }
+            None if held_pictures > 0 => self.set_status(
+                Level::Info,
+                format!(
+                    "steered {accepted} line(s); {held_pictures} with pictures stays queued as its own turn"
+                ),
+            ),
             None => self.set_status(
                 Level::Info,
                 format!("steered {accepted} line(s) into the running turn"),
@@ -7909,7 +8765,12 @@ impl App {
         {
             self.pending_steers.remove(index);
             if self.current_session() == Some(session_id) {
-                self.queue.requeue(text.to_string());
+                // A steer never carried pictures, so the line it returns is
+                // text-only by construction.
+                self.queue.requeue(QueuedLine {
+                    text: text.to_string(),
+                    pictures: Vec::new(),
+                });
             }
             self.set_status(
                 Level::Info,
@@ -7942,7 +8803,10 @@ impl App {
         self.pending_steers
             .retain(|pending| pending.session != session_id);
         for text in restored.into_iter().rev() {
-            self.queue.requeue(text);
+            self.queue.requeue(QueuedLine {
+                text,
+                pictures: Vec::new(),
+            });
         }
         self.set_status(
             Level::Info,
@@ -8476,7 +9340,15 @@ impl App {
             std::time::Duration::from_secs(10),
         ) {
             Ok(Some(session)) => {
-                self.session = Some(session);
+                // The page carries the newest rows; the window this client
+                // holds stays, the way the ordinary poll stitches it. Replacing
+                // outright would drop the history the reader paged back to
+                // every time a command they just ran was accepted.
+                let merged = match self.session.as_ref() {
+                    Some(held) => merge_tail_page(held, &session),
+                    None => session,
+                };
+                self.session = Some(merged);
                 self.after_session_refresh();
             }
             Ok(None) => {}
@@ -8915,14 +9787,18 @@ impl App {
         if self.queue.session() != Some(session_id) || self.busy() {
             return;
         }
-        let Some(text) = self.queue.pop() else {
+        let Some(line) = self.queue.pop() else {
             return;
         };
+        let QueuedLine { text, pictures } = line;
         self.flushing = true;
         let command_id = CommandId::new();
-        let sent = self
-            .client
-            .send_message_with_id(session_id, text.clone(), command_id);
+        let sent = self.client.send_message_with_id(
+            session_id,
+            text.clone(),
+            pictures.clone(),
+            command_id,
+        );
         self.flushing = false;
         match sent {
             Ok(outcome) => {
@@ -8936,12 +9812,13 @@ impl App {
             }
             Err(error @ ClientError::OutcomeUnknown { .. }) => {
                 // It may have been accepted: keep it for the reconnect replay
-                // instead of queueing a second copy.
-                self.uncertain_send = Some((session_id, text, command_id));
+                // instead of queueing a second copy. The pictures ride along so
+                // a replay is the same turn rather than the words alone.
+                self.uncertain_send = Some((session_id, text, pictures, command_id));
                 self.client_error(error);
             }
             Err(error) => {
-                self.queue.requeue(text);
+                self.queue.requeue(QueuedLine { text, pictures });
                 self.client_error(error);
             }
         }
@@ -9014,7 +9891,15 @@ impl App {
         ) {
             Ok(Some(session)) => {
                 self.settle_pending_send(&session);
-                self.session = Some(session);
+                // A refresh carries the newest rows, not the rows above them.
+                // The window this client holds stays and only the tail is
+                // stitched on, so the rows the reader scrolled back to do not
+                // vanish under the cursor on the next event.
+                let merged = match self.session.as_ref() {
+                    Some(held) => merge_tail_page(held, &session),
+                    None => session,
+                };
+                self.session = Some(merged);
             }
             // Unchanged since the held version: keep the rows on screen.
             Ok(None) => {}
@@ -9036,8 +9921,12 @@ impl App {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             trace_state(format!("worker start id={session_id:?}"));
-            // One Store page, the unit the desktop's transcript pages in.
-            let result = client.session_timeline_page(session_id, 32, None, SESSION_LOAD_TIMEOUT);
+            // The whole stored window in one frame. `count: 0` asks for what
+            // the Store opened - a few hundred rows, not the whole transcript
+            // of a long chat - and the reader pages older rows from the tail
+            // the way the desktop transcript does. A 32-row first frame read
+            // like a broken scroll: fresh open, already at the oldest row.
+            let result = client.session_timeline_page(session_id, 0, None, SESSION_LOAD_TIMEOUT);
             trace_state(format!("worker done id={session_id:?}"));
             let _ = tx.send((session_id, result));
         });
@@ -9264,6 +10153,99 @@ impl App {
     }
 }
 
+/// The newest rows stitched under the window a client holds.
+///
+/// A refresh answers with the newest `count` rows, not with the rows above
+/// them: a terminal that holds a scrolled-back window must keep it and take
+/// only what is new below. The tail is stitched on when it begins at a row
+/// the held window already covers, so the two are one contiguous span. A tail
+/// that begins below the held end leaves a gap, and one that ends above it
+/// means the transcript got shorter; both replace the held window rather than
+/// joining rows that do not adjoin.
+fn merge_tail_page(held: &SessionProjection, incoming: &SessionProjection) -> SessionProjection {
+    let mut merged = incoming.clone();
+    if held.session_id != incoming.session_id {
+        return merged;
+    }
+    let held_start = held.loaded_from;
+    let incoming_start = incoming.loaded_from;
+    let held_end = held_start.saturating_add(held.messages.len() as u64);
+    let incoming_end = incoming_start.saturating_add(incoming.messages.len() as u64);
+    let keep = match incoming_start.checked_sub(held_start) {
+        Some(offset) if incoming_end >= held_end => usize::try_from(offset).unwrap_or(usize::MAX),
+        // A gap above the tail, or a transcript shorter than the held end: the
+        // held rows are not the rows directly above this tail.
+        _ => return merged,
+    };
+    if keep > held.messages.len() {
+        return merged;
+    }
+    if keep < held.messages.len()
+        && incoming.messages.first().map(|message| message.message_id)
+            != Some(held.messages[keep].message_id)
+    {
+        // The row the tail starts at is not the row the held window covers
+        // there: the transcript changed above the tail's start.
+        return merged;
+    }
+    // Calls of the rows the tail replaces go with them; the calls above stay
+    // and keep the global positions they had.
+    let replaced: std::collections::HashSet<_> = held.messages[keep..]
+        .iter()
+        .map(|message| message.message_id)
+        .collect();
+    let kept_calls: Vec<ToolCallView> = held
+        .tool_calls
+        .iter()
+        .filter(|call| {
+            call.message_id
+                .is_none_or(|message| !replaced.contains(&message))
+        })
+        .cloned()
+        .collect();
+    let mut messages = held.messages[..keep].to_vec();
+    messages.extend(incoming.messages.iter().cloned());
+    merged.messages = messages;
+    merged.loaded_from = held_start;
+    // The tail's own offset counts the calls before its first row; the kept
+    // rows' calls are those between the held start and the tail, so they come
+    // out of the count.
+    merged.tool_offset = incoming.tool_offset.saturating_sub(kept_calls.len() as u64);
+    merged.tool_calls = kept_calls
+        .into_iter()
+        .chain(incoming.tool_calls.iter().cloned())
+        .collect();
+    merged
+}
+
+/// One older page stitched above the window a client holds, or `None` when the
+/// page no longer adjoins it.
+///
+/// The page is the rows above the held window, so the two form one document
+/// again: the page's rows and calls come first and the page's own offset is
+/// the merged window's offset, because the merged window begins where the page
+/// begins. A page that ends anywhere but the held start (the transcript moved
+/// while the read ran) is not stitched on.
+fn prepend_older_page(
+    held: &SessionProjection,
+    page: &SessionProjection,
+) -> Option<SessionProjection> {
+    let page_end = page.loaded_from.saturating_add(page.messages.len() as u64);
+    if page.session_id != held.session_id || page_end != held.loaded_from {
+        return None;
+    }
+    let mut merged = held.clone();
+    merged.loaded_from = page.loaded_from;
+    merged.tool_offset = page.tool_offset;
+    let mut messages = page.messages.clone();
+    messages.extend(held.messages.iter().cloned());
+    merged.messages = messages;
+    let mut calls = page.tool_calls.clone();
+    calls.extend(held.tool_calls.iter().cloned());
+    merged.tool_calls = calls;
+    Some(merged)
+}
+
 /// A turn that ended without a reply says so instead of leaving a blank
 /// assistant header the reader has to interpret.
 fn interrupted_note(
@@ -9479,6 +10461,14 @@ enum SlashCommand {
     /// beginning. `^X` is the same gesture, and the chord opencode and every
     /// shell bind for it.
     Editor,
+    /// Attach the picture file at this path to the draft, exactly what the
+    /// window's attach control and its drop target do.
+    ///
+    /// A terminal's paste carries text only, so a path is what a reader can
+    /// hand it most easily - and it is the same path a drag into a terminal
+    /// produces. The ceilings are checked here, before a turn is sent, so a
+    /// refusal is a status row rather than a failed turn.
+    Attach(String),
     /// Create a session; no title names one after the clock.
     New(Option<String>),
     /// Branch the open session: a new chat that opens with its transcript.
@@ -9546,6 +10536,11 @@ enum SlashCommand {
     Federation,
     /// The browser's page: the desktop's Browser tab, as a terminal reads it.
     Browser,
+    /// The background jobs this Host's turns started: the desktop's header
+    /// chip and its popover. No argument reads the open conversation's jobs,
+    /// `all` reads every job the Host holds, and a number opens one job's
+    /// captured output.
+    Jobs(Option<String>),
     /// The delegated child runs this conversation started: the desktop's task
     /// graph children and header list. No argument reads the open session's
     /// lineage, `all` reads every run the Host holds, and a number opens one
@@ -9625,6 +10620,7 @@ impl SlashCommand {
                 | Self::Extensions(_)
                 | Self::Federation
                 | Self::Browser
+                | Self::Jobs(_)
                 | Self::Subagents(_)
                 | Self::Trajectory
                 | Self::Review(_)
@@ -9819,6 +10815,23 @@ impl SlashCommand {
                 None => Some(Self::Browser),
                 _ => Some(Self::Usage("usage: /browser")),
             },
+            // The argument is a row number, `all`, or `kill` plus the row it
+            // stops, and both are judged where the roster is at hand rather than
+            // here: a job that settled while the reader typed still answers with
+            // the count.
+            "/jobs" => match words.next() {
+                None => Some(Self::Jobs(None)),
+                Some(argument) if argument.eq_ignore_ascii_case("kill") => match words.next() {
+                    Some(target) if !target.starts_with('-') => {
+                        Some(Self::Jobs(Some(format!("kill {target}"))))
+                    }
+                    _ => Some(Self::Usage("usage: /jobs kill <number|all>")),
+                },
+                Some(argument) if !argument.starts_with('-') => {
+                    Some(Self::Jobs(Some(argument.to_string())))
+                }
+                _ => Some(Self::Usage("usage: /jobs [number|all|kill <number|all>]")),
+            },
             // The argument is a row number or `all`, and the number is judged
             // where the roster is at hand rather than here: a run that finished
             // while the reader typed still answers with the count.
@@ -9897,6 +10910,14 @@ impl SlashCommand {
             "/editor" => match words.next() {
                 None => Some(Self::Editor),
                 _ => Some(Self::Usage("usage: /editor · ^X")),
+            },
+            // The path is free text, like a title: a file name may carry spaces,
+            // so the rest of the line names the file rather than its first word.
+            "/attach" => match rest {
+                "" => Some(Self::Usage(
+                    "usage: /attach <path> · ^V pastes a copied picture",
+                )),
+                path => Some(Self::Attach(path.to_string())),
             },
             "/rename" => match rest {
                 "" => Some(Self::Rename(None)),
@@ -10107,19 +11128,52 @@ struct DraftQueue {
     /// The session these lines are waiting for; `None` while the queue is empty.
     session: Option<SessionId>,
     /// The lines, oldest first.
-    lines: Vec<String>,
+    lines: Vec<QueuedLine>,
+}
+
+/// One waiting line: the words a reader typed, and the pictures attached to
+/// them.
+///
+/// A queued line is a whole turn, not the text half of one. The pictures travel
+/// with the words they were attached to, so a picture-only turn queues like a
+/// sentence does and reaches the model carrying the attachments the reader
+/// chose rather than whatever happened to be on the prompt when the dock
+/// drained.
+#[derive(Debug, Clone, Default)]
+struct QueuedLine {
+    text: String,
+    pictures: Vec<ImageAttachment>,
+}
+
+impl QueuedLine {
+    /// The row the dock prints for this line. A picture-only turn has no words
+    /// to preview, so the row counts its pictures instead of showing an empty
+    /// label the reader could mistake for a blank line.
+    fn preview(&self) -> String {
+        if !self.text.trim().is_empty() {
+            return queue_preview(&self.text);
+        }
+        match self.pictures.len() {
+            0 => String::new(),
+            1 => "[1 picture]".to_string(),
+            count => format!("[{count} pictures]"),
+        }
+    }
 }
 
 impl DraftQueue {
     /// Queue one line for `session`, or `false` when the queue already belongs
     /// to a different one and the line would be unsendable.
-    fn push(&mut self, session: SessionId, text: &str) -> bool {
+    fn push(&mut self, session: SessionId, text: &str, pictures: &[ImageAttachment]) -> bool {
         match self.session {
             Some(queued) if queued != session => return false,
             Some(_) => {}
             None => self.session = Some(session),
         }
-        self.lines.push(text.to_string());
+        self.lines.push(QueuedLine {
+            text: text.to_string(),
+            pictures: pictures.to_vec(),
+        });
         true
     }
 
@@ -10129,7 +11183,7 @@ impl DraftQueue {
     }
 
     /// The queued lines, oldest first.
-    fn lines(&self) -> &[String] {
+    fn lines(&self) -> &[QueuedLine] {
         &self.lines
     }
 
@@ -10151,12 +11205,12 @@ impl DraftQueue {
 
     /// Take every line, oldest first, keeping the session so a refused steer
     /// can put one back without losing which chat it waits for.
-    fn drain(&mut self) -> Vec<String> {
+    fn drain(&mut self) -> Vec<QueuedLine> {
         std::mem::take(&mut self.lines)
     }
 
     /// Take one line by its queue index, keeping the session for a requeue.
-    fn take(&mut self, index: usize) -> Option<String> {
+    fn take(&mut self, index: usize) -> Option<QueuedLine> {
         if index >= self.lines.len() {
             return None;
         }
@@ -10164,14 +11218,14 @@ impl DraftQueue {
     }
 
     /// Put a refused line back at the position the reader aimed at.
-    fn insert_at(&mut self, index: usize, text: String) {
+    fn insert_at(&mut self, index: usize, line: QueuedLine) {
         let at = index.min(self.lines.len());
-        self.lines.insert(at, text);
+        self.lines.insert(at, line);
     }
 
     /// Take the oldest line. An emptied queue forgets its session, so the next
     /// push may belong to whichever session the reader opens.
-    fn pop(&mut self) -> Option<String> {
+    fn pop(&mut self) -> Option<QueuedLine> {
         if self.lines.is_empty() {
             return None;
         }
@@ -10183,9 +11237,9 @@ impl DraftQueue {
     }
 
     /// Put a line back at the head after a send the Host refused, so a failed
-    /// dispatch never loses the reader's text.
-    fn requeue(&mut self, text: String) {
-        self.lines.insert(0, text);
+    /// dispatch never loses the reader's text or the pictures that went with it.
+    fn requeue(&mut self, line: QueuedLine) {
+        self.lines.insert(0, line);
     }
 }
 
@@ -10802,13 +11856,13 @@ fn queue_block(
 /// The button is right-aligned so the prompt text never moves it: a reader
 /// aiming at the same column in every row finds the same target. A frame too
 /// narrow for both drops the button rather than truncating the prompt into it.
-fn queue_row(index: usize, line: &str, width: usize) -> (String, Option<(usize, usize)>) {
+fn queue_row(index: usize, line: &QueuedLine, width: usize) -> (String, Option<(usize, usize)>) {
     // The leading cell is hit area, not label: the row says what it is, so the
     // button only has to be findable and clickable - one printed glyph, two
     // cells to aim at, ending flush with the row.
     const BUTTON: &str = " ↑";
     let button = cells(BUTTON);
-    let label = format!("  {}. {}", index + 1, queue_preview(line));
+    let label = format!("  {}. {}", index + 1, line.preview());
     let room = width.saturating_sub(button + 1);
     if room < 8 {
         return (truncate(&label, width), None);
@@ -14292,6 +15346,326 @@ fn subagent_detail(
             "no answer yet; a run that is still working reports one when it finishes",
             width,
         )),
+    }
+    lines
+}
+
+/// One job's captured output size, in the units a roster prints.
+fn job_bytes(bytes: usize) -> String {
+    const KB: f64 = 1024.0;
+    let value = bytes as f64;
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    if value < KB * KB {
+        return format!("{:.1} KB", value / KB);
+    }
+    format!("{:.1} MB", value / (KB * KB))
+}
+
+/// The lifecycle word the row draws, with the exit code a settled job carries.
+fn job_state(job: &JobRowView) -> String {
+    match (job.status.trim(), job.exit_code) {
+        ("", _) => String::from("unknown"),
+        (status, Some(code)) if status != "running" => format!("{status} ({code})"),
+        (status, _) => status.to_string(),
+    }
+}
+
+/// One job's name for a title and a status line: its tool and the head of the
+/// command it runs.
+fn job_label(job: &JobRowView) -> String {
+    let command = job.command.trim();
+    let command = if command.is_empty() {
+        "no command"
+    } else {
+        command
+    };
+    let first = command.lines().next().unwrap_or(command);
+    format!("{} · {}", job.tool.trim(), first)
+}
+
+/// The roster counted by lifecycle: what is still running, and how it settled.
+fn jobs_counts(report: &JobReport) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let running = report
+        .jobs
+        .iter()
+        .filter(|job| job.status == "running")
+        .count();
+    if running > 0 {
+        parts.push(format!("{running} running"));
+    }
+    for status in ["succeeded", "failed", "killed"] {
+        let count = report
+            .jobs
+            .iter()
+            .filter(|job| job.status == status)
+            .count();
+        if count > 0 {
+            parts.push(format!("{count} {status}"));
+        }
+    }
+    if parts.is_empty() {
+        return String::from("none running");
+    }
+    parts.join(" · ")
+}
+
+/// One job's row: identity, state, how long it ran and how much it wrote.
+fn job_row(index: usize, job: &JobRowView, selected: bool, width: usize) -> String {
+    let marker = if selected { "› " } else { "  " };
+    let mut row = format!(
+        "{marker}{}. {} · {} · {} · pid {} · {}",
+        index + 1,
+        job_label(job),
+        job_state(job),
+        trajectory_duration(job.duration_ms),
+        job.pid
+            .map_or_else(|| String::from("-"), |pid| pid.to_string()),
+        job_bytes(job.output_len)
+    );
+    if job.output_dropped > 0 {
+        row.push_str(&format!(
+            " (+{} dropped)",
+            job_bytes(job.output_dropped as usize)
+        ));
+    }
+    truncate(&row, width)
+}
+
+/// The job roster's body: a table of processes, or one job's output.
+fn jobs_body(pane: &JobsPane, width: usize) -> Vec<String> {
+    if let (Some(index), Some(output)) = (pane.open, pane.output.as_ref())
+        && let Some(job) = pane.report.jobs.get(index)
+    {
+        return job_detail(job, output, width);
+    }
+    let report = &pane.report;
+    // A build whose executor carries no job registry is not a Host with
+    // nothing running: the pane says which of the two it is looking at, so a
+    // reader does not wait for a command this build never started.
+    if report.state.trim() != "ready" {
+        return wrap(
+            "  ",
+            &format!(
+                "this Host's executor carries no background-job registry ({}), so no turn it ran could start one",
+                report.state.trim()
+            ),
+            width,
+        );
+    }
+    if report.jobs.is_empty() {
+        return wrap(
+            "  ",
+            "no background job yet; a bash call that runs in the background lists its process here, with the command it runs and the output it wrote",
+            width,
+        );
+    }
+    let mut lines = Vec::with_capacity(report.jobs.len() + 2);
+    lines.push(truncate(
+        &format!(
+            "JOBS · {} · {}{}",
+            report.jobs.len(),
+            jobs_counts(report),
+            jobs_bounds(report)
+        ),
+        width,
+    ));
+    lines.push(String::new());
+    for (index, job) in report.jobs.iter().enumerate() {
+        lines.push(job_row(index, job, index == pane.selection, width));
+    }
+    lines
+}
+
+/// The job pane's title row: what the roster holds and how to walk it.
+fn jobs_title(pane: &JobsPane) -> String {
+    let report = &pane.report;
+    if pane.open.is_some()
+        && let Some(job) = pane.open.and_then(|index| report.jobs.get(index))
+    {
+        return format!(
+            "jobs · {} · {} · Up/Down scrolls · Esc closes",
+            job_label(job),
+            job_state(job)
+        );
+    }
+    if report.state.trim() != "ready" {
+        return format!("jobs · {} · Esc closes", report.state.trim());
+    }
+    format!(
+        "jobs · {} job(s) · {} · Up/Down walks · Enter opens · /jobs kill N stops · Esc closes",
+        report.jobs.len(),
+        jobs_counts(report)
+    )
+}
+
+/// The job pane: its title, then the body windowed to `rows`.
+fn jobs_pane(pane: &JobsPane, width: usize, rows: usize) -> Vec<String> {
+    let rows = rows.max(1);
+    let body_rows = rows.saturating_sub(1);
+    let body = jobs_body(pane, width);
+    let total = body.len();
+    set_pane_len(total);
+    let start = pane.scroll.min(total.saturating_sub(body_rows));
+    let end = (start + body_rows).min(total);
+    let mut lines = Vec::with_capacity(rows);
+    lines.push(truncate(&jobs_title(pane), width));
+    lines.extend(body[start..end].iter().cloned());
+    lines.resize(rows, String::new());
+    lines
+}
+
+/// The rows a live answer paints: its newest `keep` wrapped rows.
+///
+/// A stream that grows past the screen is the case a terminal has to survive
+/// without either dropping the answer or re-wrapping megabytes on every frame,
+/// so only the newest rows are built - from a bounded tail of the text, not the
+/// whole of it. The newest row is the one a reader watching the answer reads.
+fn stream_rows(text: &str, width: usize, keep: usize) -> Vec<String> {
+    let keep = keep.max(1);
+    // A row holds no more than `width` cells and a cell no more than two
+    // characters, so `keep * width * 2` bytes of the tail are enough to fill
+    // `keep` rows once wrapped, with slack for the row prefixes.
+    let budget = keep.saturating_mul(width.max(1)).saturating_mul(2);
+    let mut painted = message_rows("  ", bounded_tail(text, budget), width);
+    if painted.len() > keep {
+        painted.drain(..painted.len() - keep);
+    }
+    painted
+}
+
+/// The last `budget` bytes of `text`, cut on a character boundary.
+fn bounded_tail(text: &str, budget: usize) -> &str {
+    let Some(mut start) = text.len().checked_sub(budget) else {
+        return text;
+    };
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+/// The tab line's background-jobs chip, or `None` when the roster counts
+/// nothing worth a chip.
+///
+/// It mirrors the desktop header: running jobs first, because that is what a
+/// reader can still stop, and the settled roster after them - a job that
+/// finished while they were reading elsewhere is a fact the pane explains, and
+/// the chip is a pointer to it. A Host whose executor carries no registry
+/// states nothing, since a chip reading zero would claim a count it never had.
+fn jobs_chip(report: Option<&JobReport>) -> Option<String> {
+    let report = report.filter(|report| report.state.trim() == "ready")?;
+    let running = report
+        .jobs
+        .iter()
+        .filter(|job| job.status == "running")
+        .count();
+    if running > 0 {
+        return Some(format!("● {running} running"));
+    }
+    (!report.jobs.is_empty()).then(|| format!("● {} settled", report.jobs.len()))
+}
+
+/// The `/jobs` status line: what the roster holds and how to leave it.
+fn jobs_summary(report: &JobReport, all: bool) -> String {
+    let scope = if all {
+        "this Host"
+    } else {
+        "this conversation"
+    };
+    if report.state.trim() != "ready" {
+        return format!(
+            "jobs · {} · this build carries no background-job registry",
+            report.state.trim()
+        );
+    }
+    format!(
+        "jobs · {} job(s) in {scope} · {} · Enter opens · Esc closes",
+        report.jobs.len(),
+        jobs_counts(report)
+    )
+}
+
+/// The registry bounds a roster header states, so a reader knows the list is
+/// windowed rather than complete.
+fn jobs_bounds(report: &JobReport) -> String {
+    if report.cap == 0 {
+        return String::new();
+    }
+    format!(
+        " · last {} kept · {} each",
+        report.cap,
+        job_bytes(report.output_cap)
+    )
+}
+
+/// One job as a document: what it runs, when, and the tail it wrote.
+///
+/// A terminal has no popover to hover, so the job a reader picked is drawn as
+/// its header facts and its captured output, the way the detail pane draws a
+/// tool call.
+fn job_detail(job: &JobRowView, output: &JobOutputView, width: usize) -> Vec<String> {
+    let mut lines = vec![
+        truncate(
+            &format!(
+                "JOB · {} · {} · {} · pid {}",
+                job.job_id,
+                job_state(job),
+                trajectory_duration(job.duration_ms),
+                job.pid
+                    .map_or_else(|| String::from("-"), |pid| pid.to_string())
+            ),
+            width,
+        ),
+        truncate(&format!("  command  {}", job.command.trim()), width),
+    ];
+    if let Some(started) = job.started_at {
+        let mut line = format!("  started  {}", started.format("%Y-%m-%d %H:%M:%S UTC"));
+        if let Some(finished) = job.finished_at {
+            line.push_str(&format!(" · finished {}", finished.format("%H:%M:%S UTC")));
+        }
+        lines.push(truncate(&line, width));
+    }
+    lines.push(truncate(
+        &format!("  output   {} held", job_bytes(output.bytes)),
+        width,
+    ));
+    lines.push(String::new());
+    if output.state.trim() != "ready" {
+        // Two absences, two sentences: a roster that dropped the job and a
+        // build that never had a registry are different answers, and the
+        // second one is not something the reader can fix by looking again.
+        let why = if output.state.trim() == "unsupported" {
+            "this Host's executor carries no background-job registry, so it holds no output at all"
+                .to_string()
+        } else {
+            format!(
+                "no job carries the id `{}` any more: the roster dropped it, and the bytes it kept went with it",
+                output.job_id
+            )
+        };
+        lines.extend(wrap("  ", &why, width));
+        return lines;
+    }
+    if output.dropped > 0 {
+        lines.extend(wrap(
+            "  ",
+            &format!(
+                "the bound dropped {} of earlier output; this is the tail it kept",
+                job_bytes(output.dropped as usize)
+            ),
+            width,
+        ));
+        lines.push(String::new());
+    }
+    if output.text.trim().is_empty() {
+        lines.extend(wrap("  ", "this job has written nothing yet", width));
+        return lines;
+    }
+    for line in output.text.lines() {
+        lines.push(truncate(&format!("  {line}"), width));
     }
     lines
 }
@@ -17871,6 +19245,115 @@ fn thinking_rows(
     rows
 }
 
+/// The localised name of one injected block kind.
+///
+/// The producer's own label (`AGENTS.md`, `runtime-context`) wins when the row
+/// carries one; a row written before sources existed falls back to this.
+fn injection_kind_label(kind: &str) -> String {
+    let key = match kind {
+        "persona" => "inject.persona",
+        "instructions" => "inject.instructions",
+        "extension" => "inject.extension",
+        _ => "inject.context",
+    };
+    crate::i18n::tr(crate::i18n::Lang::En, key)
+}
+
+/// The text of the last persona block stored at or before `index`.
+///
+/// The stored session writes the full persona once and then an EMPTY persona
+/// block on every later turn, so the transcript resolves the dedup reference
+/// back to the text the model was actually given. A window that pages older
+/// rows in has the same rows, so the walk sees the same regression.
+fn persona_injection(session: &SessionProjection, index: usize) -> String {
+    for message in session
+        .messages
+        .iter()
+        .take(index.min(session.messages.len()))
+        .rev()
+    {
+        for injection in message.injections.iter().rev() {
+            if injection.kind == "persona" && !injection.content.is_empty() {
+                return injection.content.clone();
+            }
+        }
+    }
+    String::new()
+}
+
+/// The rows one injected context block paints: a collapsed disclosure naming
+/// the producer, and the text the request carried once the reader opens it.
+///
+/// The window draws the same event as a disclosure over a bounded code block;
+/// the terminal has no code block chrome to weigh a block that is often a
+/// whole persona, so the body is indented and cut to a readable page of rows
+/// with the rest counted.
+fn injection_rows(
+    injection: &ContextInjectionView,
+    content: &str,
+    expanded: bool,
+    width: usize,
+    skin: Skin,
+) -> Vec<(String, Vec<Span<'static>>)> {
+    let title = crate::i18n::tr(crate::i18n::Lang::En, "inject.title");
+    let producer = if injection.source.is_empty() {
+        injection_kind_label(&injection.kind)
+    } else {
+        injection.source.clone()
+    };
+    let marker = if expanded { "▾" } else { "▸" };
+    let summary = content
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let prefix_width = 1 + cells(&title) + 3 + cells(&producer) + 3;
+    let summary = if expanded {
+        String::new()
+    } else {
+        truncate(summary, width.saturating_sub(prefix_width))
+    };
+    let text = if summary.is_empty() {
+        format!("{marker}{title} · {producer}")
+    } else {
+        format!("{marker}{title} · {producer} · {summary}")
+    };
+    let mut spans = vec![
+        Span::styled(marker.to_string(), skin.style(Tone::Accent)),
+        Span::styled(title.clone(), skin.style(Tone::Muted)),
+        Span::styled(" · ".to_string(), skin.style(Tone::Muted)),
+        Span::styled(producer, skin.style(Tone::Muted)),
+    ];
+    if !summary.is_empty() {
+        spans.push(Span::styled(" · ".to_string(), skin.style(Tone::Muted)));
+        spans.push(Span::styled(summary, skin.style(Tone::Muted)));
+    }
+    let mut rows = vec![(text, spans)];
+    if expanded {
+        // A persona is thousands of characters; a page of rows is what a
+        // reader can use, and the rest stays counted rather than scrolled.
+        const CAP: usize = 24;
+        let lines: Vec<&str> = content.lines().collect();
+        let (head, rest) = lines.split_at(lines.len().min(CAP));
+        for line in head {
+            for piece in wrap("  ", line.trim_end(), width) {
+                rows.push((
+                    piece.clone(),
+                    vec![Span::styled(piece, skin.style(Tone::Muted))],
+                ));
+            }
+        }
+        if !rest.is_empty() {
+            let note = format!("  … {} more line(s)", rest.len());
+            rows.push((
+                note.clone(),
+                vec![Span::styled(note, skin.style(Tone::Muted))],
+            ));
+        }
+    }
+    rows
+}
+
 /// A checkpoint, drawn as a rule with the condensed history under it.
 fn checkpoint_rows(text: &str, width: usize) -> Vec<String> {
     let label = " checkpoint ";
@@ -18194,8 +19677,8 @@ fn block(rows: &mut Vec<String>, first: &str, indent: &str, glyph: &str, text: &
 mod tests {
     use super::*;
     use crate::runtime::contract::{
-        ApprovalTarget, ReviewDecisionView, ReviewDiffLineView, ReviewFindingView, ReviewNodeView,
-        ReviewVerificationView, TaskSectionView,
+        ApprovalTarget, ContextInjectionView, ReviewDecisionView, ReviewDiffLineView,
+        ReviewFindingView, ReviewNodeView, ReviewVerificationView, TaskSectionView,
     };
 
     #[test]
@@ -18208,6 +19691,135 @@ mod tests {
         assert_eq!(first(0), "row 250", "the tail is the last window");
         assert_eq!(first(247), "row 003", "one notch down moves at once");
         assert_eq!(first(250), "row 000", "the head is the first window");
+    }
+
+    /// One window of a stored transcript: `rows` messages from `loaded_from`,
+    /// one call on each row named in `calls_at`, and the calls above the
+    /// window counted by `tool_offset`.
+    fn window(
+        session_id: SessionId,
+        loaded_from: u64,
+        rows: usize,
+        calls_at: &[usize],
+        tool_offset: u64,
+    ) -> SessionProjection {
+        let mut view = projection(Vec::new());
+        view.session_id = session_id;
+        view.loaded_from = loaded_from;
+        view.tool_offset = tool_offset;
+        for offset in 0..rows {
+            let row = loaded_from as usize + offset;
+            let message_id =
+                crate::runtime::ids::MessageId::derived(&format!("{session_id}:{row}"));
+            view.messages.push(MessageView {
+                message_id,
+                role: MessageRole::User,
+                text: format!("row {row}"),
+                reasoning: String::new(),
+                at: Utc::now(),
+                execution_id: None,
+                compaction: false,
+                usage: None,
+                injections: Vec::new(),
+                images: Vec::new(),
+            });
+            if calls_at.contains(&row) {
+                view.tool_calls.push(ToolCallView {
+                    execution_id: None,
+                    message_id: Some(message_id),
+                    step: 0,
+                    tool: "bash".to_string(),
+                    summary: "bash ran".to_string(),
+                    args: "{}".to_string(),
+                    status: ToolCallStatus::Completed,
+                    output: None,
+                    duration_ms: Some(1),
+                    started_at: Utc::now(),
+                    finished_at: None,
+                });
+            }
+        }
+        view
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_window_and_stitches_the_tail() {
+        let session_id = SessionId::new();
+        // The window the reader holds: rows 8..12 of the stored document, with
+        // calls on rows 8 and 10 and nothing above the window.
+        let held = window(session_id, 8, 4, &[8, 10], 0);
+        // What a refresh answers: the newest four rows, 10..14. Row 8's call
+        // is above the tail, so the tail's offset counts one call.
+        let incoming = window(session_id, 10, 4, &[10, 13], 1);
+        let merged = merge_tail_page(&held, &incoming);
+        assert_eq!(
+            merged.loaded_from, 8,
+            "the window still begins where it did"
+        );
+        assert_eq!(merged.messages.len(), 6, "rows 8..14, one contiguous span");
+        assert_eq!(
+            merged.messages[2].message_id, held.messages[2].message_id,
+            "the row where the tail starts is the row the window covers there"
+        );
+        assert_eq!(merged.messages[5].text, "row 13", "the new rows are on");
+        // Row 10's call arrives in the tail's copy; row 8's call stays, and the
+        // merged offset is the tail's count less the calls the kept rows hold.
+        assert_eq!(merged.tool_calls.len(), 3);
+        assert_eq!(
+            merged.tool_calls[0].message_id,
+            Some(held.messages[0].message_id),
+            "the held call comes first, where the document puts it"
+        );
+        assert_eq!(
+            merged.tool_offset, 0,
+            "the window begins at the document's first row"
+        );
+    }
+
+    #[test]
+    fn a_refresh_that_leaves_a_gap_replaces_the_window() {
+        let session_id = SessionId::new();
+        let held = window(session_id, 8, 4, &[], 0);
+        // A tail far below the held end cannot be stitched: the rows between
+        // were never read, and joining them would invent a transcript.
+        let incoming = window(session_id, 20, 4, &[], 0);
+        let merged = merge_tail_page(&held, &incoming);
+        assert_eq!(merged.loaded_from, 20);
+        assert_eq!(merged.messages.len(), 4);
+        assert_eq!(merged.messages[0].text, "row 20");
+
+        // A transcript that got shorter (a compaction) is replaced too: the
+        // held rows are not the rows above the tail any more.
+        let shorter = window(session_id, 0, 8, &[], 0);
+        let merged = merge_tail_page(&held, &shorter);
+        assert_eq!(merged.loaded_from, 0);
+        assert_eq!(merged.messages.len(), 8);
+    }
+
+    #[test]
+    fn an_older_page_is_stitched_above_the_window() {
+        let session_id = SessionId::new();
+        let held = window(session_id, 8, 4, &[8, 10], 0);
+        let page = window(session_id, 4, 4, &[4, 6], 0);
+        let merged = prepend_older_page(&held, &page).expect("the page adjoins the window");
+        assert_eq!(merged.loaded_from, 4);
+        assert_eq!(merged.messages.len(), 8, "rows 4..12, one document");
+        assert_eq!(merged.messages[0].text, "row 4");
+        assert_eq!(merged.messages[7].text, "row 11");
+        assert_eq!(
+            merged.tool_offset, 0,
+            "the page's own offset is the window's"
+        );
+        assert_eq!(merged.tool_calls.len(), 4);
+        assert_eq!(
+            merged.tool_calls[0].message_id,
+            Some(page.messages[0].message_id),
+            "the page's calls come first, in document order"
+        );
+
+        // A page that ends anywhere but the held start is not stitched.
+        let gap = window(session_id, 1, 4, &[], 0);
+        assert!(prepend_older_page(&held, &gap).is_none());
     }
 
     #[test]
@@ -18502,6 +20114,123 @@ mod tests {
     }
 
     #[test]
+    fn the_jobs_chip_counts_what_the_desktop_header_counts() {
+        let report = JobReport {
+            state: "ready".to_string(),
+            jobs: vec![
+                sample_job("running", None),
+                sample_job("succeeded", Some(0)),
+            ],
+            running: 1,
+            cap: 32,
+            output_cap: 65536,
+        };
+        assert_eq!(
+            jobs_chip(Some(&report)).as_deref(),
+            Some("● 1 running"),
+            "a running job is what the reader can still stop, so it leads"
+        );
+        let settled = JobReport {
+            state: "ready".to_string(),
+            jobs: vec![
+                sample_job("succeeded", Some(0)),
+                sample_job("failed", Some(1)),
+            ],
+            running: 0,
+            cap: 32,
+            output_cap: 65536,
+        };
+        assert_eq!(jobs_chip(Some(&settled)).as_deref(), Some("● 2 settled"));
+        // Nothing to count is no chip, and a Host with no registry is not a
+        // Host with an empty roster: the chip never claims a count it cannot
+        // back.
+        let empty = JobReport {
+            state: "ready".to_string(),
+            ..JobReport::default()
+        };
+        assert_eq!(jobs_chip(Some(&empty)), None);
+        let unsupported = JobReport {
+            state: "unsupported".to_string(),
+            ..JobReport::default()
+        };
+        assert_eq!(jobs_chip(Some(&unsupported)), None);
+        assert_eq!(jobs_chip(None), None);
+    }
+
+    #[test]
+    fn a_stream_longer_than_the_screen_keeps_its_newest_rows() {
+        // A long answer streams word by word and the frame paints its tail: the
+        // newest lines stay on screen instead of vanishing until the commit, and
+        // the wrap is bounded by the rows the frame can show.
+        let mut text = String::new();
+        for line in 0..4000 {
+            text.push_str(&format!("line {line} of a long answer\n"));
+        }
+        text.push_str("newest line");
+        let rows = stream_rows(&text, 40, 6);
+        assert!(!rows.is_empty(), "a stream with text paints something");
+        assert!(
+            rows.len() <= 6,
+            "the block never paints more rows than it was given room for: {}",
+            rows.len()
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("newest line")),
+            "the newest text is the row the reader is watching: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("line 0 ")),
+            "the oldest rows cost the frame nothing: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_bounded_tail_cuts_on_a_character_boundary() {
+        assert_eq!(bounded_tail("abc", 10), "abc");
+        assert_eq!(bounded_tail("abcdef", 3), "def");
+        let text = "日本語テキスト";
+        let tail = bounded_tail(text, 7);
+        assert!(text.ends_with(tail), "{tail:?} is the end of {text:?}");
+        assert!(!tail.is_empty(), "a cut never passes the whole string");
+    }
+
+    #[test]
+    fn jobs_parses_a_row_a_kill_and_a_wide_kill() {
+        assert_eq!(SlashCommand::parse("/jobs"), Some(SlashCommand::Jobs(None)));
+        assert_eq!(
+            SlashCommand::parse("/jobs all"),
+            Some(SlashCommand::Jobs(Some("all".to_string())))
+        );
+        assert_eq!(
+            SlashCommand::parse("/jobs 2"),
+            Some(SlashCommand::Jobs(Some("2".to_string())))
+        );
+        assert_eq!(
+            SlashCommand::parse("/jobs kill 2"),
+            Some(SlashCommand::Jobs(Some("kill 2".to_string()))),
+            "the row a kill names travels with the command"
+        );
+        assert_eq!(
+            SlashCommand::parse("/jobs kill all"),
+            Some(SlashCommand::Jobs(Some("kill all".to_string())))
+        );
+        // A kill with no target is a usage line here: only the roster knows
+        // which rows exist, and stopping nothing silently is not an answer.
+        assert!(matches!(
+            SlashCommand::parse("/jobs kill"),
+            Some(SlashCommand::Usage(_))
+        ));
+        assert!(matches!(
+            SlashCommand::parse("/jobs kill -1"),
+            Some(SlashCommand::Usage(_))
+        ));
+        assert!(matches!(
+            SlashCommand::parse("/jobs -5"),
+            Some(SlashCommand::Usage(_))
+        ));
+    }
+
+    #[test]
     fn truncation_keeps_the_cells_it_promised() {
         assert_eq!(cells("日本語"), 6);
         assert_eq!(truncate("日本語テキスト", 8), "日本語…");
@@ -18526,6 +20255,17 @@ mod tests {
             Some(SlashCommand::Rename(Some("Release the hounds".to_string()))),
             "a title keeps the spaces between its words"
         );
+        // A picture path is free text too: a screenshot's file name may carry
+        // spaces, and the rest of the line is that whole name.
+        assert_eq!(
+            SlashCommand::parse("/attach ~/Pictures/a shot.png"),
+            Some(SlashCommand::Attach("~/Pictures/a shot.png".to_string())),
+            "the path keeps its spaces"
+        );
+        assert!(matches!(
+            SlashCommand::parse("/attach"),
+            Some(SlashCommand::Usage(_))
+        ));
         // The bare command ENTERS plan mode, the desktop's own rule; `off`
         // leaves it; anything else is the task the plan is for.
         assert_eq!(SlashCommand::parse("/plan"), Some(SlashCommand::Plan(true)));
@@ -19498,11 +21238,11 @@ mod tests {
         let mut queue = DraftQueue::default();
         assert!(queue.is_empty());
         assert_eq!(queue.session(), None);
-        assert!(queue.push(one, "first"));
-        assert!(queue.push(one, "  second\n\nline "));
+        assert!(queue.push(one, "first", &[]));
+        assert!(queue.push(one, "  second\n\nline ", &[]));
         // A line for another session could never be sent from this client, so
         // the queue refuses it instead of mixing two inboxes.
-        assert!(!queue.push(two, "elsewhere"));
+        assert!(!queue.push(two, "elsewhere", &[]));
         assert_eq!(queue.session(), Some(one));
         assert_eq!(queue.len(), 2);
 
@@ -19530,17 +21270,23 @@ mod tests {
         // Pop takes the oldest line; sending its refused dispatch puts it back
         // at the head, so nothing typed is lost.
         let head = queue.pop().expect("a waiting line");
-        assert_eq!(head, "first");
+        assert_eq!(head.text, "first");
         queue.requeue(head.clone());
-        assert_eq!(queue.lines()[0], "first");
-        assert_eq!(queue.pop(), Some("first".to_string()));
-        assert_eq!(queue.pop(), Some("  second\n\nline ".to_string()));
+        assert_eq!(queue.lines()[0].text, "first");
+        assert_eq!(queue.pop().map(|line| line.text), Some("first".to_string()));
+        assert_eq!(
+            queue.pop().map(|line| line.text),
+            Some("  second\n\nline ".to_string())
+        );
         assert_eq!(
             queue.session(),
             None,
             "an emptied queue forgets its session"
         );
-        assert!(queue.push(two, "new session"), "and may belong to another");
+        assert!(
+            queue.push(two, "new session", &[]),
+            "and may belong to another"
+        );
 
         // One waiting line draws no count header, the desktop's own rule.
         let (lines, slots) = queue_block(&queue, &[], None, 60);
@@ -19585,7 +21331,7 @@ mod tests {
         // waiting line plus the five pushed above is three rows and three
         // folded away.
         for index in 0..MAX_QUEUE_ROWS + 2 {
-            assert!(queue.push(two, &format!("line {index}")));
+            assert!(queue.push(two, &format!("line {index}"), &[]));
         }
         let (lines, _) = queue_block(&queue, &[], None, 60);
         assert_eq!(lines.len(), MAX_QUEUE_ROWS + 2, "header, rows, one count");
@@ -19608,6 +21354,45 @@ mod tests {
         let preview = queue_preview(&long);
         assert_eq!(preview.chars().count(), QUEUE_PREVIEW_CHARS + 1);
         assert!(preview.ends_with('…'), "the cut is marked: {preview}");
+    }
+
+    /// A queued line is a whole turn: the pictures attached to it travel with
+    /// the words, and a picture-only draft queues like a sentence does instead
+    /// of waiting as a blank row.
+    #[test]
+    fn the_queue_keeps_the_pictures_a_line_was_sent_with() {
+        let session = SessionId::new();
+        let mut queue = DraftQueue::default();
+        let picture = ImageAttachment {
+            name: "shot.png".to_string(),
+            mime: "image/png".to_string(),
+            base64: "AAAA".to_string(),
+        };
+        assert!(
+            queue.push(session, "", std::slice::from_ref(&picture)),
+            "a picture alone is a turn"
+        );
+        assert!(
+            queue.push(session, "look at this", std::slice::from_ref(&picture)),
+            "and words carry the same picture"
+        );
+
+        // The dock names the pictures a picture-only row carries: a blank
+        // label would read as an empty line waiting to go.
+        let (rows, _) = queue_block(&queue, &[], None, 60);
+        assert!(rows[1].starts_with("  1. [1 picture]"), "{:?}", rows[1]);
+        assert!(rows[2].starts_with("  2. look at this"), "{:?}", rows[2]);
+
+        let line = queue.pop().expect("a waiting picture");
+        assert!(line.text.is_empty(), "the picture was the turn");
+        assert_eq!(line.pictures, vec![picture.clone()]);
+        let words = queue.pop().expect("the words that followed");
+        assert_eq!(words.text, "look at this");
+        assert_eq!(
+            words.pictures,
+            vec![picture],
+            "the words keep the picture they were queued with"
+        );
     }
 
     /// A quick second Enter must queue, not race the Host's first turn.
@@ -20754,6 +22539,235 @@ mod tests {
         );
     }
 
+    /// A job row carries the four facts a reader acts on: what runs, where it
+    /// stands, how long it took and how much it wrote. The row is the whole
+    /// contract of the roster at a glance, so each fact is checked here rather
+    /// than only where it is painted.
+    fn sample_job(status: &str, exit_code: Option<i32>) -> crate::runtime::contract::JobRowView {
+        crate::runtime::contract::JobRowView {
+            job_id: "job-1".to_string(),
+            tool: "bash".to_string(),
+            command: "cargo test --workspace".to_string(),
+            status: status.to_string(),
+            exit_code,
+            duration_ms: 12_000,
+            started_at: None,
+            finished_at: None,
+            pid: Some(4242),
+            output_len: 2048,
+            output_dropped: 0,
+        }
+    }
+
+    #[test]
+    fn a_job_row_reads_as_the_process_it_names() {
+        let row = job_row(0, &sample_job("running", None), true, 200);
+        assert!(
+            row.starts_with("› 1. bash · cargo test --workspace"),
+            "{row}"
+        );
+        assert!(row.contains("running"), "{row}");
+        assert!(row.contains("12.0s"), "{row}");
+        assert!(row.contains("pid 4242"), "{row}");
+        assert!(row.contains("2.0 KB"), "{row}");
+        // A settled job names its exit code beside the word, so a reader does
+        // not have to open the row to learn whether the command failed.
+        let settled = job_row(1, &sample_job("failed", Some(101)), false, 200);
+        assert!(settled.starts_with("  2. "), "{settled}");
+        assert!(settled.contains("failed (101)"), "{settled}");
+        // The row is cut to the frame, never wrapped: the roster is one row per
+        // process, and a wrapped row would hide the row beneath it.
+        assert!(cells(&job_row(0, &sample_job("running", None), false, 30)) <= 30);
+    }
+
+    #[test]
+    fn the_job_pane_says_which_absence_it_is_looking_at() {
+        // A build with no registry and a Host with nothing running are two
+        // different answers; a pane that painted both the same would send the
+        // reader looking for a tool that was never loaded.
+        let unsupported = JobsPane {
+            report: JobReport {
+                state: "unsupported".to_string(),
+                ..JobReport::default()
+            },
+            selection: 0,
+            open: None,
+            output: None,
+            scroll: 0,
+            ticks: 0,
+            scope: None,
+        };
+        let lines = jobs_pane(&unsupported, 100, 6);
+        assert_eq!(lines.len(), 6);
+        assert!(lines[0].starts_with("jobs · unsupported"), "{}", lines[0]);
+        assert!(
+            lines
+                .iter()
+                .any(|row| row.contains("no background-job registry")),
+            "the absence names its cause: {lines:?}"
+        );
+
+        let empty = JobsPane {
+            report: JobReport {
+                state: "ready".to_string(),
+                ..JobReport::default()
+            },
+            selection: 0,
+            open: None,
+            output: None,
+            scroll: 0,
+            ticks: 0,
+            scope: None,
+        };
+        let lines = jobs_pane(&empty, 100, 6);
+        assert!(lines[0].starts_with("jobs · 0 job(s)"), "{}", lines[0]);
+        assert!(
+            lines
+                .iter()
+                .any(|row| row.contains("no background job yet")),
+            "an empty roster names the command that fills it: {lines:?}"
+        );
+        // `k` stays a composer key, so the title names the command that stops a
+        // job instead of a letter that would be stolen while the reader writes.
+        assert!(
+            lines[0].contains("/jobs kill"),
+            "the title names the command that stops a job: {}",
+            lines[0]
+        );
+    }
+
+    #[test]
+    fn an_opened_job_draws_the_output_the_ring_kept() {
+        let job = sample_job("running", None);
+        let output = JobOutputView {
+            job_id: "job-1".to_string(),
+            text: "compiling agent v4.1.26\nfinished in 12.03s\n".to_string(),
+            bytes: 40,
+            dropped: 0,
+            state: "ready".to_string(),
+        };
+        let pane = JobsPane {
+            report: JobReport {
+                state: "ready".to_string(),
+                jobs: vec![job],
+                running: 1,
+                cap: 32,
+                output_cap: 65536,
+            },
+            selection: 0,
+            open: Some(0),
+            output: Some(output),
+            scroll: 0,
+            ticks: 0,
+            scope: None,
+        };
+        let lines = jobs_pane(&pane, 100, 10);
+        assert!(lines[0].contains("cargo test --workspace"), "{}", lines[0]);
+        assert!(
+            lines.iter().any(|row| row.contains("compiling agent")),
+            "the captured tail is drawn: {lines:?}"
+        );
+        // A truncated ring says what it lost instead of printing a fragment as
+        // if it were the whole output.
+        let truncated = JobsPane {
+            output: Some(JobOutputView {
+                job_id: "job-1".to_string(),
+                text: "tail only\n".to_string(),
+                bytes: 10,
+                dropped: 4096,
+                state: "ready".to_string(),
+            }),
+            ..pane
+        };
+        let lines = jobs_pane(&truncated, 100, 10);
+        assert!(
+            lines.iter().any(|row| row.contains("dropped 4.0 KB")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_job_whose_output_is_gone_says_so() {
+        // The roster drops the oldest job and the bytes it kept with it, so an
+        // expanded row can outlive its output. That is a fact to print, not a
+        // blank document that looks like the process wrote nothing.
+        let pane = JobsPane {
+            report: JobReport {
+                state: "ready".to_string(),
+                jobs: vec![sample_job("succeeded", Some(0))],
+                running: 0,
+                cap: 32,
+                output_cap: 65536,
+            },
+            selection: 0,
+            open: Some(0),
+            output: Some(JobOutputView {
+                job_id: "job-1".to_string(),
+                state: "unknown".to_string(),
+                ..JobOutputView::default()
+            }),
+            scroll: 0,
+            ticks: 0,
+            scope: None,
+        };
+        let lines = jobs_pane(&pane, 100, 8);
+        assert!(
+            lines
+                .iter()
+                .any(|row| row.contains("no job carries the id")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn the_job_summary_counts_what_runs_and_how_the_rest_settled() {
+        let report = JobReport {
+            state: "ready".to_string(),
+            jobs: vec![
+                sample_job("running", None),
+                sample_job("succeeded", Some(0)),
+                sample_job("failed", Some(1)),
+            ],
+            running: 1,
+            cap: 32,
+            output_cap: 65536,
+        };
+        let counts = jobs_counts(&report);
+        assert!(counts.contains("1 running"), "{counts}");
+        assert!(counts.contains("1 succeeded"), "{counts}");
+        assert!(counts.contains("1 failed"), "{counts}");
+        let summary = jobs_summary(&report, false);
+        assert!(summary.contains("in this conversation"), "{summary}");
+        assert!(jobs_summary(&report, true).contains("in this Host"));
+        // An empty roster says nothing is running rather than printing an
+        // empty phrase.
+        let empty = JobReport {
+            state: "ready".to_string(),
+            ..JobReport::default()
+        };
+        assert_eq!(jobs_counts(&empty), "none running");
+    }
+
+    #[test]
+    fn a_job_row_walks_the_roster_and_stops_at_its_end() {
+        // The selection is clamped where it is read, so a roster that shrinks
+        // under the reader cannot address a row that is no longer there.
+        let report = JobReport {
+            state: "ready".to_string(),
+            jobs: vec![sample_job("running", None), sample_job("failed", Some(1))],
+            running: 1,
+            cap: 32,
+            output_cap: 65536,
+        };
+        assert_eq!(report.jobs.len(), 2);
+        let last = report.jobs.len() - 1;
+        // Same arithmetic the pane's walk uses: saturating, then clamped.
+        let below = 0usize.saturating_add_signed(-1).min(last);
+        assert_eq!(below, 0, "walking up from the first row stays there");
+        let past = last.saturating_add_signed(1).min(last);
+        assert_eq!(past, last, "walking down past the end stays on the last");
+    }
+
     #[test]
     fn an_opened_subagent_run_names_itself_in_the_title() {
         let run = SubagentRunView {
@@ -20826,6 +22840,107 @@ mod tests {
             SlashCommand::parse("/tools query"),
             Some(SlashCommand::Tools(Some("query".to_string())))
         );
+    }
+
+    /// An injected block is a disclosure: one row naming its producer and the
+    /// block's first line, and the text itself once the reader opens it. A
+    /// persona is thousands of characters, so the open body is a page with the
+    /// rest counted rather than a scrollable wall.
+    #[test]
+    fn an_injected_block_names_its_producer_and_opens() {
+        let block = ContextInjectionView {
+            kind: "context".to_string(),
+            content: "workspace: bos\nbranch: main".to_string(),
+            source: "runtime-context".to_string(),
+        };
+        let closed = injection_rows(&block, &block.content, false, 90, Skin::plain());
+        assert_eq!(closed.len(), 1, "a closed block is one header");
+        let row = &closed[0].0;
+        assert!(row.contains("Context injection"), "{row}");
+        assert!(row.contains("runtime-context"), "{row}");
+        assert!(
+            row.contains("workspace: bos"),
+            "the first line previews it: {row}"
+        );
+        assert!(
+            !row.contains("branch: main"),
+            "the rest waits for the open: {row}"
+        );
+
+        let open = injection_rows(&block, &block.content, true, 90, Skin::plain());
+        let body = open
+            .iter()
+            .map(|(row, _)| row.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(open[0].0.contains("Context injection"), "{body}");
+        assert!(body.contains("workspace: bos"), "{body}");
+        assert!(body.contains("branch: main"), "{body}");
+
+        // A block with no producer falls back to the kind's own label, and a
+        // page longer than the open body counts the lines it left out.
+        let long = ContextInjectionView {
+            kind: "persona".to_string(),
+            content: (0..40)
+                .map(|line| format!("line {line}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            source: String::new(),
+        };
+        let open = injection_rows(&long, &long.content, true, 90, Skin::plain());
+        let body = open
+            .iter()
+            .map(|(row, _)| row.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            body.contains("persona"),
+            "the kind labels a legacy row: {body}"
+        );
+        assert!(body.contains("line 23"), "the page holds the head: {body}");
+        assert!(
+            !body.contains("line 39"),
+            "the tail waits behind the count: {body}"
+        );
+        assert!(
+            body.contains("16 more line(s)"),
+            "the rest is counted: {body}"
+        );
+    }
+
+    /// The stored session writes the full persona once and an EMPTY block on
+    /// every later turn, so the transcript resolves the reference back to the
+    /// text the model actually received.
+    #[test]
+    fn an_empty_persona_reference_resolves_to_the_last_stored_persona() {
+        let session_id = SessionId::new();
+        let mut view = window(session_id, 0, 3, &[], 0);
+        view.messages[0].injections.push(ContextInjectionView {
+            kind: "persona".to_string(),
+            content: "be kind, be brief".to_string(),
+            source: "AGENTS.md".to_string(),
+        });
+        for message in view.messages.iter_mut().skip(1) {
+            message.injections.push(ContextInjectionView {
+                kind: "persona".to_string(),
+                content: String::new(),
+                source: "AGENTS.md".to_string(),
+            });
+        }
+        assert_eq!(
+            persona_injection(&view, 1),
+            "be kind, be brief",
+            "the second turn's reference resolves to the stored persona"
+        );
+        assert_eq!(
+            persona_injection(&view, 2),
+            "be kind, be brief",
+            "and so does every turn after it"
+        );
+        // A window that begins above the full block has nothing to resolve to,
+        // which is the honest answer: the text is not in the rows it holds.
+        let page = window(SessionId::new(), 5, 2, &[], 0);
+        assert_eq!(persona_injection(&page, 1), String::new());
     }
 
     #[test]
@@ -21085,6 +23200,8 @@ mod tests {
             execution_id: None,
             compaction: false,
             usage,
+            injections: Vec::new(),
+            images: Vec::new(),
         }
     }
 
@@ -23311,6 +25428,8 @@ mod tests {
             execution_id,
             compaction: false,
             usage: None,
+            injections: Vec::new(),
+            images: Vec::new(),
         }
     }
 
@@ -24625,6 +26744,108 @@ second line",
     }
 }
 
+/// The terminal draws the context the harness injected above the prompt it
+/// opened, the way the window does: one closed disclosure per producer, and
+/// the prompt bubble underneath it.
+#[test]
+fn the_transcript_draws_injected_context_above_the_prompt() {
+    use crate::runtime::config::RuntimeConfig;
+    use crate::runtime::embed::Authority;
+    use crate::runtime::executor::{TurnContext, TurnError, TurnExecutor, TurnOutput};
+
+    /// A turn that answers nothing: this test paints a held projection, and a
+    /// production executor would open the reader's real vault on the way up.
+    struct Idle;
+
+    #[async_trait::async_trait]
+    impl TurnExecutor for Idle {
+        async fn execute(&self, _context: TurnContext) -> Result<TurnOutput, TurnError> {
+            Ok(TurnOutput::default())
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("a workspace");
+    let data_dir = dir.path().join("runtime");
+    let mut config = RuntimeConfig::with_data_dir(&data_dir);
+    config.workspace_root = workspace.clone();
+    config.shutdown_grace = std::time::Duration::ZERO;
+    let Authority::Started(host) =
+        Authority::open_with_executor(config, std::sync::Arc::new(Idle), "idle".to_string())
+            .expect("a Host for the scratch dir")
+    else {
+        panic!("a fresh data directory must start a Host");
+    };
+
+    let mut app = App::connect(&data_dir, None, Some(workspace)).expect("the terminal attaches");
+    let mut view = SessionProjection {
+        loaded_from: 0,
+        tool_offset: 0,
+        audit: Default::default(),
+        session_id: SessionId::new(),
+        version: 1,
+        title: "Injected".to_string(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        messages: Vec::new(),
+        tool_calls: Vec::new(),
+        plan: Vec::new(),
+        executions: Vec::new(),
+        approvals: Vec::new(),
+        config: SessionConfig::default(),
+        compaction: None,
+        goal: None,
+        feedback: None,
+        trashed: false,
+        pinned: false,
+        archived: false,
+    };
+    view.messages.push(MessageView {
+        message_id: crate::runtime::ids::MessageId::new(),
+        role: MessageRole::User,
+        text: "what is in the workspace?".to_string(),
+        reasoning: String::new(),
+        at: Utc::now(),
+        execution_id: None,
+        compaction: false,
+        usage: None,
+        injections: vec![ContextInjectionView {
+            kind: "context".to_string(),
+            content: "workspace: bos\nbranch: main".to_string(),
+            source: "runtime-context".to_string(),
+        }],
+        images: Vec::new(),
+    });
+    app.session = Some(view);
+
+    let (rows, _) = app.transcript(80, 24);
+    let drew = rows.join("\n");
+    assert!(
+        drew.contains("Context injection"),
+        "the inject event is drawn:\n{drew}"
+    );
+    assert!(
+        drew.contains("runtime-context"),
+        "the producer is named on the row:\n{drew}"
+    );
+    let inject = drew.find("Context injection").expect("the inject row");
+    let prompt = drew
+        .find("what is in the workspace?")
+        .expect("the prompt row");
+    assert!(
+        inject < prompt,
+        "the context sits above the prompt it opened:\n{drew}"
+    );
+    assert!(
+        !drew.contains("branch: main"),
+        "the block is closed until the reader opens it:\n{drew}"
+    );
+
+    drop(app);
+    host.stop();
+}
+
 /// A running turn paints the answer it has already streamed.
 ///
 /// The live text is not a durable row: it lives only in the client's buffer
@@ -24910,6 +27131,95 @@ fn attaching_and_writing_opens_at_most_one_chat() {
         0,
         "recovery wrote no chat document back"
     );
+    drop(app);
+    host.stop();
+}
+
+/// A picture attached in the terminal reaches the model.
+///
+/// The window and the terminal differ in how a picture gets INTO the draft -
+/// a pasteboard read instead of a paste event - and they must not differ in
+/// what happens after: the same attachment on the same turn, on the request
+/// the model reads, drawn on the prompt row the way the window draws its
+/// attachment row above the bubble.
+#[test]
+fn a_picture_attached_in_the_terminal_reaches_the_turn() {
+    use crate::runtime::config::RuntimeConfig;
+    use crate::runtime::contract::ImageRef;
+    use crate::runtime::embed::Authority;
+
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("a workspace");
+    let data_dir = dir.path().join("runtime");
+    let mut config = RuntimeConfig::with_data_dir(&data_dir);
+    config.workspace_root = workspace.clone();
+    config.echo = true;
+    config.shutdown_grace = std::time::Duration::ZERO;
+    let Authority::Started(host) = Authority::open(config).expect("a Host for the scratch dir")
+    else {
+        panic!("a fresh data directory must start a Host");
+    };
+    let mut app =
+        App::connect(&data_dir, None, Some(workspace.clone())).expect("the terminal attaches");
+
+    // The intake `^V` and `/attach` both end in: a raster encoded as a PNG.
+    let image = images::from_rgba(2, 2, &[0u8, 0, 255, 255].repeat(4))
+        .expect("a raster becomes a png attachment");
+    let reference = ImageRef::of(&image);
+    assert!(app.attach_picture(image), "the picture joins the draft");
+    assert_eq!(
+        app.attachments.len(),
+        1,
+        "and is on the turn the reader is about to send"
+    );
+
+    app.input = "what is this?".to_string();
+    app.cursor = app.input.len();
+    app.submit();
+    assert!(
+        app.attachments.is_empty(),
+        "an accepted turn takes the pictures off the draft"
+    );
+    assert_eq!(
+        app.sessions.len(),
+        1,
+        "one line opens the chat it sends into"
+    );
+
+    // The turn commits asynchronously; the prompt row is where its pictures
+    // land, and the row is what a later turn replays and what the transcript
+    // draws.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut prompt: Option<MessageView> = None;
+    while std::time::Instant::now() < deadline {
+        app.pump().expect("the client pumps");
+        let landed = app.session.as_ref().and_then(|session| {
+            session
+                .messages
+                .iter()
+                .find(|message| message.role == MessageRole::User && !message.images.is_empty())
+                .cloned()
+        });
+        if let Some(message) = landed {
+            prompt = Some(message);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let prompt = prompt.expect("the prompt row lands carrying the picture");
+    assert_eq!(prompt.text, "what is this?");
+    assert_eq!(prompt.images, vec![reference]);
+
+    // And the transcript says so above the words: a turn's picture is drawn,
+    // not silently dropped from the reader's own message.
+    let (rows, _) = app.transcript(80, 40);
+    let drawn = rows.join("\n");
+    assert!(
+        drawn.contains("▣ image.png"),
+        "the picture's row is drawn over the prompt:\n{drawn}"
+    );
+
     drop(app);
     host.stop();
 }

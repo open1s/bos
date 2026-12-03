@@ -50,7 +50,7 @@ pub(crate) const IDLE_IN_FLIGHT: u64 = 2;
 
 use serde_json::{Value, json};
 
-use super::super::reap;
+use super::super::{guardian, reap};
 use super::EngineError;
 use super::wire::{self, Incoming, Request, Socket};
 
@@ -64,6 +64,12 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const READ_SLICE: Duration = Duration::from_millis(20);
 /// The most a single `call` waits for its answer.
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+/// The most the graceful `Browser.close` may hold a shutdown.
+///
+/// A browser that answers does so in milliseconds; one that is wedged must not
+/// keep a pane's drop waiting for the full call timeout before the tree is
+/// terminated (issue #462).
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// The most stderr/stdout text kept for a failure message.
 const LOG_CAP: usize = 8 * 1024;
 
@@ -299,6 +305,50 @@ struct Job {
     reply: Sender<Result<Value, EngineError>>,
 }
 
+/// Request admission: the transition a shutdown makes BEFORE it sends the
+/// close (issue #462).
+///
+/// The old shutdown set the transport latch down and then sent
+/// `Browser.close`, whose own dispatch guard rejected it, so the graceful close
+/// never reached the browser. Admission and transport are therefore two
+/// separate latches: closing shuts admission, while the close itself travels
+/// through [`Client::send_and_wait`], which consults neither - so the close
+/// cannot be refused by the rule the close just set.
+#[derive(Debug, Default)]
+struct Admission {
+    /// Set by the first `shutdown`, and never cleared: a closing engine stays
+    /// closing.
+    closing: AtomicBool,
+}
+
+impl Admission {
+    /// Whether a CALLER's request may be dispatched now.
+    fn admits(&self) -> bool {
+        !self.closing.load(Ordering::SeqCst)
+    }
+
+    /// Begin closing, atomically. True only for the caller that made the
+    /// transition, so a second `shutdown` (or `Drop` after an explicit one)
+    /// does not send a second close.
+    fn begin_close(&self) -> bool {
+        !self.closing.swap(true, Ordering::SeqCst)
+    }
+
+    /// The refusal a CALLER's request gets once closing begins.
+    ///
+    /// Every caller path (`dispatch`, `dispatch_async`, `notify`) asks this;
+    /// [`Client::send_and_wait`] deliberately does not, which is what lets the
+    /// one close a shutdown sends travel after admission shuts (issue #462).
+    fn refusal(&self) -> Option<EngineError> {
+        if self.admits() {
+            return None;
+        }
+        Some(EngineError::Closed(String::from(
+            "the engine is closing: no request may be admitted",
+        )))
+    }
+}
+
 /// The engine process, its socket thread, and what the thread has seen.
 pub(crate) struct Client {
     /// The port the engine bound.
@@ -311,6 +361,9 @@ pub(crate) struct Client {
     jobs: Sender<Job>,
     /// The thread's own latch, so `call` can refuse immediately when it died.
     alive: Arc<AtomicBool>,
+    /// Request admission, shut the moment a shutdown begins. Separate from
+    /// `alive` so the close itself is still dispatched (issue #462).
+    admission: Admission,
     /// What the thread published.
     shared: Arc<Shared>,
     /// The child. Killed and reaped on drop.
@@ -335,6 +388,12 @@ pub(crate) struct Client {
     /// browser from working, so a missing pidfile is a warning and this is
     /// None. The engine still runs; only crash reaping is lost.
     pidfile: Option<PathBuf>,
+    /// The watcher that stops this launch's engine when THIS process dies, even
+    /// when it dies in a way that never runs a destructor (issue #462).
+    ///
+    /// A launch with none is still stopped by its own shutdown and by the next
+    /// start's sweep; the guardian is what covers the window in between.
+    guardian: Option<guardian::Guardian>,
     /// The tail of the child's own output, for a failure message.
     log: Arc<Mutex<String>>,
 }
@@ -366,6 +425,29 @@ impl Client {
                 "bsh: reaped {} orphaned browser engine process(es): {:?}",
                 reaped.reaped.len(),
                 reaped.reaped
+            );
+        }
+        if !reaped.cleared.is_empty() {
+            eprintln!(
+                "bsh: cleared {} stale browser engine pidfile(s): {:?}",
+                reaped.cleared.len(),
+                reaped.cleared
+            );
+        }
+        // A pidfile only helps a directory someone scans again, and a caller's
+        // scratch directory never is. The profile directory in the OS temp
+        // directory is the record every launch leaves behind: sweeping it takes
+        // back any engine whose launcher died, whatever bookkeeping it kept.
+        let swept = reap::sweep_profiles(
+            &std::env::temp_dir(),
+            reap::PROFILE_STALE,
+            &reap::SystemProcesses,
+        );
+        if swept.killed_any() {
+            eprintln!(
+                "bsh: reclaimed {} orphaned browser engine(s) from their leftover profiles: {:?}",
+                swept.killed.len(),
+                swept.killed
             );
         }
         let binary = discover_binary()?;
@@ -409,6 +491,22 @@ impl Client {
         let storage_dir = std::env::temp_dir().join(&marker);
         let ready_file = storage_dir.join("DevToolsActivePort");
         let log = Arc::new(Mutex::new(String::new()));
+        // The watcher starts BEFORE the engine, not merely before the handshake
+        // (issue #462): it needs the marker, not the process, so the launch can
+        // be watched from before it exists. A crash during startup - including
+        // a crash between this launch's fork and its exec, when the child still
+        // carries the OWNER's argv - is exactly the case its owner cannot clean
+        // up after, so no engine may be alive without a watcher that was
+        // already watching it. When no watcher can be started at all, the
+        // launch proceeds on its recorded fallback (the pidfile and the next
+        // start's sweep) and says so, rather than denying the reader a browser
+        // a host that cannot spawn a watcher could start anyway.
+        let watcher = guardian::Guardian::start(&storage_dir);
+        if watcher.is_none() && guardian::enabled() {
+            eprintln!(
+                "bsh: the browser engine has no guardian; an owner killed hard will leave this launch to the next start's sweep"
+            );
+        }
         let (mut child, tree_owner) = spawn_engine(binary, &storage_dir, sandbox)?;
         // Record the child BEFORE the handshake: a crash during startup is
         // exactly the case a later pass has to be able to reap.
@@ -439,6 +537,7 @@ impl Client {
                     &ready_file,
                     &storage_dir,
                     pidfile.as_deref(),
+                    &reap::SystemProcesses,
                 );
                 return Err(error);
             }
@@ -454,6 +553,7 @@ impl Client {
                     &ready_file,
                     &storage_dir,
                     pidfile.as_deref(),
+                    &reap::SystemProcesses,
                 );
                 return Err(EngineError::Handshake(error));
             }
@@ -467,6 +567,7 @@ impl Client {
                     &ready_file,
                     &storage_dir,
                     pidfile.as_deref(),
+                    &reap::SystemProcesses,
                 );
                 return Err(EngineError::Handshake(format!(
                     "the websocket at {endpoint} could not be opened: {error}"
@@ -488,6 +589,7 @@ impl Client {
                     &ready_file,
                     &storage_dir,
                     pidfile.as_deref(),
+                    &reap::SystemProcesses,
                 );
                 return Err(EngineError::Spawn(format!(
                     "the CDP thread did not start: {error}"
@@ -501,6 +603,7 @@ impl Client {
             session: Mutex::new(String::new()),
             jobs,
             alive,
+            admission: Admission::default(),
             shared,
             child: Mutex::new(Some(child)),
             tree_owner: Some(tree_owner),
@@ -508,6 +611,7 @@ impl Client {
             ready_file,
             storage_dir,
             pidfile,
+            guardian: watcher,
             log,
         };
         // The drain threads end when the child's pipes close; nothing joins
@@ -604,6 +708,13 @@ impl Client {
         self.port
     }
 
+    /// The launch's private profile: its recovery record, and the token every
+    /// process of this launch names, so a test can ask whether one survived.
+    #[cfg(test)]
+    pub(crate) fn storage_dir(&self) -> &std::path::Path {
+        &self.storage_dir
+    }
+
     /// What the socket thread has seen.
     pub(crate) fn shared(&self) -> &Arc<Shared> {
         &self.shared
@@ -674,6 +785,9 @@ impl Client {
         params: Value,
         session: Option<String>,
     ) -> Result<Receiver<Result<Value, EngineError>>, EngineError> {
+        if let Some(refusal) = self.admission.refusal() {
+            return Err(refusal);
+        }
         if !self.alive.load(Ordering::Relaxed) {
             return Err(EngineError::Closed(
                 self.shared
@@ -716,6 +830,26 @@ impl Client {
                 self.shared.note_intent();
             }
         }
+        if let Some(refusal) = self.admission.refusal() {
+            return Err(refusal);
+        }
+        self.send_and_wait(method, params, session, CALL_TIMEOUT)
+    }
+
+    /// Write one request and wait, bounded, for its answer.
+    ///
+    /// The transport only: ADMISSION IS THE CALLER'S BUSINESS. `dispatch`
+    /// checks it, and the close a shutdown sends deliberately does not, because
+    /// it is the one request that must still travel after admission shuts
+    /// (issue #462: the old order closed the transport first, so the client's
+    /// own guard refused its own `Browser.close`).
+    fn send_and_wait(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<String>,
+        timeout: Duration,
+    ) -> Result<Value, EngineError> {
         if !self.alive.load(Ordering::Relaxed) {
             return Err(EngineError::Closed(
                 self.shared
@@ -738,7 +872,7 @@ impl Client {
                         .unwrap_or_else(|| String::from("the engine's socket stopped")),
                 )
             })?;
-        match rx.recv_timeout(CALL_TIMEOUT) {
+        match rx.recv_timeout(timeout) {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) => match error {
                 EngineError::Rpc { error, .. } if error.unsupported() => {
@@ -751,7 +885,7 @@ impl Client {
             },
             Err(RecvTimeoutError::Timeout) => Err(EngineError::Timeout(format!(
                 "the engine did not answer {method} within {} s",
-                CALL_TIMEOUT.as_secs()
+                timeout.as_secs()
             ))),
             Err(RecvTimeoutError::Disconnected) => Err(EngineError::Closed(
                 self.shared
@@ -768,6 +902,9 @@ impl Client {
     /// thread still writes jobs in queue order, so a move that precedes a press
     /// cannot overtake it, and a closed engine is reported as a named error.
     pub(crate) fn notify(&self, method: &str, params: Value) -> Result<(), EngineError> {
+        if let Some(refusal) = self.admission.refusal() {
+            return Err(refusal);
+        }
         if !self.alive.load(Ordering::Relaxed) {
             return Err(EngineError::Closed(
                 self.shared
@@ -855,28 +992,39 @@ impl Client {
         false
     }
 
-    /// Close the page target, then stop everything.
+    /// Close the browser, then stop everything.
+    ///
+    /// The order is the fix (issue #462): admission shuts FIRST, so no caller's
+    /// request can enter once closing begins, and the close then travels while
+    /// the transport can still write it. The old order lowered the transport
+    /// latch and only then called `Browser.close`, whose own guard refused it,
+    /// so the graceful close never reached the browser and every shutdown fell
+    /// through to a signal.
     pub(crate) fn shutdown(&mut self) {
-        if self.alive.swap(false, Ordering::Relaxed) {
+        if self.admission.begin_close() && self.alive.load(Ordering::SeqCst) {
             // Ask the BROWSER to close (issue #327), not merely the current
             // target: Browser.close shuts down every renderer/GPU/utility
-            // process gracefully. The socket thread exits once the channel
-            // closes and it sees `alive` down.
-            let _ = self.call_browser("Browser.close", json!({}));
+            // process gracefully. Bounded: a wedged browser is the tree
+            // termination's problem below, never a pane that cannot drop.
+            let _ = self.send_and_wait("Browser.close", json!({}), None, CLOSE_TIMEOUT);
         }
+        self.alive.store(false, Ordering::SeqCst);
         if let Some(thread) = self.thread.lock().ok().and_then(|mut slot| slot.take()) {
             let _ = thread.join();
         }
         // Give the graceful close a bounded grace, then terminate the whole
         // owned tree and reap the root. A hung Chromium cannot make this
         // unbounded.
-        let mut tree_confirmed = false;
+        let mut root_reaped = false;
         if let Some(mut child) = self.child.lock().ok().and_then(|mut slot| slot.take()) {
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
                 match child.try_wait() {
+                    // The ROOT exiting is not the TREE exiting: this is only
+                    // the root's own reaping, and it decides nothing about
+                    // Chromium's helpers (issue #462).
                     Ok(Some(_)) => {
-                        tree_confirmed = true;
+                        root_reaped = true;
                         break;
                     }
                     Ok(None) => {
@@ -889,18 +1037,47 @@ impl Client {
                 }
             }
             if let Some(owner) = &self.tree_owner {
-                let report = owner.kill(Duration::from_millis(300));
-                tree_confirmed = tree_confirmed || report;
+                // The group is the first boundary to clear. Its report is the
+                // GROUP's: a crashpad handler that detached into a group of its
+                // own lives outside it, which is why this is never combined
+                // with the profile's verdict below.
+                let _ = owner.kill(Duration::from_millis(300));
             }
-            kill_and_wait(&mut child);
+            root_reaped = kill_and_wait(&mut child) || root_reaped;
         }
-        remove_file(&self.ready_file);
-        // Crash-recovery metadata is removed only once the owned tree is gone
-        // (issue #327); otherwise it stays for a later recovery pass.
-        if tree_confirmed && let Some(pidfile) = &self.pidfile {
-            let _ = std::fs::remove_file(pidfile);
+        // A root-only kill misses the group Chromium's crashpad handler
+        // detaches into, so the shutdown sweeps by PROFILE: every process
+        // naming this launch's private directory is this launch's engine, and
+        // each is signalled through its own group. This is the ONE boundary
+        // that covers the whole tree, so it is also what confirms it is gone.
+        let leftovers = reap::kill_profile_holders(
+            &self.storage_dir,
+            &reap::SystemProcesses,
+            Duration::from_millis(200),
+        );
+        let tree_confirmed = root_reaped && leftovers.clean;
+        if !tree_confirmed {
+            eprintln!(
+                "bsh: browser engine {} was not confirmed gone (root reaped: {root_reaped}, survivors: {:?}); its profile and pidfile stay for the next recovery pass",
+                self.storage_dir.display(),
+                leftovers.left
+            );
         }
-        let _ = std::fs::remove_dir_all(&self.storage_dir);
+        // The watcher goes last: closing its pipe makes it run the same sweep
+        // once more by itself, which is the only cover a shutdown that could
+        // not confirm the tree leaves behind.
+        if let Some(mut watcher) = self.guardian.take() {
+            watcher.stop();
+        }
+        // Crash-recovery metadata is removed only once the whole tree is
+        // confirmed gone (issues #327, #462): both records are what a later
+        // pass finds a survivor by, so an uncertain outcome keeps BOTH.
+        drop_records(
+            tree_confirmed,
+            &self.ready_file,
+            &self.storage_dir,
+            self.pidfile.as_deref(),
+        );
     }
 }
 
@@ -1452,28 +1629,90 @@ fn drain(mut stream: impl Read + Send + 'static, log: Arc<Mutex<String>>) -> Joi
 }
 
 /// Kill and reap, so neither an orphan nor a zombie is left.
-fn kill_and_wait(child: &mut Child) {
+///
+/// `Child::kill` signals ONE pid. The engine is spawned leading its own
+/// process group, and Chromium's helpers are not guaranteed to follow a root
+/// SIGKILL, so the last thing the pane does is `killpg` the group - while the
+/// root is still unreaped, which is what keeps its pid from naming anyone
+/// else's group by the time the signal is sent.
+///
+/// Returns whether the root was really reaped. That is the ROOT's state only:
+/// it says nothing about descendants (issue #462), so a caller that needs the
+/// whole tree confirmed must ask the profile, not this flag.
+fn kill_and_wait(child: &mut Child) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: the root leads its own group (see `spawn_engine`), and the
+        // child is not reaped yet, so the group id is still the engine's.
+        if reap::owned_group(child.id()).is_some() {
+            unsafe {
+                libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
     let _ = child.kill();
-    let _ = child.wait();
+    // `wait` reaps the root; an error is an unconfirmed root, never a silent
+    // success.
+    child.wait().is_ok()
+}
+
+/// Remove a launch's recovery records, but only once its whole tree is
+/// confirmed gone (issue #462).
+///
+/// The profile directory and the pidfile are the ONLY evidence a later pass
+/// finds a leftover engine by: the profile's name travels in every one of the
+/// launch's command lines, and the pidfile is what the crash reaper adopts a
+/// survivor from. Removing either while a descendant still names the profile
+/// destroys that evidence and makes the survivor permanent residue, so an
+/// uncertain cleanup keeps BOTH and lets the next pass sweep them.
+///
+/// Returns whether the records were removed.
+fn drop_records(
+    tree_confirmed: bool,
+    ready_file: &Path,
+    storage_dir: &Path,
+    pidfile: Option<&Path>,
+) -> bool {
+    if !tree_confirmed {
+        return false;
+    }
+    remove_file(ready_file);
+    if let Some(path) = pidfile {
+        remove_file(path);
+    }
+    let _ = std::fs::remove_dir_all(storage_dir);
+    true
 }
 
 /// Remove all per-launch state after startup failed before Client owned it.
+///
+/// Same rule as [`Client::shutdown`]: the records go only once the whole tree
+/// is confirmed gone (issue #462), so a descendant that outlived the failed
+/// launch is still findable by the profile it names.
 fn cleanup_failed_launch(
     child: &mut Child,
     tree_owner: Option<&hostkit::proc::TreeOwner>,
     ready_file: &Path,
     storage_dir: &Path,
     pidfile: Option<&Path>,
+    table: &dyn reap::ProcessTable,
 ) {
     if let Some(owner) = tree_owner {
         let _ = owner.kill(Duration::from_millis(300));
     }
-    kill_and_wait(child);
-    remove_file(ready_file);
-    if let Some(pidfile) = pidfile {
-        remove_file(pidfile);
+    let root_reaped = kill_and_wait(child);
+    // The profile names every process of this launch, including the group the
+    // crashpad handler detached into - the same boundary `shutdown` uses, and
+    // the same boundary that confirms the tree.
+    let leftovers = reap::kill_profile_holders(storage_dir, table, Duration::from_millis(200));
+    let tree_confirmed = root_reaped && leftovers.clean;
+    if !drop_records(tree_confirmed, ready_file, storage_dir, pidfile) {
+        eprintln!(
+            "bsh: a failed browser launch left process(es) {:?} naming {}; its profile and pidfile stay for the next recovery pass",
+            leftovers.left,
+            storage_dir.display()
+        );
     }
-    let _ = std::fs::remove_dir_all(storage_dir);
 }
 
 /// Remove a scratch file, ignoring the ways that can fail.
@@ -1622,5 +1861,190 @@ mod tests {
             Some(value) => unsafe { std::env::set_var("BSH_BROWSER_NO_SANDBOX", value) },
             None => unsafe { std::env::remove_var("BSH_BROWSER_NO_SANDBOX") },
         }
+    }
+
+    /// The close must not be refused by the rule the close itself sets
+    /// (issue #462).
+    ///
+    /// Admission shuts atomically BEFORE the close is sent, so no caller's
+    /// request can enter once closing begins - and the transition that made
+    /// that shutdown owns the one close, which travels through a path that
+    /// never asks [`Admission::refusal`].
+    #[test]
+    fn closing_refuses_a_callers_request_and_owns_the_close() {
+        let admission = Admission::default();
+        assert!(
+            admission.refusal().is_none(),
+            "a running engine refuses nothing"
+        );
+        assert!(
+            admission.begin_close(),
+            "the first shutdown makes the transition and owns the close"
+        );
+        let refusal = admission
+            .refusal()
+            .expect("a caller's request is refused once closing begins");
+        assert!(
+            matches!(refusal, EngineError::Closed(_)),
+            "the refusal must name the close, not a transport failure: {refusal:?}"
+        );
+        assert!(
+            !admission.begin_close(),
+            "a second shutdown (or a Drop after an explicit one) must not send a second close"
+        );
+    }
+
+    /// Both recovery records survive an unconfirmed tree, and both go once the
+    /// tree is confirmed (issue #462).
+    #[test]
+    fn an_unconfirmed_cleanup_keeps_every_recovery_record() {
+        let root = std::env::temp_dir().join(format!("bsh-drop-records-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let profile = root.join("bsh-browser-1-2-3");
+        std::fs::create_dir_all(&profile).expect("a profile");
+        let ready = profile.join("DevToolsActivePort");
+        std::fs::write(&ready, "4242\n/devtools/browser/x\n").expect("a ready file");
+        let pidfile = root.join("bsh-browser-1-2-3.pid");
+        std::fs::write(&pidfile, "1\nbsh-browser-1-2-3\n").expect("a pidfile");
+
+        assert!(
+            !drop_records(false, &ready, &profile, Some(&pidfile)),
+            "an unconfirmed tree must keep the records"
+        );
+        assert!(
+            profile.exists(),
+            "the profile is the record the sweep needs"
+        );
+        assert!(ready.exists() && pidfile.exists(), "the metadata stays");
+
+        assert!(
+            drop_records(true, &ready, &profile, Some(&pidfile)),
+            "a confirmed tree drops the records"
+        );
+        assert!(!profile.exists() && !pidfile.exists(), "nothing is left");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A process table that reports one holder of the profile and refuses every
+    /// kill: the exact case a cleanup must NOT read as success (issue #462).
+    struct UnkillableHolder {
+        /// The profile path the caller's kill will look for in a command line.
+        profile: String,
+    }
+
+    impl reap::ProcessTable for UnkillableHolder {
+        fn ppid(&self, _pid: u32) -> Option<u32> {
+            None
+        }
+
+        fn argv(&self, _pid: u32) -> Option<String> {
+            None
+        }
+
+        fn alive(&self, _pid: u32) -> bool {
+            true
+        }
+
+        fn terminate(&self, _pid: u32) -> bool {
+            false
+        }
+
+        fn kill(&self, _pid: u32) -> bool {
+            false
+        }
+
+        fn matching(&self, _token: &str) -> Option<Vec<reap::ProcessRow>> {
+            // The launch's profile is named by a process that never dies.
+            Some(vec![reap::ProcessRow {
+                pid: 999_998,
+                ppid: 1,
+                command: format!("bsh-browser-held --user-data-dir={}", self.profile),
+            }])
+        }
+
+        fn kill_tree(&self, _pid: u32, _grace: Duration) -> bool {
+            false
+        }
+    }
+
+    #[cfg(unix)]
+    fn scratch_records(
+        label: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("bsh-failed-launch-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let profile = dir.join("bsh-browser-4242-1-1");
+        std::fs::create_dir_all(&profile).expect("a profile");
+        let ready = profile.join("DevToolsActivePort");
+        std::fs::write(&ready, "4242\n/devtools/browser/x\n").expect("a ready file");
+        let pidfile = dir.join("bsh-browser-4242-1-1.pid");
+        std::fs::write(&pidfile, "4242\nbsh-browser-4242-1-1\n").expect("a pidfile");
+        (dir, profile, pidfile)
+    }
+
+    /// A failed launch whose descendant outlives the kill must keep the profile
+    /// AND the pidfile: they are the only record that finds the survivor again.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_launch_keeps_the_records_of_a_surviving_descendant() {
+        let (dir, profile, pidfile) = scratch_records("held");
+        let ready = profile.join("DevToolsActivePort");
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("while :; do sleep 1; done")
+            .spawn()
+            .expect("a launch that failed after its child started");
+        let root = child.id();
+        cleanup_failed_launch(
+            &mut child,
+            None,
+            &ready,
+            &profile,
+            Some(&pidfile),
+            &UnkillableHolder {
+                profile: profile.display().to_string(),
+            },
+        );
+        assert!(
+            profile.exists(),
+            "the profile must survive an unconfirmed tree: {}",
+            profile.display()
+        );
+        assert!(
+            pidfile.exists(),
+            "the pidfile must survive an unconfirmed tree: {}",
+            pidfile.display()
+        );
+        assert!(
+            !reap::ProcessTable::alive(&reap::SystemProcesses, root),
+            "the failed launch's root is still reaped"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same cleanup, with a tree that really is gone, removes every record.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_launch_whose_tree_is_confirmed_removes_every_record() {
+        let (dir, profile, pidfile) = scratch_records("gone");
+        let ready = profile.join("DevToolsActivePort");
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("while :; do sleep 1; done")
+            .spawn()
+            .expect("a launch that failed after its child started");
+        cleanup_failed_launch(
+            &mut child,
+            None,
+            &ready,
+            &profile,
+            Some(&pidfile),
+            &reap::SystemProcesses,
+        );
+        assert!(!profile.exists(), "a confirmed tree leaves its profile");
+        assert!(!pidfile.exists(), "a confirmed tree leaves no pidfile");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

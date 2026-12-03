@@ -16,12 +16,13 @@ use crate::runtime::config::RuntimeConfig;
 use crate::runtime::contract::{
     ApprovalRequest, ApprovalTarget, ApprovalVerdict, CommandEnvelope, CommandOutcome,
     CommandPayload, ControlEnvelope, ControlPayload, Cursor, EventPayload, ExecutionActivity,
-    ExecutionStatus, GoalState, HostActivity, HostPhase, HostStatus, MemoryReport, MemoryView,
-    MessageRole, QueryEnvelope, QueryPayload, QueryResult, Rejection, RejectionCode, Request,
-    Response, SessionConfig, SessionConfigChange, SessionProjection, SettingEdit, SettingsReport,
-    SettingsRowView, SettingsSectionView, ShutdownMode, Subscribe, Target, TaskAttemptView,
-    TaskBoardReport, TaskDetailReport, TaskRowView, TaskSectionView, ToolCallStatus,
-    WorkspaceChangeView, WorkspaceDiffView, WorkspaceEntryView, WorkspaceReport,
+    ExecutionStatus, GoalState, HostActivity, HostPhase, HostStatus, ImageAttachment, ImageRef,
+    JobOutputView, JobReport, JobRowView, MemoryReport, MemoryView, MessageRole, QueryEnvelope,
+    QueryPayload, QueryResult, Rejection, RejectionCode, Request, Response, SessionConfig,
+    SessionConfigChange, SessionProjection, SettingEdit, SettingsReport, SettingsRowView,
+    SettingsSectionView, ShutdownMode, Subscribe, Target, TaskAttemptView, TaskBoardReport,
+    TaskDetailReport, TaskRowView, TaskSectionView, ToolCallStatus, WorkspaceChangeView,
+    WorkspaceDiffView, WorkspaceEntryView, WorkspaceReport,
 };
 use crate::runtime::executor::{TurnContext, TurnError, TurnExecutor, TurnOutput, TurnProgress};
 use crate::runtime::host::{
@@ -162,12 +163,14 @@ impl Fixture {
         let payload = CommandPayload::SendMessage {
             session_id,
             text: text.to_string(),
+            images: Vec::new(),
         };
         let mut inner = self.host.core.lock();
         let draft = EventDraft::new(EventPayload::TurnRequested {
             message_id: MessageId::new(),
             text: text.to_string(),
             command_id,
+            images: Vec::new(),
             payload_hash: PayloadHash::of(&payload),
         })
         .session(session_id)
@@ -181,6 +184,7 @@ impl Fixture {
             execution_id,
             super::ExecutionRecord {
                 session_id,
+                message_id: MessageId::new(),
                 status: ExecutionStatus::Running,
                 handle: None,
                 steer: super::SteerHandle::default(),
@@ -235,6 +239,92 @@ impl TurnExecutor for MemoryExecutor {
             state: "ready".to_string(),
             error: None,
         }
+    }
+}
+
+/// An executor that carries a real job registry, so a jobs query proves the
+/// Host hands the roster to the client the executor owns rather than inventing
+/// one, and a kill proves the control reaches the same object.
+struct JobsExecutor {
+    registry: Arc<agent::jobs::JobRegistry>,
+    /// The job the Host asked this executor to stop, if any: a kill is proved
+    /// without signalling a process the test never spawned.
+    killed: std::sync::Mutex<Option<String>>,
+}
+
+impl JobsExecutor {
+    fn new() -> Self {
+        Self {
+            registry: Arc::new(agent::jobs::JobRegistry::new()),
+            killed: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl TurnExecutor for JobsExecutor {
+    async fn execute(&self, context: TurnContext) -> Result<TurnOutput, TurnError> {
+        Ok(TurnOutput {
+            text: format!("[jobs echo] {}", context.text),
+            ..TurnOutput::default()
+        })
+    }
+
+    fn jobs(&self, session: Option<&str>) -> JobReport {
+        let roster = match session {
+            Some(session) => self.registry.list_for_session(session),
+            None => self.registry.list_all(),
+        };
+        let running = roster.iter().filter(|job| job.is_running()).count() as u64;
+        JobReport {
+            state: "ready".to_string(),
+            jobs: roster
+                .iter()
+                .map(|job| JobRowView {
+                    job_id: job.id.clone(),
+                    tool: job.tool.clone(),
+                    command: job.command.clone(),
+                    status: job.status.as_str().to_string(),
+                    exit_code: job.status.exit_code(),
+                    duration_ms: job.duration_ms,
+                    started_at: Some(chrono::DateTime::<chrono::Utc>::from(job.started_at_wall)),
+                    finished_at: job
+                        .finished_at_wall
+                        .map(chrono::DateTime::<chrono::Utc>::from),
+                    pid: job.pid,
+                    output_len: job.output_len,
+                    output_dropped: job.output_dropped,
+                })
+                .collect(),
+            running,
+            cap: self.registry.job_cap(),
+            output_cap: self.registry.output_cap(),
+        }
+    }
+
+    fn job_output(&self, id: &str, max_bytes: Option<usize>) -> JobOutputView {
+        match self.registry.output_tail(id, max_bytes) {
+            Some(output) => JobOutputView {
+                job_id: id.to_string(),
+                text: output.text,
+                bytes: output.bytes,
+                dropped: output.dropped,
+                state: "ready".to_string(),
+            },
+            None => JobOutputView {
+                job_id: id.to_string(),
+                state: "unknown".to_string(),
+                ..JobOutputView::default()
+            },
+        }
+    }
+
+    fn kill_job(&self, id: &str) -> Result<(), String> {
+        if self.registry.job(id).is_none() {
+            return Err(format!("no background job carries the id `{id}`"));
+        }
+        *self.killed.lock().unwrap() = Some(id.to_string());
+        Ok(())
     }
 }
 
@@ -391,6 +481,7 @@ async fn a_turn_settles_even_though_its_steer_slot_outlives_it() {
         CommandPayload::SendMessage {
             session_id,
             text: "hello".to_string(),
+            images: Vec::new(),
         },
     );
     accepted(&outcome);
@@ -453,6 +544,7 @@ async fn a_cancelled_turn_keeps_what_it_streamed() {
         CommandPayload::SendMessage {
             session_id,
             text: "hello".to_string(),
+            images: Vec::new(),
         },
     );
     let execution_id: ExecutionId = accepted(&outcome)
@@ -521,6 +613,7 @@ async fn a_steered_message_is_journaled_at_the_step_it_is_taken() {
         CommandPayload::SendMessage {
             session_id,
             text: "start".to_string(),
+            images: Vec::new(),
         },
     ))
     .as_str()
@@ -635,6 +728,7 @@ async fn a_timeline_page_carries_the_live_execution_state() {
         CommandPayload::SendMessage {
             session_id,
             text: "start".to_string(),
+            images: Vec::new(),
         },
     ))
     .as_str()
@@ -725,6 +819,7 @@ async fn a_second_turn_in_one_session_is_refused_while_the_first_runs() {
         CommandPayload::SendMessage {
             session_id,
             text: "first".to_string(),
+            images: Vec::new(),
         },
     );
     accepted(&first);
@@ -735,6 +830,7 @@ async fn a_second_turn_in_one_session_is_refused_while_the_first_runs() {
         CommandPayload::SendMessage {
             session_id,
             text: "second".to_string(),
+            images: Vec::new(),
         },
     );
     assert_eq!(
@@ -750,6 +846,7 @@ async fn a_second_turn_in_one_session_is_refused_while_the_first_runs() {
         CommandPayload::SendMessage {
             session_id,
             text: "third".to_string(),
+            images: Vec::new(),
         },
     );
     accepted(&third);
@@ -779,6 +876,7 @@ async fn the_host_build_sees_the_sessions_goal() {
         CommandPayload::SendMessage {
             session_id,
             text: "continue".to_string(),
+            images: Vec::new(),
         },
     );
     accepted(&send);
@@ -818,6 +916,7 @@ async fn an_unverified_goal_completion_blocks_in_the_host() {
         CommandPayload::SendMessage {
             session_id,
             text: "continue".to_string(),
+            images: Vec::new(),
         },
     );
     accepted(&send);
@@ -937,6 +1036,7 @@ async fn an_accepted_turn_runs_to_completion_and_projects_both_messages() {
         CommandPayload::SendMessage {
             session_id,
             text: "hello host".to_string(),
+            images: Vec::new(),
         },
     );
     let execution_id: ExecutionId = accepted(&outcome)
@@ -1074,6 +1174,7 @@ async fn unknown_sessions_and_foreign_workspaces_are_refused() {
         CommandPayload::SendMessage {
             session_id: stray,
             text: "anyone home".to_string(),
+            images: Vec::new(),
         },
     );
     assert_eq!(rejection(&missing).code, RejectionCode::NotFound);
@@ -1416,6 +1517,7 @@ async fn a_live_answer_is_broadcast_to_subscribers_and_never_journaled() {
         CommandPayload::SendMessage {
             session_id,
             text: "stream the answer".to_string(),
+            images: Vec::new(),
         },
     );
     let execution_id: ExecutionId = accepted(&outcome)
@@ -1478,6 +1580,7 @@ async fn tool_progress_is_journaled_before_the_turns_terminal_fact() {
         CommandPayload::SendMessage {
             session_id,
             text: "list the files".to_string(),
+            images: Vec::new(),
         },
     );
     let execution_id: ExecutionId = accepted(&outcome)
@@ -1790,6 +1893,170 @@ async fn a_memory_query_returns_the_executors_report() {
         panic!("the Host answered a memory query with another projection")
     };
     assert_eq!(report.state, "unsupported");
+}
+
+/// A jobs query is the executor's live roster, scoped the way the desktop's
+/// header chip is scoped.
+///
+/// The roster lives in the executor's memory and is never journalled, so the
+/// Host's only role is to hand the question through: a client that opened a
+/// chat asks for that chat's jobs, `None` asks for every job the Host holds,
+/// and a build with no registry says `unsupported` rather than showing an
+/// empty list that reads like "nothing is running".
+#[tokio::test]
+async fn a_jobs_query_returns_the_executors_roster() {
+    let executor = Arc::new(JobsExecutor::new());
+    let session_a = SessionId::new();
+    let session_b = SessionId::new();
+    let mine = executor
+        .registry
+        .begin(session_a.to_string(), "bash", "cargo watch -x test");
+    let theirs = executor
+        .registry
+        .begin(session_b.to_string(), "bash", "tail -f app.log");
+    let fix = Fixture::open_with(executor.clone()).await;
+    let QueryResult::Jobs { report } = fix.query(
+        Some(session_a),
+        QueryPayload::Jobs {
+            session_id: Some(session_a),
+        },
+    ) else {
+        panic!("the Host answered a jobs query with another result")
+    };
+    assert_eq!(report.state, "ready");
+    assert_eq!(report.jobs.len(), 1, "the filter is the conversation");
+    assert_eq!(report.jobs[0].job_id, mine);
+    assert_eq!(report.jobs[0].tool, "bash");
+    assert_eq!(report.jobs[0].command, "cargo watch -x test");
+    assert_eq!(report.jobs[0].status, "running");
+    assert_eq!(report.running, 1, "the count is the running rows");
+    assert_eq!(report.cap, executor.registry.job_cap());
+    assert_eq!(report.output_cap, executor.registry.output_cap());
+    assert!(
+        report.jobs[0].started_at.is_some(),
+        "a roster row names when the process started"
+    );
+
+    // The Host's whole roster, which is what `/jobs all` asks for.
+    let QueryResult::Jobs { report } = fix.query(None, QueryPayload::Jobs { session_id: None })
+    else {
+        panic!("the Host answered a jobs query with another result")
+    };
+    assert_eq!(report.jobs.len(), 2);
+    assert!(report.jobs.iter().any(|job| job.job_id == theirs));
+    assert_eq!(report.running, 2);
+
+    // A conversation the registry never saw is an empty roster in `ready`,
+    // which is a different fact from a build that cannot start a job at all.
+    let session_c = SessionId::new();
+    let QueryResult::Jobs { report } = fix.query(
+        Some(session_c),
+        QueryPayload::Jobs {
+            session_id: Some(session_c),
+        },
+    ) else {
+        panic!("the Host answered a jobs query with another result")
+    };
+    assert_eq!(report.state, "ready");
+    assert!(report.jobs.is_empty());
+
+    // The default echo executor carries no registry, and says so.
+    let fix = Fixture::open().await;
+    let QueryResult::Jobs { report } = fix.query(None, QueryPayload::Jobs { session_id: None })
+    else {
+        panic!("the Host answered a jobs query with another result")
+    };
+    assert_eq!(report.state, "unsupported");
+}
+
+/// A job's output is the executor's ring, and an id it never held is `unknown`
+/// rather than an error: the roster dropped the job, and with it the bytes.
+#[tokio::test]
+async fn a_job_output_query_reads_the_ring_and_names_an_evicted_job() {
+    let executor = Arc::new(JobsExecutor::new());
+    let id = executor
+        .registry
+        .begin(SessionId::new().to_string(), "bash", "echo hi");
+    executor.registry.append_output(&id, b"line one\n");
+    let fix = Fixture::open_with(executor).await;
+
+    let QueryResult::JobOutput { output } = fix.query(
+        None,
+        QueryPayload::JobOutput {
+            job_id: id.clone(),
+            max_bytes: None,
+        },
+    ) else {
+        panic!("the Host answered an output query with another result")
+    };
+    assert_eq!(output.state, "ready");
+    assert_eq!(output.text, "line one\n");
+    assert_eq!(output.bytes, 9);
+    assert_eq!(output.dropped, 0);
+
+    // A tail is what the caller asked for, and what the ring kept is stated.
+    let QueryResult::JobOutput { output } = fix.query(
+        None,
+        QueryPayload::JobOutput {
+            job_id: id,
+            max_bytes: Some(4),
+        },
+    ) else {
+        panic!("the Host answered an output query with another result")
+    };
+    assert_eq!(output.text, "one\n");
+    assert_eq!(output.bytes, 4);
+    assert_eq!(output.dropped, 5, "the bytes the tail left out are counted");
+
+    let QueryResult::JobOutput { output } = fix.query(
+        None,
+        QueryPayload::JobOutput {
+            job_id: "never-was".to_string(),
+            max_bytes: None,
+        },
+    ) else {
+        panic!("the Host answered an output query with another result")
+    };
+    assert_eq!(output.state, "unknown");
+    assert!(output.text.is_empty());
+}
+
+/// A kill is a control, not a query: it is authorized like a steer, it reaches
+/// the executor that owns the registry, and an id the roster no longer holds is
+/// refused as a conflict instead of accepted as a stop that never happened.
+#[tokio::test]
+async fn a_kill_job_control_reaches_the_executor_and_refuses_an_unknown_id() {
+    let executor = Arc::new(JobsExecutor::new());
+    let session_a = SessionId::new();
+    let id = executor
+        .registry
+        .begin(session_a.to_string(), "bash", "sleep 60");
+    let fix = Fixture::open_with(executor.clone()).await;
+
+    let outcome = fix.control(
+        Some(session_a),
+        ControlPayload::KillJob { job_id: id.clone() },
+    );
+    let _ = accepted(&outcome);
+    assert_eq!(
+        executor.killed.lock().unwrap().as_deref(),
+        Some(id.as_str()),
+        "the Host handed the id to the executor rather than killing it itself"
+    );
+
+    let outcome = fix.control(
+        Some(session_a),
+        ControlPayload::KillJob {
+            job_id: "never-was".to_string(),
+        },
+    );
+    let refusal = rejection(&outcome);
+    assert_eq!(refusal.code, RejectionCode::Conflict);
+    assert!(
+        refusal.message.contains("never-was"),
+        "the refusal names the id: {}",
+        refusal.message
+    );
 }
 
 /// A files query is the desktop's Workspace Files browser as a protocol
@@ -2672,6 +2939,7 @@ async fn a_terminal_turn_is_written_to_the_desktop_session_store() {
         CommandPayload::SendMessage {
             session_id,
             text: "hello from the terminal".to_string(),
+            images: Vec::new(),
         },
     );
     let execution_id: ExecutionId = accepted(&outcome)
@@ -2842,6 +3110,7 @@ async fn a_restarted_host_replays_the_store() {
                 payload: CommandPayload::SendMessage {
                     session_id,
                     text: "before the restart".to_string(),
+                    images: Vec::new(),
                 },
             }),
         );
@@ -2904,6 +3173,7 @@ async fn a_turn_stamps_its_clock_on_both_rows() {
         CommandPayload::SendMessage {
             session_id,
             text: "hello".to_string(),
+            images: Vec::new(),
         },
     );
     let execution_id: ExecutionId = accepted(&outcome)
@@ -3049,6 +3319,7 @@ async fn a_parked_chat_round_trips_through_the_shared_bin() {
         CommandPayload::SendMessage {
             session_id,
             text: "remember me".to_string(),
+            images: Vec::new(),
         },
     );
     let execution_id: ExecutionId = accepted(&outcome)
@@ -3146,6 +3417,7 @@ async fn a_turn_stores_the_rows_a_window_draws() {
         CommandPayload::SendMessage {
             session_id,
             text: "explain".to_string(),
+            images: Vec::new(),
         },
     );
     let execution_id: ExecutionId = accepted(&outcome)
@@ -3201,6 +3473,168 @@ async fn a_turn_stores_the_rows_a_window_draws() {
     );
 }
 
+/// A turn that received auto-injected context: the executor reports the
+/// blocks the runtime prepared, the way the real turn core does.
+struct InjectsContextExecutor;
+
+#[async_trait::async_trait]
+impl TurnExecutor for InjectsContextExecutor {
+    async fn execute(&self, _context: TurnContext) -> Result<TurnOutput, TurnError> {
+        Ok(TurnOutput {
+            text: "answer".to_string(),
+            injections: vec![crate::model::ContextInjection {
+                kind: "context".to_string(),
+                content: "workspace: bos".to_string(),
+                source: "runtime-context".to_string(),
+            }],
+            ..TurnOutput::default()
+        })
+    }
+}
+
+/// The context a turn was given rides its commit, so a terminal that reads the
+/// journal - not the desktop's live events - still draws what the model saw.
+/// It hangs on the prompt that opened the turn; the answer is not the row the
+/// request was given.
+#[tokio::test]
+async fn a_committed_turn_journals_the_context_it_was_given() {
+    let fix = Fixture::open_with(Arc::new(InjectsContextExecutor)).await;
+    let session_id = fix.create_session("injected context");
+    let outcome = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "what is in the workspace?".to_string(),
+            images: Vec::new(),
+        },
+    );
+    let execution_id: ExecutionId = accepted(&outcome)
+        .to_string()
+        .parse()
+        .expect("the operation names an execution");
+    wait_until("the turn to finish", || {
+        fix.session(session_id).and_then(|session| {
+            session
+                .executions
+                .iter()
+                .find(|execution| execution.execution_id == execution_id)
+                .map(|execution| execution.status)
+        }) == Some(ExecutionStatus::Completed)
+    })
+    .await;
+
+    let projection = fix.session(session_id).expect("the session");
+    let prompt = projection.messages.first().expect("the prompt row");
+    assert_eq!(prompt.role, MessageRole::User);
+    assert_eq!(
+        prompt.injections.len(),
+        1,
+        "the journal carries the injection: {:?}",
+        prompt.injections
+    );
+    assert_eq!(prompt.injections[0].source, "runtime-context");
+    assert_eq!(prompt.injections[0].content, "workspace: bos");
+    let answer = projection.messages.last().expect("the answer row");
+    assert_eq!(answer.role, MessageRole::Assistant);
+    assert!(
+        answer.injections.is_empty(),
+        "the request was given to the prompt, not the answer"
+    );
+}
+
+/// A turn that reports the context it was given and then fails before writing
+/// anything. Its commit carries no list, so a transcript that still shows the
+/// injected block can only have got it from the live fact.
+struct InjectsThenFailsExecutor;
+
+#[async_trait::async_trait]
+impl TurnExecutor for InjectsThenFailsExecutor {
+    async fn execute(&self, context: TurnContext) -> Result<TurnOutput, TurnError> {
+        context.progress.emit(TurnProgress::ContextInjected {
+            injections: vec![crate::model::ContextInjection {
+                kind: "context".to_string(),
+                content: "workspace: bos".to_string(),
+                source: "runtime-context".to_string(),
+            }],
+        });
+        Err(TurnError::new("the provider refused the request"))
+    }
+}
+
+/// The context a running turn was given is journaled before its commit, on the
+/// prompt row that opened it - the fact a terminal draws while the turn runs.
+#[tokio::test]
+async fn a_running_turn_journals_the_context_its_request_was_given() {
+    let fix = Fixture::open_with(Arc::new(InjectsThenFailsExecutor)).await;
+    let session_id = fix.create_session("live injected context");
+    let outcome = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "what is in the workspace?".to_string(),
+            images: Vec::new(),
+        },
+    );
+    let execution_id: ExecutionId = accepted(&outcome)
+        .to_string()
+        .parse()
+        .expect("the operation names an execution");
+    wait_until("the turn to settle", || {
+        fix.session(session_id).and_then(|session| {
+            session
+                .executions
+                .iter()
+                .find(|execution| execution.execution_id == execution_id)
+                .map(|execution| execution.status)
+        }) == Some(ExecutionStatus::Failed)
+    })
+    .await;
+
+    // Nothing was committed with an answer: the fold still owns the fact.
+    let projection = fix.session(session_id).expect("the session");
+    let prompt = projection.messages.first().expect("the prompt row");
+    assert_eq!(prompt.role, MessageRole::User);
+    assert_eq!(
+        prompt.injections.len(),
+        1,
+        "the live fact alone landed the injection: {:?}",
+        prompt.injections
+    );
+    assert_eq!(prompt.injections[0].source, "runtime-context");
+    assert_eq!(
+        projection.messages.len(),
+        1,
+        "a failed turn wrote no answer row"
+    );
+
+    // The store carries it too: a timeline page is built from the stored
+    // transcript, not from the fold, and the terminal's refresh reads that.
+    let timeline = match fix.query(
+        Some(session_id),
+        QueryPayload::SessionTimeline {
+            session_id,
+            count: 32,
+            known: None,
+        },
+    ) {
+        QueryResult::Session { session } => session.map(|session| *session),
+        other => panic!("timeline answered with {other:?}"),
+    }
+    .expect("the session exists");
+    let stored = timeline.messages.first().expect("the stored prompt");
+    assert_eq!(
+        stored.injections.len(),
+        1,
+        "the stored prompt carries the block: {:?}",
+        stored.injections
+    );
+    assert_eq!(stored.injections[0].source, "runtime-context");
+}
+
 /// A turn that fails after the model has written something.
 struct FailingAfterOutputExecutor;
 
@@ -3232,6 +3666,7 @@ async fn a_failed_turn_keeps_the_output_it_already_wrote() {
         CommandPayload::SendMessage {
             session_id,
             text: "try".to_string(),
+            images: Vec::new(),
         },
     );
     accepted(&outcome);
@@ -3712,6 +4147,105 @@ async fn a_timeline_projection_and_a_call_detail_answer_their_queries() {
     assert!(page.is_some(), "the page form answers the same session");
 }
 
+/// A timeline page is the rows the load prepended, not the whole widened
+/// window.
+///
+/// A terminal that holds the rows below the page prepends it and never
+/// re-reads its own history: shipping the widened window every page is what
+/// made scrolling a long chat quadratic, and the client's old code kept the
+/// wrong slice of it anyway.
+#[tokio::test]
+async fn a_timeline_page_is_the_rows_the_load_prepended() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let sessions = crate::store::sessions_dir(&workspace);
+    std::fs::create_dir_all(&sessions).unwrap();
+    let mut store = crate::store::Store::open_at(sessions);
+    let mut session = crate::model::Session::new("", "long chat");
+    for index in 0..(crate::store::WINDOW + 8) {
+        session
+            .messages
+            .push(crate::model::ChatMessage::user(format!("row {index}")));
+    }
+    let id = session.id.clone();
+    store.save(&session).expect("the long chat");
+    store.insert(session);
+
+    let config = runtime_config(&dir);
+    let host = RuntimeHost::open(config).await.expect("the Host opens");
+    let ctx = host.connection(Principal::local(host.local_uid()));
+    let session_id: SessionId = id.parse().expect("the session id");
+    let target = Target {
+        workspace_id: host.workspace_id(),
+        session_id: Some(session_id),
+    };
+    let first = host.handle_request(
+        &ctx,
+        Request::Query(QueryEnvelope {
+            target: Target {
+                workspace_id: host.workspace_id(),
+                session_id: Some(session_id),
+            },
+            payload: QueryPayload::SessionTimeline {
+                session_id,
+                count: 0,
+                known: None,
+            },
+        }),
+    );
+    let Response::Query(QueryResult::Session {
+        session: Some(first),
+    }) = first.response
+    else {
+        panic!("the timeline query was refused");
+    };
+    assert!(first.loaded_from > 0, "only the stored window is loaded");
+    assert_eq!(
+        first.messages.len(),
+        crate::store::WINDOW,
+        "the whole stored window, in one frame"
+    );
+
+    let older = host.handle_request(
+        &ctx,
+        Request::Query(QueryEnvelope {
+            target,
+            payload: QueryPayload::LoadOlderTimeline {
+                session_id,
+                count: 5,
+            },
+        }),
+    );
+    let Response::Query(QueryResult::Session {
+        session: Some(older),
+    }) = older.response
+    else {
+        panic!("the page query was refused");
+    };
+    assert_eq!(older.messages.len(), 5, "the page is what the load added");
+    assert_eq!(
+        older.loaded_from + 5,
+        first.loaded_from,
+        "the page ends where the held window begins"
+    );
+    assert_eq!(
+        older.tool_offset, 0,
+        "a page that starts where the document starts offsets nothing"
+    );
+    let last_row = older.loaded_from + older.messages.len() as u64 - 1;
+    let expected = format!("row {last_row}");
+    assert_eq!(
+        older.messages.last().map(|message| &message.text),
+        Some(&expected),
+        "the page is the rows directly above the held window"
+    );
+    assert_eq!(
+        older.messages.last().map(|message| message.message_id),
+        Some(MessageId::derived(&format!("{session_id}:{last_row}"))),
+        "and their row identities are the stored rows' own"
+    );
+}
+
 /// A timeline page cached before a command is not the answer after it.
 ///
 /// The terminal refreshes by asking for the page it holds, naming the version
@@ -3805,6 +4339,7 @@ async fn a_terminal_turn_is_in_the_store_a_window_opens() {
         CommandPayload::SendMessage {
             session_id,
             text: "hello from the terminal".to_string(),
+            images: Vec::new(),
         },
     ));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -3924,4 +4459,251 @@ async fn a_large_chat_is_listed_before_its_transcript_is_projected() {
         projection.messages.len() >= 12,
         "the deferred transcript is real"
     );
+}
+
+/// One attached picture, as a client sends it: a name, a MIME type and the
+/// base64 payload the providers decode.
+fn picture(name: &str, mime: &str, base64: &str) -> ImageAttachment {
+    ImageAttachment {
+        name: name.to_string(),
+        mime: mime.to_string(),
+        base64: base64.to_string(),
+    }
+}
+
+/// An executor that records what each turn was handed, so a test can prove
+/// what the Host SENT rather than only what it journalled.
+#[derive(Default)]
+struct RecordsTurns {
+    seen: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl RecordsTurns {
+    fn turns(&self) -> Vec<(String, Vec<String>)> {
+        self.seen.lock().expect("the turn log").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl TurnExecutor for RecordsTurns {
+    async fn execute(&self, context: TurnContext) -> Result<TurnOutput, TurnError> {
+        self.seen
+            .lock()
+            .expect("the turn log")
+            .push((context.text.clone(), context.images.clone()));
+        Ok(TurnOutput {
+            text: format!("[picture echo] {}", context.text),
+            ..TurnOutput::default()
+        })
+    }
+}
+
+/// An executor whose configured model declares text input only.
+struct TextOnlyModel;
+
+#[async_trait::async_trait]
+impl TurnExecutor for TextOnlyModel {
+    fn accepts_images(&self, _config: &SessionConfig) -> Option<bool> {
+        Some(false)
+    }
+
+    async fn execute(&self, _context: TurnContext) -> Result<TurnOutput, TurnError> {
+        Ok(TurnOutput::default())
+    }
+}
+
+/// A picture the reader attached is one request, not two: the Host journals the
+/// prompt row with the pictures NAMED, writes the picture itself to the stored
+/// row, and hands the executor the data URL a replay reads.
+#[tokio::test]
+async fn an_attached_picture_reaches_the_turn_and_the_prompt_row() {
+    let executor = Arc::new(RecordsTurns::default());
+    let fix = Fixture::open_with(executor.clone()).await;
+    let session_id = fix.create_session("pictures");
+    let outcome = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "what is this?".to_string(),
+            images: vec![picture("screen.png", "image/png", "Zg==")],
+        },
+    );
+    accepted(&outcome);
+    wait_until("the picture turn to settle", || {
+        fix.session(session_id).is_some_and(|session| {
+            session
+                .executions
+                .iter()
+                .any(|execution| execution.status == ExecutionStatus::Completed)
+        })
+    })
+    .await;
+    let projection = fix.session(session_id).expect("the session exists");
+    let prompt = projection
+        .messages
+        .iter()
+        .find(|message| message.role == MessageRole::User)
+        .expect("the prompt row");
+    assert_eq!(prompt.text, "what is this?");
+    assert_eq!(
+        prompt.images,
+        vec![ImageRef {
+            name: "screen.png".to_string(),
+            mime: "image/png".to_string(),
+            bytes: 1,
+        }]
+    );
+    // The turn ran with the picture: the executor saw the stored data URL.
+    let turns = executor.turns();
+    assert_eq!(turns.len(), 1, "one turn ran");
+    assert_eq!(turns[0].1, vec!["data:image/png;base64,Zg==".to_string()]);
+    // The stored row keeps the bytes, which is what a later turn replays.
+    let stored = {
+        let mut inner = fix.host.core.lock();
+        inner.repo.snapshot_of(&session_id.to_string())
+    };
+    let stored = stored.expect("the prompt row is in the store");
+    assert_eq!(
+        stored.messages[0].images,
+        vec!["data:image/png;base64,Zg==".to_string()]
+    );
+    // The journal names the picture and never carries it.
+    let journaled = fix
+        .host
+        .core
+        .journal
+        .all_events()
+        .into_iter()
+        .find_map(|event| match event.payload {
+            EventPayload::TurnRequested { images, .. } => Some(images),
+            _ => None,
+        })
+        .expect("a turn was requested");
+    assert_eq!(journaled.len(), 1);
+    assert_eq!(journaled[0].name, "screen.png");
+    assert_eq!(journaled[0].mime, "image/png");
+}
+
+/// A prompt may be pictures alone: the window's own composer sends the draft's
+/// images with no words, and the Host accepts the same turn.
+#[tokio::test]
+async fn a_turn_of_pictures_alone_is_accepted() {
+    let executor = Arc::new(RecordsTurns::default());
+    let fix = Fixture::open_with(executor.clone()).await;
+    let session_id = fix.create_session("a screenshot");
+    let outcome = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: String::new(),
+            images: vec![picture("shot.png", "image/png", "Zg==")],
+        },
+    );
+    accepted(&outcome);
+    wait_until("the picture-only turn to settle", || {
+        fix.session(session_id).is_some_and(|session| {
+            session
+                .executions
+                .iter()
+                .any(|execution| execution.status == ExecutionStatus::Completed)
+        })
+    })
+    .await;
+    let turns = executor.turns();
+    assert_eq!(turns.len(), 1);
+    assert!(turns[0].0.is_empty(), "the prompt carried no words");
+    assert_eq!(turns[0].1.len(), 1, "the picture was the turn");
+}
+
+/// The composer's own ceiling is the Host's: a client that never drew one
+/// cannot attach one picture more than the window would.
+#[tokio::test]
+async fn more_pictures_than_the_composer_allows_is_refused() {
+    let fix = Fixture::open().await;
+    let session_id = fix.create_session("too many");
+    let images = (0..=crate::runtime::contract::MAX_MESSAGE_IMAGES)
+        .map(|index| picture(&format!("shot{index}.png"), "image/png", "Zg=="))
+        .collect();
+    let outcome = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "every screenshot".to_string(),
+            images,
+        },
+    );
+    let CommandOutcome::Rejected { rejection, .. } = outcome else {
+        panic!("a message over the picture ceiling was accepted");
+    };
+    assert_eq!(rejection.code, RejectionCode::InvalidRequest);
+    assert!(
+        rejection.message.contains("at most"),
+        "the refusal names the ceiling: {}",
+        rejection.message
+    );
+}
+
+/// A picture the session's model does not read is refused before anything is
+/// journalled, the way the window refuses it before it queues the attachment.
+#[tokio::test]
+async fn a_picture_the_model_does_not_read_is_refused() {
+    let fix = Fixture::open_with(Arc::new(TextOnlyModel)).await;
+    let session_id = fix.create_session("text only");
+    let before = fix.status().journal_head;
+    let outcome = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "read this".to_string(),
+            images: vec![picture("screen.png", "image/png", "Zg==")],
+        },
+    );
+    let CommandOutcome::Rejected { rejection, .. } = outcome else {
+        panic!("a picture reached a text-only model");
+    };
+    assert_eq!(rejection.code, RejectionCode::InvalidRequest);
+    assert!(
+        rejection.message.contains("does not accept images"),
+        "the refusal says why: {}",
+        rejection.message
+    );
+    assert_eq!(fix.status().journal_head, before, "nothing was journalled");
+}
+
+/// A payload no provider decodes is refused here rather than by a provider that
+/// answers 400.
+#[tokio::test]
+async fn a_picture_below_the_transport_is_refused_before_the_journal() {
+    let fix = Fixture::open().await;
+    let session_id = fix.create_session("bad payload");
+    let before = fix.status().journal_head;
+    for images in [
+        vec![picture("scan.tiff", "image/tiff", "Zg==")],
+        vec![picture("screen.png", "image/png", "not base64")],
+        vec![picture("a/b.png", "image/png", "Zg==")],
+    ] {
+        let outcome = fix.command(
+            Some(session_id),
+            None,
+            CommandId::new(),
+            CommandPayload::SendMessage {
+                session_id,
+                text: "look".to_string(),
+                images,
+            },
+        );
+        let CommandOutcome::Rejected { rejection, .. } = outcome else {
+            panic!("a payload bsh does not send was accepted");
+        };
+        assert_eq!(rejection.code, RejectionCode::InvalidRequest);
+    }
+    assert_eq!(fix.status().journal_head, before, "nothing was journalled");
 }

@@ -35,7 +35,7 @@ test modules enforce it on each host.
 
 | Surface | macOS | Linux | Windows | Notes |
 |---|---|---|---|---|
-| Browser engine | yes | yes | yes | Windows Chrome/Chromium discovery (#326); fail-closed sandbox, no automatic --no-sandbox (#325); graceful tree shutdown (#327); native orphan reaper (#314); turn egress policy on navigation (#329) |
+| Browser engine | yes | yes | yes | Windows Chrome/Chromium discovery (#326); fail-closed sandbox, no automatic --no-sandbox (#325); graceful tree shutdown (#327); native orphan reaper (#314) plus a profile sweep at every launch and Host start, which reclaims an engine left by a hard-killed parent; on macOS and Linux every launch is also watched by a guardian process that stops the whole tree, through its group, when the owner dies however it dies (Windows needs none: the engine already sits in a kill-on-close job object); turn egress policy on navigation (#329) |
 | Terminal pane | yes | Wayland only | ConPTY software terminal | macOS/Linux draw the libghostty native surface; X11 shows an actionable message (#297). Windows spawns the shell via ConPTY and draws a vt100-parsed software screen (#296); it reports itself unconfined. A confined turn requires an explicit release before an unconfined shell starts (#323). |
 | Host terminal service (extensions) | sh | sh | PowerShell / cmd | native shell, dialect documented (#298) |
 | Settings / vault / secrets | yes | yes | yes | atomic multi-document commit (#310); owner-only secret files (#299) |
@@ -65,6 +65,14 @@ test modules enforce it on each host.
 - Runtime lifecycle tests (jobs, hooks, MCP, process runtime, bridge, browser
   reaper) run on the host CI lane; the process-lifecycle contract is the same
   on all three platforms because every runtime spawns through hostkit.
+- `scripts/verify-browser-engines.sh` checks the engine lifecycle end to end
+  without needing the app: a stub engine that leads its own process group names
+  a scratch profile, the owner dies by SIGKILL and by SIGTERM, and nothing may
+  name the profile afterwards while the profile itself is reclaimed. It also
+  takes a crash in the fork-to-exec window, and - when the host has Chrome or
+  Chromium - runs the same crash against a real browser tree, whose helpers all
+  name the profile. It prints `PASS`/`FAIL` per check and exits non-zero on a
+  failure, so it can gate a release.
 
 ## Honest limits
 
@@ -77,3 +85,7 @@ test modules enforce it on each host.
   headers); a ConPTY runtime integration test runs on the Windows CI lane.
 - WSL Bash cannot be confined by the Windows AppContainer backend; a confined
   turn refuses it rather than claiming an isolation it does not have.
+- The browser engine's guardian stops the engine however the OWNER dies, but it
+  is a process like any other: if it is killed by hand (or cannot be spawned at
+  all, which the launch reports) the engine falls back to the in-process
+  shutdown and the next start's sweep, which is why that sweep stays in place.

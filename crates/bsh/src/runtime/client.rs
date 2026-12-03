@@ -18,9 +18,9 @@ use std::time::Duration;
 
 use crate::runtime::contract::{
     ClientFrame, ClientInfo, ClientKind, CommandEnvelope, CommandOutcome, CommandPayload,
-    ControlEnvelope, ControlPayload, Cursor, FederationReport, HostStatus, PrincipalView,
-    QueryEnvelope, QueryPayload, QueryResult, Request, Response, ResponseFrame, ServerFrame,
-    Subscribe, Target, Welcome,
+    ControlEnvelope, ControlPayload, Cursor, FederationReport, HostStatus, ImageAttachment,
+    PrincipalView, QueryEnvelope, QueryPayload, QueryResult, Request, Response, ResponseFrame,
+    ServerFrame, Subscribe, Target, Welcome,
 };
 use crate::runtime::endpoint::{Endpoint, EndpointError};
 use crate::runtime::ids::{ClientInstanceId, CommandId, HostInstanceId, SessionId, WorkspaceId};
@@ -451,23 +451,29 @@ impl RuntimeClient {
     }
 
     /// Send a user turn to a session.
+    ///
+    /// `images` are the pictures the reader attached, in the order they
+    /// attached them; empty for a text-only turn. A turn may be pictures
+    /// alone, in which case `text` is empty.
     pub fn send_message(
         &self,
         session_id: SessionId,
         text: impl Into<String>,
+        images: Vec<ImageAttachment>,
     ) -> Result<CommandOutcome, ClientError> {
-        self.send_message_with_id(session_id, text, CommandId::new())
+        self.send_message_with_id(session_id, text, images, CommandId::new())
     }
 
     /// Retry a user turn with the original idempotency key after an unknown outcome.
     ///
-    /// The same text and command id return the Host's original outcome if it
-    /// already accepted the turn, and submit it once if the first request never
-    /// reached the Host.
+    /// The same text, pictures and command id return the Host's original
+    /// outcome if it already accepted the turn, and submit it once if the first
+    /// request never reached the Host.
     pub fn send_message_with_id(
         &self,
         session_id: SessionId,
         text: impl Into<String>,
+        images: Vec<ImageAttachment>,
         command_id: CommandId,
     ) -> Result<CommandOutcome, ClientError> {
         self.command(
@@ -476,6 +482,7 @@ impl RuntimeClient {
             CommandPayload::SendMessage {
                 session_id,
                 text: text.into(),
+                images,
             },
             command_id,
         )
@@ -673,6 +680,26 @@ impl RuntimeClient {
                 },
                 action_digest: approval.action_digest.clone(),
                 note,
+            },
+        )
+    }
+
+    /// Stop one background job the Host's turns started.
+    ///
+    /// A kill is a control, not a query, because it ends a process: the
+    /// Host's audit record and its authorization both apply, and a client
+    /// that could only read the roster could never free a machine the model
+    /// left busy. The outcome is a conflict when the job already settled or
+    /// the roster never held it, which the pane reports rather than retries.
+    pub fn kill_job(
+        &self,
+        session_id: Option<SessionId>,
+        job_id: &str,
+    ) -> Result<CommandOutcome, ClientError> {
+        self.control(
+            session_id,
+            ControlPayload::KillJob {
+                job_id: job_id.to_string(),
             },
         )
     }
@@ -1154,6 +1181,53 @@ impl RuntimeClient {
     pub fn browser(&self) -> Result<crate::runtime::contract::BrowserView, ClientError> {
         match self.query(None, QueryPayload::Browser)? {
             QueryResult::Browser { view } => Ok(*view),
+            other => Err(ClientError::Contract(format!(
+                "unexpected query result {other:?}"
+            ))),
+        }
+    }
+
+    /// The Host's live background-job roster.
+    ///
+    /// `session_id` filters to one conversation's jobs, which is the desktop
+    /// header chip's own scope; `None` reads every job the Host holds. The
+    /// roster lives in the executor's memory and is not journalled, so an
+    /// `unsupported` state means this build carries no job registry - not an
+    /// empty roster.
+    pub fn jobs(
+        &self,
+        session_id: Option<SessionId>,
+    ) -> Result<crate::runtime::contract::JobReport, ClientError> {
+        // The envelope carries no session, the way the child-run roster's
+        // does not: the filter is the payload's, and a query that named a
+        // conversation in the target would also pull this client into the
+        // Host's discovery sweep for a chat it is not displaying.
+        match self.query(None, QueryPayload::Jobs { session_id })? {
+            QueryResult::Jobs { report } => Ok(report),
+            other => Err(ClientError::Contract(format!(
+                "unexpected query result {other:?}"
+            ))),
+        }
+    }
+
+    /// One background job's captured output tail.
+    ///
+    /// `max_bytes` bounds the answer: `None` reads the whole ring, which is
+    /// already bounded by the registry. An id the roster no longer holds
+    /// answers `unknown`, a fact the pane shows instead of an error.
+    pub fn job_output(
+        &self,
+        job_id: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<crate::runtime::contract::JobOutputView, ClientError> {
+        match self.query(
+            None,
+            QueryPayload::JobOutput {
+                job_id: job_id.to_string(),
+                max_bytes,
+            },
+        )? {
+            QueryResult::JobOutput { output } => Ok(*output),
             other => Err(ClientError::Contract(format!(
                 "unexpected query result {other:?}"
             ))),

@@ -153,6 +153,31 @@ pub fn set_federation_profile(name: &str) -> bool {
 /// Keeping them in one place is what stops those three from drifting apart.
 pub const HEADLESS_COMMANDS: [&str; 5] = ["ext", "federation", "fed", "host", "tui"];
 
+/// The hidden mode a browser engine's guardian runs in.
+///
+/// A guardian is this same binary started with this argument: it watches the
+/// parent's death pipe and stops the launch it owns when that pipe closes. It
+/// is not a launch flag and not a command, which is why it is answered before
+/// either is parsed.
+pub const ENGINE_GUARDIAN_ARG: &str = "--engine-guardian";
+
+/// Run the hidden engine-guardian mode and return its exit code.
+///
+/// Called only by the binary, before any window or subcommand exists: the
+/// guardian is a child process of a launch, not a surface a reader uses.
+pub fn engine_guardian_main(args: &[String]) -> i32 {
+    browser::engine_guardian(args)
+}
+
+/// Start a guardian for every browser engine this process launches.
+///
+/// The binary turns this on once, before it dispatches any mode, so the window,
+/// `bsh host` and `bsh tui` all get the same guarantee: a browser that outlives
+/// the process that started it is stopped by a watcher that did not.
+pub fn enable_engine_guardian() {
+    browser::enable_engine_guardian();
+}
+
 /// The first bare argument, when it is not a command this build handles.
 ///
 /// A misspelt subcommand used to fall through to the GUI launch: the app then
@@ -283,6 +308,11 @@ pub fn run() {
     // that pair of braces rather than the only guarantee.
     caps::stop_bridge_pool();
     crate::extension::shutdown();
+    // The same for the browser engines. Their own `Drop` stops each one, but a
+    // handle another thread still holds would otherwise reach the end of the
+    // process with a Chromium child alive: this sweep is by the marker's
+    // launcher pid, so it stops exactly what this process started.
+    browser::stop_engines_at_exit();
 }
 
 #[cfg(test)]

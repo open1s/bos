@@ -568,6 +568,52 @@ fn dropping_the_engine_leaves_no_listener_and_no_child() {
     }
     assert!(closed, "the engine's port {port} is still open after Drop");
 }
+
+/// Issue #462, end to end: a LIVE engine's close reclaims the whole tree.
+///
+/// The port closing only proves the ROOT exited, and that is not the residue
+/// the reader saw in `ps`: Chromium's crashpad handler and its helpers detach
+/// into groups of their own and outlive a root that is merely signalled. The
+/// launch's private profile is the one identity every process of the tree
+/// names, so it is what the shutdown sweeps and what a survivor is found by.
+/// The profile is also the recovery record the shutdown removes ONLY once the
+/// tree is confirmed empty, which is why its absence is the second proof.
+#[test]
+fn dropping_a_live_engine_leaves_nothing_naming_its_profile() {
+    let origin = Origin::start(page());
+    let Some(engine) = engine() else {
+        return;
+    };
+    engine
+        .navigate_settling(&format!("http://127.0.0.1:{}/", origin.port), Settle::Idle)
+        .expect("the page should load");
+    let profile = engine.client().storage_dir().to_path_buf();
+    assert!(
+        profile.exists(),
+        "a live launch must keep its profile record: {}",
+        profile.display()
+    );
+    drop(engine);
+    // A READ: a refused table read (`None`) is never "nothing matched", so it
+    // fails here instead of passing as a clean tree.
+    let holders = super::reap::ProcessTable::matching(
+        &super::reap::SystemProcesses,
+        &profile.display().to_string(),
+    );
+    let left = holders.expect("the process table is readable");
+    assert!(
+        left.is_empty(),
+        "the closed engine left {:?} naming {}",
+        left.iter().map(|row| row.pid).collect::<Vec<_>>(),
+        profile.display()
+    );
+    assert!(
+        !profile.exists(),
+        "a confirmed tree takes the profile record back: {}",
+        profile.display()
+    );
+}
+
 #[test]
 fn the_browser_model_is_fed_by_the_live_engine() {
     let origin = Origin::start(page());

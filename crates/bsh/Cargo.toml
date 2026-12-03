@@ -91,6 +91,17 @@ tokio = { workspace = true }
 # the lock graph through skim's unconditional ratatui link, so naming it here
 # adds no package; the GUI binary keeps its own GPUI frame and never touches it.
 ratatui = "0.30"
+# The terminal's clipboard. A window reaches the pasteboard through GPUI; a
+# terminal has no window, and bracketed paste carries text only, so a picture a
+# reader copies in another application can reach `bsh tui` only through the
+# platform API. `image-data` is the feature that exposes `get_image`, and it is
+# the whole reason this dependency is here; the crate already builds against
+# image 0.25, the copy this crate decodes with.
+#
+# An inline table, not a `[dependencies.arboard]` header: a header here would
+# swallow every dependency key below it into that table.
+arboard = { version = "3", features = ["image-data"] }
+
 # The terminal interface measures rows in CELLS, not characters: a CJK
 # ideograph or an emoji takes two columns, so counting `chars()` would push a
 # Chinese session title past the frame's right border and wrap a paragraph

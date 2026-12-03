@@ -119,6 +119,25 @@ impl HostOptions {
     }
 }
 
+/// Take back the browser engines a hard-killed Host left behind.
+///
+/// Chromium is a real child process, and quitting the Host by signal skips the
+/// drop that stops it, so the next Host start is the first place a sweep can
+/// run. A live window's engine still has its parent, and the sweep leaves it
+/// alone; only a reparented one is reaped.
+fn reclaim_leftover_engines() {
+    crate::browser::reap_orphans();
+}
+
+/// Stop the engines this process launched before its exit code is returned.
+///
+/// The Host is a long-running process whose browser tool can launch engines, so
+/// both runtime surfaces end the same way the window does: a sweep by this pid's
+/// markers, which cannot reach a second instance's browsers.
+fn stop_launched_engines() {
+    crate::browser::stop_engines_at_exit();
+}
+
 /// Run `bsh host` and return its exit code.
 pub(crate) fn host_main(args: &[String]) -> i32 {
     let options = match HostOptions::parse(args) {
@@ -133,6 +152,7 @@ pub(crate) fn host_main(args: &[String]) -> i32 {
             return 2;
         }
     };
+    reclaim_leftover_engines();
     let config = match build_config(options) {
         Ok(config) => config,
         Err(message) => {
@@ -150,13 +170,17 @@ pub(crate) fn host_main(args: &[String]) -> i32 {
             return 1;
         }
     };
-    match runtime.block_on(serve(config)) {
+    let code = match runtime.block_on(serve(config)) {
         Ok(()) => 0,
         Err(message) => {
             crate::runtime::report(message);
             1
         }
-    }
+    };
+    // A serving Host can have launched browser engines for its tools; none may
+    // outlive the process that opened them.
+    stop_launched_engines();
+    code
 }
 
 fn build_config(options: HostOptions) -> Result<RuntimeConfig, String> {
@@ -352,6 +376,9 @@ pub(crate) fn tui_main(args: &[String]) -> i32 {
     let log_dir = crate::settings::dir().join("log");
     let _ = std::fs::create_dir_all(&log_dir);
     logging::init_tracing_file_only(&log_dir, "bsh");
+    // This process may end up owning the Host, and a Host left by a previous
+    // `bsh tui` that was killed hard left its engines behind.
+    reclaim_leftover_engines();
     let config = tui_config(&options);
     let workspace =
         (!config.workspace_root.as_os_str().is_empty()).then(|| config.workspace_root.clone());
@@ -369,6 +396,9 @@ pub(crate) fn tui_main(args: &[String]) -> i32 {
     if let crate::runtime::embed::Authority::Started(host) = authority {
         host.stop();
     }
+    // The terminal's browser tools launch engines in this process too, so the
+    // same sweep the window runs at its end runs here.
+    stop_launched_engines();
     match outcome {
         Ok(()) => 0,
         Err(error) => {

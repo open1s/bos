@@ -36,6 +36,7 @@ Priority:
 | TUI-R020 | Capability browser shows scope and binding | P1 | Granted/requested/denied/expired states distinct |
 | TUI-R021 | Theme and keymap are configurable | P2 | Preferences persist per client |
 | TUI-R022 | Shared Application Contract is transport-neutral for Web/Mobile | P1 | Contract tests do not import Ratatui types |
+| TUI-R023 | Composer accepts a picture the way the window does - a copied image (`^V`), a pasted/dropped path and `/attach <path>` - and sends it to the model on the same turn | P0 | `tui::images` intake/ceiling tests and `tui::app::a_picture_attached_in_the_terminal_reaches_the_turn` pass; a queued picture line keeps its attachments |
 
 ## 2. Epics and user stories
 

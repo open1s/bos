@@ -370,6 +370,8 @@ mod tests {
             at: at(second),
             execution_id: Some(ExecutionId::new()),
             compaction: false,
+            injections: Vec::new(),
+            images: Vec::new(),
         }
     }
 

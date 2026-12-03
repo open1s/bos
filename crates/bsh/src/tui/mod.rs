@@ -16,6 +16,7 @@ mod app;
 mod board;
 mod editor;
 mod export;
+mod images;
 mod menu;
 mod nav;
 mod picker;

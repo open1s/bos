@@ -138,7 +138,7 @@ fn a_terminal_client_creates_a_session_and_reads_a_turn_over_local_ipc() {
     assert!(named.diff.is_none());
 
     let outcome = client
-        .send_message(session, "hello over the socket")
+        .send_message(session, "hello over the socket", Vec::new())
         .expect("send turn");
     let execution: ExecutionId = match outcome {
         CommandOutcome::Accepted { operation_id, .. } => {

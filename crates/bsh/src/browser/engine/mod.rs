@@ -25,6 +25,7 @@
 //! cadence adapts: fast while the page changes, idle once it does not.
 
 pub(crate) mod cdp;
+pub(crate) mod guardian;
 pub(crate) mod reap;
 
 use std::sync::atomic::{AtomicU64, Ordering};

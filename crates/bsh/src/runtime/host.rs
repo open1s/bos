@@ -34,9 +34,10 @@ use crate::runtime::contract::{
     ApprovalDecision, ApprovalRequest, ApprovalStatus, ApprovalTarget, ApprovalView,
     CommandEnvelope, CommandOutcome, CommandPayload, ControlEnvelope, ControlPayload, Cursor,
     CursorExpired, EventEnvelope, EventPayload, ExecutionActivity, ExecutionStatus, GoalState,
-    HostActivity, HostPhase, HostStatus, MessageRole, PlanItemStatus, PlanItemView, PrincipalView,
-    ProtocolError, ProtocolErrorCode, QueryEnvelope, QueryPayload, QueryResult, Rejection,
-    RejectionCode, Request, Response, SessionConfig, SessionGoalView, SessionProjection,
+    HostActivity, HostPhase, HostStatus, ImageAttachment, ImageRef, MAX_IMAGE_BYTES,
+    MAX_MESSAGE_IMAGE_BYTES, MAX_MESSAGE_IMAGES, MessageRole, PlanItemStatus, PlanItemView,
+    PrincipalView, ProtocolError, ProtocolErrorCode, QueryEnvelope, QueryPayload, QueryResult,
+    Rejection, RejectionCode, Request, Response, SessionConfig, SessionGoalView, SessionProjection,
     SessionSummary, ShutdownMode, Snapshot, Subscribe, Subscribed, TrajectoryRowView,
 };
 use crate::runtime::executor::{
@@ -147,6 +148,9 @@ struct LedgerEntry {
 
 struct ExecutionRecord {
     session_id: SessionId,
+    /// The projected id of the prompt row that opened this turn, so a fact
+    /// about that row - the context it was given - is journaled against it.
+    message_id: MessageId,
     status: ExecutionStatus,
     handle: Option<JoinHandle<()>>,
     /// The running turn's steer slot; the executor attaches the mailbox once
@@ -799,6 +803,75 @@ impl Core {
         }
     }
 
+    /// Admit the pictures one `SendMessage` carries, or say why the turn cannot
+    /// carry them.
+    ///
+    /// The window's composer ceilings are enforced here as well, because the
+    /// Host is the party that decides what a session's turn may carry: a client
+    /// that never drew a limit cannot attach one picture more than the window
+    /// would, and a picture the model cannot read is refused before anything is
+    /// journalled rather than at a provider that answers 400.
+    ///
+    /// The model check is the executor's: only it has the settings that
+    /// resolved this session's model, and its `None` means it cannot say - a
+    /// Host with no settings has no declaration to read - so the turn is
+    /// accepted and the request builder decides.
+    fn admit_images(
+        &self,
+        inner: &Inner,
+        session_id: SessionId,
+        images: Vec<ImageAttachment>,
+    ) -> Result<Vec<ImageAttachment>, String> {
+        if images.is_empty() {
+            return Ok(images);
+        }
+        if images.len() > MAX_MESSAGE_IMAGES {
+            return Err(format!(
+                "a message carries at most {MAX_MESSAGE_IMAGES} images; {} were attached",
+                images.len()
+            ));
+        }
+        let mut encoded = 0usize;
+        for image in &images {
+            // A name is what the attachment row draws, and the payload has to
+            // be base64 of a MIME type both providers decode.
+            if !image.is_well_formed() {
+                return Err(format!(
+                    "`{}` is not an image bsh sends: a file name and a png, jpeg, webp or gif payload are required",
+                    image.name
+                ));
+            }
+            if image.decoded_len() > MAX_IMAGE_BYTES {
+                return Err(format!(
+                    "`{}` is {} bytes; one image carries at most {MAX_IMAGE_BYTES}",
+                    image.name,
+                    image.decoded_len()
+                ));
+            }
+            encoded = encoded.saturating_add(image.base64.len());
+        }
+        // The transport bound, checked before the frame is cut in half: one
+        // command carries one turn, and a turn's pictures are the largest
+        // command a client sends.
+        if encoded > MAX_MESSAGE_IMAGE_BYTES {
+            return Err(format!(
+                "the images total {encoded} encoded bytes; one message carries at most {MAX_MESSAGE_IMAGE_BYTES}"
+            ));
+        }
+        let config = inner
+            .projections
+            .session(session_id)
+            .map(|session| session.config.clone())
+            .unwrap_or_else(|| self.executor.default_config());
+        if self.executor.accepts_images(&config) == Some(false) {
+            return Err(
+                "the model this session runs does not accept images; choose one that reads them"
+                    .to_string(),
+            );
+        }
+        Ok(images)
+    }
+
     fn accepted(command_id: CommandId, operation_id: OperationId) -> CommandOutcome {
         CommandOutcome::Accepted {
             command_id,
@@ -1007,7 +1080,7 @@ impl Core {
                     count
                 };
                 inner.repo.hydrate(&id);
-                inner.repo.load_older(&id, count);
+                let added = inner.repo.load_older(&id, count);
                 let session = inner.repo.snapshot_of(&id);
                 let version = inner
                     .projections
@@ -1016,28 +1089,24 @@ impl Core {
                 let permission = self.executor.default_config().permission;
                 let projection = session.map(|session| {
                     if timeline {
-                        // One page back: the client already holds the rows
-                        // below this one and prepends them.
-                        let mut page = session.clone();
-                        page.messages.truncate(count);
+                        // The rows the load prepended, not the whole widened
+                        // window: the client holds the rows below this page
+                        // already and only prepends what it lacks.
                         with_live_state(
                             &inner,
                             session_id,
-                            inner.repo.timeline_of(&page, &permission, version),
+                            inner
+                                .repo
+                                .timeline_front(&session, &permission, version, added),
                         )
                     } else {
                         inner.repo.project(&session, &permission, version)
                     }
                 });
-                if timeline {
-                    // The widened page serves this client until another
-                    // interface installs a full projection.
-                    if let Some(view) = projection.as_ref() {
-                        inner
-                            .projections
-                            .remember_timeline(session_id, version, view.clone());
-                    }
-                } else if let Some(projection) = projection.clone() {
+                // A timeline page is not cached: the cached view stands for a
+                // whole window, and a refresh that read it would take a page
+                // for one. The next refresh builds its tail from the repo.
+                if !timeline && let Some(projection) = projection.clone() {
                     inner.projections.install(projection);
                 }
                 QueryResult::Session {
@@ -1278,6 +1347,19 @@ impl Core {
             // conversation: a terminal that opened a chat asks for that
             // lineage, and one that asked for the Host's whole roster gets
             // every run it holds.
+            // Jobs are the executor's live roster: it is the registry the
+            // turns wrote, so a terminal that asks for a chat's jobs lists the
+            // jobs the desktop's header chip lists. The filter is the
+            // conversation, and a query with none named reads the whole Hold.
+            QueryPayload::Jobs { session_id } => {
+                let session = session_id.map(|id| id.to_string());
+                QueryResult::Jobs {
+                    report: self.executor.jobs(session.as_deref()),
+                }
+            }
+            QueryPayload::JobOutput { job_id, max_bytes } => QueryResult::JobOutput {
+                output: Box::new(self.executor.job_output(&job_id, max_bytes)),
+            },
             QueryPayload::Subagents { session_id } => QueryResult::Subagents {
                 report: self
                     .executor
@@ -1749,14 +1831,28 @@ impl Core {
                     None,
                 ))
             }
-            CommandPayload::SendMessage { session_id, text } => {
+            CommandPayload::SendMessage {
+                session_id,
+                text,
+                images,
+            } => {
                 self.require_session(inner, envelope, *session_id)?;
-                if text.trim().is_empty() {
+                if text.trim().is_empty() && images.is_empty() {
                     return Err(Self::refuse(
                         RejectionCode::InvalidRequest,
                         "message text is empty",
                     ));
                 }
+                // The composer's own ceilings, enforced here as well: a client
+                // that never drew a limit must not attach one picture more
+                // than the window would, and a picture the model cannot read
+                // is refused before anything is journalled rather than at a
+                // provider that answers 400.
+                let images = self
+                    .admit_images(inner, *session_id, images.clone())
+                    .map_err(|why| Self::refuse(RejectionCode::InvalidRequest, why))?;
+                let data_urls: Vec<String> = images.iter().map(ImageAttachment::data_url).collect();
+                let refs: Vec<ImageRef> = images.iter().map(ImageRef::of).collect();
                 // The window writes this same lock file. Refuse rather than
                 // queue behind a turn another process is writing.
                 let Some(turn_lock) = inner.repo.try_turn_lock(&session_id.to_string()) else {
@@ -1818,7 +1914,11 @@ impl Core {
                 // Write the reader's turn and an empty answer row before the
                 // model is asked anything. The row is what a restart resumes
                 // from and what a tool fact lands on while the turn runs.
-                let store_row = match inner.repo.begin_turn(&session_id.to_string(), text) {
+                let store_row = match inner.repo.begin_turn(
+                    &session_id.to_string(),
+                    text,
+                    &data_urls,
+                ) {
                     Ok(base) => {
                         if let Some(session) = inner.repo.snapshot_of(&session_id.to_string()) {
                             inner
@@ -1837,6 +1937,7 @@ impl Core {
                 let draft = EventDraft::new(EventPayload::TurnRequested {
                     message_id,
                     text: text.clone(),
+                    images: refs,
                     command_id,
                     payload_hash: payload_hash.clone(),
                 })
@@ -1849,6 +1950,7 @@ impl Core {
                     execution_id,
                     ExecutionRecord {
                         session_id: *session_id,
+                        message_id,
                         status: ExecutionStatus::Queued,
                         handle: None,
                         steer: SteerHandle::default(),
@@ -1861,6 +1963,7 @@ impl Core {
                         execution_id,
                         session_id: *session_id,
                         text: text.clone(),
+                        images: data_urls,
                         history,
                         transcript,
                         config,
@@ -2640,6 +2743,10 @@ impl Core {
         let access = match &envelope.payload {
             ControlPayload::DecideApproval { .. } => Access::Approve,
             ControlPayload::Steer { .. } => Access::Mutate,
+            // Stopping a process a turn started is a runtime mutation, the
+            // same class as steering a turn: it changes work this Host is
+            // already doing and grants no new authority.
+            ControlPayload::KillJob { .. } => Access::Mutate,
             ControlPayload::Shutdown { .. } => Access::Shutdown,
         };
         if let Err(rejection) =
@@ -2674,6 +2781,32 @@ impl Core {
             ) {
                 Ok(()) => Self::accepted(command_id, OperationId::new(execution_id)),
                 Err(rejection) => Self::rejected(command_id, rejection),
+            },
+            ControlPayload::KillJob { job_id } => match self.executor.kill_job(job_id) {
+                Ok(()) => {
+                    let session = envelope
+                        .target
+                        .session_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_else(|| String::from("the Host's whole roster"));
+                    self.audit.try_record(&AuditRecord::new(
+                        ctx.principal.view.id.clone(),
+                        "job_kill",
+                        self.workspace_id,
+                        "allowed",
+                        format!(
+                            "background job {job_id} stopped by {} in conversation {session}",
+                            ctx.principal.view.display
+                        ),
+                    ));
+                    Self::accepted(command_id, OperationId::new(job_id.clone()))
+                }
+                // A kill that reached no process is a conflict, not a
+                // malformed command: the id was well formed and the job it
+                // names is gone or already settled.
+                Err(error) => {
+                    Self::rejected(command_id, Self::refuse(RejectionCode::Conflict, error))
+                }
             },
             ControlPayload::Shutdown { mode } => {
                 let operation = OperationId::new("host");
@@ -2952,6 +3085,7 @@ impl Core {
             session_id: turn.session_id,
             execution_id: turn.execution_id,
             text: turn.text,
+            images: turn.images,
             history: turn.history,
             transcript: turn.transcript,
             config: turn.config,
@@ -3078,6 +3212,51 @@ impl Core {
                     }
                     continue;
                 }
+                // A turn's request is assembled before its first token, and the
+                // context it was given is a fact the moment it is known. The
+                // store keeps it on the prompt row - a terminal reads its
+                // transcript from the store - and the journal hands it to every
+                // client watching, so the injected blocks appear while the turn
+                // runs rather than when it settles.
+                if let TurnProgress::ContextInjected { injections } = &progress {
+                    let mut inner = core.lock();
+                    let Some(record) = inner.executions.get(&execution_id) else {
+                        break;
+                    };
+                    if !is_live(record.status) {
+                        // A settled turn's injections ride its commit; this
+                        // fact is stale, and a terminal fact is never followed
+                        // by traffic from that turn.
+                        break;
+                    }
+                    let message_id = record.message_id;
+                    if let Some(row) = inner.turn_rows.get(&execution_id).copied() {
+                        let id = row.session_id.to_string();
+                        if let Err(error) = inner
+                            .repo
+                            .record_prompt_injections(&id, row.row, injections)
+                        {
+                            log::warn!(
+                                "session {session_id}: the injected context was not stored: {error}"
+                            );
+                        }
+                    }
+                    let draft = EventDraft::new(EventPayload::ContextInjected {
+                        message_id,
+                        injections: injections
+                            .iter()
+                            .map(crate::runtime::session_repo::injection_view)
+                            .collect(),
+                    })
+                    .session(session_id)
+                    .execution(execution_id)
+                    .caused_by("executor");
+                    if let Err(error) = core.append_and_apply(&mut inner, draft) {
+                        core.fail_closed(&mut inner, &error);
+                        break;
+                    }
+                    continue;
+                }
                 let payload = match progress {
                     TurnProgress::ToolCallStarted {
                         step,
@@ -3106,8 +3285,11 @@ impl Core {
                     // The plan is durable session state, so it is journalled
                     // like a tool call instead of broadcast as activity: a
                     // client that reconnects reads the same list.
-                    // Handled above, before the generic mapping.
-                    TurnProgress::SteerTaken { .. } | TurnProgress::SteerWithdrawn { .. } => {
+                    // Handled above, before the generic mapping: it lands on the
+                    // prompt row and is journaled while the turn runs.
+                    TurnProgress::SteerTaken { .. }
+                    | TurnProgress::SteerWithdrawn { .. }
+                    | TurnProgress::ContextInjected { .. } => {
                         continue;
                     }
                     TurnProgress::PlanUpdated { items } => EventPayload::PlanUpdated {
@@ -3292,6 +3474,16 @@ impl Core {
                     message_id: MessageId::new(),
                     text: output.text,
                     usage: output.usage,
+                    // What the request was given rides the commit: the
+                    // journal's projection is what serves a terminal's
+                    // first page, and the injected context is stored
+                    // beside the answer it opened. The same preview cut a
+                    // timeline page uses keeps a persona from bloating
+                    // every turn's fact.
+                    injections: injections
+                        .iter()
+                        .map(crate::runtime::session_repo::injection_view)
+                        .collect(),
                 }),
             ),
             Err(error) => (
@@ -3648,6 +3840,11 @@ struct PreparedTurn {
     execution_id: ExecutionId,
     session_id: SessionId,
     text: String,
+    /// The attached pictures this turn sends, as stored data URLs.
+    ///
+    /// The row was written with the same URLs, so the live request and a
+    /// resumed replay read one picture from one place.
+    images: Vec<String>,
     history: Vec<HistoryMessage>,
     /// The stored rows the turn replays, with their tool traffic and images.
     transcript: Vec<crate::model::ChatMessage>,

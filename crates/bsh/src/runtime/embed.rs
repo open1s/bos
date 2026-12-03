@@ -234,7 +234,9 @@ mod tests {
         let (client, _frames) =
             RuntimeClient::connect(&data_dir, crate::runtime::client::tui_info()).unwrap();
         let session = client.create_session("embedded host").unwrap();
-        let outcome = client.send_message(session, "hello in process").unwrap();
+        let outcome = client
+            .send_message(session, "hello in process", Vec::new())
+            .unwrap();
         let CommandOutcome::Accepted { .. } = outcome else {
             panic!("the embedded Host rejected the turn: {outcome:?}");
         };

@@ -26,6 +26,12 @@ pub(crate) fn record_skills(
 ///
 /// Does nothing when the row is not the user prompt a turn was opened from, so
 /// a cancelled or malformed turn cannot write display-only facts onto an answer.
+///
+/// A row that already carries its blocks is left alone. The Host writes this
+/// fact when the turn's request is assembled - that is what a terminal shows
+/// while the turn runs - and settlement repeats the same list; running the
+/// persona dedup a second time would turn the first turn's full persona into the
+/// empty placeholder the NEXT turn carries.
 pub(crate) fn record_injections(
     session: &mut Session,
     index: usize,
@@ -37,7 +43,7 @@ pub(crate) fn record_injections(
     let Some(row) = session.messages.get_mut(index) else {
         return;
     };
-    if row.role != Role::User {
+    if row.role != Role::User || !row.injections.is_empty() {
         return;
     }
     let mut recorded = Vec::with_capacity(injections.len());

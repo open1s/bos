@@ -33,7 +33,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Bytes of merged output a job keeps by default.
 pub const DEFAULT_OUTPUT_CAP: usize = 64 * 1024;
@@ -191,6 +191,15 @@ pub struct BackgroundJob {
     pub started_at: Instant,
     /// When the process settled, if it has.
     pub finished_at: Option<Instant>,
+    /// When the process was spawned, on the wall clock.
+    ///
+    /// The monotonic pair above is what a duration is computed from, because a
+    /// wall clock can jump. This pair is what a roster row prints as a time, and
+    /// a reader who asks when the job started means the clock on their own wall,
+    /// not the number of seconds since the machine booted.
+    pub started_at_wall: SystemTime,
+    /// When the process settled, on the wall clock, if it has.
+    pub finished_at_wall: Option<SystemTime>,
     /// The bounded tail of merged stdout and stderr.
     pub output: BoundedRing,
     /// The process id, once the host assigned it.
@@ -233,6 +242,8 @@ impl BackgroundJob {
             status: self.status,
             started_at: self.started_at,
             finished_at: self.finished_at,
+            started_at_wall: self.started_at_wall,
+            finished_at_wall: self.finished_at_wall,
             pid: self.pid,
             duration_ms: self.duration_ms(now),
             output_len: self.output.len(),
@@ -261,6 +272,15 @@ pub struct JobSummary {
     pub started_at: Instant,
     /// When it settled, if it has.
     pub finished_at: Option<Instant>,
+    /// When it was spawned, on the wall clock.
+    ///
+    /// The monotonic pair above is what a duration is computed from, because a
+    /// wall clock can jump. This pair is what a roster row prints as a time, and
+    /// a reader who asks when the job started means the clock on their own wall,
+    /// not the number of seconds since the machine booted.
+    pub started_at_wall: SystemTime,
+    /// When it settled, on the wall clock, if it has.
+    pub finished_at_wall: Option<SystemTime>,
     /// The process id, when known.
     pub pid: Option<u32>,
     /// Elapsed milliseconds at the instant the snapshot was taken.
@@ -315,6 +335,7 @@ fn publish_settled(job: &mut BackgroundJob) -> bool {
     }
     job.status = status;
     job.finished_at = Some(Instant::now());
+    job.finished_at_wall = Some(SystemTime::now());
     true
 }
 
@@ -393,6 +414,8 @@ impl JobRegistry {
             status: JobStatus::Running,
             started_at: Instant::now(),
             finished_at: None,
+            started_at_wall: SystemTime::now(),
+            finished_at_wall: None,
             output: BoundedRing::new(self.output_cap),
             pid: None,
             cwd: cwd.into(),
@@ -627,6 +650,32 @@ impl JobRegistry {
             .filter(|job| job.session == session)
             .map(|job| job.summary(now))
             .collect()
+    }
+
+    /// Every job on the roster, newest first, whichever session owns it.
+    ///
+    /// A Host answers a roster query with no conversation named from here: it
+    /// reads every job the registry still holds, which is what "all of them"
+    /// means for a process-wide registry.
+    pub fn list_all(&self) -> Vec<JobSummary> {
+        let now = Instant::now();
+        let state = self.lock();
+        state
+            .jobs
+            .iter()
+            .rev()
+            .map(|job| job.summary(now))
+            .collect()
+    }
+
+    /// The roster's job bound: the oldest job is dropped past it.
+    pub fn job_cap(&self) -> usize {
+        self.job_cap
+    }
+
+    /// The output bytes one job keeps.
+    pub fn output_cap(&self) -> usize {
+        self.output_cap
     }
 
     /// One job full record, for tests and tool results.

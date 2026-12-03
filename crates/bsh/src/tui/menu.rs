@@ -219,6 +219,12 @@ const COMMANDS: &[Command] = &[
         arguments: Arguments::None,
     },
     Command {
+        name: "/attach",
+        detail: "attach a picture file to this prompt, the way a window drop does",
+        bare: false,
+        arguments: Arguments::Free,
+    },
+    Command {
         name: "/browser",
         detail: "the page the agent's browser tools read",
         bare: true,
@@ -350,6 +356,18 @@ const COMMANDS: &[Command] = &[
         detail: "list the commands and keys",
         bare: true,
         arguments: Arguments::None,
+    },
+    Command {
+        name: "/jobs",
+        detail: "the background jobs this Host runs; a number opens one's output, `all` every job, `kill <n>` stops one",
+        bare: true,
+        // `kill` needs the row it stops, so it is not a word a pick can
+        // complete on its own: the detail names the form, and the parser takes
+        // the row with it.
+        arguments: Arguments::Words(&[Word {
+            text: "all",
+            detail: "every job the Host holds, not only this conversation's",
+        }]),
     },
     Command {
         name: "/mcp",

@@ -38,11 +38,12 @@ use react::llm::Content;
 
 use super::contract::{
     BrowserElementView, BrowserView, CatalogueView, ExtensionView, ExtensionsReport,
-    FederationGrantView, FederationPeerView, FederationReport, McpServerView, MemoryReport,
-    MessageRole, ProviderModels, ReviewReport, SessionConfig, SessionConfigChange, SettingEdit,
-    SettingsReport, SettingsRowView, SettingsSectionView, SkillView, SubagentReport,
-    SubagentRunView, TaskAttemptView, TaskBoardReport, TaskDetailReport, TaskRowView,
-    TaskSectionView, WorkspaceChangeView, WorkspaceDiffView, WorkspaceEntryView, WorkspaceReport,
+    FederationGrantView, FederationPeerView, FederationReport, JobOutputView, JobReport,
+    JobRowView, McpServerView, MemoryReport, MessageRole, ProviderModels, ReviewReport,
+    SessionConfig, SessionConfigChange, SettingEdit, SettingsReport, SettingsRowView,
+    SettingsSectionView, SkillView, SubagentReport, SubagentRunView, TaskAttemptView,
+    TaskBoardReport, TaskDetailReport, TaskRowView, TaskSectionView, WorkspaceChangeView,
+    WorkspaceDiffView, WorkspaceEntryView, WorkspaceReport,
 };
 use super::executor::{
     CompactContext, CompactionOutput, ProgressHandle, TurnContext, TurnError, TurnExecutor,
@@ -1074,6 +1075,31 @@ fn subagent_phase(status: &str, steps: usize, pending: usize) -> &'static str {
     }
 }
 
+/// One registry job as the protocol's roster row.
+///
+/// The status word is the registry's own spelling (`running`, `succeeded`,
+/// `failed`, `killed`), so a client that compares against a literal and the
+/// registry that wrote it cannot drift. The two times are the wall-clock pair
+/// the registry records for display; the duration stays the monotonic figure,
+/// which is the one that cannot be skewed by a clock adjustment mid-run.
+fn job_row_view(job: &agent::jobs::JobSummary) -> JobRowView {
+    JobRowView {
+        job_id: job.id.clone(),
+        tool: job.tool.clone(),
+        command: job.command.clone(),
+        status: job.status.as_str().to_string(),
+        exit_code: job.status.exit_code(),
+        duration_ms: job.duration_ms,
+        started_at: Some(chrono::DateTime::<chrono::Utc>::from(job.started_at_wall)),
+        finished_at: job
+            .finished_at_wall
+            .map(chrono::DateTime::<chrono::Utc>::from),
+        pid: job.pid,
+        output_len: job.output_len,
+        output_dropped: job.output_dropped,
+    }
+}
+
 /// One host status row as the protocol's extension view.
 ///
 /// The fallbacks are the desktop row's: a package that declares no display
@@ -2072,6 +2098,98 @@ impl TurnExecutor for AgentExecutor {
         self.browser_report()
     }
 
+    /// The background jobs this Host's turns started, newest first.
+    ///
+    /// The registry is the one `caps::build_agent` hands every turn, so a job
+    /// the model started is a job this reports - there is no second roster to
+    /// disagree with the tool's answer. Nothing is spawned here: a query reads
+    /// what the tools already wrote, which is why opening the pane is free.
+    ///
+    /// A conversation with no job answers an empty roster in the `ready` state.
+    /// That is a different fact from `unsupported`: the registry exists and
+    /// nothing was started, rather than the build being unable to start one.
+    fn jobs(&self, session: Option<&str>) -> JobReport {
+        let roster = match session {
+            Some(session) => self.jobs.list_for_session(session),
+            None => self.jobs.list_all(),
+        };
+        let running = roster.iter().filter(|job| job.is_running()).count() as u64;
+        JobReport {
+            state: "ready".to_string(),
+            jobs: roster.iter().map(job_row_view).collect(),
+            running,
+            cap: self.jobs.job_cap(),
+            output_cap: self.jobs.output_cap(),
+        }
+    }
+
+    /// One job's captured tail, read from the ring the tool wrote.
+    ///
+    /// The ring is bounded, so `dropped` counts what the bound already lost
+    /// before this answer: a caller that printed the tail without saying so
+    /// would show a fragment as if it were the whole output.
+    fn job_output(&self, id: &str, max_bytes: Option<usize>) -> JobOutputView {
+        let id = id.trim();
+        match self.jobs.output_tail(id, max_bytes) {
+            Some(output) => JobOutputView {
+                job_id: id.to_string(),
+                text: output.text,
+                bytes: output.bytes,
+                dropped: output.dropped,
+                state: "ready".to_string(),
+            },
+            None => JobOutputView {
+                job_id: id.to_string(),
+                state: "unknown".to_string(),
+                ..JobOutputView::default()
+            },
+        }
+    }
+
+    /// Stop one background job.
+    ///
+    /// An id the roster never held and one that already settled are answered
+    /// separately: the first is a caller's mistake, the second is a job whose
+    /// outcome is already final, and a kill that claimed to stop it would be
+    /// wrong about what happened to the process.
+    fn kill_job(&self, id: &str) -> Result<(), String> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(String::from("no job id was named"));
+        }
+        match self.jobs.job(id) {
+            None => Err(format!(
+                "no background job carries the id `{id}`: the roster only holds the jobs this Host started"
+            )),
+            Some(job) if job.status.is_settled() => Err(format!(
+                "the background job `{id}` already settled ({:?}): there is no process left to stop",
+                job.status
+            )),
+            Some(_) => match self.jobs.kill(id) {
+                true => Ok(()),
+                false => Err(format!("the background job `{id}` could not be stopped")),
+            },
+        }
+    }
+
+    /// Whether this session's resolved model takes pictures.
+    ///
+    /// The same declaration the window's composer checks against
+    /// ([`Settings::accepts_image_for`]), resolved for this session's own model
+    /// and preset rather than the machine default: a chat pinned to a vision
+    /// model accepts an attachment the default text model would not.
+    fn accepts_images(&self, config: &SessionConfig) -> Option<bool> {
+        self.reload_settings();
+        let choice = SessionChoice {
+            model: config
+                .model_ref()
+                .map(|(provider, model)| ModelRef { provider, model }),
+            preset: config.preset.clone(),
+            workspace: Some(self.workspace.clone()),
+        };
+        Some(self.settings().accepts_image_for(&choice))
+    }
+
     fn default_config(&self) -> SessionConfig {
         let effective = self.settings().effective_for(&self.default_choice());
         SessionConfig {
@@ -2323,7 +2441,14 @@ impl TurnExecutor for AgentExecutor {
             built.tools_schema_chars,
             &context.transcript,
             &[
-                crate::model::ChatMessage::user(context.text.clone()),
+                {
+                    // The prompt row as the turn will write it: text plus the
+                    // pictures, so the images are priced with the request that
+                    // carries them.
+                    let mut prompt = crate::model::ChatMessage::user(context.text.clone());
+                    prompt.images = context.images.clone();
+                    prompt
+                },
                 crate::model::ChatMessage::assistant(),
             ],
             built.effective.context_budget,
@@ -2334,12 +2459,18 @@ impl TurnExecutor for AgentExecutor {
         // uses, so an @reference and plan mode read the same in a terminal as
         // they do in a window.
         let text = crate::runtime::turn::turn_text(&context.text, context.config.plan_mode);
+        // The pictures the reader attached ride the same request block a stored
+        // row replays: the text, then one binary part per image. The window
+        // sends the same shape, so a turn typed in the terminal and a turn
+        // typed in the window are one question to the model.
+        let input = crate::runtime::transcript::turn_content(&text, &context.images)
+            .unwrap_or_else(|| Content::Text(text));
         // A `/name` skill gesture resolves against the agent this turn was
         // built with, exactly where the desktop runner resolves it: at the
         // send, not while the reader types. The transcript keeps the line the
         // reader wrote; only the request the model reads carries the skill's
         // instructions.
-        let (content, invoked) = crate::skill_invocation::expand(&built.agent, Content::Text(text));
+        let (content, invoked) = crate::skill_invocation::expand(&built.agent, input);
         // The turn's context is the desktop's, assembled by the one shared
         // implementation: runtime facts, the working plan, workspace
         // instructions, memory recall and extension prompts ride in front of
@@ -2498,6 +2629,16 @@ impl HostObserver {
 }
 
 impl TurnObserver for HostObserver {
+    fn context_injected(&mut self, injections: &[crate::model::ContextInjection]) {
+        // The rule the shared turn core applies to the window's event is the
+        // rule here: the request's context is a fact, so the Host journals it
+        // before the first token. The desktop's own AgentEvent carries the same
+        // list in-process; the journal is what a terminal over the socket gets.
+        self.progress.emit(TurnProgress::ContextInjected {
+            injections: injections.to_vec(),
+        });
+    }
+
     fn text(&mut self, text: &str) {
         self.delta.push_str(text);
         if self.delta.chars().count() >= DELTA_CHARS {
@@ -2911,6 +3052,7 @@ mod tests {
             session_id: SessionId::new(),
             execution_id: ExecutionId::new(),
             text: text.to_string(),
+            images: Vec::new(),
             history: Vec::new(),
             transcript: Vec::new(),
             config,

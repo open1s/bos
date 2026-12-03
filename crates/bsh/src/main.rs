@@ -68,6 +68,19 @@ fn split_profile_flag(args: &[String]) -> (Vec<String>, Option<String>) {
 
 fn main() {
     let (args, profile) = split_profile_flag(&std::env::args().skip(1).collect::<Vec<_>>());
+    // The engine guardian is answered first and without any other setup: it is
+    // this binary watching an engine its owner may never get to clean up. It
+    // takes no options, opens no window and logs nothing but its own failure.
+    if args
+        .first()
+        .is_some_and(|arg| arg == bsh::ENGINE_GUARDIAN_ARG)
+    {
+        std::process::exit(bsh::engine_guardian_main(&args[1..]));
+    }
+    // Every mode below can launch a browser engine, so every mode starts each
+    // launch watched: a guardian outlives the process that started it and
+    // stops the engine when the owner dies, however it dies.
+    bsh::enable_engine_guardian();
     if let Some(name) = profile
         && !bsh::set_federation_profile(&name)
     {

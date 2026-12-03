@@ -13,7 +13,7 @@ use super::contract::{
     ExecutionStatus, ExecutionView, MessageRole, MessageView, OperationView, PlanItemView,
     SessionConfig, SessionProjection, SessionSummary, ToolCallStatus, ToolCallView,
 };
-use super::ids::{MessageId, OperationId, SessionId};
+use super::ids::{ExecutionId, MessageId, OperationId, SessionId};
 
 /// The source rows a fork opens with.
 ///
@@ -53,6 +53,50 @@ fn inherited(source: &SessionProjection) -> Inherited {
         compaction: source.compaction.clone(),
         feedback: source.feedback.clone(),
     }
+}
+
+/// The row that opened one execution's turn.
+///
+/// The injected context belongs to the reader's own prompt: not to the answer,
+/// and not to a steer the turn took later. A turn's rows are the tail of the
+/// projection, so walking back while the execution matches lands on the
+/// earliest user row it owns.
+fn opening_prompt_row(session: &SessionProjection, execution: ExecutionId) -> Option<usize> {
+    let mut opening = None;
+    for (index, message) in session.messages.iter().enumerate().rev() {
+        if message.execution_id != Some(execution) {
+            break;
+        }
+        if message.role == MessageRole::User {
+            opening = Some(index);
+        }
+    }
+    opening
+}
+
+/// The prompt row a live `ContextInjected` fact belongs to.
+///
+/// The fact names the row it was journaled against. A projection rebuilt from
+/// the shared store's snapshot mints its own message ids, so the name can miss;
+/// then the rule that finds the turn's opening prompt is the honest fallback,
+/// because the row it lands on is the row the fact is about either way.
+fn injected_prompt_row(
+    session: &SessionProjection,
+    execution: Option<ExecutionId>,
+    message_id: MessageId,
+) -> Option<usize> {
+    let execution = execution?;
+    let mut named = None;
+    for (index, message) in session.messages.iter().enumerate().rev() {
+        if message.execution_id != Some(execution) {
+            break;
+        }
+        if message.message_id == message_id {
+            named = Some(index);
+            break;
+        }
+    }
+    named.or_else(|| opening_prompt_row(session, execution))
 }
 
 /// All projected sessions for one workspace.
@@ -292,6 +336,10 @@ impl Projections {
                     execution_id: event.execution_id,
                     compaction: false,
                     usage: None,
+                    // A steer opens no turn, so it injects nothing and
+                    // carries no pictures of its own.
+                    injections: Vec::new(),
+                    images: Vec::new(),
                 });
                 projection.version = event.sequence;
                 projection.updated_at = event.occurred_at;
@@ -301,7 +349,10 @@ impl Projections {
             // queue.
             EventPayload::SteerWithdrawn { .. } => {}
             EventPayload::TurnRequested {
-                message_id, text, ..
+                message_id,
+                text,
+                images,
+                ..
             } => {
                 let Some(projection) = self.sessions.get_mut(&session_id) else {
                     return;
@@ -315,6 +366,13 @@ impl Projections {
                     execution_id: event.execution_id,
                     compaction: false,
                     usage: None,
+                    // The turn's injections are known only once the request is
+                    // assembled; `ContextInjected` lands them on this row while
+                    // the turn runs, and the commit repeats the same list.
+                    injections: Vec::new(),
+                    // Named while the turn runs, so a transcript drawn before
+                    // the answer exists already shows what was attached.
+                    images: images.clone(),
                 });
                 if let Some(execution_id) = event.execution_id {
                     projection.executions.push(ExecutionView {
@@ -328,10 +386,26 @@ impl Projections {
                 projection.version = event.sequence;
                 projection.updated_at = event.occurred_at;
             }
+            EventPayload::ContextInjected {
+                message_id,
+                injections,
+            } => {
+                let Some(projection) = self.sessions.get_mut(&session_id) else {
+                    return;
+                };
+                if let Some(index) =
+                    injected_prompt_row(projection, event.execution_id, *message_id)
+                {
+                    projection.messages[index].injections = injections.clone();
+                }
+                projection.version = event.sequence;
+                projection.updated_at = event.occurred_at;
+            }
             EventPayload::TurnSucceeded {
                 message_id,
                 text,
                 usage,
+                injections,
             } => {
                 let Some(projection) = self.sessions.get_mut(&session_id) else {
                     return;
@@ -345,7 +419,26 @@ impl Projections {
                     execution_id: event.execution_id,
                     compaction: false,
                     usage: *usage,
+                    injections: Vec::new(),
+                    // An answer carries no pictures: the attachment row is the
+                    // prompt's, above it.
+                    images: Vec::new(),
                 });
+                // The injected context belongs to the row that OPENED the
+                // turn - the reader's own prompt - not to the answer, and not
+                // to a steer the turn took later. This turn's rows are the
+                // tail of the projection, so walking back while the execution
+                // matches lands on the earliest of its prompt rows.
+                if let Some(execution) = event.execution_id
+                    && let Some(index) = opening_prompt_row(projection, execution)
+                    && !injections.is_empty()
+                {
+                    // A commit repeats what the live fact already landed, and
+                    // a journal written before that fact existed carries the
+                    // only copy. An empty list is neither: it says nothing
+                    // about the request, so it must not erase the live rows.
+                    projection.messages[index].injections = injections.clone();
+                }
                 if let Some(execution) = event.execution_id.and_then(|id| {
                     projection
                         .executions
@@ -531,6 +624,8 @@ impl Projections {
                         execution_id: None,
                         compaction: true,
                         usage: None,
+                        injections: Vec::new(),
+                        images: Vec::new(),
                     },
                 );
                 projection.compaction = Some(CompactionOutcomeView {
@@ -949,6 +1044,7 @@ mod tests {
                     text: format!("question {step}"),
                     command_id: CommandId::new(),
                     payload_hash: PayloadHash::of(&format!("q{step}")),
+                    images: Vec::new(),
                 },
             ));
             projections.apply(&event(
@@ -958,10 +1054,206 @@ mod tests {
                     message_id: MessageId::new(),
                     text: format!("answer {step}"),
                     usage: None,
+                    injections: Vec::new(),
                 },
             ));
         }
         projections
+    }
+
+    /// The context a turn was given hangs on the prompt that opened it: not on
+    /// a steer the running turn took later, and not on the answer. A steer is
+    /// a reader row the request never carried at the time it was assembled.
+    #[test]
+    fn a_turns_injections_land_on_the_prompt_that_opened_it() {
+        let session_id = SessionId::new();
+        let execution_id = crate::runtime::ids::ExecutionId::new();
+        let mut projections = Projections::new();
+        projections.apply(&created(session_id));
+        let mut requested = event(
+            2,
+            session_id,
+            EventPayload::TurnRequested {
+                message_id: MessageId::new(),
+                text: "question".to_string(),
+                command_id: CommandId::new(),
+                payload_hash: PayloadHash::of(&"requested"),
+                images: Vec::new(),
+            },
+        );
+        requested.execution_id = Some(execution_id);
+        projections.apply(&requested);
+        let mut steered = event(
+            3,
+            session_id,
+            EventPayload::SteerTaken {
+                message_id: MessageId::new(),
+                text: "and also this".to_string(),
+            },
+        );
+        steered.execution_id = Some(execution_id);
+        projections.apply(&steered);
+        let mut answered = event(
+            4,
+            session_id,
+            EventPayload::TurnSucceeded {
+                message_id: MessageId::new(),
+                text: "answer".to_string(),
+                usage: None,
+                injections: vec![crate::runtime::contract::ContextInjectionView {
+                    kind: "context".to_string(),
+                    content: "workspace: bos".to_string(),
+                    source: "runtime-context".to_string(),
+                }],
+            },
+        );
+        answered.execution_id = Some(execution_id);
+        projections.apply(&answered);
+
+        let projection = projections.session(session_id).expect("the session");
+        assert_eq!(projection.messages.len(), 3, "prompt, steer and answer");
+        assert_eq!(
+            projection.messages[0].injections.len(),
+            1,
+            "the opening prompt carries the context: {:?}",
+            projection.messages[0].injections
+        );
+        assert_eq!(
+            projection.messages[0].injections[0].source,
+            "runtime-context"
+        );
+        assert!(
+            projection.messages[1].injections.is_empty(),
+            "a steer opened no turn, so it injected nothing"
+        );
+        assert!(
+            projection.messages[2].injections.is_empty(),
+            "the request was given to the prompt, not the answer"
+        );
+    }
+
+    /// The request's context is a live fact of its own: a turn still running
+    /// already shows what it was given, and its commit repeats one copy.
+    #[test]
+    fn a_live_injection_fact_lands_before_the_turn_commits() {
+        let session_id = SessionId::new();
+        let execution_id = ExecutionId::new();
+        let prompt_id = MessageId::new();
+        let injected = vec![crate::runtime::contract::ContextInjectionView {
+            kind: "context".to_string(),
+            content: "workspace: bos".to_string(),
+            source: "runtime-context".to_string(),
+        }];
+        let mut projections = Projections::new();
+        projections.apply(&created(session_id));
+        let mut requested = event(
+            2,
+            session_id,
+            EventPayload::TurnRequested {
+                message_id: prompt_id,
+                text: "question".to_string(),
+                command_id: CommandId::new(),
+                payload_hash: PayloadHash::of(&"requested"),
+                images: Vec::new(),
+            },
+        );
+        requested.execution_id = Some(execution_id);
+        projections.apply(&requested);
+        let mut live = event(
+            3,
+            session_id,
+            EventPayload::ContextInjected {
+                message_id: prompt_id,
+                injections: injected.clone(),
+            },
+        );
+        live.execution_id = Some(execution_id);
+        projections.apply(&live);
+
+        // No commit has happened: the prompt already carries the context.
+        let projection = projections.session(session_id).expect("the session");
+        assert_eq!(projection.messages.len(), 1, "the turn has not answered");
+        assert_eq!(
+            projection.messages[0].injections, injected,
+            "the running turn's prompt carries what the request was given"
+        );
+
+        // The commit repeats the same list; the row keeps one copy of it.
+        let mut answered = event(
+            4,
+            session_id,
+            EventPayload::TurnSucceeded {
+                message_id: MessageId::new(),
+                text: "answer".to_string(),
+                usage: None,
+                injections: injected.clone(),
+            },
+        );
+        answered.execution_id = Some(execution_id);
+        projections.apply(&answered);
+        let projection = projections.session(session_id).expect("the session");
+        assert_eq!(projection.messages.len(), 2);
+        assert_eq!(
+            projection.messages[0].injections, injected,
+            "the commit agrees with the live fact instead of doubling it"
+        );
+        assert!(projection.messages[1].injections.is_empty());
+    }
+
+    /// A turn that injected nothing commits an empty list; it must not erase
+    /// what the live fact already landed on the prompt.
+    #[test]
+    fn an_empty_commit_keeps_the_live_injections() {
+        let session_id = SessionId::new();
+        let execution_id = ExecutionId::new();
+        let prompt_id = MessageId::new();
+        let injected = vec![crate::runtime::contract::ContextInjectionView {
+            kind: "persona".to_string(),
+            content: "be kind".to_string(),
+            source: "AGENTS.md".to_string(),
+        }];
+        let mut projections = Projections::new();
+        projections.apply(&created(session_id));
+        let mut requested = event(
+            2,
+            session_id,
+            EventPayload::TurnRequested {
+                message_id: prompt_id,
+                text: "question".to_string(),
+                command_id: CommandId::new(),
+                payload_hash: PayloadHash::of(&"requested"),
+                images: Vec::new(),
+            },
+        );
+        requested.execution_id = Some(execution_id);
+        projections.apply(&requested);
+        let mut live = event(
+            3,
+            session_id,
+            EventPayload::ContextInjected {
+                message_id: prompt_id,
+                injections: injected.clone(),
+            },
+        );
+        live.execution_id = Some(execution_id);
+        projections.apply(&live);
+        let mut answered = event(
+            4,
+            session_id,
+            EventPayload::TurnSucceeded {
+                message_id: MessageId::new(),
+                text: "answer".to_string(),
+                usage: None,
+                injections: Vec::new(),
+            },
+        );
+        answered.execution_id = Some(execution_id);
+        projections.apply(&answered);
+        let projection = projections.session(session_id).expect("the session");
+        assert_eq!(
+            projection.messages[0].injections, injected,
+            "a commit that names no context says nothing about the request"
+        );
     }
 
     /// A branch is one durable fact, not a copy of the transcript.
@@ -1011,6 +1303,7 @@ mod tests {
                 text: "the question in flight".to_string(),
                 command_id: CommandId::new(),
                 payload_hash: PayloadHash::of(&"in flight"),
+                images: Vec::new(),
             },
         ));
         let source_rows = projections.session(source).expect("the source answers");
@@ -1070,6 +1363,7 @@ mod tests {
                 message_id: MessageId::new(),
                 text: "the answer the fork never saw".to_string(),
                 usage: None,
+                injections: Vec::new(),
             },
         ));
         let branch = projections.session(fork).expect("the fork answers");

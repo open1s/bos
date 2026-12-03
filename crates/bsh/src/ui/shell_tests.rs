@@ -48,6 +48,27 @@ struct Harness {
     shell: Entity<Shell>,
 }
 
+/// The live browser a test drives, and the quit path that stops it.
+///
+/// A live test builds the same `BrowserHandle` the window does, which spawns a
+/// real Chromium. Only `AppState::shutdown` stops the engine, and an assertion
+/// failure unwinds past it, so the child outlives the test and its temp profile
+/// outlives the process. Dropping this guard runs the same `stop_engine` the
+/// quit path runs, on both the passing and the unwinding path.
+struct LiveBrowser(std::sync::Arc<crate::browser::BrowserHandle>);
+
+impl Drop for LiveBrowser {
+    fn drop(&mut self) {
+        self.0.stop_engine();
+    }
+}
+
+/// Build a live handle and the guard for it. The handle is the one to install.
+fn live_browser() -> (LiveBrowser, std::sync::Arc<crate::browser::BrowserHandle>) {
+    let handle = std::sync::Arc::new(crate::browser::BrowserHandle::live());
+    (LiveBrowser(handle.clone()), handle)
+}
+
 impl Render for Harness {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         self.shell.clone()
@@ -36748,9 +36769,10 @@ fn a_double_click_and_a_right_click_reach_the_live_page(cx: &mut TestAppContext)
     // the deterministic scheduler refuses. Parking mode is the kit's seam for
     // a test that performs real I/O.
     cx.dispatcher.allow_parking();
-    let (harness, cx) = cx.add_window_view(|window, cx| {
+    let (_live_engine, browser) = live_browser();
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
         let mut state = AppState::with_store(scratch_store("browser-live-pointer"));
-        state.browser = std::sync::Arc::new(crate::browser::BrowserHandle::live());
+        state.browser = browser.clone();
         let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
         Harness { shell }
     });
@@ -36964,9 +36986,10 @@ fn a_drag_over_the_live_page_selects_the_text(cx: &mut TestAppContext) {
     // that thread, which is exactly the cross-thread work the deterministic
     // scheduler refuses.
     cx.dispatcher.allow_parking();
-    let (harness, cx) = cx.add_window_view(|window, cx| {
+    let (_live_engine, browser) = live_browser();
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
         let mut state = AppState::with_store(scratch_store("browser-live-drag"));
-        state.browser = std::sync::Arc::new(crate::browser::BrowserHandle::live());
+        state.browser = browser.clone();
         let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
         Harness { shell }
     });
@@ -37196,9 +37219,10 @@ fn typing_into_a_live_page_field_keeps_every_character(cx: &mut TestAppContext) 
     // The engine's pump publishes frames from its own thread, which is real
     // cross-thread work the deterministic scheduler refuses.
     cx.dispatcher.allow_parking();
-    let (harness, cx) = cx.add_window_view(|window, cx| {
+    let (_live_engine, browser) = live_browser();
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
         let mut state = AppState::with_store(scratch_store("browser-live-typing"));
-        state.browser = std::sync::Arc::new(crate::browser::BrowserHandle::live());
+        state.browser = browser.clone();
         let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
         Harness { shell }
     });
@@ -37370,9 +37394,10 @@ fn tab_walks_the_page_focus_order_both_ways(cx: &mut TestAppContext) {
 
     init_test_app(cx);
     cx.dispatcher.allow_parking();
-    let (harness, cx) = cx.add_window_view(|window, cx| {
+    let (_live_engine, browser) = live_browser();
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
         let mut state = AppState::with_store(scratch_store("browser-live-tab"));
-        state.browser = std::sync::Arc::new(crate::browser::BrowserHandle::live());
+        state.browser = browser.clone();
         let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
         Harness { shell }
     });
@@ -37535,9 +37560,10 @@ fn an_ime_commit_inserts_its_string_once_without_a_keydown(cx: &mut TestAppConte
 
     init_test_app(cx);
     cx.dispatcher.allow_parking();
-    let (harness, cx) = cx.add_window_view(|window, cx| {
+    let (_live_engine, browser) = live_browser();
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
         let mut state = AppState::with_store(scratch_store("browser-live-ime"));
-        state.browser = std::sync::Arc::new(crate::browser::BrowserHandle::live());
+        state.browser = browser.clone();
         let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
         Harness { shell }
     });
@@ -37671,9 +37697,10 @@ fn a_shift_click_reaches_the_page_as_shift_key(cx: &mut TestAppContext) {
 
     init_test_app(cx);
     cx.dispatcher.allow_parking();
-    let (harness, cx) = cx.add_window_view(|window, cx| {
+    let (_live_engine, browser) = live_browser();
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
         let mut state = AppState::with_store(scratch_store("browser-live-chord"));
-        state.browser = std::sync::Arc::new(crate::browser::BrowserHandle::live());
+        state.browser = browser.clone();
         let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
         Harness { shell }
     });

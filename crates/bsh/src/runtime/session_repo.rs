@@ -34,9 +34,9 @@ use crate::model::{
     ToolEvent, TurnPart,
 };
 use crate::runtime::contract::{
-    CompactionOutcomeView, GoalState, MessageRole, MessageView, PlanItemStatus, PlanItemView,
-    SessionConfig, SessionGoalView, SessionProjection, SessionSummary, ToolCallStatus,
-    ToolCallView, TurnUsage,
+    CompactionOutcomeView, ContextInjectionView, GoalState, ImageRef, MessageRole, MessageView,
+    PlanItemStatus, PlanItemView, SessionConfig, SessionGoalView, SessionProjection,
+    SessionSummary, ToolCallStatus, ToolCallView, TurnUsage,
 };
 use crate::runtime::ids::{MessageId, SessionId};
 use crate::store::Store;
@@ -471,7 +471,12 @@ impl SessionRepo {
     /// desktop writes its prompt: a crash mid-turn leaves the question on disk,
     /// and the empty answer is the row the finished turn fills in. Returns the
     /// global index the turn's mutable tail starts at, for checkpoints.
-    pub(crate) fn begin_turn(&mut self, id: &str, text: &str) -> Result<usize, SessionRepoError> {
+    pub(crate) fn begin_turn(
+        &mut self,
+        id: &str,
+        text: &str,
+        images: &[String],
+    ) -> Result<usize, SessionRepoError> {
         // The window must be in memory before a row is appended: a metadata-only
         // row that grew two messages would look like a truncation of the
         // transcript above it, and the save refuses to write it.
@@ -489,7 +494,12 @@ impl SessionRepo {
             session.title = crate::model::Session::title_from(text, crate::i18n::Lang::En);
         }
         let opened = crate::runtime::clock::now();
-        session.messages.push(ChatMessage::user(text));
+        let mut prompt = ChatMessage::user(text);
+        // The pictures travel with the row, not beside it: a later turn reads
+        // the prompt's images back out of the store (the same replayed blocks
+        // the window sends), and a reopened transcript draws them from here.
+        prompt.images = images.to_vec();
+        session.messages.push(prompt);
         session.messages.push(ChatMessage::assistant());
         // The two rows are one turn, so they carry one clock: the moment the
         // turn opened. Without it a transcript heading fell back to the
@@ -526,6 +536,33 @@ impl SessionRepo {
             .messages
             .insert(at, crate::model::ChatMessage::steer(text));
         session.updated_at = crate::runtime::clock::now();
+        let session = session.clone();
+        self.save(&session)
+    }
+
+    /// Record the context a running turn's request was assembled with.
+    ///
+    /// Written while the turn runs, not when it settles: a terminal reads its
+    /// transcript off the store's timeline page, and this is what puts the
+    /// injected blocks on the prompt row before the first token arrives.
+    /// `index` is the turn's answer row - the prompt is found the way
+    /// settlement finds it, because a steer may sit between the two.
+    pub(crate) fn record_prompt_injections(
+        &mut self,
+        id: &str,
+        index: usize,
+        injections: &[crate::model::ContextInjection],
+    ) -> Result<(), SessionRepoError> {
+        if injections.is_empty() {
+            return Ok(());
+        }
+        let Some(session) = self.store.session_mut(id) else {
+            return Err(SessionRepoError::Missing(id.to_string()));
+        };
+        let opening = opening_row(session, index);
+        // No activity stamp: the row itself landed at `begin_turn`, and the
+        // injected text is a display fact about it, not a new message.
+        crate::runtime::prompt_facts::record_injections(session, opening, injections);
         let session = session.clone();
         self.save(&session)
     }
@@ -642,12 +679,8 @@ impl SessionRepo {
         timing.start.get_or_insert(finished);
         session.updated_at = finished;
         // Steered rows may sit between the turn's opening user row and its
-        // answer row. Prompt facts belong on the opening row, so walk back past
-        // the interjections instead of assuming the row just above is it.
-        let opening = session.messages[..index.min(session.messages.len())]
-            .iter()
-            .rposition(|message| message.role == crate::model::Role::User && !message.steering)
-            .unwrap_or_else(|| index.saturating_sub(1));
+        // answer row.
+        let opening = opening_row(session, index);
         crate::runtime::prompt_facts::record_skills(session, opening, skills);
         crate::runtime::prompt_facts::record_injections(session, opening, injections);
         crate::runtime::audit_count::record_session_audit(session);
@@ -968,7 +1001,34 @@ impl SessionRepo {
         projection_from_session_slice(
             session,
             &session.messages[split..],
+            split,
             session.loaded_from + split,
+            permission,
+            version,
+            true,
+        )
+    }
+
+    /// The rows a load one page back prepended, as a page.
+    ///
+    /// A client that keeps the rows it holds asks for rows it lacks, not for
+    /// the widened window: a long chat is tens of thousands of rows, and the
+    /// page it has not painted yet is the only part worth transferring. The
+    /// slice is the first `added` rows of the widened document, so the page
+    /// starts where the document now starts.
+    pub(crate) fn timeline_front(
+        &self,
+        session: &Session,
+        permission: &str,
+        version: u64,
+        added: usize,
+    ) -> SessionProjection {
+        let end = added.min(session.messages.len());
+        projection_from_session_slice(
+            session,
+            &session.messages[..end],
+            0,
+            session.loaded_from,
             permission,
             version,
             true,
@@ -1149,7 +1209,7 @@ fn message_at(message: &ChatMessage, created_at: DateTime<Utc>) -> DateTime<Utc>
     message
         .timing()
         .and_then(|timing| timing.start)
-        .map(seconds)
+        .map(turn_at)
         .unwrap_or(created_at)
 }
 
@@ -1269,6 +1329,59 @@ fn preview_text(text: &str, preview: usize) -> String {
     kept
 }
 
+/// The stored row that opened the turn whose answer is at `index`.
+///
+/// Steered rows may sit between the two, so the prompt is the last non-steering
+/// user row above the answer rather than the row just above it. Prompt facts -
+/// the skill blocks the line invoked, the context the request was given -
+/// belong there, whether they are written while the turn runs or when it
+/// settles.
+fn opening_row(session: &Session, index: usize) -> usize {
+    session.messages[..index.min(session.messages.len())]
+        .iter()
+        .rposition(|message| message.role == crate::model::Role::User && !message.steering)
+        .unwrap_or_else(|| index.saturating_sub(1))
+}
+
+/// One injected block as the wire carries it.
+///
+/// The journal and a timeline page carry the same cut, so the terminal's
+/// first page and every refresh after it agree about what the request was
+/// given. The stored session keeps the exact text, which is what the window
+/// reads.
+pub(crate) fn injection_view(injection: &crate::model::ContextInjection) -> ContextInjectionView {
+    ContextInjectionView {
+        kind: injection.kind.clone(),
+        content: preview_text(&injection.content, TIMELINE_TOOL_PREVIEW),
+        source: injection.source.clone(),
+    }
+}
+
+/// The context blocks stored on one opening row, as the projection carries
+/// them.
+///
+/// A timeline page travels to a terminal over the wire, so its injections are
+/// cut to the same preview bound as tool text: a persona is thousands of
+/// characters and repeating it on every turn would bloat every refresh. A
+/// snapshot taken without a bound keeps the exact text.
+fn injection_views(message: &ChatMessage, bound: bool) -> Vec<ContextInjectionView> {
+    message
+        .injections
+        .iter()
+        .map(|injection| {
+            if bound {
+                injection_view(injection)
+            } else {
+                ContextInjectionView {
+                    kind: injection.kind.clone(),
+                    content: injection.content.clone(),
+                    source: injection.source.clone(),
+                }
+            }
+        })
+        .collect()
+}
+
 /// Map the stored transcript onto the contract's read model.
 fn projection_from_session(
     session: &Session,
@@ -1279,6 +1392,7 @@ fn projection_from_session(
     projection_from_session_slice(
         session,
         &session.messages,
+        0,
         session.loaded_from,
         permission,
         version,
@@ -1286,10 +1400,15 @@ fn projection_from_session(
     )
 }
 
-/// Map one slice of the stored transcript, with the row number it starts at.
+/// Map one slice of the stored transcript.
+///
+/// `stored_from` is the slice's first row counted inside the stored document
+/// (not the global row number), which decides how many tool calls the page
+/// leaves out; `loaded_from` is the global row number that row carries.
 fn projection_from_session_slice(
     session: &Session,
     stored: &[ChatMessage],
+    stored_from: usize,
     loaded_from: usize,
     permission: &str,
     version: u64,
@@ -1310,7 +1429,7 @@ fn projection_from_session_slice(
         let at = message
             .timing()
             .and_then(|timing| timing.start)
-            .map(seconds)
+            .map(turn_at)
             .unwrap_or(clock);
         clock = clock.max(at);
         let parent = message_id(&session_id, row);
@@ -1334,6 +1453,15 @@ fn projection_from_session_slice(
                     completion_tokens: usage.completion_tokens,
                     cached_tokens: usage.cached_tokens,
                 }),
+            injections: injection_views(message, bound),
+            // The pictures the prompt carried, named for the attachment row a
+            // transcript draws. The bytes stay in the store's data URL; a
+            // client never receives them over the journal.
+            images: message
+                .images
+                .iter()
+                .filter_map(|url| ImageRef::from_data_url(url))
+                .collect(),
         });
         for (step, call) in message.tools.iter().enumerate() {
             tool_calls.push(if bound {
@@ -1356,11 +1484,10 @@ fn projection_from_session_slice(
     // A page starts inside the stored transcript, so its tool list starts
     // after every call the skipped messages hold. A call's full record is
     // addressed by its position in the stored transcript, not in the page.
-    let skipped = session.messages.len().saturating_sub(stored.len());
     let tool_offset: u64 = session
         .messages
         .iter()
-        .take(skipped)
+        .take(stored_from)
         .map(|message| message.tools.len() as u64)
         .sum();
     SessionProjection {
@@ -1542,6 +1669,20 @@ fn millis(at: u64) -> DateTime<Utc> {
         .unwrap_or_else(Utc::now)
 }
 
+/// A stored turn clock as a UTC instant.
+///
+/// The field has two live writers with different units: the desktop stamps a
+/// message from `state::now_ms()`, the runtime from `clock::now()` seconds.
+/// Both share one store, so the magnitude picks the unit - a millisecond epoch
+/// is past a trillion for any date this app can record.
+fn turn_at(at: u64) -> DateTime<Utc> {
+    if at >= 1_000_000_000_000 {
+        millis(at)
+    } else {
+        seconds(at)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1565,7 +1706,7 @@ mod tests {
         session.messages[2].timing_mut().start = Some(session.created_at + 60);
 
         let projection =
-            projection_from_session_slice(&session, &session.messages, 0, "default", 0, false);
+            projection_from_session_slice(&session, &session.messages, 0, 0, "default", 0, false);
         let at: Vec<i64> = projection
             .messages
             .iter()
@@ -1584,6 +1725,48 @@ mod tests {
         assert!(
             at.windows(2).all(|pair| pair[0] <= pair[1]),
             "no row reads earlier than the one above it: {at:?}"
+        );
+    }
+
+    /// A desktop-stamped turn clock is milliseconds, and the projection has
+    /// to read it as the instant it names, not as a seconds value a thousand
+    /// times later: the terminal's trajectory sorts messages against tool
+    /// clocks, which are milliseconds, and a mixed unit puts every user and
+    /// assistant row after every call.
+    #[test]
+    fn a_millisecond_turn_clock_projects_its_own_instant() {
+        let mut session = Session::new("ws", "desktop clock");
+        let at_ms = 1_795_428_717_121u64;
+        session.created_at = at_ms / 1_000 - 5;
+        session.messages.push(ChatMessage::user("hello"));
+        session.messages[0].timing_mut().start = Some(at_ms);
+        let mut assistant = ChatMessage::assistant();
+        assistant.timing_mut().start = Some(at_ms);
+        assistant.tools.push(ToolEvent {
+            name: "bash".to_string(),
+            args: "{}".to_string(),
+            output: Some("ok".to_string()),
+            ms: Some(3),
+            at: None,
+        });
+        session.messages.push(assistant);
+
+        let projection =
+            projection_from_session_slice(&session, &session.messages, 0, 0, "default", 0, false);
+        assert_eq!(
+            projection.messages[0].at.timestamp_millis() as u64,
+            at_ms,
+            "the prompt keeps the millisecond instant its writer stamped"
+        );
+        assert_eq!(
+            projection.messages[1].at, projection.messages[0].at,
+            "the answer row keeps the same turn clock"
+        );
+        let call = call_at(&session, 0).expect("the call");
+        assert_eq!(
+            call.started_at.timestamp_millis() as u64,
+            at_ms,
+            "a call with no clock of its own reads on the message's instant"
         );
     }
 
@@ -1609,6 +1792,63 @@ mod tests {
         assert_eq!(call.step, 2, "step is the call's place in its message");
         assert_eq!(call.output.as_deref(), Some("ok"));
         assert!(call_at(&session, 3).is_none(), "past the last call");
+    }
+
+    /// A stored turn's injected context projects with the row that opened it,
+    /// the producer included, so a terminal can draw what the model was given
+    /// without a path into the stored session.
+    ///
+    /// A timeline page bounds the text the way tool output is bounded: a
+    /// persona is a whole document and sits on every turn, and a refresh that
+    /// carried it verbatim would be megabytes nobody scrolled to.
+    #[test]
+    fn a_rows_injections_project_with_their_producer() {
+        let mut session = Session::new("ws", "injections");
+        let mut opening = ChatMessage::user("go");
+        opening.injections.push(crate::model::ContextInjection {
+            kind: "context".to_string(),
+            source: "runtime-context".to_string(),
+            content: "workspace: bos\nbranch: main".to_string(),
+        });
+        session.messages.push(opening);
+
+        let projection =
+            projection_from_session_slice(&session, &session.messages, 0, 0, "default", 0, false);
+        let row = &projection.messages[0];
+        assert_eq!(
+            row.injections.len(),
+            1,
+            "the turn's one block is on the row"
+        );
+        assert_eq!(row.injections[0].kind, "context");
+        assert_eq!(
+            row.injections[0].source, "runtime-context",
+            "the producer is the label the transcript leads with"
+        );
+        assert_eq!(row.injections[0].content, "workspace: bos\nbranch: main");
+
+        let long = "p".repeat(TIMELINE_TOOL_PREVIEW + 40);
+        let mut session = Session::new("ws", "long persona");
+        let mut opening = ChatMessage::user("go");
+        opening.injections.push(crate::model::ContextInjection {
+            kind: "persona".to_string(),
+            source: "AGENTS.md".to_string(),
+            content: long.clone(),
+        });
+        session.messages.push(opening);
+        let page =
+            projection_from_session_slice(&session, &session.messages, 0, 0, "default", 0, true);
+        let cut = &page.messages[0].injections[0].content;
+        assert!(
+            cut.chars().count() < long.chars().count(),
+            "a timeline page bounds the persona: {} of {} chars",
+            cut.chars().count(),
+            long.chars().count()
+        );
+        assert!(
+            cut.contains(crate::runtime::contract::TOOL_PREVIEW_MARKER),
+            "the cut is marked for the terminal to name: {cut:?}"
+        );
     }
 
     /// The wire form is a fraction of the projection.

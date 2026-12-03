@@ -13,7 +13,44 @@ use super::ids::{
 };
 
 /// Protocol version negotiated on every connection.
-pub const PROTOCOL_VERSION: u16 = 2;
+///
+/// Version 3 added [`EventPayload::ContextInjected`]: a turn's injected
+/// context is a durable fact of its own, journaled before the first token, so
+/// a client that watches a turn can draw it while it runs. A client that
+/// speaks 2 cannot decode that event, so the handshake refuses the mismatch
+/// instead of a subscription discovering it mid-stream.
+///
+/// Version 4 added image attachments: [`CommandPayload::SendMessage`] carries
+/// the pictures the reader attached, [`EventPayload::TurnRequested`] names them
+/// so a transcript drawn while the turn runs shows what the request carried,
+/// and [`MessageView`] repeats the row's images when a stored session is
+/// loaded. A client that speaks 3 would decode those frames and silently drop
+/// the pictures, so the handshake refuses the mismatch rather than let one
+/// interface show a turn the other cannot see.
+pub const PROTOCOL_VERSION: u16 = 4;
+
+/// The most images one user turn may carry.
+///
+/// The window's own composer ceiling (`maxImagesPerMessage` in the reference it
+/// follows). The Host enforces it on a command, so a client that never drew a
+/// composer limit cannot attach one more picture than the window would.
+pub const MAX_MESSAGE_IMAGES: usize = 20;
+
+/// The largest payload one attached image may carry, in decoded bytes.
+///
+/// The window's `maxImageBytes` (20 MiB). The encoded form travels in
+/// [`ImageAttachment::base64`], so this bounds the picture, not its transport
+/// spelling.
+pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+/// The most encoded image bytes one command frame may carry.
+///
+/// A frame holds one command, and the largest command an interface sends is a
+/// turn with pictures on it: this bound is what keeps a screenshot well inside
+/// `DEFAULT_MAX_FRAME_BYTES` while still allowing one image at the window's
+/// per-image ceiling. A client refuses a draft over it and says so, instead of
+/// letting the transport cut the command in half.
+pub const MAX_MESSAGE_IMAGE_BYTES: usize = 30 * 1024 * 1024;
 
 /// Maximum size of one encoded frame accepted by an adapter.
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -122,6 +159,161 @@ pub struct CommandEnvelope {
     pub payload: CommandPayload,
 }
 
+/// One image a client attaches to the user turn it is sending.
+///
+/// The payload travels [base64][Self::base64] - the form both providers
+/// decode - because the client has already read the picture once: a paste, a
+/// dropped file and a picked file all end in bytes, and the Host is the party
+/// that must decide whether this turn may carry them. The window's own
+/// attachment carries the same three fields; `preview` is a drawing detail and
+/// stays a client concern.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageAttachment {
+    /// File name shown on the attachment row.
+    ///
+    /// A pasted picture carries no name of its own, so the client names it
+    /// after the format (`image.png`), the way the window's paste does.
+    pub name: String,
+    /// MIME type the provider decodes: `image/png`, `image/jpeg`,
+    /// `image/webp` or `image/gif`.
+    pub mime: String,
+    /// Base64 payload, without a `data:` prefix.
+    pub base64: String,
+}
+
+impl ImageAttachment {
+    /// The bytes the picture itself occupies, decoded from [`Self::base64`].
+    ///
+    /// The window checks its `maxImageBytes` against the file it read, which is
+    /// this length for every format bsh sends. Trailing padding is counted the
+    /// way base64 defines it: `=` and `==` stand for no bytes.
+    #[must_use]
+    pub fn decoded_len(&self) -> usize {
+        let padding = self.base64.ends_with("==") as usize * 2
+            + (self.base64.ends_with('=') && !self.base64.ends_with("==")) as usize;
+        self.base64.len() * 3 / 4 - padding
+    }
+
+    /// Whether the payload is base64 at all, so a malformed command is refused
+    /// here rather than by a provider that answers 400.
+    #[must_use]
+    pub fn is_well_formed(&self) -> bool {
+        if !self.name.trim().is_empty() {
+            // A name is a label, not a path: a client that sent a directory
+            // separator would draw a row no file system backs.
+            if self.name.contains('/') || self.name.contains('\\') {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        if !is_sent_image_mime(&self.mime) {
+            return false;
+        }
+        if self.base64.is_empty() || self.base64.len() % 4 != 0 {
+            return false;
+        }
+        // Padding only closes a payload: a `=` in the middle is not base64 the
+        // providers decode, whatever a decoder that ignores it would accept.
+        let body = self.base64.trim_end_matches('=');
+        if body.contains('=') {
+            return false;
+        }
+        body.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/')
+    }
+
+    /// The data URL a stored user row keeps for this picture.
+    ///
+    /// The stored row carries the same `data:<mime>;base64,<payload>` form the
+    /// provider receives, so a reopened transcript draws the picture and a
+    /// later turn replays the block without reading any file again.
+    #[must_use]
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.mime, self.base64)
+    }
+}
+
+/// Whether one MIME type is a picture bsh sends to a provider.
+///
+/// The four formats the window's picker and pasteboard accept; a data URL of
+/// any other type is skipped rather than handed to a model that cannot decode
+/// it.
+#[must_use]
+pub fn is_sent_image_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    )
+}
+
+/// One attached image as a transcript row shows it.
+///
+/// The journal keeps the *refs*, never the bytes: a turn's event is replayed
+/// by every client and folded into every page, and a 20 MB picture in the
+/// journal would be paid for by every one of them. The stored session keeps
+/// the picture itself (a data URL on the row), which is what a later turn
+/// replays to the model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRef {
+    /// File name the client attached.
+    pub name: String,
+    /// MIME type the row was sent as.
+    pub mime: String,
+    /// Decoded size of the picture, for the row's size label.
+    pub bytes: u64,
+}
+
+impl ImageRef {
+    /// The row's ref for one attachment.
+    #[must_use]
+    pub fn of(attachment: &ImageAttachment) -> Self {
+        Self {
+            name: attachment.name.clone(),
+            mime: attachment.mime.clone(),
+            bytes: attachment.decoded_len() as u64,
+        }
+    }
+
+    /// The ref one stored data URL stands for.
+    ///
+    /// A stored row keeps the picture but not the name the reader attached it
+    /// under, so the row is named after its format - the same name a paste
+    /// gets. Anything that is not a picture's data URL has no ref, which is how
+    /// a row written by a client that never sent one is skipped.
+    #[must_use]
+    pub fn from_data_url(url: &str) -> Option<Self> {
+        let rest = url.strip_prefix("data:")?;
+        let (mime, base64) = rest.split_once(";base64,")?;
+        if !is_sent_image_mime(mime) || base64.is_empty() {
+            return None;
+        }
+        let padding = base64.ends_with("==") as usize * 2
+            + (base64.ends_with('=') && !base64.ends_with("==")) as usize;
+        let bytes = (base64.len() * 3 / 4).saturating_sub(padding) as u64;
+        Some(Self {
+            name: format!("image.{}", extension_of(mime)),
+            mime: mime.to_string(),
+            bytes,
+        })
+    }
+}
+
+/// The file extension one of the sent MIME types is named with.
+///
+/// The four types are the ones the picker and the pasteboard accept, so a name
+/// derived here is the name a window paste would have chosen.
+#[must_use]
+pub fn extension_of(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    }
+}
+
 /// Mutations an interface may request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -156,11 +348,20 @@ pub enum CommandPayload {
         session_id: SessionId,
     },
     /// Submit a user turn. The Host durably accepts it and owns the execution.
+    ///
+    /// The turn carries the reader's words and, when they attached pictures,
+    /// the pictures themselves: the Host is the one party that decides whether
+    /// this session's model takes an image, so a client that merely drew a
+    /// composer cannot promise it. `images` is empty for a text-only turn, and
+    /// a journal written before version 4 decodes the same way.
     SendMessage {
         /// Session receiving the turn.
         session_id: SessionId,
         /// User text.
         text: String,
+        /// Pictures the reader attached, in the order they attached them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageAttachment>,
     },
     /// Cancel one Host-owned execution.
     CancelExecution {
@@ -464,6 +665,16 @@ pub enum ControlPayload {
         /// The reader's text, taken verbatim.
         text: String,
     },
+    /// Stop one running background job.
+    ///
+    /// The jobs belong to the executor's registry, not to a session row, so
+    /// the control names the job id the roster answered with. A job already
+    /// settled, or one whose process this Host cannot signal, is refused with
+    /// the state it is in rather than reported killed.
+    KillJob {
+        /// The job id a `Jobs` row carried.
+        job_id: String,
+    },
     /// Ask the Host to drain and stop.
     Shutdown {
         /// Shutdown policy.
@@ -750,6 +961,31 @@ pub enum QueryPayload {
         #[serde(default)]
         section: Option<String>,
     },
+    /// The live background-job roster: the processes this Host's turns
+    /// started and did not wait for.
+    ///
+    /// A job is an executor fact, not a journal fact: it lives in memory and
+    /// dies with the Host. The query names the conversation whose jobs are
+    /// read, because one registry serves every turn of the Host and a reader
+    /// should see the work their own chat started.
+    Jobs {
+        /// Conversation whose jobs are listed; absent lists every job this
+        /// Host holds.
+        #[serde(default)]
+        session_id: Option<SessionId>,
+    },
+    /// One background job's captured output.
+    ///
+    /// A roster row carries the metadata a list draws; a reader who wants to
+    /// read what the command said asks for the ring's tail here instead of
+    /// shipping every job's output with every refresh.
+    JobOutput {
+        /// The job id a `Jobs` row carried.
+        job_id: String,
+        /// Bytes of the tail to send; absent sends the whole bounded ring.
+        #[serde(default)]
+        max_bytes: Option<usize>,
+    },
     /// Full snapshot for cursor-expired reconciliation.
     Snapshot,
 }
@@ -962,6 +1198,17 @@ pub enum QueryResult {
         /// The sections and rows, boxed for the same reason as a projection:
         /// every other answer would otherwise pay the size of the whole rail.
         report: Box<SettingsReport>,
+    },
+    /// The live background-job roster.
+    Jobs {
+        /// The rows and the state that explains their count.
+        report: JobReport,
+    },
+    /// One job's captured output.
+    JobOutput {
+        /// The output tail, boxed for the same reason as a projection: one
+        /// job may hold the whole 64 KiB ring.
+        output: Box<JobOutputView>,
     },
 }
 
@@ -1624,6 +1871,79 @@ pub struct SubagentReport {
     pub runs: Vec<SubagentRunView>,
 }
 
+/// One background job as a roster row draws it: metadata, not the output.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobRowView {
+    /// The job identity, a UUID the Host minted when the tool started it.
+    pub job_id: String,
+    /// The tool that started it, for example `bash`.
+    pub tool: String,
+    /// The command line, as the model sent it.
+    pub command: String,
+    /// `running`, `succeeded`, `failed` or `killed`.
+    pub status: String,
+    /// The process exit code, when it reported one.
+    pub exit_code: Option<i32>,
+    /// How long it has run, or ran before it settled.
+    pub duration_ms: u64,
+    /// When it was spawned.
+    pub started_at: Option<DateTime<Utc>>,
+    /// When it settled, if it has.
+    pub finished_at: Option<DateTime<Utc>>,
+    /// The process id, when the host assigned one.
+    pub pid: Option<u32>,
+    /// Bytes held in its output ring.
+    pub output_len: usize,
+    /// Bytes the ring bound already dropped.
+    pub output_dropped: u64,
+}
+
+/// The live background-job roster, filtered to one conversation.
+///
+/// Jobs live in the executor's memory only: they are not journalled and do
+/// not survive a restart, and the report says so rather than inventing a
+/// durable roster.
+///
+/// `state` is one of:
+/// - `ready` - the roster was read; `jobs` holds every job.
+/// - `unsupported` - this executor carries no job registry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobReport {
+    /// What was found, per the list in the type documentation.
+    pub state: String,
+    /// The jobs, newest first.
+    pub jobs: Vec<JobRowView>,
+    /// How many of them are still running.
+    pub running: u64,
+    /// The registry's job bound: the oldest job is dropped past it.
+    pub cap: usize,
+    /// The output bytes one job keeps.
+    pub output_cap: usize,
+}
+
+/// One job's captured output, as the registry's ring holds it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobOutputView {
+    /// The job the output belongs to.
+    pub job_id: String,
+    /// The captured tail, oldest byte first.
+    pub text: String,
+    /// Bytes held in this answer.
+    pub bytes: usize,
+    /// Bytes the bound dropped before this answer.
+    pub dropped: u64,
+    /// One of:
+    /// - `ready` - the registry held the job and this is the tail it kept.
+    /// - `unknown` - no job carries that id any more: the roster dropped it,
+    ///   and the bytes it held went with it.
+    /// - `unsupported` - this executor carries no job registry, so no job it
+    ///   ran could have written output.
+    pub state: String,
+}
+
 /// The federation node this Host runs and the peers it trusts.
 ///
 /// The desktop's Federation tab reads two things: the node's identity, which
@@ -2122,6 +2442,13 @@ pub enum EventPayload {
         message_id: MessageId,
         /// User text.
         text: String,
+        /// The pictures the turn carries, named for the row that opens it.
+        ///
+        /// Refs, not bytes: the row shows what was attached and the stored
+        /// session keeps the picture. Empty for a text-only turn, and for a
+        /// journal written before version 4.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageRef>,
         /// Idempotency key.
         command_id: CommandId,
         /// Payload hash.
@@ -2145,6 +2472,26 @@ pub enum EventPayload {
         /// The text handed back to the client.
         text: String,
     },
+    /// A running turn's request was assembled with auto-injected context.
+    ///
+    /// Journalled before the first token, so a client that watches the turn
+    /// draws what the model was given while it runs instead of waiting for the
+    /// commit - the terminal reads its transcript off the journal, and the
+    /// commit of a turn that never settles would otherwise hide the request's
+    /// context entirely. The list belongs to the prompt row that OPENED the
+    /// turn: a steer the turn takes later injected nothing.
+    ///
+    /// `TurnSucceeded` repeats the same list, so a journal written before this
+    /// fact existed still projects the transcript it always did, and a client
+    /// that missed this frame recovers everything from the commit.
+    ContextInjected {
+        /// Projected id of the prompt row that opened the turn.
+        message_id: MessageId,
+        /// Context the harness injected into this request, one block per
+        /// source, cut to the preview bound a timeline page carries.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        injections: Vec<ContextInjectionView>,
+    },
     /// A turn produced its final assistant message. This event also commits
     /// `Completed`, so a crash cannot separate the text from its completion.
     TurnSucceeded {
@@ -2160,6 +2507,14 @@ pub enum EventPayload {
         /// journal written before the field existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<TurnUsage>,
+        /// Context the harness auto-injected into this turn, one block per
+        /// source. The fold hangs them on the row that opened the turn, so a
+        /// client that reads the journal's projection - the terminal's first
+        /// page - shows what the request was given. Empty for a turn that
+        /// injected nothing, and for a journal written before the field
+        /// existed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        injections: Vec<ContextInjectionView>,
     },
     /// A turn failed.
     TurnFailed {
@@ -2383,6 +2738,26 @@ impl TurnUsage {
     }
 }
 
+/// One context block the harness auto-injected into a turn.
+///
+/// Display only, like the desktop's `ContextInjection`: the model received the
+/// text once, and a client draws a disclosure for it so what the model saw is
+/// what the transcript can show. The terminal reads these off its projection
+/// because it runs a turn on the Host and never holds the stored session the
+/// window holds; without them the auto-injected context is invisible there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextInjectionView {
+    /// What was injected: `persona`, `context`, `instructions`, `extension`.
+    pub kind: String,
+    /// The text the request carried, cut to the transport bound for a
+    /// timeline page the way tool text is.
+    pub content: String,
+    /// The producer the durable source names (`AGENTS.md`, `runtime-context`).
+    /// Empty on legacy rows, which fall back to the kind's own label.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+}
+
 /// One projected message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MessageView {
@@ -2411,6 +2786,20 @@ pub struct MessageView {
     /// reader's own turns, a checkpoint) contributes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TurnUsage>,
+    /// Context the harness auto-injected into the turn this row opens.
+    ///
+    /// The opening user row carries them: they are what the request that
+    /// answered it was given. Empty for a turn that injected nothing, and for
+    /// a journal written before the field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub injections: Vec<ContextInjectionView>,
+    /// Pictures attached to this user row, in the order they were attached.
+    ///
+    /// Refs, not bytes: a transcript draws the attachment row from this, and
+    /// the picture itself lives on the stored session row the turn was
+    /// written with. Empty for an answer, a checkpoint and a text-only prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageRef>,
 }
 
 /// Execution lifecycle (RFC-014).

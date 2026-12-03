@@ -2287,6 +2287,78 @@ pub(crate) fn reap_orphans() {
             report.reaped
         );
     }
+    if !report.cleared.is_empty() {
+        // A stale record is cleared only after its marker proved no descendant
+        // survived the leader: the pid was gone, the tree was not assumed gone.
+        log::info!(
+            "browser: cleared {} stale engine pidfile(s): {:?}",
+            report.cleared.len(),
+            report.cleared
+        );
+    }
+    // The registry above only covers launches that wrote their pidfile here.
+    // The temp profile directory covers every launch: it is the record that
+    // survives a caller's scratch state directory.
+    let swept = engine::reap::sweep_profiles(
+        &std::env::temp_dir(),
+        engine::reap::PROFILE_STALE,
+        &engine::reap::SystemProcesses,
+    );
+    if swept.killed_any() || swept.removed > 0 {
+        log::info!(
+            "browser: reclaimed {} leftover engine profile(s) and killed {:?}",
+            swept.removed,
+            swept.killed
+        );
+    }
+}
+
+/// Start a guardian for every engine this process launches from now on.
+///
+/// The binary calls this once, before it dispatches a mode, so every surface -
+/// the window, `bsh host`, `bsh tui` - starts its engines watched.
+pub(crate) fn enable_engine_guardian() {
+    engine::guardian::enable();
+}
+
+/// Run the hidden guardian mode of this binary and return its exit code.
+///
+/// A guardian outlives its owner by design, so it writes nothing to the
+/// session's logs and replies only on its own stdout, which the launch reads
+/// once before it trusts the watcher.
+pub(crate) fn engine_guardian(args: &[String]) -> i32 {
+    engine::guardian::run(args)
+}
+
+/// Stop every engine THIS process launched, at the moment it exits.
+///
+/// `Drop` normally does this, but not every exit runs `Drop`: `std::process::exit`
+/// from a subcommand path, an unwind out of the window's frame and a pane whose
+/// handle a detached thread still holds all reach the end of the process with an
+/// engine alive. The marker's first field is the launcher's pid, so the prefix
+/// names exactly the launches this process made - never another bsh instance's
+/// browser, never the reader's own Chromium - and the sweep stops each one
+/// through its own group, guardians included, then reclaims the profiles.
+pub(crate) fn stop_engines_at_exit() {
+    let stopped = engine::reap::stop_launched_engines(
+        &engine::reap::SystemProcesses,
+        engine::reap::TERM_GRACE,
+    );
+    if !stopped.killed.is_empty() || stopped.removed > 0 {
+        log::info!(
+            "browser: stopped {} engine process(es) at exit and reclaimed {} profile(s)",
+            stopped.killed.len(),
+            stopped.removed
+        );
+    }
+    if !stopped.clean {
+        // The survivor keeps its profile as the next start's evidence, so this
+        // is a warning and not a claim.
+        log::warn!(
+            "browser: process(es) {:?} outlived the exit sweep; the next start reaps them",
+            stopped.left
+        );
+    }
 }
 
 /// Run a blocking fetch on a runtime thread that may block.

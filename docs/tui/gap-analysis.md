@@ -71,7 +71,14 @@ The terminal and the window now share every non-view layer the request named:
   stores the
   `/name` skills it expanded and the context/persona blocks it injected on the
   prompt row, the same row facts the window writes, with the persona's
-  store-once dedup shared through `runtime::prompt_facts`. An `ask_user` call
+  store-once dedup shared through `runtime::prompt_facts`. The blocks are
+  journaled while the turn runs, not only at its commit: the turn core reports
+  them once the request is assembled (after any auto-compaction and before the
+  first token), and the Host stores them on the prompt row and journals
+  `EventPayload::ContextInjected`, so a terminal paints the disclosure before
+  the turn settles. The commit's rows win over the live fact, so the window's
+  and the Host's writers cannot double a block, and a turn that fails without
+  a commit still shows what it was given. An `ask_user` call
   stores its question block on the answer row too. Document writes take a per-session lock
   around the read-merge-write, so the merge is atomic across the two processes.
 - **Session switching.** `/sessions` starts its picker on the next chat, so Enter
@@ -364,6 +371,50 @@ scripts/ci/tui-release-gate.sh                            PASS
 - A terminal turn stores the reasoning trace, block order, per-turn model, time
   to first output and the partial output of a failed stream; a permission change
   writes the workspace document the window reads; the ask_user parser is shared.
+
+## Live context injection (this change)
+
+The Host journals the context its request was assembled with when the turn
+starts, not only when it commits, so a terminal over the socket paints the
+injected blocks while the turn runs - the same list the window already receives
+in-process from `AgentEvent::ContextInjected`.
+
+- The shared turn core calls `TurnObserver::context_injected` once the request
+  is assembled (after any auto-compaction, before the first token); the Host's
+  observer turns that callback into `TurnProgress::ContextInjected`.
+- The Host's progress pump stores the blocks on the turn's prompt row through
+  `SessionRepo::record_prompt_injections` - the call the window makes - and then
+  journals `EventPayload::ContextInjected` carrying that row's `message_id`.
+  `ExecutionRecord` keeps the prompt row's id so the fact can name it.
+- `SessionProjection::apply` lands the blocks on the row the fact names; a
+  projection rebuilt from the store's snapshot mints its own ids, so the fact
+  falls back to the turn's opening prompt row.
+- The commit repeats the same list and wins. An empty commit list is not
+  evidence of an empty request and leaves the live blocks alone.
+- `prompt_facts::record_injections` leaves a row that already carries blocks
+  untouched, so the live write and the commit write cannot double a block or
+  turn a full persona into the next turn's empty reference.
+- `PROTOCOL_VERSION` is 3: a client that cannot decode the fact is refused at
+  the handshake instead of discovering it mid-stream. `EventPayload::ContextInjected`
+  is `skip_serializing_if` empty, so a turn with nothing injected carries no
+  extra bytes; `TurnSucceeded` still carries the list, so an older journal
+  projects the transcript it always did.
+
+No TUI render change was needed: `tui/app.rs` already re-reads the timeline on
+every journal frame, so the disclosure appears from the same projection field.
+One unrelated line in `tui/app.rs` moved from `map_or(true, ...)` to
+`is_none_or(...)`: the installed clippy flags the old form as `-D warnings`.
+
+Focused verification:
+
+```text
+cargo test -p bsh --lib a_running_turn_journals_the_context_its_request_was_given   1 passed
+cargo test -p bsh --lib a_committed_turn_journals_the_context_it_was_given          1 passed
+cargo test -p bsh --lib runtime::projection::tests                                  7 passed
+cargo test -p bsh --lib tui::                                                      255 passed
+cargo test -p bsh --lib                                                            2629 passed, 11 ignored
+cargo clippy -p bsh --all-targets -- -D warnings                                   clean
+```
 
 ## Redesign pass: adjusted workspace concept
 

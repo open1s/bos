@@ -63,22 +63,25 @@ pub(crate) fn request_transcript(
     transcript
 }
 
-/// The multimodal content one stored user row replays as.
+/// The multimodal content one user turn sends, or `None` when it carries
+/// nothing the model can read.
 ///
-/// A row with images replays as the same block its live turn sent, which is how
-/// a goal attachment message stays readable by a later round. Parsing is done
+/// A stored row replays as the same block its live turn sent, which is how a
+/// goal attachment message stays readable by a later round. Parsing is done
 /// here, once, so a second caller cannot disagree about a data URL.
-pub(crate) fn message_content(message: &ChatMessage) -> Option<react::llm::Content> {
-    if message.images.is_empty() {
-        return (!message.text.is_empty()).then(|| react::llm::Content::Text(message.text.clone()));
+pub(crate) fn turn_content(text: &str, images: &[String]) -> Option<react::llm::Content> {
+    if images.is_empty() {
+        return (!text.is_empty()).then(|| react::llm::Content::Text(text.to_string()));
     }
     let mut parts: Vec<react::llm::ContentPart> = Vec::new();
-    if !message.text.is_empty() {
+    // A prompt may be pictures alone, so an empty text part is not written:
+    // some providers reject an empty block, and there is nothing in it to send.
+    if !text.is_empty() {
         parts.push(react::llm::ContentPart::Text {
-            text: message.text.clone(),
+            text: text.to_string(),
         });
     }
-    for url in &message.images {
+    for url in images {
         let Some((mime, base64)) = parse_data_url(url) else {
             continue;
         };
@@ -89,6 +92,11 @@ pub(crate) fn message_content(message: &ChatMessage) -> Option<react::llm::Conte
         }
     }
     (!parts.is_empty()).then_some(react::llm::Content::Parts(parts))
+}
+
+/// The content one stored user row replays as.
+pub(crate) fn message_content(message: &ChatMessage) -> Option<react::llm::Content> {
+    turn_content(&message.text, &message.images)
 }
 
 /// Split a data URL into its MIME type and base64 payload.

@@ -12,9 +12,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use super::contract::{
-    BrowserView, CatalogueView, ExtensionsReport, FederationReport, MemoryReport, MessageRole,
-    ReviewReport, SessionConfig, SessionConfigChange, SettingEdit, SettingsReport, SubagentReport,
-    TaskBoardReport, TaskDetailReport, TurnUsage, WorkspaceDiffView, WorkspaceReport,
+    BrowserView, CatalogueView, ExtensionsReport, FederationReport, JobOutputView, JobReport,
+    MemoryReport, MessageRole, ReviewReport, SessionConfig, SessionConfigChange, SettingEdit,
+    SettingsReport, SubagentReport, TaskBoardReport, TaskDetailReport, TurnUsage,
+    WorkspaceDiffView, WorkspaceReport,
 };
 use super::host::ApprovalHandle;
 use super::ids::{ExecutionId, SessionId, WorkspaceId};
@@ -28,12 +29,12 @@ pub struct HistoryMessage {
     pub text: String,
 }
 
-/// One fact a running turn reports about its tool work.
+/// One fact a running turn reports about its work.
 ///
-/// A turn publishes these while it runs so a client can show the tool calls
-/// the model makes. They are not part of the turn's result: the Host journals
-/// them as they arrive, and the durable transcript gets them whether or not a
-/// client is watching.
+/// A turn publishes these while it runs so a client can show the request's
+/// context and the tool calls the model makes. They are not part of the turn's
+/// result: the Host journals them as they arrive, and the durable transcript
+/// gets them whether or not a client is watching.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnProgress {
     /// The model asked for one tool call.
@@ -80,6 +81,16 @@ pub enum TurnProgress {
     SteerTaken {
         /// The ticket the Host queued the message under.
         ticket: u64,
+    },
+    /// The turn's request was assembled with auto-injected context.
+    ///
+    /// Reported before the first token, so the Host journals the fact while the
+    /// turn runs: a terminal that watches the turn draws what the model was
+    /// given instead of waiting for the commit, which a turn that never settles
+    /// would never deliver.
+    ContextInjected {
+        /// One block per injected source, in the request's order.
+        injections: Vec<crate::model::ContextInjection>,
     },
     /// The turn ended before taking a steered message, so the Host hands it
     /// back to the client's queue.
@@ -207,6 +218,12 @@ pub struct TurnContext {
     pub execution_id: ExecutionId,
     /// The new user text.
     pub text: String,
+    /// Pictures the reader attached, as stored data URLs.
+    ///
+    /// The same values the stored prompt row keeps, so the live request and a
+    /// later replay read one picture from one place. Empty for a text-only
+    /// turn.
+    pub images: Vec<String>,
     /// Transcript before this turn, oldest first.
     pub history: Vec<HistoryMessage>,
     /// The stored rows the turn replays, with their tool traffic and images.
@@ -372,6 +389,17 @@ pub trait TurnExecutor: Send + Sync {
         ))
     }
 
+    /// Whether the model this session's next turn resolves to takes pictures.
+    ///
+    /// The window refuses an attachment before it is queued, against the same
+    /// provider declaration [`Self::catalogue`] is built from. A Host asks
+    /// here so a client that never drew that limit cannot send a picture the
+    /// model cannot read. `None` means this executor cannot say - a Host with
+    /// no settings has no declaration to read - and the turn is accepted.
+    fn accepts_images(&self, _config: &SessionConfig) -> Option<bool> {
+        None
+    }
+
     /// What a session created on this Host starts with.
     ///
     /// A Host does not invent a model, a preset or a permission: it asks the
@@ -521,6 +549,42 @@ pub trait TurnExecutor: Send + Sync {
             )),
             ..BrowserView::default()
         }
+    }
+
+    /// The live background jobs this executor's turns started.
+    ///
+    /// The default reports an executor with no job registry rather than an
+    /// empty roster: "nothing is running" and "this build cannot start a
+    /// background process" are different answers, and a client that showed the
+    /// first for the second would tell the reader their long command had
+    /// finished when it was never run.
+    fn jobs(&self, _session: Option<&str>) -> JobReport {
+        JobReport {
+            state: "unsupported".to_string(),
+            ..JobReport::default()
+        }
+    }
+
+    /// One background job's captured output.
+    ///
+    /// `max_bytes` asks for the tail; the default refuses for the same reason
+    /// [`Self::jobs`] does.
+    fn job_output(&self, _id: &str, _max_bytes: Option<usize>) -> JobOutputView {
+        JobOutputView {
+            state: "unsupported".to_string(),
+            ..JobOutputView::default()
+        }
+    }
+
+    /// Stop one background job.
+    ///
+    /// The default refuses: an executor that cannot list jobs cannot have
+    /// started one, and reporting a kill it never performed would be a lie the
+    /// reader could not check.
+    fn kill_job(&self, _id: &str) -> Result<(), String> {
+        Err(String::from(
+            "this executor carries no job registry: its build cannot start a background process",
+        ))
     }
 
     /// What this executor's settings resolve to, as a settings pane reads them.
@@ -749,6 +813,7 @@ mod tests {
             session_id: SessionId::new(),
             execution_id: ExecutionId::new(),
             text: "third".to_string(),
+            images: Vec::new(),
             history: vec![
                 HistoryMessage {
                     role: MessageRole::User,
