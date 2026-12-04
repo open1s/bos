@@ -49,67 +49,49 @@ fn note_first_output(message: &mut ChatMessage, at: u64) {
     message.timing_mut().first_output.get_or_insert(at);
 }
 
-/// How often a streaming turn journals its tail, at most.
+/// How often a streaming turn writes its tail, at most.
 ///
-/// The journal only holds the mutable tail of the current turn, so this is a
-/// few hundred bytes a second for ordinary text. A kill loses at most the
-/// tokens since the last write, while a write per delta would put disk I/O on
-/// the path every token takes.
-const CHECKPOINT_EVERY: std::time::Duration = std::time::Duration::from_millis(1_000);
+/// The write holds the mutable tail of the current turn - the row the turn is
+/// still appending to - so this is a few hundred bytes a second for ordinary
+/// text. A kill loses at most the tokens since the last write, while a write
+/// per delta would put disk I/O on the path every token takes.
+#[cfg(test)]
+const CHECKPOINT_EVERY: std::time::Duration = crate::runtime::turn_io::SMALL_EVERY;
 
-/// The journal size at which the write interval starts growing.
+/// The tail size at which the write interval starts growing.
 ///
-/// Above this a checkpoint is no longer a small append of a few hundred bytes:
-/// the whole in-flight row is serialized (twice - once for its checksum, once
+/// Above this a write is no longer a small append of a few hundred bytes: the
+/// whole in-flight row is serialized (twice - once for its checksum, once
 /// for the payload), so a structural event every second kept the UI thread
 /// inside `serde_json` for the entire turn. Measured on a 7.5 MB in-flight row:
 /// 1374 of 1374 main-thread samples in `checkpoint_turn`.
-const CHECKPOINT_LARGE_BYTES: usize = 256 * 1024;
+const CHECKPOINT_LARGE_BYTES: usize = crate::runtime::turn_io::LARGE_BYTES;
 
-/// How often a large journal is written.
-const CHECKPOINT_LARGE_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+/// How often a large tail is written.
+#[cfg(test)]
+const CHECKPOINT_LARGE_EVERY: std::time::Duration = crate::runtime::turn_io::LARGE_EVERY;
 
-/// The size at which the in-flight row is no longer journaled mid-turn.
+/// The size at which the tail is no longer written mid-turn.
 ///
 /// Writing it means serializing it twice on the UI thread; at this size that
 /// is the hang, not a safety net. The turn's terminal save still writes the
-/// final state, so a crash loses this turn's journal - not the settled log and
+/// final state, so a crash loses this turn's rows - not the settled log and
 /// not the workspace.
-const CHECKPOINT_HUGE_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(test)]
+const CHECKPOINT_HUGE_BYTES: usize = crate::runtime::turn_io::HUGE_BYTES;
 
 /// The checkpoint interval a journal of `bytes` earns.
+///
+/// The policy is shared with the runtime host's log flush, so the two
+/// interfaces cannot disagree about how much a running turn writes.
 fn checkpoint_interval(bytes: usize) -> std::time::Duration {
-    if bytes >= CHECKPOINT_LARGE_BYTES {
-        CHECKPOINT_LARGE_EVERY
-    } else {
-        CHECKPOINT_EVERY
-    }
+    crate::runtime::turn_io::interval(bytes)
 }
 
 /// The bytes a checkpoint of `tail` onward would serialize, without serializing
 /// them. Text and tool payloads dominate; the rest is bookkeeping.
 fn tail_bytes(session: &Session, tail: usize) -> usize {
-    let start = tail.saturating_sub(session.loaded_from);
-    session
-        .messages
-        .get(start..)
-        .map(|rows| {
-            rows.iter()
-                .map(|message| {
-                    message.text.len()
-                        + message.reasoning.len()
-                        + message.images.iter().map(String::len).sum::<usize>()
-                        + message
-                            .tools
-                            .iter()
-                            .map(|tool| {
-                                tool.args.len() + tool.output.as_deref().map_or(0, str::len)
-                            })
-                            .sum::<usize>()
-                })
-                .sum()
-        })
-        .unwrap_or(0)
+    crate::runtime::turn_io::tail_bytes(session, tail)
 }
 
 /// Close a turn's measured span, when it has a start and no end yet.
@@ -844,11 +826,12 @@ pub(crate) struct AppState {
     plan_watch: HashMap<String, PlanWatch>,
     /// The global row each running turn's mutable tail starts at.
     ///
-    /// The log cannot update a row in place, so a turn that streams for
-    /// minutes has to be journaled beside it. This is the first row the turn
-    /// owns; everything from here on is what a kill would otherwise lose.
+    /// This is the first row the turn owns; everything from here on is what a
+    /// kill would otherwise lose, so the turn writes it to the log itself while
+    /// it runs (and to a journal when the log write cannot land).
     inflight_tails: HashMap<String, usize>,
-    /// When each running turn last wrote that journal.
+    /// When each running turn last wrote its new rows - to the log, or to the
+    /// journal when the log refused.
     journaled_at: HashMap<String, std::time::Instant>,
     /// When each running turn last produced an event. A runner that dies
     /// without a terminal event would otherwise leave the UI "running"
@@ -4860,13 +4843,6 @@ impl AppState {
         self.save_session(id);
     }
 
-    /// Journal the in-flight turn so a kill cannot take it with the process.
-    ///
-    /// A turn streams into a row the log cannot update in place, so until the
-    /// turn ends that row exists only in memory. `force` is the structural
-    /// events - a tool call, its result - whose loss is a whole step rather
-    /// than a second of text; ordinary deltas are throttled by
-    /// [`CHECKPOINT_EVERY`].
     /// End turns whose runner has gone silent longer than every timeout it
     /// could legitimately be inside, so a dead task cannot leave a 24/7 window
     /// showing "running" forever. Returns the sessions it ended.
@@ -4902,6 +4878,16 @@ impl AppState {
         ended
     }
 
+    /// Write the in-flight turn's rows so a kill cannot take them with the
+    /// process.
+    ///
+    /// A turn streams into a row that changes while it runs: the answer text,
+    /// the calls it made, their results. The flush replaces that row in the
+    /// log in place, so the chat log and its trajectory are current while the
+    /// turn runs - not only when it ends. `force` is the structural events -
+    /// a tool call, its result - whose loss is a whole step rather than a
+    /// second of text; ordinary deltas are throttled by
+    /// [`CHECKPOINT_EVERY`].
     fn checkpoint_turn(&mut self, id: &str, force: bool) {
         let Some(tail) = self.inflight_tails.get(id).copied() else {
             return;
@@ -4918,12 +4904,13 @@ impl AppState {
         // A multi-megabyte in-flight row is written at the terminal save, not
         // on the event path: the serialization is what occupied the UI thread
         // (measured: 1374/1374 samples in this function, 606 of them in the
-        // checksum's own copy of the same rows).
-        if bytes >= CHECKPOINT_HUGE_BYTES {
+        // checksum's own copy of the same rows). The log flush costs the same
+        // serialization, so it stops at the same size.
+        if crate::runtime::turn_io::too_large(bytes) {
             return;
         }
         let interval = checkpoint_interval(bytes);
-        // A structural event earns an immediate write only while the journal is
+        // A structural event earns an immediate write only while the tail is
         // small. At a multi-megabyte tail the serialization itself is the cost,
         // so even a forced write obeys the interval; the terminal save still
         // writes the last state.
@@ -4934,10 +4921,13 @@ impl AppState {
         if too_soon && (!force || bytes >= CHECKPOINT_LARGE_BYTES) {
             return;
         }
-        if let Some(session) = crate::session_access::SessionRead::new(&self.store).session(id)
-            && let Err(error) = self.store.checkpoint(session, tail)
-        {
-            log::warn!("session {id}: the in-flight turn could not be journaled: {error}");
+        // The transcript comes first: a flush replaces the row the log ends
+        // on, so the chat log and its trajectory are current while the turn
+        // runs instead of only at its end. A flush that cannot land journals
+        // the same rows, which keeps the turn durable either way.
+        let read = crate::session_access::SessionRead::new(&self.store);
+        if let Some(session) = read.session(id) {
+            read.flush_turn(session, tail);
         }
         self.journaled_at.insert(id.to_string(), now);
     }

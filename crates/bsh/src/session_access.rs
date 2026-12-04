@@ -29,6 +29,14 @@ impl<'a> SessionRead<'a> {
         self.store.save(session)
     }
 
+    /// Write a running turn's rows into the transcript itself.
+    ///
+    /// The log's tail is replaced in place, so a turn of any length stays
+    /// cheap to flush; a flush that cannot land journals the same rows.
+    pub(crate) fn flush_turn(&self, session: &crate::model::Session, base: usize) -> bool {
+        self.store.flush_turn(session, base)
+    }
+
     /// The store's rows, borrowed from the store itself so a temporary
     /// facade does not shorten the reference.
     pub(crate) fn list(&self) -> &'a [crate::model::Session] {

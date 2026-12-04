@@ -5,6 +5,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// How long one VCS command may take before it is killed.
+///
+/// `jj diff` snapshots the working copy on every call, so the first status of
+/// a large checkout can cost seconds; a 2s deadline turned that into a silent
+/// "no changes". The query runs on the background executor, so a slow call
+/// costs a stale badge, never a frame.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum VcsKind {
     Jj,
@@ -227,6 +235,18 @@ fn jj_status_of(value: &str) -> Option<FileStatus> {
     }
 }
 
+/// The program to spawn for one tool name, resolved without a shell.
+///
+/// A packaged macOS app is launched by Finder and inherits launchd's minimal
+/// `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`), so a bare `Command::new("jj")`
+/// fails there even though the reader's shell finds the same binary in
+/// `/opt/homebrew/bin`. [`hostkit::programs::executable`] is the app's one
+/// resolution for a shellless launch; a name it cannot resolve is left as the
+/// bare name so the spawn still behaves like a plain `PATH` lookup.
+fn program_path(name: &str) -> PathBuf {
+    hostkit::programs::executable(name).unwrap_or_else(|| PathBuf::from(name))
+}
+
 fn git_status(root: &Path) -> Result<BTreeMap<PathBuf, FileStatus>, String> {
     let text = run(
         "git",
@@ -272,14 +292,42 @@ fn map_path(path: &Path, workspace_root: &Path, prefix: &Path) -> Option<PathBuf
 }
 
 fn run(program: &str, root: &Path, args: &[&str], allow_failure: bool) -> Result<String, String> {
-    let mut child = Command::new(program)
+    run_with(program, root, args, allow_failure, &program_path)
+}
+
+/// [`run`] with the program resolution injected.
+///
+/// The seam exists because this bug is invisible from a shell: a resolved
+/// path and a bare name behave the same whenever the launching `PATH`
+/// happens to contain the tool. A test can hand in a name `PATH` does not
+/// contain and prove the spawn followed the resolver.
+fn run_with(
+    program: &str,
+    root: &Path,
+    args: &[&str],
+    allow_failure: bool,
+    resolve: &dyn Fn(&str) -> PathBuf,
+) -> Result<String, String> {
+    let mut command = Command::new(resolve(program));
+    command
         .current_dir(root)
         .args(args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("{program} could not start: {error}"))?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+        .stderr(Stdio::piped());
+    // The child gets the same extended `PATH` the extension terminal hands a
+    // shell: jj and a Homebrew git are invisible to a Finder launch, and a
+    // tool that spawns its own helpers inherits this value.
+    if let Some(path) = hostkit::programs::extended_path() {
+        command.env("PATH", path);
+    }
+    let mut child = command.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format!("{program} was not found on this system")
+        } else {
+            format!("{program} could not start: {error}")
+        }
+    })?;
+    let deadline = Instant::now() + COMMAND_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -287,7 +335,7 @@ fn run(program: &str, root: &Path, args: &[&str], allow_failure: bool) -> Result
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("{program} timed out"));
+                return Err(format!("{program} timed out after {COMMAND_TIMEOUT:?}"));
             }
             Err(error) => return Err(error.to_string()),
         }
@@ -347,12 +395,117 @@ mod tests {
     }
 
     fn git(root: &Path, args: &[&str]) {
-        let status = Command::new("git")
+        let status = Command::new(program_path("git"))
             .current_dir(root)
             .args(args)
             .status()
             .expect("git runs");
         assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn the_vcs_programs_resolve_outside_the_launch_path() {
+        // The packaged app's own PATH is launchd's, so every command here is
+        // spawned by a path, not by a bare name the child would look up.
+        for name in ["jj", "git"] {
+            let Some(installed) = hostkit::programs::executable(name) else {
+                continue;
+            };
+            let resolved = program_path(name);
+            assert!(
+                resolved.is_absolute(),
+                "{name} resolved to {resolved:?}, not an absolute path"
+            );
+            assert_eq!(resolved, installed);
+            // Spawning it with the launching app's minimal PATH proves the
+            // command does not depend on a shell environment to be found.
+            let output = Command::new(&resolved)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .arg("--version")
+                .output()
+                .expect("the resolved program starts");
+            assert!(output.status.success(), "{name}: {output:?}");
+        }
+    }
+
+    /// A command runs by the path the resolver names, not by the launching
+    /// `PATH`. The probe is absent from `PATH` on purpose: a bare-name spawn
+    /// fails before it ever starts.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_is_spawned_by_its_resolved_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = scratch("resolved-spawn");
+        let probe = root.join("bsh-vcs-probe");
+        std::fs::write(&probe, "#!/bin/sh\necho resolved\n").expect("probe");
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let resolver = |name: &str| {
+            if name == "bsh-vcs-probe" {
+                probe.clone()
+            } else {
+                PathBuf::from(name)
+            }
+        };
+        let output =
+            run_with("bsh-vcs-probe", &root, &[], false, &resolver).expect("the probe runs");
+        assert_eq!(output.trim(), "resolved");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The whole status query in the packaged app's environment.
+    ///
+    /// A GUI app is launched by Finder with launchd's minimal `PATH`, and the
+    /// reader's jj lives in `/opt/homebrew/bin`, which that `PATH` does not
+    /// contain. The test re-execs this binary with exactly that `PATH` and asks
+    /// for a real status, so the query the Files pane runs is exercised in the
+    /// environment the panel actually launches from.
+    #[cfg(unix)]
+    #[test]
+    fn status_answers_under_the_launch_path() {
+        const CHILD: &str = "BSH_VCS_LAUNCH_PATH_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            // jj resolves here only through hostkit, never through PATH.
+            let jj = hostkit::programs::executable("jj").expect("jj resolves without PATH");
+            let root = scratch("jj-launch-path");
+            let init = Command::new(&jj)
+                .args(["git", "init", "--colocate"])
+                .arg(&root)
+                .status()
+                .expect("jj runs");
+            assert!(init.success(), "jj git init");
+            std::fs::write(root.join("a.txt"), "one\n").expect("write");
+            let status = status(&root);
+            assert_eq!(status.kind, Some(VcsKind::Jj));
+            assert_eq!(status.error, None, "{:?}", status.error);
+            assert_eq!(status.get(Path::new("a.txt")), Some(FileStatus::Added));
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        if hostkit::programs::executable("jj").is_none() {
+            return;
+        }
+        let exe = std::env::current_exe().expect("the test binary path");
+        let output = Command::new(exe)
+            .args([
+                "--exact",
+                "vcs::tests::status_answers_under_the_launch_path",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", std::env::var_os("HOME").unwrap_or_default())
+            .env("TMPDIR", std::env::temp_dir())
+            .env(CHILD, "1")
+            .output()
+            .expect("the test binary re-execs");
+        assert!(
+            output.status.success(),
+            "the launchd-PATH child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
@@ -395,11 +548,13 @@ mod tests {
     #[test]
     fn jj_status_is_preferred_in_a_colocated_checkout() {
         let root = scratch("jj");
-        if Command::new("jj").arg("--version").output().is_err() {
+        // Resolve jj the way the app does: this test has to run in the
+        // packaged app's shell-less environment too.
+        let Some(jj) = hostkit::programs::executable("jj") else {
             let _ = std::fs::remove_dir_all(&root);
             return;
-        }
-        let init = Command::new("jj")
+        };
+        let init = Command::new(&jj)
             .args(["git", "init", "--colocate"])
             .arg(&root)
             .status()
@@ -414,7 +569,7 @@ mod tests {
         let before = status(&root);
         assert_eq!(before.kind, Some(VcsKind::Jj));
         assert_eq!(before.get(Path::new("a.txt")), Some(FileStatus::Added));
-        let commit = Command::new("jj")
+        let commit = Command::new(&jj)
             .current_dir(&root)
             .args(["commit", "-m", "one"])
             .status()

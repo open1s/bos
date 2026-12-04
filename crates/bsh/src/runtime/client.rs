@@ -9,7 +9,7 @@
 //! migration (RFC-028) will use once it stops owning execution itself.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -1403,20 +1403,40 @@ fn connect_stream(endpoint: &Endpoint) -> Result<(Conn, Conn), ClientError> {
 #[derive(Default)]
 struct FrameReader {
     buf: Vec<u8>,
+    /// Bytes at the front of `buf` already searched for this frame's newline.
+    scanned: usize,
 }
 
 impl FrameReader {
-    fn next(&mut self, reader: &mut Conn, limit: usize) -> Result<Option<Vec<u8>>, std::io::Error> {
+    fn next<R: std::io::Read>(
+        &mut self,
+        reader: &mut R,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, std::io::Error> {
         // self.buf owns every byte read past the previous newline: one socket
         // read can carry the tail of this frame and the head of the next, and a
         // buffer rebuilt per call would throw that tail away.
         let mut chunk = [0u8; 8 * 1024];
         loop {
-            if let Some(index) = self.buf.iter().position(|byte| *byte == b'\n') {
-                let mut frame: Vec<u8> = self.buf.drain(..=index).collect();
-                frame.pop();
+            // Only the bytes appended since the last pass can hold the newline.
+            // Searching the whole buffer on every read made one frame quadratic
+            // in its own size: a 3.7 MB timeline frame arrives in ~460 socket
+            // reads, and re-scanning what was already searched cost seconds
+            // before the reader ever got to decode it.
+            let newline = self.buf[self.scanned..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map(|offset| self.scanned + offset);
+            if let Some(end) = newline {
+                // Hand the frame out and keep the tail in place: the bytes
+                // after the newline move once, the frame itself not at all.
+                let tail = self.buf.split_off(end + 1);
+                let mut frame = std::mem::replace(&mut self.buf, tail);
+                frame.truncate(end);
+                self.scanned = 0;
                 return Ok(Some(frame));
             }
+            self.scanned = self.buf.len();
             if self.buf.len() > limit {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -1446,4 +1466,92 @@ impl FrameReader {
 /// not retried through a second call.
 fn older_host(error: &ClientError) -> bool {
     matches!(error, ClientError::Protocol(_) | ClientError::Rejected(_))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FrameReader, MAX_RESPONSE_BYTES};
+    use std::io::{Read, Result as IoResult};
+
+    /// A source that hands out at most `chunk` bytes per read, the way a socket
+    /// returns a multi-megabyte frame in pieces.
+    struct Trickle {
+        bytes: Vec<u8>,
+        at: usize,
+        chunk: usize,
+        stall_after: Option<usize>,
+    }
+
+    impl Read for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+            if self.stall_after.is_some_and(|limit| self.at >= limit) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "the peer stopped sending mid-frame",
+                ));
+            }
+            let len = self.chunk.min(buf.len()).min(self.bytes.len() - self.at);
+            buf[..len].copy_from_slice(&self.bytes[self.at..self.at + len]);
+            self.at += len;
+            Ok(len)
+        }
+    }
+
+    fn trickle(bytes: Vec<u8>, chunk: usize) -> Trickle {
+        Trickle {
+            bytes,
+            at: 0,
+            chunk,
+            stall_after: None,
+        }
+    }
+
+    #[test]
+    fn a_frame_spanning_many_reads_arrives_whole() {
+        // Larger than several 8 KiB reads, the shape of a cold session open.
+        let frame = vec![b'x'; 200_000];
+        let mut wire = frame.clone();
+        wire.push(b'\n');
+        wire.extend_from_slice(b"next\n");
+        let mut source = trickle(wire, 700);
+        let mut frames = FrameReader::default();
+        let first = frames.next(&mut source, MAX_RESPONSE_BYTES).expect("frame");
+        assert_eq!(first, Some(frame));
+        // The byte after the newline is the next frame, not a re-read of the tail.
+        let second = frames.next(&mut source, MAX_RESPONSE_BYTES).expect("frame");
+        assert_eq!(second, Some(b"next".to_vec()));
+        assert_eq!(
+            frames.next(&mut source, MAX_RESPONSE_BYTES).expect("eof"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_frame_that_is_not_whole_keeps_every_byte_searched_once() {
+        // The reader never re-walks bytes it already searched for the newline:
+        // after a read it does not use, `scanned` is the whole buffer.
+        let mut source = trickle(vec![b'x'; 40_000], 1_000);
+        source.stall_after = Some(10_000);
+        let mut frames = FrameReader::default();
+        assert!(
+            frames
+                .next(&mut source, MAX_RESPONSE_BYTES)
+                .is_err(),
+            "a peer that stops mid-frame is an error, not a short frame"
+        );
+        assert_eq!(frames.buf.len(), 10_000);
+        assert_eq!(
+            frames.scanned,
+            frames.buf.len(),
+            "every byte held is already searched, so the next read scans only what it appends"
+        );
+    }
+
+    #[test]
+    fn an_oversized_frame_is_refused_before_it_is_buffered_whole() {
+        let mut source = trickle(vec![b'x'; 20_000], 1_000);
+        let mut frames = FrameReader::default();
+        let error = frames.next(&mut source, 4_000).expect_err("limit");
+        assert!(error.to_string().contains("frame exceeds"));
+    }
 }

@@ -34,8 +34,8 @@ use crate::model::{
     ToolEvent, TurnPart,
 };
 use crate::runtime::contract::{
-    CompactionOutcomeView, ContextInjectionView, GoalState, ImageRef, MessageRole, MessageView,
-    PlanItemStatus, PlanItemView, SessionConfig, SessionGoalView, SessionProjection,
+    CompactionOutcomeView, ContextInjectionView, GoalState, ImageRef, MessagePart, MessageRole,
+    MessageView, PlanItemStatus, PlanItemView, SessionConfig, SessionGoalView, SessionProjection,
     SessionSummary, ToolCallStatus, ToolCallView, TurnUsage,
 };
 use crate::runtime::ids::{MessageId, SessionId};
@@ -388,6 +388,16 @@ impl SessionRepo {
         }
     }
 
+    /// Write a running turn's rows into the transcript itself, not a journal.
+    ///
+    /// A flush is the log's own tail, so the chat log and its trajectory are
+    /// current while the turn runs and a crash loses at most the writes that
+    /// did not land. Returns whether the log took them; a flush that could not
+    /// land left a journal in their place.
+    pub(crate) fn flush_turn(&self, session: &Session, base: usize) -> bool {
+        self.store.flush_turn(session, base)
+    }
+
     /// Every parked chat in the workspace's bin, newest first.
     pub(crate) fn trash(&self) -> Vec<crate::trash::Entry> {
         crate::trash::entries(&self.trash_dir)
@@ -531,7 +541,9 @@ impl SessionRepo {
         let Some(session) = self.store.session_mut(id) else {
             return Err(SessionRepoError::Missing(id.to_string()));
         };
-        let at = before.min(session.messages.len());
+        // `before` is the answer row's global index; the insert lands in the
+        // window, in front of that row.
+        let at = row_in_window(session, before).unwrap_or(session.messages.len());
         session
             .messages
             .insert(at, crate::model::ChatMessage::steer(text));
@@ -559,7 +571,12 @@ impl SessionRepo {
         let Some(session) = self.store.session_mut(id) else {
             return Err(SessionRepoError::Missing(id.to_string()));
         };
-        let opening = opening_row(session, index);
+        // `index` is the answer row's global index; the prompt search is over
+        // the window.
+        let Some(at) = row_in_window(session, index) else {
+            return Err(SessionRepoError::Missing(format!("{id} row {index}")));
+        };
+        let opening = opening_row(session, at);
         // No activity stamp: the row itself landed at `begin_turn`, and the
         // injected text is a display fact about it, not a new message.
         crate::runtime::prompt_facts::record_injections(session, opening, injections);
@@ -579,7 +596,10 @@ impl SessionRepo {
         let Some(session) = self.store.session_mut(id) else {
             return;
         };
-        let Some(row) = session.messages.get_mut(index) else {
+        let Some(slot) = row_in_window(session, index) else {
+            return;
+        };
+        let Some(row) = session.messages.get_mut(slot) else {
             return;
         };
         row.tools.push(ToolEvent {
@@ -604,7 +624,10 @@ impl SessionRepo {
         let Some(session) = self.store.session_mut(id) else {
             return;
         };
-        let Some(row) = session.messages.get_mut(index) else {
+        let Some(at) = row_in_window(session, index) else {
+            return;
+        };
+        let Some(row) = session.messages.get_mut(at) else {
             return;
         };
         // The newest call with this name that has no result yet is the pair
@@ -639,7 +662,11 @@ impl SessionRepo {
         let Some(session) = self.store.session_mut(id) else {
             return Err(SessionRepoError::Missing(id.to_string()));
         };
-        let Some(row) = session.messages.get_mut(index) else {
+        // `index` is the log's global row index; `messages` is the window.
+        let Some(at) = row_in_window(session, index) else {
+            return Err(SessionRepoError::Missing(format!("{id} row {index}")));
+        };
+        let Some(row) = session.messages.get_mut(at) else {
             return Err(SessionRepoError::Missing(format!("{id} row {index}")));
         };
         row.text = text.to_string();
@@ -680,7 +707,7 @@ impl SessionRepo {
         session.updated_at = finished;
         // Steered rows may sit between the turn's opening user row and its
         // answer row.
-        let opening = opening_row(session, index);
+        let opening = opening_row(session, at);
         crate::runtime::prompt_facts::record_skills(session, opening, skills);
         crate::runtime::prompt_facts::record_injections(session, opening, injections);
         crate::runtime::audit_count::record_session_audit(session);
@@ -699,11 +726,20 @@ impl SessionRepo {
     /// turn never reaches its own commit, so the row would otherwise be empty:
     /// the reply the reader watched arrive would disappear the moment they
     /// pressed the cancel chord.
-    pub(crate) fn cancel_turn(&mut self, id: &str, index: usize, answer: Option<&str>) {
+    pub(crate) fn cancel_turn(
+        &mut self,
+        id: &str,
+        index: usize,
+        answer: Option<&str>,
+        reasoning: Option<&str>,
+    ) {
         let Some(session) = self.store.session_mut(id) else {
             return;
         };
-        let Some(row) = session.messages.get_mut(index) else {
+        let Some(at) = row_in_window(session, index) else {
+            return;
+        };
+        let Some(row) = session.messages.get_mut(at) else {
             return;
         };
         let finished = crate::runtime::clock::now();
@@ -711,6 +747,14 @@ impl SessionRepo {
             && let Some(answer) = answer.filter(|answer| !answer.trim().is_empty())
         {
             row.text = answer.to_string();
+        }
+        // The thinking the reader watched is the row's too: a stop taken while
+        // the model was still reasoning otherwise leaves a turn that never
+        // thought, and the trace is gone with the frame that broadcast it.
+        if row.reasoning.trim().is_empty()
+            && let Some(reasoning) = reasoning.filter(|text| !text.trim().is_empty())
+        {
+            row.reasoning = reasoning.to_string();
         }
         row.meta.get_or_insert_with(MessageMeta::default).cancelled = true;
         let timing = row.timing_mut();
@@ -734,12 +778,15 @@ impl SessionRepo {
         let Some(session) = self.store.session_mut(id) else {
             return;
         };
-        let Some(index) = session.messages.iter().rposition(|row| {
+        let Some(at) = session.messages.iter().rposition(|row| {
             row.role == Role::Assistant && row.text.is_empty() && row.error.is_none()
         }) else {
             return;
         };
-        self.cancel_turn(id, index, None);
+        // The row search was over the window; the cancellation addresses the
+        // log's global row.
+        let index = session.loaded_from + at;
+        self.cancel_turn(id, index, None, None);
     }
 
     /// Record why a turn failed on its answer row.
@@ -752,7 +799,10 @@ impl SessionRepo {
         let Some(session) = self.store.session_mut(id) else {
             return Err(SessionRepoError::Missing(id.to_string()));
         };
-        let Some(row) = session.messages.get_mut(index) else {
+        let Some(at) = row_in_window(session, index) else {
+            return Err(SessionRepoError::Missing(format!("{id} row {index}")));
+        };
+        let Some(row) = session.messages.get_mut(at) else {
             return Err(SessionRepoError::Missing(format!("{id} row {index}")));
         };
         row.error = Some(error.to_string());
@@ -1221,12 +1271,19 @@ fn message_at(message: &ChatMessage, created_at: DateTime<Utc>) -> DateTime<Utc>
 /// back.
 pub(crate) fn call_at(session: &Session, index: usize) -> Option<ToolCallView> {
     let created_at = seconds(session.created_at);
+    let session_id: SessionId = session.id.parse().unwrap_or_else(|_| SessionId::new());
     let mut seen = 0usize;
-    for message in &session.messages {
+    for (offset, message) in session.messages.iter().enumerate() {
         if index < seen + message.tools.len() {
             let step = index - seen;
             let at = message_at(message, created_at);
-            return Some(tool_call_view(&message.tools[step], step, at, None));
+            // The same parent the projection stamps on the preview: the
+            // transcript anchors each card by its message, and a full record
+            // that arrives without one is re-anchored by clock instead -
+            // which, on rows that all carry the session's instant, drops the
+            // opened card under the newest turn.
+            let parent = message_id(&session_id, session.loaded_from + offset);
+            return Some(tool_call_view(&message.tools[step], step, at, Some(parent)));
         }
         seen += message.tools.len();
     }
@@ -1343,6 +1400,21 @@ fn opening_row(session: &Session, index: usize) -> usize {
         .unwrap_or_else(|| index.saturating_sub(1))
 }
 
+/// The position of one global row index inside the loaded window.
+///
+/// A long chat is held as its newest [`crate::store::WINDOW`] rows and
+/// `loaded_from` says which global row the window starts at, while the log,
+/// the in-flight checkpoint and a turn's own row address rows by their GLOBAL
+/// index - the index the log grows by. Every mutation converts through here:
+/// without it a turn into a chat longer than the window lands past the end of
+/// `messages`, and the answer, its text and every tool call it made are
+/// silently dropped.
+fn row_in_window(session: &Session, index: usize) -> Option<usize> {
+    index
+        .checked_sub(session.loaded_from)
+        .filter(|at| *at < session.messages.len())
+}
+
 /// One injected block as the wire carries it.
 ///
 /// The journal and a timeline page carry the same cut, so the terminal's
@@ -1400,6 +1472,48 @@ fn projection_from_session(
     )
 }
 
+/// The turn's own timeline, when it still describes the row it names.
+///
+/// The window draws a turn in the order its stream produced it; a terminal
+/// reads the projection, so the segments travel with the message. Redaction can
+/// change a body's length after the segments were recorded and a hand-edited
+/// document can carry anything, so a timeline whose byte counts do not add up -
+/// or that names a call the row does not have - is dropped whole. The client
+/// then draws the older reasoning-then-text order, which cannot slice out of
+/// bounds.
+fn message_parts(message: &ChatMessage) -> Vec<MessagePart> {
+    if message.parts.is_empty() {
+        return Vec::new();
+    }
+    let mut reasoning = 0usize;
+    let mut text = 0usize;
+    for part in &message.parts {
+        match *part {
+            TurnPart::Thinking(bytes) => reasoning += bytes,
+            TurnPart::Content(bytes) => text += bytes,
+            TurnPart::Tool(step) => {
+                if step >= message.tools.len() {
+                    return Vec::new();
+                }
+            }
+        }
+    }
+    if reasoning != message.reasoning.len() || text != message.text.len() {
+        return Vec::new();
+    }
+    message.parts.iter().map(MessagePart::from).collect()
+}
+
+impl From<&TurnPart> for MessagePart {
+    fn from(part: &TurnPart) -> Self {
+        match *part {
+            TurnPart::Thinking(bytes) => MessagePart::Thinking(bytes),
+            TurnPart::Content(bytes) => MessagePart::Content(bytes),
+            TurnPart::Tool(step) => MessagePart::Tool(step),
+        }
+    }
+}
+
 /// Map one slice of the stored transcript.
 ///
 /// `stored_from` is the slice's first row counted inside the stored document
@@ -1441,6 +1555,7 @@ fn projection_from_session_slice(
             },
             text: message.text.clone(),
             reasoning: message.reasoning.clone(),
+            parts: message_parts(message),
             at,
             execution_id: None,
             compaction: false,
@@ -1641,6 +1756,87 @@ fn call_without_owner(projection: &SessionProjection, last_assistant: bool) -> V
         .collect()
 }
 
+/// Put back the calls the journal kept for a row the store wrote without them.
+///
+/// A turn's calls are written onto its answer row as they finish. A row a
+/// Host wrote before that was true - or one whose final calls a crash cut
+/// off - keeps its text and its thinking but no trail, and both interfaces
+/// then draw a turn that used tools as a turn that used none: the window's
+/// trajectory has no call rows, and the chat's Thinking/text order no longer
+/// names the calls it was drawn against. The journal still holds every call,
+/// keyed by the execution that made it, so the trail is written back here -
+/// the store is the list of chats, and the journal is what the runtime did.
+///
+/// Conservative by design. Only a row with no calls is touched; only a call
+/// that finished is taken (a row that settled with a call still open is a
+/// stopped turn, and a result-less call is not a trail either interface
+/// draws); and a stored row is matched to the journal only when the transcript
+/// length, the role and the text all agree from the end. The two copies
+/// disagreeing anywhere leaves the row as it was rather than guessing.
+///
+/// The row's block order is rebuilt from what the row now holds - thinking,
+/// the calls, the text. A row that lost its calls also lost any order that
+/// named them, and an order the window cannot check against the stored calls
+/// makes it fall back to the plain text, which would hide the calls this
+/// call just restored.
+///
+/// Returns whether the session was changed, so a caller can write it back
+/// once instead of saving every session on every launch.
+pub(crate) fn backfill_tools(session: &mut Session, journal: &SessionProjection) -> bool {
+    if session.messages.is_empty() || journal.messages.len() < session.messages.len() {
+        return false;
+    }
+    // The store holds the loaded window; the journal holds the whole chat, so
+    // the two are lined up from the end.
+    let offset = journal.messages.len() - session.messages.len();
+    let mut changed = false;
+    for (slot, row) in session.messages.iter_mut().enumerate() {
+        if row.role != Role::Assistant || !row.tools.is_empty() {
+            continue;
+        }
+        let Some(known) = journal.messages.get(offset + slot) else {
+            continue;
+        };
+        if known.role != MessageRole::Assistant || known.text != row.text {
+            continue;
+        }
+        let Some(execution) = known.execution_id else {
+            continue;
+        };
+        let calls: Vec<&ToolCallView> = journal
+            .tool_calls
+            .iter()
+            .filter(|call| call.execution_id == Some(execution) && call.output.is_some())
+            .collect();
+        if calls.is_empty() {
+            continue;
+        }
+        row.tools = calls
+            .into_iter()
+            .map(|call| ToolEvent {
+                name: call.tool.clone(),
+                args: call.args.clone(),
+                output: call.output.clone(),
+                ms: call.duration_ms,
+                at: Some(call.started_at.timestamp_millis().max(0) as u64),
+            })
+            .collect();
+        let mut parts = Vec::new();
+        if !row.reasoning.is_empty() {
+            parts.push(TurnPart::Thinking(row.reasoning.len()));
+        }
+        for index in 0..row.tools.len() {
+            parts.push(TurnPart::Tool(index));
+        }
+        if !row.text.is_empty() {
+            parts.push(TurnPart::Content(row.text.len()));
+        }
+        row.parts = parts;
+        changed = true;
+    }
+    changed
+}
+
 /// A one-line description of a tool call's arguments, as the terminal shows it.
 fn summarize(args: &str) -> String {
     const KEYS: [&str; 6] = ["command", "path", "pattern", "query", "url", "id"];
@@ -1792,6 +1988,54 @@ mod tests {
         assert_eq!(call.step, 2, "step is the call's place in its message");
         assert_eq!(call.output.as_deref(), Some("ok"));
         assert!(call_at(&session, 3).is_none(), "past the last call");
+    }
+
+    /// A call's full record names the row the timeline drew it under.
+    ///
+    /// The timeline ships a preview of every call and fetches the opened one
+    /// complete. The card is anchored by the preview's parent message; a
+    /// record that came back without one was anchored by clock instead, and
+    /// on a chat whose rows all carry the session's instant that put the
+    /// opened card under the newest turn - the card appeared to jump to the
+    /// end of the transcript. The row is the page's global row, not the
+    /// window offset, so a paged chat keeps the same id.
+    #[test]
+    fn a_calls_full_record_keeps_the_parent_the_timeline_drew() {
+        let mut session = Session::new("ws", "opened card");
+        session.messages.push(ChatMessage::user("first"));
+        let mut first = ChatMessage::assistant();
+        first.text = "answered".to_string();
+        first.tools.push(ToolEvent {
+            name: "read_file".to_string(),
+            args: "{\"path\":\"a\"}".to_string(),
+            output: Some("x".repeat(4)),
+            ms: Some(3),
+            at: None,
+        });
+        session.messages.push(first);
+        // A window that starts three rows into the chat: the parent must be
+        // the global row, or the id names a row the page never drew.
+        session.loaded_from = 3;
+        let projection = projection_from_session_slice(
+            &session,
+            &session.messages,
+            0,
+            session.loaded_from,
+            "default",
+            0,
+            false,
+        );
+        let preview = &projection.tool_calls[0];
+        let full = call_at(&session, 0).expect("the call");
+        assert_eq!(
+            full.message_id, preview.message_id,
+            "the opened record keeps the preview's parent: {:?} against {:?}",
+            full.message_id, preview.message_id
+        );
+        assert_eq!(
+            full.step, preview.step,
+            "both name the same step inside the row"
+        );
     }
 
     /// A stored turn's injected context projects with the row that opened it,
@@ -2138,5 +2382,236 @@ mod tests {
         );
         // A second, stale settlement cannot rewrite the completed goal.
         assert!(!repo.settle_goal_from_turn(&id, &fence, &completed));
+    }
+
+    /// A turn into a chat longer than the loaded window lands on its own row.
+    ///
+    /// `Session.messages` is a WINDOW for a long chat, and `loaded_from` says
+    /// where it starts. A Host writing the turn's rows by their global index
+    /// (`loaded_from + len`) read past the window, so the answer and every
+    /// tool call it made were dropped on the floor while the log still
+    /// carried the empty placeholder row.
+    #[test]
+    fn a_turn_into_a_windowed_chat_writes_its_answer_and_tool_calls() {
+        let base = std::env::temp_dir().join(format!("bsh-repo-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut store = Store::open_at(base.clone());
+        let mut session = Session::new("ws", "long chat");
+        for index in 0..(crate::store::WINDOW + 64) {
+            if index % 2 == 0 {
+                session
+                    .messages
+                    .push(crate::model::ChatMessage::user(format!("row {index}")));
+            } else {
+                let mut answer = crate::model::ChatMessage::assistant();
+                answer.text = format!("answer {index}");
+                session.messages.push(answer);
+            }
+        }
+        let id = session.id.clone();
+        store.save(&session).expect("the session");
+        store.insert(session);
+        drop(store);
+
+        // The Host's store is opened afresh and reads the tail window, exactly
+        // as the next launch does.
+        let mut repo = SessionRepo {
+            store: Store::open_at(base.clone()),
+            workspace: "ws".to_string(),
+            workspace_name: "ws".to_string(),
+            trash_dir: base.join("trash"),
+        };
+        let opening = repo
+            .begin_turn(&id, "another question", &[])
+            .expect("the prompt and its answer row");
+        let answer = opening + 1;
+        assert!(
+            repo.snapshot_of(&id).expect("the chat").loaded_from > 0,
+            "the chat is longer than the window"
+        );
+        repo.note_tool_call(&id, answer, "shell", "{\"command\":\"ls\"}", 0);
+        repo.note_tool_result(&id, answer, "shell", "total 0", 5);
+        repo.finish_turn(
+            &id,
+            answer,
+            "all done",
+            None,
+            "",
+            &[
+                crate::model::TurnPart::Content(8),
+                crate::model::TurnPart::Tool(0),
+            ],
+            None,
+            "model",
+            &[],
+            &[],
+        )
+        .expect("the answer row is written");
+
+        // Read back the way the window opens it.
+        let mut read = Store::open_at(base.clone());
+        assert!(read.rehydrate(&id), "the tail window loads");
+        let stored = read.session(&id).expect("the chat");
+        let answer_row = stored.messages.last().expect("the answer row");
+        assert_eq!(answer_row.role, crate::model::Role::Assistant);
+        assert_eq!(answer_row.text, "all done");
+        assert_eq!(answer_row.tools.len(), 1, "{:?}", answer_row.tools);
+        assert_eq!(answer_row.tools[0].output.as_deref(), Some("total 0"));
+        assert_eq!(
+            answer_row.parts,
+            vec![
+                crate::model::TurnPart::Content(8),
+                crate::model::TurnPart::Tool(0)
+            ]
+        );
+        // The paged trail ("load older") reads the log's tool side file, so a
+        // fresh Store - what the window opens with - must see the turn's call
+        // there too, or that page draws the turns before it only.
+        let pages = read.trajectory_page(&id, 0);
+        assert!(
+            !pages.0.is_empty(),
+            "the fresh store sees the turn's call in the trajectory side file: {pages:?}"
+        );
+    }
+
+    /// The same turn into a short chat, read back by the window's own Store:
+    /// the call is in the tool side file the paged trail pages from.
+    #[test]
+    fn a_terminal_turn_lands_in_the_trajectory_side_file() {
+        let base = std::env::temp_dir().join(format!("bsh-repo-diag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut store = Store::open_at(base.clone());
+        let session = Session::new("ws", "short chat");
+        let id = session.id.clone();
+        store.save(&session).expect("the session");
+        store.insert(session);
+        let mut repo = SessionRepo {
+            store,
+            workspace: "ws".to_string(),
+            workspace_name: "ws".to_string(),
+            trash_dir: base.join("trash"),
+        };
+        let opening = repo
+            .begin_turn(&id, "list the files", &[])
+            .expect("the rows");
+        let answer = opening + 1;
+        repo.note_tool_call(&id, answer, "shell", "{\"command\":\"ls\"}", 0);
+        repo.note_tool_result(&id, answer, "shell", "total 0", 5);
+        repo.finish_turn(
+            &id,
+            answer,
+            "all done",
+            None,
+            "",
+            &[
+                crate::model::TurnPart::Content(8),
+                crate::model::TurnPart::Tool(0),
+            ],
+            None,
+            "model",
+            &[],
+            &[],
+        )
+        .expect("the answer row");
+        let mut read = Store::open_at(base.clone());
+        assert!(read.rehydrate(&id), "the chat loads");
+        let (rows, pages) = read.trajectory_page(&id, 0);
+        assert!(
+            !rows.is_empty() && pages >= 1,
+            "the fresh store sees the call: rows={rows:?} pages={pages}"
+        );
+    }
+
+    /// A row the store wrote without its calls gets the journal's calls back -
+    /// and only the ones the journal settled.
+    ///
+    /// This is the repair a Host runs when it opens: the journal holds every
+    /// call of every turn it ever ran, so a row a store wrote without the
+    /// trail is not lost data yet.
+    #[test]
+    fn a_row_written_without_its_calls_is_filled_from_the_journal() {
+        let mut session = Session::new("ws", "tool-less row");
+        session.messages.push(ChatMessage::user("explain"));
+        let mut answer = ChatMessage::assistant();
+        answer.text = "the answer".to_string();
+        session.messages.push(answer);
+        // The journal fold: the answer belongs to an execution that made two
+        // calls, one that returned and one that never did.
+        let mut journal = projection_from_session(&session, "default", 0, false);
+        let execution = crate::runtime::ids::ExecutionId::new();
+        journal.messages[1].execution_id = Some(execution);
+        let started = Utc::now();
+        journal.tool_calls.push(ToolCallView {
+            execution_id: Some(execution),
+            message_id: None,
+            step: 1,
+            tool: "shell".to_string(),
+            summary: "ls".to_string(),
+            args: "{\"command\":\"ls\"}".to_string(),
+            status: ToolCallStatus::Completed,
+            output: Some("total 0".to_string()),
+            duration_ms: Some(5),
+            started_at: started,
+            finished_at: Some(started),
+        });
+        journal.tool_calls.push(ToolCallView {
+            execution_id: Some(execution),
+            message_id: None,
+            step: 2,
+            tool: "apply_patch".to_string(),
+            summary: "patch".to_string(),
+            args: "{}".to_string(),
+            status: ToolCallStatus::Running,
+            output: None,
+            duration_ms: None,
+            started_at: started,
+            finished_at: None,
+        });
+
+        assert!(
+            backfill_tools(&mut session, &journal),
+            "the row had no calls, so the repair wrote"
+        );
+        let row = &session.messages[1];
+        assert_eq!(
+            row.tools.len(),
+            1,
+            "only the call that returned is a trail: {:?}",
+            row.tools
+        );
+        assert_eq!(row.tools[0].name, "shell");
+        assert_eq!(row.tools[0].output.as_deref(), Some("total 0"));
+        assert!(
+            matches!(
+                row.parts.as_slice(),
+                [TurnPart::Tool(0), TurnPart::Content(_)]
+            ),
+            "the order names the call the row now stores: {:?}",
+            row.parts
+        );
+        assert_eq!(
+            row.parts
+                .iter()
+                .map(|part| match part {
+                    TurnPart::Content(bytes) => *bytes,
+                    _ => 0,
+                })
+                .sum::<usize>(),
+            row.text.len(),
+            "the content parts still cover the text"
+        );
+        assert!(
+            !backfill_tools(&mut session, &journal),
+            "a second pass writes nothing"
+        );
+        // A transcript the journal disagrees with is left alone rather than
+        // paired with the wrong answer.
+        journal.messages[1].text = "another answer".to_string();
+        session.messages[1].tools.clear();
+        session.messages[1].parts.clear();
+        assert!(
+            !backfill_tools(&mut session, &journal),
+            "an unmatched row is not repaired"
+        );
     }
 }

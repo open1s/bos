@@ -340,6 +340,7 @@ impl Projections {
                     // carries no pictures of its own.
                     injections: Vec::new(),
                     images: Vec::new(),
+                    parts: Vec::new(),
                 });
                 projection.version = event.sequence;
                 projection.updated_at = event.occurred_at;
@@ -373,6 +374,7 @@ impl Projections {
                     // Named while the turn runs, so a transcript drawn before
                     // the answer exists already shows what was attached.
                     images: images.clone(),
+                    parts: Vec::new(),
                 });
                 if let Some(execution_id) = event.execution_id {
                     projection.executions.push(ExecutionView {
@@ -406,6 +408,8 @@ impl Projections {
                 text,
                 usage,
                 injections,
+                reasoning,
+                parts,
             } => {
                 let Some(projection) = self.sessions.get_mut(&session_id) else {
                     return;
@@ -414,7 +418,7 @@ impl Projections {
                     message_id: *message_id,
                     role: MessageRole::Assistant,
                     text: text.clone(),
-                    reasoning: String::new(),
+                    reasoning: reasoning.clone(),
                     at: event.occurred_at,
                     execution_id: event.execution_id,
                     compaction: false,
@@ -423,6 +427,7 @@ impl Projections {
                     // An answer carries no pictures: the attachment row is the
                     // prompt's, above it.
                     images: Vec::new(),
+                    parts: parts.clone(),
                 });
                 // The injected context belongs to the row that OPENED the
                 // turn - the reader's own prompt - not to the answer, and not
@@ -626,6 +631,7 @@ impl Projections {
                         usage: None,
                         injections: Vec::new(),
                         images: Vec::new(),
+                        parts: Vec::new(),
                     },
                 );
                 projection.compaction = Some(CompactionOutcomeView {
@@ -1055,6 +1061,8 @@ mod tests {
                     text: format!("answer {step}"),
                     usage: None,
                     injections: Vec::new(),
+                    reasoning: String::new(),
+                    parts: Vec::new(),
                 },
             ));
         }
@@ -1105,6 +1113,8 @@ mod tests {
                     content: "workspace: bos".to_string(),
                     source: "runtime-context".to_string(),
                 }],
+                reasoning: String::new(),
+                parts: Vec::new(),
             },
         );
         answered.execution_id = Some(execution_id);
@@ -1187,6 +1197,8 @@ mod tests {
                 text: "answer".to_string(),
                 usage: None,
                 injections: injected.clone(),
+                reasoning: String::new(),
+                parts: Vec::new(),
             },
         );
         answered.execution_id = Some(execution_id);
@@ -1245,6 +1257,8 @@ mod tests {
                 text: "answer".to_string(),
                 usage: None,
                 injections: Vec::new(),
+                reasoning: String::new(),
+                parts: Vec::new(),
             },
         );
         answered.execution_id = Some(execution_id);
@@ -1364,6 +1378,8 @@ mod tests {
                 text: "the answer the fork never saw".to_string(),
                 usage: None,
                 injections: Vec::new(),
+                reasoning: String::new(),
+                parts: Vec::new(),
             },
         ));
         let branch = projections.session(fork).expect("the fork answers");

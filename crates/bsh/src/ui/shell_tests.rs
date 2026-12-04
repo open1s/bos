@@ -23788,6 +23788,78 @@ fn the_trajectory_draws_its_log_and_opens_the_detail_panel(cx: &mut TestAppConte
         "closing the panel leaves the log"
     );
 }
+/// A chat the TERMINAL wrote, read back from its stored log.
+///
+/// The window's own tests build sessions in memory, so the read path a
+/// terminal-written chat takes - a fresh Store, a fixed tail window, the rows
+/// decoded from the Parquet log - is the one path no chat test covers. The
+/// turn's call lives on the answer row's `tools`, which is what the chat's
+/// process group, the run view's steps and the trace rows all read.
+#[gpui::test]
+fn a_stored_terminal_turn_draws_its_call(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let dir = paging_scratch("stored-terminal-tools");
+    let id = {
+        let store = Store::open_at(dir.clone());
+        let mut session = crate::model::Session::new("live", "terminal chat");
+        session.id = "terminal-tools".to_string();
+        session
+            .messages
+            .push(ChatMessage::user("list the files".to_string()));
+        // The answer row as the terminal's Host stores it: text, the turn's
+        // order (text then the call), and the call with its result and clock.
+        let mut answer = ChatMessage::assistant();
+        answer.text = "all done".to_string();
+        answer.parts = vec![
+            crate::model::TurnPart::Content(answer.text.len()),
+            crate::model::TurnPart::Tool(0),
+        ];
+        answer.tools.push(ToolEvent {
+            name: "bash".to_string(),
+            args: "{\"command\":\"ls\"}".to_string(),
+            output: Some("a.txt".to_string()),
+            ms: Some(12),
+            at: Some(1_700_000_000_000),
+        });
+        session.messages.push(answer);
+        let id = session.id.clone();
+        store.save(&session).expect("the stored log");
+        id
+    };
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let mut state = AppState::with_store(Store::open_at(dir.clone()));
+        state.select(&id);
+        assert!(
+            !state
+                .active_session()
+                .expect("the stored chat is active")
+                .messages
+                .is_empty(),
+            "the window rehydrates the stored log"
+        );
+        let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+        Harness { shell }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+
+    // The chat draws the call's process group on the stored answer row.
+    let group = cx.debug_bounds("process-row-1");
+    let traj = cx.update(|_, cx| {
+        shell
+            .read(cx)
+            .traj_log()
+            .iter()
+            .filter(|event| event.kind == crate::session_view::Kind::Tool)
+            .count()
+    });
+    assert_eq!(traj, 1, "the stored call is an event of the trajectory log");
+    assert!(
+        group.is_some() || cx.debug_bounds("tool-1-0").is_some(),
+        "the chat draws the stored call"
+    );
+}
+
 /// A shell on one seeded tool call whose turn runs under `preset`, for the
 /// policy-tab drawer tests.
 ///
@@ -39991,6 +40063,35 @@ fn the_file_tree_shows_vcs_badges_and_deleted_ghosts(cx: &mut TestAppContext) {
             );
         });
     });
+}
+
+/// A failed status query is shown, not swallowed.
+///
+/// The packaged app once had no badges at all because its jj lookup failed
+/// silently: the tree rendered exactly like a clean checkout. The header's
+/// warning chip is the visible half of that fix.
+#[gpui::test]
+fn the_files_header_shows_a_vcs_failure(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let state = state_with_workspace_tree("vcs-error");
+        let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+        Harness { shell }
+    });
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+    cx.update(|_, cx| {
+        shell.update(cx, |this, cx| {
+            this.right.open = true;
+            this.right.tab = Some(crate::ui::right_panel::RightTab::Files);
+            this.files.vcs.error = Some("jj was not found on this system".to_string());
+            cx.notify();
+        });
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("files-vcs-error").is_some(),
+        "the header explains the missing badges"
+    );
 }
 
 #[gpui::test]

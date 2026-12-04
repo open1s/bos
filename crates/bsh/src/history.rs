@@ -774,6 +774,17 @@ pub(crate) enum Compaction {
     },
 }
 
+/// The trajectory a [`History::replace_from`] leaves behind.
+///
+/// `segments` is the whole new index, `replaced` the files it no longer lists
+/// (the caller archives and removes them with the message segment), and
+/// `tool_rows` the row count the new segment list holds.
+struct TrajectoryTail {
+    segments: Vec<Segment>,
+    replaced: Vec<PathBuf>,
+    tool_rows: usize,
+}
+
 impl History {
     /// The directory a session's history lives in, beside its document.
     pub(crate) fn dir_for(session_dir: &Path, id: &str) -> PathBuf {
@@ -1381,6 +1392,250 @@ impl History {
         }
         self.cache.borrow_mut().clear();
         Ok(())
+    }
+
+    /// Replace the log from `start` with `messages`, writing one live segment.
+    ///
+    /// A turn mutates the row it is still streaming - the answer text, a tool
+    /// result that just landed - so the row the log ends on changes while the
+    /// conversation above it does not. Rewriting the whole log for that (what
+    /// [`Self::rewrite`] does) costs the log's size on every save; this costs
+    /// the changed rows, so a save can run WHILE the turn runs and a long turn
+    /// no longer waits for its end to reach the disk.
+    ///
+    /// `drop_tools` is how many trajectory rows the replaced message rows
+    /// produced. The trajectory is a pure function of the message log, so the
+    /// replacement cuts exactly those rows from its tail.
+    ///
+    /// The inline limit is not re-applied, exactly as [`Self::rewrite`] skips
+    /// it: the replacement re-writes rows the log already holds, and an older
+    /// or growing row must stay writable even past [`MAX_INLINE_ROW_BYTES`].
+    ///
+    /// Returns `false` - without touching anything - when the replacement is
+    /// not one live segment wide: `start` lands in a sealed segment, or the
+    /// trajectory cut reaches into one. The caller then rewrites the whole
+    /// log, which was the previous behaviour.
+    pub(crate) fn replace_from(
+        &mut self,
+        start: usize,
+        messages: &[ChatMessage],
+        drop_tools: usize,
+    ) -> Result<bool> {
+        let _file_lock = self.lock_directory()?;
+        let lock = Arc::clone(&self.lock);
+        let _guard = lock
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.replace_from_locked(start, messages, drop_tools)
+    }
+
+    /// [`Self::replace_from`] with the directory and write guards already held.
+    fn replace_from_locked(
+        &mut self,
+        start: usize,
+        messages: &[ChatMessage],
+        drop_tools: usize,
+    ) -> Result<bool> {
+        let count = self.rows;
+        let end = start + messages.len();
+        // A truncation drops rows whose tools the caller's window never read,
+        // so only a replacement that reaches the log's end is incremental.
+        if start > count || count > end {
+            return Ok(false);
+        }
+        if start == count && messages.is_empty() {
+            return Ok(true);
+        }
+        // The live segment the replacement starts in: the first whose range
+        // ends after `start`. `start == count` has none, and the new segment
+        // begins at the log's end, exactly as an append would.
+        let keep = match self
+            .messages
+            .iter()
+            .position(|segment| segment.start + segment.rows > start)
+        {
+            Some(index) if self.messages[index].sealed => return Ok(false),
+            Some(index) => index,
+            None => self.messages.len(),
+        };
+        fs::create_dir_all(&self.dir)
+            .with_context(|| format!("creating {}", self.dir.display()))?;
+        // Rows between the kept segments and `start` are the log's own: they
+        // are read back from the segment being replaced and written once with
+        // the replacement, so a save never materializes the whole history.
+        let from = self.messages[..keep]
+            .last()
+            .map_or(0, |segment| segment.start + segment.rows);
+        let mut rows = if from < start {
+            read_range(&self.messages, from, start - from)?
+        } else {
+            Vec::new()
+        };
+        rows.extend(messages.iter().cloned());
+        let path = segment_path(&self.dir, "msg");
+        let group_rows = write_messages(&path, from, &rows)?;
+        let bytes = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        let segment = Segment {
+            path: path.clone(),
+            start: from,
+            rows: rows.len(),
+            bytes,
+            sealed: false,
+            group_rows,
+            schema: SCHEMA_VERSION,
+        };
+        let tools: Vec<ToolRow> = messages
+            .iter()
+            .flat_map(|message| message.tools.iter())
+            .map(|tool| ToolRow {
+                name: tool.name.clone(),
+                args: tool.args.clone(),
+                output: tool.output.clone(),
+                ms: tool.ms,
+            })
+            .collect();
+        let tail = match self.replace_trajectory_tail(drop_tools, &tools) {
+            Ok(tail) => tail,
+            Err(error) => {
+                let _ = fs::remove_file(&path);
+                return Err(error);
+            }
+        };
+        let Some(tail) = tail else {
+            // The trajectory cut cannot be made without a whole-log rewrite.
+            let _ = fs::remove_file(&path);
+            return Ok(false);
+        };
+        let mut next = self.messages[..keep].to_vec();
+        next.push(segment);
+        let old: Vec<PathBuf> = self.messages[keep..]
+            .iter()
+            .map(|segment| segment.path.clone())
+            .chain(tail.replaced.iter().cloned())
+            .collect();
+        let archived = archive_files(&old)?;
+        // Install the candidate index before replacing the live lists: if the
+        // manifest cannot be written, the new files are removed and the old
+        // ones put back, so the previous manifest stays the truth.
+        if let Err(error) = self.write_manifest_with(&next, &tail.segments) {
+            restore_files(&old, &archived);
+            let _ = fs::remove_file(&path);
+            return Err(error);
+        }
+        for path in archived {
+            let _ = fs::remove_file(path);
+        }
+        self.messages = Arc::new(next);
+        self.trajectory = Arc::new(tail.segments);
+        self.rows = end;
+        self.trajectory_rows = tail.tool_rows;
+        let (unsealed_rows, unsealed_bytes) = self.unsealed_totals();
+        self.unsealed_rows = unsealed_rows;
+        self.unsealed_bytes = unsealed_bytes;
+        let (unsealed_trajectory_rows, unsealed_trajectory_bytes) =
+            self.unsealed_trajectory_totals();
+        self.unsealed_trajectory_rows = unsealed_trajectory_rows;
+        self.unsealed_trajectory_bytes = unsealed_trajectory_bytes;
+        self.cache.borrow_mut().clear();
+        // A replacement grows the tail exactly as an append does.
+        if !matches!(self.state, IndexState::Unavailable { .. }) {
+            let _ = self.seal_tail();
+        }
+        Ok(true)
+    }
+
+    /// The trajectory with its last `drop_tools` rows replaced by `tools`.
+    ///
+    /// The replacement writes one unsealed segment, so the cut may reach back
+    /// over whole segments but not into a sealed one: `None` asks the caller
+    /// for a whole-log rewrite instead.
+    fn replace_trajectory_tail(
+        &self,
+        drop_tools: usize,
+        tools: &[ToolRow],
+    ) -> Result<Option<TrajectoryTail>> {
+        if drop_tools > self.trajectory_rows {
+            return Ok(None);
+        }
+        let cut = self.trajectory_rows - drop_tools;
+        if drop_tools == 0 && tools.is_empty() {
+            return Ok(Some(TrajectoryTail {
+                segments: self.trajectory.as_ref().clone(),
+                replaced: Vec::new(),
+                tool_rows: self.trajectory_rows,
+            }));
+        }
+        // Segments that end at or before the cut survive whole; the one the
+        // cut lands in keeps its prefix.
+        let keep = self
+            .trajectory
+            .partition_point(|segment| segment.start + segment.rows <= cut);
+        let replaced = &self.trajectory[keep..];
+        if replaced.iter().any(|segment| segment.sealed) {
+            return Ok(None);
+        }
+        let mut rows = Vec::new();
+        let mut start = cut;
+        if let Some(segment) = replaced.first().filter(|segment| segment.start < cut) {
+            rows = read_tools_range(&self.trajectory, segment.start, cut - segment.start)?;
+            start = segment.start;
+        }
+        rows.extend(tools.iter().cloned());
+        let mut segments = self.trajectory[..keep].to_vec();
+        if !rows.is_empty() {
+            fs::create_dir_all(&self.dir)
+                .with_context(|| format!("creating {}", self.dir.display()))?;
+            let path = segment_path(&self.dir, "traj");
+            let group_rows = write_tools(&path, &rows)?;
+            let bytes = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+            segments.push(Segment {
+                path,
+                start,
+                rows: rows.len(),
+                bytes,
+                sealed: false,
+                group_rows,
+                schema: SCHEMA_VERSION,
+            });
+        }
+        Ok(Some(TrajectoryTail {
+            segments,
+            replaced: replaced
+                .iter()
+                .map(|segment| segment.path.clone())
+                .collect(),
+            tool_rows: cut + tools.len(),
+        }))
+    }
+
+    /// Rows and bytes the message tail holds beyond the last sealed segment.
+    ///
+    /// A replacement rewrites segments, so the tail tallies an append updates
+    /// incrementally are recomputed from the segment list it installed.
+    fn unsealed_totals(&self) -> (usize, u64) {
+        let first = self
+            .messages
+            .iter()
+            .rposition(|segment| segment.sealed)
+            .map_or(0, |index| index + 1);
+        self.messages[first..]
+            .iter()
+            .fold((0, 0), |(rows, bytes), segment| {
+                (rows + segment.rows, bytes + segment.bytes)
+            })
+    }
+
+    fn unsealed_trajectory_totals(&self) -> (usize, u64) {
+        let first = self
+            .trajectory
+            .iter()
+            .rposition(|segment| segment.sealed)
+            .map_or(0, |index| index + 1);
+        self.trajectory[first..]
+            .iter()
+            .fold((0, 0), |(rows, bytes), segment| {
+                (rows + segment.rows, bytes + segment.bytes)
+            })
     }
 
     /// Refuse an append whose rows exceed [`MAX_INLINE_ROW_BYTES`] (#354).
@@ -3542,6 +3797,147 @@ mod tests {
             "turn 299 text"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A row that is still streaming changes; the save that writes it must not
+    /// rewrite the conversation above it.
+    #[test]
+    fn a_streamed_row_is_replaced_where_the_log_ends() {
+        let dir = scratch("stream-row");
+        let mut history = History::open(dir.clone());
+        for index in 0..4 {
+            history.append(&[message(index)]).expect("append");
+        }
+        let oldest = history.messages[0].path.clone();
+        let mut answer = message(3);
+        answer.text.push_str(" and the answer so far");
+        assert!(
+            history
+                .replace_from(3, std::slice::from_ref(&answer), 0)
+                .expect("replace"),
+            "the newest row lives in a live segment"
+        );
+        assert_eq!(history.len(), 4, "the row is replaced, not appended");
+        assert_eq!(
+            history.messages[0].path, oldest,
+            "the conversation above the streamed row is untouched"
+        );
+        assert_eq!(
+            history.window(3, 1).expect("tail")[0].text,
+            "turn 3 text and the answer so far"
+        );
+        assert_eq!(
+            history.window(2, 1).expect("row above")[0].text,
+            "turn 2 text"
+        );
+        drop(history);
+        let reopened = History::open(dir);
+        assert_eq!(reopened.len(), 4);
+        assert_eq!(
+            reopened.window(3, 1).expect("tail on disk")[0].text,
+            "turn 3 text and the answer so far",
+            "a fresh open reads the replacement, not a stale manifest"
+        );
+    }
+
+    /// A tool call that lands on a streaming row replaces the trajectory rows
+    /// the replaced row produced, so repeated flushes never duplicate calls.
+    #[test]
+    fn a_replacement_carries_its_tool_rows() {
+        let dir = scratch("stream-tools");
+        let mut history = History::open(dir.clone());
+        for index in 0..4 {
+            history.append(&[message(index)]).expect("append");
+        }
+        // The log's rows are 0..4, and `message` gives rows 0 and 3 one call
+        // each: the trajectory holds those two and nothing else.
+        let before = history.trajectory_rows;
+        assert_eq!(before, 2);
+        // The answer row gains a call while it streams. The log's row 3
+        // produced one trajectory row, so the flush replaces exactly that one.
+        let mut answer = message(3);
+        answer.tools.push(ToolEvent {
+            name: "read".to_string(),
+            args: "{\"path\": \"a.txt\"}".to_string(),
+            output: Some("text".to_string()),
+            ms: Some(7),
+            at: Some(7),
+        });
+        assert!(
+            history
+                .replace_from(3, std::slice::from_ref(&answer), 1)
+                .expect("first flush")
+        );
+        assert_eq!(
+            history.trajectory_rows,
+            before + 1,
+            "one call replaced, two written"
+        );
+        // The row carries its calls, so the flush writes them all: the old
+        // call is cut and both current ones land, in row order.
+        let newest = history.trajectory_page_from_end(0).expect("page");
+        assert_eq!(
+            newest
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bash", "bash", "read"]
+        );
+
+        // The same row gains a second call: the log replaced one row that now
+        // produced two trajectory rows, and both are cut before the three
+        // calls are written.
+        let mut second = answer.clone();
+        second.tools.push(ToolEvent {
+            name: "write".to_string(),
+            args: "{\"path\": \"b.txt\"}".to_string(),
+            output: Some("ok".to_string()),
+            ms: Some(9),
+            at: Some(9),
+        });
+        assert!(
+            history
+                .replace_from(3, std::slice::from_ref(&second), 2)
+                .expect("second flush")
+        );
+        assert_eq!(
+            history.trajectory_rows,
+            before + 2,
+            "the replaced calls are cut, not duplicated"
+        );
+        let newest = history.trajectory_page_from_end(0).expect("page");
+        assert_eq!(
+            newest
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bash", "bash", "read", "write"]
+        );
+    }
+
+    /// A replacement that reaches a sealed segment is refused rather than
+    /// published: the caller rewrites the whole log instead.
+    #[test]
+    fn a_replacement_into_a_sealed_segment_is_refused() {
+        let dir = scratch("stream-sealed");
+        let mut history = History::open(dir.clone());
+        for turn in 0..300 {
+            let rows: Vec<ChatMessage> = (turn * 2..turn * 2 + 2).map(message).collect();
+            history.append(&rows).expect("append");
+        }
+        assert!(
+            history.messages.iter().any(|segment| segment.sealed),
+            "the test needs a sealed segment"
+        );
+        let mut stale = message(0);
+        stale.text.push_str(" (streamed)");
+        assert!(
+            !history
+                .replace_from(0, std::slice::from_ref(&stale), 0)
+                .expect("refusal is not an error"),
+            "a sealed row cannot be replaced in place"
+        );
+        assert_eq!(history.window(0, 1).expect("row")[0].text, "turn 0 text");
     }
 
     /// A tail of small save segments is merged once it crosses the segment

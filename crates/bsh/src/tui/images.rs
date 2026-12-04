@@ -263,9 +263,12 @@ fn normalised_path(raw: &str) -> Option<PathBuf> {
     if text.is_empty() {
         return None;
     }
-    let unquoted = match (text.as_bytes().first(), text.as_bytes().last()) {
-        (Some(first), Some(last)) if first == last && (first == &b'\'' || first == &b'"') => {
-            &text[1..text.len().saturating_sub(1)]
+    // The slice pattern needs two bytes, so a lone quote is a name rather than
+    // an opening one: `&text[1..0]` would panic on the single-character line a
+    // reader pastes by accident.
+    let unquoted = match text.as_bytes() {
+        [first, .., last] if first == last && (*first == b'\'' || *first == b'"') => {
+            &text[1..text.len() - 1]
         }
         _ => text,
     };
@@ -321,26 +324,29 @@ fn tokens(line: &str) -> Vec<String> {
 
 /// The text with `%XX` escapes decoded, which is how a copied browser URL
 /// spells a space; anything that is not an escape stays as it was.
+///
+/// The escapes are decoded into bytes and read back as UTF-8, because a path
+/// is UTF-8: reading each byte as its own character would turn `caf%C3%A9`
+/// into `cafÃ©` and name a file that does not exist. A sequence that is not
+/// valid UTF-8 is kept with the replacement character rather than dropped.
 fn percent_decoded(text: &str) -> String {
     let bytes = text.as_bytes();
-    let mut decoded = String::with_capacity(text.len());
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%'
             && index + 2 < bytes.len()
             && let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
         {
-            let value = high * 16 + low;
-            if value < 0x80 {
-                decoded.push(value as u8 as char);
-                index += 3;
-                continue;
-            }
+            decoded.push(high * 16 + low);
+            index += 3;
+            continue;
         }
-        decoded.push(bytes[index] as u8 as char);
+        decoded.push(bytes[index]);
         index += 1;
     }
-    decoded
+    String::from_utf8(decoded)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 /// One hexadecimal digit's value, for [`percent_decoded`].
@@ -503,6 +509,30 @@ mod tests {
             (vec![path.clone()], "look at this".to_string()),
             "the words on the other lines stay words"
         );
+    }
+
+    /// A pasted line that is one quote character is a name, not an opening
+    /// quote: stripping it would slice `[1..0]` and take the frame down.
+    #[test]
+    fn a_lone_quote_is_a_name_rather_than_an_opening_one() {
+        for line in ["'", "\"", "''", "'\"", "\"'"] {
+            assert_eq!(
+                split_paste(line),
+                (Vec::new(), line.to_string()),
+                "{line:?} names no picture and stays the text it was"
+            );
+        }
+    }
+
+    /// A percent escape is a byte, and a path is UTF-8: `caf%C3%A9.png` is one
+    /// name, not the two characters each of its bytes would spell.
+    #[test]
+    fn a_percent_escape_decodes_the_bytes_a_path_is_written_in() {
+        assert_eq!(percent_decoded("my%20shot.png"), "my shot.png");
+        assert_eq!(percent_decoded("caf%C3%A9.png"), "café.png");
+        assert_eq!(percent_decoded("100%25.png"), "100%.png");
+        // An escape that is not valid UTF-8 is kept rather than dropped.
+        assert_eq!(percent_decoded("%FF"), "\u{fffd}");
     }
 
     #[test]

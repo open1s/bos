@@ -7025,6 +7025,31 @@ impl Shell {
                             .text_ellipsis()
                             .whitespace_nowrap(),
                     )
+                    // A status query that failed (jj missing from the
+                    // launching app's PATH, a killed command, a broken
+                    // checkout) leaves the tree with no badges; that silence
+                    // reads as "this workspace has no changes". One chip
+                    // carries the reason.
+                    .when_some(self.files.vcs.error.clone(), |bar, error| {
+                        bar.child(
+                            div()
+                                .id("files-vcs-error")
+                                .debug_selector(|| String::from("files-vcs-error"))
+                                .h(px(22.0))
+                                .px(px(6.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .hover(|chip| chip.bg(rgb(theme::hover())))
+                                .child(icon(IconName::TriangleAlert, 13.0, theme::warn()))
+                                .tooltip_show_delay(std::time::Duration::from_millis(500))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(SharedString::from(error.clone()))
+                                        .build(window, cx)
+                                }),
+                        )
+                    })
                     .when_some(
                         self.files.folder_badge(Path::new("")),
                         |bar, (count, status)| {

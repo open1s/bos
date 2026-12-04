@@ -372,6 +372,7 @@ mod tests {
             compaction: false,
             injections: Vec::new(),
             images: Vec::new(),
+            parts: Vec::new(),
         }
     }
 

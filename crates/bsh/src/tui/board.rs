@@ -172,10 +172,10 @@ pub(crate) fn lines(board: &Board, width: usize, rows: usize) -> Vec<Row> {
         )
     };
     painted.push(progress(done, total, width));
-    painted.push(pad(
-        vec![(format!(" {elapsed} / {elapsed}"), Tone::Muted)],
-        width,
-    ));
+    // The span the run took, under the bar it earned. One figure, not two:
+    // the inspector's Duration row already carries the same span, and a row
+    // that printed it twice read as a fraction that was never one.
+    painted.push(pad(vec![(format!(" {elapsed}"), Tone::Muted)], width));
     painted.push(blank());
 
     // The files the turn patched, each with its own added and removed counts.
@@ -435,6 +435,12 @@ mod tests {
         assert!(painted.iter().any(|row| row.contains("Task Status")));
         assert!(painted.iter().any(|row| row.contains("Completed")));
         assert!(painted.iter().any(|row| row.contains("100%")));
+        // The span is painted once, not as a fraction of itself.
+        assert!(painted.iter().any(|row| row.contains("42.8s")));
+        assert!(
+            !painted.iter().any(|row| row.contains("42.8s / 42.8s")),
+            "the elapsed row is one figure: {painted:#?}"
+        );
         assert!(painted.iter().any(|row| row.contains("Changed Files (2)")));
         assert!(
             painted

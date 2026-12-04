@@ -68,6 +68,13 @@ pub enum TurnProgress {
         /// The next piece of the answer.
         text: String,
     },
+    /// More reasoning arrived. Never journaled for the same reason: the
+    /// committed message carries the whole trace, so this only makes a
+    /// running turn readable.
+    AssistantReasoning {
+        /// The next piece of the trace.
+        text: String,
+    },
     /// The model replaced its working plan through `update_plan`.
     ///
     /// A plan is a fact about the session, not about one frame: the Host

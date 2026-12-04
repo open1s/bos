@@ -250,6 +250,13 @@ struct Inner {
     /// commit writes it into the answer row, which is why cancelling no longer
     /// erases the words the reader already saw.
     live_text: HashMap<ExecutionId, String>,
+    /// The reasoning each live turn has streamed so far.
+    ///
+    /// Held beside the answer for the same reason and for a second one: a turn
+    /// that is stopped while it is still thinking has no committed trace
+    /// either, and the row it closes should carry what the reader watched
+    /// instead of a turn that silently never thought.
+    live_reasoning: HashMap<ExecutionId, String>,
     /// Steered messages by ticket, until the turn takes or hands them back.
     pending_steers: HashMap<u64, PendingSteer>,
     /// The next ticket handed to a steer; it identifies the message in the
@@ -278,6 +285,8 @@ struct Inner {
 struct TurnRow {
     session_id: SessionId,
     row: usize,
+    /// When the running turn's rows last reached the log.
+    flushed: std::time::Instant,
 }
 
 impl Inner {
@@ -288,6 +297,35 @@ impl Inner {
             HostActivity::Active
         } else {
             HostActivity::Idle
+        }
+    }
+
+    /// Put a running turn's rows on disk when the write cadence says so.
+    ///
+    /// The turn's answer row grows in place - a tool call, its result - so the
+    /// committed transcript lags the turn until it settles. A flush replaces
+    /// that row in the log, which costs the row and not the history, so the
+    /// turn is durable while it runs instead of only at its end. The cadence
+    /// rises with the row's size and stops at [`turn_io::HUGE_BYTES`]: past
+    /// that, serializing the row on the event path is itself the cost, and the
+    /// terminal save still writes the final state.
+    fn flush_running_turn(&mut self, execution_id: &ExecutionId, base: usize) {
+        let Some(turn) = self.turn_rows.get(execution_id).copied() else {
+            return;
+        };
+        let id = turn.session_id.to_string();
+        let Some(session) = self.repo.session(&id).cloned() else {
+            return;
+        };
+        let bytes = crate::runtime::turn_io::tail_bytes(&session, base);
+        if crate::runtime::turn_io::too_large(bytes)
+            || turn.flushed.elapsed() < crate::runtime::turn_io::interval(bytes)
+        {
+            return;
+        }
+        self.repo.flush_turn(&session, base);
+        if let Some(turn) = self.turn_rows.get_mut(execution_id) {
+            turn.flushed = std::time::Instant::now();
         }
     }
 }
@@ -429,6 +467,7 @@ impl RuntimeHost {
                 repo,
                 turn_rows: HashMap::new(),
                 live_text: HashMap::new(),
+                live_reasoning: HashMap::new(),
                 pending_steers: HashMap::new(),
                 next_steer_ticket: 1,
                 ledger: HashMap::new(),
@@ -749,7 +788,7 @@ impl Core {
             .map(|session| session.id.clone())
             .collect();
         for id in ids {
-            let Some(session) = inner.repo.snapshot_of(&id) else {
+            let Some(mut session) = inner.repo.snapshot_of(&id) else {
                 continue;
             };
             let Ok(session_id) = id.parse::<SessionId>() else {
@@ -757,6 +796,18 @@ impl Core {
                 continue;
             };
             let existing = inner.projections.session(session_id).cloned();
+            // A turn's calls are a runtime fact, and the journal holds every
+            // one of them. A row the store wrote without them - a Host from
+            // before calls landed on the answer row, or a turn whose last
+            // calls a crash cut off - is repaired here, BEFORE the store's
+            // copy replaces the fold below: the repair then lands in both the
+            // window's trajectory and this Host's own fold.
+            if let Some(journal) = existing.as_ref()
+                && crate::runtime::session_repo::backfill_tools(&mut session, journal)
+                && let Err(error) = inner.repo.save(&session)
+            {
+                log::warn!("session {id}: the journal's tool calls were not stored: {error}");
+            }
             let permission = existing
                 .as_ref()
                 .map(|projection| projection.config.permission.clone())
@@ -2642,10 +2693,15 @@ impl Core {
             // What the executor had already streamed belongs to the answer: a
             // stop closes the row, it does not erase it.
             let streamed = inner.live_text.remove(&execution_id).unwrap_or_default();
+            let thought = inner
+                .live_reasoning
+                .remove(&execution_id)
+                .unwrap_or_default();
             inner.repo.cancel_turn(
                 &row.session_id.to_string(),
                 row.row,
                 (!streamed.trim().is_empty()).then_some(streamed.as_str()),
+                (!thought.trim().is_empty()).then_some(thought.as_str()),
             );
         }
         inner.turn_locks.remove(session_id);
@@ -3118,6 +3174,7 @@ impl Core {
                 TurnRow {
                     session_id: turn.session_id,
                     row,
+                    flushed: std::time::Instant::now(),
                 },
             );
         }
@@ -3340,6 +3397,31 @@ impl Core {
                         });
                         continue;
                     }
+                    // The same for the thinking that precedes the answer: a
+                    // terminal draws it above the streamed text, and a turn
+                    // stopped mid-thought keeps the trace it showed.
+                    TurnProgress::AssistantReasoning { text } => {
+                        let mut inner = core.lock();
+                        if !inner
+                            .executions
+                            .get(&execution_id)
+                            .is_some_and(|record| is_live(record.status))
+                        {
+                            break;
+                        }
+                        inner
+                            .live_reasoning
+                            .entry(execution_id)
+                            .or_default()
+                            .push_str(&text);
+                        drop(inner);
+                        let _ = core.activity_tx.send(ActivityEvent {
+                            session_id,
+                            execution_id,
+                            activity: ExecutionActivity::AssistantReasoning { text },
+                        });
+                        continue;
+                    }
                 };
                 let mut inner = core.lock();
                 let Some(record) = inner.executions.get(&execution_id) else {
@@ -3350,9 +3432,12 @@ impl Core {
                 }
                 // The same tool fact lands on the stored answer row, so the
                 // window's audit page and trajectory read the calls a terminal
-                // turn made. The checkpoint keeps a crash from losing them.
+                // turn made, and the flush puts them in the log while the turn
+                // still runs: the row the log ends on is replaced in place, so
+                // a long turn is durable without waiting for its end.
                 if let Some(row) = inner.turn_rows.get(&execution_id).copied() {
                     let id = row.session_id.to_string();
+                    let base = row.row.saturating_sub(1);
                     match &payload {
                         EventPayload::ToolCallStarted { tool, args, .. } => {
                             inner.repo.note_tool_call(
@@ -3362,6 +3447,7 @@ impl Core {
                                 args,
                                 crate::runtime::clock::now_ms(),
                             );
+                            inner.flush_running_turn(&execution_id, base);
                         }
                         EventPayload::ToolCallFinished {
                             tool,
@@ -3372,9 +3458,7 @@ impl Core {
                             inner
                                 .repo
                                 .note_tool_result(&id, row.row, tool, output, *duration_ms);
-                            if let Some(session) = inner.repo.session(&id).cloned() {
-                                inner.repo.checkpoint(&session, row.row.saturating_sub(1));
-                            }
+                            inner.flush_running_turn(&execution_id, base);
                         }
                         EventPayload::PlanUpdated { plan } => {
                             inner.repo.set_plan(&id, plan);
@@ -3474,6 +3558,18 @@ impl Core {
                     message_id: MessageId::new(),
                     text: output.text,
                     usage: output.usage,
+                    // The turn's thinking and the order it arrived in ride the
+                    // commit for the same reason the injections do: the
+                    // journal's projection is a terminal's first page, and a
+                    // commit that carried only the text made one interface draw
+                    // a turn that thought while the other drew a turn that did
+                    // not.
+                    reasoning: output.reasoning,
+                    parts: output
+                        .parts
+                        .iter()
+                        .map(crate::runtime::contract::MessagePart::from)
+                        .collect(),
                     // What the request was given rides the commit: the
                     // journal's projection is what serves a terminal's
                     // first page, and the injected context is stored
@@ -3508,6 +3604,7 @@ impl Core {
                     // The commit carries the whole answer, so the streamed copy
                     // has done its job.
                     inner.live_text.remove(&execution_id);
+                    inner.live_reasoning.remove(&execution_id);
                     let id = row.session_id.to_string();
                     let written = match (completed, failed) {
                         (Some((text, usage, reasoning, parts, first_output, model)), _) => {
@@ -3825,10 +3922,15 @@ impl Core {
             }
             if let Some(row) = inner.turn_rows.remove(&execution_id) {
                 let streamed = inner.live_text.remove(&execution_id).unwrap_or_default();
+                let thought = inner
+                    .live_reasoning
+                    .remove(&execution_id)
+                    .unwrap_or_default();
                 inner.repo.cancel_turn(
                     &row.session_id.to_string(),
                     row.row,
                     (!streamed.trim().is_empty()).then_some(streamed.as_str()),
+                    (!thought.trim().is_empty()).then_some(thought.as_str()),
                 );
             }
             inner.turn_locks.remove(&session_id);

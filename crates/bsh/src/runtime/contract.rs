@@ -2515,6 +2515,24 @@ pub enum EventPayload {
         /// existed.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         injections: Vec<ContextInjectionView>,
+        /// The turn's reasoning, when it wrote any.
+        ///
+        /// The window paints Thinking from the stored document; the
+        /// terminal's first page is this journal's projection, so a commit that
+        /// carried only the text left the terminal showing a turn that never
+        /// thought until the Host restarted and re-read the store. Empty for a
+        /// turn that did not think, and for a journal written before the field
+        /// existed.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        reasoning: String,
+        /// The order the turn's thinking, text and calls arrived in.
+        ///
+        /// Reasoning alone paints one Thinking block above the answer, which is
+        /// not the order a turn that thought, called a tool and thought again
+        /// produced. Empty for a row written before the timeline existed; a
+        /// client then draws the older reasoning-then-text order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        parts: Vec<MessagePart>,
     },
     /// A turn failed.
     TurnFailed {
@@ -2758,6 +2776,23 @@ pub struct ContextInjectionView {
     pub source: String,
 }
 
+/// One segment of a turn's timeline.
+///
+/// The window draws a turn in the order its stream produced it - think, write,
+/// call a tool, think again - and a terminal that reads only the flattened
+/// `reasoning` and `text` can draw one Thinking block for a turn that wrote
+/// forty. These are the stored segments carried to a client, so a terminal
+/// paints the same rows in the same order the window does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MessagePart {
+    /// This many bytes of `reasoning`, consumed in order by Thinking parts.
+    Thinking(usize),
+    /// This many bytes of `text`, consumed in order by Content parts.
+    Content(usize),
+    /// The call at this step of the message's own calls.
+    Tool(usize),
+}
+
 /// One projected message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MessageView {
@@ -2770,6 +2805,15 @@ pub struct MessageView {
     /// The turn's reasoning, when it wrote any.
     #[serde(default)]
     pub reasoning: String,
+    /// The order this turn's thinking, text and calls arrived in.
+    ///
+    /// Empty for a row written before the timeline existed, and for the
+    /// reader's own turns: a client then draws the older reasoning-then-text
+    /// order. A record whose segment byte counts no longer describe the row -
+    /// redacted text, a hand-edited document - carries none, so no client
+    /// slices out of bounds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<MessagePart>,
     /// When it was committed.
     pub at: DateTime<Utc>,
     /// Execution that produced or consumed it.
@@ -3448,6 +3492,17 @@ pub enum ExecutionActivity {
     /// More assistant text arrived. Deltas concatenate in arrival order.
     AssistantText {
         /// The next piece of the answer.
+        text: String,
+    },
+    /// More reasoning arrived. Deltas concatenate in arrival order.
+    ///
+    /// A thinking model reasons before it answers, and the window streams that
+    /// trace while the turn runs. The terminal reads the same fact here: a
+    /// commit carrying the reasoning is one turn too late for a reader
+    /// watching the turn, and for a turn stopped before it commits the commit
+    /// never comes at all.
+    AssistantReasoning {
+        /// The next piece of the trace.
         text: String,
     },
 }

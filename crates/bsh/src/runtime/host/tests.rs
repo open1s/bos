@@ -17,12 +17,12 @@ use crate::runtime::contract::{
     ApprovalRequest, ApprovalTarget, ApprovalVerdict, CommandEnvelope, CommandOutcome,
     CommandPayload, ControlEnvelope, ControlPayload, Cursor, EventPayload, ExecutionActivity,
     ExecutionStatus, GoalState, HostActivity, HostPhase, HostStatus, ImageAttachment, ImageRef,
-    JobOutputView, JobReport, JobRowView, MemoryReport, MemoryView, MessageRole, QueryEnvelope,
-    QueryPayload, QueryResult, Rejection, RejectionCode, Request, Response, SessionConfig,
-    SessionConfigChange, SessionProjection, SettingEdit, SettingsReport, SettingsRowView,
-    SettingsSectionView, ShutdownMode, Subscribe, Target, TaskAttemptView, TaskBoardReport,
-    TaskDetailReport, TaskRowView, TaskSectionView, ToolCallStatus, WorkspaceChangeView,
-    WorkspaceDiffView, WorkspaceEntryView, WorkspaceReport,
+    JobOutputView, JobReport, JobRowView, MemoryReport, MemoryView, MessagePart, MessageRole,
+    QueryEnvelope, QueryPayload, QueryResult, Rejection, RejectionCode, Request, Response,
+    SessionConfig, SessionConfigChange, SessionProjection, SettingEdit, SettingsReport,
+    SettingsRowView, SettingsSectionView, ShutdownMode, Subscribe, Target, TaskAttemptView,
+    TaskBoardReport, TaskDetailReport, TaskRowView, TaskSectionView, ToolCallStatus,
+    WorkspaceChangeView, WorkspaceDiffView, WorkspaceEntryView, WorkspaceReport,
 };
 use crate::runtime::executor::{TurnContext, TurnError, TurnExecutor, TurnOutput, TurnProgress};
 use crate::runtime::host::{
@@ -69,6 +69,22 @@ impl Fixture {
             ctx,
             _dir: dir,
         }
+    }
+
+    /// The folder the Host serves: where its desktop-format session store sits.
+    fn workspace(&self) -> std::path::PathBuf {
+        self._dir.path().join("workspace")
+    }
+
+    /// The session as a fresh Store reads it back - the way the window opens a
+    /// chat a terminal wrote.
+    fn stored_session(&self, id: &str) -> crate::model::Session {
+        let mut store = crate::store::Store::open_at(crate::store::sessions_dir(&self.workspace()));
+        assert!(
+            store.rehydrate(id),
+            "the store rehydrates the chat from its log"
+        );
+        store.session(id).expect("the chat is in the store").clone()
     }
 
     fn target(&self, session_id: Option<SessionId>) -> Target {
@@ -409,6 +425,48 @@ impl TurnExecutor for ToolProgressExecutor {
         });
         Ok(TurnOutput {
             text: "all done".to_string(),
+            // The order a real turn records: the one line of text, then the
+            // call it made. `turn_core` builds this for both interfaces.
+            parts: vec![
+                crate::model::TurnPart::Content("all done".len()),
+                crate::model::TurnPart::Tool(0),
+            ],
+            ..TurnOutput::default()
+        })
+    }
+}
+
+/// An executor that reports one tool call, then keeps running long enough for
+/// a flush of that call to be due while the turn is still live.
+struct LongToolExecutor;
+
+#[async_trait::async_trait]
+impl TurnExecutor for LongToolExecutor {
+    async fn execute(&self, context: TurnContext) -> Result<TurnOutput, TurnError> {
+        context.progress.emit(TurnProgress::ToolCallStarted {
+            step: 1,
+            tool: "shell".to_string(),
+            summary: "ls".to_string(),
+            args: "{\"command\":\"ls\"}".to_string(),
+        });
+        // The write cadence is one second for a small row, so the turn has to
+        // outlive one interval before its call is due.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        context.progress.emit(TurnProgress::ToolCallFinished {
+            step: 1,
+            tool: "shell".to_string(),
+            ok: true,
+            output: "a.txt".to_string(),
+            duration_ms: 5,
+        });
+        // Long enough for the test to read the log before the turn settles.
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        Ok(TurnOutput {
+            text: "all done".to_string(),
+            parts: vec![
+                crate::model::TurnPart::Content("all done".len()),
+                crate::model::TurnPart::Tool(0),
+            ],
             ..TurnOutput::default()
         })
     }
@@ -423,6 +481,14 @@ struct StreamingExecutor;
 #[async_trait::async_trait]
 impl TurnExecutor for StreamingExecutor {
     async fn execute(&self, context: TurnContext) -> Result<TurnOutput, TurnError> {
+        // A thinking model reasons before it writes, and both streams are
+        // activity: the terminal draws the trace above the answer.
+        context.progress.emit(TurnProgress::AssistantReasoning {
+            text: "streamed ".to_string(),
+        });
+        context.progress.emit(TurnProgress::AssistantReasoning {
+            text: "thoughts".to_string(),
+        });
         context.progress.emit(TurnProgress::AssistantText {
             text: "streamed ".to_string(),
         });
@@ -431,6 +497,7 @@ impl TurnExecutor for StreamingExecutor {
         });
         Ok(TurnOutput {
             text: "streamed answer".to_string(),
+            reasoning: "streamed thoughts".to_string(),
             ..TurnOutput::default()
         })
     }
@@ -511,6 +578,9 @@ struct HaltingStreamExecutor;
 #[async_trait::async_trait]
 impl TurnExecutor for HaltingStreamExecutor {
     async fn execute(&self, context: TurnContext) -> Result<TurnOutput, TurnError> {
+        context.progress.emit(TurnProgress::AssistantReasoning {
+            text: "half a thought".to_string(),
+        });
         context.progress.emit(TurnProgress::AssistantText {
             text: "half an ".to_string(),
         });
@@ -587,6 +657,10 @@ async fn a_cancelled_turn_keeps_what_it_streamed() {
         stored.messages[1].text, "half an answer",
         "the words that arrived outlive the stop"
     );
+    assert_eq!(
+        stored.messages[1].reasoning, "half a thought",
+        "the thinking the reader watched outlives the stop too"
+    );
     assert!(
         stored.messages[1]
             .meta
@@ -595,7 +669,7 @@ async fn a_cancelled_turn_keeps_what_it_streamed() {
         "the row still says the turn was stopped"
     );
     assert!(
-        inner.live_text.is_empty(),
+        inner.live_text.is_empty() && inner.live_reasoning.is_empty(),
         "the live copy goes when the row is written"
     );
 }
@@ -1536,16 +1610,23 @@ async fn a_live_answer_is_broadcast_to_subscribers_and_never_journaled() {
     .await;
 
     let mut streamed = String::new();
+    let mut thought = String::new();
     let mut pieces = 0;
     while let Ok(frame) = activity.try_recv() {
         assert_eq!(frame.session_id, session_id);
         assert_eq!(frame.execution_id, execution_id);
-        let ExecutionActivity::AssistantText { text } = frame.activity;
         pieces += 1;
-        streamed.push_str(&text);
+        match frame.activity {
+            ExecutionActivity::AssistantText { text } => streamed.push_str(&text),
+            ExecutionActivity::AssistantReasoning { text } => thought.push_str(&text),
+        }
     }
-    assert_eq!(pieces, 2, "every emitted piece reached the subscriber");
+    assert_eq!(pieces, 4, "every emitted piece reached the subscriber");
     assert_eq!(streamed, "streamed answer");
+    assert_eq!(
+        thought, "streamed thoughts",
+        "the reasoning streams as its own fact, not as answer text"
+    );
 
     // The pieces are not durable facts: the turn appended its request and its
     // terminal fact, and nothing else.
@@ -1564,6 +1645,15 @@ async fn a_live_answer_is_broadcast_to_subscribers_and_never_journaled() {
         session.messages.last().expect("assistant message").text,
         streamed,
         "the commit carries the whole answer the client streamed"
+    );
+    assert_eq!(
+        session
+            .messages
+            .last()
+            .expect("assistant message")
+            .reasoning,
+        thought,
+        "the commit carries the trace the client streamed, and no more"
     );
 }
 
@@ -1628,9 +1718,171 @@ async fn tool_progress_is_journaled_before_the_turns_terminal_fact() {
     );
 }
 
-/// The goal verbs are the desktop's `/goal` line, and each one is a committed
-/// fact: a second client reads the same state, and the create rule refuses to
-/// overwrite an unfinished goal.
+/// The shape the window replays a turn from: the timeline's Thinking/Content
+/// byte counts cover the row's own reasoning and text, and every Tool part
+/// names a call the row carries together with its result.
+///
+/// `ui::transcript::timeline_is_consistent` is the reader's own rule; a row
+/// that fails it falls back to listing the text and the tools flat. A turn
+/// written here must pass it, so a terminal turn and a window turn draw the
+/// same parts in the same order - tool cards included.
+fn assert_window_timeline(row: &crate::model::ChatMessage) {
+    assert!(!row.parts.is_empty(), "the turn recorded its order");
+    let mut thinking = 0usize;
+    let mut content = 0usize;
+    for part in &row.parts {
+        match *part {
+            crate::model::TurnPart::Thinking(bytes) => thinking += bytes,
+            crate::model::TurnPart::Content(bytes) => content += bytes,
+            crate::model::TurnPart::Tool(index) => {
+                assert!(
+                    index < row.tools.len(),
+                    "a Tool part names a stored call: {index} of {}",
+                    row.tools.len()
+                );
+                assert!(
+                    row.tools[index].output.is_some(),
+                    "the call the part names keeps its result"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        thinking,
+        row.reasoning.len(),
+        "the Thinking parts cover the reasoning"
+    );
+    assert_eq!(
+        content,
+        row.text.len(),
+        "the Content parts cover the answer text"
+    );
+}
+
+/// The same turn into a chat longer than the loaded window.
+///
+/// A long conversation is held as its newest rows, so a turn into it was
+/// addressed by a global row index that landed past the end of the window: the
+/// answer, its text and every tool call it made were dropped, and the desktop
+/// - which reads the stored log - showed a turn with no steps at all.
+#[tokio::test]
+async fn a_turn_into_a_long_chat_stores_its_answer_and_tool_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace_root = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    let workspace = "long-chat".to_string();
+    // An earlier writer left a chat past the window before this Host ran.
+    let seed_id = {
+        let mut seed = crate::store::Store::open_at(crate::store::sessions_dir(&workspace_root));
+        let mut session = crate::model::Session::new(&workspace, "a long chat");
+        for index in 0..(crate::store::WINDOW + 64) {
+            if index % 2 == 0 {
+                session
+                    .messages
+                    .push(ChatMessage::user(format!("row {index}")));
+            } else {
+                let mut answer = ChatMessage::assistant();
+                answer.text = format!("answer {index}");
+                session.messages.push(answer);
+            }
+        }
+        let id = session.id.clone();
+        seed.save(&session).expect("the earlier chat");
+        seed.insert(session);
+        id
+    };
+    let mut config = RuntimeConfig::with_data_dir(dir.path().join("runtime"));
+    config.workspace_root = workspace_root;
+    config.session_workspace = Some(workspace);
+    config.echo = true;
+    config.shutdown_grace = Duration::from_secs(1);
+    let host = RuntimeHost::open_with_executor(
+        config,
+        Arc::new(ToolProgressExecutor),
+        "test executor".to_string(),
+    )
+    .await
+    .unwrap();
+    let fix = Fixture::new(host, dir);
+    let session_id: SessionId = seed_id.parse().expect("the seeded chat is a uuid");
+    let outcome = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "list them again".to_string(),
+            images: Vec::new(),
+        },
+    );
+    let execution_id: ExecutionId = accepted(&outcome)
+        .to_string()
+        .parse()
+        .expect("execution operation names a uuid");
+    wait_until("the turn into the long chat to finish", || {
+        fix.session(session_id).and_then(|session| {
+            session
+                .executions
+                .iter()
+                .find(|execution| execution.execution_id == execution_id)
+                .map(|execution| execution.status)
+        }) == Some(ExecutionStatus::Completed)
+    })
+    .await;
+
+    let stored = fix.stored_session(&seed_id);
+    assert!(
+        stored.loaded_from > 0,
+        "the chat is longer than the loaded window"
+    );
+    let prompt = stored
+        .messages
+        .iter()
+        .rposition(|row| row.text == "list them again")
+        .expect("the prompt row is stored");
+    let answer = stored.messages.last().expect("the answer row");
+    assert_eq!(answer.role, crate::model::Role::Assistant);
+    assert_eq!(answer.text, "all done");
+    assert_eq!(
+        answer.tools.len(),
+        1,
+        "the call is in the stored log of a long chat: {:?}",
+        answer.tools
+    );
+    assert_eq!(answer.tools[0].name, "shell");
+    assert_eq!(answer.tools[0].args, "{\"command\":\"ls -la\"}");
+    assert_eq!(answer.tools[0].output.as_deref(), Some("total 0"));
+    assert!(
+        answer.tools[0].at.is_some() && answer.tools[0].ms == Some(5),
+        "the trajectory timeline reads the call's own clock"
+    );
+    assert_window_timeline(answer);
+    assert_eq!(
+        prompt + 1,
+        stored.messages.len() - 1,
+        "the pair is adjacent"
+    );
+
+    // The window's trajectory page - the call list under the chat - reads the
+    // log's tool side file, not the transcript rows. A turn is only "saved
+    // like the window saves it" when the call and its result are there too.
+    let (calls, pages) = match fix.query(
+        Some(session_id),
+        QueryPayload::TrajectoryPage {
+            session_id,
+            page: 0,
+        },
+    ) {
+        QueryResult::Trajectory { rows, pages } => (rows, pages),
+        other => panic!("trajectory answered with {other:?}"),
+    };
+    assert!(pages >= 1, "the turn's call opens a trajectory page");
+    assert_eq!(calls.len(), 1, "the call is in the trajectory: {calls:?}");
+    assert_eq!(calls[0].name, "shell");
+    assert_eq!(calls[0].output.as_deref(), Some("total 0"));
+    assert_eq!(calls[0].ms, Some(5));
+}
+
 #[tokio::test]
 async fn goal_verbs_commit_one_fact_each_and_guard_the_create_rule() {
     let fix = Fixture::open().await;
@@ -3379,13 +3631,27 @@ async fn a_parked_chat_round_trips_through_the_shared_bin() {
 ///
 /// The Host stores the reasoning trace and the block order on the transcript,
 /// so a chat a terminal ran is one the window opens with its Thinking block
-/// intact. Injected context and skill blocks are display-only and, as in the
-/// window, are not written to the transcript.
+/// intact. The order names the call it made, and the call's own fact - with
+/// its result - is on the row beside it, which is what `timeline_is_consistent`
+/// asks before the window replays the parts instead of falling back.
 struct RichAnswerExecutor;
 
 #[async_trait::async_trait]
 impl TurnExecutor for RichAnswerExecutor {
-    async fn execute(&self, _context: TurnContext) -> Result<TurnOutput, TurnError> {
+    async fn execute(&self, context: TurnContext) -> Result<TurnOutput, TurnError> {
+        context.progress.emit(TurnProgress::ToolCallStarted {
+            step: 1,
+            tool: "shell".to_string(),
+            summary: "ls -la".to_string(),
+            args: "{\"command\":\"ls -la\"}".to_string(),
+        });
+        context.progress.emit(TurnProgress::ToolCallFinished {
+            step: 1,
+            tool: "shell".to_string(),
+            ok: true,
+            output: "total 0".to_string(),
+            duration_ms: 5,
+        });
         Ok(TurnOutput {
             text: "the answer".to_string(),
             reasoning: "the thinking".to_string(),
@@ -3459,6 +3725,18 @@ async fn a_turn_stores_the_rows_a_window_draws() {
         crate::model::TurnPart::Thinking(len) if len == "the thinking".len()
     ));
     assert!(matches!(answer.parts[1], crate::model::TurnPart::Tool(0)));
+    assert_eq!(
+        answer.tools.len(),
+        1,
+        "the call the order names is stored beside it: {:?}",
+        answer.tools
+    );
+    assert_eq!(answer.tools[0].name, "shell");
+    assert_eq!(answer.tools[0].output.as_deref(), Some("total 0"));
+    assert!(
+        answer.tools[0].at.is_some() && answer.tools[0].ms == Some(5),
+        "the call carries the clock its timeline slot needs"
+    );
     let usage = answer
         .meta
         .as_ref()
@@ -3471,6 +3749,381 @@ async fn a_turn_stores_the_rows_a_window_draws() {
         Some(1_700_000_000),
         "the window's time-to-first-output is stored"
     );
+    assert_window_timeline(answer);
+}
+
+/// The terminal's first page is the journal's projection, and it must draw the
+/// same Thinking disclosure the window reads off the stored document.
+///
+/// The window opens the stored row; the terminal asks for the timeline form,
+/// which for a chat this Host has already projected is folded from the commit.
+/// A commit that carried only the text left that page without the reasoning
+/// until the Host restarted - one interface showed the turn's thinking and the
+/// other showed none of it.
+#[tokio::test]
+async fn a_terminal_page_draws_the_reasoning_the_window_draws() {
+    let fix = Fixture::open_with(Arc::new(RichAnswerExecutor)).await;
+    let session_id = fix.create_session("rich answer");
+    let outcome = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "explain".to_string(),
+            images: Vec::new(),
+        },
+    );
+    let execution_id: ExecutionId = accepted(&outcome)
+        .to_string()
+        .parse()
+        .expect("the operation names an execution");
+    wait_until("the turn to finish", || {
+        fix.session(session_id).and_then(|session| {
+            session
+                .executions
+                .iter()
+                .find(|execution| execution.execution_id == execution_id)
+                .map(|execution| execution.status)
+        }) == Some(ExecutionStatus::Completed)
+    })
+    .await;
+
+    let timeline = match fix.query(
+        Some(session_id),
+        QueryPayload::SessionTimeline {
+            session_id,
+            count: 0,
+            known: None,
+        },
+    ) {
+        QueryResult::Session { session } => session.map(|session| *session),
+        other => panic!("timeline answered with {other:?}"),
+    }
+    .expect("the session exists");
+    let answer = timeline.messages.last().expect("the answer row");
+    assert_eq!(answer.role, MessageRole::Assistant);
+    assert_eq!(
+        answer.reasoning, "the thinking",
+        "the terminal's page carries the answer's reasoning: {answer:?}"
+    );
+    // The commit is the fold's fact, not a re-read of the document: the store
+    // and the page have to agree, or the two interfaces drew different turns.
+    let stored = fix.stored_session(&session_id.to_string());
+    assert_eq!(
+        stored.messages.last().map(|row| row.text.as_str()),
+        Some("the answer")
+    );
+    assert_eq!(
+        stored.messages.last().map(|row| row.reasoning.as_str()),
+        Some(answer.reasoning.as_str())
+    );
+    // And the order the turn produced its segments in, so the terminal paints
+    // a Think row, the call it made and the answer after it rather than one
+    // Thinking block above the whole turn.
+    let stored_parts: Vec<MessagePart> = stored
+        .messages
+        .last()
+        .map(|row| row.parts.iter().map(MessagePart::from).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        answer.parts, stored_parts,
+        "the terminal's page carries the turn's order: {answer:?}"
+    );
+    assert_eq!(
+        answer
+            .parts
+            .iter()
+            .filter(|part| matches!(part, MessagePart::Thinking(_)))
+            .count(),
+        1,
+        "the fixture thought once"
+    );
+}
+
+/// A chat the WINDOW wrote opens in the terminal with the same reasoning.
+///
+/// The window keeps its own copy of the turn, so it paints Thinking from the
+/// row it just wrote. The terminal has no such copy: it opens the chat through
+/// the Host, and a row that arrives without its reasoning makes the same turn
+/// look like a model that never thought.
+#[tokio::test]
+async fn a_chat_the_window_wrote_opens_in_the_terminal_with_its_reasoning() {
+    let fix = Fixture::open().await;
+    let root =
+        std::fs::canonicalize(fix.host.config().workspace_root.as_path()).expect("canonical root");
+    let workspace = fix
+        .host
+        .config()
+        .session_workspace
+        .clone()
+        .unwrap_or_else(|| WorkspaceId::derived(&root.display().to_string()).to_string());
+    let id = {
+        let store = crate::store::Store::open_over(
+            &[(workspace.clone(), root.display().to_string())],
+            fix._dir.path().join("window-quarantine"),
+        );
+        let mut session = crate::model::Session::new(&workspace, "the window's chat");
+        session
+            .messages
+            .push(crate::model::ChatMessage::user("explain"));
+        let mut answer = crate::model::ChatMessage::assistant();
+        answer.text = "the answer".to_string();
+        answer.reasoning = "the thinking".to_string();
+        // The window records the order its turn streamed in, so a turn that
+        // thought after a call draws in that order in the terminal too.
+        answer.parts = vec![
+            crate::model::TurnPart::Thinking("the thinking".len()),
+            crate::model::TurnPart::Content("the answer".len()),
+        ];
+        session.messages.push(answer);
+        let id = session.id.clone();
+        store.save(&session).expect("the window saves its turn");
+        id
+    };
+    let session_id: SessionId = id.parse().expect("the document names a session");
+    let timeline = match fix.query(
+        Some(session_id),
+        QueryPayload::SessionTimeline {
+            session_id,
+            count: 0,
+            known: None,
+        },
+    ) {
+        QueryResult::Session { session } => session.map(|session| *session),
+        other => panic!("timeline answered with {other:?}"),
+    }
+    .expect("the window's chat is listed");
+    let answer = timeline.messages.last().expect("the answer row");
+    assert_eq!(answer.text, "the answer");
+    assert_eq!(
+        answer.reasoning, "the thinking",
+        "the chat the window wrote carries its reasoning into the terminal: {answer:?}"
+    );
+    assert_eq!(
+        answer.parts,
+        vec![
+            MessagePart::Thinking("the thinking".len()),
+            MessagePart::Content("the answer".len())
+        ],
+        "and the order it streamed in: {answer:?}"
+    );
+}
+
+/// A turn the terminal ran is on the stored answer row, and the window's
+/// Trajectory tab draws it from those rows.
+#[tokio::test]
+async fn a_terminal_turn_draws_tool_rows_in_the_window_trajectory() {
+    let fix = Fixture::open_with(Arc::new(RichAnswerExecutor)).await;
+    let session_id = fix.create_session("rich answer");
+    let outcome = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "explain".to_string(),
+            images: Vec::new(),
+        },
+    );
+    let execution_id: ExecutionId = accepted(&outcome)
+        .to_string()
+        .parse()
+        .expect("the operation names an execution");
+    wait_until("the turn to finish", || {
+        fix.session(session_id).and_then(|session| {
+            session
+                .executions
+                .iter()
+                .find(|execution| execution.execution_id == execution_id)
+                .map(|execution| execution.status)
+        }) == Some(ExecutionStatus::Completed)
+    })
+    .await;
+    let stored = fix.stored_session(&session_id.to_string());
+    let events = crate::session_access::trajectory_events(&stored, false, crate::i18n::Lang::En);
+    let tools: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == crate::session_view::Kind::Tool)
+        .map(|event| (event.title.clone(), event.at, event.ms))
+        .collect();
+    assert_eq!(tools.len(), 1, "the tab draws the call: {tools:?}");
+}
+
+/// A call a running turn made is in the log before the turn settles, so the
+/// window's chat log and trajectory show it while the turn still runs.
+#[tokio::test]
+async fn a_running_turn_flushes_its_call_into_the_log() {
+    let fix = Fixture::open_with(Arc::new(LongToolExecutor)).await;
+    let session_id = fix.create_session("long tool");
+    let outcome = fix.command(
+        Some(session_id),
+        None,
+        CommandId::new(),
+        CommandPayload::SendMessage {
+            session_id,
+            text: "go".to_string(),
+            images: Vec::new(),
+        },
+    );
+    let execution_id: ExecutionId = accepted(&outcome)
+        .to_string()
+        .parse()
+        .expect("the operation names an execution");
+    wait_until("the running turn's call to reach the log", || {
+        let stored = fix.stored_session(&session_id.to_string());
+        stored
+            .messages
+            .last()
+            .is_some_and(|answer| answer.tools.iter().any(|tool| tool.output.is_some()))
+    })
+    .await;
+    let status = fix.session(session_id).and_then(|session| {
+        session
+            .executions
+            .iter()
+            .find(|execution| execution.execution_id == execution_id)
+            .map(|execution| execution.status)
+    });
+    assert_eq!(
+        status,
+        Some(ExecutionStatus::Running),
+        "the log was written while the turn was still running"
+    );
+}
+
+/// A chat whose answer row lost its calls - the shape an older writer, or a
+/// crash at the end of a turn, left behind - gets them back when a Host opens
+/// over that directory.
+///
+/// The window reads the store, not the journal: a trail only the journal kept
+/// is a trail the window never draws. Recovery reconciles the two, and the
+/// calls a Host already ran are the fact it restores.
+#[tokio::test]
+async fn a_store_row_written_without_its_calls_is_repaired_from_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = runtime_config(&dir);
+    let workspace = config.workspace_root.clone();
+    let executor: Arc<dyn TurnExecutor> = Arc::new(RichAnswerExecutor);
+    let session_id;
+    {
+        let host = RuntimeHost::open_with_executor(
+            config.clone(),
+            executor.clone(),
+            "test executor".to_string(),
+        )
+        .await
+        .unwrap();
+        let ctx = host.connection(Principal::local(host.local_uid()));
+        let fix = Fixture {
+            host,
+            ctx,
+            _dir: tempfile::tempdir().unwrap(),
+        };
+        session_id = fix.create_session("lost trail");
+        let outcome = fix.command(
+            Some(session_id),
+            None,
+            CommandId::new(),
+            CommandPayload::SendMessage {
+                session_id,
+                text: "explain".to_string(),
+                images: Vec::new(),
+            },
+        );
+        let execution_id: ExecutionId = accepted(&outcome)
+            .to_string()
+            .parse()
+            .expect("the operation names an execution");
+        wait_until("the turn to finish", || {
+            fix.session(session_id).and_then(|session| {
+                session
+                    .executions
+                    .iter()
+                    .find(|execution| execution.execution_id == execution_id)
+                    .map(|execution| execution.status)
+            }) == Some(ExecutionStatus::Completed)
+        })
+        .await;
+    }
+    // The first Host is gone; the store on disk is what it wrote.
+
+    // What an older writer left: the answer and its order, no calls.
+    let id = session_id.to_string();
+    {
+        let mut store = crate::store::Store::open_at(crate::store::sessions_dir(&workspace));
+        assert!(store.rehydrate(&id), "the chat loads");
+        let session = store.session_mut(&id).expect("the chat");
+        for message in session.messages.iter_mut() {
+            message.tools.clear();
+            message.parts.clear();
+        }
+        // A save of an unchanged session writes nothing; the row this test
+        // models is the one an older writer left, so the write has to happen.
+        session.updated_at = session.updated_at.saturating_add(1);
+        let session = session.clone();
+        store.save(&session).expect("the older row is written");
+    }
+    let drawn = |session: &crate::model::Session| {
+        crate::session_access::trajectory_events(session, false, crate::i18n::Lang::En)
+            .iter()
+            .filter(|event| event.kind == crate::session_view::Kind::Tool)
+            .count()
+    };
+    let lost = {
+        let mut store = crate::store::Store::open_at(crate::store::sessions_dir(&workspace));
+        assert!(store.rehydrate(&id), "the chat loads");
+        store.session(&id).cloned().expect("the chat")
+    };
+    assert_eq!(drawn(&lost), 0, "the chat starts with no trail to draw");
+
+    // A second launch: recovery reconciles the store with the journal the
+    // first Host left, the same way every `bsh host` and `bsh tui` opens.
+    let host = RuntimeHost::open_with_executor(config, executor, "test executor".to_string())
+        .await
+        .unwrap();
+    let ctx = host.connection(Principal::local(host.local_uid()));
+    let fix = Fixture {
+        host,
+        ctx,
+        _dir: dir,
+    };
+
+    let repaired = fix.stored_session(&id);
+    let answer = repaired.messages.last().expect("the answer row");
+    assert_eq!(
+        answer.tools.len(),
+        1,
+        "the journal's call is back on the row: {:?}",
+        answer.tools
+    );
+    assert_eq!(answer.tools[0].name, "shell");
+    assert_eq!(answer.tools[0].output.as_deref(), Some("total 0"));
+    assert!(
+        answer.parts.iter().any(|part| matches!(
+            part,
+            crate::model::TurnPart::Tool(index) if *index < answer.tools.len()
+        )),
+        "the order names the call the row stores: {:?}",
+        answer.parts
+    );
+    assert_eq!(
+        drawn(&repaired),
+        1,
+        "the window's trajectory draws the repaired call"
+    );
+    // The paged trail ("load older") reads the log's tool side file, so the
+    // repair has to reach that too: a chat whose stored row is fixed but whose
+    // side file is not still pages a trail without the call.
+    let store = crate::store::Store::open_at(crate::store::sessions_dir(&workspace));
+    let (rows, pages) = store.trajectory_page(&id, 0);
+    assert!(pages >= 1, "the trajectory log has its page");
+    assert_eq!(
+        rows.len(),
+        1,
+        "the side file holds the restored call: {rows:?}"
+    );
+    assert_eq!(rows[0].name, "shell");
 }
 
 /// A turn that received auto-injected context: the executor reports the

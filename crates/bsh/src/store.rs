@@ -1479,6 +1479,54 @@ impl Store {
         self.write_document(&normalized, dir)
     }
 
+    /// Write a running turn's rows to the log, without its document.
+    ///
+    /// The rows a turn has not committed yet - the answer it is still
+    /// streaming, the tool results that just landed - used to reach the disk
+    /// only when the turn settled, so a crash lost the whole turn and a long
+    /// one was never durable while it ran. A flush writes the changed rows
+    /// (the log's tail, not the history), which is cheap enough to run
+    /// between events, and it leaves the document alone: the turn's metadata
+    /// settles with the turn.
+    ///
+    /// Returns whether the log carries the window. A flush that cannot land is
+    /// journaled instead, exactly as a checkpoint would be, so the turn is
+    /// never LESS durable for having tried.
+    pub(crate) fn flush_turn(&self, session: &Session, base: usize) -> bool {
+        let dir = self.dir_for(session);
+        // The journal goes BEFORE the log write: the rows this flush writes
+        // are in memory, so a crash between the two must not leave a journal
+        // that recovery would replay over the newer log.
+        self.drop_inflight(&History::dir_for(dir, &session.id));
+        // The turn only writes from its first row on, so the flush compares
+        // from there: what it reads back is the turn's own tail, not the chat.
+        let hint = base.saturating_sub(session.loaded_from);
+        // A turn that has not produced anything yet owns an empty answer row.
+        // That row is not a fact to keep - a session killed before the first
+        // token should reopen with the prompt it had, not with a blank reply -
+        // so the flush ends before it.
+        let write = match session.messages.last() {
+            Some(last) if Self::nothing_yet(last) => session.messages.len() - 1,
+            _ => session.messages.len(),
+        };
+        match self.save_history_from(session, dir, hint, write) {
+            Ok(()) => true,
+            Err(error) => {
+                log::debug!(
+                    "session {}: flushing the running turn failed, journaling it instead: {error}",
+                    session.id
+                );
+                if let Err(error) = self.checkpoint(session, base) {
+                    log::warn!(
+                        "session {}: the running turn could not be journaled: {error}",
+                        session.id
+                    );
+                }
+                false
+            }
+        }
+    }
+
     /// Fill the metadata-only fields a save must not write back as empty.
     fn normalized(&self, session: &Session) -> Session {
         let mut normalized = session.clone();
@@ -1610,17 +1658,40 @@ impl Store {
         Ok(())
     }
 
-    /// Append what is new in the in-memory window to the session's log.
+    /// Write what changed in the in-memory window to the session's log.
+    ///
+    /// The log is the transcript now, so it passes through the same redaction
+    /// the document did: a quoted credential must not reach either one.
+    ///
+    /// Only the rows the log does not already hold are written: the common
+    /// case appends, and a save that changed a row in place - the answer a
+    /// turn is still streaming, a tool result that just landed - replaces the
+    /// log's tail from the first row that differs. Both are O(the changed
+    /// rows), which is what lets a save run while a turn is still running
+    /// instead of only once it ends.
     fn save_history(&self, session: &Session, dir: &Path) -> anyhow::Result<()> {
+        self.save_history_from(session, dir, 0, session.messages.len())
+    }
+
+    /// [`Self::save_history`], told which rows above the window cannot have
+    /// changed and how many window rows there are to write.
+    ///
+    /// A flush knows the running turn owns everything from its first row on:
+    /// the conversation above it came from the log and is not rewritten while
+    /// the turn runs. Comparing from there turns the check into what the turn
+    /// actually wrote - a handful of rows - instead of the whole window, which
+    /// for a long chat is the difference between a flush that is free and one
+    /// that reads thousands of rows back on every write. `limit` is the window
+    /// the caller wants written; a flush ends before its empty answer row.
+    fn save_history_from(
+        &self,
+        session: &Session,
+        dir: &Path,
+        hint: usize,
+        limit: usize,
+    ) -> anyhow::Result<()> {
         let mut history = self.history_at(History::dir_for(dir, &session.id));
-        // The log is the transcript now, so it passes through the same
-        // redaction the document did: a quoted credential must not reach
-        // either one.
-        let rows: Vec<crate::model::ChatMessage> = session
-            .messages
-            .iter()
-            .map(|message| self.redact_message(message))
-            .collect();
+        let rows = &session.messages[..limit.min(session.messages.len())];
         let start = session.loaded_from;
         let end = start + rows.len();
         // A save never empties a log it did not write: a document that has not
@@ -1630,35 +1701,6 @@ impl Store {
             return Ok(());
         }
         let count = history.len();
-        if count == end {
-            // The row COUNT is not the row CONTENT. Streaming mutates the last
-            // row in place - text, reasoning, tool results, error - so a save
-            // that lands after a placeholder was already appended (a goal
-            // round, an automatic-compaction install, a stop after either) used
-            // to return here as "nothing new" and the turn's output was never
-            // written. A halted turn showed it plainly: the log stopped at an
-            // empty assistant row.
-            let unchanged = match (history.window(count.saturating_sub(1), 1), rows.last()) {
-                (Ok(saved), Some(last)) => saved
-                    .first()
-                    .is_some_and(|saved| Self::same_transcript(saved, last)),
-                _ => true,
-            };
-            if unchanged {
-                return Ok(());
-            }
-        }
-        // The common case: the log ends inside the in-memory window, so only
-        // the rows after that point are new. Appending them keeps a save
-        // O(new rows) even after a restored tail window has moved `start`
-        // forward. The old code only appended when count == start (an empty
-        // log from the window start), so a new turn after a tail restore
-        // rewrote every page of the session.
-        if count >= start && count < end {
-            let skip = count - start;
-            history.append(&rows[skip..])?;
-            return Ok(());
-        }
         // A window that claims to start at row 0 but does not reach the log's
         // end is not a truncation of THIS log - it is a list-only row that a
         // turn wrote into without hydrating the window. Writing it would drop
@@ -1671,13 +1713,116 @@ impl Store {
             );
             return Ok(());
         }
-        // A truncation or a compaction changed the tail. The pages ABOVE the
-        // window are untouched, so they are read back before the rewrite:
-        // rebuilding from the window alone would drop them.
-        let mut all = history.prefix(start)?;
-        all.extend(rows);
+        if start > count {
+            // The window claims rows the log does not hold - it was paged past
+            // the log's end. Only a whole-log rewrite can place them.
+            return self.rewrite_history(&mut history, start, rows);
+        }
+        // Where the log and the window first disagree. The overlap from the
+        // hint on is read once, and both the replacement and the trajectory cut
+        // come out of that one read.
+        //
+        // The row COUNT is not the row CONTENT. Streaming mutates the last row
+        // in place - text, reasoning, tool results, error - so a save that
+        // lands after a placeholder was already appended (a goal round, an
+        // automatic-compaction install, a stop after either) used to look like
+        // "nothing new" and the turn's output was never written. A halted turn
+        // showed it plainly: the log stopped at an empty assistant row.
+        // The hint cannot skip rows the log does not hold: everything above
+        // the overlap is new, and it has to be written even when the turn's
+        // first row is one of them.
+        let overlap = end.min(count) - start;
+        let skip = hint.min(overlap);
+        let compared = overlap - skip;
+        let saved = if compared == 0 {
+            Vec::new()
+        } else {
+            history.window(start + skip, compared)?
+        };
+        let first = saved
+            .iter()
+            .zip(&rows[skip..skip + compared])
+            .position(|(theirs, mine)| !Self::same_transcript(theirs, mine))
+            .unwrap_or(compared);
+        let from = start + skip + first;
+        // Only the changed rows are copied through the scrubber, so the save's
+        // allocation follows the change, not the window.
+        let changed: Vec<_> = rows[skip + first..]
+            .iter()
+            .map(|message| self.redact_message(message))
+            .collect();
+        if changed.is_empty() {
+            // The log already holds this window. A log that is LONGER than it -
+            // a compaction shrank the log, a window that starts part way in -
+            // still has to lose its tail.
+            if count > end {
+                return self.rewrite_history(&mut history, end, &[]);
+            }
+            return Ok(());
+        }
+        // A truncation drops rows whose tools this window never read, so only
+        // the sequential case is incremental.
+        if count > end {
+            return self.rewrite_history(&mut history, from, &rows[skip + first..]);
+        }
+        // How many trajectory rows the replaced log rows produced: the
+        // trajectory is a pure function of the message log, so the replacement
+        // cuts exactly those rows from its tail.
+        let dropped_tools: usize = saved[first..]
+            .iter()
+            .map(|message| message.tools.len())
+            .sum();
+        // The common case: the log ends inside the in-memory window, so the
+        // rows after that point are new and go on as a segment of their own.
+        // That keeps a save O(new rows) even after a restored tail window has
+        // moved `start` forward.
+        if from == count {
+            history.append(&changed)?;
+            return Ok(());
+        }
+        // A row changed in place: replace the log's tail from it, one live
+        // segment wide. A change that reaches a sealed segment cannot be
+        // replaced in place, and the whole log is rewritten instead.
+        if history.replace_from(from, &changed, dropped_tools)? {
+            return Ok(());
+        }
+        self.rewrite_history(&mut history, from, &rows[first..])
+    }
+
+    /// Rewrite the whole log as the rows above `from` plus `rows`.
+    ///
+    /// A truncation or a compaction changed the tail. The pages ABOVE the
+    /// window are untouched, so they are read back before the rewrite:
+    /// rebuilding from the window alone would drop them.
+    fn rewrite_history(
+        &self,
+        history: &mut History,
+        from: usize,
+        rows: &[crate::model::ChatMessage],
+    ) -> anyhow::Result<()> {
+        let mut all = history.prefix(from)?;
+        all.extend(rows.iter().map(|message| self.redact_message(message)));
         history.rewrite(&all)?;
         Ok(())
+    }
+
+    /// Whether the row holds nothing a transcript should keep.
+    ///
+    /// A running turn opens an answer row before the model speaks, and every
+    /// field of that row is still empty. Writing it would put a blank reply on
+    /// disk for a turn that never produced one, so the flush stops before it.
+    fn nothing_yet(row: &crate::model::ChatMessage) -> bool {
+        row.role == crate::model::Role::Assistant
+            && row.text.is_empty()
+            && row.reasoning.is_empty()
+            && row.error.is_none()
+            && row.question.is_none()
+            && !row.steering
+            && row.images.is_empty()
+            && row.tools.is_empty()
+            && row.parts.is_empty()
+            && row.skills.is_empty()
+            && row.injections.is_empty()
     }
 
     /// Whether two rows would write the same transcript content.
@@ -3392,6 +3537,124 @@ mod raw_tests {
         );
         let first = log.page(0).expect("page");
         assert_eq!(first[0].text, "m 0", "and they are still the first rows");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A running turn's rows reach the log as they arrive, not only when the
+    /// turn settles: each flush replaces the row the log ends on, and the
+    /// journal it supersedes goes away.
+    #[test]
+    fn a_running_turn_is_flushed_into_the_log() {
+        let base = std::env::temp_dir().join(format!("bsh-flush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("workspace");
+        std::fs::create_dir_all(&root).expect("workspace");
+
+        let mut session = crate::model::Session::new("live", "long turn");
+        session.id = "running".to_string();
+        session
+            .messages
+            .push(crate::model::ChatMessage::user("do it"));
+        Store::open_over(
+            &[("live".to_string(), root.to_string_lossy().to_string())],
+            base.join("q"),
+        )
+        .save(&session)
+        .expect("the prompt lands");
+
+        // The turn runs on the session the store holds, which is the shape the
+        // runtime uses: the flush has to find the history it writes to.
+        let mut store = Store::open_over(
+            &[("live".to_string(), root.to_string_lossy().to_string())],
+            base.join("q"),
+        );
+        store.rehydrate("running");
+        let mut live = store.session("running").expect("session").clone();
+
+        // The turn opens its answer row: the text arrives, then a call, then
+        // its result - and none of it waits for the turn's end.
+        live.messages.push(crate::model::ChatMessage::assistant());
+        let answer = live.messages.len() - 1;
+        live.messages
+            .last_mut()
+            .expect("answer")
+            .text
+            .push_str("working on it");
+        assert!(store.flush_turn(&live, answer), "the log takes the row");
+        let history_dir = History::dir_for(&crate::store::sessions_dir(&root), "running");
+        let log = History::open(history_dir.clone());
+        assert_eq!(log.len(), 2);
+        assert_eq!(log.window(1, 1).expect("answer")[0].text, "working on it");
+        assert_eq!(log.window(0, 1).expect("prompt")[0].text, "do it");
+        assert_eq!(log.trajectory_pages(), 0, "no tool call yet");
+
+        live.messages[answer].tools.push(crate::model::ToolEvent {
+            name: "read".to_string(),
+            args: "{\"path\": \"a.txt\"}".to_string(),
+            output: Some("text".to_string()),
+            ms: Some(4),
+            at: Some(4),
+        });
+        // A journal left by an earlier checkpoint is superseded by the log,
+        // so the flush takes the rows and drops the journal with them.
+        store.checkpoint(&live, answer).expect("journal");
+        assert!(history_dir.join(INFLIGHT).is_file());
+        assert!(store.flush_turn(&live, answer), "the result lands");
+        assert!(
+            !history_dir.join(INFLIGHT).is_file(),
+            "the log carries what the journal held, so it goes"
+        );
+
+        let log = History::open(history_dir.clone());
+        assert_eq!(log.len(), 2, "the row was replaced, not appended");
+        let answer_row = &log.window(1, 1).expect("answer")[0];
+        assert_eq!(answer_row.text, "working on it");
+        assert_eq!(answer_row.tools.len(), 1);
+        assert_eq!(log.trajectory_pages(), 1, "the call reached the trajectory");
+        assert_eq!(
+            log.trajectory_page_from_end(0).expect("page")[0].name,
+            "read",
+            "and the trace names it"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A flush whose log lags the turn writes the row it has not written yet.
+    /// The hint may not skip past the rows the log already holds, or a turn
+    /// whose first write failed would stay invisible for its whole length.
+    #[test]
+    fn a_flush_past_the_logs_end_still_writes_the_new_row() {
+        let base = std::env::temp_dir().join(format!("bsh-flush-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("workspace");
+        std::fs::create_dir_all(&root).expect("workspace");
+
+        let mut seed = crate::model::Session::new("live", "hint");
+        seed.id = "hint".to_string();
+        seed.messages.push(crate::model::ChatMessage::user("do it"));
+        Store::open_over(
+            &[("live".to_string(), root.to_string_lossy().to_string())],
+            base.join("q"),
+        )
+        .save(&seed)
+        .expect("the prompt lands");
+
+        let mut store = Store::open_over(
+            &[("live".to_string(), root.to_string_lossy().to_string())],
+            base.join("q"),
+        );
+        store.rehydrate("hint");
+        let mut live = store.session("hint").expect("session").clone();
+        // The log holds the prompt only; the turn's answer row is new.
+        live.messages.push(crate::model::ChatMessage::assistant());
+        let answer = live.messages.len() - 1;
+        live.messages[answer].text.push_str("first text");
+        assert!(store.flush_turn(&live, answer), "the log takes the row");
+
+        let history_dir = History::dir_for(&crate::store::sessions_dir(&root), "hint");
+        let log = History::open(history_dir);
+        assert_eq!(log.len(), 2, "the answer row was appended, not skipped");
+        assert_eq!(log.window(1, 1).expect("answer")[0].text, "first text");
         let _ = std::fs::remove_dir_all(&base);
     }
 

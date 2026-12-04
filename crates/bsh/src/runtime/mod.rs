@@ -74,6 +74,7 @@ pub(crate) mod test_support;
 pub(crate) mod transcript;
 pub(crate) mod turn;
 pub(crate) mod turn_core;
+pub(crate) mod turn_io;
 
 use std::io::Write;
 

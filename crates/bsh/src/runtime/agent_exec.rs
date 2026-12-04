@@ -2526,6 +2526,7 @@ impl TurnExecutor for AgentExecutor {
             progress: context.progress,
             plan,
             delta: String::new(),
+            thinking: String::new(),
         };
         // The Host has no stop flag of its own: cancellation is dropping this
         // future, which the shared loop already honours. The flag exists so the
@@ -2615,6 +2616,11 @@ struct HostObserver {
     plan: agent::tools::plan::PlanStore,
     /// Text that has arrived but not yet been reported as activity.
     delta: String,
+    /// Reasoning that has arrived but not yet been reported as activity.
+    ///
+    /// Kept apart from the answer so the terminal can draw the thinking above
+    /// the text it precedes instead of one stream that interleaves both.
+    thinking: String,
 }
 
 impl HostObserver {
@@ -2623,6 +2629,11 @@ impl HostObserver {
         if !self.delta.is_empty() {
             self.progress.emit(TurnProgress::AssistantText {
                 text: std::mem::take(&mut self.delta),
+            });
+        }
+        if !self.thinking.is_empty() {
+            self.progress.emit(TurnProgress::AssistantReasoning {
+                text: std::mem::take(&mut self.thinking),
             });
         }
     }
@@ -2642,6 +2653,18 @@ impl TurnObserver for HostObserver {
     fn text(&mut self, text: &str) {
         self.delta.push_str(text);
         if self.delta.chars().count() >= DELTA_CHARS {
+            self.flush();
+        }
+    }
+
+    fn reasoning(&mut self, text: &str) {
+        // The same batching as the answer: one frame per DELTA_CHARS keeps a
+        // stream from costing one IPC frame per token, and the turn's end
+        // flushes whatever is left. Without this hook the reasoning reached
+        // the window and never the terminal, so a chat opened there read a
+        // turn whose thinking had been cut out.
+        self.thinking.push_str(text);
+        if self.thinking.chars().count() >= DELTA_CHARS {
             self.flush();
         }
     }

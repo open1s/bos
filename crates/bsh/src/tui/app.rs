@@ -21,7 +21,8 @@ use crate::runtime::contract::{
     ContextInjectionView, Cursor, EventPayload, ExecutionActivity, ExecutionStatus, ExtensionView,
     ExtensionsReport, FederationGrantView, FederationPeerView, FederationReport, GoalState,
     HostStatus, ImageAttachment, JobOutputView, JobReport, JobRowView, McpServerView, MemoryReport,
-    MemoryView, MessageRole, MessageView, PERMISSION_MODES, PlanItemStatus, PlanItemView, Response,
+    MemoryView, MessagePart, MessageRole, MessageView, PERMISSION_MODES, PlanItemStatus,
+    PlanItemView, Response,
     ReviewChangeView, ReviewDiffView, ReviewReport, ServerFrame, SessionConfig,
     SessionConfigChange, SessionProjection, SessionSummary, SettingEdit, SettingsReport,
     SettingsRowView, SettingsSectionView, SkillView, SubagentReport, SubagentRunView,
@@ -501,6 +502,49 @@ fn window_rows(
     (texts, hits)
 }
 
+/// The window that starts at a pinned row, blank above and below it.
+///
+/// [`window_rows`] puts a document shorter than the window at its foot so the
+/// newest row stays visible. A pinned window is the other way round: the row
+/// the reader clicked keeps its screen row and `fill` blank rows stand above
+/// it, while rows the document does not reach are blank under it.
+fn window_at(
+    lines: &[(String, Option<usize>)],
+    rows: usize,
+    start: usize,
+    fill: usize,
+) -> (Vec<String>, Vec<Option<usize>>) {
+    let fill = fill.min(rows);
+    let mut texts = vec![String::new(); fill];
+    let mut hits = vec![None; fill];
+    for row in start..start.saturating_add(rows - fill) {
+        match lines.get(row) {
+            Some((text, call)) => {
+                texts.push(text.clone());
+                hits.push(*call);
+            }
+            None => {
+                texts.push(String::new());
+                hits.push(None);
+            }
+        }
+    }
+    (texts, hits)
+}
+
+/// The screen row a card's top keeps when its record opens.
+///
+/// The record opens under the card, so the card keeps the row the pointer
+/// found it on for as long as the card and its record fit under it. The rows
+/// the record needs past the window's foot move the card up by exactly those
+/// rows - never down, and never further than keeping the record in the window
+/// takes - so a click at the foot of a long transcript reads the record
+/// instead of opening it under the window's bottom edge.
+fn opened_card_screen(screen: usize, rows: usize, card: usize) -> usize {
+    let screen = screen.min(rows.saturating_sub(1));
+    screen.saturating_sub(card.saturating_sub(rows - screen))
+}
+
 /// How many composer rows a tall prompt may show before it scrolls.
 const MAX_COMPOSER_ROWS: usize = 6;
 
@@ -798,10 +842,24 @@ pub(crate) struct App {
     expanded_folds: std::collections::HashSet<usize>,
     /// Tool calls expanded in place on the timeline, by their global index.
     expanded_calls: RefCell<std::collections::HashSet<usize>>,
-    /// Reasoning disclosures expanded in place, by the message's global row.
-    expanded_think: RefCell<std::collections::HashSet<usize>>,
-    /// The reasoning row in the document and the message it belongs to.
-    think_hits: RefCell<std::collections::HashMap<usize, usize>>,
+    /// A disclosure's window, pinned by the click that opened it: the
+    /// document row it starts at and the blank rows above it.
+    ///
+    /// A disclosure grows under the row the reader clicked, so that row has
+    /// to stay where it was. A scroll offset cannot say that - it is
+    /// measured from the document's end, so it saturates at the tail (and at
+    /// the head of a chat shorter than the record) - which moved the card
+    /// somewhere else instead of leaving it under the pointer.
+    pinned: Cell<Option<(usize, usize)>>,
+    /// Reasoning disclosures expanded in place, by the message's global row and
+    /// the segment of its timeline the disclosure draws.
+    ///
+    /// A turn writes one thinking block per stretch of reasoning, and the
+    /// window opens them one at a time; keying the row alone would open forty
+    /// blocks on one click.
+    expanded_think: RefCell<std::collections::HashSet<(usize, usize)>>,
+    /// The reasoning row in the document and the disclosure it belongs to.
+    think_hits: RefCell<std::collections::HashMap<usize, (usize, usize)>>,
     /// Injected context blocks expanded in place, by the opening row and the
     /// slot of the block on it.
     expanded_inject: RefCell<std::collections::HashSet<(usize, usize)>>,
@@ -880,6 +938,13 @@ pub(crate) struct App {
     /// Styles are keyed by document row, so the frame must know how many
     /// leading rows belong to no document row at all.
     body_fill: Cell<usize>,
+    /// The call each painted transcript row names, as the last frame drew it.
+    ///
+    /// A click is answered from the rows the reader saw. Laying the document
+    /// out again to ask would answer from a window whose height can differ from
+    /// the painted one - the pager dock appears on the frame after the growth
+    /// - and one row of that difference is a click that names its neighbour.
+    body_hits: RefCell<Vec<Option<usize>>>,
     /// The transcript width and row budget the last frame used, so a paged
     /// history can measure the rows it prepended before the next render.
     page_width: Cell<usize>,
@@ -1029,11 +1094,14 @@ struct ApprovalPaint {
 /// The answer a running turn has streamed so far.
 ///
 /// It is keyed by session and execution because activity arrives for whichever
-/// turn the Host is running, and the open session only shows its own.
+/// turn the Host is running, and the open session only shows its own. The
+/// reasoning is held apart from the answer because the reader sees one above
+/// the other, not one stream that mixes them.
 struct LiveText {
     session: SessionId,
     execution: ExecutionId,
     text: String,
+    reasoning: String,
 }
 
 /// One question an `ask_user` call asked, as the card draws it.
@@ -1703,6 +1771,7 @@ impl App {
             fold_steps: false,
             expanded_folds: std::collections::HashSet::new(),
             expanded_calls: RefCell::new(std::collections::HashSet::new()),
+            pinned: Cell::new(None),
             expanded_think: RefCell::new(std::collections::HashSet::new()),
             think_hits: RefCell::new(std::collections::HashMap::new()),
             expanded_inject: RefCell::new(std::collections::HashSet::new()),
@@ -1725,6 +1794,7 @@ impl App {
             rail_slots: RefCell::new(Vec::new()),
             body_start: Cell::new(None),
             body_fill: Cell::new(0),
+            body_hits: RefCell::new(Vec::new()),
             page_width: Cell::new(0),
             page_rows: Cell::new(0),
             focus: None,
@@ -1987,14 +2057,27 @@ impl App {
                 }) if self.subscription == Some(subscription_id)
                     && self.current_session() == Some(session_id) =>
                 {
-                    let ExecutionActivity::AssistantText { text } = activity;
                     match &mut self.live {
-                        Some(live) if live.execution == execution_id => live.text.push_str(&text),
+                        Some(live) if live.execution == execution_id => match activity {
+                            ExecutionActivity::AssistantText { text } => live.text.push_str(&text),
+                            ExecutionActivity::AssistantReasoning { text } => {
+                                live.reasoning.push_str(&text);
+                            }
+                        },
                         _ => {
-                            self.live = Some(LiveText {
-                                session: session_id,
-                                execution: execution_id,
-                                text,
+                            self.live = Some(match activity {
+                                ExecutionActivity::AssistantText { text } => LiveText {
+                                    session: session_id,
+                                    execution: execution_id,
+                                    text,
+                                    reasoning: String::new(),
+                                },
+                                ExecutionActivity::AssistantReasoning { text } => LiveText {
+                                    session: session_id,
+                                    execution: execution_id,
+                                    text: String::new(),
+                                    reasoning: text,
+                                },
                             });
                         }
                     }
@@ -3045,7 +3128,10 @@ impl App {
         let transcript_rows = transcript_budget.saturating_sub(reserved).max(1);
         self.page_width.set(content_width);
         self.page_rows.set(transcript_rows);
-        let (mut body, _) = self.transcript(content_width, transcript_rows);
+        let (mut body, hits) = self.transcript(content_width, transcript_rows);
+        // The rows just painted are the rows a click may name: the pointer's
+        // row is answered from this, not from a second layout.
+        *self.body_hits.borrow_mut() = hits;
         for line in &mut body {
             if line.chars().any(|c| c.is_control() && c != '\t') {
                 *line = without_controls(line);
@@ -3064,7 +3150,10 @@ impl App {
                 (Vec::new(), 0, 0, 1, 0)
             } else {
                 let start = self.body_start.get().unwrap_or(0);
-                let active = if self.scroll == 0 {
+                // A click pins the window to a row instead of an offset, so
+                // following the tail is the offset's fact only: while pinned,
+                // the turn at the top of the window is the one to mark.
+                let active = if self.pinned.get().is_none() && self.scroll == 0 {
                     count - 1
                 } else {
                     docs.iter().position(|doc| *doc >= start).unwrap_or(0)
@@ -4180,6 +4269,12 @@ impl App {
         }
         let rows = self.page_rows.get().max(1);
         let total = self.document.borrow().len();
+        // The pager speaks the reader's offset, and a click pinned a window
+        // instead: turn it into the offset of the rows on screen so the page
+        // the reader asks for is the one they see.
+        if let Some((start, fill)) = self.pinned.take() {
+            self.scroll = total.saturating_sub(start.saturating_add(rows.saturating_sub(fill)));
+        }
         let max = total.saturating_sub(rows);
         if action == PagerAction::Prev && self.scroll >= max && self.load_older() {
             return;
@@ -4214,7 +4309,7 @@ impl App {
         } else if self.showing_timeline.get() {
             let total = self.document.borrow().len();
             let rows = self.page_rows.get().max(1);
-            let (start, _) = window_bounds(total, rows, self.scroll);
+            let start = self.start_row(total, rows);
             (total, rows, start)
         } else {
             return None;
@@ -4466,6 +4561,22 @@ impl App {
     }
 
     /// The rows the transcript itself may paint: the card body less the
+    /// The window a click pinned: the document row it starts at and the
+    /// blank rows above it. `None` is the reader's own scroll offset, which
+    /// windowing reads as before.
+    fn window_pin(&self, total: usize, rows: usize) -> Option<(usize, usize)> {
+        let (start, fill) = self.pinned.get()?;
+        Some((start.min(total.saturating_sub(1)), fill.min(rows)))
+    }
+
+    /// The document row the transcript window starts at.
+    fn start_row(&self, total: usize, rows: usize) -> usize {
+        match self.window_pin(total, rows) {
+            Some((start, _)) => start,
+            None => window_bounds(total, rows, self.scroll).0,
+        }
+    }
+
     /// docks that sit under it.
     fn transcript_rows(&self, width: usize, height: usize) -> usize {
         self.body_rows(width, height)
@@ -4611,11 +4722,21 @@ impl App {
             let tail = self.live_tail(width, rows);
             let live_rows = tail.as_ref().map_or(0, |(count, _)| *count);
             let doc_rows = rows.saturating_sub(live_rows);
-            let (start, end) = window_bounds(document.len(), doc_rows, self.scroll);
-            self.body_start.set(Some(start));
-            self.body_fill.set(doc_rows.saturating_sub(end - start));
             self.showing_timeline.set(true);
-            let mut window = window_rows(&document, doc_rows, self.scroll);
+            let pin = self.window_pin(document.len(), doc_rows);
+            let (start, fill) = match pin {
+                Some(pin) => pin,
+                None => {
+                    let (start, end) = window_bounds(document.len(), doc_rows, self.scroll);
+                    (start, doc_rows.saturating_sub(end - start))
+                }
+            };
+            self.body_start.set(Some(start));
+            self.body_fill.set(fill);
+            let mut window = match pin {
+                Some(_) => window_at(&document, doc_rows, start, fill),
+                None => window_rows(&document, doc_rows, self.scroll),
+            };
             if let Some((_, live)) = tail {
                 window.extend(targets(live, None));
             }
@@ -4682,6 +4803,10 @@ impl App {
                 } else {
                     format!("{:.1}s", patch_ms as f64 / 1000.0)
                 };
+                // The calls a turn's own timeline places are drawn by the
+                // message that owns them, in plan order; their anchored rows
+                // are skipped so nothing is painted twice.
+                let planned_calls = calls_on_plan(session);
                 for (message_index, _, _, entry, hit) in entries {
                     match entry {
                         Entry::Message(message) => {
@@ -4790,115 +4915,205 @@ impl App {
                                     {
                                         lines.push((note, None));
                                     }
-                                    // Reasoning is a disclosure in place: the
-                                    // header toggles, the body opens under it.
-                                    if !message.reasoning.trim().is_empty() {
-                                        let key = session.loaded_from as usize + message_index;
-                                        let expanded = self.expanded_think.borrow().contains(&key);
-                                        for (text, spans) in
-                                            thinking_rows(&message.reasoning, expanded, width, skin)
-                                        {
-                                            self.think_hits.borrow_mut().insert(lines.len(), key);
-                                            paints.push((lines.len(), spans));
-                                            lines.push((text, None));
-                                        }
-                                    }
-                                    // The closing apply-changes card sits between
-                                    // the calls and the answer that summarises
-                                    // them, exactly where the design puts it.
-                                    if !changes_emitted
-                                        && !files.is_empty()
-                                        && seen_calls >= session.tool_calls.len()
-                                        && !message.text.trim().is_empty()
-                                    {
-                                        push_painted(
-                                            &mut lines,
-                                            &mut paints,
-                                            card_inset(
-                                                changes_card(
-                                                    &files,
-                                                    &patch_span,
-                                                    width.saturating_sub(4),
-                                                    skin,
-                                                ),
-                                                width,
+                                    // The turn's own order, when the record
+                                    // carries it: the window draws a Think row,
+                                    // the text it wrote, a call, the next Think
+                                    // row, and the terminal paints the same
+                                    // segments in the same order. A row written
+                                    // before the timeline existed carries none,
+                                    // and the older reading - one Thinking block
+                                    // above the answer, its calls on their own
+                                    // rows - is what there is.
+                                    let row = session.loaded_from as usize + message_index;
+                                    let changes = || {
+                                        card_inset(
+                                            changes_card(
+                                                &files,
+                                                &patch_span,
+                                                width.saturating_sub(4),
                                                 skin,
                                             ),
-                                            None,
+                                            width,
+                                            skin,
+                                        )
+                                    };
+                                    if message.parts.is_empty() {
+                                        // Reasoning is a disclosure in place:
+                                        // the header toggles, the body opens
+                                        // under it.
+                                        let key = (row, 0);
+                                        let expanded = self.expanded_think.borrow().contains(&key);
+                                        push_thinking(
+                                            &mut lines,
+                                            &mut paints,
+                                            &mut self.think_hits.borrow_mut(),
+                                            expanded,
+                                            key,
+                                            &message.reasoning,
+                                            width,
+                                            skin,
                                         );
-                                        changes_emitted = true;
-                                    }
-                                    // The assistant's words start at the
-                                    // column's left edge; no bubble pad shifts
-                                    // them away from the avatar above.
-                                    let styled = markdown_lines(&message.text, width);
-                                    for line in styled {
-                                        let text: String = line
-                                            .spans
-                                            .iter()
-                                            .map(|span| span.content.as_ref())
-                                            .collect();
-                                        let mut spans: Vec<Span<'static>> = Vec::new();
-                                        spans.extend(line.spans.into_iter().map(|span| {
-                                            let style = skin.bubble(span.style);
-                                            Span::styled(span.content.to_string(), style)
-                                        }));
-                                        let used: usize =
-                                            spans.iter().map(|span| cells(&span.content)).sum();
-                                        if used < width {
-                                            spans.push(Span::styled(
-                                                " ".repeat(width - used),
-                                                skin.style(Tone::Bubble),
-                                            ));
+                                        // The closing apply-changes card sits
+                                        // between the calls and the answer that
+                                        // summarises them, exactly where the
+                                        // design puts it.
+                                        if !changes_emitted
+                                            && !files.is_empty()
+                                            && seen_calls >= session.tool_calls.len()
+                                            && !message.text.trim().is_empty()
+                                        {
+                                            push_painted(&mut lines, &mut paints, changes(), None);
+                                            changes_emitted = true;
                                         }
-                                        paints.push((lines.len(), spans));
-                                        lines.push((text, None));
+                                        push_answer(
+                                            &mut lines,
+                                            &mut paints,
+                                            &message.text,
+                                            width,
+                                            skin,
+                                        );
+                                    } else {
+                                        let mut reasoning_at = 0usize;
+                                        let mut text_at = 0usize;
+                                        for (part, segment) in message.parts.iter().enumerate() {
+                                            match *segment {
+                                                MessagePart::Thinking(bytes) => {
+                                                    let (start, end) = segment_range(
+                                                        &message.reasoning,
+                                                        reasoning_at,
+                                                        bytes,
+                                                    );
+                                                    reasoning_at =
+                                                        reasoning_at.saturating_add(bytes);
+                                                    flush_folded(
+                                                        &mut lines,
+                                                        &mut pending,
+                                                        width,
+                                                        self.fold_steps,
+                                                        &self.expanded_folds,
+                                                    );
+                                                    let key = (row, part);
+                                                    let expanded = self
+                                                        .expanded_think
+                                                        .borrow()
+                                                        .contains(&key);
+                                                    push_thinking(
+                                                        &mut lines,
+                                                        &mut paints,
+                                                        &mut self.think_hits.borrow_mut(),
+                                                        expanded,
+                                                        key,
+                                                        &message.reasoning[start..end],
+                                                        width,
+                                                        skin,
+                                                    );
+                                                }
+                                                MessagePart::Content(bytes) => {
+                                                    let (start, end) = segment_range(
+                                                        &message.text,
+                                                        text_at,
+                                                        bytes,
+                                                    );
+                                                    text_at = text_at.saturating_add(bytes);
+                                                    flush_folded(
+                                                        &mut lines,
+                                                        &mut pending,
+                                                        width,
+                                                        self.fold_steps,
+                                                        &self.expanded_folds,
+                                                    );
+                                                    // The apply-changes card
+                                                    // belongs between the calls
+                                                    // and the answer that
+                                                    // summarises them.
+                                                    if !changes_emitted
+                                                        && !files.is_empty()
+                                                        && seen_calls >= session.tool_calls.len()
+                                                    {
+                                                        push_painted(
+                                                            &mut lines,
+                                                            &mut paints,
+                                                            changes(),
+                                                            None,
+                                                        );
+                                                        changes_emitted = true;
+                                                    }
+                                                    push_answer(
+                                                        &mut lines,
+                                                        &mut paints,
+                                                        &message.text[start..end],
+                                                        width,
+                                                        skin,
+                                                    );
+                                                }
+                                                // A call the window draws here
+                                                // is drawn here too, instead of
+                                                // on the anchored row above the
+                                                // answer.
+                                                MessagePart::Tool(step) => {
+                                                    let Some(index) =
+                                                        call_index(session, message, step)
+                                                    else {
+                                                        continue;
+                                                    };
+                                                    let Some(call) =
+                                                        session.tool_calls.get(index)
+                                                    else {
+                                                        continue;
+                                                    };
+                                                    let offset = session.tool_offset as usize;
+                                                    let expanded = self
+                                                        .expanded_calls
+                                                        .borrow()
+                                                        .contains(&(offset + index));
+                                                    push_call(
+                                                        session,
+                                                        call,
+                                                        Some(index),
+                                                        expanded,
+                                                        self.fold_steps,
+                                                        &self.expanded_folds,
+                                                        &mut lines,
+                                                        &mut paints,
+                                                        &mut pending,
+                                                        &mut seen_calls,
+                                                        &mut plan_emitted,
+                                                        width,
+                                                        skin,
+                                                    );
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
                             lines.push((String::new(), None));
                         }
                         Entry::Tool(call) => {
-                            seen_calls += 1;
-                            if !plan_emitted && !session.plan.is_empty() {
-                                push_painted(
-                                    &mut lines,
-                                    &mut paints,
-                                    card_inset(
-                                        plan_card(&session.plan, width.saturating_sub(4), skin),
-                                        width,
-                                        skin,
-                                    ),
-                                    None,
-                                );
-                                plan_emitted = true;
-                            }
-                            // A patch call's files are the closing card's
-                            // content, so the call itself does not repeat them.
-                            let patch = call.tool == "patch" || call.tool == "apply_patch";
-                            if patch && !patch_files(&call.args).is_empty() {
+                            // A call the turn's own timeline placed is drawn
+                            // between the rows that surround it; its anchored
+                            // row must not draw it a second time.
+                            if hit.is_some_and(|index| planned_calls.contains(&index)) {
                                 continue;
                             }
-                            if self.fold_steps && call.status != ToolCallStatus::Running {
-                                pending.push((call.clone(), hit.unwrap_or(usize::MAX)));
-                                continue;
-                            }
-                            flush_folded(
-                                &mut lines,
-                                &mut pending,
-                                width,
-                                self.fold_steps,
-                                &self.expanded_folds,
-                            );
                             let expanded = hit.is_some_and(|index| {
                                 let offset = session.tool_offset as usize;
                                 self.expanded_calls.borrow().contains(&(offset + index))
                             });
-                            push_painted(
+                            push_call(
+                                session,
+                                call,
+                                hit,
+                                expanded,
+                                self.fold_steps,
+                                &self.expanded_folds,
                                 &mut lines,
                                 &mut paints,
-                                call_card(call, width, skin, expanded),
-                                hit,
+                                &mut pending,
+                                &mut seen_calls,
+                                &mut plan_emitted,
+                                width,
+                                skin,
                             );
                         }
                     }
@@ -4960,7 +5175,7 @@ impl App {
                             let live = self.live.as_ref().filter(|live| {
                                 live.session == session.session_id
                                     && live.execution == execution.execution_id
-                                    && !live.text.is_empty()
+                                    && (!live.text.is_empty() || !live.reasoning.trim().is_empty())
                             });
                             if live.is_none() {
                                 lines.extend(targets(
@@ -5004,16 +5219,26 @@ impl App {
         let tail = self.live_tail(width, rows);
         let live_rows = tail.as_ref().map_or(0, |(count, _)| *count);
         let doc_rows = rows.saturating_sub(live_rows);
-        let (start, end) = window_bounds(lines.len(), doc_rows, self.scroll);
+        let pin = self.window_pin(lines.len(), doc_rows);
+        let (start, fill) = match pin {
+            Some(pin) => pin,
+            None => {
+                let (start, end) = window_bounds(lines.len(), doc_rows, self.scroll);
+                (start, doc_rows.saturating_sub(end - start))
+            }
+        };
         self.body_start.set(Some(start));
-        self.body_fill.set(doc_rows.saturating_sub(end - start));
+        self.body_fill.set(fill);
         *self.card_styles.borrow_mut() = paints.into_iter().collect();
         *self.transcript_key.borrow_mut() = Some(key);
         // Paint the document this frame just built, then keep it for the
         // cached frames and for `/find`. `RefCell::replace` hands back the
         // PREVIOUS rows, so a first frame - or the frame a commit lands on -
         // painted the transcript as it stood before the change.
-        let mut window = window_rows(&lines, doc_rows, self.scroll);
+        let mut window = match pin {
+            Some(_) => window_at(&lines, doc_rows, start, fill),
+            None => window_rows(&lines, doc_rows, self.scroll),
+        };
         *self.document.borrow_mut() = lines;
         if let Some((_, live)) = tail {
             window.extend(targets(live, None));
@@ -5033,7 +5258,7 @@ impl App {
     /// instead of vanishing until the turn commits.
     fn live_tail(&self, width: usize, rows: usize) -> Option<(usize, Vec<String>)> {
         let live = self.live.as_ref().filter(|live| {
-            !live.text.is_empty()
+            (!live.text.is_empty() || !live.reasoning.trim().is_empty())
                 && self.scroll == 0
                 && self.session.as_ref().is_some_and(|session| {
                     session.session_id == live.session
@@ -5049,7 +5274,7 @@ impl App {
         // One document row stays in view: the reader's own prompt is the
         // context for the answer under it.
         let keep = rows.saturating_sub(1).max(1);
-        let painted = stream_rows(&live.text, width, keep);
+        let painted = live_tail_rows(&live.reasoning, &live.text, width, keep);
         (!painted.is_empty()).then_some((painted.len(), painted))
     }
 
@@ -5081,7 +5306,11 @@ impl App {
             }
         }
         // Live text is drawn below the document, so only its presence keys it.
-        if self.live.as_ref().is_some_and(|live| !live.text.is_empty()) {
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|live| !live.text.is_empty() || !live.reasoning.trim().is_empty())
+        {
             1u8.hash(&mut hasher);
         }
         hasher.finish()
@@ -5176,6 +5405,8 @@ impl App {
         self.expanded_calls.borrow_mut().clear();
         self.expanded_think.borrow_mut().clear();
         self.expanded_inject.borrow_mut().clear();
+        // The window a click pinned belongs to the session that was open.
+        self.pinned.set(None);
         self.refresh_session();
     }
 
@@ -5316,15 +5547,28 @@ impl App {
             }
         }
         // A trajectory tool group opens or closes in place: every row of the
-        // call and its result names the same group.
+        // call and its result names the same group. Opening one asks the Host
+        // for the call's record - the pane was drawing the timeline's preview,
+        // which omits a settled call's output - so an expanded result shows
+        // what the tool returned instead of the marker standing in for it.
         if self.trajectory.is_some()
             && let Some(key) = self.trajectory_tool_hit(row)
         {
-            if let Some(pane) = self.trajectory.as_ref() {
+            let opened = self.trajectory.as_ref().is_some_and(|pane| {
                 let mut expanded = pane.expanded_tools.borrow_mut();
-                if !expanded.remove(&key) {
+                if expanded.remove(&key) {
+                    false
+                } else {
                     expanded.insert(key);
+                    true
                 }
+            });
+            let index = self
+                .session
+                .as_ref()
+                .and_then(|session| trail_group_index(session, key));
+            if opened && let Some(index) = index {
+                self.fetch_call_detail(index);
             }
             if let Some(pane) = self.trajectory.as_mut() {
                 *pane.cache.borrow_mut() = None;
@@ -5416,6 +5660,7 @@ impl App {
             {
                 let total = self.document.borrow().len();
                 let rows = self.page_rows.get().max(1);
+                self.pinned.set(None);
                 self.scroll = rail_scroll(total, rows, *doc);
             }
             return;
@@ -5430,75 +5675,206 @@ impl App {
             return;
         };
         // A reasoning disclosure owns its rows: clicking the header or the
-        // body opens or closes it in place.
+        // body opens or closes it in place. The transcript is laid out at the
+        // writing width, the card width less the turn rail: using the full
+        // inner width here would rebuild different wrapping and shift every
+        // hit by a row.
+        let content_width =
+            transcript_width_for(width, self.sidebar_collapsed).saturating_sub(TURN_RAIL);
         let fill = self.body_fill.get();
-        if offset >= fill
-            && let Some(key) = self.body_start.get().and_then(|start| {
-                self.think_hits
-                    .borrow()
-                    .get(&(start + offset - fill))
-                    .copied()
-            })
-        {
-            let mut expanded = self.expanded_think.borrow_mut();
-            if !expanded.remove(&key) {
-                expanded.insert(key);
+        let doc = offset
+            .checked_sub(fill)
+            .and_then(|row| Some(self.body_start.get()? + row));
+        if let Some(doc) = doc {
+            let think = self.think_hits.borrow().get(&doc).copied();
+            if let Some(key) = think {
+                let mut expanded = self.expanded_think.borrow_mut();
+                if !expanded.remove(&key) {
+                    expanded.insert(key);
+                }
+                drop(expanded);
+                *self.transcript_key.borrow_mut() = None;
+                // The disclosure's rows are laid down one after another, so
+                // its header is the earliest row still naming it - and the
+                // header is what the reader keeps in view.
+                let mut top = doc;
+                while let Some(previous) = top.checked_sub(1) {
+                    if self.think_hits.borrow().get(&previous).copied() != Some(key) {
+                        break;
+                    }
+                    top = previous;
+                }
+                self.pin_row(top, offset.saturating_sub(doc - top), content_width);
+                return;
             }
-            drop(expanded);
-            *self.transcript_key.borrow_mut() = None;
-            return;
         }
         // An injected context block is the same kind of disclosure: the reader
         // opens the producer's block in place, the way the window does.
-        if offset >= fill
-            && let Some(key) = self.body_start.get().and_then(|start| {
-                self.inject_hits
-                    .borrow()
-                    .get(&(start + offset - fill))
-                    .copied()
-            })
-        {
-            let mut expanded = self.expanded_inject.borrow_mut();
-            if !expanded.remove(&key) {
-                expanded.insert(key);
+        if let Some(doc) = doc {
+            let inject = self.inject_hits.borrow().get(&doc).copied();
+            if let Some(key) = inject {
+                let mut expanded = self.expanded_inject.borrow_mut();
+                if !expanded.remove(&key) {
+                    expanded.insert(key);
+                }
+                drop(expanded);
+                *self.transcript_key.borrow_mut() = None;
+                let mut top = doc;
+                while let Some(previous) = top.checked_sub(1) {
+                    if self.inject_hits.borrow().get(&previous).copied() != Some(key) {
+                        break;
+                    }
+                    top = previous;
+                }
+                self.pin_row(top, offset.saturating_sub(doc - top), content_width);
+                return;
             }
-            drop(expanded);
-            *self.transcript_key.borrow_mut() = None;
-            return;
         }
         // the pointer names the call that row paints - or nothing, if the row
-        // is prose, blank, or part of a pane. The transcript is laid out at
-        // the writing width, the card width less the turn rail: using the
-        // full inner width here would rebuild different wrapping and shift
-        // every hit by a row.
-        let content_width =
-            transcript_width_for(width, self.sidebar_collapsed).saturating_sub(TURN_RAIL);
-        let (_, hits) = self.transcript(content_width, body_rows);
-        let Some(Some(index)) = hits.get(offset).copied() else {
+        // is prose, blank, or part of a pane.
+        let hit = self.body_hits.borrow().get(offset).copied().flatten();
+        let Some(index) = hit else {
             return;
         };
-        // A folded run's summary row opens the run instead of a call.
+        // A folded run's summary row opens the run instead of a call. The
+        // summary can wrap, and every row of it names the same run, so the run
+        // is pinned at the summary's first row: the steps open under the row
+        // the reader clicked instead of pushing it out of the window.
         if let Some(anchor) = index.checked_sub(FOLD_BASE) {
             self.expanded_folds.insert(anchor);
+            *self.transcript_key.borrow_mut() = None;
+            if let (Some(start), Some(doc)) = (self.body_start.get(), doc) {
+                let hits = self.body_hits.borrow().clone();
+                let mut at = doc.saturating_sub(start) + fill;
+                while at > 0 && hits.get(at - 1).copied().flatten() == Some(index) {
+                    at -= 1;
+                }
+                let top = start + at.saturating_sub(fill);
+                self.pin_row(top, offset.saturating_sub(doc - top), content_width);
+            }
             return;
         }
-        let expanded = self.toggle_call(index);
-        if expanded {
-            // Keep the card the reader opened in view: its top becomes the
-            // first row of the timeline instead of being pushed off the top
-            // by the record it just unfolded.
-            let fill = self.body_fill.get();
-            let doc = self
-                .body_start
-                .get()
-                .and_then(|start| offset.checked_sub(fill).map(|row| start + row));
-            if let Some(doc) = doc {
-                let rows = self.page_rows.get().max(1);
-                let _ = self.transcript(content_width, rows);
-                let total = self.document.borrow().len();
-                self.scroll = rail_scroll(total, rows, doc);
-            }
+        // The card's own top is measured on the frame the reader clicked,
+        // before the toggle lays a different document out: the record opens
+        // where the pointer found the card, not where the new document puts it.
+        let card = self.card_top(offset).zip(doc);
+        let open = self.call_open(index);
+        let Some((top, doc)) = card else {
+            self.toggle_call(index);
+            return;
+        };
+        let screen = offset.saturating_sub(doc.saturating_sub(top));
+        // An open record's header and border fold it back; its input and
+        // output are the content the reader opened it to read, and a click in
+        // them must not close what it is reading.
+        if open && offset > screen + 1 {
+            return;
         }
+        self.toggle_call(index);
+        self.pin_card(index, screen, content_width, !open);
+    }
+
+    /// Whether the call at this page offset is open on the timeline.
+    fn call_open(&self, index: usize) -> bool {
+        let Some(offset) = self
+            .session
+            .as_ref()
+            .map(|session| session.tool_offset as usize)
+        else {
+            return false;
+        };
+        self.expanded_calls.borrow().contains(&(offset + index))
+    }
+
+    /// Keep the row the reader clicked on the row they clicked it on.
+    ///
+    /// The timeline is anchored to its newest row, so a disclosure that grows
+    /// pushes the row it was opened from up and out of the window - the record
+    /// the reader asked for moves away instead of opening under the pointer.
+    /// A scroll offset cannot hold a row in place: it is measured from the
+    /// document's end, so it saturates at the tail (and at the head of a chat
+    /// shorter than the record), and a click near the end of the transcript
+    /// landed the record at the window's foot or jumped the chat to its last
+    /// page rather than staying under the card.
+    ///
+    /// The pin is a window, not an offset: the document row it starts at and
+    /// the blank rows above it. The card keeps the screen row the pointer
+    /// found it on while the record fits under it; a record taller than the
+    /// room below the click moves the card up by exactly the rows it lacks,
+    /// so the record opens in the window instead of running off its foot. A
+    /// fold is the other way round - the document only gets shorter, so the
+    /// card keeps its row and the rows under it come up to meet it.
+    fn pin_card(&mut self, index: usize, screen: usize, content_width: usize, grow: bool) {
+        // Lay the toggled document out first: the record's rows are what the
+        // click added, and the room the card needs is read from them.
+        let rows = self.page_rows.get().max(1);
+        let _ = self.transcript(content_width, rows);
+        let document = self.document.borrow();
+        let Some(top) = document.iter().position(|(_, hit)| *hit == Some(index)) else {
+            return;
+        };
+        // A card's rows all name the call they draw, so the run from its
+        // first row is the whole card: its edges, its header and the record
+        // the click opened under it.
+        let card = document[top..]
+            .iter()
+            .take_while(|(_, hit)| *hit == Some(index))
+            .count();
+        drop(document);
+        let screen = if grow {
+            opened_card_screen(screen, rows, card)
+        } else {
+            screen.min(rows.saturating_sub(1))
+        };
+        self.pin(top, screen);
+    }
+
+    /// Pin document row `doc` to the window's row `screen`.
+    ///
+    /// A row above the window's first row cannot be shown there, so the
+    /// difference becomes blank rows above the document's first row instead:
+    /// the row still lands on the screen row the pointer found it on.
+    fn pin(&mut self, doc: usize, screen: usize) {
+        self.pinned.set(Some(if doc >= screen {
+            (doc - screen, 0)
+        } else {
+            (0, screen - doc)
+        }));
+    }
+
+    /// Put the disclosure row `doc` under the window row the reader clicked.
+    ///
+    /// A disclosure's rows all name it, so the click can land anywhere in it:
+    /// its header keeps the screen row the pointer found it on and the rows it
+    /// opens run under it, rather than the chat jumping to the row's page.
+    fn pin_row(&mut self, doc: usize, screen: usize, content_width: usize) {
+        let _ = self.transcript(content_width, self.page_rows.get().max(1));
+        self.pin(doc, screen);
+    }
+
+    /// The document row that opens the card a click on body row `offset` landed
+    /// in, or `None` when the frame painted no row there.
+    ///
+    /// A card starts at its own border, so the row above the one the pointer
+    /// hit is where the frame begins: a click on the header, the status line or
+    /// the input box all name the same card, and all of them keep the card whole
+    /// when the record opens under it. The card's top edge is the only row that
+    /// opens with a corner in the first column - a record's own frame opens with
+    /// the card's border, not a corner - so the search walks back to it without
+    /// mistaking a nested frame for the card.
+    fn card_top(&self, offset: usize) -> Option<usize> {
+        let fill = self.body_fill.get();
+        let doc = self
+            .body_start
+            .get()
+            .and_then(|start| offset.checked_sub(fill).map(|row| start + row))?;
+        let document = self.document.borrow();
+        let top = document
+            .iter()
+            .take(doc + 1)
+            .rposition(|(text, _)| text.starts_with('╭'))
+            .unwrap_or(doc);
+        Some(top)
     }
 
     /// Route a click to the approval card, and report whether it was the
@@ -5774,6 +6150,9 @@ impl App {
             Ok(outcome) => {
                 trace_state("deliver: accepted by host".to_string());
                 self.remember_sent(session_id, &outcome);
+                // A new turn is read at its tail: the window a click pinned
+                // named rows of the turn before it.
+                self.pinned.set(None);
                 self.scroll = 0;
                 self.refresh_all();
                 // A turn that is parked on an approval has not reached the
@@ -6160,12 +6539,17 @@ impl App {
             SlashCommand::Conversation => {
                 // The rail's own row: back to the open chat, no list first.
                 self.close_panes();
+                self.pinned.set(None);
                 self.scroll = 0;
                 self.focus = None;
                 self.set_status(Level::Info, "conversation");
             }
             SlashCommand::Steps => {
                 self.fold_steps = !self.fold_steps;
+                // The transcript's rows are built once per change; folding the
+                // steps is one, so the timeline is laid out again rather than
+                // left as the cached frame the last commit drew.
+                *self.transcript_key.borrow_mut() = None;
                 let state = if self.fold_steps {
                     "folded"
                 } else {
@@ -6175,6 +6559,7 @@ impl App {
             }
             SlashCommand::StepsAt(index) => {
                 self.expanded_folds.insert(index);
+                *self.transcript_key.borrow_mut() = None;
                 self.set_status(Level::Info, format!("steps from call {index} expanded"));
             }
             SlashCommand::Tools(filter) => self.tools_command(filter),
@@ -6674,6 +7059,12 @@ impl App {
                 .as_ref()
                 .filter(|live| live.execution == execution.execution_id)
                 .map(|live| live.text.as_str())
+                .unwrap_or(""),
+            reasoning: self
+                .live
+                .as_ref()
+                .filter(|live| live.execution == execution.execution_id)
+                .map(|live| live.reasoning.as_str())
                 .unwrap_or(""),
         })
     }
@@ -8041,7 +8432,7 @@ impl App {
                 if let Some(session) = self.session.as_mut()
                     && let Some(call) = session.tool_calls.get_mut(index)
                 {
-                    *call = full;
+                    adopt_call(call, full);
                 }
             }
             Ok(None) => {}
@@ -8183,6 +8574,15 @@ impl App {
     }
 
     fn scroll_transcript(&mut self, delta: isize) -> bool {
+        let rows = self.page_rows.get().max(1);
+        let total = self.document.borrow().len();
+        // Taking the transcript into the reader's own hands ends the window a
+        // click pinned: the rows on screen become an ordinary offset, so the
+        // move starts from where the reader is looking instead of snapping
+        // back to the row the click pinned.
+        if let Some((start, fill)) = self.pinned.take() {
+            self.scroll = total.saturating_sub(start.saturating_add(rows.saturating_sub(fill)));
+        }
         // Reaching the oldest row asks the Host for the next stored page, the
         // way the window asks its own Store when the reader reaches the top.
         // The loaded window is the same history file in both interfaces.
@@ -8193,8 +8593,6 @@ impl App {
         // The offset is clamped at both ends: otherwise a key pressed against
         // the head or tail keeps growing it, and the next move back has to
         // unwind that phantom distance before the view moves at all.
-        let rows = self.page_rows.get().max(1);
-        let total = self.document.borrow().len();
         let max = total.saturating_sub(rows);
         self.scroll = clamp_scroll_offset(self.scroll, delta, max);
         self.focus = None;
@@ -8208,7 +8606,7 @@ impl App {
         // status rows are not part of the document, and counting them made the
         // oldest row look further away than it is.
         let rows = self.page_rows.get().max(1);
-        total > 0 && self.scroll >= total.saturating_sub(rows)
+        total > 0 && self.start_row(total, rows) == 0
     }
 
     /// Load one older page of the stored transcript.
@@ -8393,6 +8791,7 @@ impl App {
         let (width, height) = self.frame.get();
         let rows = self.body_rows(width.max(40), height.max(8));
         let row = number - 1;
+        self.pinned.set(None);
         self.scroll = reveal_scroll(total, row, rows);
         self.focus = Some(row);
         self.set_status(Level::Info, format!("row {number} of {total}"));
@@ -8716,7 +9115,7 @@ impl App {
         // at the head, so walking backwards restores the order the reader
         // typed them in.
         for line in failed.into_iter().rev() {
-            self.queue.requeue(line);
+            self.queue.requeue(session_id, line);
         }
         match failure {
             Some(error) => {
@@ -8767,10 +9166,13 @@ impl App {
             if self.current_session() == Some(session_id) {
                 // A steer never carried pictures, so the line it returns is
                 // text-only by construction.
-                self.queue.requeue(QueuedLine {
-                    text: text.to_string(),
-                    pictures: Vec::new(),
-                });
+                self.queue.requeue(
+                    session_id,
+                    QueuedLine {
+                        text: text.to_string(),
+                        pictures: Vec::new(),
+                    },
+                );
             }
             self.set_status(
                 Level::Info,
@@ -8803,10 +9205,13 @@ impl App {
         self.pending_steers
             .retain(|pending| pending.session != session_id);
         for text in restored.into_iter().rev() {
-            self.queue.requeue(QueuedLine {
-                text,
-                pictures: Vec::new(),
-            });
+            self.queue.requeue(
+                session_id,
+                QueuedLine {
+                    text,
+                    pictures: Vec::new(),
+                },
+            );
         }
         self.set_status(
             Level::Info,
@@ -9808,6 +10213,7 @@ impl App {
                     waiting => format!("queued turn sent; {waiting} still waiting"),
                 };
                 self.set_status(Level::Info, status);
+                self.pinned.set(None);
                 self.scroll = 0;
             }
             Err(error @ ClientError::OutcomeUnknown { .. }) => {
@@ -9818,7 +10224,7 @@ impl App {
                 self.client_error(error);
             }
             Err(error) => {
-                self.queue.requeue(QueuedLine { text, pictures });
+                self.queue.requeue(session_id, QueuedLine { text, pictures });
                 self.client_error(error);
             }
         }
@@ -10011,6 +10417,24 @@ impl App {
         // pane that is open over one call asks for that call again so the
         // reader keeps the full record they opened.
         if let Some(index) = self.detail {
+            self.fetch_call_detail(index);
+        }
+        // A card opened in place is the same kind of record as the pane: the
+        // refresh replaced its text with the preview, so the call is asked for
+        // again too. The rows the reader opened keep their height, and the
+        // window the click pinned keeps naming the card it was anchored to
+        // instead of drifting onto the newest rows.
+        let open: Vec<usize> = {
+            let (offset, calls) = self.session.as_ref().map_or((0, 0), |session| {
+                (session.tool_offset as usize, session.tool_calls.len())
+            });
+            self.expanded_calls
+                .borrow()
+                .iter()
+                .filter_map(|key| key.checked_sub(offset).filter(|index| *index < calls))
+                .collect()
+        };
+        for index in open {
             self.fetch_call_detail(index);
         }
     }
@@ -10393,6 +10817,161 @@ fn tool_anchor(session: &SessionProjection, call: &ToolCallView) -> usize {
             .unwrap_or(0);
     }
     anchor
+}
+
+/// The session's call for one step of a message's timeline.
+///
+/// A projected call carries the message it belongs to and its step there, so a
+/// plan's `Tool` segment resolves to the row an expansion opens - and to the
+/// index the call's card is drawn and clicked under.
+fn call_index(session: &SessionProjection, message: &MessageView, step: usize) -> Option<usize> {
+    session.tool_calls.iter().position(|call| {
+        call.message_id.as_ref() == Some(&message.message_id) && call.step == step as u64
+    })
+}
+
+/// The calls some turn's timeline places itself.
+///
+/// The transcript walks a turn's segments when the store recorded them, and a
+/// call named by one is drawn between the rows that surround it. Its anchored
+/// row is then a duplicate, so the walk collects the indices it has claimed.
+fn calls_on_plan(session: &SessionProjection) -> std::collections::HashSet<usize> {
+    let mut claimed = std::collections::HashSet::new();
+    for message in &session.messages {
+        for part in &message.parts {
+            if let MessagePart::Tool(step) = *part
+                && let Some(index) = call_index(session, message, step)
+            {
+                claimed.insert(index);
+            }
+        }
+    }
+    claimed
+}
+
+/// One segment's byte range in a body.
+///
+/// Clamped to the body and to its character boundaries: a redacted or
+/// hand-edited record must never panic a frame, and a boundary that falls
+/// inside a character can only mean the row no longer matches its timeline.
+fn segment_range(body: &str, at: usize, bytes: usize) -> (usize, usize) {
+    let floor = |mut at: usize| {
+        at = at.min(body.len());
+        while at > 0 && !body.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    };
+    let start = floor(at);
+    let end = floor(at.saturating_add(bytes));
+    (start, end.max(start))
+}
+
+/// Draw a Thinking disclosure: its header, and its body once the reader opened
+/// it. Every row names the disclosure it belongs to, so a click anywhere in it
+/// toggles the one the reader pointed at.
+#[allow(clippy::too_many_arguments)]
+fn push_thinking(
+    lines: &mut Vec<(String, Option<usize>)>,
+    paints: &mut Vec<(usize, Vec<Span<'static>>)>,
+    hits: &mut std::collections::HashMap<usize, (usize, usize)>,
+    expanded: bool,
+    key: (usize, usize),
+    reasoning: &str,
+    width: usize,
+    skin: Skin,
+) {
+    if reasoning.trim().is_empty() {
+        return;
+    }
+    for (text, spans) in thinking_rows(reasoning, expanded, width, skin) {
+        hits.insert(lines.len(), key);
+        paints.push((lines.len(), spans));
+        lines.push((text, None));
+    }
+}
+
+/// Draw an answer run: markdown at the column's left edge, padded in the
+/// bubble tone so the raised block keeps its shape from row to row.
+fn push_answer(
+    lines: &mut Vec<(String, Option<usize>)>,
+    paints: &mut Vec<(usize, Vec<Span<'static>>)>,
+    text: &str,
+    width: usize,
+    skin: Skin,
+) {
+    for line in markdown_lines(text, width) {
+        let drawn: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        spans.extend(line.spans.into_iter().map(|span| {
+            let style = skin.bubble(span.style);
+            Span::styled(span.content.to_string(), style)
+        }));
+        let used: usize = spans.iter().map(|span| cells(&span.content)).sum();
+        if used < width {
+            spans.push(Span::styled(
+                " ".repeat(width - used),
+                skin.style(Tone::Bubble),
+            ));
+        }
+        paints.push((lines.len(), spans));
+        lines.push((drawn, None));
+    }
+}
+
+/// Draw one call where the timeline reached it.
+///
+/// Shared by the anchored step rows and by a turn's own timeline, so a call
+/// reads the same whichever of the two places paints it: the plan card the
+/// first call triggers, then the call's card - or a folded row, when the reader
+/// asked for the steps to be folded - and never the patch call whose files the
+/// closing card already lists.
+#[allow(clippy::too_many_arguments)]
+fn push_call(
+    session: &SessionProjection,
+    call: &ToolCallView,
+    index: Option<usize>,
+    expanded: bool,
+    fold: bool,
+    expanded_folds: &std::collections::HashSet<usize>,
+    lines: &mut Vec<(String, Option<usize>)>,
+    paints: &mut Vec<(usize, Vec<Span<'static>>)>,
+    pending: &mut Vec<(ToolCallView, usize)>,
+    seen: &mut usize,
+    plan_emitted: &mut bool,
+    width: usize,
+    skin: Skin,
+) {
+    *seen += 1;
+    if !*plan_emitted && !session.plan.is_empty() {
+        push_painted(
+            lines,
+            paints,
+            card_inset(
+                plan_card(&session.plan, width.saturating_sub(4), skin),
+                width,
+                skin,
+            ),
+            None,
+        );
+        *plan_emitted = true;
+    }
+    // A patch call's files are the closing card's content, so the call itself
+    // does not repeat them.
+    let patch = call.tool == "patch" || call.tool == "apply_patch";
+    if patch && !patch_files(&call.args).is_empty() {
+        return;
+    }
+    if fold && call.status != ToolCallStatus::Running {
+        pending.push((call.clone(), index.unwrap_or(usize::MAX)));
+        return;
+    }
+    flush_folded(lines, pending, width, fold, expanded_folds);
+    push_painted(lines, paints, call_card(call, width, skin, expanded), index);
 }
 
 /// One row of the transcript timeline.
@@ -11238,7 +11817,13 @@ impl DraftQueue {
 
     /// Put a line back at the head after a send the Host refused, so a failed
     /// dispatch never loses the reader's text or the pictures that went with it.
-    fn requeue(&mut self, line: QueuedLine) {
+    ///
+    /// The session rides along because [`DraftQueue::pop`] forgets it when it
+    /// takes the last line: a queue that holds a line but names no session
+    /// could never be flushed again, and the reader's turn would sit in the
+    /// dock until they cleared it by hand.
+    fn requeue(&mut self, session: SessionId, line: QueuedLine) {
+        self.session = Some(session);
         self.lines.insert(0, line);
     }
 }
@@ -14026,6 +14611,8 @@ enum TrailEvent {
         at: DateTime<Utc>,
         status: ExecutionStatus,
         text: String,
+        /// The thinking the turn has streamed so far.
+        reasoning: String,
     },
 }
 
@@ -14035,6 +14622,8 @@ struct RunningTurn<'a> {
     status: ExecutionStatus,
     started_at: DateTime<Utc>,
     text: &'a str,
+    /// The thinking it has streamed so far, drawn above the answer.
+    reasoning: &'a str,
 }
 
 /// The All / Planning / Tool / Reasoning / Error chips and their click cells.
@@ -14089,6 +14678,23 @@ fn trail_events(
     let final_idx = session.messages.iter().rposition(|message| {
         message.role == MessageRole::Assistant && !message.text.trim().is_empty()
     });
+    // When each call ran, by the step the message it belongs to names it by.
+    // A stored message keeps one clock for the whole turn, so it cannot say
+    // when a stretch of thinking happened; the call the thinking asked for
+    // can, and that is what puts a disclosure above the call it reasoned up
+    // to instead of lumping a turn's thinking at the top of it.
+    let mut calls_by_message: std::collections::HashMap<
+        crate::runtime::ids::MessageId,
+        std::collections::HashMap<u64, &ToolCallView>,
+    > = std::collections::HashMap::new();
+    for call in &session.tool_calls {
+        if let Some(message_id) = call.message_id {
+            calls_by_message
+                .entry(message_id)
+                .or_default()
+                .insert(call.step, call);
+        }
+    }
     for (index, message) in session.messages.iter().enumerate() {
         match message.role {
             MessageRole::User if filter == TrajectoryFilter::All => {
@@ -14098,22 +14704,33 @@ fn trail_events(
                 });
             }
             MessageRole::Assistant => {
-                if !message.reasoning.trim().is_empty()
-                    && matches!(filter, TrajectoryFilter::All | TrajectoryFilter::Reasoning)
-                {
-                    events.push(TrailEvent::Reasoning {
-                        at: message.at,
-                        text: message.reasoning.clone(),
-                    });
+                let calls = calls_by_message.get(&message.message_id);
+                if matches!(filter, TrajectoryFilter::All | TrajectoryFilter::Reasoning) {
+                    for (at, text) in reasoning_segments(message, calls) {
+                        events.push(TrailEvent::Reasoning {
+                            at,
+                            text: text.to_string(),
+                        });
+                    }
                 }
-                if filter == TrajectoryFilter::All
-                    && Some(index) != final_idx
-                    && !message.text.trim().is_empty()
-                {
-                    events.push(TrailEvent::Assistant {
-                        at: message.at,
-                        text: message.text.clone(),
-                    });
+                if filter == TrajectoryFilter::All {
+                    // Prose is timeline material like thinking: a turn that
+                    // said something, called a tool and then said more wrote
+                    // two stretches, and the closing one is only the verdict
+                    // when nothing came after it.
+                    for (at, text, closing) in text_segments(message, calls) {
+                        if closing && Some(index) == final_idx {
+                            events.push(TrailEvent::Final {
+                                at,
+                                text: text.to_string(),
+                            });
+                        } else {
+                            events.push(TrailEvent::Assistant {
+                                at,
+                                text: text.to_string(),
+                            });
+                        }
+                    }
                 }
             }
             _ => {}
@@ -14216,14 +14833,8 @@ fn trail_events(
             removed,
         });
     }
-    if filter == TrajectoryFilter::All
-        && let Some(message) = final_idx.and_then(|index| session.messages.get(index))
-    {
-        events.push(TrailEvent::Final {
-            at: message.at,
-            text: message.text.clone(),
-        });
-    }
+    // The closing prose of the newest answer is already on the timeline as the
+    // row's own [TrailEvent::Final], placed where the message wrote it.
     if filter == TrajectoryFilter::Error
         && let Some(execution) = session.executions.last()
         && matches!(
@@ -14252,9 +14863,182 @@ fn trail_events(
             at: running.started_at,
             status: running.status,
             text: running.text.to_string(),
+            reasoning: running.reasoning.to_string(),
         });
     }
     events
+}
+
+/// The prose one message wrote, split where the turn's timeline splits it.
+///
+/// A turn is not one block of thinking followed by one block of prose: it
+/// thinks, says something, calls a tool, reads the result, and says more. The
+/// stored row keeps that order in `parts`, but its `text` is the stretches
+/// concatenated, so drawing the text as one block put the whole turn's prose -
+/// including what was said before the first call - under the last result, with
+/// everything the turn did in between sitting above it.
+///
+/// Each stretch is stamped with the call it preceded and drawn above that
+/// call, which is where it was written. The last one, with no call after it,
+/// is stamped at the row's end and is the [TrailEvent::Final]; `closing` says
+/// which one that is, so a row that ends on a call keeps all of its prose on
+/// the timeline and none of it repeated below.
+///
+/// A row whose timeline does not describe its text - written before the parts
+/// existed, redacted, hand-edited - keeps one stretch: nothing in it says where
+/// a cut belongs, and a guess would slice prose at the wrong byte.
+fn text_segments<'a>(
+    message: &'a MessageView,
+    calls: Option<&std::collections::HashMap<u64, &ToolCallView>>,
+) -> Vec<(DateTime<Utc>, &'a str, bool)> {
+    if message.text.trim().is_empty() {
+        return Vec::new();
+    }
+    let end_at = row_end_at(message.at, calls);
+    let described: usize = message
+        .parts
+        .iter()
+        .map(|part| match *part {
+            MessagePart::Content(bytes) => bytes,
+            MessagePart::Thinking(_) | MessagePart::Tool(_) => 0,
+        })
+        .sum();
+    if message.parts.is_empty() || described != message.text.len() {
+        return vec![(end_at, message.text.as_str(), true)];
+    }
+    let mut segments: Vec<(DateTime<Utc>, &'a str, bool)> = Vec::new();
+    let mut offset = 0usize;
+    // The stretch being collected, and the clock it happened at. Two stretches
+    // with no call between them are one stretch: nothing breaks the prose.
+    let mut pending: Option<(usize, usize, DateTime<Utc>)> = None;
+    for part in &message.parts {
+        match *part {
+            // Thinking and prose are separate streams in `text`/`reasoning`,
+            // so a Thinking part does not move the prose offset.
+            MessagePart::Thinking(_) => {}
+            MessagePart::Content(bytes) => {
+                pending = match pending.take() {
+                    Some((from, len, at)) => Some((from, len.saturating_add(bytes), at)),
+                    None => Some((offset, bytes, end_at)),
+                };
+                offset = offset.saturating_add(bytes);
+            }
+            MessagePart::Tool(step) => {
+                let Some((from, len, _)) = pending.take() else {
+                    continue;
+                };
+                let at = calls
+                    .and_then(|calls| calls.get(&(step as u64).saturating_add(1)))
+                    .map(|call| call.started_at)
+                    .unwrap_or(end_at);
+                if let Some(text) = message.text.get(from..from + len) {
+                    segments.push((at, text, false));
+                }
+            }
+        }
+    }
+    if let Some((from, len, _)) = pending
+        && let Some(text) = message.text.get(from..from + len)
+    {
+        segments.push((end_at, text, true));
+    }
+    segments.retain(|(_, text, _)| !text.trim().is_empty());
+    segments
+}
+
+/// The clock a row's own prose sorts on: after every call the row made.
+///
+/// A stored row carries the instant its turn opened - the prompt, the thinking
+/// and the answer all share it - while the calls the turn made land minutes
+/// later. Sorting the closing prose on the row's clock put the answer at the
+/// top of its own turn, above every call it reported on, and left the timeline
+/// ending on a tool result with the chat's last message nowhere near it. One
+/// millisecond past the last result keeps the prose under the call it closes
+/// instead of tied with it, where the pane's stable sort would read it as
+/// having happened first.
+fn row_end_at(
+    at: DateTime<Utc>,
+    calls: Option<&std::collections::HashMap<u64, &ToolCallView>>,
+) -> DateTime<Utc> {
+    calls
+        .and_then(|calls| {
+            calls
+                .values()
+                .map(|call| call.finished_at.unwrap_or(call.started_at))
+                .max()
+        })
+        .map(|end| end + chrono::Duration::milliseconds(1))
+        .unwrap_or(at)
+        .max(at)
+}
+
+/// The reasoning one message produced, split where the turn's timeline splits
+/// it, each stretch stamped with the clock it happened at.
+///
+/// A turn writes one stretch of thinking per model step, and the window draws
+/// them in that order - each above the call it asked for. The stored message
+/// carries that order in `parts`; the calls carry their own clocks, so a
+/// stretch takes the clock of the call that followed it and sorts directly
+/// above that call. A stretch with no call after it - the closing verdict's
+/// thinking - takes the clock of the last call's end, because it happened
+/// after every call and not when the turn opened.
+///
+/// A message with no usable timeline keeps the older reading: one block at the
+/// row's own clock. That is what a row written before the parts existed holds,
+/// and what a row whose parts no longer describe it falls back to.
+fn reasoning_segments<'a>(
+    message: &'a MessageView,
+    calls: Option<&std::collections::HashMap<u64, &ToolCallView>>,
+) -> Vec<(DateTime<Utc>, &'a str)> {
+    let whole = message.reasoning.trim();
+    if message.parts.is_empty() {
+        return if whole.is_empty() {
+            Vec::new()
+        } else {
+            vec![(message.at, message.reasoning.as_str())]
+        };
+    }
+    // Where the last call of this message landed: the clock a trailing stretch
+    // of thinking sorts on, shared with the row's closing prose.
+    let end_at = row_end_at(message.at, calls);
+    let mut segments = Vec::new();
+    let mut offset = 0usize;
+    let mut pending: Option<(usize, usize)> = None;
+    for part in &message.parts {
+        match *part {
+            MessagePart::Thinking(bytes) => {
+                // Two stretches with no call between them are still two
+                // disclosures: the closing one keeps the row's clock.
+                if let Some((from, len)) = pending.take()
+                    && let Some(text) = message.reasoning.get(from..from + len)
+                {
+                    segments.push((end_at, text));
+                }
+                pending = Some((offset, bytes));
+                offset = offset.saturating_add(bytes);
+            }
+            // The answer's own prose does not move the reasoning offset.
+            MessagePart::Content(_) => {}
+            MessagePart::Tool(step) => {
+                let at = calls
+                    .and_then(|calls| calls.get(&(step as u64).saturating_add(1)))
+                    .map(|call| call.started_at)
+                    .unwrap_or(end_at);
+                if let Some((from, len)) = pending.take()
+                    && let Some(text) = message.reasoning.get(from..from + len)
+                {
+                    segments.push((at, text));
+                }
+            }
+        }
+    }
+    if let Some((from, len)) = pending
+        && let Some(text) = message.reasoning.get(from..from + len)
+    {
+        segments.push((end_at, text));
+    }
+    segments.retain(|(_, text)| !text.trim().is_empty());
+    segments
 }
 
 /// When an event happened, whatever kind it is.
@@ -14290,6 +15074,23 @@ fn trail_time(at: DateTime<Utc>) -> String {
     at.with_timezone(&chrono::Local)
         .format("%H:%M:%S")
         .to_string()
+}
+
+/// The mark that opens every execution: the light arrow the desktop paints on
+/// a tool call.
+const CALL_GLYPH: &str = "▸";
+
+/// The mark a tool result closes on: the arrow while it is still running, the
+/// tick once it landed, the cross when it did not.
+///
+/// The tone is the verdict's own ink wherever it is painted - a card's header,
+/// a step row, a timeline group - so a call reads the same on every surface.
+fn verdict_glyph(status: ToolCallStatus) -> (&'static str, Tone) {
+    match status {
+        ToolCallStatus::Running => (CALL_GLYPH, Tone::Accent),
+        ToolCallStatus::Completed => ("✓", Tone::Ok),
+        ToolCallStatus::Failed => ("✗", Tone::Error),
+    }
 }
 
 fn trail_event_rows(
@@ -14335,24 +15136,7 @@ fn trail_event_rows(
             ));
         }
         TrailEvent::Reasoning { at, text } => {
-            rows.push(pane_header(
-                width,
-                vec![
-                    ("◈".to_string(), Tone::Warn),
-                    ("  Reasoning".to_string(), Tone::Strong),
-                    (format!("  {}", trail_time(*at)), Tone::Muted),
-                ],
-                Vec::new(),
-                skin,
-            ));
-            rows.extend(pane_body(
-                width,
-                text_rows(text, width.saturating_sub(5), Tone::Muted)
-                    .into_iter()
-                    .take(4)
-                    .collect(),
-                skin,
-            ));
+            rows.extend(trail_reasoning_rows(*at, text, width, skin));
         }
         TrailEvent::Plan { at, steps } => {
             rows.push(pane_header(
@@ -14408,7 +15192,7 @@ fn trail_event_rows(
             rows.push(pane_header(
                 width,
                 vec![
-                    ("▶".to_string(), Tone::Accent),
+                    (CALL_GLYPH.to_string(), Tone::Accent),
                     ("  Tool Call".to_string(), Tone::Strong),
                     (format!("  {}", trail_time(*at)), Tone::Muted),
                     (format!("  · {tool}"), Tone::Muted),
@@ -14432,15 +15216,11 @@ fn trail_event_rows(
             output,
             status,
         } => {
-            let icon = match status {
-                ToolCallStatus::Completed => ("✔", Tone::Ok),
-                ToolCallStatus::Failed => ("✗", Tone::Error),
-                ToolCallStatus::Running => ("▶", Tone::Accent),
-            };
+            let (mark, tone) = verdict_glyph(*status);
             rows.push(pane_header(
                 width,
                 vec![
-                    (icon.0.to_string(), icon.1),
+                    (mark.to_string(), tone),
                     ("  Tool Result".to_string(), Tone::Strong),
                     (format!("  {}", trail_time(*at)), Tone::Muted),
                 ],
@@ -14457,7 +15237,13 @@ fn trail_event_rows(
             let lines = output
                 .as_deref()
                 .map(|output| match call_preview_text(output) {
-                    true => vec![vec![("output unavailable".to_string(), Tone::Muted)]],
+                    // The pane draws the timeline's preview, and the record it
+                    // cuts is fetched when the reader opens the group. A
+                    // marker still here means that fetch did not answer, so
+                    // the row shows the head the preview kept and the line
+                    // that names the cut - never "unavailable" for output the
+                    // reader can in fact read.
+                    true => preview_rows(output, width.saturating_sub(5)),
                     false => text_rows(output, width.saturating_sub(5), Tone::Body)
                         .into_iter()
                         .map(|runs| {
@@ -14521,7 +15307,12 @@ fn trail_event_rows(
                 skin,
             ));
         }
-        TrailEvent::Running { at, status, text } => {
+        TrailEvent::Running {
+            at,
+            status,
+            text,
+            reasoning,
+        } => {
             let phase = match status {
                 ExecutionStatus::Queued => "queued",
                 ExecutionStatus::WaitingApproval => "waiting for a decision",
@@ -14538,6 +15329,12 @@ fn trail_event_rows(
                 Vec::new(),
                 skin,
             ));
+            // The thinking a running turn has shown so far, above the answer
+            // it is about to write: that is the order the turn happened in,
+            // and it is the one thing the pane used to lose until the commit.
+            if !reasoning.trim().is_empty() {
+                rows.extend(trail_reasoning_rows(*at, reasoning, width, skin));
+            }
             if !text.trim().is_empty() {
                 rows.extend(pane_markdown_body(
                     width,
@@ -14563,6 +15360,48 @@ fn trail_event_rows(
                 skin,
             ));
         }
+    }
+    rows
+}
+
+/// One stretch of the model's thinking as the pane paints it: a header naming
+/// the block and its clock, its first lines, and a muted row naming what the
+/// pane left out.
+///
+/// The pane has no room to print a whole trace inside a timeline, and a turn
+/// writes one of these per model step now, so the block keeps the head and
+/// says how much it cut instead of silently ending mid-thought.
+fn trail_reasoning_rows(
+    at: DateTime<Utc>,
+    text: &str,
+    width: usize,
+    skin: Skin,
+) -> Vec<(String, Vec<Span<'static>>)> {
+    const CAP: usize = 6;
+    let mut rows = vec![pane_header(
+        width,
+        vec![
+            ("◈".to_string(), Tone::Warn),
+            ("  Reasoning".to_string(), Tone::Strong),
+            (format!("  {}", trail_time(at)), Tone::Muted),
+        ],
+        Vec::new(),
+        skin,
+    )];
+    let lines = text_rows(text, width.saturating_sub(5), Tone::Muted);
+    let total = lines.len();
+    rows.extend(pane_body(
+        width,
+        lines.into_iter().take(CAP).collect(),
+        skin,
+    ));
+    if total > CAP {
+        let rest = total - CAP;
+        rows.extend(pane_body(
+            width,
+            vec![vec![(format!("… {rest} more line(s)"), Tone::Muted)]],
+            skin,
+        ));
     }
     rows
 }
@@ -14609,6 +15448,32 @@ fn trail_same_group(first: &TrailEvent, second: &TrailEvent) -> bool {
 
 fn call_preview_text(output: &str) -> bool {
     output.contains(TOOL_PREVIEW_MARKER)
+}
+
+/// The projection index a trajectory group names.
+///
+/// The pane stamps each group with the call's position in the stored
+/// transcript, while the record query is addressed by its position in the
+/// window this client holds; the projection's `tool_offset` is that
+/// difference. A key outside the window names no call the client can ask for.
+fn trail_group_index(session: &SessionProjection, key: usize) -> Option<usize> {
+    key.checked_sub(session.tool_offset as usize)
+        .filter(|index| *index < session.tool_calls.len())
+}
+
+/// The rows a previewed result can show for itself.
+///
+/// A timeline preview cuts a settled call's output and marks the cut: the
+/// head it kept is real output, while the marker line names how much of the
+/// record it stands for. Both are drawn, the head as body and the marker
+/// muted, so a preview reads as a preview instead of the whole result being
+/// reported unavailable. The record behind it is one fetch away, made when
+/// the reader opens the group.
+fn preview_rows(output: &str, width: usize) -> Vec<Vec<(String, Tone)>> {
+    let marker = output.find(TOOL_PREVIEW_MARKER).unwrap_or(output.len());
+    let mut rows = text_rows(output[..marker].trim_end(), width, Tone::Body);
+    rows.extend(text_rows(output[marker..].trim_start(), width, Tone::Muted));
+    rows
 }
 
 fn trail_command(tool: &str, args: &str, summary: &str) -> String {
@@ -15534,6 +16399,50 @@ fn stream_rows(text: &str, width: usize, keep: usize) -> Vec<String> {
         painted.drain(..painted.len() - keep);
     }
     painted
+}
+
+/// The rows a running turn adds below the document: the thinking it has shown
+/// so far, then the answer it has written.
+///
+/// The trace is bounded to a share of the frame - a long one is the model
+/// talking to itself, while the answer under it is what the reader is waiting
+/// for - and the answer keeps the rest. That is the order the turn happened
+/// in, so a reader watching it sees the model think before it speaks.
+fn live_tail_rows(reasoning: &str, text: &str, width: usize, keep: usize) -> Vec<String> {
+    let mut painted: Vec<String> = Vec::new();
+    if !reasoning.trim().is_empty() {
+        // The header alone still says what the model is thinking about, so a
+        // frame with no room for body rows keeps it and drops the rest.
+        let budget = (keep / 3).min(4);
+        painted.push(live_thinking_header(reasoning, width));
+        if budget > 0 {
+            painted.extend(stream_rows(reasoning, width, budget));
+        }
+    }
+    let room = keep.saturating_sub(painted.len());
+    if room > 0 && !text.is_empty() {
+        painted.extend(stream_rows(text, width, room));
+    }
+    painted
+}
+
+/// The header a running turn's thinking is drawn under.
+///
+/// It is the committed disclosure's wording - the mark, the word, and the
+/// first line of the trace - on a row the live tail can paint as plain text.
+fn live_thinking_header(reasoning: &str, width: usize) -> String {
+    let summary = reasoning
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default()
+        .trim();
+    let prefix_width = 1 + cells(" Thinking") + 3;
+    let summary = truncate(summary, width.saturating_sub(prefix_width));
+    if summary.is_empty() {
+        "▾ Thinking".to_string()
+    } else {
+        format!("▾ Thinking · {summary}")
+    }
 }
 
 /// The last `budget` bytes of `text`, cut on a character boundary.
@@ -17646,6 +18555,25 @@ fn call_is_preview(call: &ToolCallView) -> bool {
             .is_some_and(|output| output.contains(TOOL_PREVIEW_MARKER))
 }
 
+/// Put a call's complete record where its preview was drawn.
+///
+/// The card is anchored by the record's parent message and the layout is
+/// rebuilt from the calls on every refresh, so a full record that arrives
+/// without the preview's anchor moves the card the reader just opened to the
+/// turn the clock puts it under - on a chat whose rows all carry the session's
+/// instant, the newest turn, which reads as the card jumping to the end.
+/// The anchor the reader is looking at wins over one the record did not
+/// carry.
+fn adopt_call(preview: &mut ToolCallView, mut full: ToolCallView) {
+    if full.message_id.is_none() {
+        full.message_id = preview.message_id;
+    }
+    if full.execution_id.is_none() {
+        full.execution_id = preview.execution_id;
+    }
+    *preview = full;
+}
+
 /// Close a run of settled steps with the one row that stands for them.
 fn flush_folded(
     lines: &mut Vec<(String, Option<usize>)>,
@@ -17690,10 +18618,16 @@ fn tone_of_row(text: &str) -> Tone {
     if body.starts_with('✓') {
         return Tone::Ok;
     }
-    if body.starts_with('…') || body.starts_with('⚙') || body.starts_with('?') {
+    if body.starts_with('…') || body.starts_with('?') {
         return Tone::Warn;
     }
-    if body.starts_with('▸') || body.starts_with('±') || body.starts_with('─') {
+    // A call opens on its kind's icon, or on the timeline's arrow for a
+    // folded group; the desktop paints those blue, so the whole step row reads
+    // as one accent row.
+    if body.starts_with(CALL_GLYPH) || CALL_MARKS.contains(&body.chars().next().unwrap_or('\0')) {
+        return Tone::Accent;
+    }
+    if body.starts_with('±') || body.starts_with('─') {
         return Tone::Muted;
     }
     if text.len() - trimmed.len() > 2 {
@@ -17855,23 +18789,60 @@ fn card_span(call: &ToolCallView) -> String {
     }
 }
 
-/// The design's verb for a tool call: what the card leads with.
-fn tool_verb(tool: &str) -> String {
-    let verb = match tool {
+/// The design's kind word for a tool call: what the card leads with, beside
+/// its icon.
+///
+/// The desktop labels a step by what it DID - Bash, Read, Edit - rather than
+/// by the registry name of the tool that did it, so two providers'
+/// differently-named file writers read as one kind. A name this switch does
+/// not know keeps its own identity instead of disappearing behind "Other".
+fn tool_kind(tool: &str) -> String {
+    let kind = match tool {
         "read_file" | "read" | "read_many_files" => "Read",
-        "write_file" | "create_file" | "edit_file" | "update_file" | "delete_file" => "Update",
-        "patch" | "apply_patch" => "Apply changes",
-        "bash" | "shell" | "exec" | "run" | "run_command" => "Run",
-        "grep" | "rg" | "search" | "search_files" => "Search",
+        "write_file" | "create_file" => "Write",
+        "edit_file" | "update_file" | "delete_file" | "patch" | "apply_patch" | "sed" => "Edit",
+        "bash" | "shell" | "exec" | "run" | "run_command" | "terminal" => "Bash",
+        "run_code" => "Code",
+        "grep" | "rg" | "search" | "search_files" | "web_search" | "find" => "Search",
         "glob" | "list_dir" | "list_files" | "ls" => "List",
         "web_fetch" | "fetch" | "http_get" => "Fetch",
-        "web_search" => "Search web",
+        "load_skill" => "Skill",
         "update_plan" => "Plan",
         "ask_user" => "Ask",
         "spawn_subagent" | "subagent" => "Delegate",
-        _ => return tool.replace('_', " "),
+        _ => return tool.to_string(),
     };
-    verb.to_string()
+    kind.to_string()
+}
+
+/// Every mark a call can wear, so a plain step row's ink can recognise one.
+///
+/// Kept beside [`tool_glyph`] because the two are read together: the match
+/// decides which mark a tool gets, this list decides which marks read as a
+/// call when a row arrives as text.
+const CALL_MARKS: [char; 11] = ['⌕', '▤', '✎', '▶', '⌨', '⇣', '✦', '☑', '?', '⇉', '⚙'];
+
+/// The node a tool call wears on the transcript's execution rail.
+///
+/// The glyph names what the call does - search, read, update, run - before the
+/// reader reaches the kind word. A terminal cannot draw the filled icon the
+/// design uses, so this is the icon; the call's verdict sits on the card's
+/// right edge, where the desktop puts its status.
+fn tool_glyph(tool: &str) -> &'static str {
+    match tool {
+        "search" | "grep" | "rg" | "search_files" | "web_search" | "find" => "⌕",
+        "read_file" | "read" | "read_many_files" | "glob" | "list_dir" | "list_files" | "ls" => "▤",
+        "write_file" | "create_file" | "edit_file" | "update_file" | "delete_file" | "patch"
+        | "apply_patch" | "sed" => "✎",
+        "bash" | "shell" | "exec" | "run" | "run_command" | "terminal" => "▶",
+        "run_code" => "⌨",
+        "web_fetch" | "fetch" | "http_get" => "⇣",
+        "load_skill" => "✦",
+        "update_plan" => "☑",
+        "ask_user" => "?",
+        "spawn_subagent" | "subagent" => "⇉",
+        _ => "⚙",
+    }
 }
 
 /// The files a patch call names, with the rows it added and removed.
@@ -17991,47 +18962,56 @@ fn card_line(
     (text, spans)
 }
 
+/// The cells between a card's border and the frame of a block laid inside it.
+const NEST_INSET: usize = 3;
+
+/// The text width a block inside a card `width` cells wide has.
+fn nested_width(width: usize) -> usize {
+    width.saturating_sub(2 + NEST_INSET * 2).saturating_sub(4)
+}
+
+/// A block of text under its own thin frame, laid inside a card.
+///
+/// Every row keeps the card's own borders: an opened record is a recessed
+/// panel of the card it belongs to, not a box that leaves it, so the card
+/// stays one shape from its top edge to its foot.
 fn nested_box(
     width: usize,
     rows: Vec<Vec<(String, Tone)>>,
     skin: Skin,
 ) -> Vec<(String, Vec<Span<'static>>)> {
-    let inset = 3usize;
-    // The nested card sits three cells in from each edge of the outer card,
-    // inside the outer card's own borders.
-    let nested = width.saturating_sub(inset * 2 + 2).max(4);
+    let content = nested_width(width);
+    let nested = content + 4;
+    let air = " ".repeat(NEST_INSET);
     let mut painted = Vec::new();
-    let top_text = format!(
-        "{}╭{}╮{}",
-        " ".repeat(inset),
-        "─".repeat(nested.saturating_sub(2)),
-        " ".repeat(inset)
-    );
+    let frame_top = format!("╭{}╮", "─".repeat(nested.saturating_sub(2)));
+    let top_text = format!("│{air}{frame_top}{air}│");
     painted.push((
-        top_text.clone(),
+        top_text,
         vec![
-            Span::styled(" ".repeat(inset), skin.inset(skin.style(Tone::Body))),
-            Span::styled(
-                format!("╭{}╮", "─".repeat(nested.saturating_sub(2))),
-                skin.inset(skin.style(Tone::Border)),
-            ),
-            Span::styled(" ".repeat(inset), skin.inset(skin.style(Tone::Body))),
+            Span::styled("│", skin.card(skin.style(Tone::Border))),
+            Span::styled(air.clone(), skin.inset(skin.style(Tone::Body))),
+            Span::styled(frame_top, skin.inset(skin.style(Tone::Border))),
+            Span::styled(air.clone(), skin.inset(skin.style(Tone::Body))),
+            Span::styled("│", skin.card(skin.style(Tone::Border))),
         ],
     ));
     for row in rows {
         let mut runs = row;
-        clip_runs(&mut runs, nested.saturating_sub(4));
+        clip_runs(&mut runs, content);
         let used: usize = runs.iter().map(|(text, _)| cells(text)).sum();
-        let pad = nested.saturating_sub(4).saturating_sub(used);
-        let mut text = format!("{}│ ", " ".repeat(inset));
+        let pad = content.saturating_sub(used);
+        let mut text = format!("│{air}│ ");
         for (part, _) in &runs {
             text.push_str(part);
         }
         text.push_str(&" ".repeat(pad));
         text.push_str(" │");
-        text.push_str(&" ".repeat(inset));
+        text.push_str(&air);
+        text.push('│');
         let mut spans: Vec<Span<'static>> = vec![
-            Span::styled(" ".repeat(inset), skin.inset(skin.style(Tone::Body))),
+            Span::styled("│", skin.card(skin.style(Tone::Border))),
+            Span::styled(air.clone(), skin.inset(skin.style(Tone::Body))),
             Span::styled("│ ", skin.inset(skin.style(Tone::Border))),
         ];
         spans.extend(
@@ -18044,26 +19024,22 @@ fn nested_box(
         ));
         spans.push(Span::styled(" │", skin.inset(skin.style(Tone::Border))));
         spans.push(Span::styled(
-            " ".repeat(inset),
+            air.clone(),
             skin.inset(skin.style(Tone::Body)),
         ));
+        spans.push(Span::styled("│", skin.card(skin.style(Tone::Border))));
         painted.push((text, spans));
     }
-    let bottom_text = format!(
-        "{}╰{}╯{}",
-        " ".repeat(inset),
-        "─".repeat(nested.saturating_sub(2)),
-        " ".repeat(inset)
-    );
+    let frame_bottom = format!("╰{}╯", "─".repeat(nested.saturating_sub(2)));
+    let bottom_text = format!("│{air}{frame_bottom}{air}│");
     painted.push((
-        bottom_text.clone(),
+        bottom_text,
         vec![
-            Span::styled(" ".repeat(inset), skin.inset(skin.style(Tone::Body))),
-            Span::styled(
-                format!("╰{}╯", "─".repeat(nested.saturating_sub(2))),
-                skin.inset(skin.style(Tone::Border)),
-            ),
-            Span::styled(" ".repeat(inset), skin.inset(skin.style(Tone::Body))),
+            Span::styled("│", skin.card(skin.style(Tone::Border))),
+            Span::styled(air.clone(), skin.inset(skin.style(Tone::Body))),
+            Span::styled(frame_bottom, skin.inset(skin.style(Tone::Border))),
+            Span::styled(air.clone(), skin.inset(skin.style(Tone::Body))),
+            Span::styled("│", skin.card(skin.style(Tone::Border))),
         ],
     ));
     painted
@@ -18179,26 +19155,27 @@ fn command_brief(command: &str) -> String {
     truncate(brief, 56)
 }
 
-/// One tool call as the design's execution card: its verdict, verb, argument,
-/// clock and, when the reader expands it, its own record in place.
+/// One tool call as the design's execution card: its icon, kind, argument,
+/// verdict, clock and, when the reader expands it, its own record in place.
 fn call_card(
     call: &ToolCallView,
     width: usize,
     skin: Skin,
     expanded: bool,
 ) -> Vec<(String, Vec<Span<'static>>)> {
-    let (glyph, tone) = match call.status {
-        ToolCallStatus::Running => ("▶", Tone::Accent),
-        ToolCallStatus::Completed => ("✔", Tone::Ok),
-        ToolCallStatus::Failed => ("✗", Tone::Error),
-    };
-    let verb = tool_verb(&call.tool);
+    let glyph = tool_glyph(&call.tool);
+    let kind = tool_kind(&call.tool);
+    let (status_mark, status_tone) = verdict_glyph(call.status);
     let patch = patch_files(&call.args);
     let argument = if call.tool == "patch" || call.tool == "apply_patch" {
         match patch.len() {
             0 => String::new(),
-            1 => patch[0].0.clone(),
-            n => format!("{n} files"),
+            1 => format!("{}  +{} -{}", patch[0].0, patch[0].1, patch[0].2),
+            n => {
+                let added: usize = patch.iter().map(|(_, added, _)| added).sum();
+                let removed: usize = patch.iter().map(|(_, _, removed)| removed).sum();
+                format!("{n} files  +{added} -{removed}")
+            }
         }
     } else if matches!(
         call.tool.as_str(),
@@ -18210,18 +19187,36 @@ fn call_card(
     };
     let span = card_span(call);
     let chevron = if expanded { "⌃" } else { "⌄" };
-    let clock = format!("{span}  {chevron}");
-    let (text, spans) = card_line(
-        width,
-        vec![
-            (format!(" {glyph}"), tone),
-            (format!(" {verb}"), Tone::Strong),
-            (format!("  {argument}"), Tone::Muted),
-        ],
-        vec![(clock, Tone::Muted)],
-        skin,
-    );
+    let mut left = vec![
+        (glyph.to_string(), Tone::Muted),
+        (format!("  {kind}"), Tone::Strong),
+    ];
+    if !argument.is_empty() {
+        left.push((format!(" · {argument}"), Tone::Muted));
+    }
+    let right = vec![
+        (status_mark.to_string(), status_tone),
+        (format!("  {span}"), Tone::Muted),
+        (format!("  {chevron}"), Tone::Muted),
+    ];
+    let (text, spans) = card_line(width, left, right, skin);
     let mut rows = vec![card_top(width, skin), (text, spans)];
+    if !expanded
+        && let Some(output) = &call.output
+        && let Some(brief) = result_brief(output)
+    {
+        let tone = if call.status == ToolCallStatus::Failed {
+            Tone::Error
+        } else {
+            Tone::Muted
+        };
+        rows.push(card_line(
+            width,
+            vec![(format!("  ↳ {brief}"), tone)],
+            Vec::new(),
+            skin,
+        ));
+    }
     if expanded {
         // The call's own record, in place: its state and clock, then the
         // input and the output behind the card. The full Inspector stays one
@@ -18234,7 +19229,7 @@ fn call_card(
         rows.push(card_line(
             width,
             vec![
-                (format!("  {}", status_word(call.status)), tone),
+                (format!("  {}", status_word(call.status)), status_tone),
                 (format!("  step {}", call.step), Tone::Muted),
                 (format!("  {started}"), Tone::Muted),
             ],
@@ -18250,7 +19245,7 @@ fn call_card(
             ));
             rows.extend(nested_box(
                 width,
-                block_rows(&call.args, width.saturating_sub(10), 6),
+                block_rows(&call.args, nested_width(width), 6),
                 skin,
             ));
         }
@@ -18265,7 +19260,7 @@ fn call_card(
             ));
             rows.extend(nested_box(
                 width,
-                block_rows(output, width.saturating_sub(10), usize::MAX),
+                block_rows(output, nested_width(width), usize::MAX),
                 skin,
             ));
         } else if call_is_preview(call) {
@@ -18338,35 +19333,79 @@ fn raw_json_field(text: &str, key: &str) -> Option<String> {
 /// payload where there is one, pretty JSON otherwise, and decoded escapes for
 /// plain text.
 fn block_text(text: &str) -> String {
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
-        if let Some(content) = value
-            .get("data")
-            .and_then(|data| data.get("content"))
-            .and_then(|content| content.as_str())
-        {
-            return content.to_string();
+    if let Some(value) = crate::tool_output::payload(text) {
+        match value {
+            serde_json::Value::String(text) => return text,
+            serde_json::Value::Object(object) => {
+                let field = |key: &str| {
+                    object
+                        .get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_string)
+                };
+                for key in ["content", "output", "text", "result", "message"] {
+                    if let Some(field) = field(key) {
+                        return field;
+                    }
+                }
+                if let Some(stdout) = field("stdout") {
+                    return match field("stderr") {
+                        Some(stderr) => format!("{stdout}\n{stderr}"),
+                        None => stdout,
+                    };
+                }
+                if let Some(stderr) = field("stderr") {
+                    return stderr;
+                }
+                if let Ok(pretty) = serde_json::to_string_pretty(&serde_json::Value::Object(object))
+                {
+                    return pretty;
+                }
+            }
+            serde_json::Value::Null => {}
+            other => {
+                return serde_json::to_string_pretty(&other).unwrap_or_else(|_| other.to_string());
+            }
         }
-        if let Some(output) = value.get("output").and_then(|output| output.as_str()) {
-            return output.to_string();
-        }
-        if (value.is_object() || value.is_array())
-            && let Ok(pretty) = serde_json::to_string_pretty(&value)
-        {
-            return pretty;
+        // A null payload is a failed envelope: its error or summary is the
+        // result the reader can act on, not the JSON document's braces.
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+            if let Some(message) = value
+                .pointer("/error/message")
+                .and_then(|value| value.as_str())
+            {
+                return message.to_string();
+            }
+            if let Some(error) = value.get("error").and_then(|error| error.as_str()) {
+                return error.to_string();
+            }
+            if let Some(summary) = value.get("summary").and_then(|summary| summary.as_str()) {
+                return summary.to_string();
+            }
         }
     }
     // Tool records whose content carries raw newlines are not valid JSON; the
     // envelope still names the payload, so take it directly.
-    if let Some(content) = raw_json_field(text, "content") {
-        return content;
-    }
-    if let Some(output) = raw_json_field(text, "output") {
-        return output;
+    for key in ["content", "output", "stdout", "stderr", "text", "message"] {
+        if let Some(value) = raw_json_field(text, key) {
+            return value;
+        }
     }
     text.replace(r#"\r\n"#, "\n")
         .replace(r#"\n"#, "\n")
         .replace(r#"\t"#, "\t")
         .replace(r#"\r"#, "")
+}
+
+/// The one result line a collapsed call can show without unfolding its whole
+/// record: the first non-empty line of the decoded output, clipped to the card.
+fn result_brief(output: &str) -> Option<String> {
+    let text = block_text(output);
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let line = without_controls(line).replace('\t', "    ");
+    Some(truncate(&line, 96))
 }
 
 /// Text as nested-card rows: wrapped to the inset, capped, and marked when
@@ -18443,25 +19482,25 @@ fn changes_card(
 }
 
 fn tool_lines(call: &ToolCallView, width: usize) -> Vec<String> {
-    let (marker, verdict) = match call.status {
-        ToolCallStatus::Running => ("⚙ ", "running"),
-        ToolCallStatus::Completed => ("✓ ", "done"),
-        ToolCallStatus::Failed => ("✗ ", "failed"),
-    };
-    let summary = if call.summary.is_empty() {
+    // The verdict opens the compact row, so its ink can carry the state; the
+    // kind says what the call did in words, the way the desktop's trace labels
+    // a step Bash or Read instead of by the registry name. The clock and the
+    // disclosure sit on the right, where the design puts the duration across
+    // from the action.
+    let (mark, _) = verdict_glyph(call.status);
+    let kind = tool_kind(&call.tool);
+    let summary = if call.summary.trim().is_empty() {
         String::new()
     } else {
-        format!(" {}", call.summary)
+        format!(" · {}", call.summary.trim())
     };
-    // The card's right edge carries the clock and the disclosure, the way the
-    // design puts the duration across from the action.
     let duration = call
         .duration_ms
         .map(|ms| format!("{ms}ms"))
         .unwrap_or_default();
     let chevron = if call.output.is_some() { " ⌄" } else { "" };
     let right = format!("{duration}{chevron}");
-    let left = format!("{marker}{}{summary}", call.tool);
+    let left = format!("{mark}  {kind}{summary}");
     let left_width = width.saturating_sub(cells(&right) + 1);
     let left = truncate(&left, left_width);
     let mut lines = vec![format!(
@@ -18469,14 +19508,14 @@ fn tool_lines(call: &ToolCallView, width: usize) -> Vec<String> {
         " ".repeat(width.saturating_sub(cells(&left) + cells(&right)))
     )];
     if lines[0].trim().is_empty() {
-        lines = vec![verdict.to_string()];
+        lines = vec![status_word(call.status).to_string()];
     }
     // A failed call's output is the reader's next question; a completed one's
     // can be long, so only the failure expands.
     if call.status == ToolCallStatus::Failed
         && let Some(output) = &call.output
     {
-        for line in output.lines().take(3) {
+        for line in block_text(output).lines().take(3) {
             lines.extend(wrap("  ", line.trim_end(), width));
         }
     }
@@ -19722,6 +20761,7 @@ mod tests {
                 usage: None,
                 injections: Vec::new(),
                 images: Vec::new(),
+                parts: Vec::new(),
             });
             if calls_at.contains(&row) {
                 view.tool_calls.push(ToolCallView {
@@ -20965,7 +22005,7 @@ mod tests {
             finished_at: None,
         };
         let running = tool_lines(&call, 60);
-        assert!(running[0].starts_with("⚙ shell ls -la"));
+        assert!(running[0].starts_with("▸  Bash · ls -la"), "{}", running[0]);
         assert!(
             !running[0].contains("ms"),
             "a running call has no clock yet"
@@ -20974,13 +22014,15 @@ mod tests {
         call.status = ToolCallStatus::Completed;
         call.duration_ms = Some(12);
         let done = &tool_lines(&call, 60)[0];
-        assert!(done.starts_with("✓ shell ls -la"));
+        assert!(done.starts_with("✓  Bash · ls -la"), "{done}");
+        assert!(done.contains('✓'));
         assert!(done.trim_end().ends_with("12ms"));
 
         call.status = ToolCallStatus::Failed;
         call.output = Some("exit 1\nno such file\nmore detail".to_string());
         let failed = tool_lines(&call, 60);
-        assert!(failed[0].starts_with("✗ shell ls -la"));
+        assert!(failed[0].starts_with("✗  Bash · ls -la"), "{}", failed[0]);
+        assert!(failed[0].contains('✗'));
         assert_eq!(failed[1], "  exit 1");
         assert_eq!(failed.len(), 4, "three output rows, never the whole log");
     }
@@ -21004,7 +22046,8 @@ mod tests {
             finished_at: Some(at),
         };
         let lines = tool_lines(&call, 60);
-        assert!(lines[0].starts_with("✓ patch src/lib.rs"));
+        assert!(lines[0].starts_with("✓  Edit · src/lib.rs"), "{}", lines[0]);
+        assert!(lines[0].contains('✓'));
         assert!(lines[0].trim_end().ends_with("4ms"));
         assert_eq!(lines[1], "  - let old = 1;");
         assert_eq!(lines[2], "  + let new = 2;");
@@ -21271,7 +22314,7 @@ mod tests {
         // at the head, so nothing typed is lost.
         let head = queue.pop().expect("a waiting line");
         assert_eq!(head.text, "first");
-        queue.requeue(head.clone());
+        queue.requeue(one, head.clone());
         assert_eq!(queue.lines()[0].text, "first");
         assert_eq!(queue.pop().map(|line| line.text), Some("first".to_string()));
         assert_eq!(
@@ -21392,6 +22435,37 @@ mod tests {
             words.pictures,
             vec![picture],
             "the words keep the picture they were queued with"
+        );
+    }
+
+    /// The one line a refused dispatch took has to come back sendable.
+    ///
+    /// `pop` forgets the session when it empties the queue, so a requeue that
+    /// did not name it again would leave a line the dock draws and no flush
+    /// will ever send: the reader's turn would sit there until they cleared
+    /// the queue by hand.
+    #[test]
+    fn a_refused_dispatch_keeps_the_last_line_sendable() {
+        let session = SessionId::new();
+        let mut queue = DraftQueue::default();
+        assert!(queue.push(session, "the only line", &[]));
+        let taken = queue.pop().expect("the waiting line");
+        assert_eq!(
+            queue.session(),
+            None,
+            "an emptied queue forgets its session"
+        );
+        queue.requeue(session, taken);
+        assert_eq!(queue.len(), 1, "the refused line is back");
+        assert_eq!(
+            queue.session(),
+            Some(session),
+            "and the queue still names the session it waits for"
+        );
+        assert_eq!(
+            queue.pop().map(|line| line.text),
+            Some("the only line".to_string()),
+            "so the next flush can take it again"
         );
     }
 
@@ -23202,6 +24276,7 @@ mod tests {
             usage,
             injections: Vec::new(),
             images: Vec::new(),
+            parts: Vec::new(),
         }
     }
 
@@ -25430,6 +26505,7 @@ mod tests {
             usage: None,
             injections: Vec::new(),
             images: Vec::new(),
+            parts: Vec::new(),
         }
     }
 
@@ -25720,8 +26796,14 @@ mod tests {
             &std::collections::HashSet::new(),
         );
         let text = rows_text(&rows);
-        assert!(text.contains("Tool Call"), "{text}");
-        assert!(text.contains("Tool Result"), "{text}");
+        assert!(
+            text.contains("▸  Tool Call"),
+            "the call opens on the arrow: {text}"
+        );
+        assert!(
+            text.contains("✓  Tool Result"),
+            "the result closes on its verdict: {text}"
+        );
         assert!(!text.contains("Finished dev"), "{text}");
         assert!(hits.values().all(|key| *key == 7));
         let opened = std::collections::HashSet::from([7]);
@@ -25836,6 +26918,306 @@ mod tests {
         assert!(trail_events(&session, TrajectoryFilter::Reasoning, &[], None).is_empty());
     }
 
+    /// A running turn's thinking is drawn above the answer it precedes.
+    ///
+    /// The Host reports both streams as activity, and the chat used to draw
+    /// only the answer: a reader watching a thinking model saw a still screen
+    /// until the first token of the reply. The trace now sits above the
+    /// answer, bounded so a long one cannot push the reply off the frame.
+    #[test]
+    fn a_running_turn_draws_its_thinking_above_the_answer() {
+        let rows = live_tail_rows(
+            "weighing the two readings\nthe second one holds",
+            "the answer",
+            60,
+            12,
+        );
+        let painted = rows.join("\n");
+        assert!(
+            rows[0].starts_with("▾ Thinking"),
+            "the trace opens under its disclosure: {painted}"
+        );
+        assert!(
+            painted.find("weighing the two readings") < painted.find("the answer"),
+            "the thinking reads before the answer: {painted}"
+        );
+        assert!(rows.len() <= 12, "the tail stays inside the frame: {painted}");
+
+        // A trace with no answer yet still shows itself, and an empty one
+        // paints nothing at all.
+        let thinking_only = live_tail_rows("thinking", "", 60, 12);
+        assert!(thinking_only.join("\n").contains("thinking"));
+        assert!(live_tail_rows("", "", 60, 12).is_empty());
+        assert_eq!(
+            live_tail_rows("", "the answer", 60, 12).join("\n"),
+            "  the answer",
+            "an answer with no thinking is the row it always was"
+        );
+    }
+
+    /// Every stretch of thinking keeps the place it happened in.
+    ///
+    /// A stored turn keeps one clock, so the pane used to draw a whole turn's
+    /// reasoning as one block at the turn's start and cut it short - while the
+    /// window drew one disclosure per model step. The message's timeline and
+    /// the clock of the call each stretch asked for put them back in order.
+    #[test]
+    fn the_trajectory_places_each_stretch_of_thinking_before_its_call() {
+        let start = Utc::now();
+        let turn = ExecutionId::new();
+        let mut first = call("read_file", ToolCallStatus::Completed, "{}", Some("one"));
+        first.execution_id = Some(turn);
+        first.step = 1;
+        first.started_at = start + chrono::Duration::seconds(2);
+        first.finished_at = Some(start + chrono::Duration::seconds(3));
+        let mut second = call("bash", ToolCallStatus::Completed, "{}", Some("two"));
+        second.execution_id = Some(turn);
+        second.step = 2;
+        second.started_at = start + chrono::Duration::seconds(5);
+        second.finished_at = Some(start + chrono::Duration::seconds(6));
+        let reasoning = "first thought\nsecond thought\nlast thought";
+        let mut answer = timed_message(MessageRole::Assistant, "the answer", start, Some(turn));
+        answer.reasoning = reasoning.to_string();
+        answer.parts = vec![
+            MessagePart::Thinking("first thought\n".len()),
+            MessagePart::Tool(0),
+            MessagePart::Thinking("second thought\n".len()),
+            MessagePart::Tool(1),
+            MessagePart::Thinking("last thought".len()),
+            MessagePart::Content("the answer".len()),
+        ];
+        first.message_id = Some(answer.message_id);
+        second.message_id = Some(answer.message_id);
+        let mut session = projection(vec![first, second]);
+        session.messages = vec![answer];
+
+        let events = trail_events(&session, TrajectoryFilter::All, &[], None);
+        let order: Vec<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                TrailEvent::Reasoning { text, .. } => Some(format!("think {}", text.trim())),
+                TrailEvent::ToolCall { tool, .. } => Some(format!("call {tool}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                "think first thought",
+                "call read_file",
+                "think second thought",
+                "call bash",
+                "think last thought",
+            ],
+            "each stretch sits above the call it reasoned up to, and the \
+             closing one after them all"
+        );
+
+        // The Reasoning filter keeps the same three blocks and nothing else.
+        let reasoning_only = trail_events(&session, TrajectoryFilter::Reasoning, &[], None);
+        assert_eq!(reasoning_only.len(), 3, "one block per stretch");
+    }
+
+    /// A stored turn's prose keeps the place it was written, not all of it at
+    /// the end.
+    ///
+    /// A row's `text` is every stretch it wrote concatenated, so drawing it as
+    /// one block put what the turn said *before* its first call under the last
+    /// result - the pane read "… and re-validating the checker against a
+    /// known-unstable sort first. Done. Here's the full picture" as one
+    /// paragraph, with the six calls made in between nowhere near it. Each
+    /// stretch now sits above the call it preceded, and only the closing
+    /// stretch is the verdict.
+    #[test]
+    fn the_trajectory_places_each_stretch_of_prose_before_its_call() {
+        let start = Utc::now();
+        let turn = ExecutionId::new();
+        let opening = "Continuing — the harness compared tuples. ";
+        let closing = "Done. Here is the report.";
+        let mut first = call("read_file", ToolCallStatus::Completed, "{}", Some("one"));
+        first.execution_id = Some(turn);
+        first.step = 1;
+        first.started_at = start + chrono::Duration::seconds(30);
+        first.finished_at = Some(start + chrono::Duration::seconds(31));
+        let mut second = call("bash", ToolCallStatus::Completed, "{}", Some("two"));
+        second.execution_id = Some(turn);
+        second.step = 2;
+        second.started_at = start + chrono::Duration::seconds(40);
+        second.finished_at = Some(start + chrono::Duration::seconds(41));
+        let mut answer = timed_message(
+            MessageRole::Assistant,
+            &format!("{opening}{closing}"),
+            start,
+            Some(turn),
+        );
+        answer.parts = vec![
+            MessagePart::Content(opening.len()),
+            MessagePart::Tool(0),
+            MessagePart::Tool(1),
+            MessagePart::Content(closing.len()),
+        ];
+        first.message_id = Some(answer.message_id);
+        second.message_id = Some(answer.message_id);
+        let mut session = projection(vec![first, second]);
+        session.messages = vec![
+            timed_message(MessageRole::User, "conti", start, None),
+            answer,
+        ];
+
+        let events = trail_events(&session, TrajectoryFilter::All, &[], None);
+        let order: Vec<String> = events
+            .iter()
+            .map(|event| match event {
+                TrailEvent::User { .. } => "user".to_string(),
+                TrailEvent::Assistant { text, .. } => format!("say {}", text.trim()),
+                TrailEvent::ToolCall { tool, .. } => format!("call {tool}"),
+                TrailEvent::ToolResult { .. } => "result".to_string(),
+                TrailEvent::Final { text, .. } => format!("final {}", text.trim()),
+                _ => "other".to_string(),
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                "user",
+                "say Continuing — the harness compared tuples.",
+                "call read_file",
+                "result",
+                "call bash",
+                "result",
+                "final Done. Here is the report.",
+            ],
+            "the prose opens where it was written and only the closing \
+             stretch is the verdict"
+        );
+        let painted = rows_text(
+            &trail_body_rows(
+                &events,
+                80,
+                Skin::plain(),
+                &std::collections::HashSet::new(),
+            )
+            .0,
+        );
+        assert_eq!(
+            painted.matches("the harness compared tuples").count(),
+            1,
+            "the opening is drawn once, in its place: {painted}"
+        );
+    }
+
+    /// A row whose timeline does not describe its text keeps it whole.
+    ///
+    /// A row written before `parts` existed, a redacted one, a hand-edited one:
+    /// no part says where a cut belongs, and the byte counts either disagree
+    /// with the text or are missing. Cutting there would draw fragments of the
+    /// answer, so the row stays one closing stretch.
+    #[test]
+    fn a_row_with_no_usable_timeline_keeps_its_prose_whole() {
+        let start = Utc::now();
+        let mut answer = timed_message(MessageRole::Assistant, "the whole answer", start, None);
+        answer.parts = vec![MessagePart::Content(4)];
+        let mut session = projection(Vec::new());
+        session.messages = vec![answer];
+        let events = trail_events(&session, TrajectoryFilter::All, &[], None);
+        assert_eq!(events.len(), 1, "one stretch, not a fragment");
+        assert!(matches!(
+            &events[0],
+            TrailEvent::Final { text, .. } if text == "the whole answer"
+        ));
+    }
+
+    /// A turn that ends on a call has no closing stretch to draw twice.
+    ///
+    /// The last thing it wrote came before the call, so that stretch is already
+    /// on the timeline above it; a verdict row would repeat the same words at
+    /// the bottom and read as an answer the turn never gave at the end.
+    #[test]
+    fn a_turn_that_ends_on_a_call_adds_no_verdict() {
+        let start = Utc::now();
+        let saying = "reading the failure first";
+        let mut probe = call("bash", ToolCallStatus::Completed, "{}", Some("output"));
+        probe.step = 1;
+        probe.started_at = start + chrono::Duration::seconds(5);
+        probe.finished_at = Some(start + chrono::Duration::seconds(6));
+        let mut answer = timed_message(MessageRole::Assistant, saying, start, None);
+        answer.parts = vec![MessagePart::Content(saying.len()), MessagePart::Tool(0)];
+        probe.message_id = Some(answer.message_id);
+        let mut session = projection(vec![probe]);
+        session.messages = vec![answer];
+        let events = trail_events(&session, TrajectoryFilter::All, &[], None);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, TrailEvent::Assistant { .. })),
+            "the prose stays above the call it introduced"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, TrailEvent::Final { .. })),
+            "nothing was said after the call, so nothing closes the turn"
+        );
+    }
+
+    /// A stored turn's answer closes the timeline instead of opening it.
+    ///
+    /// A stored row keeps the clock its turn opened on - prompt, thinking and
+    /// answer share it - so the closing answer sorted above every call the
+    /// turn made. The pane then opened a turn with the answer and ended on a
+    /// tool result, which reads exactly like the chat's last message missing
+    /// from the trajectory. The answer now takes the clock of the last result
+    /// behind it.
+    #[test]
+    fn a_stored_turns_answer_closes_the_timeline() {
+        let start = Utc::now();
+        let ask = timed_message(MessageRole::User, "conti", start, None);
+        let answer = timed_message(MessageRole::Assistant, "here is the fix", start, None);
+        let mut first = call("read_file", ToolCallStatus::Completed, "{}", Some("one"));
+        first.step = 1;
+        first.started_at = start + chrono::Duration::seconds(30);
+        first.finished_at = Some(start + chrono::Duration::seconds(31));
+        first.message_id = Some(answer.message_id);
+        let mut second = call("bash", ToolCallStatus::Completed, "{}", Some("two"));
+        second.step = 2;
+        second.started_at = start + chrono::Duration::seconds(40);
+        second.finished_at = Some(start + chrono::Duration::seconds(41));
+        second.message_id = Some(answer.message_id);
+        let mut session = projection(vec![first, second]);
+        session.messages = vec![ask, answer];
+
+        let events = trail_events(&session, TrajectoryFilter::All, &[], None);
+        let order: Vec<&str> = events
+            .iter()
+            .map(|event| match event {
+                TrailEvent::User { .. } => "user",
+                TrailEvent::ToolCall { .. } => "call",
+                TrailEvent::ToolResult { .. } => "result",
+                TrailEvent::Final { .. } => "answer",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec!["user", "call", "result", "call", "result", "answer"],
+            "the answer the reader last read closes the timeline"
+        );
+
+        // The painted body ends on the answer's own words, so the pane's last
+        // rows are the message the chat's last bubble holds.
+        let (rows, _) = trail_body_rows(
+            &events,
+            80,
+            Skin::plain(),
+            &std::collections::HashSet::new(),
+        );
+        let painted = rows_text(&rows);
+        assert!(
+            painted.trim_end().ends_with("here is the fix"),
+            "the body ends on the answer: {painted}"
+        );
+    }
+
     /// The trajectory paints the turn that is still running.
     ///
     /// A running turn is not in the projection: its prompt is, its calls are,
@@ -25861,18 +27243,99 @@ mod tests {
             status: ExecutionStatus::Running,
             started_at: start,
             text: "half an answer",
+            reasoning: "still thinking",
         };
         let events = trail_events(&session, TrajectoryFilter::All, &[], Some(running));
-        let Some(TrailEvent::Running { text, status, .. }) = events.last() else {
+        let Some(TrailEvent::Running {
+            text,
+            status,
+            reasoning,
+            ..
+        }) = events.last()
+        else {
             panic!("the running turn closes the body");
         };
         assert_eq!(*status, ExecutionStatus::Running);
         assert_eq!(text, "half an answer");
+        assert_eq!(reasoning, "still thinking");
         let rows = trail_event_rows(events.last().expect("an event"), 60, Skin::plain(), false);
         let painted: Vec<&str> = rows.iter().map(|(text, _)| text.as_str()).collect();
         let painted = painted.join("\n");
         assert!(painted.contains("Running"), "{painted}");
-        assert!(painted.contains("half an answer"), "{painted}");
+        assert!(
+            painted.contains("Reasoning") && painted.contains("still thinking"),
+            "the thinking the turn streamed is drawn above its answer: {painted}"
+        );
+        assert!(
+            painted.find("still thinking") < painted.find("half an answer"),
+            "the trace reads before the answer it precedes: {painted}"
+        );
+    }
+
+    /// An expanded result paints the output the preview holds.
+    ///
+    /// The pane drew "output unavailable" for every text carrying the cut
+    /// marker - and a settled call's output is omitted behind exactly that
+    /// marker - so the one row the reader opened was the row the pane refused
+    /// to show, while the head a preview kept was in the payload all along.
+    #[test]
+    fn an_expanded_result_paints_the_output_the_preview_holds() {
+        let head = "src/app.rs:12: fn trail_event_rows";
+        let cut = format!("{head}\n{TOOL_PREVIEW_MARKER} 40 of 485 chars]");
+        let event = TrailEvent::ToolResult {
+            key: 3,
+            at: Utc::now(),
+            output: Some(cut),
+            status: ToolCallStatus::Completed,
+        };
+        let painted = rows_text(&trail_event_rows(&event, 72, Skin::plain(), true));
+        assert!(painted.contains(head), "{painted}");
+        assert!(painted.contains("40 of 485 chars]"), "{painted}");
+        assert!(!painted.contains("unavailable"), "{painted}");
+
+        // A completed call's output is omitted whole, and the marker line is
+        // still more than the pane used to say about it.
+        let omitted = format!("\n{TOOL_PREVIEW_MARKER} 0 of 8_123 chars]");
+        let event = TrailEvent::ToolResult {
+            key: 4,
+            at: Utc::now(),
+            output: Some(omitted),
+            status: ToolCallStatus::Completed,
+        };
+        let painted = rows_text(&trail_event_rows(&event, 72, Skin::plain(), true));
+        assert!(painted.contains("0 of 8_123 chars]"), "{painted}");
+        assert!(!painted.contains("unavailable"), "{painted}");
+    }
+
+    /// A group's key names a call the client can fetch.
+    ///
+    /// The pane addresses a group by its position in the stored transcript,
+    /// and the record query by its position in the window this client holds;
+    /// a key outside the window must name no call rather than a wrong one.
+    #[test]
+    fn a_trajectory_group_names_the_call_the_window_holds() {
+        let mut session = projection(vec![
+            call("bash", ToolCallStatus::Completed, "{}", None),
+            call("bash", ToolCallStatus::Completed, "{}", None),
+            call("bash", ToolCallStatus::Completed, "{}", None),
+        ]);
+        session.tool_offset = 2;
+        assert_eq!(
+            trail_group_index(&session, 2),
+            Some(0),
+            "the window's first call"
+        );
+        assert_eq!(
+            trail_group_index(&session, 4),
+            Some(2),
+            "the window's last call"
+        );
+        assert_eq!(trail_group_index(&session, 1), None, "above the window");
+        assert_eq!(
+            trail_group_index(&session, 5),
+            None,
+            "past the window's calls"
+        );
     }
 
     #[test]
@@ -26628,11 +28091,68 @@ mod tests {
         let card = call_card(&call, 90, Skin::plain(), false);
         let text = rows_text(&card);
         assert!(text.contains("Read"), "{text}");
-        assert!(text.contains("docs/rfcs/tui-design.md"), "{text}");
+        assert!(
+            text.contains("▤  Read · docs/rfcs/tui-design.md"),
+            "the icon, kind and argument share one row: {text}"
+        );
+        assert!(text.contains('✓'), "the verdict is on the right: {text}");
         assert!(text.contains("s  ⌄"), "{text}");
         for (row, _) in &card {
             assert!(cells(row) <= 90, "card row over 90 cells: {row:?}");
         }
+    }
+
+    #[test]
+    fn a_failed_call_previews_its_result_without_unfolding() {
+        let args = serde_json::json!({"command": "cargo test"}).to_string();
+        let output = serde_json::json!({
+            "status": "error",
+            "summary": "shell failed",
+            "data": null,
+            "error": {"code": "invalid_input", "message": "bad script"}
+        })
+        .to_string();
+        let mut call = call("shell", ToolCallStatus::Failed, &args, Some(&output));
+        call.summary = "cargo test".to_string();
+        let card = call_card(&call, 90, Skin::plain(), false);
+        let text = rows_text(&card);
+        assert!(text.contains("Bash"), "{text}");
+        assert!(text.contains("↳ bad script"), "{text}");
+        assert!(
+            !text.contains("\"status\""),
+            "the envelope is not the result: {text}"
+        );
+        for (row, _) in &card {
+            assert!(cells(row) <= 90, "card row over 90 cells: {row:?}");
+        }
+    }
+
+    #[test]
+    fn an_expanded_shell_result_reads_its_streams_not_the_envelope() {
+        let args = serde_json::json!({"command": "echo hi"}).to_string();
+        let output = serde_json::json!({
+            "stdout": "hi",
+            "stderr": "warning",
+            "exit_code": 0
+        })
+        .to_string();
+        let mut call = call("shell", ToolCallStatus::Completed, &args, Some(&output));
+        call.summary = "echo hi".to_string();
+        let text = rows_text(&call_card(&call, 90, Skin::plain(), true));
+        assert!(text.contains("hi"), "{text}");
+        assert!(text.contains("warning"), "{text}");
+        assert!(
+            !text.contains("stdout"),
+            "the envelope is not the result: {text}"
+        );
+    }
+
+    #[test]
+    fn a_tool_kind_names_what_the_call_did() {
+        assert_eq!(tool_kind("read_file"), "Read");
+        assert_eq!(tool_kind("shell"), "Bash");
+        assert_eq!(tool_kind("edit_file"), "Edit");
+        assert_eq!(tool_kind("mcp__notes__search"), "mcp__notes__search");
     }
 
     #[test]
@@ -26671,9 +28191,56 @@ second line",
         assert!(text.contains("first line"), "{text}");
         assert!(text.contains("second line"), "{text}");
         assert!(!text.contains("/detail"), "{text}");
-        for (row, _) in &card {
-            assert!(cells(row) <= 90, "card row over 90 cells: {row:?}");
+        let drawn: Vec<&str> = card
+            .iter()
+            .map(|(row, _)| row.as_str())
+            .filter(|row| !row.is_empty())
+            .collect();
+        // The opened record is a recessed panel of the card, never a box that
+        // leaves it: every row keeps the card's width and its side borders.
+        let foot = drawn.len() - 1;
+        for (index, row) in drawn.iter().enumerate() {
+            assert_eq!(
+                cells(row),
+                90,
+                "a row of the opened record left the card's width: {row:?}"
+            );
+            let (opens, closes) = match index {
+                0 => ('╭', '╮'),
+                last if last == foot => ('╰', '╯'),
+                _ => ('│', '│'),
+            };
+            assert!(
+                row.starts_with(opens) && row.ends_with(closes),
+                "the record paints outside the card it belongs to: {row:?}"
+            );
         }
+    }
+
+    #[test]
+    fn an_expanded_card_wraps_a_long_argument_instead_of_cutting_it() {
+        let command = "git diff -- crates/bsh/src/ui/shell_tests.rs | head -45; \
+                       echo ====; git diff -- crates/bsh/src/ui/right_panel.rs | head -35";
+        let args = serde_json::json!({ "command": command }).to_string();
+        let mut call = call("shell", ToolCallStatus::Completed, &args, None);
+        call.summary = command.to_string();
+        let card = call_card(&call, 90, Skin::plain(), true);
+        let text = rows_text(&card);
+        // The block wraps to the width it is drawn at: its frame, its padding
+        // and the card's borders are taken out of the row before the text is
+        // wrapped, so no character of a long argument is lost between a wrap
+        // and the clip that follows it.
+        let drawn: String = card
+            .iter()
+            .skip_while(|(row, _)| !row.contains(" input"))
+            .flat_map(|(row, _)| row.chars())
+            .filter(|character| !character.is_whitespace() && !"│╭╮╰╯─".contains(*character))
+            .collect();
+        let argument: String = command.split_whitespace().collect();
+        assert!(
+            drawn.contains(&argument),
+            "the whole argument is drawn, not clipped: {text}"
+        );
     }
 
     #[test]
@@ -26816,6 +28383,7 @@ fn the_transcript_draws_injected_context_above_the_prompt() {
             source: "runtime-context".to_string(),
         }],
         images: Vec::new(),
+        parts: Vec::new(),
     });
     app.session = Some(view);
 
@@ -26958,6 +28526,309 @@ fn a_running_turn_paints_the_text_it_streams() {
         again.contains("half an answer"),
         "a cached frame keeps the live answer:\n{again}"
     );
+
+    drop(app);
+    host.stop();
+}
+
+/// A chat the terminal REOPENS draws the Thinking the window shows.
+///
+/// The window paints Thinking from the row it reads off the store. The
+/// terminal's cold open asks the Host for the chat it is already projecting,
+/// and the commit carried only the answer's text: the same chat showed a long
+/// reasoning in the window and none of it in the terminal. This runs the turn
+/// once, closes that terminal, and opens the chat in a fresh one - collapsed
+/// and then opened.
+#[test]
+fn a_chat_the_terminal_reopens_draws_the_thinking_the_window_shows() {
+    use crate::runtime::config::RuntimeConfig;
+    use crate::runtime::embed::Authority;
+    use crate::runtime::executor::{TurnContext, TurnError, TurnExecutor, TurnOutput};
+
+    /// Thinks, then answers: the reasoning is what the window shows and what
+    /// the terminal has to fold.
+    struct Thinks;
+
+    #[async_trait::async_trait]
+    impl TurnExecutor for Thinks {
+        async fn execute(&self, _context: TurnContext) -> Result<TurnOutput, TurnError> {
+            Ok(TurnOutput {
+                text: "the answer".to_string(),
+                reasoning: "first thought\nsecond thought".to_string(),
+                ..TurnOutput::default()
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("a workspace");
+    let data_dir = dir.path().join("runtime");
+    let mut config = RuntimeConfig::with_data_dir(&data_dir);
+    config.workspace_root = workspace.clone();
+    config.shutdown_grace = std::time::Duration::ZERO;
+    let Authority::Started(host) =
+        Authority::open_with_executor(config, std::sync::Arc::new(Thinks), "thinks".to_string())
+            .expect("a Host for the scratch dir")
+    else {
+        panic!("a fresh data directory must start a Host");
+    };
+
+    // A terminal runs the turn, then closes: the chat and its reasoning are
+    // the Host's from here on.
+    let mut writer =
+        App::connect(&data_dir, None, Some(workspace.clone())).expect("the first terminal attaches");
+    writer.input = "explain".to_string();
+    writer.cursor = writer.input.len();
+    writer.submit();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut session_id = None;
+    while std::time::Instant::now() < deadline {
+        writer.pump().expect("the client pumps");
+        session_id = writer.session.as_ref().map(|session| session.session_id);
+        let answered = writer.session.as_ref().is_some_and(|session| {
+            session
+                .messages
+                .last()
+                .is_some_and(|message| message.text == "the answer")
+        });
+        if answered {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let session_id = session_id.expect("the turn opened a chat");
+    // The window's turn runs on the same Host and reads the chat's full
+    // projection, so the Host holds it from then on: that is the page the
+    // terminal's cold open asks for.
+    let _ = writer.client.session(session_id);
+    drop(writer);
+
+    // The same chat, reopened cold: the terminal asks for the page the Host
+    // folds, which is what a fresh attach paints.
+    let mut app = App::connect(&data_dir, Some(session_id), Some(workspace))
+        .expect("the second terminal attaches");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut drew = String::new();
+    let mut first = None;
+    while std::time::Instant::now() < deadline {
+        app.pump().expect("the client pumps");
+        let (rows, _) = app.transcript(80, 24);
+        drew = rows.join("\n");
+        if first.is_none() && app.session.is_some() {
+            first = Some((
+                app.session
+                    .as_ref()
+                    .and_then(|s| s.messages.last())
+                    .map(|m| m.reasoning.clone()),
+                drew.contains("Thinking"),
+            ));
+        }
+        if drew.contains("the answer") && drew.contains("Thinking") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let first = first.expect("the chat loaded");
+    assert_eq!(
+        first.0.as_deref(),
+        Some("first thought\nsecond thought"),
+        "the first page already carries the stored reasoning: {first:?}"
+    );
+    assert!(
+        first.1,
+        "and draws it without waiting for a second poll: {first:?}"
+    );
+    assert!(
+        drew.contains("the answer"),
+        "the answer is on the transcript:\n{drew}"
+    );
+    assert!(
+        drew.contains("Thinking · first thought"),
+        "the answer's reasoning is the terminal's disclosure:\n{drew}"
+    );
+
+    // The reader opens the header and the body paints under it, in place:
+    // this is the state a click on the row leaves behind.
+    let key = app.session.as_ref().map_or(0, |session| {
+        session.loaded_from as usize + session.messages.len().saturating_sub(1)
+    });
+    app.expanded_think.borrow_mut().insert((key, 0));
+    *app.transcript_key.borrow_mut() = None;
+    let (lines, _) = app.render(80, 24);
+    let rows: Vec<String> = lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
+    let header = rows
+        .iter()
+        .position(|row| row.contains("▾ Thinking"))
+        .unwrap_or_else(|| panic!("the disclosure keeps its header:\n{}", rows.join("\n")));
+    let body = &rows[header + 1..(header + 3).min(rows.len())];
+    assert!(
+        body.iter().any(|row| row.contains("first thought")) && body
+            .iter()
+            .any(|row| row.contains("second thought")),
+        "the opened body paints under its header:\n{}",
+        rows.join("\n")
+    );
+    let answer = rows
+        .iter()
+        .position(|row| row.contains("the answer"))
+        .expect("the answer row");
+    assert!(
+        answer > header + 2,
+        "the opened body sits above the answer it explains:\n{}",
+        rows.join("\n")
+    );
+
+    drop(app);
+    host.stop();
+}
+
+/// Opening a trajectory group loads the record behind its preview.
+///
+/// The pane is built from the session's timeline, which omits a settled
+/// call's output and leaves the cut marker in its place; the text itself is
+/// one query away. The group used to print "output unavailable" for exactly
+/// that marker. A click on the group is the reader asking for the record, so
+/// it is fetched then - and the row a call above the stored page gets is the
+/// output the tool returned, not the marker that stood in for it.
+#[test]
+fn opening_a_trajectory_group_loads_the_record_behind_the_preview() {
+    use crate::runtime::config::RuntimeConfig;
+    use crate::runtime::embed::Authority;
+    use crate::runtime::executor::{
+        TurnContext, TurnError, TurnExecutor, TurnOutput, TurnProgress,
+    };
+
+    /// Makes one call and answers, so the committed session carries a record.
+    struct Calls;
+
+    #[async_trait::async_trait]
+    impl TurnExecutor for Calls {
+        async fn execute(&self, context: TurnContext) -> Result<TurnOutput, TurnError> {
+            context.progress.emit(TurnProgress::ToolCallStarted {
+                step: 1,
+                tool: "grep".to_string(),
+                summary: "grep trail".to_string(),
+                args: "{\"pattern\":\"trail\"}".to_string(),
+            });
+            context.progress.emit(TurnProgress::ToolCallFinished {
+                step: 1,
+                tool: "grep".to_string(),
+                ok: true,
+                output: "src/app.rs:1: a trail row".to_string(),
+                duration_ms: 3,
+            });
+            Ok(TurnOutput {
+                text: "found the trail".to_string(),
+                ..TurnOutput::default()
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("a workspace");
+    let data_dir = dir.path().join("runtime");
+    let mut config = RuntimeConfig::with_data_dir(&data_dir);
+    config.workspace_root = workspace.clone();
+    config.shutdown_grace = std::time::Duration::ZERO;
+    let Authority::Started(host) =
+        Authority::open_with_executor(config, std::sync::Arc::new(Calls), "calls".to_string())
+            .expect("a Host for the scratch dir")
+    else {
+        panic!("a fresh data directory must start a Host");
+    };
+
+    let mut app =
+        App::connect(&data_dir, None, Some(workspace.clone())).expect("the terminal attaches");
+    app.input = "find the trail".to_string();
+    app.cursor = app.input.len();
+    app.submit();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        app.pump().expect("the client pumps");
+        let landed = app.session.as_ref().is_some_and(|session| {
+            session
+                .tool_calls
+                .iter()
+                .any(|call| call.tool == "grep" && call.status == ToolCallStatus::Completed)
+        });
+        if landed || std::time::Instant::now() > deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let session = app.session.as_ref().expect("the turn's session is open");
+    let index = session
+        .tool_calls
+        .iter()
+        .position(|call| call.tool == "grep")
+        .expect("the turn's call is in the projection");
+    let preview = session.tool_calls[index]
+        .output
+        .clone()
+        .expect("the call returned an output");
+    let anchor = session.tool_calls[index].message_id;
+    assert!(
+        preview.contains(TOOL_PREVIEW_MARKER),
+        "the timeline omits a settled call's output: {preview:?}"
+    );
+
+    // Open the trajectory and click the group's rows, the way a reader does.
+    app.trajectory_command();
+    let _ = app.render(90, 30);
+    let key = app.session.as_ref().expect("a session").tool_offset as usize + index;
+    let row = (0..30)
+        .find(|row| app.trajectory_tool_hit(*row) == Some(key))
+        .expect("the group's rows are drawn");
+    app.click(row, 40);
+
+    let record = app.session.as_ref().expect("a session").tool_calls[index]
+        .output
+        .clone()
+        .expect("the record answers with its output");
+    assert!(
+        !record.contains(TOOL_PREVIEW_MARKER),
+        "the click fetched the record whole: {record:?}"
+    );
+    assert!(record.contains("a trail row"), "{record:?}");
+    assert_eq!(
+        app.session.as_ref().expect("a session").tool_calls[index].message_id,
+        anchor,
+        "the record keeps the parent its preview was drawn under, so the card \
+         does not re-anchor to the chat's last turn"
+    );
+
+    // The stored page does not reach a call above it, so what the row paints
+    // is the projection the click just completed.
+    let events = trail_events(
+        app.session.as_ref().expect("a session"),
+        TrajectoryFilter::Tool,
+        &[],
+        None,
+    );
+    let event = events
+        .iter()
+        .find(|event| matches!(event, TrailEvent::ToolResult { key: at, .. } if *at == key))
+        .expect("the call's result row");
+    let painted = trail_event_rows(event, 80, Skin::plain(), true)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(painted.contains("a trail row"), "{painted}");
+    assert!(!painted.contains("unavailable"), "{painted}");
 
     drop(app);
     host.stop();
@@ -27276,5 +29147,861 @@ fn the_trajectory_body_reads_in_time_order() {
     assert!(
         matches!(events[3], TrailEvent::Final { .. }),
         "the answer still closes the timeline"
+    );
+}
+
+/// A turn draws each Think row where it happened, not one above the turn.
+///
+/// The window walks the stored segments - think, call a tool, think again,
+/// answer - and the terminal used to paint the whole reasoning as one block
+/// above the turn's calls. A row written before the timeline existed still
+/// draws that older way; a record that carries one is followed.
+#[test]
+fn a_turns_timeline_draws_each_think_row_where_it_happened() {
+    use crate::runtime::config::RuntimeConfig;
+    use crate::runtime::embed::Authority;
+    use crate::runtime::executor::{TurnContext, TurnError, TurnExecutor, TurnOutput};
+
+    struct Idle;
+
+    #[async_trait::async_trait]
+    impl TurnExecutor for Idle {
+        async fn execute(&self, _context: TurnContext) -> Result<TurnOutput, TurnError> {
+            Ok(TurnOutput::default())
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("a workspace");
+    let data_dir = dir.path().join("runtime");
+    let mut config = RuntimeConfig::with_data_dir(&data_dir);
+    config.workspace_root = workspace.clone();
+    config.shutdown_grace = std::time::Duration::ZERO;
+    let Authority::Started(host) =
+        Authority::open_with_executor(config, std::sync::Arc::new(Idle), "idle".to_string())
+            .expect("a Host for the scratch dir")
+    else {
+        panic!("a fresh data directory must start a Host");
+    };
+
+    let mut app = App::connect(&data_dir, None, Some(workspace)).expect("the terminal attaches");
+    let mut view = SessionProjection {
+        loaded_from: 0,
+        tool_offset: 0,
+        audit: Default::default(),
+        session_id: SessionId::new(),
+        version: 1,
+        title: "Timeline".to_string(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        messages: Vec::new(),
+        tool_calls: Vec::new(),
+        plan: Vec::new(),
+        executions: Vec::new(),
+        approvals: Vec::new(),
+        config: SessionConfig::default(),
+        compaction: None,
+        goal: None,
+        feedback: None,
+        trashed: false,
+        pinned: false,
+        archived: false,
+    };
+    view.messages.push(MessageView {
+        message_id: crate::runtime::ids::MessageId::new(),
+        role: MessageRole::User,
+        text: "list the tree".to_string(),
+        reasoning: String::new(),
+        at: Utc::now(),
+        execution_id: None,
+        compaction: false,
+        usage: None,
+        injections: Vec::new(),
+        images: Vec::new(),
+        parts: Vec::new(),
+    });
+    let answer_id = crate::runtime::ids::MessageId::new();
+    let reasoning = "let me look\nthat is it\n";
+    view.messages.push(MessageView {
+        message_id: answer_id,
+        role: MessageRole::Assistant,
+        text: "the answer".to_string(),
+        reasoning: reasoning.to_string(),
+        at: Utc::now(),
+        execution_id: None,
+        compaction: false,
+        usage: None,
+        injections: Vec::new(),
+        images: Vec::new(),
+        // The model thought, listed the tree, thought again, then answered.
+        parts: vec![
+            MessagePart::Thinking("let me look\n".len()),
+            MessagePart::Tool(0),
+            MessagePart::Thinking("that is it\n".len()),
+            MessagePart::Content("the answer".len()),
+        ],
+    });
+    view.tool_calls.push(ToolCallView {
+        execution_id: None,
+        message_id: Some(answer_id),
+        step: 0,
+        tool: "bash".to_string(),
+        summary: "ls -R".to_string(),
+        args: serde_json::json!({"command": "ls -R"}).to_string(),
+        status: ToolCallStatus::Completed,
+        output: Some("src\n".to_string()),
+        duration_ms: Some(9),
+        started_at: Utc::now(),
+        finished_at: Some(Utc::now()),
+    });
+    app.session = Some(view);
+
+    let (frame, _) = app.render(100, 40);
+    let rows: Vec<String> = frame
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
+    let drawn = rows.join("\n");
+    let thinking: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.contains("Thinking"))
+        .map(|(at, _)| at)
+        .collect();
+    let call = rows
+        .iter()
+        .position(|row| row.contains("Bash"))
+        .unwrap_or_else(|| panic!("the call is on the transcript:\n{drawn}"));
+    let answer = rows
+        .iter()
+        .position(|row| row.contains("the answer"))
+        .unwrap_or_else(|| panic!("the answer is on the transcript:\n{drawn}"));
+    assert_eq!(
+        thinking.len(),
+        2,
+        "the turn thought twice, so it draws two disclosures:\n{drawn}"
+    );
+    assert!(
+        thinking[0] < call && call < thinking[1] && thinking[1] < answer,
+        "each block sits where it was written - think {}, call {call}, think {}, answer {answer}:\n{drawn}",
+        thinking[0],
+        thinking[1]
+    );
+    assert!(
+        rows[thinking[0]].contains("let me look") && rows[thinking[1]].contains("that is it"),
+        "each header names its own stretch of reasoning:\n{drawn}"
+    );
+    assert!(
+        !rows[call].contains("Thinking"),
+        "the call's own row is not a disclosure:\n{drawn}"
+    );
+
+    drop(app);
+    host.stop();
+}
+
+/// A click on a call card opens its record where the reader clicked it.
+///
+/// The card grows in place, so the row that was clicked - the header - has
+/// to stay on screen with the record under it.
+#[test]
+fn a_clicked_card_keeps_its_header_and_record_on_screen() {
+    use crate::runtime::config::RuntimeConfig;
+    use crate::runtime::embed::Authority;
+    use crate::runtime::executor::{TurnContext, TurnError, TurnExecutor, TurnOutput};
+
+    struct Idle;
+
+    #[async_trait::async_trait]
+    impl TurnExecutor for Idle {
+        async fn execute(&self, _context: TurnContext) -> Result<TurnOutput, TurnError> {
+            Ok(TurnOutput::default())
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("a workspace");
+    let data_dir = dir.path().join("runtime");
+    let mut config = RuntimeConfig::with_data_dir(&data_dir);
+    config.workspace_root = workspace.clone();
+    config.shutdown_grace = std::time::Duration::ZERO;
+    let Authority::Started(host) =
+        Authority::open_with_executor(config, std::sync::Arc::new(Idle), "idle".to_string())
+            .expect("a Host for the scratch dir")
+    else {
+        panic!("a fresh data directory must start a Host");
+    };
+
+    let mut app = App::connect(&data_dir, None, Some(workspace)).expect("the terminal attaches");
+    let mut view = SessionProjection {
+        loaded_from: 0,
+        tool_offset: 0,
+        audit: Default::default(),
+        session_id: SessionId::new(),
+        version: 1,
+        title: "Expanding".to_string(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        messages: Vec::new(),
+        tool_calls: Vec::new(),
+        plan: Vec::new(),
+        executions: Vec::new(),
+        approvals: Vec::new(),
+        config: SessionConfig::default(),
+        compaction: None,
+        goal: None,
+        feedback: None,
+        trashed: false,
+        pinned: false,
+        archived: false,
+    };
+    for turn in 0..4 {
+        let message_id = crate::runtime::ids::MessageId::new();
+        view.messages.push(MessageView {
+            message_id,
+            role: MessageRole::User,
+            text: format!("prompt {turn}"),
+            reasoning: String::new(),
+            at: Utc::now(),
+            execution_id: None,
+            compaction: false,
+            usage: None,
+            injections: Vec::new(),
+            images: Vec::new(),
+            parts: Vec::new(),
+        });
+        view.messages.push(MessageView {
+            message_id: crate::runtime::ids::MessageId::new(),
+            role: MessageRole::Assistant,
+            text: format!("answer {turn}"),
+            reasoning: String::new(),
+            at: Utc::now(),
+            execution_id: None,
+            compaction: false,
+            usage: None,
+            injections: Vec::new(),
+            images: Vec::new(),
+            parts: Vec::new(),
+        });
+    }
+    let prompt = crate::runtime::ids::MessageId::new();
+    view.messages.push(MessageView {
+        message_id: prompt,
+        role: MessageRole::User,
+        text: "list the tree".to_string(),
+        reasoning: String::new(),
+        at: Utc::now(),
+        execution_id: None,
+        compaction: false,
+        usage: None,
+        injections: Vec::new(),
+        images: Vec::new(),
+        parts: Vec::new(),
+    });
+    let output: String = (0..40).map(|line| format!("row {line}\n")).collect();
+    view.tool_calls.push(ToolCallView {
+        execution_id: None,
+        message_id: Some(prompt),
+        step: 1,
+        tool: "bash".to_string(),
+        summary: "ls -R".to_string(),
+        args: serde_json::json!({"command": "ls -R"}).to_string(),
+        status: ToolCallStatus::Completed,
+        output: Some(output),
+        duration_ms: Some(9),
+        started_at: Utc::now(),
+        finished_at: Some(Utc::now()),
+    });
+    view.messages.push(MessageView {
+        message_id: crate::runtime::ids::MessageId::new(),
+        role: MessageRole::Assistant,
+        text: "that is the tree".to_string(),
+        reasoning: String::new(),
+        at: Utc::now(),
+        execution_id: None,
+        compaction: false,
+        usage: None,
+        injections: Vec::new(),
+        images: Vec::new(),
+        parts: Vec::new(),
+    });
+    app.session = Some(view);
+
+    let frame_text = |app: &App| -> Vec<String> {
+        let (frame, _) = app.render(100, 32);
+        frame
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect()
+    };
+
+    let before = frame_text(&app);
+    let row = before
+        .iter()
+        .position(|line| line.contains("Bash"))
+        .expect("the card header is drawn");
+    app.click(row, 40);
+
+    let after = frame_text(&app);
+    let drew = after.join("\n");
+    // The record is what the reader asked for: the card gives up the rows the
+    // record needs past the window's foot - no more - so the record is drawn
+    // in the window instead of opening under its bottom edge.
+    let header = after
+        .iter()
+        .position(|line| line.contains("Bash · ls -R"))
+        .expect("the header stays on screen");
+    assert!(
+        header < row,
+        "the record's rows move the card up out of the window's foot:\n{drew}"
+    );
+    assert!(
+        after.iter().any(|line| line.contains("row 0")),
+        "the record's first line is drawn under the card:\n{drew}"
+    );
+    assert!(
+        app.call_open(0),
+        "the click opens the record it names:\n{drew}"
+    );
+    {
+        let document = app.document.borrow();
+        let header = document
+            .iter()
+            .position(|(text, _)| text.contains("Bash · ls -R"))
+            .expect("the expanded card's header is in the document");
+        assert!(
+            document[header - 1].0.starts_with('╭'),
+            "the header opens the card it was clicked on: {:?}",
+            document[header - 1].0
+        );
+    }
+    assert!(
+        drew.contains("│ ▶  Bash · ls -R"),
+        "the card's own top is drawn above the header:\n{drew}"
+    );
+    assert!(
+        drew.contains("input"),
+        "the record opens under the header it was clicked on:\n{drew}"
+    );
+    assert!(
+        !drew.contains("↳"),
+        "the collapsed preview is replaced by the record:\n{drew}"
+    );
+
+    // The same click folds it away again, and the offset follows the shorter
+    // document: the frame after it still paints a full transcript.
+    let again = after
+        .iter()
+        .position(|line| line.contains("Bash"))
+        .expect("the header is still drawn");
+    app.click(again, 40);
+    let folded = frame_text(&app).join("\n");
+    assert!(
+        folded.contains("│   ↳ row 0"),
+        "the card closes back to its one-line preview:\n{folded}"
+    );
+    assert!(
+        folded.contains("that is the tree"),
+        "the turn under the card is still in the window after it folds:\n{folded}"
+    );
+
+    drop(app);
+    host.stop();
+}
+
+/// A click opens the record where the card is, not on the transcript's last
+/// page.
+///
+/// The window is anchored to its newest row, so a card that grows above it
+/// pushes its own header out of view; pinning the header to the window's top
+/// instead jumped the whole conversation to the document's end. The record
+/// opens under the row the reader clicked, and the turn around it stays.
+#[test]
+fn an_opened_record_keeps_the_row_it_was_clicked_on() {
+    use crate::runtime::config::RuntimeConfig;
+    use crate::runtime::embed::Authority;
+    use crate::runtime::executor::{TurnContext, TurnError, TurnExecutor, TurnOutput};
+
+    struct Idle;
+
+    #[async_trait::async_trait]
+    impl TurnExecutor for Idle {
+        async fn execute(&self, _context: TurnContext) -> Result<TurnOutput, TurnError> {
+            Ok(TurnOutput::default())
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("a workspace");
+    let data_dir = dir.path().join("runtime");
+    let mut config = RuntimeConfig::with_data_dir(&data_dir);
+    config.workspace_root = workspace.clone();
+    config.shutdown_grace = std::time::Duration::ZERO;
+    let Authority::Started(host) =
+        Authority::open_with_executor(config, std::sync::Arc::new(Idle), "idle".to_string())
+            .expect("a Host for the scratch dir")
+    else {
+        panic!("a fresh data directory must start a Host");
+    };
+
+    let mut app = App::connect(&data_dir, None, Some(workspace)).expect("the terminal attaches");
+    let mut view = SessionProjection {
+        loaded_from: 0,
+        tool_offset: 0,
+        audit: Default::default(),
+        session_id: SessionId::new(),
+        version: 1,
+        title: "Opening".to_string(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        messages: Vec::new(),
+        tool_calls: Vec::new(),
+        plan: Vec::new(),
+        executions: Vec::new(),
+        approvals: Vec::new(),
+        config: SessionConfig::default(),
+        compaction: None,
+        goal: None,
+        feedback: None,
+        trashed: false,
+        pinned: false,
+        archived: false,
+    };
+    for turn in 0..4 {
+        let prompt = crate::runtime::ids::MessageId::new();
+        view.messages.push(MessageView {
+            message_id: prompt,
+            role: MessageRole::User,
+            text: format!("prompt {turn}"),
+            reasoning: String::new(),
+            at: Utc::now(),
+            execution_id: None,
+            compaction: false,
+            usage: None,
+            injections: Vec::new(),
+            images: Vec::new(),
+            parts: Vec::new(),
+        });
+        let output: String = (0..3).map(|line| format!("row {line}\n")).collect();
+        view.tool_calls.push(ToolCallView {
+            execution_id: None,
+            message_id: Some(prompt),
+            step: 1,
+            tool: "bash".to_string(),
+            summary: format!("ls {turn}"),
+            args: serde_json::json!({ "command": format!("ls {turn}") }).to_string(),
+            status: ToolCallStatus::Completed,
+            output: Some(output),
+            duration_ms: Some(9),
+            started_at: Utc::now(),
+            finished_at: Some(Utc::now()),
+        });
+        view.messages.push(MessageView {
+            message_id: crate::runtime::ids::MessageId::new(),
+            role: MessageRole::Assistant,
+            text: format!("answer {turn}"),
+            reasoning: String::new(),
+            at: Utc::now(),
+            execution_id: None,
+            compaction: false,
+            usage: None,
+            injections: Vec::new(),
+            images: Vec::new(),
+            parts: Vec::new(),
+        });
+    }
+    app.session = Some(view);
+
+    let frame_text = |app: &App| -> Vec<String> {
+        let (frame, _) = app.render(100, 44);
+        frame
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect()
+    };
+
+    // The reader scrolled back to the top of a history longer than the window,
+    // where the first turn's card is drawn with room under it.
+    let _ = frame_text(&app);
+    let total = app.document.borrow().len();
+    app.scroll = total.saturating_sub(app.page_rows.get());
+    *app.transcript_key.borrow_mut() = None;
+    let before = frame_text(&app);
+    let header = before
+        .iter()
+        .position(|line| line.contains("Bash · ls 0"))
+        .expect("the newest card is drawn");
+    let top = header - 1;
+    assert!(before[top].contains('╭'), "the card's top is above it");
+    app.click(header, 40);
+    assert!(app.call_open(0), "the click opens the call");
+
+    let after = frame_text(&app);
+    let drew = after.join("\n");
+    assert!(
+        after[top].contains('╭') && after[header].contains("Bash · ls 0"),
+        "the card opens on the row it was clicked on, not on the last page:\n{drew}"
+    );
+    assert!(
+        drew.contains("row 0") && drew.contains("row 2"),
+        "the record is drawn under the header:\n{drew}"
+    );
+    assert!(
+        drew.contains("prompt 0") && drew.contains("answer 0"),
+        "the turn the card belongs to keeps its rows:\n{drew}"
+    );
+
+    // The record is what the reader opened it to read: a click in its body
+    // leaves it open; only the card's own head and border fold it back.
+    let output = after
+        .iter()
+        .position(|line| line.contains(" output"))
+        .expect("the record names its output");
+    app.click(output, 40);
+    assert!(
+        app.call_open(0),
+        "a click inside the record does not close it"
+    );
+    let header = frame_text(&app)
+        .iter()
+        .position(|line| line.contains("Bash · ls 0"))
+        .expect("the header is still drawn");
+    app.click(header, 40);
+    assert!(!app.call_open(0), "the header folds it back");
+
+    drop(app);
+    host.stop();
+}
+
+/// The record opens under the card the reader clicked, and it is read there.
+///
+/// The timeline is anchored to its newest row: a record that grows under a
+/// card pushes that card out of the window, and the scroll that answered the
+/// click could only put the card at the window's top or at its foot. This is
+/// the reported case - the card sat at the foot of the window when its record
+/// opened, and the record showed up at the tail instead of under the card.
+/// The card gives up the rows its record needs past the window's foot, so the
+/// record's own rows are drawn in the window.
+#[test]
+fn an_opened_record_keeps_the_card_under_the_pointer() {
+    use crate::runtime::config::RuntimeConfig;
+    use crate::runtime::embed::Authority;
+    use crate::runtime::executor::{TurnContext, TurnError, TurnExecutor, TurnOutput};
+
+    struct Idle;
+
+    #[async_trait::async_trait]
+    impl TurnExecutor for Idle {
+        async fn execute(&self, _context: TurnContext) -> Result<TurnOutput, TurnError> {
+            Ok(TurnOutput::default())
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("a workspace");
+    let data_dir = dir.path().join("runtime");
+    let mut config = RuntimeConfig::with_data_dir(&data_dir);
+    config.workspace_root = workspace.clone();
+    config.shutdown_grace = std::time::Duration::ZERO;
+    let Authority::Started(host) =
+        Authority::open_with_executor(config, std::sync::Arc::new(Idle), "idle".to_string())
+            .expect("a Host for the scratch dir")
+    else {
+        panic!("a fresh data directory must start a Host");
+    };
+
+    let mut app = App::connect(&data_dir, None, Some(workspace)).expect("the terminal attaches");
+    let mut view = SessionProjection {
+        loaded_from: 0,
+        tool_offset: 0,
+        audit: Default::default(),
+        session_id: SessionId::new(),
+        version: 1,
+        title: "Probe".to_string(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        messages: Vec::new(),
+        tool_calls: Vec::new(),
+        plan: Vec::new(),
+        executions: Vec::new(),
+        approvals: Vec::new(),
+        config: SessionConfig::default(),
+        compaction: None,
+        goal: None,
+        feedback: None,
+        trashed: false,
+        pinned: false,
+        archived: false,
+    };
+    fn push(view: &mut SessionProjection, role: MessageRole, text: String, reasoning: String) {
+        view.messages.push(MessageView {
+            message_id: crate::runtime::ids::MessageId::new(),
+            role,
+            text,
+            reasoning,
+            at: Utc::now(),
+            execution_id: None,
+            compaction: false,
+            usage: None,
+            injections: Vec::new(),
+            images: Vec::new(),
+            parts: Vec::new(),
+        });
+    }
+    let answer = (0..12)
+        .map(|line| format!("answer line {line} of the turn"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for turn in 0..5 {
+        push(
+            &mut view,
+            MessageRole::User,
+            format!("prompt {turn}"),
+            String::new(),
+        );
+        push(
+            &mut view,
+            MessageRole::Assistant,
+            answer.clone(),
+            "The reader is asking about the tree, so count the rows first.".to_string(),
+        );
+    }
+    let prompt = crate::runtime::ids::MessageId::new();
+    view.messages.push(MessageView {
+        message_id: prompt,
+        role: MessageRole::User,
+        text: "list the tree".to_string(),
+        reasoning: String::new(),
+        at: Utc::now(),
+        execution_id: None,
+        compaction: false,
+        usage: None,
+        injections: Vec::new(),
+        images: Vec::new(),
+        parts: Vec::new(),
+    });
+    let output: String = (0..40).map(|line| format!("row {line}\n")).collect();
+    view.tool_calls.push(ToolCallView {
+        execution_id: None,
+        message_id: Some(prompt),
+        step: 83,
+        tool: "job_output".to_string(),
+        summary: "7a3c1e0d-a9b1-4d15-b844-5b8509316fc1".to_string(),
+        args: serde_json::json!({"id": "7a3c1e0d", "wait_ms": 30000}).to_string(),
+        status: ToolCallStatus::Completed,
+        output: Some(output),
+        duration_ms: Some(25_500),
+        started_at: Utc::now(),
+        finished_at: Some(Utc::now()),
+    });
+    app.session = Some(view);
+
+    let frame_text = |app: &App| -> Vec<String> {
+        let (frame, _) = app.render(110, 40);
+        frame
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect()
+    };
+
+    let before = frame_text(&app);
+    let header = before
+        .iter()
+        .position(|line| line.contains("job_output"))
+        .expect("the card header is drawn");
+    let held = app.document.borrow().len();
+
+    app.click(header, 40);
+    assert!(app.call_open(0), "the click opens the record");
+    assert!(
+        app.document.borrow().len() > held,
+        "the record is laid out under the card"
+    );
+
+    let after = frame_text(&app);
+    let drew = after.join("\n");
+    let header_after = after
+        .iter()
+        .position(|line| line.contains("job_output"))
+        .expect("the card is still drawn");
+    assert!(
+        header_after < header,
+        "the record's rows move the card up out of the window's foot:\n{drew}"
+    );
+    assert!(
+        after.iter().any(|line| line.contains("input")),
+        "the record's input is drawn:\n{drew}"
+    );
+    assert!(
+        after.iter().any(|line| line.contains("row 0")),
+        "the record's first line is drawn under the card:\n{drew}"
+    );
+
+    drop(app);
+    host.stop();
+}
+
+/// A window that starts at a pinned row keeps that row and leaves the rows
+/// the document does not reach blank, instead of sliding the document to the
+/// window's foot.
+#[test]
+fn window_at_keeps_the_pinned_row_and_blanks_past_the_end() {
+    let lines: Vec<(String, Option<usize>)> =
+        vec![("a".to_string(), None), ("b".to_string(), Some(7))];
+    let (texts, hits) = window_at(&lines, 4, 1, 0);
+    assert_eq!(texts, vec!["b", "", "", ""]);
+    assert_eq!(hits, vec![Some(7), None, None, None]);
+    // A row above the window's first row becomes blank rows above the
+    // document's first row: the pinned row still lands on the row it names.
+    let (texts, hits) = window_at(&lines, 3, 0, 2);
+    assert_eq!(texts, vec!["", "", "a"]);
+    assert_eq!(hits, vec![None, None, None]);
+}
+
+#[test]
+fn a_card_keeps_its_row_until_the_record_needs_the_room() {
+    // The card and its record fit under the row the pointer found: the card
+    // does not move.
+    assert_eq!(opened_card_screen(12, 40, 24), 12);
+    // The card needs four rows past the window's foot: it gives up exactly
+    // those rows and no more.
+    assert_eq!(opened_card_screen(12, 40, 32), 8);
+    // A record taller than the room the window has under the click takes the
+    // card no higher than the window's first row.
+    assert_eq!(opened_card_screen(12, 40, 60), 0);
+    // A click on the window's last row lifts the card by the rows it lacks.
+    assert_eq!(opened_card_screen(39, 40, 3), 37);
+    assert_eq!(opened_card_screen(39, 40, 45), 0);
+}
+
+/// An opened card's record keeps the turn the card was drawn in.
+///
+/// The card is anchored by its parent message. The record fetched for it is
+/// complete but not anchored, and a clock-only anchor on a transcript whose
+/// rows all carry one instant reads as "the newest turn" - the reported bug:
+/// a click on an older card appended its record at the end of the chat.
+/// `adopt_call` puts the record on the preview's anchor instead.
+#[test]
+fn an_opened_cards_record_keeps_the_turn_its_card_was_drawn_in() {
+    let at = Utc::now();
+    let mut view = SessionProjection {
+        loaded_from: 0,
+        tool_offset: 0,
+        audit: Default::default(),
+        session_id: SessionId::new(),
+        version: 1,
+        title: "Anchored".to_string(),
+        created_at: at,
+        updated_at: at,
+        messages: Vec::new(),
+        tool_calls: Vec::new(),
+        plan: Vec::new(),
+        executions: Vec::new(),
+        approvals: Vec::new(),
+        config: SessionConfig::default(),
+        compaction: None,
+        goal: None,
+        feedback: None,
+        trashed: false,
+        pinned: false,
+        archived: false,
+    };
+    let mut prompts = Vec::new();
+    for turn in 0..3 {
+        let prompt = crate::runtime::ids::MessageId::new();
+        prompts.push(prompt);
+        view.messages.push(MessageView {
+            message_id: prompt,
+            role: MessageRole::User,
+            text: format!("prompt {turn}"),
+            reasoning: String::new(),
+            at,
+            execution_id: None,
+            compaction: false,
+            usage: None,
+            injections: Vec::new(),
+            images: Vec::new(),
+            parts: Vec::new(),
+        });
+        view.messages.push(MessageView {
+            message_id: crate::runtime::ids::MessageId::new(),
+            role: MessageRole::Assistant,
+            text: format!("answer {turn}"),
+            reasoning: String::new(),
+            at,
+            execution_id: None,
+            compaction: false,
+            usage: None,
+            injections: Vec::new(),
+            images: Vec::new(),
+            parts: Vec::new(),
+        });
+    }
+    let preview = ToolCallView {
+        execution_id: None,
+        message_id: Some(prompts[0]),
+        step: 1,
+        tool: "bash".to_string(),
+        summary: "ls".to_string(),
+        args: serde_json::json!({ "command": "ls" }).to_string(),
+        status: ToolCallStatus::Completed,
+        output: Some("a".to_string()),
+        duration_ms: Some(2),
+        started_at: at,
+        finished_at: Some(at),
+    };
+    let record = ToolCallView {
+        message_id: None,
+        args: serde_json::json!({ "command": "ls", "long": true }).to_string(),
+        output: Some("the whole record".to_string()),
+        ..preview.clone()
+    };
+    assert_eq!(
+        tool_anchor(&view, &preview),
+        0,
+        "the preview is drawn in the turn it belongs to"
+    );
+    assert_ne!(
+        tool_anchor(&view, &record),
+        0,
+        "an anchorless record lands in another turn - the card jumping to the end"
+    );
+
+    let mut call = preview;
+    adopt_call(&mut call, record);
+    assert_eq!(
+        call.message_id,
+        Some(prompts[0]),
+        "the opened card keeps the parent it was drawn with"
+    );
+    assert_eq!(tool_anchor(&view, &call), 0, "and stays in its own turn");
+    assert_eq!(
+        call.output.as_deref(),
+        Some("the whole record"),
+        "the record it fetched is what the card now shows"
     );
 }
