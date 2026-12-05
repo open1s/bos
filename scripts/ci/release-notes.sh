@@ -49,7 +49,8 @@ section="$(printf '%s\n' "$section" | sed '/./,$!d')"
 | Linux (arm64, when available) | `bsh-@VERSION@-linux-aarch64.AppImage` | Same, on an arm64 machine with glibc 2.39. |
 | Windows (x64) | `bsh-@VERSION@-windows-x64.msi` | Per-user install, no administrator rights required. |
 | Windows (arm64) | `bsh-@VERSION@-windows-arm64.msi` | Same, on Windows on Arm. |
-| Windows (portable) | `bsh-@VERSION@-windows-<arch>.zip` | Unzip and run `bsh.exe`. |
+| Windows portable (x64) | `bsh-@VERSION@-windows-x64-portable.zip` | Unzip anywhere and run `bsh.exe`. No install, no redistributable. |
+| Windows portable (arm64) | `bsh-@VERSION@-windows-arm64-portable.zip` | Same, on Windows on Arm. |
 
 The `.app.zip` files are the same signed bundles as the dmgs, for tools that
 prefer a zip.
@@ -99,8 +100,14 @@ sha256sum --check SHA256SUMS
   the Windows signing secret is configured. The terminal pane is not available on Windows yet: the vendored
   Ghostty surface only implements macOS and Wayland, so the pane reports that
   it is unavailable. The browser pane needs the Edge WebView2 runtime, which
-  ships with Windows 10 and 11. If the app does not start, install the
-  Microsoft Visual C++ Redistributable (the MSVC runtime is linked dynamically).
+  ships with Windows 10 and 11. The MSI installs the app only, so if it does not
+  start, install the Microsoft Visual C++ Redistributable (the MSVC runtime is
+  linked dynamically). The portable zip does not need it: the packager reads
+  `bsh.exe`'s imports with `dumpbin` and puts every non-Windows DLL it names
+  beside the binary, so a machine that installed nothing can run it. Either way
+  the app writes nothing beside itself - configuration and chats live under
+  `%USERPROFILE%\.bos` and the workspace's `.bsh`, so unzipping a newer build
+  keeps them.
 
 Release automation and signing setup:
 https://github.com/open1s/bos/blob/main/docs/bsh-release.md

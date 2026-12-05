@@ -75,9 +75,9 @@ for name in \
   'bsh-${VERSION}-macos-arm64.dmg' \
   'bsh-${VERSION}-macos-arm64.app.zip' \
   'bsh-${VERSION}-linux-x86_64.AppImage' \
-  'bsh-${VERSION}-windows-x64.zip' \
+  'bsh-${VERSION}-windows-x64-portable.zip' \
   'bsh-${VERSION}-windows-x64.msi' \
-  'bsh-${VERSION}-windows-arm64.zip' \
+  'bsh-${VERSION}-windows-arm64-portable.zip' \
   'bsh-${VERSION}-windows-arm64.msi'; do
   grep -Fq "\"$name\"" "$release" || fail "release job no longer verifies $name"
 done

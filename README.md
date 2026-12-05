@@ -322,6 +322,23 @@ install when that is missing. On a host without FUSE 2, run it with
 `--appimage-extract-and-run`; `--integrate` adds a menu entry and `--uninstall`
 removes it.
 
+Windows ships a per-user MSI and a portable zip:
+
+```powershell
+# Portable: unzip and run. No installation, no administrator rights.
+Expand-Archive bsh-<version>-windows-x64-portable.zip -DestinationPath bsh
+.\bsh\bsh.exe
+
+# Or install for the current user only
+msiexec /i bsh-<version>-windows-x64.msi
+```
+
+The portable zip carries every DLL `bsh.exe` imports besides the ones Windows
+already has, so it starts on a machine that installed nothing - its packager
+reads the imports with `dumpbin` rather than assuming them. Newer builds can be
+unzipped over the old folder: configuration and chats live in your user profile
+(`%USERPROFILE%\.bos`), not next to the binary.
+
 The tag-driven build, signing and notarization setup is documented in
 [docs/bsh-release.md](docs/bsh-release.md).
 

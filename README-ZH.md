@@ -314,6 +314,22 @@ chmod +x bsh-<version>-linux-x86_64.AppImage
 WebKitGTK 4.1，缺失时会直接给出要装的包名。宿主机没有 FUSE 2 时用
 `--appimage-extract-and-run` 运行；`--integrate` 安装菜单项，`--uninstall` 卸载。
 
+Windows 提供当前用户 MSI 安装包和免安装便携包：
+
+```powershell
+# 便携版：解压即用，不安装、不需要管理员权限
+Expand-Archive bsh-<version>-windows-x64-portable.zip -DestinationPath bsh
+.\bsh\bsh.exe
+
+# 或只为当前用户安装
+msiexec /i bsh-<version>-windows-x64.msi
+```
+
+便携包里除了 Windows 自带的 DLL，还打进了 `bsh.exe` 实际依赖的全部 DLL，
+所以在一台什么都没装的机器上也能直接运行——打包脚本用 `dumpbin` 读取真实
+导入表，而不是靠固定清单猜。新版可以直接解压覆盖旧目录：配置和会话保存在
+用户目录（`%USERPROFILE%\.bos`），不在程序目录里。
+
 Tag 驱动的构建、签名和公证流程见
 [docs/bsh-release.md](docs/bsh-release.md)。
 

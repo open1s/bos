@@ -12,8 +12,17 @@ version tag; nothing is assembled by hand.
 | macOS, Apple silicon | `bsh-<version>-macos-arm64.dmg`, `bsh-<version>-macos-arm64.app.zip` | `macos-15` |
 | Linux, x86_64 | `bsh-<version>-linux-x86_64.AppImage` | `ubuntu-22.04` |
 | Linux, arm64 (best-effort) | `bsh-<version>-linux-aarch64.AppImage` | `ubuntu-24.04-arm` |
-| Windows, x64 | `bsh-<version>-windows-x64.msi`, `bsh-<version>-windows-x64.zip` | `windows-2022` |
-| Windows, arm64 | `bsh-<version>-windows-arm64.msi`, `bsh-<version>-windows-arm64.zip` | `windows-11-arm` |
+| Windows, x64 | `bsh-<version>-windows-x64.msi`, `bsh-<version>-windows-x64-portable.zip` | `windows-2022` |
+| Windows, arm64 | `bsh-<version>-windows-arm64.msi`, `bsh-<version>-windows-arm64-portable.zip` | `windows-11-arm` |
+
+The Windows `.zip` is the portable build: unzip it anywhere and run `bsh.exe`.
+Nothing is installed and nothing is written outside the folder, so two versions
+can sit side by side. The MSVC target links the Visual C++ runtime dynamically,
+so a machine that never installed the redistributable cannot start the binary at
+all; the packager therefore reads `bsh.exe`'s imports with `dumpbin` and copies
+every DLL a clean Windows does not provide beside it. An import with no source
+fails the packaging instead of shipping a zip that only starts on a prepared
+machine. The MSI installs the app and leaves the runtime to the machine.
 
 Linux ships one file per architecture and nothing else: no deb, no rpm, no
 tarball. The image carries bsh plus the libraries the host is not guaranteed to
@@ -118,7 +127,8 @@ bash scripts/ci/package-macos.sh --version 3.0.3 --binary target/release/bsh --o
 # because the packager derives the host-guaranteed library set from it)
 bash scripts/ci/package-linux.sh --version 3.0.3 --binary target/release/bsh --out dist
 
-# Windows (PowerShell, from the repository root)
+# Windows (PowerShell, from the repository root): the portable zip and the MSI
+# Needs the MSVC toolset for dumpbin (the import list) and WiX v3 for the MSI.
 pwsh ./scripts/ci/package-windows.ps1 -Version 3.0.3 `
   -Binary target/release/bsh.exe -OutDir dist
 ```
@@ -178,7 +188,7 @@ launch; the build prints a warning when that is the case.
 | `scripts/ci/package-linux.sh` | AppDir staging, the host-guaranteed library split, pinned `appimagetool`. |
 | `installer/appimage/AppRun` | Start-up preflight (glibc, WebKitGTK), `--integrate`/`--uninstall`, exec. |
 | `installer/appimage/bsh.desktop` | The desktop entry inside the image; `--integrate` writes the same keys with the image's own path. |
-| `scripts/ci/package-windows.ps1` | Portable zip and per-user MSI via WiX, optional Authenticode. |
+| `scripts/ci/package-windows.ps1` | Portable zip (imports read with `dumpbin` and bundled) and per-user MSI via WiX, optional Authenticode. |
 | `scripts/ci/release-notes.sh` | Release body from the changelog plus the install matrix. |
 | `installer/bsh.wxs` | WiX 3 source for the per-user MSI. |
 | `installer/bsh.entitlements` | Hardened-runtime entitlements (`allow-jit`). |

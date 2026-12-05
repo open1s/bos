@@ -221,6 +221,19 @@ jobs:
               Write-Host "packaged $($_.Name) ($($_.Length) bytes)"
             }
 
+          # The portable zip promises a machine that installed nothing can start
+          # it, so the runtime bsh.exe imports has to be inside. dumpbin decides
+          # that list at package time; here the package is opened and checked.
+          $portable = Join-Path 'target\ci-package' 'bsh-1.0.0-ci-windows-x64-portable.zip'
+          if (-not (Test-Path $portable)) { throw "missing portable zip: $portable" }
+          $expanded = Join-Path $env:RUNNER_TEMP 'ci-portable'
+          $names = @(Expand-Archive -Path $portable -DestinationPath $expanded -Force -PassThru |
+            ForEach-Object { $_.Name })
+          foreach ($required in @('bsh.exe', 'LICENSE.txt', 'vcruntime140.dll', 'msvcp140.dll')) {
+            if ($names -notcontains $required) { throw "$required is not in $portable" }
+          }
+          Write-Host "portable zip carries: $($names -join ', ')"
+
   msrv:
     name: Build at the declared MSRV
     runs-on: ubuntu-latest
