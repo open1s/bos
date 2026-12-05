@@ -539,10 +539,7 @@ impl SessionRepo {
     /// active goal with rounds left is armed here: a paused goal was resumed by
     /// the command that got this far, and that command is the reader's own
     /// statement to keep going.
-    pub(crate) fn begin_goal_round(
-        &mut self,
-        id: &str,
-    ) -> Result<(usize, Goal), SessionRepoError> {
+    pub(crate) fn begin_goal_round(&mut self, id: &str) -> Result<(usize, Goal), SessionRepoError> {
         // The window must be in memory before a row is appended, for the reason
         // `begin_turn` rehydrates first: the save refuses a metadata-only row
         // that grew a message.
@@ -963,9 +960,7 @@ impl SessionRepo {
         code: &str,
         message: &str,
     ) -> Option<SessionGoalView> {
-        self.change_goal(id, |goal| {
-            goal.block(code, message.to_string())
-        })
+        self.change_goal(id, |goal| goal.block(code, message.to_string()))
     }
 
     /// Move one stored goal through `change`, save the document, and answer the

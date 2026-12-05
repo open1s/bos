@@ -25,8 +25,7 @@ use crate::runtime::contract::{
     MemoryView, MessagePart, MessageRole, MessageView, PERMISSION_MODES, PlanItemStatus,
     PlanItemView, Response, ReviewChangeView, ReviewDiffView, ReviewReport, ServerFrame,
     SessionConfig, SessionConfigChange, SessionGoalView, SessionProjection, SessionSummary,
-    SettingEdit,
-    SettingsReport, SettingsRowView, SettingsSectionView, SkillView, SubagentReport,
+    SettingEdit, SettingsReport, SettingsRowView, SettingsSectionView, SkillView, SubagentReport,
     SubagentRunView, SubscriptionClosedReason, TOOL_PREVIEW_MARKER, TaskAttemptView,
     TaskBoardReport, TaskDetailReport, TaskRowView, ToolCallStatus, ToolCallView, TurnUsage,
     WorkspaceChangeView, WorkspaceDiffView, WorkspaceEntryView, WorkspaceReport,
@@ -3127,11 +3126,15 @@ impl App {
             .is_some_and(|pursuit| Some(pursuit.session) == self.current_session());
         let chips = [
             goal_chip(
-                self.session.as_ref().and_then(|session| session.goal.as_ref()),
+                self.session
+                    .as_ref()
+                    .and_then(|session| session.goal.as_ref()),
                 pursuing,
             ),
             goal_verb_chip(
-                self.session.as_ref().and_then(|session| session.goal.as_ref()),
+                self.session
+                    .as_ref()
+                    .and_then(|session| session.goal.as_ref()),
                 pursuing,
             ),
             jobs_chip(self.job_chip.as_ref()).map(|chip| (chip, Tone::Accent)),
@@ -10258,10 +10261,7 @@ impl App {
             .and_then(|session| session.goal.as_ref())
             .map(|goal| goal.state);
         let Some(state) = state else {
-            self.set_status(
-                Level::Info,
-                "no goal to run · /goal <objective> sets one",
-            );
+            self.set_status(Level::Info, "no goal to run · /goal <objective> sets one");
             return;
         };
         if state != GoalState::Active {
@@ -10323,17 +10323,18 @@ impl App {
         if self.busy() {
             return;
         }
-        let Some((state, rounds, max_rounds, blocked)) =
-            self.session.as_ref().and_then(|session| session.goal.as_ref()).map(
-                |goal| {
-                    (
-                        goal.state,
-                        goal.rounds,
-                        goal.max_rounds,
-                        goal.blocked_reason.clone(),
-                    )
-                },
-            )
+        let Some((state, rounds, max_rounds, blocked)) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.goal.as_ref())
+            .map(|goal| {
+                (
+                    goal.state,
+                    goal.rounds,
+                    goal.max_rounds,
+                    goal.blocked_reason.clone(),
+                )
+            })
         else {
             self.pursuit = None;
             return;
@@ -17401,9 +17402,9 @@ fn goal_stop_reason(
     blocked: Option<&str>,
 ) -> String {
     match state {
-        GoalState::Active => format!(
-            "round cap {max_rounds} spent · /goal <objective> sets a new one"
-        ),
+        GoalState::Active => {
+            format!("round cap {max_rounds} spent · /goal <objective> sets a new one")
+        }
         GoalState::Completed => format!("completed in {rounds} round(s)"),
         GoalState::Paused => {
             format!("paused at round {rounds}/{max_rounds} · /goal run resumes")

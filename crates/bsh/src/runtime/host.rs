@@ -2384,11 +2384,8 @@ impl Core {
                         return Err(Self::refuse(RejectionCode::Internal, error.to_string()));
                     }
                 };
-                let text = crate::state::goal_round_input(
-                    &goal.objective,
-                    goal.rounds,
-                    goal.max_rounds,
-                );
+                let text =
+                    crate::state::goal_round_input(&goal.objective, goal.rounds, goal.max_rounds);
                 let message_id = MessageId::new();
                 let execution_id = ExecutionId::new();
                 let draft = EventDraft::new(EventPayload::TurnRequested {
@@ -3888,7 +3885,9 @@ impl Core {
                     let stopped = if round_failed {
                         inner.repo.pause_goal(&id)
                     } else if !changed {
-                        inner.repo.block_goal(&id, "no-progress", "the goal round changed no file")
+                        inner
+                            .repo
+                            .block_goal(&id, "no-progress", "the goal round changed no file")
                     } else {
                         None
                     };
