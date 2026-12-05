@@ -87,7 +87,43 @@ if pid == 0:
 # names.
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 
+
 output = bytearray()
+
+
+def send(payload):
+    """Write a keystroke burst to the pty master while draining its output.
+
+    A pty has two small buffers, and a burst larger than the input one only
+    lands if the client keeps reading. The client, in turn, only reads while it
+    can paint - and it cannot finish painting if nobody drains the output side.
+    Writing without reading therefore deadlocks the pair: the write raises
+    BlockingIOError (EAGAIN) and the keystrokes never arrive, which looks like a
+    broken interface when the harness caused it. So pump both directions until
+    the kernel has taken the whole payload.
+    """
+    view = memoryview(payload)
+    deadline = time.time() + 30
+    while view:
+        ready, writable, _ = select.select([fd], [fd], [], 0.05)
+        if fd in ready:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                chunk = b""
+            if chunk:
+                output.extend(chunk)
+        if fd in writable:
+            try:
+                written = os.write(fd, view)
+            except BlockingIOError:
+                written = 0
+            view = view[written:]
+        if time.time() > deadline:
+            raise SystemExit(
+                "tui-release-gate: the client stopped reading its input after "
+                f"{len(payload) - len(view)} of {len(payload)} bytes"
+            )
 deadline = time.time() + 30
 attached = False
 while time.time() < deadline:
@@ -105,7 +141,7 @@ while time.time() < deadline:
             break
 os.set_blocking(fd, False)
 if not attached:
-    os.write(fd, b"\x11")
+    send(b"\x11")
     time.sleep(0.3)
     try:
         while True:
@@ -137,9 +173,9 @@ for button in (64, 65):  # SGR wheel up, wheel down
         reports.append((report, split))
 
 for report, split in reports:
-    os.write(fd, report[:split])
+    send(report[:split])
     time.sleep(0.002)
-    os.write(fd, report[split:])
+    send(report[split:])
 
 # Follow the fragmented cases with a single queued burst that alternates wheel
 # direction. 128 reports cross the event loop's per-frame budget exactly, so
@@ -150,7 +186,7 @@ for index in range(128):
     report = f"\x1b[<{button};73;22M".encode("ascii")
     burst.append(report)
     reports.append((report, 1))
-os.write(fd, b"".join(burst))
+send(b"".join(burst))
 
 # Allow the event loop to dispatch and paint any leaked tail before inspecting
 # the PTY output. The report itself is input and must never be echoed by BSH.
@@ -185,7 +221,7 @@ if leaked:
     )
 
 # A standalone Escape remains a valid key and must not wedge the reader.
-os.write(fd, b"\x1b")
+send(b"\x1b")
 time.sleep(0.08)
 try:
     while True:
@@ -199,7 +235,7 @@ except OSError:
     pass
 
 # Ctrl-Q exits the client; the Host must remain alive after its view detaches.
-os.write(fd, b"\x11")
+send(b"\x11")
 exit_deadline = time.time() + 15
 status = None
 while time.time() < exit_deadline:

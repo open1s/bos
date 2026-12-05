@@ -1,6 +1,21 @@
 # Changelog
 
-## Unreleased
+## v4.1.27 (2026-12-05)
+
+This release is the one where the terminal becomes a first-class way to run
+BSH rather than a second, thinner client. The TUI and the window now share one
+Host, one turn loop, one context assembly and one transcript model: a chat
+started in either interface continues in the other with the same history, the
+same goal state, the same compaction and the same stored tool results, and the
+two of them can run at once without overwriting each other's metadata edits.
+What the window already had, the terminal now has too - a pageable transcript,
+a session picker that opens the chat you picked, tool cards painted with the
+concept's ink, a permission card at the moment that gates a tool, and `/goal`
+whose rounds keep running after the answer. Attaching no longer loads the whole
+workspace, a wide row is clipped instead of wrapped, and the context frame
+(including the workspace `AGENTS.md`) is injected once per session rather than
+once per turn. The Windows portable zip is the other half of the release: a
+build you unzip and run, with the runtime beside the binary.
 
 - **A terminal turn re-reads the window's configuration.** The Host carries the
   same `Settings` + workspace document the window edits and reads them again
@@ -188,8 +203,6 @@
   hunk offset carries through the section. A hunk that does not match leaves
   its file unchanged and is one per-file error. The old tool name remains only
   as a display and preset alias; `bsh.patch(patch_text)` is the script helper.
-
-## v4.1.27 (2026-12-05)
 
 - **Windows gets a portable build as its own artifact.** The unlabelled `.zip`
   beside the MSI was already unzippable, but nothing said so and nothing made it
