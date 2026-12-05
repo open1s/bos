@@ -189,6 +189,32 @@
   its file unchanged and is one per-file error. The old tool name remains only
   as a display and preset alias; `bsh.patch(patch_text)` is the script helper.
 
+## v4.1.27 (2026-12-05)
+
+- **Windows gets a portable build as its own artifact.** The unlabelled `.zip`
+  beside the MSI was already unzippable, but nothing said so and nothing made it
+  portable: the MSVC target links the Visual C++ runtime dynamically, so the
+  extracted `bsh.exe` only started on a machine that had installed the
+  redistributable. The release now ships
+  `bsh-<version>-windows-<arch>-portable.zip` - unzip it anywhere, run
+  `bsh.exe`, nothing is installed and nothing is written outside the folder.
+  Configuration and chats stay in `%USERPROFILE%\.bos`, so a newer build can be
+  unzipped over the old one.
+
+- **The portable zip is self-contained by construction, not by a fixed list.**
+  `scripts/ci/package-windows.ps1` reads `bsh.exe`'s import table with `dumpbin`
+  and copies every DLL a clean Windows does not provide, resolving each name
+  from Visual Studio's redist directory first and the runner's `System32`
+  second. Windows components - `kernel32`, `user32`, `ucrtbase`, the
+  `api-ms-win-*` API sets - are never copied beside the binary, because the
+  loader ignores or refuses a private copy of them. An import with no source
+  fails the packaging instead of shipping a zip that only starts on a prepared
+  machine; the release job's artifact check, the release notes' install matrix
+  and both READMEs carry the new name and the unzip-and-run flow. The
+  `rust.yml` packaging job opens the zip it just built and asserts `bsh.exe`,
+  `vcruntime140.dll` and `msvcp140.dll` are inside, so a packager change that
+  drops the runtime fails on the pull request rather than at the tag.
+
 ## v4.1.26 (2026-11-23)
 
 - **The wheel chains out of a chat body into the transcript.** A tool-call body
