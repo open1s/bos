@@ -245,10 +245,14 @@ jobs:
           [IO.File]::WriteAllBytes($stub, [byte[]]::new(2097152))
           pwsh -NoProfile -File ./scripts/ci/package-windows.ps1 `
             -Version 1.0.0-ci -Binary $stub -OutDir target\ci-stub-package
-          if ($LASTEXITCODE -eq 0) {
+          $refusal = $LASTEXITCODE
+          if ($refusal -eq 0) {
             throw "the packager accepted a binary with no import table"
           }
-          Write-Host "the packager refused a binary with no import table (exit $LASTEXITCODE)"
+          Write-Host "the packager refused a binary with no import table (exit $refusal)"
+          # A step's exit status is the last native exit code, and the refusal
+          # above is the expected result: clear it or the job fails on success.
+          $LASTEXITCODE = 0
 
   msrv:
     name: Build at the declared MSRV
