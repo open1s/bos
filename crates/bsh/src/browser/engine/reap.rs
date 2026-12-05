@@ -1614,7 +1614,10 @@ mod tests {
         command.process_group(0);
         let mut leader = command.spawn().expect("a leader");
         let leader_pid = leader.id();
-        wait_for_argv(leader_pid, &marker);
+        // The leader writes its member's pid and exits at once, so by the first
+        // poll its /proc entry is a zombie that reports no argv. What the test
+        // needs from the leader is the group it led, not its command line: the
+        // member carries the marker, and the leader only has to be gone.
         let member = wait_for_pidfile(&member_pidfile);
         wait_for_argv(member, &marker);
         // The LEADER exits and is reaped; its group and its member do not.
