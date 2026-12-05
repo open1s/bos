@@ -30766,9 +30766,8 @@ fn a_picture_attached_in_the_terminal_reaches_the_turn() {
     let painted = (body.x..body.x + body.width)
         .flat_map(|x| (body.y..body.y + body.height).map(move |y| (x, y)))
         .filter(|(x, y)| {
-            u16::try_from(y * 90 + x)
-                .ok()
-                .and_then(|index| cells.get(usize::from(index)))
+            cells
+                .get(usize::from(y * 90 + x))
                 .is_some_and(|cell| cell.symbol().contains('\u{1b}'))
         })
         .count();
