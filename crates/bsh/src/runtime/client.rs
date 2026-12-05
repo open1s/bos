@@ -19,8 +19,8 @@ use std::time::Duration;
 use crate::runtime::contract::{
     ClientFrame, ClientInfo, ClientKind, CommandEnvelope, CommandOutcome, CommandPayload,
     ControlEnvelope, ControlPayload, Cursor, FederationReport, HostStatus, ImageAttachment,
-    PrincipalView, QueryEnvelope, QueryPayload, QueryResult, Request, Response, ResponseFrame,
-    ServerFrame, Subscribe, Target, Welcome,
+    ImageView, PrincipalView, QueryEnvelope, QueryPayload, QueryResult, Request, Response,
+    ResponseFrame, ServerFrame, Subscribe, Target, Welcome,
 };
 use crate::runtime::endpoint::{Endpoint, EndpointError};
 use crate::runtime::ids::{ClientInstanceId, CommandId, HostInstanceId, SessionId, WorkspaceId};
@@ -634,6 +634,21 @@ impl RuntimeClient {
         )
     }
 
+    /// Start one goal round: the agent continues the open goal by itself.
+    ///
+    /// A goal round is an ordinary turn with no reader prompt - its answer
+    /// streams into the chat the same way, and the round ends when the turn
+    /// ends. The caller keeps pursuing by asking again while the goal stays
+    /// active, which is what a client's own goal loop does.
+    pub fn advance_goal(&self, session_id: SessionId) -> Result<CommandOutcome, ClientError> {
+        self.command(
+            Some(session_id),
+            None,
+            CommandPayload::AdvanceGoal { session_id },
+            CommandId::new(),
+        )
+    }
+
     /// Cancel one execution.
     pub fn cancel_execution(
         &self,
@@ -912,6 +927,35 @@ impl RuntimeClient {
             QueryPayload::CallDetail { session_id, index },
         ) {
             Ok(QueryResult::CallDetail { call }) => Ok(call.map(|call| *call)),
+            Ok(other) => Err(ClientError::Contract(format!(
+                "unexpected query result {other:?}"
+            ))),
+            Err(error) if older_host(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// One stored picture: the bytes a timeline row only labels.
+    ///
+    /// The timeline ships a name and a size per picture; a reader who opens one
+    /// row asks for that picture alone, and the answer is the store's own data
+    /// URL. `None` when the Host predates the query, which leaves the row's
+    /// label as the whole of what this client can draw.
+    pub fn image(
+        &self,
+        session_id: SessionId,
+        row: usize,
+        index: usize,
+    ) -> Result<Option<ImageView>, ClientError> {
+        match self.query(
+            Some(session_id),
+            QueryPayload::Image {
+                session_id,
+                row,
+                index,
+            },
+        ) {
+            Ok(QueryResult::Image { image }) => Ok(Some(image)),
             Ok(other) => Err(ClientError::Contract(format!(
                 "unexpected query result {other:?}"
             ))),
@@ -1329,6 +1373,19 @@ fn accepted_operation(outcome: &CommandOutcome) -> Result<String, ClientError> {
     }
 }
 
+/// The outcome of a mutation, read as the success path its caller needs.
+///
+/// A refusal travels back as an `Ok` outcome that carries a rejection, because
+/// nothing was mutated and the answer is still an answer. A terminal that
+/// renders a command's effect therefore has to ask this question first:
+/// `Ok(_)` alone says the Host replied, not that it accepted.
+pub(crate) fn accepted(outcome: &CommandOutcome) -> Result<(), ClientError> {
+    match outcome {
+        CommandOutcome::Accepted { .. } => Ok(()),
+        CommandOutcome::Rejected { rejection, .. } => Err(rejection_error(rejection.clone())),
+    }
+}
+
 fn write_request(writer: &mut Conn, request_id: u64, request: &Request) -> Result<(), ClientError> {
     let frame = ClientFrame {
         request_id,
@@ -1534,9 +1591,7 @@ mod tests {
         source.stall_after = Some(10_000);
         let mut frames = FrameReader::default();
         assert!(
-            frames
-                .next(&mut source, MAX_RESPONSE_BYTES)
-                .is_err(),
+            frames.next(&mut source, MAX_RESPONSE_BYTES).is_err(),
             "a peer that stops mid-frame is an error, not a short frame"
         );
         assert_eq!(frames.buf.len(), 10_000);
@@ -1553,5 +1608,40 @@ mod tests {
         let mut frames = FrameReader::default();
         let error = frames.next(&mut source, 4_000).expect_err("limit");
         assert!(error.to_string().contains("frame exceeds"));
+    }
+
+    /// A refusal arrives as an `Ok` outcome that carries the rejection, so a
+    /// client that renders a command's effect must ask [`accepted`] rather than
+    /// match `Ok(_)`: matching `Ok(_)` would report a mutation the Host never
+    /// made, and would drop the message that says why it did not.
+    #[test]
+    fn a_rejected_outcome_is_not_an_acceptance() {
+        use super::{ClientError, accepted};
+        use crate::runtime::contract::{CommandOutcome, Rejection, RejectionCode};
+        use crate::runtime::ids::{CommandId, OperationId};
+
+        let done = CommandOutcome::Accepted {
+            command_id: CommandId::new(),
+            operation_id: OperationId::new("op-1"),
+            accepted_at: chrono::Utc::now(),
+        };
+        assert!(accepted(&done).is_ok(), "an acceptance is the success path");
+
+        let refused = CommandOutcome::Rejected {
+            command_id: CommandId::new(),
+            rejection: Rejection {
+                code: RejectionCode::Conflict,
+                message: "session already has a goal in state active".to_string(),
+            },
+        };
+        let error = accepted(&refused).expect_err("a refusal is not an acceptance");
+        assert!(
+            matches!(error, ClientError::Conflict(_)),
+            "the refusal keeps its contract class: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("already has a goal"),
+            "the Host's reason survives: {error}"
+        );
     }
 }

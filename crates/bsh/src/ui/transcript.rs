@@ -664,10 +664,15 @@ pub(crate) fn code_lang(name: &str, args: &str) -> Option<&'static str> {
 
 /// The input a step's body shows: a command as the command itself, a
 /// run_code step as its Python source, anything else as its raw arguments.
-fn tool_input_text(name: &str, args: &str) -> String {
+///
+/// Both surfaces that open a call read it here, so the chat's step body and the
+/// trajectory pane's card show the same input. The command decodes exactly,
+/// keeping the lines a script was written with: this is a body, and flattening
+/// belongs to the one-line summary above it.
+pub(crate) fn tool_input_text(name: &str, args: &str) -> String {
     match name {
-        "bash" | "run_command" | "terminal" => {
-            json_field(args, "command").unwrap_or_else(|| args.to_string())
+        "bash" | "shell" | "exec" | "run" | "run_command" | "terminal" => {
+            json_field_exact(args, "command").unwrap_or_else(|| args.to_string())
         }
         "run_code" => json_field_exact(args, "code").unwrap_or_else(|| args.to_string()),
         _ => args.to_string(),

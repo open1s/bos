@@ -45,6 +45,8 @@ pub(crate) enum GoalRequest {
     Pause,
     /// `/goal resume`
     Resume,
+    /// `/goal run`: pursue the goal now, and after each round settles.
+    Run,
     /// `/goal clear`
     Clear,
     /// `/goal edit` with no replacement.
@@ -55,7 +57,7 @@ pub(crate) enum GoalRequest {
 ///
 /// The commands the reference's command plane owns here take a line: `/plan`
 /// (hint [off|message]), `/goal`
-/// ([objective|clear|edit objective|pause|resume]) and `/compact`.
+/// ([objective|clear|edit objective|pause|resume|run]) and `/compact`.
 /// `/compact` takes NO arguments - the shipped command returns its usage line
 /// when rawInput.trim() is non-empty - so the raw argument travels to the
 /// handler, which owns that refusal rather than the parser. Anything else, or a
@@ -89,6 +91,7 @@ pub(crate) fn parse_goal_request(rest: &str) -> GoalRequest {
         "clear" => return GoalRequest::Clear,
         "pause" => return GoalRequest::Pause,
         "resume" => return GoalRequest::Resume,
+        "run" => return GoalRequest::Run,
         "edit" => return GoalRequest::InvalidEdit,
         _ => {}
     }

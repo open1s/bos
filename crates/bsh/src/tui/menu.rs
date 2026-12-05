@@ -334,8 +334,12 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "/goal",
-        detail: "show or change the session goal",
-        bare: false,
+        detail: "show or change the session goal; `run` keeps working it",
+        // The grammar gives the bare line a verb: `/goal` shows the goal. A
+        // row that opened its argument list instead would make the reader's
+        // first Enter put the highlight on a verb they never asked for - and
+        // the first word of that list is `clear`.
+        bare: true,
         arguments: Arguments::Words(&[
             Word {
                 text: "clear",
@@ -348,6 +352,10 @@ const COMMANDS: &[Command] = &[
             Word {
                 text: "resume",
                 detail: "arm it again",
+            },
+            Word {
+                text: "run",
+                detail: "pursue it: a round now, and each one after the last",
             },
         ]),
     },
@@ -1291,10 +1299,24 @@ mod tests {
         let (mut input, mut cursor) = ("/go".to_string(), 3);
         assert_eq!(
             menu.accept(&mut input, &mut cursor),
+            Some(Accepted::Insert(true)),
+            "`/goal` with no argument is the show verb, so the row runs it"
+        );
+        assert_eq!(
+            input, "/goal",
+            "a row that runs leaves the line the reader types, not a space"
+        );
+
+        // A command that needs the word it takes leaves the space for it.
+        let mut menu = Menu::default();
+        menu.sync("/pur", 4, None, &[], &[]);
+        let (mut input, mut cursor) = ("/pur".to_string(), 4);
+        assert_eq!(
+            menu.accept(&mut input, &mut cursor),
             Some(Accepted::Insert(false))
         );
-        assert_eq!(input, "/goal ");
-        assert_eq!(cursor, 6, "the cursor sits after the inserted space");
+        assert_eq!(input, "/purge ");
+        assert_eq!(cursor, 7, "the cursor sits after the inserted space");
 
         let mut menu = Menu::default();
         menu.sync("/plan", 5, None, &[], &[]);

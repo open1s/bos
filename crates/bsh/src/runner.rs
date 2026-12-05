@@ -2236,7 +2236,17 @@ mod tests {
             &context,
         ));
         assert!(first.is_ok(), "the first child turn runs: {first:?}");
-        let follow = crate::context::TurnContext::from_facts(&facts, true);
+        // The follow-up is the NEXT turn of the same live session: its
+        // time-context is a different block, so this covers the slot
+        // replacement and not only the identical-text skip.
+        let follow = crate::context::TurnContext::from_facts_at(
+            &facts,
+            true,
+            &crate::context::TimeFacts {
+                turn: 2,
+                elapsed: Some(9),
+            },
+        );
         let second = futures::executor::block_on(crate::caps::stream_child(
             &child,
             "second task".to_string(),
@@ -2260,6 +2270,19 @@ mod tests {
             1,
             "the identical snapshot is not stacked: {rows:?}"
         );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.starts_with(crate::context::TIME_CONTEXT_PREAMBLE))
+                .count(),
+            1,
+            "the expired time-context is replaced, not stacked: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with(crate::context::TIME_CONTEXT_PREAMBLE)
+                    && row.contains("preparing turn 2")),
+            "the surviving time-context is the follow-up's: {rows:?}"
+        );
         assert!(
             rows.iter().any(|row| row == "first task"),
             "first prompt kept: {rows:?}"
@@ -2267,6 +2290,98 @@ mod tests {
         assert!(
             rows.iter().any(|row| row == "second task"),
             "follow-up prompt present: {rows:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The loop both interfaces run - `Runner::spawn` in a window,
+    /// `AgentExecutor::execute` in a Host - injects through the one shared
+    /// assembly, so a live session that keeps its log asks the model for ONE
+    /// copy of each per-turn block, however many turns it runs. A copy per turn
+    /// is the duplicate injection a reader pays for in every later request.
+    #[test]
+    fn a_live_session_asks_for_one_copy_of_each_injected_block() {
+        /// The loop reports progress; this test reads the request instead.
+        struct Quiet;
+        impl crate::runtime::turn_core::TurnObserver for Quiet {}
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = capturing_agent(seen.clone());
+        let root = workspace("live-dedup");
+        std::fs::write(root.join("AGENTS.md"), "workspace rule").expect("the file");
+        let facts = crate::context::RuntimeFacts {
+            cwd: root.to_string_lossy().to_string(),
+            confined: true,
+            sandbox_reason: None,
+            permission: "workspace-write".to_string(),
+            preset: "standard".to_string(),
+            presets_disabled: false,
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        // Two turns of ONE live session: no re-seed between them, which is the
+        // continuation shape (a goal round, a child follow-up, a resumed turn).
+        for turn in 1..=2usize {
+            let spec = crate::runtime::turn_core::TurnSpec {
+                facts: &facts,
+                time: crate::context::TimeFacts {
+                    turn,
+                    elapsed: Some(5),
+                },
+                memory_state: crate::context_assembly::MemoryState::Disabled,
+                persona_complete: false,
+                session: "live-session",
+                transcript_len: 0,
+                auto_retain: None,
+                // An explanation is answered in prose: no corrective retry, so
+                // the captured request is the turn's one model call.
+                intent: Some(react::llm::ActionIntent::Explanation),
+                auxiliary_usage: None,
+                stop: Some(&stop),
+            };
+            let mut quiet = Quiet;
+            let outcome = futures::executor::block_on(crate::runtime::turn_core::run_turn(
+                &agent,
+                react::llm::Content::Text(format!("task {turn}")),
+                spec,
+                &mut quiet,
+            ));
+            assert_eq!(
+                outcome.terminal,
+                crate::runtime::turn_core::TurnTerminal::Completed,
+                "turn {turn} ends on an answer"
+            );
+        }
+        let rows = captured_text(&seen);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains("Instructions from: AGENTS.md"))
+                .count(),
+            1,
+            "one AGENTS.md block, not one per turn: {rows:?}"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.starts_with(crate::context::RUNTIME_CONTEXT_PREAMBLE))
+                .count(),
+            1,
+            "one runtime snapshot: {rows:?}"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.starts_with(crate::context::TIME_CONTEXT_PREAMBLE))
+                .count(),
+            1,
+            "the newest time-context replaces the expired one: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with(crate::context::TIME_CONTEXT_PREAMBLE)
+                    && row.contains("preparing turn 2")),
+            "the surviving time-context is the current turn's: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row == "task 1") && rows.iter().any(|row| row == "task 2"),
+            "both of the reader's turns are still in the request: {rows:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

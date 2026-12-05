@@ -16,7 +16,7 @@
 //! - Model work runs in a spawned task the Host owns. A client disconnect
 //!   removes a subscriber, never a turn.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
@@ -34,7 +34,7 @@ use crate::runtime::contract::{
     ApprovalDecision, ApprovalRequest, ApprovalStatus, ApprovalTarget, ApprovalView,
     CommandEnvelope, CommandOutcome, CommandPayload, ControlEnvelope, ControlPayload, Cursor,
     CursorExpired, EventEnvelope, EventPayload, ExecutionActivity, ExecutionStatus, GoalState,
-    HostActivity, HostPhase, HostStatus, ImageAttachment, ImageRef, MAX_IMAGE_BYTES,
+    HostActivity, HostPhase, HostStatus, ImageAttachment, ImageRef, ImageView, MAX_IMAGE_BYTES,
     MAX_MESSAGE_IMAGE_BYTES, MAX_MESSAGE_IMAGES, MessageRole, PlanItemStatus, PlanItemView,
     PrincipalView, ProtocolError, ProtocolErrorCode, QueryEnvelope, QueryPayload, QueryResult,
     Rejection, RejectionCode, Request, Response, SessionConfig, SessionGoalView, SessionProjection,
@@ -257,6 +257,12 @@ struct Inner {
     /// either, and the row it closes should carry what the reader watched
     /// instead of a turn that silently never thought.
     live_reasoning: HashMap<ExecutionId, String>,
+    /// The live executions that are GOAL rounds instead of reader prompts.
+    ///
+    /// A round that ends badly has to stop the loop rather than spend the cap,
+    /// and only the round's own record says it was one: the stored transcript
+    /// of a round looks like any other answer.
+    goal_rounds: HashSet<ExecutionId>,
     /// Steered messages by ticket, until the turn takes or hands them back.
     pending_steers: HashMap<u64, PendingSteer>,
     /// The next ticket handed to a steer; it identifies the message in the
@@ -468,6 +474,7 @@ impl RuntimeHost {
                 turn_rows: HashMap::new(),
                 live_text: HashMap::new(),
                 live_reasoning: HashMap::new(),
+                goal_rounds: HashSet::new(),
                 pending_steers: HashMap::new(),
                 next_steer_ticket: 1,
                 ledger: HashMap::new(),
@@ -1015,6 +1022,7 @@ impl Core {
                 | QueryPayload::SessionTimeline { .. }
                 | QueryPayload::LoadOlderTimeline { .. }
                 | QueryPayload::CallDetail { .. }
+                | QueryPayload::Image { .. }
                 | QueryPayload::TrajectoryPage { .. }
                 | QueryPayload::Audit { .. }
                 | QueryPayload::Snapshot
@@ -1176,6 +1184,26 @@ impl Core {
                 QueryResult::CallDetail {
                     call: call.map(Box::new),
                 }
+            }
+            // One stored picture: the timeline named it and the reader opened
+            // the row, so the bytes of that one picture travel here - never
+            // with the page that labels it.
+            QueryPayload::Image {
+                session_id,
+                row,
+                index,
+            } => {
+                let id = session_id.to_string();
+                inner.repo.hydrate(&id);
+                let image = inner.repo.snapshot_of(&id).map_or_else(
+                    || ImageView {
+                        state: "unknown".to_string(),
+                        error: format!("session {id} is not in this workspace"),
+                        ..ImageView::default()
+                    },
+                    |session| super::session_repo::image_at(&session, row, index),
+                );
+                QueryResult::Image { image }
             }
             QueryPayload::Audit { session_id, page } => {
                 let id = session_id.to_string();
@@ -1989,6 +2017,9 @@ impl Core {
                     message_id,
                     text: text.clone(),
                     images: refs,
+                    // A reader's message opens its own prompt row; only a goal
+                    // round continues the work without one.
+                    goal_round: false,
                     command_id,
                     payload_hash: payload_hash.clone(),
                 })
@@ -2272,6 +2303,137 @@ impl Core {
                     ));
                 }
                 self.commit_goal(inner, *session_id, None, command_id, payload_hash)
+            }
+            CommandPayload::AdvanceGoal { session_id } => {
+                self.require_session(inner, envelope, *session_id)?;
+                let Some(goal) = Self::current_goal(inner, *session_id) else {
+                    return Err(Self::refuse(
+                        RejectionCode::NotFound,
+                        "session has no goal to advance",
+                    ));
+                };
+                // Only an open goal takes a round. A paused or settled one is
+                // the reader's to move - the client offers resume or a fresh
+                // goal - so this command never revives it behind their back.
+                if !goal.state.is_open() {
+                    return Err(Self::refuse(
+                        RejectionCode::Conflict,
+                        format!(
+                            "goal is {} and cannot advance",
+                            goal_state_label(goal.state)
+                        ),
+                    ));
+                }
+                // The cap edge is the window's driver's: an armed goal with no
+                // rounds left is BLOCKED with the stable code instead of being
+                // left active and silently stalled.
+                if goal.rounds >= goal.max_rounds {
+                    let blocked = SessionGoalView {
+                        state: GoalState::Blocked,
+                        blocked_reason: Some(format!(
+                            "round-limit: the goal round cap {} is spent",
+                            goal.max_rounds
+                        )),
+                        ..goal
+                    };
+                    return self.commit_goal(
+                        inner,
+                        *session_id,
+                        Some(blocked),
+                        command_id,
+                        payload_hash,
+                    );
+                }
+                let id = session_id.to_string();
+                // What the round reads is the transcript as it stands: the
+                // answer row the round opens is the turn's own, so the model is
+                // never handed its own empty placeholder as history.
+                let Some(stored) = inner.repo.snapshot_of(&id) else {
+                    return Err(Self::refuse(
+                        RejectionCode::NotFound,
+                        "session is not in the workspace store",
+                    ));
+                };
+                let transcript = crate::runtime::transcript::request_transcript(&stored);
+                let history = transcript
+                    .iter()
+                    .map(|message| HistoryMessage {
+                        role: match message.role {
+                            crate::model::Role::User => MessageRole::User,
+                            crate::model::Role::Assistant => MessageRole::Assistant,
+                        },
+                        text: message.text.clone(),
+                    })
+                    .collect();
+                let config = inner
+                    .projections
+                    .session(*session_id)
+                    .map(|session| session.config.clone())
+                    .unwrap_or_default();
+                // The window writes this same lock file. A round cannot run
+                // beside a turn somebody already started in this chat.
+                let Some(turn_lock) = inner.repo.try_turn_lock(&id) else {
+                    return Err(Self::refuse(
+                        RejectionCode::Conflict,
+                        "session is running a turn in the other interface",
+                    ));
+                };
+                let (store_row, goal) = match inner.repo.begin_goal_round(&id) {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        return Err(Self::refuse(RejectionCode::Internal, error.to_string()));
+                    }
+                };
+                let text = crate::state::goal_round_input(
+                    &goal.objective,
+                    goal.rounds,
+                    goal.max_rounds,
+                );
+                let message_id = MessageId::new();
+                let execution_id = ExecutionId::new();
+                let draft = EventDraft::new(EventPayload::TurnRequested {
+                    message_id,
+                    // The round's instruction is the model's input, not a
+                    // reader's message: it is not in the transcript, and it is
+                    // not carried here either, so a client that ignores
+                    // `goal_round` still cannot draw it as somebody typing.
+                    text: String::new(),
+                    images: Vec::new(),
+                    goal_round: true,
+                    command_id,
+                    payload_hash: payload_hash.clone(),
+                })
+                .session(*session_id)
+                .execution(execution_id)
+                .caused_by(command_id);
+                self.append_and_apply(inner, draft)
+                    .map_err(|error| self.journal_rejection(inner, &error))?;
+                inner.executions.insert(
+                    execution_id,
+                    ExecutionRecord {
+                        session_id: *session_id,
+                        message_id,
+                        status: ExecutionStatus::Queued,
+                        handle: None,
+                        steer: SteerHandle::default(),
+                    },
+                );
+                inner.turn_locks.insert(*session_id, turn_lock);
+                inner.goal_rounds.insert(execution_id);
+                Ok((
+                    Self::accepted(command_id, OperationId::new(execution_id)),
+                    Some(PreparedWork::Turn(PreparedTurn {
+                        execution_id,
+                        session_id: *session_id,
+                        text,
+                        images: Vec::new(),
+                        history,
+                        transcript,
+                        config,
+                        store_row: Some(store_row),
+                        goal: Some(goal),
+                    })),
+                ))
             }
             CommandPayload::SetFeedback { session_id, text } => {
                 self.require_session(inner, envelope, *session_id)?;
@@ -3547,6 +3709,10 @@ impl Core {
             Err(error) => Some(error.message.clone()),
             Ok(_) => None,
         };
+        // Whether this round failed, read before the outcome is moved into the
+        // fact it journals: a round that stopped is a round the loop must not
+        // repeat.
+        let round_failed = outcome.is_err();
         let partial = match &outcome {
             Err(error) => error.partial.clone(),
             Ok(_) => None,
@@ -3600,6 +3766,7 @@ impl Core {
                 // Close the stored answer row: the transcript is what a later
                 // turn replays and what the window shows, so a completed or
                 // failed turn is written down whichever interface asked for it.
+                let mut stored_ok = true;
                 if let Some(row) = inner.turn_rows.remove(&execution_id) {
                     // The commit carries the whole answer, so the streamed copy
                     // has done its job.
@@ -3640,6 +3807,7 @@ impl Core {
                         }
                         (None, None) => Ok(()),
                     };
+                    stored_ok = written.is_ok();
                     if let Err(error) = written {
                         log::warn!("session {session_id}: the turn was not stored: {error}");
                     }
@@ -3699,6 +3867,43 @@ impl Core {
                         inner.projections.install(projection);
                     }
                     inner.repo.clear_goal_progress(&id);
+                }
+                // A goal round that stopped says so durably: the loop belongs
+                // to a client, so the goal's own phase is what ends it. A
+                // failed round pauses the goal - resumable, and visible in the
+                // phase a client draws - while a round that changed no file is
+                // BLOCKED with the window's `no-progress` code, because
+                // repeating a round that read the same files only pays for them
+                // twice.
+                if inner.goal_rounds.remove(&execution_id) {
+                    let id = session_id.to_string();
+                    let changed = stored_ok
+                        && inner
+                            .repo
+                            .snapshot_of(&id)
+                            .and_then(|session| {
+                                session.messages.last().map(|message| message.tools.clone())
+                            })
+                            .is_some_and(|tools| crate::runtime::goal_evidence::edits(&tools));
+                    let stopped = if round_failed {
+                        inner.repo.pause_goal(&id)
+                    } else if !changed {
+                        inner.repo.block_goal(&id, "no-progress", "the goal round changed no file")
+                    } else {
+                        None
+                    };
+                    if let Some(goal) = stopped {
+                        let draft = EventDraft::new(EventPayload::GoalChanged {
+                            goal: Some(goal),
+                            command_id: None,
+                            payload_hash: None,
+                        })
+                        .session(session_id)
+                        .execution(execution_id);
+                        if let Err(error) = self.append_and_apply(&mut inner, draft) {
+                            self.fail_closed(&mut inner, &error);
+                        }
+                    }
                 }
                 if let Some(auto) = auto_compaction {
                     let id = session_id.to_string();

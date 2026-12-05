@@ -34,9 +34,9 @@ use crate::model::{
     ToolEvent, TurnPart,
 };
 use crate::runtime::contract::{
-    CompactionOutcomeView, ContextInjectionView, GoalState, ImageRef, MessagePart, MessageRole,
-    MessageView, PlanItemStatus, PlanItemView, SessionConfig, SessionGoalView, SessionProjection,
-    SessionSummary, ToolCallStatus, ToolCallView, TurnUsage,
+    CompactionOutcomeView, ContextInjectionView, GoalState, ImageRef, ImageView, MessagePart,
+    MessageRole, MessageView, PlanItemStatus, PlanItemView, SessionConfig, SessionGoalView,
+    SessionProjection, SessionSummary, ToolCallStatus, ToolCallView, TurnUsage,
 };
 use crate::runtime::ids::{MessageId, SessionId};
 use crate::store::Store;
@@ -527,6 +527,56 @@ impl SessionRepo {
         Ok(base)
     }
 
+    /// Open one GOAL round: count it and write the answer row it streams into.
+    ///
+    /// A round has no reader prompt, so the document grows the answer row
+    /// alone - the row the turn's text and tool facts land on, and the same row
+    /// the window's own goal driver opens. The round is counted before the
+    /// model is asked anything, so a client that reconnects mid-round reads the
+    /// round it is on rather than the one before it.
+    ///
+    /// The contract's goal view carries no separate activation latch, so an
+    /// active goal with rounds left is armed here: a paused goal was resumed by
+    /// the command that got this far, and that command is the reader's own
+    /// statement to keep going.
+    pub(crate) fn begin_goal_round(
+        &mut self,
+        id: &str,
+    ) -> Result<(usize, Goal), SessionRepoError> {
+        // The window must be in memory before a row is appended, for the reason
+        // `begin_turn` rehydrates first: the save refuses a metadata-only row
+        // that grew a message.
+        self.store.rehydrate(id);
+        let Some(session) = self.store.session_mut(id) else {
+            return Err(SessionRepoError::Missing(id.to_string()));
+        };
+        let opened = crate::runtime::clock::now();
+        let base = session.loaded_from + session.messages.len();
+        let Some(goal) = session.goal.as_mut() else {
+            return Err(SessionRepoError::Missing(id.to_string()));
+        };
+        if !goal.can_advance() && goal.state.is_open() && !goal.exhausted() {
+            goal.arm();
+        }
+        if !goal.advance() {
+            let state = format!("{:?}", goal.state);
+            return Err(SessionRepoError::Store(format!(
+                "goal takes no round in state {state} at round {}",
+                goal.rounds
+            )));
+        }
+        let goal = goal.clone();
+        let mut answer = ChatMessage::assistant();
+        // The round's clock starts when the round does: the heading above the
+        // answer reads as the moment the agent picked the work back up.
+        answer.timing_mut().start = Some(opened);
+        session.messages.push(answer);
+        session.updated_at = opened;
+        let session = session.clone();
+        self.save_document(&session)?;
+        Ok((base, goal))
+    }
+
     /// Insert one steered user row in front of the turn's answer row.
     ///
     /// The row is written where the running turn took the message, so the
@@ -893,6 +943,50 @@ impl SessionRepo {
             let session = session.clone();
             let _ = self.save_document(&session);
         }
+    }
+
+    /// Stop pursuing the goal without settling it after a failed round.
+    ///
+    /// The window disarms continuation and leaves the phase active; this Host's
+    /// goal view carries no activation latch, so the same stop reads as a
+    /// pause: both are "stopped and resumable", and reaching the goal again
+    /// starts the rounds again. Returns the goal as the journal fact carries it.
+    pub(crate) fn pause_goal(&mut self, id: &str) -> Option<SessionGoalView> {
+        self.change_goal(id, |goal| goal.pause())
+    }
+
+    /// Block the goal with the stable code a round that made no progress
+    /// earns. Returns the goal as the journal fact carries it.
+    pub(crate) fn block_goal(
+        &mut self,
+        id: &str,
+        code: &str,
+        message: &str,
+    ) -> Option<SessionGoalView> {
+        self.change_goal(id, |goal| {
+            goal.block(code, message.to_string())
+        })
+    }
+
+    /// Move one stored goal through `change`, save the document, and answer the
+    /// goal as a client reads it. `None` means the change did not take, so
+    /// there is nothing for the journal to announce.
+    fn change_goal(
+        &mut self,
+        id: &str,
+        change: impl FnOnce(&mut Goal) -> bool,
+    ) -> Option<SessionGoalView> {
+        let session = self.store.session_mut(id)?;
+        let goal = session.goal.as_mut()?;
+        // A change that did not take leaves nothing for the journal to
+        // announce, and nothing to save either.
+        if !change(goal) {
+            return None;
+        }
+        let applied = goal_view(goal);
+        let session = session.clone();
+        let _ = self.save_document(&session);
+        Some(applied)
     }
 
     /// Record the model's working plan.
@@ -1288,6 +1382,46 @@ pub(crate) fn call_at(session: &Session, index: usize) -> Option<ToolCallView> {
         seen += message.tools.len();
     }
     None
+}
+
+/// One stored picture, complete, by the row it rode and its place on that row.
+///
+/// The timeline ships the name and the size of every picture a turn carried and
+/// never the bytes: a page that only labels a picture would otherwise ship
+/// megabytes it never draws. A reader who opens one row asks for that picture
+/// alone, and the answer is the store's own data URL - the form a later turn
+/// replays to a provider - so a client decodes exactly the bytes the turn sent.
+///
+/// `row` is the global row index a message id is built from, not the page's
+/// local one: a long chat is held as its newest window, so a local index names
+/// a different row on the next load.
+pub(crate) fn image_at(session: &Session, row: usize, index: usize) -> ImageView {
+    let empty = |state: &str, why: &str| ImageView {
+        state: state.to_string(),
+        error: why.to_string(),
+        ..ImageView::default()
+    };
+    let Some(at) = row_in_window(session, row) else {
+        return empty("unknown", "that row is not in the loaded window");
+    };
+    let Some(url) = session
+        .messages
+        .get(at)
+        .and_then(|message| message.images.get(index))
+    else {
+        return empty("unknown", "that row carries no picture at that position");
+    };
+    match ImageRef::from_data_url(url) {
+        Some(reference) => ImageView {
+            state: "ready".to_string(),
+            name: reference.name,
+            mime: reference.mime,
+            bytes: reference.bytes,
+            url: url.clone(),
+            error: String::new(),
+        },
+        None => empty("unreadable", "the row's picture is not a data URL bsh sent"),
+    }
 }
 
 /// Cut every call's arguments and output to a preview, marking the cut.

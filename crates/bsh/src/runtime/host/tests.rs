@@ -187,6 +187,7 @@ impl Fixture {
             text: text.to_string(),
             command_id,
             images: Vec::new(),
+            goal_round: false,
             payload_hash: PayloadHash::of(&payload),
         })
         .session(session_id)

@@ -1755,6 +1755,22 @@ impl Shell {
                 )),
                 Err(_) => Some(lang.tr("goal.invalid")),
             },
+            // `run` is the driver said out loud: an armed goal starts its next
+            // round now, and a paused or blocked one is re-armed first. An
+            // already-armed goal refuses `resume` as a no-op rather than a
+            // failure, so that refusal still runs the round.
+            GoalRequest::Run => match self.state.resume_goal(&id) {
+                Ok(()) | Err(GoalRefusal::InvalidTransition) => {
+                    self.continue_goal(&id, cx);
+                    None
+                }
+                Err(GoalRefusal::Missing) => Some(crate::i18n::tr_args(
+                    lang,
+                    "goal.missing",
+                    &[("action", "run".to_string()), ("usage", usage)],
+                )),
+                Err(_) => Some(lang.tr("goal.invalid")),
+            },
             GoalRequest::Clear => Some(if self.state.clear_goal(&id) {
                 lang.tr("goal.cleared")
             } else {

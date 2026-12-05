@@ -255,10 +255,9 @@ impl TurnContext {
     /// time-context) is prepended. Duplicate session-scope injection is
     /// therefore impossible by construction, not by caller discipline.
     ///
-    /// A fresh instructions block also SUPERSEDES the expired one: when this
-    /// turn carries instructions, the history keeps only the current block,
-    /// so a changed AGENTS.md never leaves a stale copy beside the new one.
-    /// A render without instructions removes nothing.
+    /// A fresh block also SUPERSEDES the expired one for every per-turn slot:
+    /// the history keeps only the current snapshot, time-context and
+    /// instructions block. A slot this turn does not carry removes nothing.
     pub(crate) fn inject(&self, agent: &Agent) {
         let mut session = agent.session();
         let present: Vec<&str> = session.messages().iter().filter_map(message_text).collect();
@@ -275,25 +274,30 @@ impl TurnContext {
         if injected.is_empty() {
             return;
         }
-        let current = self.instructions.as_deref();
+        let slots = self.slots();
         let history = session.messages().iter().filter(|message| {
-            let Some(want) = current else {
+            let Some(text) = message_text(message) else {
                 return true;
             };
-            match message {
-                react::llm::LlmMessage::User { content } => content
-                    .as_text()
-                    .map(|text| !is_instructions_user_text(text) || text == want)
-                    .unwrap_or(true),
-                react::llm::LlmMessage::System { content }
-                | react::llm::LlmMessage::Developer { content } => {
-                    !is_instructions_user_text(content) || content == want
-                }
-                _ => true,
-            }
+            keep_current(&slots, text)
         });
         injected.extend(history.cloned());
         session.restore_messages(injected);
+    }
+
+    /// The per-turn slot each candidate block fills, when it fills one.
+    fn slots(&self) -> Vec<(ContextSlot, &str)> {
+        let mut slots = Vec::new();
+        if !self.snapshot.is_empty() {
+            slots.push((ContextSlot::Runtime, self.snapshot.as_str()));
+        }
+        if !self.time_context.is_empty() {
+            slots.push((ContextSlot::Time, self.time_context.as_str()));
+        }
+        if let Some(instructions) = &self.instructions {
+            slots.push((ContextSlot::Instructions, instructions.as_str()));
+        }
+        slots
     }
 
     /// The candidate blocks one inject would place, in order: the snapshot,
@@ -361,12 +365,14 @@ pub(crate) fn inject_snapshot(agent: &Agent, snapshot: &crate::context_assembly:
     }
     // No early return: even when no NEW block landed, a stale extension row
     // from the previous turn must still be dropped (issue #436).
-    let current_instructions = blocks
+    //
+    // The per-turn slots this turn fills: an earlier row of the same slot is
+    // stale and is dropped rather than kept beside the fresh one, so a long
+    // live session cannot stack one snapshot/AGENTS.md/time row per turn.
+    let slots: Vec<(ContextSlot, &str)> = blocks
         .iter()
-        .find(|(source, _)| {
-            *source == crate::context_assembly::ContextSource::WorkspaceInstructions
-        })
-        .map(|(_, text)| text.as_str());
+        .filter_map(|(source, text)| slot_of_source(*source).map(|slot| (slot, text.as_str())))
+        .collect();
     // Extension instructions are active for THIS turn only. A row injected on
     // an earlier turn is dropped unless the current selection re-injects it,
     // so a greeting never inherits the last extension task's workflow (issue
@@ -384,42 +390,17 @@ pub(crate) fn inject_snapshot(agent: &Agent, snapshot: &crate::context_assembly:
         .find(|(source, _)| *source == crate::context_assembly::ContextSource::Plan)
         .map(|(_, text)| text.as_str());
     let history = session.messages().iter().filter(|message| {
-        if let Some(text) = message_text(message)
-            && is_plan_context_text(text)
-            && Some(text) != current_plan
-        {
-            return false;
-        }
-        let Some(want) = current_instructions else {
-            return match message {
-                react::llm::LlmMessage::User { content } => content
-                    .as_text()
-                    .map(|text| !is_extension_context_text(text))
-                    .unwrap_or(true),
-                react::llm::LlmMessage::System { content }
-                | react::llm::LlmMessage::Developer { content } => {
-                    !is_extension_context_text(content)
-                }
-                _ => true,
-            };
+        let Some(text) = message_text(message) else {
+            return true;
         };
-        match message {
-            react::llm::LlmMessage::User { content } => content
-                .as_text()
-                .map(|text| {
-                    (!is_instructions_user_text(text) && !is_extension_context_text(text))
-                        || text == want
-                        || active_extensions.contains(text)
-                })
-                .unwrap_or(true),
-            react::llm::LlmMessage::System { content }
-            | react::llm::LlmMessage::Developer { content } => {
-                (!is_instructions_user_text(content) && !is_extension_context_text(content))
-                    || content == want
-                    || active_extensions.contains(content.as_str())
-            }
-            _ => true,
+        if is_plan_context_text(text) {
+            return Some(text) == current_plan;
         }
+        // An extension row is active only while this turn re-selects it.
+        if is_extension_context_text(text) {
+            return active_extensions.contains(text);
+        }
+        keep_current(&slots, text)
     });
     injected.extend(history.cloned());
     session.restore_messages(injected);
@@ -437,6 +418,74 @@ fn message_text(message: &react::llm::LlmMessage) -> Option<&str> {
         | react::llm::LlmMessage::Developer { content } => Some(content.as_str()),
         _ => None,
     }
+}
+
+/// A context block that describes the CURRENT turn only.
+///
+/// The runtime snapshot, the time-context and the workspace instructions are
+/// state, not history: an earlier turn's copy is stale and must not ride the
+/// request beside the fresh one. Deduping them by exact text is not enough -
+/// a snapshot moves when the plan, the branch or the workspace layout moves,
+/// and the time-context moves on EVERY turn - so a live session (a child
+/// continuation, which keeps its log) used to stack one row per turn. Named by
+/// slot, the newest copy REPLACES the previous one instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextSlot {
+    /// The runtime snapshot: cwd, layout, sandbox, permission, preset.
+    Runtime,
+    /// The time-context: sampled instant, zone, elapsed span.
+    Time,
+    /// The framed workspace instructions (AGENTS.md and friends).
+    Instructions,
+}
+
+/// The slot a single-valued context source fills, by its label.
+fn slot_of_source(source: crate::context_assembly::ContextSource) -> Option<ContextSlot> {
+    use crate::context_assembly::ContextSource;
+    match source {
+        ContextSource::HostRuntime => Some(ContextSlot::Runtime),
+        ContextSource::TimeContext => Some(ContextSlot::Time),
+        ContextSource::WorkspaceInstructions => Some(ContextSlot::Instructions),
+        _ => None,
+    }
+}
+
+/// The slot a session row fills, from either shape an inject writes: a typed
+/// provider envelope (whose footer names its source) or the raw render the
+/// child path places. The latter has no footer, so it is recognised by its own
+/// preamble - and the instructions frame is recognised even when the byte
+/// budget dropped its intro, which prose matching used to miss.
+fn context_slot(text: &str) -> Option<ContextSlot> {
+    if let Some(label) = crate::context_assembly::envelope_source(text) {
+        return Some(match label {
+            "host-runtime" => ContextSlot::Runtime,
+            "time-context" => ContextSlot::Time,
+            "workspace-instructions" => ContextSlot::Instructions,
+            _ => return None,
+        });
+    }
+    if text.starts_with(RUNTIME_CONTEXT_PREAMBLE) {
+        return Some(ContextSlot::Runtime);
+    }
+    if text.starts_with(TIME_CONTEXT_PREAMBLE) {
+        return Some(ContextSlot::Time);
+    }
+    is_instructions_user_text(text).then_some(ContextSlot::Instructions)
+}
+
+/// Whether a history row may stay, given the blocks this turn carries.
+///
+/// A row in a per-turn slot stays only when it IS this turn's block. A slot
+/// this turn does not carry (`slots` has no entry) removes nothing: absence of
+/// a fresh render is not a removal.
+fn keep_current(slots: &[(ContextSlot, &str)], text: &str) -> bool {
+    let Some(slot) = context_slot(text) else {
+        return true;
+    };
+    slots
+        .iter()
+        .find(|(candidate, _)| *candidate == slot)
+        .is_none_or(|(_, want)| *want == text)
 }
 
 /// Whether a row carries an extension-provided context block.
@@ -479,12 +528,24 @@ pub(crate) fn is_injected_user_text(text: &str) -> bool {
 ///
 /// The session-wide inject check uses it to find the session's one AGENTS.md
 /// block: an identical block is kept in place, an expired one is removed when
-/// a fresh render replaces it.
+/// a fresh render replaces it. Three shapes count, and the render's budget is
+/// not allowed to hide the block from this check: an over-budget render drops
+/// the reference's intro sentence, and prose matching on that sentence alone
+/// used to leave the expired block behind beside the fresh one.
 pub(crate) fn is_instructions_user_text(text: &str) -> bool {
+    // The typed request names its source structurally.
+    if crate::context_assembly::envelope_source(text) == Some("workspace-instructions") {
+        return true;
+    }
     // The framed instructions may now sit inside an <untrusted_context>
     // envelope (system role, explicit data boundary), so the opener is not the
     // first byte any more.
-    text.contains("<system-reminder>") && text.contains("The following workspace instructions")
+    if !text.contains("<system-reminder>") {
+        return false;
+    }
+    text.contains(crate::instructions::INSTRUCTIONS_INTRO)
+        || text.contains("Workspace instruction budget")
+        || text.contains("Workspace instructions were omitted or truncated")
 }
 
 /// The most top-level entries the layout names.
@@ -1434,5 +1495,167 @@ mod tests {
             "the session block survives a render without instructions: {rows:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A long live session carries ONE row per per-turn slot. The time-context
+    /// changes on every turn and the snapshot changes whenever the facts do,
+    /// so exact-text dedup alone stacked a row (and an AGENTS.md refresh) per
+    /// turn: the newest copy must replace the previous one instead.
+    #[test]
+    fn a_long_live_session_keeps_one_row_per_slot() {
+        let root = scratch("dedup-long");
+        std::fs::write(root.join("AGENTS.md"), "workspace rule").expect("the file");
+        let provider = std::sync::Arc::new(agent::agent::agentic::LlmProvider::new());
+        let agent = Agent::new(agent::AgentConfig::default(), provider);
+        let f = facts(&rooted(&root));
+        for turn in 1..=4u32 {
+            TurnContext::from_facts_at(
+                &f,
+                false,
+                &TimeFacts {
+                    turn: usize::try_from(turn).expect("a turn number"),
+                    elapsed: Some(u64::from(turn) * 5),
+                },
+            )
+            .inject(&agent);
+            agent
+                .session()
+                .add_user_content(react::llm::Content::Text(format!("task {turn}")));
+        }
+        let session = agent.session();
+        let rows: Vec<&str> = session.messages().iter().filter_map(message_text).collect();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.starts_with(TIME_CONTEXT_PREAMBLE))
+                .count(),
+            1,
+            "one time-context, the latest: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with(TIME_CONTEXT_PREAMBLE) && row.contains("turn 4")),
+            "the surviving time-context is the current turn's: {rows:?}"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.starts_with(RUNTIME_CONTEXT_PREAMBLE))
+                .count(),
+            1,
+            "one runtime snapshot: {rows:?}"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains("Instructions from: AGENTS.md"))
+                .count(),
+            1,
+            "one AGENTS.md block: {rows:?}"
+        );
+        assert_eq!(
+            rows.iter().filter(|row| row.starts_with("task ")).count(),
+            4,
+            "the reader's turns are still all there: {rows:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A snapshot that MOVED between turns (the facts changed, so its text is
+    /// new) replaces the previous one instead of riding beside it.
+    #[test]
+    fn a_changed_snapshot_replaces_the_expired_one() {
+        let root = scratch("dedup-snapshot");
+        let provider = std::sync::Arc::new(agent::agent::agentic::LlmProvider::new());
+        let agent = Agent::new(agent::AgentConfig::default(), provider);
+        let confined = facts(&rooted(&root));
+        TurnContext::from_facts(&confined, false).inject(&agent);
+        agent
+            .session()
+            .add_user_content(react::llm::Content::Text("first".to_string()));
+        // The shell was released: the snapshot's sandbox line now differs.
+        let mut released = confined.clone();
+        released.confined = false;
+        released.sandbox_reason = Some(SANDBOX_RELEASED_REASON);
+        let next = TurnContext::from_facts(&released, false);
+        assert_ne!(
+            next.snapshot,
+            TurnContext::from_facts(&confined, false).snapshot
+        );
+        next.inject(&agent);
+
+        let session = agent.session();
+        let rows: Vec<&str> = session.messages().iter().filter_map(message_text).collect();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.starts_with(RUNTIME_CONTEXT_PREAMBLE))
+                .count(),
+            1,
+            "the expired snapshot is replaced, not stacked: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with(RUNTIME_CONTEXT_PREAMBLE)
+                    && row.contains("Sandbox: none")),
+            "the current facts are the ones the model reads: {rows:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The typed path (`inject_snapshot`) keeps ONE workspace-instructions
+    /// block across turns, including the over-budget render whose intro the
+    /// byte budget dropped: that shape used to escape the prose check and
+    /// leave the expired AGENTS.md block beside the fresh one.
+    #[test]
+    fn the_typed_path_keeps_one_instructions_block_across_turns() {
+        use crate::context_assembly::{
+            AssemblySnapshot, ContextBlock, ContextSource, SourceVersions,
+        };
+        let provider = std::sync::Arc::new(agent::agent::agentic::LlmProvider::new());
+        let agent = Agent::new(agent::AgentConfig::default(), provider);
+        let budget_render = |body: &str| {
+            format!(
+                "<system-reminder>\nWorkspace instruction budget {b}\nWorkspace instructions were omitted or truncated to fit the configured byte budget.\n\nInstructions from: AGENTS.md\n\n{body}\n</system-reminder>",
+                b = crate::instructions::MAX_RENDERED_BYTES
+            )
+        };
+        let snapshot = |body: &str| {
+            AssemblySnapshot::build(
+                vec![ContextBlock {
+                    source: ContextSource::WorkspaceInstructions,
+                    trust: ContextSource::WorkspaceInstructions.trust(),
+                    text: body.to_string(),
+                    token_estimate: 4,
+                    provenance: Some("AGENTS.md".to_string()),
+                }],
+                SourceVersions::default(),
+                None,
+            )
+        };
+        let count = |agent: &Agent| {
+            agent
+                .session()
+                .messages()
+                .iter()
+                .filter_map(message_text)
+                .filter(|row| is_instructions_user_text(row))
+                .count()
+        };
+
+        assert!(is_instructions_user_text(&budget_render("old rule")));
+        crate::context::inject_snapshot(&agent, &snapshot(&budget_render("old rule")));
+        agent
+            .session()
+            .add_user_content(react::llm::Content::Text("first".to_string()));
+        crate::context::inject_snapshot(&agent, &snapshot(&budget_render("new rule")));
+        assert_eq!(count(&agent), 1, "one current instructions row, not two");
+
+        let session = agent.session();
+        let rows: Vec<&str> = session.messages().iter().filter_map(message_text).collect();
+        assert!(
+            rows.iter().any(|row| row.contains("new rule")),
+            "the fresh block rides: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("old rule")),
+            "the expired block is gone: {rows:?}"
+        );
     }
 }

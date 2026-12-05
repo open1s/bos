@@ -353,29 +353,38 @@ impl Projections {
                 message_id,
                 text,
                 images,
+                goal_round,
                 ..
             } => {
                 let Some(projection) = self.sessions.get_mut(&session_id) else {
                     return;
                 };
-                projection.messages.push(MessageView {
-                    message_id: *message_id,
-                    role: MessageRole::User,
-                    text: text.clone(),
-                    reasoning: String::new(),
-                    at: event.occurred_at,
-                    execution_id: event.execution_id,
-                    compaction: false,
-                    usage: None,
-                    // The turn's injections are known only once the request is
-                    // assembled; `ContextInjected` lands them on this row while
-                    // the turn runs, and the commit repeats the same list.
-                    injections: Vec::new(),
-                    // Named while the turn runs, so a transcript drawn before
-                    // the answer exists already shows what was attached.
-                    images: images.clone(),
-                    parts: Vec::new(),
-                });
+                // A goal round is the agent continuing its own work, so it has
+                // no prompt row: the answer row below is the whole turn. A
+                // round with a row here would read as somebody typing
+                // `<goal_round>` at the model.
+                if !*goal_round {
+                    projection.messages.push(MessageView {
+                        message_id: *message_id,
+                        role: MessageRole::User,
+                        text: text.clone(),
+                        reasoning: String::new(),
+                        at: event.occurred_at,
+                        execution_id: event.execution_id,
+                        compaction: false,
+                        usage: None,
+                        // The turn's injections are known only once the request
+                        // is assembled; `ContextInjected` lands them on this row
+                        // while the turn runs, and the commit repeats the same
+                        // list.
+                        injections: Vec::new(),
+                        // Named while the turn runs, so a transcript drawn
+                        // before the answer exists already shows what was
+                        // attached.
+                        images: images.clone(),
+                        parts: Vec::new(),
+                    });
+                }
                 if let Some(execution_id) = event.execution_id {
                     projection.executions.push(ExecutionView {
                         execution_id,
@@ -1051,6 +1060,7 @@ mod tests {
                     command_id: CommandId::new(),
                     payload_hash: PayloadHash::of(&format!("q{step}")),
                     images: Vec::new(),
+                    goal_round: false,
                 },
             ));
             projections.apply(&event(
@@ -1087,6 +1097,7 @@ mod tests {
                 command_id: CommandId::new(),
                 payload_hash: PayloadHash::of(&"requested"),
                 images: Vec::new(),
+                goal_round: false,
             },
         );
         requested.execution_id = Some(execution_id);
@@ -1165,6 +1176,7 @@ mod tests {
                 command_id: CommandId::new(),
                 payload_hash: PayloadHash::of(&"requested"),
                 images: Vec::new(),
+                goal_round: false,
             },
         );
         requested.execution_id = Some(execution_id);
@@ -1235,6 +1247,7 @@ mod tests {
                 command_id: CommandId::new(),
                 payload_hash: PayloadHash::of(&"requested"),
                 images: Vec::new(),
+                goal_round: false,
             },
         );
         requested.execution_id = Some(execution_id);
@@ -1318,6 +1331,7 @@ mod tests {
                 command_id: CommandId::new(),
                 payload_hash: PayloadHash::of(&"in flight"),
                 images: Vec::new(),
+                goal_round: false,
             },
         ));
         let source_rows = projections.session(source).expect("the source answers");

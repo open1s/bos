@@ -502,6 +502,18 @@ impl ContextBlock {
 /// in a transcript without searching for their prose.
 pub(crate) const CONTEXT_ENVELOPE_MARKER: &str = "<!-- bsh-context ";
 
+/// The source label a provider envelope names, when the row carries one.
+///
+/// The footer is the row's structural identity - `<!-- bsh-context
+/// source="workspace-instructions" trust="harness-policy" -->` - so a caller
+/// can tell one turn's block from another's without matching its prose. The
+/// label is one of [`ContextSource::label`].
+pub(crate) fn envelope_source(text: &str) -> Option<&str> {
+    let rest = text.rsplit_once(CONTEXT_ENVELOPE_MARKER)?.1;
+    let source = rest.strip_prefix("source=\"")?;
+    source.split_once('"').map(|(label, _)| label)
+}
+
 /// The immutable per-request assembly snapshot (issue #346): the source of
 /// truth for both diagnostics and accounting. Blocks are ordered by source;
 /// the fingerprint names the composition, never the content.
@@ -1245,6 +1257,23 @@ mod tests {
             again.fingerprint().content,
             "edited bytes change the keyed content identity"
         );
+    }
+
+    /// A row's source footer is its structural identity, so an inject can tell
+    /// one turn's block from another's without matching the block's prose.
+    #[test]
+    fn an_envelope_footer_names_its_source() {
+        let text =
+            "body\n<!-- bsh-context source=\"workspace-instructions\" trust=\"harness-policy\" -->";
+        assert_eq!(envelope_source(text), Some("workspace-instructions"));
+        let framed = "<system-reminder>\nx\n</system-reminder>\n<!-- bsh-context source=\"host-runtime\" trust=\"harness-policy\" -->";
+        assert_eq!(envelope_source(framed), Some("host-runtime"));
+        assert_eq!(
+            envelope_source(&format!("{CONTEXT_ENVELOPE_MARKER}manifest only")),
+            None,
+            "a marker without a named source is not an envelope"
+        );
+        assert_eq!(envelope_source("just the reader's words"), None);
     }
 
     /// The typed provider request is derived from the same snapshot as the

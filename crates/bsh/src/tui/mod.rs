@@ -68,8 +68,15 @@ fn attach_and_run(
     session: Option<SessionId>,
     workspace: Option<PathBuf>,
 ) -> Result<(), String> {
+    // The terminal is asked what it can paint a picture with before the event
+    // loop reads a key: the query reads the terminal's reply from the same
+    // standard input the keys come from, so it has to go first. Whether it
+    // answers Kitty, iTerm2, Sixel or nothing at all is the difference between
+    // an opened screenshot a reader can read and a column of half blocks.
+    let graphics = images::Graphics::detect();
     let mut app =
         app::App::connect(data_dir, session, workspace).map_err(|error| error.to_string())?;
+    app.use_graphics(graphics);
     let mut terminal = term::Terminal::new().map_err(|error| format!("terminal: {error}"))?;
     let outcome = event_loop(&mut app, &mut terminal);
     // The composer is client state, not a Host fact: the last line typed for a
@@ -196,6 +203,11 @@ fn event_loop(app: &mut app::App, terminal: &mut term::Terminal) -> Result<(), S
                     })
                     .collect();
                 frame.render_widget(Paragraph::new(lines).style(app.page_style()), area);
+                // The picture the reader opened is painted over the blank body
+                // its card left, and only after the rows: the terminal's own
+                // protocol writes escape sequences into the cells, which the
+                // rows' own text filter must never see.
+                app.paint_picture(frame);
                 if let Some((row, column)) = cursor {
                     frame.set_cursor_position((column as u16, row as u16));
                 }

@@ -210,7 +210,7 @@ impl ImageAttachment {
         if !is_sent_image_mime(&self.mime) {
             return false;
         }
-        if self.base64.is_empty() || self.base64.len() % 4 != 0 {
+        if self.base64.is_empty() || !self.base64.len().is_multiple_of(4) {
             return false;
         }
         // Padding only closes a payload: a `=` in the middle is not base64 the
@@ -312,6 +312,32 @@ pub fn extension_of(mime: &str) -> &'static str {
         "image/gif" => "gif",
         _ => "png",
     }
+}
+
+/// One stored picture, as a client that asked to see it reads it.
+///
+/// A timeline row carries the name and the size and never the bytes: a
+/// transcript that paints a size label would otherwise ship megabytes it never
+/// draws, on every page and to every client. A reader who opens one asks for
+/// that one row, and the answer is the picture itself in the form the store
+/// keeps it - the `data:` URL a later turn replays - so a client decodes the
+/// same bytes a provider would.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageView {
+    /// `ready` when the bytes are here, `unknown` when no stored row holds a
+    /// picture at that position, `unreadable` when it cannot be handed over.
+    pub state: String,
+    /// File name the attachment row drew.
+    pub name: String,
+    /// MIME type the turn sent it as.
+    pub mime: String,
+    /// Decoded size of the picture, the number the row labels.
+    pub bytes: u64,
+    /// The picture itself, as `data:<mime>;base64,<payload>`; empty unless
+    /// `state` is `ready`.
+    pub url: String,
+    /// Why there is no picture, when there is none.
+    pub error: String,
 }
 
 /// Mutations an interface may request.
@@ -431,6 +457,26 @@ pub enum CommandPayload {
     /// Drop the session's goal.
     ClearGoal {
         /// Session whose goal is dropped.
+        session_id: SessionId,
+    },
+    /// Start one round of the session's goal.
+    ///
+    /// A goal is pursuit, not a note: the window's driver starts round one
+    /// when a goal is set, edited or resumed, and starts the next round when
+    /// one finishes, until the goal settles, is paused or blocks. A terminal
+    /// that only stored the goal would leave it standing still, so the round is
+    /// a Host command like any other fact.
+    ///
+    /// A round has no reader prompt: the model receives the round instruction
+    /// and the transcript grows the answer row alone, which is how a running
+    /// goal reads as the agent continuing its own work. The cap is the window's
+    /// as well: an armed goal with no rounds left is BLOCKED with the stable
+    /// `round-limit` code instead of being left active and silently stalled.
+    /// A goal that is paused, completed or blocked is refused with the state it
+    /// is in, because those are the states a client renders as "not ours to
+    /// run".
+    AdvanceGoal {
+        /// Session whose goal takes another round.
         session_id: SessionId,
     },
     /// Record the reader's note about one session, or clear it with blank text.
@@ -793,6 +839,22 @@ pub enum QueryPayload {
         /// The call's position in the projection's tool-call order.
         index: usize,
     },
+    /// One stored picture, the bytes a transcript row stands for.
+    ///
+    /// The timeline carries the name and the size of every picture a turn
+    /// carried, and never the bytes: a page would otherwise ship megabytes the
+    /// row only labels. A reader who opens one row asks for that row's picture
+    /// alone, in the `data:` form the store keeps, so a client decodes exactly
+    /// the bytes the turn sent a provider.
+    Image {
+        /// Session whose transcript holds the row.
+        session_id: SessionId,
+        /// The stored row's global index - the number a message id is built
+        /// from, not the index inside the loaded window.
+        row: usize,
+        /// The picture's place among the row's pictures.
+        index: usize,
+    },
     /// The workspace's bin: the sessions parked by `TrashSession`.
     ///
     /// This is the desktop's trash list. The rows are the same summaries
@@ -1112,6 +1174,17 @@ pub enum QueryResult {
         /// The call as the stored session holds it, with its full arguments
         /// and output.
         call: Option<Box<ToolCallView>>,
+    },
+    /// One stored picture, in the form the store keeps it.
+    ///
+    /// The answer to `QueryPayload::Image`: a timeline row carries a name and a
+    /// size, and opening the row is the one request that fetches the bytes.
+    /// `state` says whether there is a picture at all, so a client that asked
+    /// about a row that never held one is told rather than left decoding an
+    /// empty URL.
+    Image {
+        /// The picture, or the reason there is none.
+        image: ImageView,
     },
     /// Host status.
     Host {
@@ -2449,6 +2522,14 @@ pub enum EventPayload {
         /// journal written before version 4.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageRef>,
+        /// Whether this turn is a goal round instead of a reader's prompt.
+        ///
+        /// A round carries the model's own round instruction, so the transcript
+        /// grows the answer row and no user row: the agent is continuing its
+        /// work, not somebody typing to it. Absent reads as `false`, which is
+        /// the only shape a journal written before this field can have.
+        #[serde(default)]
+        goal_round: bool,
         /// Idempotency key.
         command_id: CommandId,
         /// Payload hash.

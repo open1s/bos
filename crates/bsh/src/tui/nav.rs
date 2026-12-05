@@ -292,7 +292,11 @@ pub(crate) fn lines(nav: &Nav, width: usize, rows: usize) -> (Vec<Row>, Vec<Opti
         }
         painted.push((session_row(title, *open, width), Some(Hit::Session(index))));
     }
-    if painted.len() + 1 < foot {
+    // New Session stands one clear row below the last session: the empty row
+    // is what tells starting a chat apart from opening one, so the gap is
+    // twice the pitch the session rows use.
+    if painted.len() + 2 < foot {
+        painted.push((blank(width), None));
         painted.push((
             vec![(pad(" + New Session...", width), Tone::Muted)],
             Some(Hit::NewSession),
@@ -356,6 +360,8 @@ fn compact_lines(nav: &Nav, width: usize, rows: usize) -> (Vec<Row>, Vec<Option<
     for (index, (_, open)) in nav.sessions.iter().enumerate() {
         painted.push((compact_session(*open, width), Some(Hit::Session(index))));
     }
+    // The compact rail keeps the same clear row above its New Session slot.
+    painted.push((blank(width), None));
     painted.push((vec![(pad(" +", width), Tone::Muted)], Some(Hit::NewSession)));
     painted.truncate(rows);
     while painted.len() < rows {
@@ -458,6 +464,33 @@ mod tests {
             .unwrap();
         assert_eq!(hits[new], Some(Hit::NewSession));
         assert!(painted.iter().any(|row| row.contains("Ctrl+Q Quit")));
+    }
+
+    #[test]
+    fn new_session_stands_a_clear_row_below_the_last_session() {
+        let mut nav = nav();
+        nav.sessions = vec![
+            ("Chat 1".to_string(), true),
+            ("Chat 2".to_string(), false),
+            ("Chat 3".to_string(), false),
+        ];
+        let (rows, hits) = lines(&nav, 30, 30);
+        let painted = text(&rows);
+        let last = painted
+            .iter()
+            .rposition(|row| row.contains("Chat 3"))
+            .unwrap();
+        let new = painted
+            .iter()
+            .position(|row| row.contains("New Session"))
+            .unwrap();
+        assert_eq!(
+            new,
+            last + 2,
+            "one empty row doubles the session pitch: {painted:#?}"
+        );
+        assert_eq!(hits[last + 1], None, "the gap names nothing");
+        assert!(painted[last + 1].is_empty(), "the gap is blank");
     }
 
     #[test]

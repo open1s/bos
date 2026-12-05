@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use chrono::{DateTime, Local, Utc};
+use ratatui::layout::{Rect, Size};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -22,13 +23,13 @@ use crate::runtime::contract::{
     ExtensionsReport, FederationGrantView, FederationPeerView, FederationReport, GoalState,
     HostStatus, ImageAttachment, JobOutputView, JobReport, JobRowView, McpServerView, MemoryReport,
     MemoryView, MessagePart, MessageRole, MessageView, PERMISSION_MODES, PlanItemStatus,
-    PlanItemView, Response,
-    ReviewChangeView, ReviewDiffView, ReviewReport, ServerFrame, SessionConfig,
-    SessionConfigChange, SessionProjection, SessionSummary, SettingEdit, SettingsReport,
-    SettingsRowView, SettingsSectionView, SkillView, SubagentReport, SubagentRunView,
-    SubscriptionClosedReason, TOOL_PREVIEW_MARKER, TaskAttemptView, TaskBoardReport,
-    TaskDetailReport, TaskRowView, ToolCallStatus, ToolCallView, TurnUsage, WorkspaceChangeView,
-    WorkspaceDiffView, WorkspaceEntryView, WorkspaceReport,
+    PlanItemView, Response, ReviewChangeView, ReviewDiffView, ReviewReport, ServerFrame,
+    SessionConfig, SessionConfigChange, SessionGoalView, SessionProjection, SessionSummary,
+    SettingEdit,
+    SettingsReport, SettingsRowView, SettingsSectionView, SkillView, SubagentReport,
+    SubagentRunView, SubscriptionClosedReason, TOOL_PREVIEW_MARKER, TaskAttemptView,
+    TaskBoardReport, TaskDetailReport, TaskRowView, ToolCallStatus, ToolCallView, TurnUsage,
+    WorkspaceChangeView, WorkspaceDiffView, WorkspaceEntryView, WorkspaceReport,
 };
 use crate::runtime::ids::{ApprovalId, CommandId, ExecutionId, SessionId};
 
@@ -69,6 +70,14 @@ const PAGE: usize = 10;
 /// Lines one wheel notch moves through the transcript. A notch is a small
 /// step - the reader is aiming at a line, not turning a page.
 const SCROLL: usize = 3;
+
+/// Rows one arrow key moves through a listing.
+///
+/// The scroll keys carry a notch's lines, which is what a document wants, but a
+/// listing has rows: a press that passed three of them would land Down on the
+/// fourth row and Up back on the first, skipping the rows in between. So the
+/// arrows step one row and the wheel and page keys keep their own steps.
+const ROW: isize = 1;
 
 /// Painted frames between two re-reads of an open child-run roster.
 ///
@@ -453,6 +462,25 @@ fn set_pane_len(total: usize) {
 }
 
 /// The content length of the pane in the last frame.
+/// The step one navigating key carries into a pane.
+///
+/// The arrows walk one row, the wheel keeps a notch's lines and the page keys
+/// keep a page. A pane that lists rows takes the smaller step even where it
+/// would scroll a document, because a listing that stepped three rows would
+/// jump Down from the first row to the fourth and Up straight back, skipping
+/// every row in between.
+fn walk_delta(key: &Key) -> isize {
+    match key {
+        Key::Up => -ROW,
+        Key::Down => ROW,
+        Key::ScrollUp => -(SCROLL as isize),
+        Key::ScrollDown => SCROLL as isize,
+        Key::PageUp => -(PAGE as isize),
+        Key::PageDown => PAGE as isize,
+        _ => 0,
+    }
+}
+
 /// Clamp one pane offset to the content the pane last drew.
 fn clamp_pane(offset: usize, delta: isize, rows: usize) -> usize {
     let rows = rows.max(2);
@@ -865,6 +893,27 @@ pub(crate) struct App {
     expanded_inject: RefCell<std::collections::HashSet<(usize, usize)>>,
     /// Each painted injection row and the block it discloses.
     inject_hits: RefCell<std::collections::HashMap<usize, (usize, usize)>>,
+    /// Each painted picture row and the stored picture it names: the global row
+    /// of the turn, and the picture's place on that row.
+    ///
+    /// A row carries the name and the size of a picture and never its bytes, so
+    /// the row a reader clicks is the name of the picture the Host is asked for.
+    image_hits: RefCell<std::collections::HashMap<usize, (usize, usize)>>,
+    /// The picture the reader opened, painted over the transcript.
+    ///
+    /// Read once, when the row is clicked, and drawn from what was read: a
+    /// photograph decoded again on every frame would make one open picture the
+    /// slowest thing in the terminal. It is also encoded once per size, so the
+    /// terminal's own protocol transmits the picture rather than re-encoding it
+    /// under every keystroke.
+    picture: Option<Picture>,
+    /// The terminal's own image protocol, asked for once on the way in.
+    ///
+    /// A terminal that speaks none paints the picture as half blocks, which is
+    /// what this drew before there was anything to ask.
+    graphics: images::Graphics,
+    /// The composer row the draft's picture rail starts on, when it draws one.
+    rail_at: Cell<Option<usize>>,
     /// The trajectory filter chips: their pane row and clickable columns.
     trajectory_chips: RefCell<Option<TrajectoryChips>>,
     /// Whether the last frame drew the Chat timeline (not a pane).
@@ -1028,6 +1077,12 @@ pub(crate) struct App {
     /// Whether this client is mid-dispatch of one queued line; a second
     /// dispatch from a nested refresh would race that line.
     flushing: bool,
+    /// The goal being pursued, if the reader asked for one here.
+    ///
+    /// Setting a goal is an instruction to work until it is done, so `/goal`
+    /// starts the rounds and this keeps them coming; every stopping phase the
+    /// Host journals - paused, blocked, completed - ends the pursuit.
+    pursuit: Option<Pursuit>,
     /// A turn whose Host acknowledgement was lost; retried with its original key.
     ///
     /// The pictures travel with the idempotency key: a retry that dropped them
@@ -1268,14 +1323,27 @@ struct MemoryPane {
 /// directly. Nothing here computes a diff: the Host asks the VCS and this pane
 /// draws what it answered, so a terminal and a window cannot disagree about
 /// what changed.
+///
+/// Escape climbs the tree those two answers live in, the way the Files pane
+/// does: a comparison steps out to the folder that holds it, that folder steps
+/// out to its parent, and the whole change list - the one place with nothing
+/// above it - closes the pane.
 struct DiffPane {
     /// What the Host answered: the change list, one patch, or the reason it
     /// could not be either.
     view: WorkspaceDiffView,
-    /// The highlighted change row, clamped when it is read.
+    /// The highlighted change row, counted among the rows the pane shows, so it
+    /// is clamped when it is read rather than when a list narrows.
     selection: usize,
     /// Rows scrolled down from the pane's first body row, in patch mode.
     scroll: usize,
+    /// The folder the change rows are narrowed to - the one Escape climbed to -
+    /// or empty for the whole working copy, which is where a bare `/diff`
+    /// starts. A folder narrows the list the Host already answered instead of
+    /// asking for a folder comparison, so the rows keep the changed paths a
+    /// list holds: a folder whose only change is a new file cannot answer
+    /// "nothing changed" the way a folder comparison would.
+    scope: String,
 }
 
 /// The terminal's Workspace Files pane: the desktop's right-panel browser.
@@ -1715,6 +1783,30 @@ struct CapabilitiesPane {
     extensions: Option<ExtensionsReport>,
 }
 
+/// The picture the reader opened, and the terminal's way of painting it.
+///
+/// The preview is what the row's click read: pixels already reduced to what a
+/// card can paint, plus the name and the size its caption states. The paint is
+/// what a terminal with a graphics protocol owns - the encoded picture and the
+/// cells the last frame put it in - and stays `None` on a terminal that has
+/// none, where the card paints half blocks instead.
+struct Picture {
+    /// The picture's own pixels, its name and its facts.
+    preview: images::Preview,
+    /// The encoded picture and where the last frame put it.
+    paint: RefCell<Option<images::Painted>>,
+}
+
+impl Picture {
+    /// One picture read and ready to be painted at the size its card opens at.
+    fn new(preview: images::Preview) -> Self {
+        Self {
+            preview,
+            paint: RefCell::new(None),
+        }
+    }
+}
+
 impl App {
     /// Discover the Host at `data_dir`, register, snapshot and subscribe.
     pub(crate) fn connect(
@@ -1776,6 +1868,10 @@ impl App {
             think_hits: RefCell::new(std::collections::HashMap::new()),
             expanded_inject: RefCell::new(std::collections::HashSet::new()),
             inject_hits: RefCell::new(std::collections::HashMap::new()),
+            image_hits: RefCell::new(std::collections::HashMap::new()),
+            picture: None,
+            graphics: images::Graphics::halfblocks(),
+            rail_at: Cell::new(None),
             trajectory_chips: RefCell::new(None),
             showing_timeline: Cell::new(false),
             pager_slots: RefCell::new(Vec::new()),
@@ -1816,6 +1912,7 @@ impl App {
             approval_paint: Cell::new(None),
             composer_slots: std::cell::RefCell::new(None),
             flushing: false,
+            pursuit: None,
             uncertain_send: None,
             cancel_pending: None,
             go_pending: false,
@@ -1838,6 +1935,16 @@ impl App {
             app.select(index);
         }
         Ok(app)
+    }
+
+    /// Adopt the terminal's own image protocol, asked for on the way in.
+    ///
+    /// The query reads the terminal's reply from the standard input the keys
+    /// come from, so it runs before the event loop reads a key and the answer is
+    /// handed here rather than asked for again: a second query would swallow
+    /// whatever the reader was typing when the picture opened.
+    pub(crate) fn use_graphics(&mut self, graphics: images::Graphics) {
+        self.graphics = graphics;
     }
 
     /// Adopt everything a client takes from a Host when it attaches.
@@ -2111,6 +2218,10 @@ impl App {
             // line; this is the only place the queue drains, so one dispatch
             // per committed event and never two overlapping turns.
             self.flush_queue();
+            // The goal keeps going the same way a queued line does: one round
+            // per settled turn, decided here so a round never overlaps the turn
+            // the reader is watching.
+            self.pursue_goal();
         }
         // A steer whose turn ended without a withdrawal fact goes back to the
         // queue instead of sitting in the dock forever. The Host normally
@@ -2228,6 +2339,13 @@ impl App {
             if let Some(letter) = rail_chord(&key) {
                 self.open_rail(letter);
             }
+            return;
+        }
+        // An open picture closes on Escape, the gesture every other floating
+        // card in this client answers to. Every other key still reaches the
+        // composer, so a reader can type the next turn with the picture up
+        // rather than putting it away first.
+        if matches!(key, Key::Escape) && self.picture.take().is_some() {
             return;
         }
         // A choice list is modal: while it is up it owns every printable key as
@@ -2394,34 +2512,29 @@ impl App {
             }
         }
         // The files pane owns the navigating keys while it is open: Up and Down
-        // walk the listing, Enter opens the highlighted row and Escape closes
-        // the pane instead of discarding the draft the reader came back to.
-        // Typing still reaches the composer, so `/files src` opens another
-        // directory without closing the pane first.
+        // walk the listing, Enter opens the highlighted row and Escape climbs to
+        // the directory above the one on screen - the step back the desktop gets
+        // from its breadcrumb - rather than discarding the draft the reader came
+        // back to. Only the Host root, which has no parent to climb to, still
+        // closes the pane. Typing still reaches the composer, so `/files src`
+        // opens another directory without closing the pane first.
         if self.files.is_some() {
             match &key {
                 Key::Escape => {
-                    self.close_files();
+                    self.escape_files();
                     return;
                 }
-                Key::Up | Key::ScrollUp => {
-                    self.move_files(-(SCROLL as isize));
-                    return;
-                }
-                Key::Down | Key::ScrollDown => {
-                    self.move_files(SCROLL as isize);
+                Key::Up
+                | Key::Down
+                | Key::ScrollUp
+                | Key::ScrollDown
+                | Key::PageUp
+                | Key::PageDown => {
+                    self.move_files(walk_delta(&key));
                     return;
                 }
                 Key::Enter => {
                     self.open_files_selection();
-                    return;
-                }
-                Key::PageUp => {
-                    self.move_files(-(PAGE as isize));
-                    return;
-                }
-                Key::PageDown => {
-                    self.move_files(PAGE as isize);
                     return;
                 }
                 _ => {}
@@ -2429,33 +2542,29 @@ impl App {
         }
         // The diff pane owns the same keys while it is open: Up and Down walk
         // the change rows, Enter opens the highlighted row's comparison and
-        // Escape returns to the transcript. A patch has no rows to walk, so
-        // there Up and Down scroll it instead - the pane decides which, the
-        // way the files pane decides between a listing and a document.
+        // Escape climbs to the folder above the one on screen - the step back
+        // the desktop gets from its breadcrumb - rather than discarding the pane
+        // the reader came back to. Only the whole change list, which has no
+        // parent left, still closes the pane. A patch has no rows to walk, so
+        // there Up and Down scroll it instead - the pane decides which, the way
+        // the files pane decides between a listing and a document.
         if self.diff.is_some() {
             match &key {
                 Key::Escape => {
-                    self.close_diff();
+                    self.escape_diff();
                     return;
                 }
-                Key::Up | Key::ScrollUp => {
-                    self.move_diff(-(SCROLL as isize));
-                    return;
-                }
-                Key::Down | Key::ScrollDown => {
-                    self.move_diff(SCROLL as isize);
+                Key::Up
+                | Key::Down
+                | Key::ScrollUp
+                | Key::ScrollDown
+                | Key::PageUp
+                | Key::PageDown => {
+                    self.move_diff(walk_delta(&key));
                     return;
                 }
                 Key::Enter => {
                     self.open_diff_selection();
-                    return;
-                }
-                Key::PageUp => {
-                    self.move_diff(-(PAGE as isize));
-                    return;
-                }
-                Key::PageDown => {
-                    self.move_diff(PAGE as isize);
                     return;
                 }
                 _ => {}
@@ -2501,24 +2610,17 @@ impl App {
                     self.back_review();
                     return;
                 }
-                Key::Up | Key::ScrollUp => {
-                    self.move_review(-(SCROLL as isize));
-                    return;
-                }
-                Key::Down | Key::ScrollDown => {
-                    self.move_review(SCROLL as isize);
+                Key::Up
+                | Key::Down
+                | Key::ScrollUp
+                | Key::ScrollDown
+                | Key::PageUp
+                | Key::PageDown => {
+                    self.move_review(walk_delta(&key));
                     return;
                 }
                 Key::Enter => {
                     self.open_review_selection();
-                    return;
-                }
-                Key::PageUp => {
-                    self.move_review(-(PAGE as isize));
-                    return;
-                }
-                Key::PageDown => {
-                    self.move_review(PAGE as isize);
                     return;
                 }
                 _ => {}
@@ -2567,24 +2669,17 @@ impl App {
                     self.close_jobs();
                     return;
                 }
-                Key::Up | Key::ScrollUp => {
-                    self.move_jobs(-(SCROLL as isize));
-                    return;
-                }
-                Key::Down | Key::ScrollDown => {
-                    self.move_jobs(SCROLL as isize);
+                Key::Up
+                | Key::Down
+                | Key::ScrollUp
+                | Key::ScrollDown
+                | Key::PageUp
+                | Key::PageDown => {
+                    self.move_jobs(walk_delta(&key));
                     return;
                 }
                 Key::Enter => {
                     self.open_jobs_selection();
-                    return;
-                }
-                Key::PageUp => {
-                    self.move_jobs(-(PAGE as isize));
-                    return;
-                }
-                Key::PageDown => {
-                    self.move_jobs(PAGE as isize);
                     return;
                 }
                 _ => {}
@@ -2596,24 +2691,17 @@ impl App {
                     self.close_subagents();
                     return;
                 }
-                Key::Up | Key::ScrollUp => {
-                    self.move_subagents(-(SCROLL as isize));
-                    return;
-                }
-                Key::Down | Key::ScrollDown => {
-                    self.move_subagents(SCROLL as isize);
+                Key::Up
+                | Key::Down
+                | Key::ScrollUp
+                | Key::ScrollDown
+                | Key::PageUp
+                | Key::PageDown => {
+                    self.move_subagents(walk_delta(&key));
                     return;
                 }
                 Key::Enter => {
                     self.open_subagents_selection();
-                    return;
-                }
-                Key::PageUp => {
-                    self.move_subagents(-(PAGE as isize));
-                    return;
-                }
-                Key::PageDown => {
-                    self.move_subagents(PAGE as isize);
                     return;
                 }
                 _ => {}
@@ -3028,19 +3116,60 @@ impl App {
         }
         let used: usize = spans.iter().map(|span| cells(&span.content)).sum();
         let room = width.saturating_sub(used);
-        // The jobs chip is the desktop header's count, right-aligned in the one
-        // row a terminal has for it; a frame too narrow to hold it drops the
-        // chip rather than crowding the tabs the reader clicks.
-        match jobs_chip(self.job_chip.as_ref()).filter(|chip| cells(chip) + 2 <= room) {
-            Some(chip) => {
+        // The desktop header shows the goal and the job count in the row above
+        // the transcript; a terminal has one row for both, so they are chips at
+        // its right end. The goal leads because its rounds are what the reader
+        // is watching, and it is the chip that carries the verb that starts
+        // them again - so when the frame is too narrow for both, the jobs count
+        // is the one that goes.
+        let pursuing = self
+            .pursuit
+            .is_some_and(|pursuit| Some(pursuit.session) == self.current_session());
+        let chips = [
+            goal_chip(
+                self.session.as_ref().and_then(|session| session.goal.as_ref()),
+                pursuing,
+            ),
+            goal_verb_chip(
+                self.session.as_ref().and_then(|session| session.goal.as_ref()),
+                pursuing,
+            ),
+            jobs_chip(self.job_chip.as_ref()).map(|chip| (chip, Tone::Accent)),
+        ];
+        let mut right = 0usize;
+        let mut kept: Vec<(String, Tone)> = Vec::new();
+        for (chip, tone) in chips.into_iter().flatten() {
+            let extra = if kept.is_empty() {
+                cells(&chip)
+            } else {
+                cells(&chip) + CHIP_GAP
+            };
+            // Two cells of air beside the tabs and one before the card's
+            // border: a chip pressed against either edge reads as a clipped
+            // row rather than as a fact in the corner of the strip.
+            if right + extra + CHIP_GAP > room {
+                break;
+            }
+            right += extra;
+            kept.push((chip, tone));
+        }
+        spans.push(Span::styled(
+            " ".repeat(room - right - CHIP_MARGIN),
+            self.skin.style(Tone::Body),
+        ));
+        for (index, (chip, tone)) in kept.into_iter().enumerate() {
+            if index > 0 {
                 spans.push(Span::styled(
-                    " ".repeat(room - cells(&chip)),
+                    " ".repeat(CHIP_GAP),
                     self.skin.style(Tone::Body),
                 ));
-                spans.push(Span::styled(chip, self.skin.style(Tone::Accent)));
             }
-            None => spans.push(Span::styled(" ".repeat(room), self.skin.style(Tone::Body))),
+            spans.push(Span::styled(chip, self.skin.style(tone)));
         }
+        spans.push(Span::styled(
+            " ".repeat(CHIP_MARGIN),
+            self.skin.style(Tone::Body),
+        ));
         spans
     }
 
@@ -3459,6 +3588,10 @@ impl App {
         )]);
         *self.composer_slots.borrow_mut() =
             (!chip_slots.is_empty()).then_some((comp_top + 1 + rail_len, chip_slots));
+        // The rail's rows are the pictures a click can open, so the frame
+        // records where the rail starts: the pointer then names the picture the
+        // reader saw rather than a row counted again on the next click.
+        self.rail_at.set((rail_len > 0).then_some(comp_top + 1));
 
         // Compose the three cards row by row.
         let mut left = Painter::new(self.skin);
@@ -3635,10 +3768,163 @@ impl App {
                 }
             }
         }
+        // The picture the reader opened floats over the transcript, the way the
+        // turn rail's hover card does. It is a card the reader asked for and
+        // will put away, so the rows behind it must not read as part of it: the
+        // card is laid on the page's own fill before its border is drawn.
+        if let Some(picture) = self.picture.as_ref() {
+            // A picture is looked at, not glanced at. The transcript's own
+            // column is the right width for words, and on a wide frame it
+            // leaves a screenshot a few dozen cells across - the grey smear a
+            // reader cannot find a menu in. The card therefore takes the frame
+            // it floats on, less a margin, and the depth the transcript has;
+            // Escape puts it away again, so covering the other cards costs
+            // nothing.
+            let room = mid_h.saturating_sub(4);
+            // The card's own four rows - its edges, the name and the size - are
+            // taken before the picture is fitted to what is left.
+            let max_rows = room.saturating_sub(4).clamp(1, images::PREVIEW_ROWS);
+            // The body the picture goes in: the widest the card can be once its
+            // own four cells of edge and air are taken, and the depth that is
+            // left. A terminal with a protocol of its own paints its pixels
+            // there; one without gets the picture as half blocks, laid out to
+            // the same body by `picture_card`.
+            let body = Size::new(
+                u16::try_from(width.saturating_sub(8).max(1)).unwrap_or(u16::MAX),
+                u16::try_from(max_rows).unwrap_or(u16::MAX),
+            );
+            let pixels = self.picture_cells(picture, body);
+            let PictureCard {
+                rows: card,
+                body_at,
+            } = picture_card(
+                &picture.preview,
+                width.saturating_sub(4),
+                max_rows,
+                self.skin,
+                pixels,
+            );
+            let card_w = card.iter().map(|(text, _)| cells(text)).max().unwrap_or(0);
+            if card_w >= 16 && card.len() <= room {
+                let top = 3 + room.saturating_sub(card.len()) / 2;
+                let left = width.saturating_sub(card_w) / 2;
+                let clear_left = left.saturating_sub(1);
+                let clear_width = (card_w + 2).min(width.saturating_sub(clear_left));
+                for row in top.saturating_sub(1)..=(top + card.len()) {
+                    if let Some(line) = lines.get_mut(row) {
+                        overlay_line(
+                            line,
+                            clear_left,
+                            clear_width,
+                            vec![Span::styled(
+                                " ".repeat(clear_width),
+                                self.skin.page_style(),
+                            )],
+                        );
+                    }
+                }
+                for (offset, (_, spans)) in card.into_iter().enumerate() {
+                    if let Some(line) = lines.get_mut(top + offset) {
+                        overlay_line(line, left, card_w, spans);
+                    }
+                }
+                // The picture's body starts under the card's three heading rows
+                // and inside its edge and air: a terminal with a protocol of
+                // its own paints those cells once the words are drawn, and
+                // nothing else in the frame moves for it.
+                self.place_picture(picture, body_at, top, left);
+            } else {
+                // A card that does not fit the room paints nothing, and neither
+                // does a picture whose pixels were never encoded: an area of
+                // zero leaves the terminal's own protocol with nothing to do.
+                self.hide_picture(picture);
+            }
+        }
         let column = (middle_left + 2 + cursor.1).min(width.saturating_sub(1));
         let cursor_row = comp_top + 1 + cursor.0;
         (lines, Some((cursor_row, column)))
     }
+    /// The cells one open picture paints, encoding it when its body resized.
+    ///
+    /// `None` for a terminal without a protocol of its own: the card lays the
+    /// picture out as half blocks there, which needs no encoding at all. The
+    /// first frame and a resize are the only two times this encodes, because
+    /// the stored picture is reused for as long as the body keeps its size -
+    /// one transmit per picture, not one per keystroke.
+    fn picture_cells(&self, picture: &Picture, body: Size) -> Option<Size> {
+        let stored = picture.paint.borrow().as_ref().map(images::Painted::size);
+        if let Some(cells) = stored
+            && cells.width <= body.width
+            && cells.height <= body.height
+        {
+            return Some(cells);
+        }
+        let painted = self.graphics.encode(&picture.preview, body)?;
+        let cells = painted.size();
+        *picture.paint.borrow_mut() = Some(painted);
+        Some(cells)
+    }
+
+    /// Put the open picture's body where the card drew its blank rows.
+    ///
+    /// The frame's words are laid out first, so the picture's cell is only known
+    /// once the card has been centred; this is where the last frame's answer is
+    /// replaced with this one's. A terminal without a protocol of its own has
+    /// nothing stored and nothing to place.
+    fn place_picture(
+        &self,
+        picture: &Picture,
+        body_at: Option<(u16, u16)>,
+        top: usize,
+        left: usize,
+    ) {
+        let mut paint = picture.paint.borrow_mut();
+        let Some(painted) = paint.as_mut() else {
+            return;
+        };
+        let Some((body_x, body_y)) = body_at else {
+            painted.area = Rect::ZERO;
+            return;
+        };
+        let cells = painted.size();
+        // A frame wider than 65535 cells is not a terminal; the saturating cast
+        // keeps a nonsense size from wrapping into a visible one.
+        let x = u16::try_from(left)
+            .unwrap_or(u16::MAX)
+            .saturating_add(body_x);
+        let y = u16::try_from(top)
+            .unwrap_or(u16::MAX)
+            .saturating_add(body_y);
+        painted.area = Rect::new(x, y, cells.width, cells.height);
+    }
+
+    /// Leave the terminal's own protocol with nothing to paint.
+    ///
+    /// A card that did not fit the room draws nothing, so its picture must draw
+    /// nothing either: the cells the last frame painted are no longer the ones
+    /// this frame left blank.
+    fn hide_picture(&self, picture: &Picture) {
+        if let Some(painted) = picture.paint.borrow_mut().as_mut() {
+            painted.area = Rect::ZERO;
+        }
+    }
+
+    /// Paint the open picture's pixels with the terminal's own protocol.
+    ///
+    /// The frame draws the card's words and its blank body first; this puts the
+    /// picture in that body. It runs after the paragraph of rows and only after
+    /// it, because that paragraph passes the rows through the control-character
+    /// filter - which must never see the picture's own escape sequences.
+    pub(crate) fn paint_picture(&self, frame: &mut ratatui::Frame) {
+        let Some(picture) = self.picture.as_ref() else {
+            return;
+        };
+        let paint = picture.paint.borrow();
+        if let Some(painted) = paint.as_ref() {
+            images::paint(frame, painted);
+        }
+    }
+
     /// Read what the Host's settings resolve to and open the Settings pane.
     ///
     /// The query is asked on every open rather than cached from attach: the
@@ -4480,6 +4766,62 @@ impl App {
         );
     }
 
+    /// Open one draft picture over the transcript.
+    ///
+    /// The rail names a picture the composer already holds, so the preview is
+    /// read from the attachment itself: no Host query, and no round trip for a
+    /// picture this client just read off the clipboard.
+    fn open_draft_picture(&mut self, index: usize) {
+        let Some(image) = self.attachments.get(index) else {
+            return;
+        };
+        match images::Preview::from_attachment(image) {
+            Ok(preview) => self.picture = Some(Picture::new(preview)),
+            Err(why) => self.set_status(Level::Error, why),
+        }
+    }
+
+    /// Open one picture a turn carried, which the timeline only labels.
+    ///
+    /// The row ships a name and a size and never the bytes, so this asks the
+    /// Host for that one picture - the query the window's stored-picture view
+    /// makes - and decodes the data URL it answers with.
+    fn open_turn_picture(&mut self, row: usize, index: usize) {
+        let Some(session_id) = self.session.as_ref().map(|session| session.session_id) else {
+            return;
+        };
+        let view = match self.client.image(session_id, row, index) {
+            Ok(view) => view,
+            Err(error) => {
+                self.set_status(
+                    Level::Error,
+                    format!("could not read that picture: {error}"),
+                );
+                return;
+            }
+        };
+        let Some(view) = view else {
+            self.set_status(
+                Level::Error,
+                "this Host does not serve stored pictures".to_string(),
+            );
+            return;
+        };
+        if view.state != "ready" {
+            let why = if view.error.is_empty() {
+                "that row holds no picture this terminal can draw".to_string()
+            } else {
+                view.error
+            };
+            self.set_status(Level::Error, why);
+            return;
+        }
+        match images::Preview::from_data_url(&view.url) {
+            Ok(preview) => self.picture = Some(Picture::new(preview)),
+            Err(why) => self.set_status(Level::Error, why),
+        }
+    }
+
     /// Attach the picture the native clipboard holds, if it holds one.
     ///
     /// `Ctrl-V` in a terminal cannot deliver binary through bracketed paste -
@@ -4602,6 +4944,7 @@ impl App {
             self.turn_previews.borrow_mut().clear();
             self.think_hits.borrow_mut().clear();
             self.inject_hits.borrow_mut().clear();
+            self.image_hits.borrow_mut().clear();
             self.hover_turn.set(None);
             self.showing_timeline.set(false);
             *self.rail_marks.borrow_mut() = None;
@@ -4627,6 +4970,7 @@ impl App {
             self.turn_previews.borrow_mut().clear();
             self.think_hits.borrow_mut().clear();
             self.inject_hits.borrow_mut().clear();
+            self.image_hits.borrow_mut().clear();
             self.hover_turn.set(None);
             self.showing_timeline.set(false);
             *self.rail_marks.borrow_mut() = None;
@@ -4752,6 +5096,7 @@ impl App {
         self.turn_previews.borrow_mut().clear();
         self.think_hits.borrow_mut().clear();
         self.inject_hits.borrow_mut().clear();
+        self.image_hits.borrow_mut().clear();
         let skin = self.skin;
         match &self.session {
             // No session is the same card with the other first fact: the
@@ -4889,7 +5234,16 @@ impl App {
                                 (false, MessageRole::User) => {
                                     if !message.images.is_empty() {
                                         let rows = images::turn_rows(&message.images, width);
-                                        for row in rows {
+                                        let global = session.loaded_from as usize + message_index;
+                                        for (slot, row) in rows.into_iter().enumerate() {
+                                            // A row that names one picture opens
+                                            // that picture; the folded "+N more"
+                                            // row names several and opens none.
+                                            if slot < message.images.len() {
+                                                self.image_hits
+                                                    .borrow_mut()
+                                                    .insert(lines.len(), (global, slot));
+                                            }
                                             paints.push((
                                                 lines.len(),
                                                 vec![Span::styled(
@@ -4993,10 +5347,8 @@ impl App {
                                                         &self.expanded_folds,
                                                     );
                                                     let key = (row, part);
-                                                    let expanded = self
-                                                        .expanded_think
-                                                        .borrow()
-                                                        .contains(&key);
+                                                    let expanded =
+                                                        self.expanded_think.borrow().contains(&key);
                                                     push_thinking(
                                                         &mut lines,
                                                         &mut paints,
@@ -5056,8 +5408,7 @@ impl App {
                                                     else {
                                                         continue;
                                                     };
-                                                    let Some(call) =
-                                                        session.tool_calls.get(index)
+                                                    let Some(call) = session.tool_calls.get(index)
                                                     else {
                                                         continue;
                                                     };
@@ -5390,6 +5741,7 @@ impl App {
         if self.sessions.is_empty() {
             return;
         }
+        let before = self.current_session();
         self.selected = index.min(self.sessions.len() - 1);
         self.scroll = 0;
         // A reveal numbers a row of the conversation that was open, so the bar
@@ -5408,6 +5760,15 @@ impl App {
         // The window a click pinned belongs to the session that was open.
         self.pinned.set(None);
         self.refresh_session();
+        // Coming back to the chat a pursuit was armed in picks the rounds up at
+        // once: the loop waits for an idle turn to ask the Host, and a session
+        // the reader just opened has no turn to wait for. A goal whose pursuit
+        // did not survive - a restarted terminal, or one opened on yesterday's
+        // goal - stays idle and shows the verb instead of spending a round the
+        // reader did not ask for.
+        if self.current_session() != before {
+            self.pursue_goal();
+        }
     }
 
     /// Open the session a completion row names, the `@` card's own gesture.
@@ -5471,6 +5832,11 @@ impl App {
     /// the transcript's rows address a tool call, the way the desktop's do,
     /// while its prose and blank rows address nothing.
     fn click(&mut self, row: usize, column: usize) {
+        // An open picture is modal the way the turn rail's hover card is not: it
+        // was opened by a click, so the next click anywhere puts it away.
+        if self.picture.take().is_some() {
+            return;
+        }
         // An open choice list owns the pointer while it is drawn: it sits over
         // the rows under it, and a click on its title is still its click.
         if self.click_picker(row) {
@@ -5485,6 +5851,16 @@ impl App {
         // The completion popup stands in the same place and takes its rows the
         // same way: a click on a candidate is the candidate Enter accepts.
         if self.click_menu(row) {
+            return;
+        }
+        // The composer's picture rail: a click on one attached picture opens it,
+        // the way the window's tile opens its own. The rail draws above the
+        // words, so the row a reader clicked is the picture's place on it.
+        if let Some(top) = self.rail_at.get()
+            && let Some(index) = row.checked_sub(top)
+            && index < self.attachments.len().min(images::RAIL_ROWS)
+        {
+            self.open_draft_picture(index);
             return;
         }
         // The composer's chips: each one runs the action it draws.
@@ -5729,6 +6105,13 @@ impl App {
                 self.pin_row(top, offset.saturating_sub(doc - top), content_width);
                 return;
             }
+        }
+        // A row that names a turn's picture opens that picture: the row carries
+        // the name and the size, and the Host holds the bytes.
+        let picture_hit = doc.and_then(|doc| self.image_hits.borrow().get(&doc).copied());
+        if let Some((global, index)) = picture_hit {
+            self.open_turn_picture(global, index);
+            return;
         }
         // the pointer names the call that row paints - or nothing, if the row
         // is prose, blank, or part of a pane.
@@ -6506,6 +6889,7 @@ impl App {
             SlashCommand::GoalEdit(objective) => self.edit_goal(objective),
             SlashCommand::GoalPause => self.pause_goal(),
             SlashCommand::GoalResume => self.resume_goal(),
+            SlashCommand::GoalRun => self.run_goal(),
             SlashCommand::GoalClear => self.clear_goal(),
             SlashCommand::Rename(None) => {
                 let current = self
@@ -6859,7 +7243,8 @@ impl App {
     ///
     /// The pane clamps both: a selection never points past the last row of a
     /// directory that shrank under it, and a short file never scrolls away from
-    /// its first line.
+    /// its first line. A listing walks one row per arrow key, so every row
+    /// between two presses is one the reader passed rather than skipped.
     fn move_files(&mut self, delta: isize) {
         let Some(pane) = self.files.as_mut() else {
             return;
@@ -6900,6 +7285,46 @@ impl App {
         self.files_command(Some(&target));
     }
 
+    /// Step back out of the Files pane: Escape climbs one directory.
+    ///
+    /// The reader navigates a tree, so leaving a directory has to mean the one
+    /// above it before it can mean leaving the pane - otherwise a walk two levels
+    /// deep costs the whole browser. The Host root is its own parent, so that is
+    /// where Escape keeps its old meaning and closes the pane. The row the reader
+    /// came out of keeps the cursor when the parent lists it, so climbing reads
+    /// the way a file manager's "up" does.
+    fn escape_files(&mut self) {
+        let Some(path) = self.files.as_ref().map(|pane| pane.report.path.clone()) else {
+            return;
+        };
+        let Some(target) = files_escape_target(&path) else {
+            self.close_files();
+            return;
+        };
+        let came_from = path
+            .trim()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        self.files_command(Some(&target));
+        let Some(pane) = self.files.as_mut() else {
+            return;
+        };
+        if !files_is_listing(&pane.report) {
+            return;
+        }
+        if let Some(index) = pane
+            .report
+            .entries
+            .iter()
+            .position(|entry| entry.name == came_from)
+        {
+            pane.selection = index;
+        }
+    }
+
     /// Open or walk the Diff pane: the terminal's form of the desktop Diff
     /// tab.
     ///
@@ -6913,13 +7338,16 @@ impl App {
         let path = argument.map(str::trim).unwrap_or_default();
         match self.client.diff(path) {
             Ok(view) => {
-                let summary = diff_summary(&view);
                 let refused = diff_refusal(&view);
                 self.settings = None;
                 self.diff = Some(DiffPane {
                     view,
                     selection: 0,
                     scroll: 0,
+                    // A typed path names one file's comparison, and no
+                    // argument names the whole working copy: neither is
+                    // narrowed to a folder, so the pane opens at the top.
+                    scope: String::new(),
                 });
                 // One pane at a time, like `/files` and `/review`: the reader
                 // asked to compare the working copy, so the transcript yields.
@@ -6932,11 +7360,47 @@ impl App {
                 self.browser = None;
                 self.trajectory = None;
                 self.files = None;
+                let summary = self.diff.as_ref().map(diff_summary).unwrap_or_default();
                 let level = if refused { Level::Error } else { Level::Info };
                 self.set_status(level, summary);
             }
             Err(error) => self.client_error(error),
         }
+    }
+
+    /// Step back out of the Diff pane: Escape climbs one folder.
+    ///
+    /// The reader navigates a tree - changed paths live in folders - so leaving
+    /// a comparison has to mean the folder that holds it before it can mean
+    /// anything else, and leaving a folder has to mean the one above it.
+    /// Otherwise a reader three levels into a change list pays the whole pane to
+    /// go up one level, which is the bug this climb fixes. The whole change list
+    /// is the one place with nothing above it, so that is where Escape keeps its
+    /// old meaning and closes the pane. The row the reader came out of keeps the
+    /// cursor when the folder's list holds it, so climbing reads the way a file
+    /// manager's "up" does.
+    fn escape_diff(&mut self) {
+        let Some(pane) = self.diff.as_ref() else {
+            return;
+        };
+        let Some(scope) = diff_escape_target(pane) else {
+            self.close_diff();
+            return;
+        };
+        let came_from = diff_came_from(pane);
+        // The rows are the ones the Host lists now, not the ones a comparison
+        // carried with it: a turn writes files while the reader looks at them.
+        self.diff_command(None);
+        let Some(pane) = self.diff.as_mut() else {
+            return;
+        };
+        // The folder narrows the list the Host just answered, so a folder the
+        // VCS no longer mentions simply holds no rows.
+        pane.scope = scope;
+        let rows = diff_changes(&pane.view, &pane.scope);
+        pane.selection = diff_came_from_row(&rows, &pane.scope, &came_from).unwrap_or(0);
+        let summary = diff_summary(pane);
+        self.set_status(Level::Info, summary);
     }
 
     /// Leave the Diff pane and keep whatever the composer holds.
@@ -6948,8 +7412,10 @@ impl App {
     /// Walk the highlighted change, or scroll a patch.
     ///
     /// A listing has rows, so Up and Down walk them and the selection is
-    /// clamped against a list that shrank under it. A patch has no rows, so the
-    /// same keys scroll it.
+    /// clamped against the rows the pane shows after its folder narrowed them.
+    /// A patch has no rows, so the same keys scroll it. The arrows step one row
+    /// at a time: a change list of four rows must not answer Down with its last
+    /// row and Up with its first.
     fn move_diff(&mut self, delta: isize) {
         let Some(pane) = self.diff.as_mut() else {
             return;
@@ -6958,7 +7424,7 @@ impl App {
             pane.scroll = clamp_pane(pane.scroll, delta, self.page_rows.get());
             return;
         }
-        let len = pane.view.changes.len();
+        let len = diff_changes(&pane.view, &pane.scope).len();
         if len > 0 {
             pane.selection = pane.selection.saturating_add_signed(delta).min(len - 1);
         }
@@ -6967,23 +7433,19 @@ impl App {
     /// Open the highlighted change's comparison: one Enter asks the Host for
     /// that path, which is the gesture the desktop makes when it selects a
     /// changed file in the Files tree. A pane already showing a patch has no
-    /// rows, so Enter goes back to the list - the gesture the files pane uses
-    /// to climb out of a document.
+    /// rows, so Enter climbs out of it the way Escape does - the gesture the
+    /// files pane uses to leave a document.
     fn open_diff_selection(&mut self) {
         let Some(pane) = self.diff.as_ref() else {
             return;
         };
         if diff_is_patch(&pane.view) {
-            self.diff_command(None);
+            self.escape_diff();
             return;
         }
-        let len = pane.view.changes.len();
-        let Some(change) = pane
-            .view
-            .changes
-            .get(pane.selection.min(len.saturating_sub(1)))
-        else {
-            self.set_status(Level::Info, diff_summary(&pane.view));
+        let rows = diff_changes(&pane.view, &pane.scope);
+        let Some(change) = rows.get(pane.selection.min(rows.len().saturating_sub(1))) else {
+            self.set_status(Level::Info, diff_summary(pane));
             return;
         };
         let path = change.path.clone();
@@ -9608,10 +10070,25 @@ impl App {
                     .as_deref()
                     .map(|reason| format!(" · blocked: {reason}"))
                     .unwrap_or_default();
+                // Whether the rounds are actually coming is the half of a goal
+                // a durable state cannot state: `active` and `active, and this
+                // terminal is driving it` look the same in the Host. The line
+                // says which one the reader has.
+                let pursuing = self
+                    .pursuit
+                    .is_some_and(|pursuit| Some(pursuit.session) == self.current_session());
+                let rounds = match (goal.state, pursuing) {
+                    (GoalState::Active, true) => " · pursuing".to_string(),
+                    (GoalState::Active, false) => " · /goal run starts the rounds".to_string(),
+                    (GoalState::Paused, _) | (GoalState::Blocked, _) => {
+                        " · /goal run resumes".to_string()
+                    }
+                    (GoalState::Completed, _) => String::new(),
+                };
                 self.set_status(
                     Level::Info,
                     format!(
-                        "goal {state} · round {}/{} · {}{blocked}",
+                        "goal {state} · round {}/{} · {}{blocked}{rounds}",
                         goal.rounds, goal.max_rounds, goal.objective
                     ),
                 );
@@ -9638,7 +10115,15 @@ impl App {
             return;
         };
         match command(session_id) {
-            Ok(_) => {
+            // A refusal is an outcome, not a transport error: the Host says why
+            // it kept the state it had, and that reason is what the reader
+            // needs - not a verdict about a projection that never moved.
+            Ok(outcome) => {
+                if let Err(error) = crate::runtime::client::accepted(&outcome) {
+                    self.client_error(error);
+                    self.refresh_all();
+                    return;
+                }
                 self.refresh_all();
                 let done = self.session.as_ref().is_some_and(landed);
                 self.set_status(
@@ -9675,6 +10160,24 @@ impl App {
                     .is_some_and(|goal| goal.objective == expected)
             },
         );
+        // A goal is an instruction to work until it is done, not a note: the
+        // rounds start the moment the Host has it.
+        self.start_pursuit();
+        // Say that the rounds are coming, not only that the goal landed: the
+        // durable state is the half the Host keeps, and "pursuing" is the half
+        // this terminal added to it.
+        let cap = self
+            .session
+            .as_ref()
+            .and_then(|session| session.goal.as_ref())
+            .map(|goal| goal.max_rounds);
+        if let Some(cap) = cap {
+            self.set_status(
+                Level::Info,
+                format!("goal set · pursuing to {cap} rounds · /goal pause stops the rounds"),
+            );
+        }
+        self.pursue_goal();
     }
 
     /// Rewrite the open session's goal, keeping its state and round count.
@@ -9706,6 +10209,9 @@ impl App {
                     .is_some_and(|goal| goal.state == GoalState::Paused)
             },
         );
+        // A paused goal takes no round, so the pursuit ends with it; the round
+        // already running is the reader's to cancel.
+        self.pursuit = None;
     }
 
     /// Arm a paused or blocked goal again.
@@ -9721,6 +10227,10 @@ impl App {
                     .is_some_and(|goal| goal.state == GoalState::Active)
             },
         );
+        // Resuming a goal is asking for the work to continue, so the rounds
+        // pick up where they stopped instead of waiting for another verb.
+        self.start_pursuit();
+        self.pursue_goal();
     }
 
     /// Drop the open session's goal through the Host.
@@ -9731,6 +10241,139 @@ impl App {
             move |session_id| client.clear_goal(session_id),
             |session| session.goal.is_none(),
         );
+        self.pursuit = None;
+    }
+
+    /// Keep pursuing the goal: start a round now, and the next as each ends.
+    ///
+    /// Setting a goal is an instruction to work until it is done, so `/goal
+    /// <objective>` already starts the pursuit; this is the same thing said out
+    /// loud, which is what a reader needs after a `/goal pause` or after a
+    /// blocked round left the goal stopped. A goal only takes rounds while it is
+    /// active, so a stopped one is re-armed first.
+    fn run_goal(&mut self) {
+        let state = self
+            .session
+            .as_ref()
+            .and_then(|session| session.goal.as_ref())
+            .map(|goal| goal.state);
+        let Some(state) = state else {
+            self.set_status(
+                Level::Info,
+                "no goal to run · /goal <objective> sets one",
+            );
+            return;
+        };
+        if state != GoalState::Active {
+            let client = self.client.clone();
+            self.commit_goal(
+                "resumed",
+                move |session_id| client.resume_goal(session_id),
+                |session| {
+                    session
+                        .goal
+                        .as_ref()
+                        .is_some_and(|goal| goal.state == GoalState::Active)
+                },
+            );
+        }
+        self.start_pursuit();
+        self.pursue_goal();
+    }
+
+    /// Mark the open session's goal as one this client pursues.
+    ///
+    /// A stopped goal is not pursued: the reader's `/goal run` is what arms one
+    /// again, and until they say so the terminal starts nothing behind their
+    /// back.
+    fn start_pursuit(&mut self) {
+        let active = self
+            .session
+            .as_ref()
+            .and_then(|session| session.goal.as_ref())
+            .is_some_and(|goal| goal.state == GoalState::Active);
+        self.pursuit = match (active, self.current_session()) {
+            (true, Some(session)) => Some(Pursuit {
+                session,
+                asked: None,
+            }),
+            _ => None,
+        };
+    }
+
+    /// Ask the Host for the goal's next round while the chat is idle.
+    ///
+    /// The Host owns the goal: its round cap and its `no-progress` block are what
+    /// end a long pursuit, and this loop only decides when to ask again. It asks
+    /// once per settled round - the round it requested is counted by the Host
+    /// before the model runs, so an unchanged count means the round is already
+    /// on its way - and it never starts one while the reader's own turn runs.
+    fn pursue_goal(&mut self) {
+        let Some(pursuit) = self.pursuit else {
+            return;
+        };
+        if self.current_session() != Some(pursuit.session) {
+            // Another chat is open: the goal belongs to the session the reader
+            // set it in, and a round started from here would stream into a
+            // conversation they are not looking at. The pursuit is kept - the
+            // desktop's goal stays armed while the reader walks away from it -
+            // so coming back to the chat picks the rounds up again.
+            return;
+        }
+        if self.busy() {
+            return;
+        }
+        let Some((state, rounds, max_rounds, blocked)) =
+            self.session.as_ref().and_then(|session| session.goal.as_ref()).map(
+                |goal| {
+                    (
+                        goal.state,
+                        goal.rounds,
+                        goal.max_rounds,
+                        goal.blocked_reason.clone(),
+                    )
+                },
+            )
+        else {
+            self.pursuit = None;
+            return;
+        };
+        if state != GoalState::Active || blocked.is_some() || rounds >= max_rounds {
+            self.pursuit = None;
+            self.set_status(
+                Level::Info,
+                format!(
+                    "goal pursuit stopped · {}",
+                    goal_stop_reason(state, rounds, max_rounds, blocked.as_deref())
+                ),
+            );
+            return;
+        }
+        if pursuit.asked == Some(rounds) {
+            return;
+        }
+        let session_id = pursuit.session;
+        self.pursuit = Some(Pursuit {
+            session: session_id,
+            asked: Some(rounds),
+        });
+        let client = self.client.clone();
+        match client.advance_goal(session_id) {
+            Ok(outcome) => {
+                if let Err(error) = crate::runtime::client::accepted(&outcome) {
+                    // A refusal is the Host saying why it will not start the
+                    // round - another interface holds the chat, or the goal
+                    // moved under this one. Repeating it would only ask again.
+                    self.pursuit = None;
+                    self.client_error(error);
+                }
+                self.refresh_all();
+            }
+            Err(error) => {
+                self.pursuit = None;
+                self.client_error(error);
+            }
+        }
     }
 
     /// Re-read the open session now, ignoring the version gate.
@@ -10224,7 +10867,8 @@ impl App {
                 self.client_error(error);
             }
             Err(error) => {
-                self.queue.requeue(session_id, QueuedLine { text, pictures });
+                self.queue
+                    .requeue(session_id, QueuedLine { text, pictures });
                 self.client_error(error);
             }
         }
@@ -11026,6 +11670,9 @@ enum SlashCommand {
     GoalPause,
     /// Arm a paused or blocked goal again.
     GoalResume,
+    /// Keep pursuing the goal: start the next round now, and the rounds after
+    /// it as each one settles.
+    GoalRun,
     /// Drop the session's goal.
     GoalClear,
     /// Rename the open session; no title asks for the current one.
@@ -11617,6 +12264,7 @@ fn goal_command(rest: &str) -> SlashCommand {
         crate::runtime::grammar::GoalRequest::Edit(objective) => SlashCommand::GoalEdit(objective),
         crate::runtime::grammar::GoalRequest::Pause => SlashCommand::GoalPause,
         crate::runtime::grammar::GoalRequest::Resume => SlashCommand::GoalResume,
+        crate::runtime::grammar::GoalRequest::Run => SlashCommand::GoalRun,
         crate::runtime::grammar::GoalRequest::Clear => SlashCommand::GoalClear,
         crate::runtime::grammar::GoalRequest::InvalidEdit => {
             SlashCommand::Usage("usage: /goal edit <objective>")
@@ -11692,6 +12340,20 @@ impl PromptHistory {
 struct PendingSteer {
     session: SessionId,
     text: String,
+}
+
+/// The goal this terminal is pursuing.
+///
+/// The Host owns the goal and counts its rounds; the loop is the client's, the
+/// way the desktop's own goal driver is a client loop. `asked` is the round
+/// count read when the last round was requested, so one settled round asks
+/// exactly once more and a round already running never asks twice.
+#[derive(Debug, Clone, Copy)]
+struct Pursuit {
+    /// The chat whose goal is being pursued.
+    session: SessionId,
+    /// `SessionGoalView::rounds` when the last round was requested.
+    asked: Option<u32>,
 }
 
 /// The lines typed while a turn was running, waiting their turn.
@@ -13516,6 +14178,20 @@ fn parent_path(path: &str) -> String {
     }
 }
 
+/// Where Escape climbs to from `path`, or nothing when there is no parent left.
+///
+/// The desktop's breadcrumb walks out one directory per step, and a terminal
+/// Escape does the same: `docs/rfc/x.md` climbs to `docs/rfc`, `docs` climbs to
+/// the Host root, and the root - the one place with nothing above it - returns
+/// `None`, which is what closes the pane.
+fn files_escape_target(path: &str) -> Option<String> {
+    let path = path.trim().trim_end_matches('/');
+    if path.is_empty() {
+        return None;
+    }
+    Some(parent_path(path))
+}
+
 /// The size a row shows, by the desktop file manager's own rule: a directory has
 /// none, and a file's bytes are grouped in KB/MB/GB rather than counted raw.
 fn file_size_label(size: u64, dir: bool) -> String {
@@ -13613,13 +14289,25 @@ fn files_body(report: &WorkspaceReport, selection: usize, width: usize) -> Vec<S
     }
 }
 
+/// How Escape leaves the Files pane, in the words its footer uses: a directory
+/// with a parent climbs first, and the Host root - which has none - closes the
+/// pane.
+fn files_escape_hint(report: &WorkspaceReport) -> &'static str {
+    if files_escape_target(&report.path).is_some() {
+        "Esc up"
+    } else {
+        "Esc closes"
+    }
+}
+
 /// The Files pane's title row: what it shows, its own numbers, and how to leave.
 fn files_title(pane: &FilesPane) -> String {
     let report = &pane.report;
     let place = files_place(report);
+    let leave = files_escape_hint(report);
     match report.state.as_str() {
         "dir" => format!(
-            "files · {place} · {} row(s) · Up/Down moves · Enter opens · Esc closes",
+            "files · {place} · {} row(s) · Up/Down moves · Enter opens · {leave}",
             report.entries.len()
         ),
         "file" => {
@@ -13633,10 +14321,10 @@ fn files_title(pane: &FilesPane) -> String {
                 ""
             };
             format!(
-                "files · {place} · {lines} line(s){head} · Up/Down scrolls · Enter up · Esc closes"
+                "files · {place} · {lines} line(s){head} · Up/Down scrolls · Enter up · {leave}"
             )
         }
-        state => format!("files · {place} · {state} · Esc closes"),
+        state => format!("files · {place} · {state} · {leave}"),
     }
 }
 
@@ -13694,13 +14382,108 @@ fn files_summary(report: &WorkspaceReport) -> String {
     {
         line.push_str(&format!(" · {why}"));
     }
-    line.push_str(" · Esc closes");
+    line.push_str(&format!(" · {}", files_escape_hint(report)));
     line
 }
 
 /// Whether a diff view carries one path's comparison rather than the list.
 fn diff_is_patch(view: &WorkspaceDiffView) -> bool {
     view.state == "patch"
+}
+
+/// The change rows the pane shows: every change, or the ones under its folder.
+///
+/// A folder narrows the list the Host answered instead of asking for a folder
+/// comparison, so the rows keep the changed paths a list holds - a folder whose
+/// only change is a new file still shows that file - and a reader walks the same
+/// paths a bare `/diff` lists, only fewer of them.
+fn diff_changes<'a>(view: &'a WorkspaceDiffView, scope: &str) -> Vec<&'a WorkspaceChangeView> {
+    let scope = scope.trim().trim_end_matches('/');
+    if scope.is_empty() {
+        return view.changes.iter().collect();
+    }
+    let prefix = format!("{scope}/");
+    view.changes
+        .iter()
+        .filter(|change| change.path.starts_with(&prefix))
+        .collect()
+}
+
+/// What the pane covers: the file a comparison names, the folder its rows are
+/// narrowed to, or the root when the rows are the whole working copy.
+fn diff_pane_place(pane: &DiffPane) -> String {
+    let path = pane.view.path.trim();
+    if !path.is_empty() {
+        return path.to_string();
+    }
+    let scope = pane.scope.trim().trim_end_matches('/');
+    if scope.is_empty() {
+        return diff_place(&pane.view);
+    }
+    format!("{scope}/")
+}
+
+/// Where Escape climbs to from what the pane shows, or nothing when it already
+/// lists the whole working copy.
+///
+/// A comparison names one file: `src/tui/app.rs` climbs to `src/tui`, and a file
+/// at the root climbs to the whole list. A narrowed list names the folder it
+/// covers: `src/tui` climbs to `src`, and `src` climbs to the whole list. The
+/// list has no parent, so it returns `None`, which is what closes the pane. The
+/// climb reads the same path helper the Files pane climbs with, so both panes
+/// leave a document the same way.
+fn diff_escape_target(pane: &DiffPane) -> Option<String> {
+    let path = pane.view.path.trim();
+    if path.is_empty() {
+        return files_escape_target(&pane.scope);
+    }
+    files_escape_target(path)
+}
+
+/// Whether Escape climbs a folder here or closes the pane, for the title and the
+/// status line that say which.
+fn diff_escape_hint(pane: &DiffPane) -> &'static str {
+    if diff_escape_target(pane).is_some() {
+        "Esc up"
+    } else {
+        "Esc closes"
+    }
+}
+
+/// The name the reader came out of: the file a comparison names, or the folder
+/// the rows are narrowed to. Nothing for the whole change list, which is where
+/// there is nothing left to climb out of.
+fn diff_came_from(pane: &DiffPane) -> String {
+    let path = pane.view.path.trim();
+    let place = if path.is_empty() {
+        pane.scope.trim().trim_end_matches('/')
+    } else {
+        path
+    };
+    place.rsplit('/').next().unwrap_or_default().to_string()
+}
+
+/// The row the cursor lands on after climbing out of `came_from`: that path's
+/// own row, or the first change under it when the reader came out of a folder.
+/// Nothing when the list no longer holds it, which is where the top row is the
+/// honest answer.
+///
+/// Each row is read as the pane spells it, which is its path under `scope`:
+/// leaving `src/tui` lands in `src`, where `src/tui/app.rs` reads `tui/app.rs`,
+/// and that is the row the name `tui` matches.
+fn diff_came_from_row(
+    changes: &[&WorkspaceChangeView],
+    scope: &str,
+    came_from: &str,
+) -> Option<usize> {
+    if came_from.is_empty() {
+        return None;
+    }
+    let prefix = format!("{came_from}/");
+    changes.iter().position(|change| {
+        let rest = diff_row_path(scope, &change.path);
+        rest == came_from || rest.starts_with(&prefix)
+    })
 }
 
 /// Whether the view is the Host saying it could not compare anything.
@@ -13755,19 +14538,48 @@ fn diff_counts(view: &WorkspaceDiffView) -> (usize, usize) {
     (added, removed)
 }
 
+/// What a pane narrowed to `scope` says when the folder holds no change: the
+/// same sentence in the body and in the empty list, so the two cannot differ.
+fn diff_empty_scope(scope: &str) -> String {
+    let scope = scope.trim().trim_end_matches('/');
+    if scope.is_empty() {
+        return "the working copy matches its baseline".to_string();
+    }
+    format!("no change under {scope}")
+}
+
 /// One change row: the cursor, the status letter the Files tree badges the row
-/// with, and the path.
-fn diff_row(change: &WorkspaceChangeView, selected: bool, width: usize) -> String {
+/// with, and the path under the folder the pane covers.
+fn diff_row(scope: &str, change: &WorkspaceChangeView, selected: bool, width: usize) -> String {
     let marker = if selected { "› " } else { "  " };
     let letter = match change.letter.trim() {
         "" => "?",
         letter => letter,
     };
-    truncate(&format!("{marker}{letter} {}", change.path), width)
+    truncate(
+        &format!("{marker}{letter} {}", diff_row_path(scope, &change.path)),
+        width,
+    )
+}
+
+/// A change's path as a row spells it: the whole path while the pane lists the
+/// working copy, and the part under `scope` once it climbed into a folder -
+/// what the title already names, the way the Files pane lists names only.
+fn diff_row_path<'a>(scope: &str, path: &'a str) -> &'a str {
+    let scope = scope.trim().trim_end_matches('/');
+    if scope.is_empty() {
+        return path;
+    }
+    path.strip_prefix(scope)
+        .unwrap_or(path)
+        .trim_start_matches('/')
 }
 
 /// The Diff pane's body: the change list, one patch, or the reason for neither.
-fn diff_body(view: &WorkspaceDiffView, selection: usize, width: usize) -> Vec<String> {
+///
+/// `scope` is the folder the rows are narrowed to, so a pane that climbed into
+/// one lists that folder's changes and a pane that did not lists them all.
+fn diff_body(view: &WorkspaceDiffView, scope: &str, selection: usize, width: usize) -> Vec<String> {
     match view.state.as_str() {
         "patch" => {
             let patch = view.patch.as_deref().unwrap_or_default();
@@ -13788,20 +14600,31 @@ fn diff_body(view: &WorkspaceDiffView, selection: usize, width: usize) -> Vec<St
             }
             lines
         }
-        "listed" => view
-            .changes
-            .iter()
-            .enumerate()
-            .map(|(index, change)| diff_row(change, index == selection, width))
-            .collect(),
+        "listed" => {
+            let rows: Vec<String> = diff_changes(view, scope)
+                .iter()
+                .enumerate()
+                .map(|(index, change)| diff_row(scope, change, index == selection, width))
+                .collect();
+            // A folder the Host no longer lists a change under holds no rows;
+            // saying so beats drawing an empty pane under a title that counts
+            // changes somewhere else.
+            if rows.is_empty() {
+                return wrap("  ", &diff_empty_scope(scope), width);
+            }
+            rows
+        }
         // A clean answer with a path names the file that matches its baseline;
-        // with no path it is the whole working copy.
+        // with no path it is the whole working copy, or the folder the pane
+        // climbed into.
         "clean" => {
             let path = view.path.trim();
-            let what = if path.is_empty() {
+            let what = if !path.is_empty() {
+                format!("{path} matches its baseline")
+            } else if scope.trim().trim_end_matches('/').is_empty() {
                 "the working copy matches its baseline".to_string()
             } else {
-                format!("{path} matches its baseline")
+                diff_empty_scope(scope)
             };
             wrap("  ", &what, width)
         }
@@ -13817,25 +14640,26 @@ fn diff_body(view: &WorkspaceDiffView, selection: usize, width: usize) -> Vec<St
     }
 }
 
-/// The Diff pane's title row: what it compares, its own numbers, and how to
+/// The Diff pane's title row: what it covers, its own numbers, and how to
 /// leave.
 fn diff_title(pane: &DiffPane) -> String {
     let view = &pane.view;
-    let place = diff_place(view);
+    let place = diff_pane_place(pane);
+    let leave = diff_escape_hint(pane);
     match view.state.as_str() {
         "patch" => {
             let (added, removed) = diff_counts(view);
             let head = if view.truncated { " · head only" } else { "" };
             format!(
-                "diff · {place} · +{added} -{removed}{head} · Up/Down scrolls · Enter list · Esc closes"
+                "diff · {place} · +{added} -{removed}{head} · Up/Down scrolls · Enter list · {leave}"
             )
         }
         "listed" => format!(
-            "diff · {place} · {} changed · Up/Down moves · Enter opens · Esc closes",
-            view.changes.len()
+            "diff · {place} · {} changed · Up/Down moves · Enter opens · {leave}",
+            diff_changes(view, &pane.scope).len()
         ),
-        "clean" => format!("diff · {place} · clean · Esc closes"),
-        state => format!("diff · {place} · {state} · Esc closes"),
+        "clean" => format!("diff · {place} · clean · {leave}"),
+        state => format!("diff · {place} · {state} · {leave}"),
     }
 }
 
@@ -13846,7 +14670,7 @@ fn diff_title(pane: &DiffPane) -> String {
 fn diff_pane(pane: &DiffPane, width: usize, rows: usize) -> Vec<String> {
     let rows = rows.max(1);
     let body_rows = rows.saturating_sub(1);
-    let body = diff_body(&pane.view, pane.selection, width);
+    let body = diff_body(&pane.view, &pane.scope, pane.selection, width);
     let total = body.len();
     set_pane_len(total);
     let start = if diff_is_patch(&pane.view) {
@@ -13864,9 +14688,10 @@ fn diff_pane(pane: &DiffPane, width: usize, rows: usize) -> Vec<String> {
     lines
 }
 
-/// The `/diff` status line: what was compared and how to leave it.
-fn diff_summary(view: &WorkspaceDiffView) -> String {
-    let place = diff_place(view);
+/// The `/diff` status line: what is covered and how to leave it.
+fn diff_summary(pane: &DiffPane) -> String {
+    let view = &pane.view;
+    let place = diff_pane_place(pane);
     let vcs = match view.vcs.trim() {
         "" => String::new(),
         vcs => format!(" {vcs}"),
@@ -13877,7 +14702,10 @@ fn diff_summary(view: &WorkspaceDiffView) -> String {
             let head = if view.truncated { " · head only" } else { "" };
             format!("diff{vcs} · {place} · +{added} -{removed}{head}")
         }
-        "listed" => format!("diff{vcs} · {place} · {} changed", view.changes.len()),
+        "listed" => format!(
+            "diff{vcs} · {place} · {} changed",
+            diff_changes(view, &pane.scope).len()
+        ),
         "clean" => format!("diff{vcs} · {place} · clean"),
         state => format!("diff{vcs} · {place} · {state}"),
     };
@@ -13889,7 +14717,7 @@ fn diff_summary(view: &WorkspaceDiffView) -> String {
     {
         line.push_str(&format!(" · {why}"));
     }
-    line.push_str(" · Esc closes");
+    line.push_str(&format!(" · {}", diff_escape_hint(pane)));
     line
 }
 
@@ -15201,13 +16029,11 @@ fn trail_event_rows(
                 skin,
             ));
             if expanded {
-                let command = trail_command(tool, args, summary);
-                let body = if command.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![vec![(command, Tone::Body)]]
-                };
-                rows.extend(pane_body(width, body, skin));
+                rows.extend(pane_body(
+                    width,
+                    trail_input_rows(tool, args, summary, width),
+                    skin,
+                ));
             }
         }
         TrailEvent::ToolResult {
@@ -15476,23 +16302,75 @@ fn preview_rows(output: &str, width: usize) -> Vec<Vec<(String, Tone)>> {
     rows
 }
 
-fn trail_command(tool: &str, args: &str, summary: &str) -> String {
-    if matches!(tool, "bash" | "shell" | "exec" | "run" | "run_command") {
-        let command = raw_json_field(args, "command").unwrap_or_else(|| summary.to_string());
-        if command.trim().is_empty() {
-            String::new()
-        } else {
-            format!("$ {}", command.trim())
-        }
-    } else if !summary.trim().is_empty() {
-        summary.trim().to_string()
+/// The whole input a call carried, wrapped to the pane.
+///
+/// The card's header names the tool and the row under it stops at the first
+/// argument, sliding anything past the pane's edge off the row, so the body is
+/// where the input lives whole: the same text the chat's step body shows for
+/// the same call - a command behind its prompt, a run_code source on its own
+/// lines, any other tool's arguments. Nothing here cuts, because the result
+/// beside it is drawn whole: a call the projection previewed carries the head
+/// of its arguments and the line naming the cut, and both are drawn, so the cut
+/// reads as a cut.
+fn trail_input_rows(
+    tool: &str,
+    args: &str,
+    summary: &str,
+    width: usize,
+) -> Vec<Vec<(String, Tone)>> {
+    let (head, cut) = match args.find(TOOL_PREVIEW_MARKER) {
+        Some(at) => (args[..at].trim_end(), Some(args[at..].trim_start())),
+        None => (args, None),
+    };
+    let input = crate::ui::transcript::tool_input_text(tool, head);
+    let input = input.trim_end();
+    let room = width.saturating_sub(5);
+    let mut rows = if input.trim().is_empty() {
+        Vec::new()
     } else {
-        block_text(args)
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .to_string()
+        let text = match tool {
+            "bash" | "shell" | "exec" | "run" | "run_command" | "terminal" => {
+                format!("$ {}", input.trim_start())
+            }
+            _ => input.to_string(),
+        };
+        wrapped_rows(&text, room, Tone::Body)
+    };
+    // A call that sent no arguments has only its summary to show, and a body
+    // under an opened card reads better than an empty card.
+    if rows.is_empty() && !summary.trim().is_empty() {
+        rows.extend(wrapped_rows(summary.trim(), room, Tone::Muted));
     }
+    if let Some(cut) = cut {
+        rows.extend(wrapped_rows(cut, room, Tone::Muted));
+    }
+    rows
+}
+
+/// Text as body rows: its own lines kept, indentation kept, tabs given room,
+/// and every line wrapped to the width rather than clipped at it.
+///
+/// [`text_rows`] runs its input through [`block_text`], which reads a tool
+/// result's envelope and hands back the field it carries. An argument document
+/// is not a result: it has no envelope to unwrap, and a write_file call read
+/// that way loses the path it named. So the body wraps the arguments exactly as
+/// the model sent them - source keeps the column it starts in, because a
+/// script's indentation is part of what it says.
+fn wrapped_rows(text: &str, width: usize, tone: Tone) -> Vec<Vec<(String, Tone)>> {
+    let mut rows = Vec::new();
+    for line in text.replace('\t', "    ").lines() {
+        let line = without_controls(line.trim_end());
+        let body = line.trim_start();
+        let indent = &line[..line.len() - body.len()];
+        if body.is_empty() {
+            rows.push(vec![(String::new(), tone)]);
+            continue;
+        }
+        for piece in wrap(indent, body, width) {
+            rows.push(vec![(piece, tone)]);
+        }
+    }
+    rows
 }
 
 fn text_rows(text: &str, width: usize, tone: Tone) -> Vec<Vec<(String, Tone)>> {
@@ -16454,6 +17332,87 @@ fn bounded_tail(text: &str, budget: usize) -> &str {
         start += 1;
     }
     &text[start..]
+}
+
+/// The gap between the tab line's right-hand chips.
+const CHIP_GAP: usize = 3;
+
+/// Air kept between the chips and the tab line's right border, so the last
+/// fact in the row does not touch the card's edge.
+const CHIP_MARGIN: usize = 1;
+
+/// The tab line's goal chip, or `None` when the open session pursues nothing.
+///
+/// It is the desktop GoalBar's one line: the phase, and the rounds spent
+/// against the cap the Host will hold the goal to. The rounds are the point -
+/// a goal at 1/256 is new work and one at 254/256 is nearly out of fuel, and
+/// the phase alone cannot tell those apart. `pursuing` says whether *this*
+/// terminal is driving the pursuit, because a goal is durable Host state that
+/// outlives the process which armed it: a terminal opened on yesterday's goal
+/// shows `active` with nothing running, and that reads as idle, not as work in
+/// flight.
+fn goal_chip(goal: Option<&SessionGoalView>, pursuing: bool) -> Option<(String, Tone)> {
+    let goal = goal?;
+    Some(match goal.state {
+        GoalState::Active if pursuing => (
+            format!("◎ goal {}/{} pursuing", goal.rounds, goal.max_rounds),
+            Tone::Accent,
+        ),
+        GoalState::Active => (
+            format!("◎ goal {}/{} idle", goal.rounds, goal.max_rounds),
+            Tone::Warn,
+        ),
+        GoalState::Paused => (
+            format!("◎ goal {}/{} paused", goal.rounds, goal.max_rounds),
+            Tone::Warn,
+        ),
+        GoalState::Blocked => (
+            format!("◎ goal {}/{} blocked", goal.rounds, goal.max_rounds),
+            Tone::Warn,
+        ),
+        GoalState::Completed => (format!("◎ goal done {}", goal.rounds), Tone::Ok),
+    })
+}
+
+/// The verb that continues a goal this terminal is not pursuing.
+///
+/// It is a chip of its own so a narrow frame drops the advice and keeps the
+/// phase: the round count is the fact, `/goal run` is what to do about it, and
+/// the tab strip spends its last cells on facts first.
+fn goal_verb_chip(goal: Option<&SessionGoalView>, pursuing: bool) -> Option<(String, Tone)> {
+    let goal = goal?;
+    let stopped = match goal.state {
+        GoalState::Paused | GoalState::Blocked => true,
+        GoalState::Active => !pursuing,
+        GoalState::Completed => false,
+    };
+    stopped.then(|| ("/goal run".to_string(), Tone::Warn))
+}
+
+/// Why the pursuit of a goal ends, in the words the reader needs next.
+///
+/// The Host ends a long pursuit itself - a spent cap, a `no-progress` round, a
+/// failed turn - so the stopping phase is the Host's fact and this only says
+/// what it means and which verb continues it.
+fn goal_stop_reason(
+    state: GoalState,
+    rounds: u32,
+    max_rounds: u32,
+    blocked: Option<&str>,
+) -> String {
+    match state {
+        GoalState::Active => format!(
+            "round cap {max_rounds} spent · /goal <objective> sets a new one"
+        ),
+        GoalState::Completed => format!("completed in {rounds} round(s)"),
+        GoalState::Paused => {
+            format!("paused at round {rounds}/{max_rounds} · /goal run resumes")
+        }
+        GoalState::Blocked => match blocked {
+            Some(reason) => format!("blocked · {reason} · /goal run resumes"),
+            None => "blocked · /goal run resumes".to_string(),
+        },
+    }
 }
 
 /// The tab line's background-jobs chip, or `None` when the roster counts
@@ -18712,6 +19671,136 @@ fn overlay_line(line: &mut Line<'static>, start: usize, width: usize, overlay: V
     line.spans = prefix;
     line.spans.extend(overlay);
     line.spans.extend(suffix);
+}
+
+/// The cells one card row spends before its words: the two edges, the cell of
+/// air inside each of them, and the cell the line keeps between its left run
+/// and its right.
+const CARD_CHROME: usize = 6;
+
+/// The card one picture is drawn in, and the cell the terminal paints it at.
+struct PictureCard {
+    /// The card's rows: each row's text, and the spans that paint it.
+    rows: Vec<(String, Vec<Span<'static>>)>,
+    /// Where the picture's body starts inside the card, for a terminal that
+    /// paints the picture's own pixels; `None` where the card paints it.
+    body_at: Option<(u16, u16)>,
+}
+
+/// The card one picture is painted in: its name, its size, and the picture.
+///
+/// The body rows carry the inks their own pixels chose, which is what makes a
+/// photograph a photograph and not a block of text, so the card helpers that
+/// paint one tone of the skin do not apply to them. The border, the name and
+/// the size are the same card the rest of the transcript draws, so an opened
+/// picture reads as part of the transcript rather than as a pane over it.
+///
+/// `body` is the cell size the terminal's own image protocol paints. `Some`
+/// leaves the picture's rows blank for the terminal to paint over, and `None`
+/// lays the picture out here as half blocks - what a terminal with no protocol
+/// of its own gets, and what a mono profile prints. The card's chrome is the
+/// same either way.
+fn picture_card(
+    picture: &images::Preview,
+    max_width: usize,
+    max_rows: usize,
+    skin: Skin,
+    body: Option<Size>,
+) -> PictureCard {
+    // The card is the picture's own size, inside the room it was given: the
+    // picture is what the reader opened the row for, so the card is fitted to
+    // it rather than the picture to a card of some fixed width. Four cells go
+    // to the two edges and their air before the picture gets any.
+    let widest = max_width.saturating_sub(4).max(1);
+    let painted = match body {
+        Some(_) => Vec::new(),
+        None => picture.rows(widest, max_rows.max(1), skin.true_colour()),
+    };
+    let hint = "Esc closes";
+    let (painted_w, painted_h) = match body {
+        Some(size) => (usize::from(size.width), usize::from(size.height)),
+        None => (
+            painted
+                .iter()
+                .map(|(text, _)| cells(text))
+                .max()
+                .unwrap_or(0),
+            painted.len(),
+        ),
+    };
+    let width = (painted_w + 4)
+        // A card row is its two edges, one cell of air inside each, and the
+        // cell the line keeps between its left run and its right: a size that
+        // does not fit is clipped to `60…`, and the facts are what the reader
+        // opened the row to read.
+        .max(cells(&picture.facts) + CARD_CHROME)
+        .max(cells(&picture.name) + cells(hint) + CARD_CHROME)
+        .min(max_width)
+        .max(16);
+    let inner = width.saturating_sub(4);
+    let mut rows = vec![
+        card_top(width, skin),
+        card_line(
+            width,
+            vec![(format!(" {}", picture.name), Tone::Cyan)],
+            vec![(hint.to_string(), Tone::Muted)],
+            skin,
+        ),
+        card_line(
+            width,
+            vec![(format!(" {}", picture.facts), Tone::Muted)],
+            Vec::new(),
+            skin,
+        ),
+    ];
+    // A picture narrower than the card - a picture that folded short of the
+    // name's own row, or the body the terminal paints pixels in - is held in the
+    // middle rather than against the left edge, so the rows still read as one
+    // picture.
+    let air = inner.saturating_sub(painted_w);
+    let (before, after) = (air / 2, air - air / 2);
+    let mut body_at = None;
+    if body.is_some() {
+        // Three heading rows - the top edge, the name and the size - close above
+        // the body, and the card's left edge and its air come before it.
+        body_at = Some((u16::try_from(2 + before).unwrap_or(u16::MAX), 3));
+        // Blank rows of the card's own fill for the terminal to paint over: the
+        // frame's words are drawn here, the picture's pixels after them.
+        for _ in 0..painted_h {
+            rows.push((
+                format!("│ {} │", " ".repeat(inner)),
+                vec![
+                    Span::styled("│ ", skin.card(skin.style(Tone::Border))),
+                    Span::styled(" ".repeat(inner), skin.card(skin.style(Tone::Body))),
+                    Span::styled(" │", skin.card(skin.style(Tone::Border))),
+                ],
+            ));
+        }
+    }
+    for (text, spans) in painted {
+        let mut row: Vec<Span<'static>> =
+            vec![Span::styled("│ ", skin.card(skin.style(Tone::Border)))];
+        if before > 0 {
+            row.push(Span::styled(
+                " ".repeat(before),
+                skin.card(skin.style(Tone::Body)),
+            ));
+        }
+        row.extend(spans);
+        row.push(Span::styled(
+            " ".repeat(after),
+            skin.card(skin.style(Tone::Body)),
+        ));
+        row.push(Span::styled(" │", skin.card(skin.style(Tone::Border))));
+        let mut flat = String::from("│ ");
+        flat.push_str(&" ".repeat(before));
+        flat.push_str(&text);
+        flat.push_str(&" ".repeat(after));
+        flat.push_str(" │");
+        rows.push((flat, row));
+    }
+    rows.push(card_bottom(width, skin));
+    PictureCard { rows, body_at }
 }
 
 /// The turn under the pointer as a small card: who spoke when, the prompt and
@@ -21198,6 +22287,106 @@ mod tests {
     }
 
     #[test]
+    fn the_goal_chip_states_the_pursuit_and_the_verb_that_starts_it() {
+        let active = SessionGoalView {
+            objective: "ship the parity slice".to_string(),
+            state: GoalState::Active,
+            rounds: 3,
+            max_rounds: 256,
+            blocked_reason: None,
+        };
+        assert_eq!(
+            goal_chip(Some(&active), true),
+            Some(("◎ goal 3/256 pursuing".to_string(), Tone::Accent)),
+            "a goal this terminal is driving is a round count, not a verb"
+        );
+        assert_eq!(
+            goal_verb_chip(Some(&active), true),
+            None,
+            "a pursuit in flight needs no verb beside it"
+        );
+        // The same durable state with no pursuit behind it: a goal outlives the
+        // process that armed it, so this is what a terminal opened on one shows
+        // - and the chip has to say that nothing is running, plus how to
+        // continue it.
+        assert_eq!(
+            goal_chip(Some(&active), false),
+            Some(("◎ goal 3/256 idle".to_string(), Tone::Warn))
+        );
+        assert_eq!(
+            goal_verb_chip(Some(&active), false),
+            Some(("/goal run".to_string(), Tone::Warn))
+        );
+        let paused = SessionGoalView {
+            state: GoalState::Paused,
+            ..active.clone()
+        };
+        assert_eq!(
+            goal_chip(Some(&paused), false),
+            Some(("◎ goal 3/256 paused".to_string(), Tone::Warn))
+        );
+        assert_eq!(
+            goal_verb_chip(Some(&paused), false),
+            Some(("/goal run".to_string(), Tone::Warn))
+        );
+        let blocked = SessionGoalView {
+            state: GoalState::Blocked,
+            blocked_reason: Some("no-progress: the goal round changed no file".to_string()),
+            ..active.clone()
+        };
+        // The reason lives in `/goal`, not in a chip the tab strip has no room
+        // for: the chip's job is the phase and the rounds behind it.
+        assert_eq!(
+            goal_chip(Some(&blocked), false),
+            Some(("◎ goal 3/256 blocked".to_string(), Tone::Warn))
+        );
+        assert_eq!(
+            goal_verb_chip(Some(&blocked), false),
+            Some(("/goal run".to_string(), Tone::Warn))
+        );
+        let done = SessionGoalView {
+            state: GoalState::Completed,
+            ..active
+        };
+        assert_eq!(
+            goal_chip(Some(&done), false),
+            Some(("◎ goal done 3".to_string(), Tone::Ok))
+        );
+        assert_eq!(
+            goal_verb_chip(Some(&done), false),
+            None,
+            "a completed goal is not something to start again"
+        );
+        assert_eq!(goal_chip(None, true), None, "no goal is no chip");
+        assert_eq!(goal_verb_chip(None, true), None);
+    }
+
+    #[test]
+    fn a_stopped_pursuit_names_why_and_what_continues_it() {
+        // The cap edge stops the loop before the Host would have to: the reader
+        // is told the cap is what ran out, and that a fresh goal is next.
+        assert!(
+            goal_stop_reason(GoalState::Active, 256, 256, None).contains("256"),
+            "a spent cap names the cap"
+        );
+        assert_eq!(
+            goal_stop_reason(GoalState::Completed, 4, 256, None),
+            "completed in 4 round(s)"
+        );
+        assert!(goal_stop_reason(GoalState::Paused, 2, 256, None).contains("/goal run"));
+        // The blocked reason is the Host's own words, carried through: it is
+        // the only thing that says what has to change before another round.
+        let blocked = goal_stop_reason(
+            GoalState::Blocked,
+            2,
+            256,
+            Some("no-progress: the goal round changed no file"),
+        );
+        assert!(blocked.contains("changed no file"), "{blocked}");
+        assert!(blocked.contains("/goal run"), "{blocked}");
+    }
+
+    #[test]
     fn a_stream_longer_than_the_screen_keeps_its_newest_rows() {
         // A long answer streams word by word and the frame paints its tail: the
         // newest lines stay on screen instead of vanishing until the commit, and
@@ -22551,6 +23740,35 @@ mod tests {
                 Some(_) => {}
             }
         }
+    }
+
+    /// A command that offers its argument as a list of words is answered by
+    /// those words, so its bare row has to be a refusal rather than a verb: a
+    /// row that opened the list instead would put the first Enter on whichever
+    /// word ranks first, and `/goal`'s list opens on `clear`.
+    #[test]
+    fn a_worded_command_that_runs_bare_runs_it_from_its_row() {
+        let worded: Vec<&str> = super::menu::command_arguments_for_test()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        for (name, bare) in super::menu::command_rows_for_test() {
+            if bare || !worded.contains(&name) {
+                continue;
+            }
+            assert!(
+                matches!(SlashCommand::parse(name), Some(SlashCommand::Usage(_))),
+                "'{name}' lists its argument words and does something with none of \
+                 them, so accepting its row has to run the bare line"
+            );
+        }
+        // The show verb is the case the rule exists for, and the menu's row is
+        // the same line the reader types.
+        assert_eq!(
+            SlashCommand::parse("/goal"),
+            Some(SlashCommand::GoalShow),
+            "the bare line is a verb, not a request for an argument"
+        );
     }
 
     /// The sheet is the terminal's whole command vocabulary: every name the
@@ -24798,6 +26016,67 @@ mod tests {
         assert_eq!(join_path("docs", "rfc"), "docs/rfc");
         assert_eq!(parent_path("docs/rfc"), "docs");
         assert_eq!(parent_path("README.md"), "");
+
+        // Escape is the breadcrumb's step back: one directory at a time, from a
+        // document as well as from a listing, and only the Host root - the one
+        // path with nothing above it - leaves the pane. That is also what the
+        // footer says, so the keys the pane advertises are the keys it honours.
+        assert_eq!(
+            files_escape_target("docs/rfc/x.md").as_deref(),
+            Some("docs/rfc")
+        );
+        assert_eq!(files_escape_target("docs").as_deref(), Some(""));
+        assert_eq!(files_escape_target(""), None);
+        assert_eq!(files_escape_target("/"), None);
+        assert!(files_summary(&WorkspaceReport::default()).contains("Esc closes"));
+        assert!(
+            files_summary(&WorkspaceReport {
+                path: "docs".to_string(),
+                ..WorkspaceReport::default()
+            })
+            .contains("Esc up")
+        );
+    }
+
+    /// One pane showing `view` with its cursor on `selection` and no folder
+    /// narrowing it.
+    fn pane_showing(view: WorkspaceDiffView, selection: usize) -> DiffPane {
+        DiffPane {
+            view,
+            selection,
+            scroll: 0,
+            scope: String::new(),
+        }
+    }
+
+    /// An arrow key walks one row. The wheel's notch and the page keys' page are
+    /// steps for a document, and a listing that took the notch skipped the rows
+    /// between the one the reader was on and the one three rows down - Down from
+    /// the first row of a four-row change list landed on the fourth, and Up went
+    /// straight back to the first.
+    #[test]
+    fn an_arrow_walks_one_row_of_a_listing() {
+        assert_eq!(walk_delta(&Key::Down), 1);
+        assert_eq!(walk_delta(&Key::Up), -1);
+        assert_eq!(walk_delta(&Key::ScrollDown), SCROLL as isize);
+        assert_eq!(walk_delta(&Key::PageDown), PAGE as isize);
+        // Four rows, one press each: every row is visited in turn rather than
+        // the first press landing on the last row.
+        let len = 4isize;
+        let mut walked = Vec::new();
+        let mut selection = 0isize;
+        for _ in 0..len {
+            walked.push(selection);
+            selection = (selection + walk_delta(&Key::Down)).min(len - 1);
+        }
+        assert_eq!(walked, vec![0, 1, 2, 3]);
+        let mut back = Vec::new();
+        let mut selection = len - 1;
+        for _ in 0..len {
+            back.push(selection);
+            selection = (selection + walk_delta(&Key::Up)).max(0);
+        }
+        assert_eq!(back, vec![3, 2, 1, 0]);
     }
 
     /// The Diff pane is the desktop Diff tab in the terminal: the working
@@ -24820,12 +26099,16 @@ mod tests {
         };
 
         // A change row is the cursor, the shared status letter and the path.
-        let modified = diff_row(&change("src/app.rs", "M", "Modified"), true, 40);
+        let modified = diff_row("", &change("src/app.rs", "M", "Modified"), true, 40);
         assert!(modified.starts_with("› M src/app.rs"), "{modified:?}");
-        let added = diff_row(&change("src/new.rs", "A", "Added"), false, 40);
+        let added = diff_row("", &change("src/new.rs", "A", "Added"), false, 40);
         assert!(added.starts_with("  A src/new.rs"), "{added:?}");
         // A VCS that classified nothing still gets a marker rather than a gap.
-        assert!(diff_row(&change("notes.txt", "", ""), false, 40).contains("? notes.txt"));
+        assert!(diff_row("", &change("notes.txt", "", ""), false, 40).contains("? notes.txt"));
+        // A pane that climbed into a folder spells the row under it, which is
+        // what its title already names.
+        let scoped = diff_row("src", &change("src/app.rs", "M", "Modified"), true, 40);
+        assert!(scoped.starts_with("› M app.rs"), "{scoped:?}");
 
         // The list is every changed path, and its summary names the VCS.
         let listing = WorkspaceDiffView {
@@ -24840,20 +26123,18 @@ mod tests {
         };
         assert!(!diff_is_patch(&listing));
         assert!(!diff_refusal(&listing));
-        assert!(diff_summary(&listing).contains("git"));
-        assert!(diff_summary(&listing).contains("2 changed"));
-        let rows = diff_body(&listing, 1, 40);
+        assert!(diff_summary(&pane_showing(listing.clone(), 0)).contains("git"));
+        assert!(diff_summary(&pane_showing(listing.clone(), 0)).contains("2 changed"));
+        let rows = diff_body(&listing, "", 1, 40);
         assert_eq!(rows.len(), 2);
         assert!(rows[1].starts_with("› A src/new.rs"), "{rows:?}");
         assert!(
-            diff_title(&DiffPane {
-                view: listing.clone(),
-                selection: 1,
-                scroll: 0,
-            })
-            .contains("Enter opens"),
+            diff_title(&pane_showing(listing.clone(), 1)).contains("Enter opens"),
             "a listing says how a row is opened"
         );
+        // The whole working copy is the top of the climb, so the footer offers
+        // the close it still means there.
+        assert!(diff_title(&pane_showing(listing.clone(), 0)).ends_with("Esc closes"));
 
         // One path is its comparison, counted the way the pane counts it:
         // the file markers are headers, not added lines.
@@ -24869,18 +26150,11 @@ mod tests {
         };
         assert!(diff_is_patch(&patch));
         assert_eq!(diff_counts(&patch), (1, 1), "the markers are not counted");
-        let body = diff_body(&patch, 0, 60);
+        let body = diff_body(&patch, "", 0, 60);
         assert!(body.iter().any(|row| row == "+new"));
         assert!(body.iter().any(|row| row == "-old"));
-        assert!(diff_summary(&patch).contains("+1 -1"));
-        assert!(
-            diff_title(&DiffPane {
-                view: patch.clone(),
-                selection: 0,
-                scroll: 0,
-            })
-            .contains("Enter list")
-        );
+        assert!(diff_summary(&pane_showing(patch.clone(), 0)).contains("+1 -1"));
+        assert!(diff_title(&pane_showing(patch.clone(), 0)).contains("Enter list"));
         assert_eq!(diff_place(&patch), "src/app.rs");
 
         // A cut patch says so instead of ending where the Host stopped.
@@ -24889,7 +26163,7 @@ mod tests {
             ..patch.clone()
         };
         assert!(
-            diff_body(&truncated, 0, 60)
+            diff_body(&truncated, "", 0, 60)
                 .iter()
                 .any(|row| row.contains("continues past"))
         );
@@ -24903,7 +26177,7 @@ mod tests {
             ..WorkspaceDiffView::default()
         };
         assert!(
-            diff_body(&clean_file, 0, 40)
+            diff_body(&clean_file, "", 0, 40)
                 .join(" ")
                 .contains("src/app.rs matches its baseline")
         );
@@ -24913,7 +26187,7 @@ mod tests {
             ..WorkspaceDiffView::default()
         };
         assert!(
-            diff_body(&clean, 0, 40)
+            diff_body(&clean, "", 0, 40)
                 .join(" ")
                 .contains("working copy matches its baseline")
         );
@@ -24928,9 +26202,11 @@ mod tests {
             ..WorkspaceDiffView::default()
         };
         assert!(diff_refusal(&unknown));
-        assert!(diff_summary(&unknown).contains("not a jj or git checkout"));
         assert!(
-            diff_body(&unknown, 0, 80)
+            diff_summary(&pane_showing(unknown.clone(), 0)).contains("not a jj or git checkout")
+        );
+        assert!(
+            diff_body(&unknown, "", 0, 80)
                 .join(" ")
                 .contains("not a jj or git checkout")
         );
@@ -24966,6 +26242,7 @@ mod tests {
             view: listing.clone(),
             selection: 0,
             scroll: 0,
+            scope: String::new(),
         };
         let rows = diff_pane(&top, 40, 6);
         assert_eq!(rows.len(), 6, "the pane fills the body it was given");
@@ -24976,6 +26253,7 @@ mod tests {
             view: listing,
             selection: 19,
             scroll: 0,
+            scope: String::new(),
         };
         let rows = diff_pane(&bottom, 40, 6);
         assert!(rows[0].starts_with("diff · "), "the title stays on top");
@@ -24997,12 +26275,151 @@ mod tests {
             view: patch,
             selection: 0,
             scroll: 0,
+            scope: String::new(),
         };
         let rows = diff_pane(&pane, 40, 6);
         assert!(rows[1].starts_with("+line00"), "{rows:?}");
         let scrolled = DiffPane { scroll: 10, ..pane };
         let rows = diff_pane(&scrolled, 40, 6);
         assert!(rows[1].starts_with("+line10"), "{rows:?}");
+    }
+
+    /// Escape climbs the folders the change rows live in, one per press, and
+    /// only the whole change list - the one place with nothing above it - closes
+    /// the pane. The cursor lands on the row the reader came out of, so climbing
+    /// reads the way a file manager's "up" does.
+    #[test]
+    fn the_diff_pane_climbs_a_folder_per_escape() {
+        let change = |path: &str| WorkspaceChangeView {
+            path: path.to_string(),
+            letter: "M".to_string(),
+            label: "Modified".to_string(),
+        };
+        let changes = vec![
+            change("README.md"),
+            change("src/app.rs"),
+            change("src/tui/app.rs"),
+            change("src/tui/board.rs"),
+        ];
+        let listing = WorkspaceDiffView {
+            root: "/Users/me/bos".to_string(),
+            state: "listed".to_string(),
+            vcs: "git".to_string(),
+            changes: changes.clone(),
+            ..WorkspaceDiffView::default()
+        };
+        let patch_of = |path: &str| WorkspaceDiffView {
+            state: "patch".to_string(),
+            vcs: "git".to_string(),
+            changes: changes.clone(),
+            path: path.to_string(),
+            patch: Some("@@ -1 +1 @@\n-old\n+new".to_string()),
+            ..WorkspaceDiffView::default()
+        };
+        let narrowed = |scope: &str, selection: usize| DiffPane {
+            view: listing.clone(),
+            selection,
+            scroll: 0,
+            scope: scope.to_string(),
+        };
+
+        // A comparison steps out to the folder that holds it, and that folder
+        // steps out to its parent; the whole list has nothing above it, which is
+        // where Escape keeps its old meaning and closes the pane.
+        assert_eq!(
+            diff_escape_target(&pane_showing(patch_of("src/tui/app.rs"), 0)).as_deref(),
+            Some("src/tui")
+        );
+        assert_eq!(
+            diff_escape_target(&narrowed("src/tui", 0)).as_deref(),
+            Some("src")
+        );
+        assert_eq!(diff_escape_target(&narrowed("src", 0)).as_deref(), Some(""));
+        assert_eq!(diff_escape_target(&narrowed("", 0)), None);
+        // A file at the root steps out to the whole list, which is one more
+        // press of Escape, not one fewer: nothing is skipped.
+        assert_eq!(
+            diff_escape_target(&pane_showing(patch_of("README.md"), 0)).as_deref(),
+            Some("")
+        );
+        // A comparison always has somewhere to climb to, so its footer never
+        // offers the close that would drop the reader into the chat.
+        assert!(diff_title(&pane_showing(patch_of("README.md"), 0)).ends_with("Esc up"));
+        assert!(diff_title(&narrowed("src/tui", 0)).ends_with("Esc up"));
+        assert!(diff_title(&narrowed("", 0)).ends_with("Esc closes"));
+        assert!(diff_summary(&pane_showing(patch_of("README.md"), 0)).ends_with("Esc up"));
+        assert!(diff_summary(&narrowed("", 0)).ends_with("Esc closes"));
+
+        // A folder narrows the one list the Host answered, so its rows are that
+        // folder's paths and its count is that folder's count.
+        let under: Vec<&str> = diff_changes(&listing, "src/tui")
+            .iter()
+            .map(|change| change.path.as_str())
+            .collect();
+        assert_eq!(under, vec!["src/tui/app.rs", "src/tui/board.rs"]);
+        assert_eq!(diff_changes(&listing, "").len(), 4, "no scope lists it all");
+        // A folder matches whole path segments, so a prefix that only shares
+        // letters is not under it.
+        assert!(diff_changes(&listing, "src/tu").is_empty());
+        assert!(
+            diff_changes(&listing, "src/tui/").len() == 2,
+            "a trailing slash still names the folder"
+        );
+
+        let rows = diff_body(&listing, "src/tui", 1, 40);
+        assert_eq!(rows.len(), 2, "the body holds the folder's rows only");
+        assert!(rows[1].starts_with("› M board.rs"), "{rows:?}");
+        // A folder the Host no longer lists a change under says so rather than
+        // drawing an empty body under a title counting changes elsewhere.
+        assert!(
+            diff_body(&listing, "docs", 0, 40)
+                .join(" ")
+                .contains("no change under docs")
+        );
+        assert!(
+            diff_body(
+                &WorkspaceDiffView {
+                    state: "clean".to_string(),
+                    ..listing.clone()
+                },
+                "docs",
+                0,
+                40,
+            )
+            .join(" ")
+            .contains("no change under docs")
+        );
+        let scoped_title = diff_title(&narrowed("src/tui", 0));
+        assert!(scoped_title.contains("src/tui/"), "{scoped_title}");
+        assert!(scoped_title.contains("2 changed"), "{scoped_title}");
+        assert!(diff_summary(&narrowed("src/tui", 0)).contains("2 changed"));
+
+        // The cursor lands on the row the reader came out of - the file itself,
+        // or the first change under the folder they came out of.
+        assert_eq!(
+            diff_came_from_row(&diff_changes(&listing, "src/tui"), "src/tui", "app.rs"),
+            Some(0)
+        );
+        assert_eq!(
+            diff_came_from_row(&diff_changes(&listing, "src"), "src", "tui"),
+            Some(1)
+        );
+        assert_eq!(
+            diff_came_from_row(&diff_changes(&listing, ""), "", "README.md"),
+            Some(0)
+        );
+        assert_eq!(
+            diff_came_from_row(&diff_changes(&listing, ""), "", ""),
+            None
+        );
+        // The name a climb leaves behind is the last segment of the place on
+        // screen: the file a comparison names, or the folder the rows narrow to.
+        assert_eq!(
+            diff_came_from(&pane_showing(patch_of("src/tui/app.rs"), 0)),
+            "app.rs"
+        );
+        assert_eq!(diff_came_from(&narrowed("src/tui", 0)), "tui");
+        assert_eq!(diff_came_from(&narrowed("", 0)), "");
     }
 
     /// The listing window follows the cursor and the document window follows its
@@ -26812,6 +28229,69 @@ mod tests {
     }
 
     #[test]
+    fn an_opened_call_shows_every_line_of_its_input() {
+        let start = Utc::now();
+        // A run_code call's arguments carry a whole script: the card's summary
+        // clips it at the first field, so the body under it is the only place
+        // the reader can see what actually ran.
+        let args = r#"{"code":"import random, sys, time\n\ndef show(p):\n    print(p)\n"}"#;
+        let events = vec![TrailEvent::ToolCall {
+            key: 3,
+            at: start,
+            tool: "run_code".to_string(),
+            args: args.to_string(),
+            summary: "import random, sys, time".to_string(),
+            status: ToolCallStatus::Completed,
+            ms: Some(2300),
+        }];
+        let (rows, _) = trail_body_rows(
+            &events,
+            80,
+            Skin::plain(),
+            &std::collections::HashSet::from([3]),
+        );
+        let text = rows_text(&rows);
+        for line in ["import random, sys, time", "def show(p):", "    print(p)"] {
+            assert!(text.contains(line), "the body keeps {line}: {text}");
+        }
+        assert!(
+            !text.contains("\\n"),
+            "the source keeps its own lines, not the JSON escapes: {text}"
+        );
+    }
+
+    #[test]
+    fn an_opened_call_wraps_a_long_input_instead_of_clipping_it() {
+        let start = Utc::now();
+        let long = "x".repeat(300);
+        let events = vec![TrailEvent::ToolCall {
+            key: 4,
+            at: start,
+            tool: "read_file".to_string(),
+            args: format!(r#"{{"path":"{long}"}}"#),
+            summary: "docs".to_string(),
+            status: ToolCallStatus::Completed,
+            ms: Some(1),
+        }];
+        let (rows, _) = trail_body_rows(
+            &events,
+            80,
+            Skin::plain(),
+            &std::collections::HashSet::from([4]),
+        );
+        let body: String = rows_text(&rows);
+        assert_eq!(
+            body.matches('x').count(),
+            300,
+            "every cell of the argument reaches a row: {body}"
+        );
+        assert!(
+            rows.iter().all(|(text, _)| text.chars().count() <= 80),
+            "no row runs past the pane: {rows:?}"
+        );
+    }
+
+    #[test]
     fn a_call_and_result_are_painted_without_a_gap() {
         let start = Utc::now();
         let events = vec![
@@ -26941,7 +28421,10 @@ mod tests {
             painted.find("weighing the two readings") < painted.find("the answer"),
             "the thinking reads before the answer: {painted}"
         );
-        assert!(rows.len() <= 12, "the tail stays inside the frame: {painted}");
+        assert!(
+            rows.len() <= 12,
+            "the tail stays inside the frame: {painted}"
+        );
 
         // A trace with no answer yet still shows itself, and an empty one
         // paints nothing at all.
@@ -28309,6 +29792,126 @@ second line",
             assert!(cells(row) <= 52, "tooltip row over 52 cells: {row:?}");
         }
     }
+
+    /// One picture of a flat colour, read the way a click reads one.
+    fn screen_preview(width: u32, height: u32) -> crate::tui::images::Preview {
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            width,
+            height,
+            image::Rgba([40, 90, 160, 255]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("the fixture encodes");
+        let attachment = crate::runtime::contract::ImageAttachment {
+            name: "screen.png".to_string(),
+            mime: "image/png".to_string(),
+            base64: crate::state::base64_encode(&bytes),
+        };
+        crate::tui::images::Preview::from_attachment(&attachment).expect("a picture opens")
+    }
+
+    #[test]
+    fn the_picture_card_keeps_its_cells_and_its_depth() {
+        let preview = screen_preview(60, 40);
+        let card = picture_card(&preview, 40, 6, Skin::mock(), None);
+        // This terminal paints no pixels, so the card paints the picture and
+        // there is no body inside it for the terminal to paint over.
+        assert!(
+            card.body_at.is_none(),
+            "half blocks are drawn, not painted over"
+        );
+        let text = rows_text(&card.rows);
+        assert!(text.contains("screen.png"), "{text}");
+        assert!(text.contains("60x40"), "the size is on the card: {text}");
+        for (row, _) in &card.rows {
+            assert!(cells(row) <= 40, "a card row over 40 cells: {row:?}");
+        }
+        // One top edge, the name, the size, at most six picture rows and the
+        // foot: a card taller than the depth it was given would run off it.
+        assert!(
+            card.rows.len() <= 3 + 6 + 1,
+            "{} card rows",
+            card.rows.len()
+        );
+    }
+
+    #[test]
+    fn a_terminal_that_paints_pixels_is_left_a_body_to_paint_in() {
+        // Where the terminal has a protocol of its own the card keeps its chrome
+        // - the name and the size are what the reader opened the row to read -
+        // and leaves the picture's own cells blank: its pixels are painted over
+        // them once the frame's words are drawn. Half blocks there would be
+        // painted and then covered.
+        let preview = screen_preview(60, 40);
+        let card = picture_card(&preview, 80, 20, Skin::mock(), Some(Size::new(40, 10)));
+        let text = rows_text(&card.rows);
+        assert!(text.contains("screen.png"), "{text}");
+        assert!(
+            !text.contains('▀'),
+            "the body is blank for the terminal: {text}"
+        );
+        // Three heading rows, the body the picture covers and the foot: the card
+        // closes right under the cells the picture was encoded for.
+        assert_eq!(card.rows.len(), 4 + 10, "{} card rows", card.rows.len());
+        let (x, y) = card.body_at.expect("a body the terminal paints");
+        assert_eq!(y, 3, "the body starts under the name and the size");
+        assert_eq!(x, 2, "the card's edge and its air come before the body");
+        // Every row is the card's width, the body's blank rows included: the rows
+        // behind the card are cleared to that width.
+        for (row, _) in &card.rows {
+            assert_eq!(cells(row), 44, "a card row of another width: {row:?}");
+        }
+    }
+
+    #[test]
+    fn a_wide_picture_takes_the_room_it_is_given() {
+        // A screenshot is looked at rather than glanced at: given a wide frame
+        // the card is the picture's own size rather than a thumbnail of it,
+        // because a preview a few dozen cells across is the grey smear a reader
+        // cannot find a menu in.
+        let mut bytes = Vec::new();
+        let mut raster = image::RgbaImage::new(800, 200);
+        for (x, y, pixel) in raster.enumerate_pixels_mut() {
+            *pixel = image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, 255]);
+        }
+        image::DynamicImage::ImageRgba8(raster)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("the fixture encodes");
+        let attachment = crate::runtime::contract::ImageAttachment {
+            name: "shot.png".to_string(),
+            mime: "image/png".to_string(),
+            base64: crate::state::base64_encode(&bytes),
+        };
+        let preview =
+            crate::tui::images::Preview::from_attachment(&attachment).expect("a picture opens");
+        let card = picture_card(&preview, 200, 20, Skin::mock(), None);
+        assert!(
+            card.body_at.is_none(),
+            "half blocks are drawn, not painted over"
+        );
+        let card = card.rows;
+        let width = card.iter().map(|(row, _)| cells(row)).max().unwrap_or(0);
+        assert!(
+            width > 72,
+            "a wide picture is not a thumbnail: {width} cells"
+        );
+        assert!(width <= 200, "{width} cells, over the room it was given");
+        // The depth it was given is the depth it uses, less the card's own
+        // edges, its name and its size.
+        assert_eq!(card.len(), 4 + 20, "{} card rows", card.len());
+        // Every row is the same width: the rows behind the card are cleared to
+        // its width, so a short row would leave the page showing through it.
+        for (row, _) in &card {
+            assert_eq!(cells(row), width, "a card row of another width: {row:?}");
+        }
+    }
 }
 
 /// The terminal draws the context the harness injected above the prompt it
@@ -28576,8 +30179,8 @@ fn a_chat_the_terminal_reopens_draws_the_thinking_the_window_shows() {
 
     // A terminal runs the turn, then closes: the chat and its reasoning are
     // the Host's from here on.
-    let mut writer =
-        App::connect(&data_dir, None, Some(workspace.clone())).expect("the first terminal attaches");
+    let mut writer = App::connect(&data_dir, None, Some(workspace.clone()))
+        .expect("the first terminal attaches");
     writer.input = "explain".to_string();
     writer.cursor = writer.input.len();
     writer.submit();
@@ -28673,9 +30276,8 @@ fn a_chat_the_terminal_reopens_draws_the_thinking_the_window_shows() {
         .unwrap_or_else(|| panic!("the disclosure keeps its header:\n{}", rows.join("\n")));
     let body = &rows[header + 1..(header + 3).min(rows.len())];
     assert!(
-        body.iter().any(|row| row.contains("first thought")) && body
-            .iter()
-            .any(|row| row.contains("second thought")),
+        body.iter().any(|row| row.contains("first thought"))
+            && body.iter().any(|row| row.contains("second thought")),
         "the opened body paints under its header:\n{}",
         rows.join("\n")
     );
@@ -29089,6 +30691,120 @@ fn a_picture_attached_in_the_terminal_reaches_the_turn() {
     assert!(
         drawn.contains("▣ image.png"),
         "the picture's row is drawn over the prompt:\n{drawn}"
+    );
+
+    // The row is the picture's own: the frame records it, and a click on it
+    // asks the Host for the bytes the row only labels.
+    let rows: Vec<String> = app
+        .render(90, 40)
+        .0
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
+    let row = rows
+        .iter()
+        .position(|row| row.contains("▣ image.png"))
+        .unwrap_or_else(|| panic!("the picture's row is in the frame:\n{}", rows.join("\n")));
+    let column = rows[row].find("▣ image.png").unwrap_or(0) + 2;
+    app.handle_key(Key::Click { row, column });
+    let picture = app
+        .picture
+        .as_ref()
+        .unwrap_or_else(|| panic!("the row opened its picture:\n{}", rows.join("\n")));
+    assert_eq!(picture.preview.name, "image.png");
+    assert!(
+        picture.preview.facts.contains("2x2"),
+        "{}",
+        picture.preview.facts
+    );
+
+    // The card is drawn over the transcript: its own size line is on the frame,
+    // and no row of the frame runs past the terminal it was laid out in.
+    let rows: Vec<String> = app
+        .render(90, 40)
+        .0
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
+    let drawn = rows.join("\n");
+    assert!(drawn.contains("2x2"), "the card is drawn:\n{drawn}");
+    for row in &rows {
+        assert!(cells(row) <= 90, "a frame row over 90 cells: {row:?}");
+    }
+
+    // The pixels, not the shades: the card is drawn for a picture's own cells,
+    // and what the terminal with a protocol receives is the picture itself. The
+    // frame is where that lands, so the test draws one.
+    app.use_graphics(images::Graphics::kitty());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 40))
+        .expect("a frame in memory");
+    terminal
+        .draw(|frame| {
+            let (lines, _) = app.render(90, 40);
+            frame.render_widget(ratatui::widgets::Paragraph::new(lines), frame.area());
+            app.paint_picture(frame);
+        })
+        .expect("the frame draws");
+    let body = app
+        .picture
+        .as_ref()
+        .and_then(|picture| picture.paint.borrow().as_ref().map(|painted| painted.area))
+        .expect("the open picture was encoded for this frame");
+    assert!(body.width > 0 && body.height > 0, "no body: {body:?}");
+    let cells = terminal.backend().buffer().content();
+    let painted = (body.x..body.x + body.width)
+        .flat_map(|x| (body.y..body.y + body.height).map(move |y| (x, y)))
+        .filter(|(x, y)| {
+            u16::try_from(y * 90 + x)
+                .ok()
+                .and_then(|index| cells.get(usize::from(index)))
+                .is_some_and(|cell| cell.symbol().contains('\u{1b}'))
+        })
+        .count();
+    assert!(
+        painted > 0,
+        "the picture's pixels reach the body the card left: {body:?}"
+    );
+
+    // Escape puts the card away, the gesture its own header names.
+    app.handle_key(Key::Escape);
+    assert!(app.picture.is_none(), "Escape closes the card");
+
+    // The draft's rail is the same gesture: an attached picture opens before
+    // the turn that carries it is sent.
+    let draft = images::from_rgba(2, 2, &[0u8, 0, 255, 255].repeat(4))
+        .expect("a raster becomes a png attachment");
+    assert!(app.attach_picture(draft), "the picture joins the draft");
+    let rows: Vec<String> = app
+        .render(90, 40)
+        .0
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
+    let top = app.rail_at.get().expect("the rail drew its row");
+    let row = (top..rows.len())
+        .find(|row| rows[*row].contains("image.png"))
+        .unwrap_or_else(|| panic!("the rail is in the frame:\n{}", rows.join("\n")));
+    app.handle_key(Key::Click { row, column: 10 });
+    assert!(
+        app.picture.is_some(),
+        "a click on the rail opens that picture:\n{}",
+        rows.join("\n")
     );
 
     drop(app);

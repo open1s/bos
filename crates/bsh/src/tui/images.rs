@@ -19,12 +19,29 @@
 //! The Host re-checks every ceiling here (see `Core::admit_images`): these are
 //! the composer's, so a refusal is drawn in the status row as the reader picks
 //! the picture rather than reported after a turn was already sent.
+//!
+//! Opening one of those rows is a picture the reader looks at, and a half block
+//! paints two pixels per cell. Where the terminal speaks a graphics protocol of
+//! its own - Kitty, iTerm2's inline images, Sixel - the picture is painted with
+//! that instead, from the same decoded pixels (see [`Graphics`]). The half
+//! blocks stay, as what a terminal with no protocol of its own gets: a picture
+//! is always shown, never a line saying one exists.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
+use base64::Engine;
+use ratatui::Frame;
+use ratatui::layout::{Rect, Size};
+use ratatui::style::{Color, Style};
+use ratatui::text::Span;
+use ratatui_image::picker::{Picker, ProtocolType};
+use ratatui_image::protocol::Protocol;
+use ratatui_image::{FilterType, Resize};
+
 use crate::runtime::contract::{
     ImageAttachment, ImageRef, MAX_IMAGE_BYTES, MAX_MESSAGE_IMAGE_BYTES, MAX_MESSAGE_IMAGES,
+    extension_of,
 };
 use crate::state::{base64_encode, image_mime};
 use crate::tui::app::truncate;
@@ -223,6 +240,330 @@ pub(crate) fn turn_rows(images: &[ImageRef], width: usize) -> Vec<String> {
         rows.push(truncate(&format!("▣ +{folded} more"), width));
     }
     rows
+}
+
+/// The most pixels a preview keeps in either direction.
+///
+/// A picture is reduced once, when it is read, and every frame paints that
+/// reduction: a twelve-megapixel photograph decoded again on each keystroke
+/// would make one open picture the slowest thing in the terminal.
+///
+/// The bound is high enough that what is kept out-resolves the widest card a
+/// terminal can show: a picture reduced to a thumbnail first and to the card
+/// second has lost the detail the card was wide enough to paint, and that
+/// twice-reduced picture is the vague smear this constant exists to prevent.
+///
+/// It is measured in the terminal's pixels, not in cells: a card 160 cells
+/// across on a display whose cell is 18 pixels wide asks for 2880 pixels, and a
+/// screenshot is taken at that size on the display it was taken from. Keeping
+/// fewer is what makes an opened screenshot read as a blur, and keeping the
+/// source's own resolution costs a buffer while one picture is open and
+/// nothing at all once it is closed.
+const PREVIEW_PIXELS: (u32, u32) = (2880, 2560);
+
+/// The most cell rows one preview paints.
+///
+/// A picture taller than this is fitted to it: the reader asked to see the
+/// picture, not to scroll a column of half blocks down to its bottom. The bound
+/// is set by the tallest frame a card is ever opened in rather than by taste,
+/// because a preview cut short of the room it was given is a smaller picture
+/// for no reason.
+pub(crate) const PREVIEW_ROWS: usize = 64;
+
+/// The cell a true-colour preview paints with: one glyph, two pixels.
+const HALF_BLOCK: char = '▀';
+
+/// The shades a terminal without true colour reads a picture as, darkest
+/// first. Every one of them is a print a mono profile already accepts.
+const SHADES: [char; 10] = [' ', '.', ':', '-', '=', '+', '*', '#', '%', '@'];
+
+/// One picture read and reduced to what a terminal row can paint.
+///
+/// A transcript carries the name and the size of a turn's pictures and never
+/// the bytes, so a reader who opens one row asks the Host for that picture and
+/// this is the answer: the pixels a preview paints, plus the facts its caption
+/// states.
+pub(crate) struct Preview {
+    /// The file name the attachment row drew.
+    pub(crate) name: String,
+    /// `image/png · 1.5 kB · 512x288`, what the caption states.
+    pub(crate) facts: String,
+    /// The pixels themselves, no bigger than any preview ever asks for.
+    raster: image::RgbaImage,
+}
+
+impl Preview {
+    /// Read one stored `data:` URL - the form a turn's picture is kept in.
+    pub(crate) fn from_data_url(url: &str) -> Result<Self, String> {
+        let rest = url
+            .strip_prefix("data:")
+            .ok_or_else(|| "the stored row holds no picture".to_string())?;
+        let (mime, payload) = rest
+            .split_once(";base64,")
+            .ok_or_else(|| "the stored picture is not base64".to_string())?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .map_err(|error| format!("the stored picture is not base64: {error}"))?;
+        Self::from_bytes(&format!("image.{}", extension_of(mime)), mime, &bytes)
+    }
+
+    /// Read one attachment's bytes - the form a draft's picture is held in.
+    pub(crate) fn from_attachment(image: &ImageAttachment) -> Result<Self, String> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&image.base64)
+            .map_err(|error| format!("`{}` is not base64: {error}", image.name))?;
+        Self::from_bytes(&image.name, &image.mime, &bytes)
+    }
+
+    /// Read one picture's bytes, reduced to the biggest a preview paints.
+    fn from_bytes(name: &str, mime: &str, bytes: &[u8]) -> Result<Self, String> {
+        let decoded = image::load_from_memory(bytes)
+            .map_err(|error| format!("`{name}` cannot be decoded: {error}"))?;
+        let raster = decoded.to_rgba8();
+        let (width, height) = (raster.width(), raster.height());
+        Ok(Self {
+            name: name.to_string(),
+            facts: format!(
+                "{mime} · {} · {width}x{height}",
+                size_label(bytes.len() as u64)
+            ),
+            raster: reduced(&raster, PREVIEW_PIXELS.0, PREVIEW_PIXELS.1),
+        })
+    }
+
+    /// The rows a preview paints at this width.
+    ///
+    /// One cell carries two pixels: the upper half block paints the upper pixel
+    /// in the cell's foreground and the lower one in its background, which is
+    /// what lets a picture of a few hundred pixels fit a terminal at all. A
+    /// terminal that takes no twenty-four-bit colour gets the same picture as a
+    /// ramp of shades, so the preview still shows the photograph rather than a
+    /// line that says one exists.
+    ///
+    /// Each row comes with the spans that paint it, so the caller can hand the
+    /// row to the frame with its inks already chosen.
+    pub(crate) fn rows(
+        &self,
+        width: usize,
+        max_rows: usize,
+        true_colour: bool,
+    ) -> Vec<(String, Vec<Span<'static>>)> {
+        let (wide, high) = fit(
+            self.raster.width(),
+            self.raster.height(),
+            width.max(1),
+            max_rows.max(1),
+        );
+        let painted = if wide == self.raster.width() && high == self.raster.height() {
+            self.raster.clone()
+        } else {
+            // The last reduction decides how crisp the picture reads, so it
+            // keeps the edges a screenshot is made of: a triangle filter
+            // averages them away, and a menu painted in grey on grey is exactly
+            // the detail it loses first.
+            image::imageops::resize(
+                &self.raster,
+                wide,
+                high,
+                image::imageops::FilterType::Lanczos3,
+            )
+        };
+        let rows = painted.height().div_ceil(2);
+        let mut out = Vec::with_capacity(rows as usize);
+        for row in 0..rows {
+            let upper = row.saturating_mul(2);
+            let lower = upper + 1;
+            let mut text = String::with_capacity(painted.width() as usize);
+            let mut spans = Vec::with_capacity(painted.width() as usize);
+            for column in 0..painted.width() {
+                let top = *painted.get_pixel(column, upper.min(painted.height() - 1));
+                let under = (lower < painted.height()).then(|| *painted.get_pixel(column, lower));
+                if true_colour {
+                    let ink = match under {
+                        Some(under) => Style::default().fg(colour(top)).bg(colour(under)),
+                        None => Style::default().fg(colour(top)),
+                    };
+                    text.push(HALF_BLOCK);
+                    spans.push(Span::styled(HALF_BLOCK.to_string(), ink));
+                } else {
+                    let shade = shade(top, under);
+                    text.push(shade);
+                    spans.push(Span::styled(shade.to_string(), Style::default()));
+                }
+            }
+            out.push((text, spans));
+        }
+        out
+    }
+
+    /// The pixels as the image crate's own buffer, which is what the terminal's
+    /// own protocols resize and encode.
+    pub(crate) fn dynamic(&self) -> image::DynamicImage {
+        image::DynamicImage::ImageRgba8(self.raster.clone())
+    }
+}
+
+/// The terminal's own way of painting a picture, asked once on the way in.
+///
+/// A half block paints two pixels per cell, and that is the whole of what a
+/// terminal that speaks no graphics protocol can show. Kitty's graphics
+/// protocol, iTerm2's inline images and Sixel paint the picture's own pixels,
+/// which is the difference between an opened screenshot a reader can read and a
+/// smear of shapes. Which one this terminal gets is answered once: the query
+/// reads the terminal's reply from the standard input the keys come from, so it
+/// runs before the event loop reads a key, and it is never repeated - a query
+/// per picture would eat a keystroke.
+pub(crate) struct Graphics {
+    picker: Picker,
+}
+
+impl Graphics {
+    /// The terminal as it answers now.
+    ///
+    /// A terminal that answers nothing - a pipe, an emulator that ignores the
+    /// probe - is the half-block painter rather than an error: the picture is
+    /// still shown, just as characters. The query itself gives up on its own
+    /// timeout, and every terminal answers the device status report it starts
+    /// with, so this does not stall a launch.
+    pub(crate) fn detect() -> Self {
+        Self {
+            picker: Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks()),
+        }
+    }
+
+    /// A painter that never speaks to the terminal: what a test builds.
+    pub(crate) fn halfblocks() -> Self {
+        Self {
+            picker: Picker::halfblocks(),
+        }
+    }
+
+    /// The Kitty painters' answer without a terminal to ask.
+    ///
+    /// Forced rather than probed, because a test has no terminal to answer the
+    /// query: what is under test is what a protocol-enabled terminal receives,
+    /// not what this machine happens to speak.
+    #[cfg(test)]
+    pub(crate) fn kitty() -> Self {
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Kitty);
+        Self { picker }
+    }
+
+    /// Whether the terminal paints a picture's pixels rather than its shades.
+    pub(crate) fn paints(&self) -> bool {
+        self.picker.protocol_type() != ProtocolType::Halfblocks
+    }
+
+    /// One picture encoded for the terminal, fitted inside `room` cells.
+    ///
+    /// `None` where the terminal has no protocol of its own: the caller then
+    /// paints the picture as half blocks, so there is one path per kind of
+    /// terminal rather than two pictures on screen at once.
+    ///
+    /// The fit keeps the edges a screenshot is made of, for the same reason the
+    /// last reduction above does: a triangle filter averages them away, and a
+    /// menu painted in grey on grey is the detail it loses first.
+    pub(crate) fn encode(&self, picture: &Preview, room: Size) -> Option<Painted> {
+        if !self.paints() || room.width == 0 || room.height == 0 {
+            return None;
+        }
+        let protocol = self
+            .picker
+            .new_protocol(
+                picture.dynamic(),
+                room,
+                Resize::Fit(Some(FilterType::Lanczos3)),
+            )
+            .ok()?;
+        Some(Painted {
+            area: Rect::ZERO,
+            size: protocol.size(),
+            protocol,
+        })
+    }
+}
+
+/// One picture encoded for the terminal, and the cells it paints.
+///
+/// Held by the open picture rather than rebuilt per frame: the Kitty protocol
+/// transmits its bytes once and paints placeholders after that, and a picture
+/// re-encoded on every frame would make one open screenshot the slowest thing
+/// in the terminal. The cells are kept beside the protocol so the card can be
+/// laid out around them without decoding anything.
+pub(crate) struct Painted {
+    /// Where the frame put it, in frame cells; zero where it painted nothing.
+    pub(crate) area: Rect,
+    /// The cells the picture covers.
+    size: Size,
+    /// The bytes, and the escape sequences that paint them.
+    protocol: Protocol,
+}
+
+impl Painted {
+    /// The cells the picture covers, which is the body the card leaves it.
+    pub(crate) fn size(&self) -> Size {
+        self.size
+    }
+}
+
+/// Paint one encoded picture where the frame already drew its card.
+///
+/// The frame draws the card's words and leaves its body blank; this puts the
+/// picture in that body. A zero area is a card that did not fit the frame, and
+/// the widget draws nothing for it.
+pub(crate) fn paint(frame: &mut Frame, painted: &Painted) {
+    frame.render_widget(ratatui_image::Image::new(&painted.protocol), painted.area);
+}
+
+/// The pixel size a picture is painted at, fitted inside `width` cells and
+/// `max_rows` cell rows.
+///
+/// A cell is twice as tall as it is wide, so a picture of `w` by `h` pixels
+/// needs `w` by `h / 2` cells: the fit picks the widest that still closes
+/// inside the depth the reader has, and never upsamples past the picture's own
+/// resolution.
+fn fit(width: u32, height: u32, cells: usize, max_rows: usize) -> (u32, u32) {
+    let (width, height) = (width.max(1), height.max(1));
+    let mut wide = (cells as u32).min(width);
+    let mut high = (u64::from(wide) * u64::from(height) / u64::from(width)).max(2) as u32;
+    if (high.div_ceil(2) as usize) > max_rows {
+        high = (max_rows as u32).saturating_mul(2).max(2);
+        wide = (u64::from(high) * u64::from(width) / u64::from(height)).max(1) as u32;
+    }
+    (wide, high)
+}
+
+/// One raster reduced inside a pixel bound, keeping its aspect.
+fn reduced(raster: &image::RgbaImage, max_width: u32, max_height: u32) -> image::RgbaImage {
+    let (width, height) = (raster.width().max(1), raster.height().max(1));
+    let scale =
+        (f64::from(max_width) / f64::from(width)).min(f64::from(max_height) / f64::from(height));
+    if scale >= 1.0 {
+        return raster.clone();
+    }
+    let wide = ((f64::from(width) * scale).round() as u32).max(1);
+    let high = ((f64::from(height) * scale).round() as u32).max(1);
+    image::imageops::resize(raster, wide, high, image::imageops::FilterType::Lanczos3)
+}
+
+/// One pixel's own colour, the ink a cell paints it with.
+fn colour(pixel: image::Rgba<u8>) -> Color {
+    Color::Rgb(pixel[0], pixel[1], pixel[2])
+}
+
+/// One cell's shade on a terminal without true colour: the mean brightness of
+/// the two pixels it stands for, on the ramp a mono profile can print.
+fn shade(top: image::Rgba<u8>, under: Option<image::Rgba<u8>>) -> char {
+    let brightness = |pixel: image::Rgba<u8>| {
+        0.299 * f64::from(pixel[0]) + 0.587 * f64::from(pixel[1]) + 0.114 * f64::from(pixel[2])
+    };
+    let level = match under {
+        Some(under) => (brightness(top) + brightness(under)) / 2.0,
+        None => brightness(top),
+    };
+    let slot = ((level / 256.0) * SHADES.len() as f64) as usize;
+    SHADES[slot.min(SHADES.len() - 1)]
 }
 
 /// One attachment row's text, the name then its size.
@@ -606,6 +947,230 @@ mod tests {
             .collect();
         let rows = turn_rows(&refs, 40);
         assert_eq!(rows, vec!["▣ shot-0.png · 1.5 kB", "▣ shot-1.png · 1.5 kB"]);
+    }
+
+    /// The bytes of one PNG: `width` by `height`, one flat colour.
+    fn png_of(width: u32, height: u32) -> Vec<u8> {
+        let raster = image::RgbaImage::from_pixel(width, height, image::Rgba([40, 90, 160, 255]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(raster)
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .expect("the fixture encodes");
+        bytes
+    }
+
+    #[test]
+    fn a_stored_picture_opens_as_a_preview() {
+        let url = format!("data:image/png;base64,{}", base64_encode(&png_of(30, 20)));
+        let preview = Preview::from_data_url(&url).expect("a stored picture opens");
+        assert_eq!(preview.name, "image.png");
+        assert!(preview.facts.contains("image/png"), "{}", preview.facts);
+        assert!(preview.facts.contains("30x20"), "{}", preview.facts);
+        let rows = preview.rows(40, PREVIEW_ROWS, true);
+        assert_eq!(rows.len(), 10, "twenty pixels paint ten double-pixel rows");
+        for (text, spans) in &rows {
+            assert_eq!(text.chars().count(), 30, "the picture keeps its width");
+            assert_eq!(spans.len(), 30, "one span paints one cell");
+        }
+        assert_eq!(rows[0].0.chars().next(), Some(HALF_BLOCK));
+    }
+
+    #[test]
+    fn a_draft_picture_folds_to_shades_without_true_colour() {
+        let image = ImageAttachment {
+            name: "screen.png".to_string(),
+            mime: "image/png".to_string(),
+            base64: base64_encode(&png_of(8, 8)),
+        };
+        let preview = Preview::from_attachment(&image).expect("a draft picture opens");
+        assert_eq!(preview.name, "screen.png");
+        let rows = preview.rows(40, PREVIEW_ROWS, false);
+        assert_eq!(rows.len(), 4);
+        for (text, spans) in &rows {
+            assert_eq!(text.chars().count(), 8);
+            assert!(text.chars().all(|c| SHADES.contains(&c)), "{text:?}");
+            assert!(
+                spans.iter().all(|span| span.style.fg.is_none()),
+                "a mono terminal gets no ink"
+            );
+        }
+    }
+
+    #[test]
+    fn a_preview_keeps_the_pixels_a_wide_card_paints() {
+        // A screenshot given the room it needs is only as sharp as the pixels
+        // kept for it: a source reduced to a thumbnail first and to the card
+        // second is reduced twice, and that is the vague picture the preview
+        // was too small to avoid.
+        let image = ImageAttachment {
+            name: "shot.png".to_string(),
+            mime: "image/png".to_string(),
+            base64: base64_encode(&png_of(2560, 1640)),
+        };
+        let preview = Preview::from_attachment(&image).expect("a screenshot opens");
+        assert!(
+            preview.raster.width() >= 2400,
+            "{} pixels kept of 2560",
+            preview.raster.width()
+        );
+        // A card 200 cells wide and 40 rows deep is filled to its depth, and
+        // the picture is the widest that depth allows rather than the narrowest
+        // the width allows.
+        let rows = preview.rows(200, 40, true);
+        assert_eq!(rows.len(), 40, "the preview fills the depth it is given");
+        let wide = rows.iter().map(|(text, _)| cells(text)).max().unwrap_or(0);
+        assert!(wide > 100, "a screenshot card {wide} cells wide");
+    }
+
+    #[test]
+    fn a_screenshot_fills_the_card_in_the_terminals_own_pixels() {
+        // What the reader means by "sharp": the pixels the terminal paints are
+        // the card's pixels, not a thumbnail stretched over them. A 2560-wide
+        // screenshot in a 160-cell card is painted more than a hundred cells
+        // across and to the full depth - the size the source has, not the 960
+        // pixels a half-block preview once kept.
+        let image = ImageAttachment {
+            name: "shot.png".to_string(),
+            mime: "image/png".to_string(),
+            base64: base64_encode(&png_of(2560, 1640)),
+        };
+        let preview = Preview::from_attachment(&image).expect("a screenshot opens");
+        let painted = Graphics::kitty()
+            .encode(&preview, Size::new(160, 40))
+            .expect("a kitty terminal encodes its picture");
+        let cells = painted.size();
+        assert!(
+            cells.width >= 100 && cells.height >= 30,
+            "{cells:?} is a thumbnail, not the card"
+        );
+        assert!(
+            cells.width <= 160 && cells.height <= 40,
+            "{cells:?} overruns"
+        );
+    }
+
+    #[test]
+    fn a_tall_picture_fits_the_depth_it_is_given() {
+        let image = ImageAttachment {
+            name: "column.png".to_string(),
+            mime: "image/png".to_string(),
+            base64: base64_encode(&png_of(400, 800)),
+        };
+        let preview = Preview::from_attachment(&image).expect("a tall picture opens");
+        let rows = preview.rows(120, 6, true);
+        assert!(rows.len() <= 6, "{} rows deep", rows.len());
+        assert!(
+            rows.iter().all(|(text, _)| cells(text) <= 120),
+            "a fitted picture stays inside its card"
+        );
+    }
+
+    /// One picture, read the way the row's click reads it.
+    fn tall_preview() -> Preview {
+        let image = ImageAttachment {
+            name: "shot.png".to_string(),
+            mime: "image/png".to_string(),
+            base64: base64_encode(&png_of(400, 800)),
+        };
+        Preview::from_attachment(&image).expect("a picture opens")
+    }
+
+    #[test]
+    fn a_terminal_without_a_protocol_gets_the_half_blocks() {
+        // The terminal is asked once, on the way in, and a terminal that answers
+        // nothing - a pipe, an emulator that ignores the probe - is the
+        // half-block painter rather than an error: the picture is still shown.
+        let graphics = Graphics::halfblocks();
+        assert!(!graphics.paints(), "half blocks are not a protocol");
+        assert!(
+            graphics
+                .encode(&tall_preview(), Size::new(80, 40))
+                .is_none(),
+            "this card paints its picture, the terminal does not"
+        );
+    }
+
+    #[test]
+    fn an_encoded_picture_is_fitted_inside_the_body_it_is_given() {
+        // The terminal's own protocol resizes a picture to whole cells, and an
+        // encoding wider or deeper than the body would paint outside the card
+        // that left room for it.
+        let graphics = Graphics::kitty();
+        assert!(graphics.paints(), "a Kitty terminal paints pixels");
+        let painted = graphics
+            .encode(&tall_preview(), Size::new(30, 12))
+            .expect("a terminal with a protocol encodes its picture");
+        let cells = painted.size();
+        assert!(cells.width > 0 && cells.height > 0, "{cells:?} is empty");
+        assert!(
+            cells.width <= 30 && cells.height <= 12,
+            "{cells:?} does not fit the body 30x12"
+        );
+        // The body starts unpainted: the frame places it once it knows where the
+        // card landed.
+        assert_eq!(painted.area, Rect::ZERO);
+    }
+
+    #[test]
+    fn a_kitty_picture_puts_its_own_pixels_in_the_cells_it_was_given() {
+        // The whole point of the protocol: a half block paints a `▀` shade per
+        // cell, a terminal that speaks Kitty receives the picture's own bytes in
+        // the cells the card left blank. This is the frame, so the symbols are
+        // what the terminal gets.
+        let mut painted = Graphics::kitty()
+            .encode(&tall_preview(), Size::new(20, 8))
+            .expect("a kitty terminal encodes its picture");
+        let cells = painted.size();
+        painted.area = Rect::new(3, 2, cells.width, cells.height);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 20))
+            .expect("a frame in memory");
+        terminal
+            .draw(|frame| paint(frame, &painted))
+            .expect("the frame draws");
+        let buffer = terminal.backend().buffer();
+        let escaped = (painted.area.x..painted.area.x + cells.width)
+            .flat_map(|x| (painted.area.y..painted.area.y + cells.height).map(move |y| (x, y)))
+            .filter(|(x, y)| {
+                buffer
+                    .cell((*x, *y))
+                    .is_some_and(|cell| cell.symbol().contains('\u{1b}'))
+            })
+            .count();
+        assert!(
+            escaped > 0,
+            "the protocol's bytes land in the body: {:?}",
+            painted.area
+        );
+        assert!(
+            !buffer
+                .content()
+                .iter()
+                .any(|cell| cell.symbol().contains('▀')),
+            "the pixels are not shades"
+        );
+        // And nothing is painted outside the body the card left for it.
+        assert!(
+            buffer
+                .content()
+                .iter()
+                .enumerate()
+                .filter(|(_, cell)| cell.symbol().contains('\u{1b}'))
+                .all(|(index, _)| {
+                    let (x, y) = (index as u16 % 40, index as u16 / 40);
+                    painted.area.contains(ratatui::layout::Position::new(x, y))
+                }),
+            "the picture stays inside {:?}",
+            painted.area
+        );
+    }
+
+    #[test]
+    fn a_row_that_is_not_a_picture_says_why() {
+        let why = match Preview::from_data_url("words") {
+            Ok(_) => panic!("no data URL, no picture"),
+            Err(why) => why,
+        };
+        assert!(why.contains("no picture"), "{why}");
     }
 
     #[test]

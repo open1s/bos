@@ -193,6 +193,16 @@ impl Skin {
         )
     }
 
+    /// Whether this terminal takes twenty-four-bit colour.
+    ///
+    /// The one question the picture preview asks the skin: a photograph painted
+    /// from its own pixels and the same photograph as a ramp of shades are the
+    /// same shape, and only the terminal's own answer says which of them it can
+    /// draw.
+    pub(crate) fn true_colour(self) -> bool {
+        matches!(self.colour, Colour::True)
+    }
+
     /// Apply an explicit per-client theme, falling back to terminal detection.
     pub(crate) fn with_preference(theme: super::prefs::Theme) -> Self {
         use super::prefs::Theme;

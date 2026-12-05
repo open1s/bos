@@ -354,6 +354,23 @@ version = "0.25"
 default-features = false
 features = ["png", "jpeg", "tiff", "bmp", "ico", "pnm"]
 
+# The terminal's OWN image protocols. A half block paints two pixels per cell,
+# which is all a terminal that speaks nothing else can do; Kitty's graphics
+# protocol, iTerm2's inline images and Sixel paint the picture's pixels, and
+# that is the difference between an opened screenshot a reader can read and a
+# smear of shapes. `tui/images.rs` keeps the half-block card as the fallback, so
+# the picture is still shown where no protocol answers.
+#
+# Default features are off: they would pull `chafa` (a C library built by cc)
+# and image's gif/webp/... decoders, none of which this crate uses - the picture
+# arrives already decoded by the `image` dependency above, as an RGBA raster.
+# `crossterm` is the only terminal backend this crate has, and the lock already
+# holds crossterm 0.29 for ratatui 0.30, so it adds no second terminal stack.
+[dependencies.ratatui-image]
+version = "12"
+default-features = false
+features = ["crossterm"]
+
 # RenderImage::new takes a SmallVec of frames. The container crate is already in
 # the graph through gpui-pre, so naming it adds no package; the alternative is
 # an array literal, which the trait does not accept for a one-frame image.

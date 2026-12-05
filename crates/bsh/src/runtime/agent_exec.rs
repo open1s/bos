@@ -2464,7 +2464,7 @@ impl TurnExecutor for AgentExecutor {
         // sends the same shape, so a turn typed in the terminal and a turn
         // typed in the window are one question to the model.
         let input = crate::runtime::transcript::turn_content(&text, &context.images)
-            .unwrap_or_else(|| Content::Text(text));
+            .unwrap_or(Content::Text(text));
         // A `/name` skill gesture resolves against the agent this turn was
         // built with, exactly where the desktop runner resolves it: at the
         // send, not while the reader types. The transcript keeps the line the
