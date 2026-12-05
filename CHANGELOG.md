@@ -224,9 +224,12 @@ build you unzip and run, with the runtime beside the binary.
   fails the packaging instead of shipping a zip that only starts on a prepared
   machine; the release job's artifact check, the release notes' install matrix
   and both READMEs carry the new name and the unzip-and-run flow. The
-  `rust.yml` packaging job opens the zip it just built and asserts `bsh.exe`,
-  `vcruntime140.dll` and `msvcp140.dll` are inside, so a packager change that
-  drops the runtime fails on the pull request rather than at the tag.
+  `rust.yml` packaging job packages the binary it just built, opens the zip and
+  asserts `bsh.exe`, `LICENSE.txt`, `README.md` and `bsh.ico` are inside and no
+  component Windows already provides is, then hands the packager a binary with
+  no import table and requires it to refuse - so a packager change that drops
+  the runtime, or ships a private `kernel32`, fails on the pull request rather
+  than at the tag.
 
 ## v4.1.26 (2026-11-23)
 

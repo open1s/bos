@@ -205,15 +205,17 @@ jobs:
             choco install wixtoolset --no-progress -y
           }
 
-      # Package a stand-in binary with the real WiX toolchain so the PowerShell
-      # packager, the .wxs source and the artifact checks are exercised on every
-      # change, not first at a release tag.
-      - name: Build the Windows installer from a stand-in binary
+      # Package the binary this job just built with the real WiX toolchain, so
+      # the PowerShell packager, the .wxs source and the artifact checks are
+      # exercised on every change, not first at a release tag. The packager
+      # reads the binary's import table with dumpbin to decide which runtime
+      # files travel beside it; a zero-filled stand-in has no import table, so
+      # the last check here proves the packager refuses one instead of writing
+      # a zip that only starts on a prepared machine.
+      - name: Package the Windows installer and portable zip
         shell: pwsh
         run: |
-          $stub = Join-Path $env:RUNNER_TEMP 'bsh-stub.exe'
-          [IO.File]::WriteAllBytes($stub, [byte[]]::new(2097152))
-          ./scripts/ci/package-windows.ps1 -Version 1.0.0-ci -Binary $stub -OutDir target\ci-package
+          ./scripts/ci/package-windows.ps1 -Version 1.0.0-ci -Binary target\debug\bsh.exe -OutDir target\ci-package
           Get-ChildItem target\ci-package |
             Where-Object { $_.Extension -in '.msi', '.zip' } |
             ForEach-Object {
@@ -221,18 +223,32 @@ jobs:
               Write-Host "packaged $($_.Name) ($($_.Length) bytes)"
             }
 
-          # The portable zip promises a machine that installed nothing can start
-          # it, so the runtime bsh.exe imports has to be inside. dumpbin decides
-          # that list at package time; here the package is opened and checked.
+          # Open what was built: the zip carries the binary, its licence and
+          # readme, and never a copy of a component Windows already provides -
+          # the loader ignores or refuses a private kernel32 or ucrtbase.
           $portable = Join-Path 'target\ci-package' 'bsh-1.0.0-ci-windows-x64-portable.zip'
           if (-not (Test-Path $portable)) { throw "missing portable zip: $portable" }
           $expanded = Join-Path $env:RUNNER_TEMP 'ci-portable'
           $names = @(Expand-Archive -Path $portable -DestinationPath $expanded -Force -PassThru |
             ForEach-Object { $_.Name })
-          foreach ($required in @('bsh.exe', 'LICENSE.txt', 'vcruntime140.dll', 'msvcp140.dll')) {
+          foreach ($required in @('bsh.exe', 'LICENSE.txt', 'README.md', 'bsh.ico')) {
             if ($names -notcontains $required) { throw "$required is not in $portable" }
           }
+          foreach ($name in $names) {
+            if ($name -in @('kernel32.dll', 'user32.dll', 'ntdll.dll', 'ucrtbase.dll', 'msvcrt.dll')) {
+              throw "$name must not be packaged: Windows provides it"
+            }
+          }
           Write-Host "portable zip carries: $($names -join ', ')"
+
+          $stub = Join-Path $env:RUNNER_TEMP 'bsh-stub.exe'
+          [IO.File]::WriteAllBytes($stub, [byte[]]::new(2097152))
+          pwsh -NoProfile -File ./scripts/ci/package-windows.ps1 `
+            -Version 1.0.0-ci -Binary $stub -OutDir target\ci-stub-package
+          if ($LASTEXITCODE -eq 0) {
+            throw "the packager accepted a binary with no import table"
+          }
+          Write-Host "the packager refused a binary with no import table (exit $LASTEXITCODE)"
 
   msrv:
     name: Build at the declared MSRV
