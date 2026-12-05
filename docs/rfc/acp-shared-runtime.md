@@ -2,10 +2,10 @@
 
 - **Status:** Proposed
 - **Decision class:** Architecture / Protocol / Security
-- **Target:** \`open1s/bos\`
-- **Baseline branch:** \`main\`
-- **Baseline commit:** \`e0d167afa393495afe9186029e7fcf17922972d8\` (2026-12-05)
-- **Primary implementation crate:** \`crates/bsh\`
+- **Target:** `open1s/bos`
+- **Baseline branch:** `main`
+- **Baseline commit:** `e0d167afa393495afe9186029e7fcf17922972d8` (2026-12-05)
+- **Primary implementation crate:** `crates/bsh`
 - **Initial protocol target:** ACP v1 (stable)
 - **Future protocol target:** ACP v2 after it leaves Draft and receives a separate compatibility review
 - **Scope:** BSH acts as both an ACP Agent (server-side role) and an ACP Client (client-side role), while GUI, TUI and both ACP roles use the existing BSH Runtime Host and its domain model.
@@ -38,11 +38,11 @@ They must share Runtime authority, but they do not share the same execution engi
 
 ## 3. Repository baseline and observed implementation
 
-The baseline is commit \`e0d167afa393495afe9186029e7fcf17922972d8\`. The following observations are based on the current source tree, not on the earlier conceptual RFC.
+The baseline is commit `e0d167afa393495afe9186029e7fcf17922972d8`. The following observations are based on the current source tree, not on the earlier conceptual RFC.
 
 ### 3.1 Relevant source layout
 
-\`\`\`text
+```text
 crates/bsh/src/
 ├── runtime/
 │   ├── agent_exec.rs
@@ -70,13 +70,13 @@ crates/bsh/src/
 ├── caps.rs
 ├── subagent.rs
 └── ...
-\`\`\`
+```
 
 The repository also has the existing multi-interface design documents:
 
-- \`docs/bsh-multi-interface-architecture.md\`
-- \`docs/rfc/multi-interface-runtime.md\`
-- \`docs/tui/rfc.md\`
+- `docs/bsh-multi-interface-architecture.md`
+- `docs/rfc/multi-interface-runtime.md`
+- `docs/tui/rfc.md`
 
 The ACP RFC extends those decisions. It does not replace them.
 
@@ -84,41 +84,41 @@ The ACP RFC extends those decisions. It does not replace them.
 
 | Existing source | Observed responsibility | ACP relevance |
 |---|---|---|
-| \`runtime/host.rs\` | RuntimeHost, request dispatch, command/query/control handling, recovery and lifecycle | Single authority for both ACP roles |
-| \`runtime/client.rs\` | RuntimeClient over local IPC; command/query/control; event frame receiver | Adapter-to-Runtime boundary |
-| \`runtime/server.rs\` | Local IPC server and connection handling | Existing local transport; ACP stdio is a separate protocol transport |
-| \`runtime/contract.rs\` | Versioned Command, Query, Control, Event, projection and identity contracts | Reuse domain operations; add only proven gaps |
-| \`runtime/journal.rs\` | Durable append, publish, subscription and cursor replay | Source of committed BSH facts |
-| \`runtime/projection.rs\` | Read models folded from Runtime state | ACP session and history projection |
-| \`runtime/session_repo.rs\` | Shared session persistence | No ACP-specific transcript store |
-| \`runtime/executor.rs\` | \`TurnExecutor\`, \`TurnContext\`, \`TurnProgress\` | Existing BSH turn execution seam |
-| \`runtime/agent_exec.rs\` | Existing AgentExecutor implementation | BSH Agent execution stays here |
-| \`runtime/authz.rs\` | Host-side authorization | Must remain authoritative |
-| \`runtime/turn_core.rs\` | Shared turn orchestration | Must not be bypassed by ACP Server |
-| \`runtime/embed.rs\` | Embedded Host startup/attach/stop for TUI | Critical lifecycle constraint |
-| \`caps.rs\`, \`subagent.rs\` | Built-in capability assembly and local BSH child-agent implementation | Extension point for external delegation, not a ready-made generic ACP provider |
+| `runtime/host.rs` | RuntimeHost, request dispatch, command/query/control handling, recovery and lifecycle | Single authority for both ACP roles |
+| `runtime/client.rs` | RuntimeClient over local IPC; command/query/control; event frame receiver | Adapter-to-Runtime boundary |
+| `runtime/server.rs` | Local IPC server and connection handling | Existing local transport; ACP stdio is a separate protocol transport |
+| `runtime/contract.rs` | Versioned Command, Query, Control, Event, projection and identity contracts | Reuse domain operations; add only proven gaps |
+| `runtime/journal.rs` | Durable append, publish, subscription and cursor replay | Source of committed BSH facts |
+| `runtime/projection.rs` | Read models folded from Runtime state | ACP session and history projection |
+| `runtime/session_repo.rs` | Shared session persistence | No ACP-specific transcript store |
+| `runtime/executor.rs` | `TurnExecutor`, `TurnContext`, `TurnProgress` | Existing BSH turn execution seam |
+| `runtime/agent_exec.rs` | Existing AgentExecutor implementation | BSH Agent execution stays here |
+| `runtime/authz.rs` | Host-side authorization | Must remain authoritative |
+| `runtime/turn_core.rs` | Shared turn orchestration | Must not be bypassed by ACP Server |
+| `runtime/embed.rs` | Embedded Host startup/attach/stop for TUI | Critical lifecycle constraint |
+| `caps.rs`, `subagent.rs` | Built-in capability assembly and local BSH child-agent implementation | Extension point for external delegation, not a ready-made generic ACP provider |
 
 The existing contract already includes session creation, message submission, execution cancellation, session queries, timeline queries, pending approvals and approval decisions. It also has durable events for tool-call start/finish, turn request/success/failure, cancellation and approval transitions.
 
 ### 3.3 Important gaps and constraints found in source
 
-1. **Runtime is crate-private.** \`runtime/mod.rs\` exposes crate-private modules and the Runtime entry points. ACP code should initially live inside \`crates/bsh\`; extracting a separate Workspace crate now would force premature public API expansion.
+1. **Runtime is crate-private.** `runtime/mod.rs` exposes crate-private modules and the Runtime entry points. ACP code should initially live inside `crates/bsh`; extracting a separate Workspace crate now would force premature public API expansion.
 
 2. **RuntimeClient is synchronous.** Requests block on a response channel. Its event reader is separate. ACP JSON-RPC is naturally asynchronous and bidirectional, so the adapter must isolate blocking Runtime calls and must not block its protocol writer or notification reader.
 
-3. **RuntimeClient already has unknown-outcome semantics.** A timed-out mutation can return \`OutcomeUnknown\` with its command ID. ACP must not translate this into a definite failure or blindly submit a new command. The adapter must reconcile using the same command identity or query authoritative session state.
+3. **RuntimeClient already has unknown-outcome semantics.** A timed-out mutation can return `OutcomeUnknown` with its command ID. ACP must not translate this into a definite failure or blindly submit a new command. The adapter must reconcile using the same command identity or query authoritative session state.
 
-4. **Authorization is local-only today.** \`runtime/authz.rs\` allows the Host's local OS user and explicitly rejects Remote and Device principals. The initial stdio ACP adapter can operate as a local interface, but this does not authorize a future network ACP transport. Remote ACP access requires a separate identity and authorization design.
+4. **Authorization is local-only today.** `runtime/authz.rs` allows the Host's local OS user and explicitly rejects Remote and Device principals. The initial stdio ACP adapter can operate as a local interface, but this does not authorize a future network ACP transport. Remote ACP access requires a separate identity and authorization design.
 
-5. **TUI can own an embedded Host.** \`runtime/embed.rs\` starts a Host in the TUI process when no owner exists and stops it when that TUI exits. When a Host already exists, TUI attaches. An ACP stdio process must not become the lifetime owner of the Runtime: IDE shutdown must not implicitly stop unrelated BSH execution.
+5. **TUI can own an embedded Host.** `runtime/embed.rs` starts a Host in the TUI process when no owner exists and stops it when that TUI exits. When a Host already exists, TUI attaches. An ACP stdio process must not become the lifetime owner of the Runtime: IDE shutdown must not implicitly stop unrelated BSH execution.
 
-6. **One session does not currently accept arbitrary concurrent turns.** The \`SendMessage\` path refuses when it cannot acquire the session turn lock. This is a conflict, not a prompt queue. The first ACP version must preserve this behavior and map it honestly; queued prompts require a separate Runtime design decision.
+6. **One session does not currently accept arbitrary concurrent turns.** The `SendMessage` path refuses when it cannot acquire the session turn lock. This is a conflict, not a prompt queue. The first ACP version must preserve this behavior and map it honestly; queued prompts require a separate Runtime design decision.
 
-7. **The built-in subagent is not a generic backend interface.** The current subagent implementation constructs a child BSH Agent with inherited BSH configuration, policy and tools. \`SubagentRegistry\` and \`SubagentRun\` are not currently a generic remote-agent provider abstraction. ACP Client integration therefore needs a narrow backend seam; it cannot merely register an ACP process in the existing registry and claim the work is done.
+7. **The built-in subagent is not a generic backend interface.** The current subagent implementation constructs a child BSH Agent with inherited BSH configuration, policy and tools. `SubagentRegistry` and `SubagentRun` are not currently a generic remote-agent provider abstraction. ACP Client integration therefore needs a narrow backend seam; it cannot merely register an ACP process in the existing registry and claim the work is done.
 
 8. **External approval ingress is missing.** The Runtime exposes approval decisions and records approvals raised by BSH turns. It does not yet expose a generic operation for an external ACP Agent to request a BSH-owned approval. This must be added to the existing Runtime contract before BSH can safely act as an ACP Client for agents that request permission.
 
-9. **No ACP dependency or module exists in the current BSH crate.** The current \`crates/bsh/Cargo.toml\` does not declare an ACP SDK. SDK selection must be an explicit dependency review, not an assumed existing capability.
+9. **No ACP dependency or module exists in the current BSH crate.** The current `crates/bsh/Cargo.toml` does not declare an ACP SDK. SDK selection must be an explicit dependency review, not an assumed existing capability.
 
 ## 4. Terminology and role mapping
 
@@ -131,7 +131,7 @@ ACP defines two protocol roles: **Client** and **Agent**. "ACP Server" in this R
 | BSH GUI | Not an ACP role | BSH Runtime Host |
 | BSH TUI | Not an ACP role | BSH Runtime Host |
 
-An external ACP Agent is never represented as if its internal model loop were executed by BSH's \`AgentExecutor\`.
+An external ACP Agent is never represented as if its internal model loop were executed by BSH's `AgentExecutor`.
 
 ## 5. Architectural invariants
 
@@ -139,10 +139,10 @@ The following are mandatory:
 
 1. **One Runtime authority.** GUI, TUI, ACP Agent adapter and ACP Client adapter use the same Runtime Host and shared Application Contract.
 2. **No parallel domain model.** Session, execution, approval, event, workspace and audit facts remain in existing BSH domains. ACP identifiers and negotiated capabilities are integration metadata only.
-3. **No direct Agent loop in adapters.** ACP Server must submit work through Runtime commands. It must not instantiate \`AgentExecutor\`, \`Agent\`, or call \`TurnExecutor::execute\` directly.
+3. **No direct Agent loop in adapters.** ACP Server must submit work through Runtime commands. It must not instantiate `AgentExecutor`, `Agent`, or call `TurnExecutor::execute` directly.
 4. **No adapter-owned persistence.** ACP adapters may keep connection-local routing state, but durable BSH facts must be recorded by the Runtime.
 5. **Host-side authorization.** ACP messages and client-provided metadata are untrusted. All state-changing operations pass through Host authorization and validation.
-6. **No privilege inheritance by assertion.** A workspace path or ACP \`cwd\` is not a sandbox. A subprocess with the Host user's OS privileges can access more than that path unless a sandbox actually enforces the boundary.
+6. **No privilege inheritance by assertion.** A workspace path or ACP `cwd` is not a sandbox. A subprocess with the Host user's OS privileges can access more than that path unless a sandbox actually enforces the boundary.
 7. **Disconnect is not cancellation.** An ACP connection closing must not automatically cancel a BSH execution unless the protocol operation or explicit policy says so.
 8. **Capability honesty.** BSH advertises only ACP capabilities it can fully implement, including replay, cancellation, permissions and workspace semantics.
 9. **Protocol version isolation.** ACP v1 and v2 schemas and lifecycle rules must not be mixed in one unversioned mapping layer.
@@ -150,7 +150,7 @@ The following are mandatory:
 
 ## 6. Target architecture
 
-\`\`\`text
+```text
                    External IDE / ACP Client
                               |
                          ACP / stdio
@@ -192,15 +192,15 @@ GUI Client -----------+       |       +----------- TUI Client
               |
        External ACP Agent
        (its own execution loop)
-\`\`\`
+```
 
 The diagram shows two adapter paths to the same Host. It does not imply that ACP Client and ACP Server must share one protocol connection or one process.
 
 ### 6.1 Placement
 
-Initial implementation belongs in \`crates/bsh/src/acp/\`:
+Initial implementation belongs in `crates/bsh/src/acp/`:
 
-\`\`\`text
+```text
 crates/bsh/src/acp/
 ├── mod.rs
 ├── protocol/
@@ -227,19 +227,19 @@ crates/bsh/src/acp/
 └── testing/
     ├── fixtures.rs
     └── conformance.rs
-\`\`\`
+```
 
-These are logical boundaries. Do not create empty modules or split files before the first implementation stories require them. Do not create \`crates/acp\` in phase 1.
+These are logical boundaries. Do not create empty modules or split files before the first implementation stories require them. Do not create `crates/acp` in phase 1.
 
 ## 7. Runtime integration boundary
 
 ### 7.1 ACP adapters use RuntimeClient
 
-Both ACP roles must interact with the Runtime through a narrow internal facade backed by \`RuntimeClient\`. The facade may provide async wrappers, event multiplexing and ACP-specific correlation, but it must not implement domain rules.
+Both ACP roles must interact with the Runtime through a narrow internal facade backed by `RuntimeClient`. The facade may provide async wrappers, event multiplexing and ACP-specific correlation, but it must not implement domain rules.
 
 Proposed conceptual interface (not existing source code):
 
-\`\`\`rust
+```rust
 trait AcpRuntimePort {
     async fn create_session(...);
     async fn load_session_projection(...);
@@ -250,9 +250,9 @@ trait AcpRuntimePort {
     async fn request_external_approval(...);
     async fn decide_approval(...);
 }
-\`\`\`
+```
 
-The implementation should delegate to existing RuntimeClient operations wherever possible. Only \`request_external_approval\` is a known missing Runtime operation; other gaps must be proven by contract tests before adding APIs.
+The implementation should delegate to existing RuntimeClient operations wherever possible. Only `request_external_approval` is a known missing Runtime operation; other gaps must be proven by contract tests before adding APIs.
 
 ### 7.2 Blocking and async boundary
 
@@ -266,9 +266,9 @@ The implementation should delegate to existing RuntimeClient operations wherever
 
 ### 7.3 Runtime lifecycle and TUI coexistence
 
-Phase 1 requires an independently owned \`bsh host\` for ACP server operation. The ACP stdio process attaches to that Host and must never own or stop it.
+Phase 1 requires an independently owned `bsh host` for ACP server operation. The ACP stdio process attaches to that Host and must never own or stop it.
 
-The TUI attaches to the same Host when it is running. If TUI started an embedded Host, that Host remains owned by the TUI process under the current implementation; therefore concurrent long-lived ACP use must not rely on a TUI-owned embedded Host. The operator must start \`bsh host\` as the independent authority for concurrent GUI/TUI/ACP usage.
+The TUI attaches to the same Host when it is running. If TUI started an embedded Host, that Host remains owned by the TUI process under the current implementation; therefore concurrent long-lived ACP use must not rely on a TUI-owned embedded Host. The operator must start `bsh host` as the independent authority for concurrent GUI/TUI/ACP usage.
 
 A later Host supervisor/service-manager feature may provide auto-start. It must preserve the invariant that the ACP stdio process lifetime is not the Host lifetime.
 
@@ -282,18 +282,18 @@ Request path:
 
 1. ACP peer initializes and negotiates a supported ACP version.
 2. Adapter validates request state, capabilities, frame limits and workspace policy.
-3. Adapter maps \`session/new\` to Runtime \`CreateSession\`.
+3. Adapter maps `session/new` to Runtime `CreateSession`.
 4. Adapter stores or retrieves the protocol-to-domain binding using BSH-owned session metadata.
-5. \`session/prompt\` maps to Runtime \`SendMessage\`.
+5. `session/prompt` maps to Runtime `SendMessage`.
 6. Runtime accepts or rejects the command and owns execution.
-7. Adapter consumes Runtime events and projections, then emits ACP \`session/update\`.
+7. Adapter consumes Runtime events and projections, then emits ACP `session/update`.
 8. Completion is determined from authoritative Runtime execution state, not from an adapter-local timer.
-9. \`session/cancel\` maps to \`CancelExecution\` for the matching active execution.
+9. `session/cancel` maps to `CancelExecution` for the matching active execution.
 
 ### 8.2 Session identity
 
-- BSH \`SessionId\` remains the canonical session identity inside BSH.
-- ACP \`sessionId\` is an opaque protocol identifier.
+- BSH `SessionId` remains the canonical session identity inside BSH.
+- ACP `sessionId` is an opaque protocol identifier.
 - Binding metadata is stored with the BSH session or a Runtime-owned integration metadata facility.
 - Do not add an ACP-owned durable session database.
 - Do not advertise session loading/resume until the binding survives process restart and the complete history can be replayed correctly.
@@ -302,15 +302,15 @@ Request path:
 
 Advertise only the baseline operations that pass conformance tests:
 
-- \`initialize\`
-- \`session/new\`
-- \`session/prompt\`
-- \`session/cancel\`
-- \`session/update\`
+- `initialize`
+- `session/new`
+- `session/prompt`
+- `session/cancel`
+- `session/update`
 
-Optional methods such as \`session/list\`, \`session/load\`, \`session/resume\`, \`session/close\`, modes, config options, slash commands, terminal and filesystem capabilities remain unadvertised until fully supported.
+Optional methods such as `session/list`, `session/load`, `session/resume`, `session/close`, modes, config options, slash commands, terminal and filesystem capabilities remain unadvertised until fully supported.
 
-In particular, do not advertise \`loadSession\` merely because BSH stores transcripts. ACP load requires correct replay semantics and stable ACP-to-BSH session binding.
+In particular, do not advertise `loadSession` merely because BSH stores transcripts. ACP load requires correct replay semantics and stable ACP-to-BSH session binding.
 
 ### 8.4 Prompt and update semantics
 
@@ -354,7 +354,7 @@ The current built-in subagent path creates another BSH Agent using the parent's 
 
 Introduce a narrow backend seam inside the existing delegation domain before ACP Client is attached. Conceptually:
 
-\`\`\`rust
+```rust
 enum SubagentBackendKind {
     Builtin,
     Acp,
@@ -366,7 +366,7 @@ trait SubagentBackend {
     async fn cancel(...);
     async fn observe(...);
 }
-\`\`\`
+```
 
 This is a design sketch, not a request to add a generic plugin framework. Keep the existing built-in path as the default backend. The ACP backend should be one concrete implementation.
 
@@ -376,11 +376,11 @@ Persist ACP connection/session identifiers and backend kind as metadata on the e
 
 This is a P0 security gate.
 
-An ACP \`cwd\` only identifies the working directory; it does not constrain a process. The ACP v1 specification explicitly notes that workspace roots constrain shell access only when a sandbox enforces them.
+An ACP `cwd` only identifies the working directory; it does not constrain a process. The ACP v1 specification explicitly notes that workspace roots constrain shell access only when a sandbox enforces them.
 
 Therefore:
 
-- Do not launch an external ACP Agent with unrestricted Host-user privileges and assume \`cwd\` confines it.
+- Do not launch an external ACP Agent with unrestricted Host-user privileges and assume `cwd` confines it.
 - Before enabling local stdio ACP agents with workspace write access, prove that the existing sandbox facilities can confine the entire external Agent process tree and its descendants.
 - If that proof is unavailable, disable writable local ACP process execution by default. Provide a read-only or explicitly user-approved execution mode only if its actual security boundary is demonstrable.
 - Do not pass the BSH vault, provider API keys, arbitrary environment variables or unrelated workspace credentials to the child process.
@@ -426,11 +426,11 @@ If the current subagent transcript model cannot represent a required ACP update 
 
 - **Phase 1:** ACP v1 stable only.
 - **Future:** ACP v2 only after it is stable and after a separate schema, lifecycle, migration and SDK review.
-- Negotiate the version during \`initialize\`; never infer it from a peer name or SDK version.
-- Keep version-specific wire types under \`protocol/v1\` and future \`protocol/v2\`.
+- Negotiate the version during `initialize`; never infer it from a peer name or SDK version.
+- Keep version-specific wire types under `protocol/v1` and future `protocol/v2`.
 - Normalize into a small internal adapter model only where semantics are genuinely shared.
 - Unknown enum values must be handled according to the negotiated version's forward-compatibility rules.
-- Do not mix v1 \`session/load\` with v2 \`session/resume\`, or v1 Client filesystem/terminal methods with v2's MCP-oriented model.
+- Do not mix v1 `session/load` with v2 `session/resume`, or v1 Client filesystem/terminal methods with v2's MCP-oriented model.
 
 ACP v2 is currently documented as Draft and contains breaking lifecycle and capability changes. It is not the phase-1 implementation target.
 
@@ -460,12 +460,12 @@ If the SDK cannot meet these requirements, use generated protocol types from the
 
 | Capability | Current status | Required action |
 |---|---|---|
-| Create BSH session | Existing \`CreateSession\` / RuntimeClient helper | Direct mapping |
-| Submit BSH turn | Existing \`SendMessage\` | Direct mapping plus ACP lifecycle bridge |
-| Cancel BSH execution | Existing \`CancelExecution\` | Resolve active execution ID, then map |
+| Create BSH session | Existing `CreateSession` / RuntimeClient helper | Direct mapping |
+| Submit BSH turn | Existing `SendMessage` | Direct mapping plus ACP lifecycle bridge |
+| Cancel BSH execution | Existing `CancelExecution` | Resolve active execution ID, then map |
 | Read session/timeline | Existing queries and projections | Direct mapping; define replay policy |
 | Durable BSH events | Existing Journal append/publish/subscribe | Adapter event mapping and cursor recovery |
-| Approval decision | Existing \`DecideApproval\` | Direct mapping with digest validation |
+| Approval decision | Existing `DecideApproval` | Direct mapping with digest validation |
 | External approval ingress | Not present as generic Runtime operation | Add narrowly scoped command/event/projection |
 | Generic remote subagent backend | Not present; built-in child is a local BSH Agent | Add backend seam to existing delegation domain |
 | ACP session binding persistence | No ACP-specific binding currently exists | Add Runtime-owned session integration metadata |
@@ -512,7 +512,7 @@ If the SDK cannot meet these requirements, use generated protocol types from the
 
 ### ADR-ACP-009 — ACP modules stay inside crates/bsh initially
 
-**Decision:** Implement under \`crates/bsh/src/acp\`. Extract a standalone crate only after the adapter API is stable and a second consumer justifies it.
+**Decision:** Implement under `crates/bsh/src/acp`. Extract a standalone crate only after the adapter API is stable and a second consumer justifies it.
 
 ### ADR-ACP-010 — ACP v1 stable first
 
@@ -520,7 +520,7 @@ If the SDK cannot meet these requirements, use generated protocol types from the
 
 ### ADR-ACP-011 — Standalone Host required for concurrent ACP use
 
-**Decision:** Phase 1 ACP server attaches to an independently owned \`bsh host\`. It cannot start an embedded Host whose lifetime is tied to the ACP stdio process.
+**Decision:** Phase 1 ACP server attaches to an independently owned `bsh host`. It cannot start an embedded Host whose lifetime is tied to the ACP stdio process.
 
 ### ADR-ACP-012 — Sandbox is a release gate for local ACP agents
 
@@ -655,9 +655,9 @@ Phase 1 is complete only when:
 
 ## Review questions
 
-1. Should phase 1 ACP Server require an already-running \`bsh host\`, or should a separate Host supervisor be delivered first?
+1. Should phase 1 ACP Server require an already-running `bsh host`, or should a separate Host supervisor be delivered first?
 2. Which sandbox implementation can enforce the entire ACP child process tree on each supported platform?
-3. Should ACP Client external delegation initially be exposed only through the existing \`subagent\` tool, or also through a user-visible explicit Agent selector?
+3. Should ACP Client external delegation initially be exposed only through the existing `subagent` tool, or also through a user-visible explicit Agent selector?
 4. Which ACP v1 optional capabilities are required by the first target IDE, beyond the baseline profile in this RFC?
 
 No code changes are included in this RFC submission.
