@@ -1,5 +1,40 @@
 # Changelog
 
+## v4.1.30 (2026-12-06)
+
+`bsh acp` can start a session again. The agent used to serve the workspace the
+desktop window last had open instead of the folder the editor opened, so the
+`cwd` an editor sends with `session/new` never matched the folder the agent
+claimed to serve: every session was refused with `unsupported_cwd` and no turn
+could start. The agent now serves the folder it was started in, and when it
+attaches to a Host another BSH surface already runs it serves *that* Host's
+folder - the folder its turns really run in.
+
+- **`bsh acp` resolves its folder like `bsh tui` does.** One rule
+  (`launched_workspace`, renamed from `terminal_workspace`) answers both: an
+  explicit `--workspace`, else the directory the process was launched in, else
+  the shell's settings. An editor starts an agent inside the project it has
+  open, so no argument is needed; the Zed snippet in `docs/acp.md` is now
+  `"args": ["acp"]`.
+- **The Host names the folder it serves.** `QueryPayload::Catalogue` now fills
+  `CatalogueView.workspace_root` from `config.canonical_workspace()` - the field
+  was documented as the way a client learns the served folder and nothing ever
+  populated it, so an agent that attached to a Host it did not start had no way
+  to learn it.
+- **The agent adopts the Host's answer.** A `session/new` cwd is now checked
+  against the folder the turns really run in rather than the folder this launch
+  asked for, and a refusal logs both folders, so the case "another surface
+  serves a different project" says so instead of looking like a bad `cwd`. The
+  boundary is unchanged: a cwd outside the Host's workspace is still refused.
+
+Evidence: `acp::server::tests::the_host_folder_is_the_folder_served` and
+`a_session_opens_in_the_folder_the_host_serves`, which launch an agent from a
+folder that is not the Host's and assert that a session opens for the Host's
+workspace while the launch folder keeps its `unsupported_cwd` refusal;
+`runtime::cli::tests::the_terminal_serves_the_folder_it_was_started_in`. Ran
+`cargo test -p bsh --lib acp::` (101 passed) and `cargo test -p bsh --lib
+runtime::cli` (11 passed).
+
 ## v4.1.29 (2026-12-06)
 
 Deleting a workspace now deletes the chats that lived in it. It used to drop
