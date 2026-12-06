@@ -80,6 +80,15 @@ no event carried was one no editor ever heard. A thread opened by attaching a
 file rather than by typing is named after that file's own name (`README.md`),
 never after the fence its content rides in.
 
+A deletion travels only as `session/delete`. The Host keeps a session, its
+transcript and its row in every other client's list until a request says
+otherwise, so an editor that drops a thread from its own history without sending
+one leaves the session behind; the connection's closing log line names how many
+of its sessions remain. `session/close` is not a deletion: it releases a session
+from one connection and keeps everything. Upstream Zed 1.29 sends both; a fork
+or an older client that sends neither leaves the rows in place, and a request
+this adapter does not answer is logged by name rather than ignored.
+
 Refusals carry a typed `data.code` so a client can react instead of parsing
 prose: `not_initialized`, `conflict`, `not_found`, `unsupported`,
 `unsupported_cwd`, `unsupported_mcp_servers`, `unsupported_authentication`,

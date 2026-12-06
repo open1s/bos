@@ -134,6 +134,15 @@ pub(crate) struct Server<W: Write> {
     pending: HashMap<String, PendingPermission>,
     /// `initialize` must precede every other request.
     initialized: bool,
+    /// The name the client gave in `initialize`, or the stand-in for one that
+    /// gave none.
+    ///
+    /// It is held for the log only. Two editors run two `bsh acp` processes
+    /// against one Host and both write to the same file: without the name here,
+    /// a deleted or released session cannot be attributed to the editor that
+    /// did it, which is the difference between "this editor never asked" and
+    /// "the command this editor sent was refused".
+    connected_as: String,
     /// Adapter-originated request ids, distinct from anything the client uses.
     next_request: u64,
     /// How long a turn may leave the Host silent, see [`TURN_SILENCE_LIMIT`].
@@ -152,6 +161,7 @@ impl<W: Write> Server<W> {
             sessions: HashMap::new(),
             pending: HashMap::new(),
             initialized: false,
+            connected_as: UNNAMED_CLIENT.to_string(),
             next_request: 0,
             turn_silence: TURN_SILENCE_LIMIT,
             broken: false,
@@ -318,11 +328,19 @@ impl<W: Write> Server<W> {
             v1::method::AUTHENTICATE | v1::method::LOGOUT => {
                 self.send_error(Some(&id), unsupported_authentication())
             }
-            other => self.send_error(
-                Some(&id),
-                RpcError::new(METHOD_NOT_FOUND, format!("{other} is not an ACP v1 method"))
-                    .with_data(serde_json::json!({ "code": "unsupported" })),
-            ),
+            // Named, not silent: a client that speaks a method this adapter
+            // does not answer - a newer ACP, or one an editor only pretends to
+            // support - would otherwise look like a feature that does nothing.
+            other => {
+                log::warn!(
+                    "the ACP client asked for `{other}`, which this adapter does not answer"
+                );
+                self.send_error(
+                    Some(&id),
+                    RpcError::new(METHOD_NOT_FOUND, format!("{other} is not an ACP v1 method"))
+                        .with_data(serde_json::json!({ "code": "unsupported" })),
+                )
+            }
         }
     }
 
@@ -389,7 +407,8 @@ impl<W: Write> Server<W> {
             .client_info
             .as_ref()
             .map(|info| info.name.as_str())
-            .unwrap_or("an unnamed client");
+            .unwrap_or(UNNAMED_CLIENT);
+        self.connected_as = client.to_string();
         if params.protocol_version != v1::PROTOCOL_VERSION {
             log::warn!(
                 "{client} asked for ACP {}, answering with the only version this adapter speaks",
@@ -635,6 +654,10 @@ impl<W: Write> Server<W> {
         }
         match self.client.purge_session(session) {
             Ok(CommandOutcome::Accepted { .. }) => {
+                log::info!(
+                    "the ACP client {} deleted session {session}",
+                    self.connected_as
+                );
                 self.sessions.remove(&session);
                 self.send_result(&id, serde_json::json!({}));
             }
@@ -677,6 +700,10 @@ impl<W: Write> Server<W> {
             );
         }
         self.sessions.remove(&session);
+        log::info!(
+            "the ACP client {} released session {session}; the Host keeps it",
+            self.connected_as
+        );
         self.send_result(&id, serde_json::json!({}));
     }
 
@@ -1624,6 +1651,17 @@ where
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+    // A deleted thread reaches this adapter only as `session/delete`, and an
+    // editor that does not send it leaves the Host's session - and its row in
+    // every other client's list - in place. Naming the client and the count on
+    // the way out is what tells "the editor deleted it and the Host kept it"
+    // apart from "the connection ended while the reader was still chatting",
+    // and, with two editors attached, which of them left the session behind.
+    log::info!(
+        "ACP connection closed for {}: {} session(s) of this connection remain in the Host",
+        server.connected_as,
+        server.sessions.len()
+    );
     Ok(())
 }
 
@@ -1727,6 +1765,13 @@ fn owes_title(projection: &SessionProjection) -> bool {
             .iter()
             .any(|message| message.role == MessageRole::User)
 }
+
+/// What the log calls a client that sent no `clientInfo`.
+///
+/// ACP makes the name optional, and an adapter that logged an empty string
+/// would leave "no name" and "a blank name" reading the same in the file an
+/// editor's delete is diagnosed from.
+const UNNAMED_CLIENT: &str = "an unnamed client";
 
 /// Room a `session/prompt` command envelope takes on the wire beyond the
 /// prompt's own text and pictures: the JSON-RPC id, the method name, the session
