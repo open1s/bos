@@ -1,5 +1,48 @@
 # Changelog
 
+## v4.1.29 (2026-12-06)
+
+Deleting a workspace now deletes the chats that lived in it. It used to drop
+only the registry row and REHOME every chat of that workspace onto whichever
+workspace became active, so a delete looked clean while the history reappeared
+under a neighbour the reader never put it there - the chats escaped instead of
+being deleted. They leave with the workspace now, as one undoable act per item:
+each chat is parked in the bin as its own envelope, and the workspace record is
+parked only after every one of them, with a failed step putting the moved pages
+back.
+
+- **A workspace delete stops its chats first.** `prepare_delete_workspace`
+  stops every turn of the workspace before its files move, so a live turn cannot
+  write a document back into the directory the delete is emptying. The rows are
+  then dropped through the same `stop_session_turns`/`forget_session` path a chat
+  delete uses, and the selection moves to a chat that remains when the one on
+  screen just left.
+- **The bin restores a chat, a workspace, or both.**
+  `trash::park_workspace_with_sessions` parks each chat as its own envelope -
+  transcript pages moved beside it - and the workspace record afterwards.
+  Restoring the workspace puts the chats back into the workspace they came from
+  rather than into the survivor, and a single chat can come back on its own.
+  A park that fails halfway rolls back: the moved logs are renamed back and the
+  envelopes already written are dropped, so a refused delete leaves the tree as
+  it was.
+- **Purging a parked chat frees its disk.** The park *moves* the transcript
+  pages next to the envelope, so `purge_entry` now removes the log directory in
+  the bin. It used to unlink only `workspace/history/<id>`, which left every
+  permanently deleted chat's transcript and trajectory sitting in the bin for
+  good.
+- **`rehome_orphans` remains only as a net** for rows an older build left
+  behind, or a row the park could not take; a delete from this build does not
+  depend on it.
+
+Evidence: `deleting_a_workspace_deletes_its_chats` (row gone, document off the
+workspace root, pages in the bin, restore puts both back into the original
+workspace instead of the survivor), `a_workspace_park_takes_its_chats`,
+`a_parked_chat_can_be_deleted_for_good` (the parked copy is gone too), and
+`deleting_a_workspace_is_parked_asynchronously`, which now deletes the workspace
+the chat actually names - it had been deleting `workspaces[0]` and therefore
+exercising a different workspace, so its "no chat escapes" assert could never
+fail.
+
 ## v4.1.28 (2026-12-06)
 
 This release puts BSH behind the Agent Client Protocol, in both directions. An

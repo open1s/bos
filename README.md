@@ -39,12 +39,12 @@
 
 ---
 
-> **Release 4.1.28** — BSH speaks the Agent Client Protocol. `bsh acp` serves the
-> same Host to an editor that hosts ACP agents (Zed, and any other client), so an
-> editor turn and a desktop turn are one session with one history and one
-> approval record; `bsh acp connect` is the same protocol in the other direction,
-> BSH driving an external agent. See the [changelog](CHANGELOG.md) for the full
-> set.
+> **Release 4.1.29** — Deleting a workspace now deletes its chats. The delete used
+> to drop the registry row and rehome every chat onto whichever workspace became
+> active, so the history reappeared under a workspace the reader never chose. A
+> workspace and its chats now go to the bin together as separate undoable items,
+> transcript pages included, and a permanent delete frees them for good. See the
+> [changelog](CHANGELOG.md) for the full set.
 
 ## What is BOS?
 
