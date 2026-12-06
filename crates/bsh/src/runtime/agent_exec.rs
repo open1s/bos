@@ -39,8 +39,8 @@ use react::llm::Content;
 use super::contract::{
     BrowserElementView, BrowserView, CatalogueView, ExtensionView, ExtensionsReport,
     FederationGrantView, FederationPeerView, FederationReport, JobOutputView, JobReport,
-    JobRowView, McpServerView, MemoryReport, MessageRole, ProviderModels, ReviewReport,
-    SessionConfig, SessionConfigChange, SettingEdit, SettingsReport, SettingsRowView,
+    JobRowView, McpServerView, MemoryReport, MessageRole, ModelReference, ProviderModels,
+    ReviewReport, SessionConfig, SessionConfigChange, SettingEdit, SettingsReport, SettingsRowView,
     SettingsSectionView, SkillView, SubagentReport, SubagentRunView, TaskAttemptView,
     TaskBoardReport, TaskDetailReport, TaskRowView, TaskSectionView, WorkspaceChangeView,
     WorkspaceDiffView, WorkspaceEntryView, WorkspaceReport,
@@ -2218,7 +2218,14 @@ impl TurnExecutor for AgentExecutor {
             .collect();
         // The provider the default model resolves to leads the list, the way
         // the picker opens on the choice in force rather than on id order.
-        if let Some(active) = settings.effective_for(&self.default_choice()).model_ref
+        let default_model = settings
+            .effective_for(&self.default_choice())
+            .model_ref
+            .map(|active| ModelReference {
+                provider: active.provider,
+                model: active.model,
+            });
+        if let Some(active) = &default_model
             && let Some(index) = providers
                 .iter()
                 .position(|provider| provider.provider == active.provider)
@@ -2246,6 +2253,7 @@ impl TurnExecutor for AgentExecutor {
         });
         CatalogueView {
             providers,
+            default_model,
             presets: crate::preset_catalogue::catalogue(&settings.global)
                 .into_iter()
                 .map(|entry| entry.id)

@@ -133,6 +133,19 @@ pub struct Welcome {
     pub workspace_id: WorkspaceId,
     /// Contract features available over this connection.
     pub capabilities: Vec<String>,
+    /// The largest frame this Host accepts on this connection, in bytes.
+    ///
+    /// The bound is Host configuration (`runtime.max_frame_bytes`), so a client
+    /// that measures what it sends - an adapter whose requests become Host
+    /// frames - reads it here instead of assuming the compiled default. A Host
+    /// that says nothing is assumed to enforce [`DEFAULT_MAX_FRAME_BYTES`].
+    #[serde(default = "default_max_frame_bytes")]
+    pub max_frame_bytes: usize,
+}
+
+/// The frame bound a Host that names none is assumed to enforce.
+fn default_max_frame_bytes() -> usize {
+    DEFAULT_MAX_FRAME_BYTES
 }
 
 /// The resource scope a command or query names.
@@ -1294,6 +1307,20 @@ pub struct ProviderModels {
     pub models: Vec<String>,
 }
 
+/// One provider and one model inside it, named together.
+///
+/// A session that names no model follows the machine default, and a client that
+/// has to show *which* model is in force - an editor's model picker, whose
+/// selected row must be the row the next turn runs - cannot resolve that itself:
+/// only the Host reads the settings the default comes from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelReference {
+    /// Provider id.
+    pub provider: String,
+    /// Model nickname inside it.
+    pub model: String,
+}
+
 /// One skill a client may offer as a `/name` row.
 ///
 /// The desktop palette lists the skills its build registered, name and one-line
@@ -2291,6 +2318,11 @@ pub struct ReviewNodeView {
 pub struct CatalogueView {
     /// Providers that carry models, the active provider first.
     pub providers: Vec<ProviderModels>,
+    /// The model a session that names none runs, when the Host can resolve one.
+    ///
+    /// `None` is a Host whose executor has no settings to resolve a default
+    /// from, which is a different fact from a catalogue with no providers.
+    pub default_model: Option<ModelReference>,
     /// Preset ids this workspace may run.
     pub presets: Vec<String>,
     /// Skills this build registered, name-ordered.

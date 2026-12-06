@@ -236,10 +236,16 @@ impl Journal {
             line: (sequence as usize).saturating_add(1),
             detail: format!("event cannot be serialized: {error}"),
         })?;
+        // The record and its separator go out in one write: an append is
+        // atomic under `O_APPEND`, so a process that dies mid-append can never
+        // leave a complete record without its newline for the next Host to
+        // glue its own first record onto.
+        let mut record = Vec::with_capacity(line.len() + 1);
+        record.extend_from_slice(&line);
+        record.push(b'\n');
         inner
             .file
-            .write_all(&line)
-            .and_then(|()| inner.file.write_all(b"\n"))
+            .write_all(&record)
             .and_then(|()| inner.file.sync_data())
             .map_err(|error| JournalError::io(&self.path, error))?;
         inner.events.push(envelope.clone());
@@ -376,22 +382,39 @@ fn read_events(path: &Path) -> Result<Vec<EventEnvelope>, JournalError> {
     let mut events = Vec::new();
     for (index, chunk) in chunks.iter().enumerate() {
         let line = chunk.trim_end_matches('\n');
+        // A crash between an event and its trailing newline leaves an
+        // unterminated last line, whether or not the bytes happen to be a
+        // complete record. That event was never acknowledged to its writer, so
+        // dropping it is the honest recovery; the tail is truncated so the next
+        // append starts from a clean line. Only whole lines can be unterminated.
+        if !chunk.ends_with('\n') {
+            match parse_line(line) {
+                Err(error) => log::warn!(
+                    "journal {}: dropping torn trailing line: {error}",
+                    path.display()
+                ),
+                Ok(_) => log::warn!(
+                    "journal {}: dropping a trailing record that never got its newline",
+                    path.display()
+                ),
+            }
+            truncate_torn_tail(path, text.len() - line.len())?;
+            break;
+        }
         if line.trim().is_empty() {
             continue;
         }
-        match serde_json::from_str::<EventEnvelope>(line) {
-            Ok(event) => events.push(event),
-            // A crash between the event bytes and the trailing newline leaves
-            // an unterminated last line. That event was never acknowledged to
-            // its writer, so dropping it is the honest recovery; the tail is
-            // truncated so the next append starts from a clean line.
-            Err(error) if index + 1 == chunks.len() && !chunk.ends_with('\n') => {
-                log::warn!(
-                    "journal {}: dropping torn trailing line: {error}",
-                    path.display()
-                );
-                truncate_torn_tail(path, text.len() - line.len())?;
-                break;
+        match parse_line(line) {
+            Ok(parsed) => {
+                if parsed.len() > 1 {
+                    log::warn!(
+                        "journal {}: line {} carries {} records without separators; recovered",
+                        path.display(),
+                        index + 1,
+                        parsed.len()
+                    );
+                }
+                events.extend(parsed);
             }
             Err(error) => {
                 return Err(JournalError::Corrupt {
@@ -401,6 +424,21 @@ fn read_events(path: &Path) -> Result<Vec<EventEnvelope>, JournalError> {
                 });
             }
         }
+    }
+    Ok(events)
+}
+
+/// Parse one physical line into the events it carries, in order.
+///
+/// A committed line normally carries exactly one event. A process that died
+/// between a record and its newline used to leave a complete record, and the
+/// next Host's first append landed on that same line; every value that parses
+/// cleanly is returned so such a line stays usable. Anything after the last
+/// complete value is an error, never a silent drop.
+fn parse_line(line: &str) -> Result<Vec<EventEnvelope>, serde_json::Error> {
+    let mut events = Vec::new();
+    for item in serde_json::Deserializer::from_str(line).into_iter::<EventEnvelope>() {
+        events.push(item?);
     }
     Ok(events)
 }
@@ -557,6 +595,53 @@ mod tests {
         assert_eq!(reopened.head(), 1);
         // The committed prefix is kept byte-exact, the torn tail is gone.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), committed);
+    }
+
+    #[test]
+    fn a_record_that_never_got_its_newline_is_dropped_not_glued_to_the_next_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.jsonl");
+        let workspace = WorkspaceId::new();
+        {
+            let journal = Journal::open(&path, workspace, 100, 8).unwrap();
+            append(&journal, created("one").1);
+        }
+        // A crash between the record bytes and the separator: the line parses,
+        // but it was never acknowledged, so it is torn rather than committed.
+        let committed = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            format!("{committed}{}", committed.trim_end_matches('\n')),
+        )
+        .unwrap();
+        let reopened = Journal::open(&path, workspace, 100, 8).unwrap();
+        assert_eq!(reopened.head(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), committed);
+        // The next append starts on a line of its own.
+        append(&reopened, created("two").1);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(after.lines().count(), 2);
+        assert!(after.ends_with('\n'));
+    }
+
+    #[test]
+    fn two_records_glued_on_one_line_are_recovered_not_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.jsonl");
+        let workspace = WorkspaceId::new();
+        {
+            let journal = Journal::open(&path, workspace, 100, 8).unwrap();
+            append(&journal, created("one").1);
+            append(&journal, created("two").1);
+        }
+        // The shape a journal written by two separate appends of the separator
+        // left behind: two complete records, one newline.
+        let whole = std::fs::read_to_string(&path).unwrap();
+        let (first, rest) = whole.split_once('\n').unwrap();
+        std::fs::write(&path, format!("{first}{rest}")).unwrap();
+        let reopened = Journal::open(&path, workspace, 100, 8).unwrap();
+        assert_eq!(reopened.head(), 2);
+        assert_eq!(reopened.all_events().len(), 2);
     }
 
     #[test]

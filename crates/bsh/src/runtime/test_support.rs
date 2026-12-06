@@ -22,6 +22,8 @@ pub(crate) struct ServedHost {
     dir: TempDir,
     /// Data directory a client passes to `RuntimeClient::connect`.
     data_dir: PathBuf,
+    /// Root the sessions work in.
+    workspace: PathBuf,
     /// The Host thread; joining it proves the Host drained and released its
     /// endpoint.
     thread: std::thread::JoinHandle<()>,
@@ -34,7 +36,7 @@ impl ServedHost {
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(&workspace).expect("workspace");
         let mut config = RuntimeConfig::with_data_dir(dir.path().join("runtime"));
-        config.workspace_root = workspace;
+        config.workspace_root = workspace.clone();
         config.shutdown_grace = Duration::ZERO;
         let data_dir = config.data_dir.clone();
 
@@ -74,6 +76,7 @@ impl ServedHost {
         Self {
             dir,
             data_dir,
+            workspace,
             thread,
         }
     }
@@ -81,6 +84,11 @@ impl ServedHost {
     /// The directory a client connects to.
     pub(crate) fn data_dir(&self) -> &std::path::Path {
         &self.data_dir
+    }
+
+    /// The workspace root the Host serves.
+    pub(crate) fn workspace(&self) -> &std::path::Path {
+        &self.workspace
     }
 
     /// Wait for the Host to finish draining, then check it released its

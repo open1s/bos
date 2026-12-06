@@ -1624,6 +1624,7 @@
 "subagents.busy": "This subagent is still running."
 "subagents.unavailable": "This subagent is no longer available."
 "subagents.select": "Select subagent"
+"subagents.external": "This subagent is delegated to an external agent; it cannot be continued from this window."
 # The changed-files card a turn tail closes with, and the hover preview that
 # opens off one of its rows. Wording measured from the reference
 # (dsh-client-ui-deliverables): changes.title, singleTitle, added, deleted,

@@ -108,6 +108,8 @@ struct Inner {
     client_instance_id: ClientInstanceId,
     principal: PrincipalView,
     endpoint: Endpoint,
+    /// The largest frame the Host reads, as the handshake reported it.
+    max_frame_bytes: usize,
 }
 
 /// A connected client of one Runtime Host.
@@ -210,6 +212,10 @@ impl RuntimeClient {
             client_instance_id: welcome.client_instance_id,
             principal: welcome.principal,
             endpoint,
+            // A Host that named no bound is the compiled default, which is what
+            // the deserializer already substituted; the floor keeps a nonsense
+            // value (zero) from refusing every frame this client sends.
+            max_frame_bytes: welcome.max_frame_bytes.max(1024),
         });
         Ok((Self { inner }, frame_rx))
     }
@@ -230,6 +236,17 @@ impl RuntimeClient {
     #[must_use]
     pub fn principal(&self) -> &PrincipalView {
         &self.inner.principal
+    }
+
+    /// The largest frame this Host reads from this connection, in bytes.
+    ///
+    /// A caller that wraps values in a command frame - the ACP adapter, whose
+    /// prompt becomes one - measures against this rather than
+    /// [`crate::runtime::contract::DEFAULT_MAX_FRAME_BYTES`], so an operator who
+    /// raised `runtime.max_frame_bytes` is not held to the compiled default.
+    #[must_use]
+    pub fn max_frame_bytes(&self) -> usize {
+        self.inner.max_frame_bytes
     }
 
     /// The discovery record this client validated.

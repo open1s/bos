@@ -125,10 +125,16 @@ fn main() {
     if args.first().is_some_and(|arg| arg == "tui") {
         std::process::exit(bsh::runtime_tui_main(&args[1..]));
     }
+    // `bsh acp` is the editor's interface: an ACP client (Zed, Neovim, ...)
+    // starts it as a child process and speaks JSON-RPC over stdin/stdout.
+    if args.first().is_some_and(|arg| arg == "acp") {
+        std::process::exit(bsh::runtime_acp_main(&args[1..]));
+    }
     // --help is answered here so it works without opening a window.
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
-            "bsh - BOS Harness\n\nUSAGE: bsh [--settings[=SECTION]] [--panel=PANE] [--browser=URL] [--federation-profile=NAME]\n       bsh ext <command> [options]\n       bsh federation [--profile NAME] <command> [options]\n       bsh host [options]\n       bsh tui [options]\n\n  --settings  open the settings dialog on launch\n  SECTION     a rail cell - account | vault | general | models | web-search |\n              extensions | agent-presets - or a hosted view: tools |\n              plugin-inventory | shell | agent-loop | mcp | archived-sessions |\n              workspaces | context | plugins | automation | policy | extensions\n              (default: account)\n  --panel     open a right-hand pane on launch: files | terminal | diff |
+            "bsh - BOS Harness\n\nUSAGE: bsh [--settings[=SECTION]] [--panel=PANE] [--browser=URL] [--federation-profile=NAME]\n       bsh ext <command> [options]\n       bsh federation [--profile NAME] <command> [options]\n       bsh host [options]\n       bsh tui [options]
+       bsh acp [options]\n\n  --settings  open the settings dialog on launch\n  SECTION     a rail cell - account | vault | general | models | web-search |\n              extensions | agent-presets - or a hosted view: tools |\n              plugin-inventory | shell | agent-loop | mcp | archived-sessions |\n              workspaces | context | plugins | automation | policy | extensions\n              (default: account)\n  --panel     open a right-hand pane on launch: files | terminal | diff |
               browser | extensions | federation | tasks | memory
   --browser   open the Browser pane on URL (http or https)
   --federation-profile NAME

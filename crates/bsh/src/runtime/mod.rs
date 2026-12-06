@@ -105,6 +105,15 @@ pub fn tui_main(args: &[String]) -> i32 {
     cli::tui_main(args)
 }
 
+/// Entry point of `bsh acp`, the Agent Client Protocol agent (stdio).
+///
+/// An editor starts this as a child process and speaks JSON-RPC over its stdin
+/// and stdout. The agent is a client of the Host, so the same session, approval
+/// and audit records the window and the terminal use back an IDE turn.
+pub fn acp_main(args: &[String]) -> i32 {
+    cli::acp_main(args)
+}
+
 /// Print one line to stderr; shared by the binaries so both report the same
 /// way when the Host is unreachable.
 pub(crate) fn report(message: impl std::fmt::Display) {

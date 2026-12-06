@@ -25094,6 +25094,7 @@ mod tests {
     fn the_tools_pane_lists_the_mcp_tools_and_filters_them() {
         let catalogue = CatalogueView {
             providers: Vec::new(),
+            default_model: None,
             presets: Vec::new(),
             skills: Vec::new(),
             mcp: vec![crate::runtime::contract::McpServerView {

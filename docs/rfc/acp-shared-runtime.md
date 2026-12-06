@@ -1,6 +1,10 @@
 # RFC: ACP Integration on the Shared BSH Runtime
 
-- **Status:** Proposed
+- **Status:** Accepted — the ACP Agent role is implemented in `crates/bsh/src/acp` and
+  launched by `bsh acp` ([user documentation](../acp.md)); the ACP Client role
+  (phase P2) is partly implemented: ACP-11 (launch policy, version
+  negotiation, `bsh acp connect`) and ACP-12 (the delegation backend seam) are
+  in, and ACP-13 … ACP-16 are still proposed.
 - **Decision class:** Architecture / Protocol / Security
 - **Target:** `open1s/bos`
 - **Baseline branch:** `main`
@@ -9,7 +13,12 @@
 - **Initial protocol target:** ACP v1 (stable)
 - **Future protocol target:** ACP v2 after it leaves Draft and receives a separate compatibility review
 - **Scope:** BSH acts as both an ACP Agent (server-side role) and an ACP Client (client-side role), while GUI, TUI and both ACP roles use the existing BSH Runtime Host and its domain model.
-- **Non-goal:** This RFC does not implement code or claim that the proposed ACP adapter APIs already exist.
+- **Non-goal at proposal time:** this RFC argued for a design, not code. The
+  Agent-role sections below (§8, ACP-05 … ACP-09) are now implemented and
+  covered by `acp::server::tests` and `acp::updates`; §9's launch and
+  negotiation half (ACP-11) is covered by `acp::launch` and `acp::client`, and
+  the delegation seam (ACP-12) by `subagent::SubagentBinding`. The rest of §9
+  and P2 is not.
 
 ## 1. Abstract
 
@@ -311,6 +320,21 @@ Advertise only the baseline operations that pass conformance tests:
 Optional methods such as `session/list`, `session/load`, `session/resume`, `session/close`, modes, config options, slash commands, terminal and filesystem capabilities remain unadvertised until fully supported.
 
 In particular, do not advertise `loadSession` merely because BSH stores transcripts. ACP load requires correct replay semantics and stable ACP-to-BSH session binding.
+
+> **Status (2026-12).** The profile has grown since this section was written, one
+> method at a time and only with the conformance test that proves it:
+> `session/load`, `session/resume`, `session/list`, `session/delete`,
+> `session/close`, `session/set_mode`, `session/set_config_option`,
+> `$/cancel_request`, `authenticate`/`logout` (refused by name, because a stdio
+> adapter has no login method), `resource_link` and `image` prompt blocks, and the
+> `current_mode_update` / `config_option_update` / `session_info_update` updates.
+> Each is a command to the Host or a fact the Host journalled; none is adapter
+> state. What remains unadvertised is unchanged in kind - `fs/*`, `terminal/*`,
+> `elicitation/*`, and the methods the schema gates behind `unstable_*`
+> (`session/fork`, `session/status`, `providers/*`, proxy chains). The
+> authoritative support table is `docs/acp.md`; a capability is its presence in
+> `initialize`'s answer, and a test fails when the advertisement and the dispatch
+> drift apart.
 
 ### 8.4 Prompt and update semantics
 
@@ -660,4 +684,23 @@ Phase 1 is complete only when:
 3. Should ACP Client external delegation initially be exposed only through the existing `subagent` tool, or also through a user-visible explicit Agent selector?
 4. Which ACP v1 optional capabilities are required by the first target IDE, beyond the baseline profile in this RFC?
 
-No code changes are included in this RFC submission.
+This document described a design first; the Agent role now exists in
+`crates/bsh/src/acp`, is launched by `bsh acp`, and is documented for editors in
+[`docs/acp.md`](../acp.md).
+
+The delegation backend seam of §9.2 also exists (ACP-12): a run records a
+`SubagentBackend` - the built-in child by default, `acp` for an external Agent
+with its connection and remote session id - and that binding is persisted with
+the run's metadata and honoured on restore. `docs/bsh-subagents.md` documents the
+seam as it stands.
+
+The ACP-11 connection now also drives turns: `acp::client` opens a session in the
+approved directory, sends one `session/prompt` and follows it to its answer,
+recording the streamed text and tool-call ids and answering every request the
+external Agent makes while the turn is outstanding - `cancelled` for a
+permission request, `method not found` for anything this client does not
+implement. `bsh acp connect --prompt <text>` is the end-to-end path. What is
+still missing is the projection half of P2: the external Agent's run is not yet
+created by BSH delegation, so its turn is not yet visible in the GUI/TUI
+subagent presentation (ACP-13), its permission requests cannot reach a user for
+a real decision (ACP-14), and cancellation is sent but not confirmed (ACP-15).

@@ -4,12 +4,19 @@
 //! state the conversation reads, so a run is visible while it is still
 //! streaming. It holds only the small public facts the header needs - title,
 //! prompt, status, timing and token usage - never the child's context.
+//!
+//! A run is bound to a [`SubagentBackend`]. The built-in one - a local BSH
+//! child agent - is the default and the only one that runs today; the seam is
+//! what lets an external backend own a child later without the registry
+//! learning a second life cycle (RFC ACP-12, `docs/rfc/acp-shared-runtime.md`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The lifecycle state of one subagent run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -51,6 +58,9 @@ pub(crate) struct SubagentRun {
     pub(crate) parent: String,
     /// How deep below the session root this run sits.
     pub(crate) depth: usize,
+    /// Who runs this child: the built-in backend, or an external one with the
+    /// binding it is reachable by. Saved with the run's metadata.
+    pub(crate) backend: SubagentBinding,
     /// The short description the model supplied.
     pub(crate) title: String,
     /// The task text handed to the child.
@@ -100,6 +110,112 @@ impl SubagentStatus {
             "failed" => Self::Failed,
             _ => Self::Done,
         }
+    }
+}
+
+/// Which backend runs one delegated child.
+///
+/// The built-in backend is a local BSH Agent that inherits the parent's model,
+/// policy and tools, and it is the default everywhere. Any other backend runs
+/// the child outside this process and reports only facts the delegation domain
+/// already models - status, transcript rows, tokens and a final result. The ACP
+/// Client is the first such backend (RFC ACP-12/ACP-13); this type is the
+/// spelling it is recorded under, not a plugin framework.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum SubagentBackendKind {
+    /// A local BSH child agent: the default, and the only backend that runs
+    /// today.
+    #[default]
+    Builtin,
+    /// An external ACP Agent, reached over a connection BSH owns.
+    Acp,
+}
+
+impl SubagentBackendKind {
+    /// The persisted spelling.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::Acp => "acp",
+        }
+    }
+
+    /// Read the persisted spelling.
+    ///
+    /// An unknown value is the built-in backend: a file written by a build that
+    /// knew a backend this one cannot drive still opens as a local child it can
+    /// run, rather than inventing a backend BSH has no client for.
+    pub(crate) fn from_name(name: &str) -> Self {
+        match name {
+            "acp" => Self::Acp,
+            _ => Self::Builtin,
+        }
+    }
+}
+
+impl Serialize for SubagentBackendKind {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SubagentBackendKind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Ok(Self::from_name(&name))
+    }
+}
+
+/// What the delegation domain needs of whoever runs a child.
+///
+/// Deliberately this small: the registry owns the run row, the slot, the
+/// transcript and the status, and asks a backend only the questions whose
+/// answers differ between a local child and an external one. Every run today is
+/// hosted by [`SubagentBackendKind::Builtin`]; the ACP Client is the second
+/// implementation the seam exists for (RFC ACP-12), and it adds the verbs it
+/// needs - start, send, cancel, observe - rather than this type guessing their
+/// shape now.
+pub(crate) trait SubagentBackend {
+    /// Whether BSH hosts this child's turn in this process.
+    ///
+    /// True for a built-in child: the registry holds its Agent, aborts the task
+    /// to stop it, and can rebuild it from the rows it produced so a follow-up
+    /// continues the same conversation. False for an external child, whose turn
+    /// belongs to another process: a stop is a request over its connection
+    /// whose outcome is not assumed, and a follow-up must travel the same way
+    /// instead of being answered locally over rows BSH only mirrors.
+    fn hosted_locally(&self) -> bool;
+}
+
+impl SubagentBackend for SubagentBackendKind {
+    fn hosted_locally(&self) -> bool {
+        matches!(self, Self::Builtin)
+    }
+}
+
+/// Who runs one delegated child, and the identifiers it is reachable by.
+///
+/// Persisted with the run's metadata instead of in an index of its own, so a
+/// restored run knows its backend with no extra store, and an external run
+/// keeps what BSH needs to reach it again. The remote values are opaque: BSH
+/// identifiers stay canonical (ADR-ACP-005).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SubagentBinding {
+    /// The backend that runs the child.
+    #[serde(default)]
+    pub(crate) kind: SubagentBackendKind,
+    /// The connection an external child runs on. Absent for a local child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) connection: Option<String>,
+    /// The external Agent's own session identifier, opaque to BSH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) remote_session: Option<String>,
+}
+
+impl SubagentBinding {
+    /// The built-in binding: a local child, with no remote facts.
+    pub(crate) fn builtin() -> Self {
+        Self::default()
     }
 }
 
@@ -221,7 +337,17 @@ impl SubagentRun {
             finished_at: self.finished_at,
             result: self.result.clone(),
             error: self.error.clone(),
+            backend: self.backend.clone(),
         }
+    }
+
+    /// Whether BSH hosts this child's turn in this process.
+    ///
+    /// A local child is stopped, resumed and read from this side; an external
+    /// one is none of those, so every path that used to assume a local child
+    /// asks this first.
+    pub(crate) fn hosted_locally(&self) -> bool {
+        self.backend.kind.hosted_locally()
     }
 
     /// Total tokens the child reported.
@@ -376,6 +502,10 @@ impl SubagentRegistry {
             session: session.to_string(),
             parent: parent.to_string(),
             depth,
+            // A child started through the registry's own entry point is the
+            // built-in one: an external backend attaches its binding when it
+            // owns the child (RFC ACP-12).
+            backend: SubagentBinding::builtin(),
             title: title.to_string(),
             prompt: prompt.to_string(),
             status: SubagentStatus::Running,
@@ -418,6 +548,10 @@ impl SubagentRegistry {
             session: session.to_string(),
             parent: parent.to_string(),
             depth,
+            // A child started through the registry's own entry point is the
+            // built-in one: an external backend attaches its binding when it
+            // owns the child (RFC ACP-12).
+            backend: SubagentBinding::builtin(),
             title: title.to_string(),
             prompt: prompt.to_string(),
             status: SubagentStatus::Running,
@@ -494,6 +628,16 @@ impl SubagentRegistry {
             .map(SubagentRun::header)
     }
 
+    /// Who runs one child, without cloning the transcript a header avoids.
+    pub(crate) fn binding(&self, id: &str) -> Option<SubagentBinding> {
+        self.runs
+            .lock()
+            .ok()?
+            .iter()
+            .find(|run| run.id == id)
+            .map(|run| run.backend.clone())
+    }
+
     /// Mark one run done with its final answer and token usage.
     pub(crate) fn finish(
         &self,
@@ -562,8 +706,17 @@ impl SubagentRegistry {
     /// queued behind the turn are dropped for the same reason.
     ///
     /// False when no task is registered: a run restored after a restart has a
-    /// status but no process, and a settled run has nothing to stop.
+    /// status but no process, and a settled run has nothing to stop. False too
+    /// for a child BSH does not host: an external child is stopped with a
+    /// request over its own connection, and whether that request took effect is
+    /// only known when the peer answers (RFC ACP-15), so this reports the same
+    /// "not stopped here" rather than claiming a stop it did not make.
     pub(crate) fn interrupt(&self, id: &str) -> bool {
+        if let Some(binding) = self.binding(id)
+            && !binding.kind.hosted_locally()
+        {
+            return false;
+        }
         let handle = self
             .handles
             .lock()
@@ -608,7 +761,7 @@ impl SubagentRegistry {
         let Some(run) = runs.iter_mut().find(|run| run.id == id) else {
             return false;
         };
-        if run.status.is_running() {
+        if run.status.is_running() || !run.hosted_locally() {
             return false;
         }
         reopen(run, prompt);
@@ -621,6 +774,10 @@ impl SubagentRegistry {
     /// made while its turn streams, and a child that behaves like one queues it
     /// too. The prompt is shown after the transcript and starts a child turn of
     /// its own when the current one settles.
+    ///
+    /// An external child queues nothing: its turn belongs to another process,
+    /// so a prompt held here could not be delivered when that turn settles and
+    /// would be drawn as if it had been.
     pub(crate) fn queue_followup(&self, id: &str, prompt: &str) -> bool {
         let Ok(mut runs) = self.runs.lock() else {
             return false;
@@ -628,7 +785,7 @@ impl SubagentRegistry {
         let Some(run) = runs.iter_mut().find(|run| run.id == id) else {
             return false;
         };
-        if !run.status.is_running() {
+        if !run.status.is_running() || !run.hosted_locally() {
             return false;
         }
         run.pending.push(prompt.to_string());
@@ -1116,5 +1273,138 @@ mod tests {
         assert_eq!(run.status, SubagentStatus::Failed);
         assert_eq!(run.error.as_deref(), Some("boom"));
         assert_eq!(run.total_tokens(), 7);
+    }
+
+    /// The built-in child is the default backend, and it is the only one BSH
+    /// hosts in this process.
+    #[test]
+    fn a_new_run_is_bound_to_the_builtin_backend() {
+        assert_eq!(SubagentBackendKind::default(), SubagentBackendKind::Builtin);
+        let binding = SubagentBinding::builtin();
+        assert_eq!(binding.kind, SubagentBackendKind::Builtin);
+        assert!(
+            binding.connection.is_none(),
+            "a local child has no remote facts"
+        );
+        assert!(SubagentBackendKind::Builtin.hosted_locally());
+        assert!(!SubagentBackendKind::Acp.hosted_locally());
+
+        let registry = SubagentRegistry::default();
+        let id = registry.begin("session", "session", 1, 0, "Task", "go");
+        let binding = registry.binding(&id).expect("the binding");
+        assert_eq!(binding.kind, SubagentBackendKind::Builtin);
+        assert!(registry.run(&id).expect("the run").hosted_locally());
+        assert!(registry.binding("missing").is_none());
+    }
+
+    /// The backend spelling survives a save and a reload, and an unknown name
+    /// reads as the built-in backend rather than inventing a client BSH has not
+    /// got.
+    #[test]
+    fn a_backend_round_trips_through_its_persisted_spelling() {
+        let saved = serde_json::json!({
+            "kind": "acp",
+            "connection": "acp-1",
+            "remote_session": "remote-7"
+        });
+        let binding: SubagentBinding = serde_json::from_value(saved).expect("an external binding");
+        assert_eq!(binding.kind, SubagentBackendKind::Acp);
+        assert_eq!(binding.connection.as_deref(), Some("acp-1"));
+        assert_eq!(binding.remote_session.as_deref(), Some("remote-7"));
+        let text = serde_json::to_string(&binding).expect("serialize");
+        assert!(
+            text.contains("\"acp\""),
+            "the spelling is the protocol's: {text}"
+        );
+        let back: SubagentBinding = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(back, binding);
+
+        // A file written before the field existed, and one naming a backend
+        // this build cannot drive, both read as the built-in child.
+        let missing: SubagentBinding =
+            serde_json::from_value(serde_json::json!({})).expect("an old binding");
+        assert_eq!(missing.kind, SubagentBackendKind::Builtin);
+        let unknown: SubagentBinding =
+            serde_json::from_value(serde_json::json!({ "kind": "future-transport" }))
+                .expect("an unknown backend still loads");
+        assert_eq!(unknown.kind, SubagentBackendKind::Builtin);
+        assert_eq!(
+            SubagentBackendKind::from_name(SubagentBackendKind::Acp.as_str()),
+            SubagentBackendKind::Acp,
+            "the saved spelling is the one that is read back"
+        );
+    }
+
+    /// An external child is not a local one: the registry will not queue a
+    /// prompt it cannot deliver, will not reopen it, and will not claim to have
+    /// stopped a turn another process owns.
+    #[test]
+    fn an_external_run_refuses_the_local_life_cycle() {
+        let registry = SubagentRegistry::default();
+        let binding: SubagentBinding = serde_json::from_value(serde_json::json!({
+            "kind": "acp",
+            "connection": "acp-1",
+            "remote_session": "remote-7"
+        }))
+        .expect("an external binding");
+        registry.restore(SubagentRun {
+            id: "sub-external".to_string(),
+            session: "session".to_string(),
+            parent: "session".to_string(),
+            depth: 1,
+            backend: binding,
+            title: "External".to_string(),
+            prompt: "look".to_string(),
+            status: SubagentStatus::Running,
+            started_at: 1,
+            finished_at: None,
+            estimated_tokens: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            result: None,
+            error: None,
+            revision: 0,
+            transcript: Vec::new(),
+            pending: Vec::new(),
+        });
+        let run = registry.run("sub-external").expect("the run");
+        assert!(!run.hosted_locally());
+        assert!(
+            !registry.queue_followup("sub-external", "more"),
+            "a prompt BSH cannot deliver is not queued"
+        );
+        assert!(!registry.interrupt("sub-external"));
+        assert_eq!(
+            run.snapshot().state,
+            crate::extension::runs::RunState::Running,
+            "a refused stop leaves the remote turn untouched"
+        );
+        registry.finish(
+            "sub-external",
+            "remote answer".to_string(),
+            (1, 2),
+            Vec::new(),
+        );
+        assert!(
+            !registry.begin_followup("sub-external", "more"),
+            "a settled external run is not reopened locally"
+        );
+        let run = registry.run("sub-external").expect("the run");
+        assert_eq!(run.status, SubagentStatus::Done);
+        assert_eq!(
+            run.transcript.len(),
+            0,
+            "the refused follow-up wrote no row"
+        );
+    }
+
+    /// The binding is saved beside the run, so a restored run still knows who
+    /// ran it.
+    #[test]
+    fn saved_metadata_carries_the_backend_binding() {
+        let registry = SubagentRegistry::default();
+        let id = registry.begin("session", "session", 1, 0, "Task", "go");
+        let run = registry.run(&id).expect("the run");
+        assert_eq!(run.meta().backend, SubagentBinding::builtin());
     }
 }

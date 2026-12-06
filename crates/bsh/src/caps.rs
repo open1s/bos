@@ -3531,6 +3531,18 @@ fn attach_subagent_message_tool(agent: &mut Agent, context: Arc<SubagentContext>
                         "no subagent run '{id}'; list them with subagent_result and no id"
                     )));
                 }
+                // A child an external Agent owns is not this turn's to
+                // continue: rebuilding it here would answer a remote
+                // conversation with a local turn over rows BSH only mirrors,
+                // and report the answer as if the same Agent had given it. The
+                // ACP Client routes a follow-up over its own connection
+                // (RFC ACP-16), so until that path exists the honest answer is
+                // to refuse rather than to start a stranger.
+                if !run.hosted_locally() {
+                    return Err(ToolError::Failed(format!(
+                        "subagent run '{id}' is delegated to an external agent; this turn cannot continue it"
+                    )));
+                }
                 // A follow-up is another child turn, so it asks the same spawn
                 // question the first delegation asked, before anything moves.
                 context.authorize_spawn()?;
@@ -3653,6 +3665,14 @@ fn attach_subagent_interrupt_tool(agent: &mut Agent, context: Arc<SubagentContex
                         "status": run.status.as_str(),
                         "note": "The run already settled; read it with subagent_result."
                     }));
+                }
+                // A stop is a request when another process owns the turn: BSH
+                // can ask over the connection and report what the peer answered
+                // (RFC ACP-15), but it must not claim the stop as its own.
+                if !run.hosted_locally() {
+                    return Err(ToolError::Failed(format!(
+                        "subagent run '{id}' is running on an external agent; it cannot be stopped from this turn"
+                    )));
                 }
                 if !context.registry.interrupt(&id) {
                     // It may have settled between the status check and the

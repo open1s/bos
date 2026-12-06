@@ -252,6 +252,10 @@ where
         principal: ctx.principal.view.clone(),
         workspace_id: host.workspace_id(),
         capabilities: capabilities(),
+        // The bound this connection actually applies, so a client that wraps
+        // its own frames can measure against the Host's configured value
+        // rather than the compiled default.
+        max_frame_bytes: max_frame,
     };
     write_frame(
         &mut reader,

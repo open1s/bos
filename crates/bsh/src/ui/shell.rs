@@ -4194,6 +4194,15 @@ impl Shell {
                 .notice(crate::i18n::tr(self.state.lang, "subagents.unavailable").to_string());
             return;
         };
+        // A child another process owns is answered over its own connection
+        // (RFC ACP-16), not by rebuilding a local child over rows BSH only
+        // mirrors. Nothing creates such a run yet, but a restored save can
+        // name one, and the composer must not pretend otherwise.
+        if !run.hosted_locally() {
+            self.state
+                .notice(crate::i18n::tr(self.state.lang, "subagents.external").to_string());
+            return;
+        }
         if run.status.is_running() {
             if !self.state.subagents.queue_followup(&id, &prompt) {
                 self.state

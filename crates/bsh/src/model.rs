@@ -687,6 +687,13 @@ pub(crate) struct SubagentMeta {
     pub(crate) result: Option<String>,
     /// Failure text, when failed.
     pub(crate) error: Option<String>,
+    /// Who runs this child: the built-in backend, or an external one with the
+    /// binding it is reachable by.
+    ///
+    /// Absent in files written before external delegation existed; the default
+    /// reads as the built-in backend, which is the only one that ran then.
+    #[serde(default)]
+    pub(crate) backend: crate::subagent::SubagentBinding,
 }
 
 /// Audit counters over the WHOLE log, including rows the loaded window has
@@ -1174,6 +1181,60 @@ mod tests {
             session.choice().preset,
             None,
             "the session passes the id on; resolve() is what applies the default"
+        );
+    }
+
+    /// A child saved before external delegation existed names no backend, and
+    /// reads as the built-in one that actually ran it.
+    #[test]
+    fn a_saved_child_without_a_backend_loads_as_the_builtin_one() {
+        let json = r#"{"root_id":"r","parent_id":"r","depth":1,"status":"done",
+            "prompt":"look","estimated_tokens":0,"prompt_tokens":0,
+            "completion_tokens":0,"started_at":1}"#;
+        let meta: crate::model::SubagentMeta = serde_json::from_str(json).expect("an old child");
+        assert_eq!(
+            meta.backend.kind,
+            crate::subagent::SubagentBackendKind::Builtin
+        );
+    }
+
+    /// An externally delegated child keeps the identifiers it is reachable by
+    /// through a save and a reload, so a restored run is not mistaken for a
+    /// local one.
+    #[test]
+    fn an_external_child_keeps_its_binding_across_a_reload() {
+        let mut meta = crate::model::SubagentMeta {
+            root_id: "r".to_string(),
+            parent_id: "r".to_string(),
+            depth: 1,
+            status: "running".to_string(),
+            prompt: "look".to_string(),
+            estimated_tokens: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            started_at: 1,
+            finished_at: None,
+            result: None,
+            error: None,
+            backend: crate::subagent::SubagentBinding {
+                kind: crate::subagent::SubagentBackendKind::Acp,
+                connection: Some("acp-1".to_string()),
+                remote_session: Some("remote-7".to_string()),
+            },
+        };
+        let text = serde_json::to_string(&meta).expect("serialize");
+        let back: crate::model::SubagentMeta = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(back.backend, meta.backend);
+        assert_eq!(
+            back.backend.kind,
+            crate::subagent::SubagentBackendKind::Acp,
+            "the backend survives the round trip, not just the remote ids"
+        );
+        meta.backend = crate::subagent::SubagentBinding::builtin();
+        let text = serde_json::to_string(&meta).expect("serialize a local child");
+        assert!(
+            !text.contains("connection"),
+            "a local child writes no remote facts: {text}"
         );
     }
 }

@@ -1618,6 +1618,7 @@
 "subagents.busy": "该子智能体仍在运行。"
 "subagents.unavailable": "该子智能体已不可用。"
 "subagents.select": "选择子智能体"
+"subagents.external": "该子智能体由外部智能体执行，无法在这里继续。"
 "changes.title": "已编辑 {count} 个文件"
 "changes.singleTitle": "已编辑 {name}"
 "changes.added": "+{count}"

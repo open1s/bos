@@ -9,6 +9,9 @@
 
 rust_i18n::i18n!("locales", fallback = "en");
 
+// The Agent Client Protocol adapter: the editor-facing interface of the same
+// Runtime Host the window and the terminal use (RFC: docs/rfc/acp-shared-runtime.md).
+pub(crate) mod acp;
 pub(crate) mod assets;
 pub(crate) mod atomic_replace;
 pub(crate) mod browser;
@@ -113,6 +116,16 @@ pub fn extension_cli(args: &[String]) -> i32 {
 /// losing - the work that is running.
 pub fn runtime_host_main(args: &[String]) -> i32 {
     runtime::host_main(args)
+}
+
+/// Run `bsh acp`, the Agent Client Protocol agent an IDE drives.
+///
+/// The editor starts it as a child process and speaks JSON-RPC over its stdin
+/// and stdout; the agent answers by commanding the Runtime Host, so an IDE turn
+/// is an ordinary BSH session. It attaches to the Host serving the data
+/// directory and starts one only when that directory has none.
+pub fn runtime_acp_main(args: &[String]) -> i32 {
+    runtime::acp_main(args)
 }
 
 /// Run `bsh tui`, the terminal client of a Runtime Host (RFC-015).

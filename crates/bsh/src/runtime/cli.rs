@@ -1,4 +1,4 @@
-//! Command-line surface of the two runtime subcommands.
+//! Command-line surface of the runtime subcommands.
 //!
 //! `bsh host` is the detached authority: it owns execution until it is asked to
 //! stop, whether or not any client is watching. `bsh tui` is a client, and it
@@ -75,6 +75,32 @@ keys:
   Up / Down          scroll the transcript
   Ctrl-Q             quit; a Host started by `bsh tui` keeps running, and a
                      Host owned by `bsh host` keeps running
+";
+
+const ACP_USAGE: &str = "\
+usage: bsh acp [options]
+
+Run the Agent Client Protocol agent: an editor (Zed, Neovim and anything else
+that speaks ACP) starts `bsh acp` as a child process and drives it over
+stdin/stdout with JSON-RPC frames. The agent answers by commanding the BSH
+Runtime Host, so a turn started in the editor is an ordinary BSH session - the
+same transcript, the same approval record and the same audit trail the window
+and the terminal use.
+
+stdout carries protocol frames and nothing else, one per line; the log is
+written to <bsh data dir>/log.
+
+options:
+  --data-dir <dir>   durable state directory (default <bsh data dir>/runtime)
+  --workspace <dir>  directory the agent works in; a session whose cwd is
+                     outside it is refused (default the workspace bsh has open)
+  --echo             answer with the deterministic echo executor instead of the
+                     configured model
+  --help             show this message
+
+`bsh acp connect --program <path>` is the other role: it launches an external
+Agent, negotiates the version and reports what it supports. Run it with --help
+for its own options.
 ";
 
 /// Parsed `bsh host` arguments.
@@ -403,6 +429,116 @@ pub(crate) fn tui_main(args: &[String]) -> i32 {
         Ok(()) => 0,
         Err(error) => {
             crate::runtime::report(error);
+            1
+        }
+    }
+}
+
+/// Parsed `bsh acp` arguments.
+struct AcpOptions {
+    data_dir: PathBuf,
+    workspace: Option<PathBuf>,
+    echo: bool,
+}
+
+impl AcpOptions {
+    fn parse(args: &[String]) -> Result<Option<Self>, String> {
+        let mut options = Self {
+            data_dir: default_data_dir(),
+            workspace: None,
+            echo: false,
+        };
+        let mut index = 0;
+        while index < args.len() {
+            match args[index].as_str() {
+                "--help" | "-h" => return Ok(None),
+                "--echo" => options.echo = true,
+                "--data-dir" | "--workspace" => {
+                    let flag = args[index].clone();
+                    let value = args
+                        .get(index + 1)
+                        .ok_or_else(|| format!("{flag} needs a value"))?;
+                    index += 1;
+                    let path = PathBuf::from(value);
+                    if flag == "--data-dir" {
+                        options.data_dir = path;
+                    } else {
+                        options.workspace = Some(path);
+                    }
+                }
+                other => return Err(format!("unknown argument {other}")),
+            }
+            index += 1;
+        }
+        Ok(Some(options))
+    }
+}
+
+/// Run `bsh acp`, the Agent Client Protocol agent an IDE drives.
+///
+/// The protocol runs over this process's own stdin and stdout, so the IDE owns
+/// our stdout: every diagnostic goes to a log file and only frames go out.
+pub(crate) fn acp_main(args: &[String]) -> i32 {
+    // The two halves share one command because they share one protocol: the
+    // IDE-facing agent is `bsh acp`, and `bsh acp connect` is the same client
+    // code BSH will use to drive an external Agent, pointed at one for real.
+    if args.first().is_some_and(|arg| arg == "connect") {
+        return crate::acp::client::connect_main(&args[1..]);
+    }
+    let options = match AcpOptions::parse(args) {
+        Ok(Some(options)) => options,
+        Ok(None) => {
+            println!("{ACP_USAGE}");
+            return 0;
+        }
+        Err(message) => {
+            crate::runtime::report(message);
+            eprintln!("{ACP_USAGE}");
+            return 2;
+        }
+    };
+    // FILE ONLY, like the terminal's log: a console copy of a debug line would
+    // land in the middle of a JSON-RPC frame and break the connection.
+    let log_dir = crate::settings::dir().join("log");
+    let _ = std::fs::create_dir_all(&log_dir);
+    logging::init_tracing_file_only(&log_dir, "bsh-acp");
+    reclaim_leftover_engines();
+    let config = match build_config(HostOptions {
+        data_dir: options.data_dir,
+        workspace: options.workspace,
+        socket: None,
+        echo: options.echo,
+    }) {
+        Ok(config) => config,
+        Err(message) => {
+            crate::runtime::report(message);
+            return 2;
+        }
+    };
+    // The agent is a client of the Host, so the IDE starts one command: this
+    // attaches to whatever Host already serves the data directory - the one the
+    // window or `bsh host` started - and starts one only when there is none.
+    let authority = match crate::runtime::embed::Authority::open(config.clone()) {
+        Ok(authority) => authority,
+        Err(error) => {
+            crate::runtime::report(error);
+            return 1;
+        }
+    };
+    let outcome = crate::acp::serve(
+        config.data_dir(),
+        config.workspace_root.clone(),
+        std::io::stdin(),
+        std::io::stdout(),
+    );
+    if let crate::runtime::embed::Authority::Started(host) = authority {
+        host.stop();
+    }
+    stop_launched_engines();
+    match outcome {
+        Ok(()) => 0,
+        Err(message) => {
+            crate::runtime::report(message);
             1
         }
     }

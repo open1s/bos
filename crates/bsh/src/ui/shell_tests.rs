@@ -4834,6 +4834,85 @@ fn a_running_subagent_queues_the_prompt(cx: &mut TestAppContext) {
     );
 }
 
+/// A child another process owns is not a local one: the composer refuses it
+/// with its own notice and keeps the draft, instead of rebuilding a local
+/// child over a transcript BSH only mirrors (RFC ACP-12/ACP-16).
+#[gpui::test]
+fn an_external_subagent_refuses_the_local_composer(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        // A send asks the session's model question first, so give this chat one:
+        // the refusal under test is the backend gate behind it.
+        let state = state_with_image_model("subagent-external");
+        let parent = state.active_id.clone().expect("a session");
+        // A run an external Agent owns, as a restored save would carry it.
+        state.subagents.restore(crate::subagent::SubagentRun {
+            id: "sub-external".to_string(),
+            session: parent.clone(),
+            parent,
+            depth: 1,
+            backend: crate::subagent::SubagentBinding {
+                kind: crate::subagent::SubagentBackendKind::Acp,
+                connection: Some("acp-1".to_string()),
+                remote_session: Some("remote-7".to_string()),
+            },
+            title: "Remote".to_string(),
+            prompt: "look".to_string(),
+            status: crate::subagent::SubagentStatus::Done,
+            started_at: 1,
+            finished_at: Some(2),
+            estimated_tokens: 0,
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            result: Some("remote answer".to_string()),
+            error: None,
+            revision: 0,
+            transcript: Vec::new(),
+            pending: Vec::new(),
+        });
+        let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+        Harness { shell }
+    });
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+    // The shell's assembly restores the PARENT session, so the external child is
+    // selected after the window exists, the way a click selects it.
+    cx.update(|_, cx| shell.update(cx, |this, _| this.state.show_subagent("sub-external")));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.update(|window, cx| {
+        shell.update(cx, |this, cx| {
+            this.set_composer_text("keep going", window, cx);
+            this.send(window, cx);
+        });
+    });
+    let (notice, draft, transcript, pending, status) = cx.update(|_, cx| {
+        let shell = shell.read(cx);
+        let run = shell
+            .state
+            .subagents
+            .run("sub-external")
+            .expect("the external run");
+        (
+            shell.state.notice.clone().unwrap_or_default(),
+            shell.composer_value.clone(),
+            run.transcript.len(),
+            run.pending.len(),
+            run.status,
+        )
+    });
+    assert_eq!(
+        notice,
+        crate::i18n::tr(crate::i18n::Lang::En, "subagents.external"),
+        "the refusal names the external backend instead of calling the child busy"
+    );
+    assert_eq!(draft, "keep going", "the draft is not consumed");
+    assert_eq!(
+        transcript, 0,
+        "no local turn was written over the remote rows"
+    );
+    assert_eq!(pending, 0, "nothing is queued that BSH cannot deliver");
+    assert_eq!(status, crate::subagent::SubagentStatus::Done);
+}
+
 /// The queue a child accepted mid-turn is drained once the turn settles: the
 /// next prompt reopens the run and streams into the SAME child.
 #[gpui::test]

@@ -119,13 +119,42 @@ clock and the one-second persistence sweep read headers only, so a frame or a
 tick never copies a child's history to draw a count. The open preview caches the
 revision it was built at and rebuilds only when the revision moves.
 
+## Delegation backends
+
+A run is bound to a backend (`SubagentBackend` in `subagent.rs`). The built-in
+backend - a local child BSH Agent that inherits the parent's model, policy and
+tools - is the default and the only one that runs today. The seam is what lets
+an external backend own a child without the registry learning a second life
+cycle; the ACP Client (`crates/bsh/src/acp`, RFC ACP-12) is the first such
+backend.
+
+The registry owns the run row, the slot, the transcript and the status, and asks
+a backend only where the answers differ:
+
+- the kind - the persisted spelling the run records (`builtin`, `acp`);
+- `hosted_locally()` - whether BSH hosts the turn in this process. A local child
+  is stopped by aborting its task, reopened for a follow-up and rebuilt from its
+  own rows; an external child is none of those, so a stop would be a request
+  over its connection (RFC ACP-15) and a follow-up must travel the same way
+  (RFC ACP-16).
+
+Everything that used to assume a local child asks `hosted_locally()` first: the
+registry refuses to queue or reopen a follow-up on an external run, `interrupt`
+reports "not stopped here" instead of claiming a stop it did not make, and
+`send_message`/`interrupt_agent` say so instead of rebuilding a local child over
+a transcript BSH only mirrors, and the composer refuses the prompt with its own
+notice rather than the generic "still running" one. Until the ACP Client lands,
+nothing creates an external run; a save that names one still restores and still
+behaves as above.
+
 ## Persistence
 
 A child is saved exactly like a parent conversation: a Session JSON document and
 the same Parquet transcript log under the workspace's session directory. The
 document carries a SubagentMeta block (root, direct parent, depth, status,
-prompt, token counts, timestamps, result or error); the log carries the full
-transcript and the tool rows the trajectory reads.
+prompt, token counts, timestamps, result or error, and the backend binding -
+kind plus, for an external child, the connection and remote session id); the log
+carries the full transcript and the tool rows the trajectory reads.
 
 Child Sessions are hidden from the left pane; the subagent selector is their
 only entry point. On startup the store is read normally, each child Session is

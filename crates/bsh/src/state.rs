@@ -673,6 +673,10 @@ fn restore_subagents(
             session: meta.root_id,
             parent: meta.parent_id,
             depth: meta.depth,
+            // The backend a saved child was delegated to travels with it: a
+            // run an external Agent owns stays external after a restart, so
+            // nothing here rebuilds a local child over a remote transcript.
+            backend: meta.backend,
             title,
             prompt: meta.prompt,
             status,
