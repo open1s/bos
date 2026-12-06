@@ -1,5 +1,96 @@
 # Changelog
 
+## v4.1.28 (2026-12-06)
+
+This release puts BSH behind the Agent Client Protocol, in both directions. An
+editor that hosts ACP agents - Zed today, and any other client that starts an
+agent as a child process over stdio - can now drive the BSH Host, and BSH can
+launch and drive one external ACP agent. The adapter is not a second runtime:
+every method it answers is a command to the Host the window and `bsh tui`
+already use, and every update it sends is a fact that Host journalled, so an
+editor turn and a desktop turn are one session with one history, one goal state
+and one approval record. What the editor sends with the turn arrives with it -
+`@`-files, selections and terminal references travel as embedded context, and a
+picture becomes the Host's own attachment - and the Host's automatic context
+(vendor-neutral runtime snapshot, `AGENTS.md`, the plan, memory recall and the
+time context) rides every ACP turn, because an ACP turn *is* a Host turn.
+
+- **`bsh acp` serves the Host as an ACP v1 agent.** `initialize` advertises only
+  what is dispatched, because a capability is its presence in that answer.
+  `session/new` opens a Host session whose ACP id *is* the Host's id, and
+  `session/load`, `session/resume`, `session/list`, `session/delete` and
+  `session/close` operate on the Host's own session set - `load` replays the
+  transcript as updates, `resume` adopts it without replay, `delete` removes it
+  for good and `close` only releases it from that connection. A version other
+  than 1 is refused with the reason rather than assumed.
+- **A conversation is named by its first prompt, not by its folder.**
+  `session/new` opens the chat under the untitled label every BSH client uses,
+  and the first `session/prompt` renames it through the Host *before* the turn
+  starts, so the title reaches the editor as `session_info_update` and the row a
+  terminal's `session/list` returns carries the same name. Naming threads after
+  their working directory gave every editor's first thread the same word. A
+  thread opened by attaching a file takes that file's name.
+- **Streaming, tools, plans and modes are the Host's own events.** `session/update`
+  carries message and thought chunks, tool calls, plan entries,
+  `current_mode_update`, `config_option_update` and `session_info_update`. The
+  ACP mode *is* the Host's permission mode, and a mode changed in the window or
+  the terminal arrives in the editor as an update instead of being echoed back at
+  the change that caused it.
+- **The model selector works over ACP.** `session/set_config_option` lists the
+  models the Host resolves and sets the session's choice; a model changed
+  elsewhere arrives as `config_option_update`. The option is absent - not empty -
+  when the Host resolves no model, so an editor never offers a list that cannot
+  be honoured.
+- **Approvals cross the wire as one request, answered once.** A Host approval
+  becomes `session/request_permission` carrying the action, its scope, its
+  capability and its risk class, offering `allow` once or `reject` - two
+  options, because the Host's approval is digest-bound to that exact action. A
+  stale or unknown answer is a refusal, and a decision read from the window or a
+  terminal is visible to ACP and the reverse.
+- **One outstanding prompt per session, and a turn that ends.** A second
+  `session/prompt` while one is in flight is refused as a conflict instead of
+  queued, so two answers can never interleave over one conversation.
+  `session/cancel` and the protocol-wide `$/cancel_request` both end the turn
+  with `cancelled`, and a turn that stops answering is bounded so the connection
+  cannot be wedged forever.
+- **Refusals are typed.** Every rejection carries a machine-readable `data.code`
+  - `not_initialized`, `conflict`, `not_found`, `unsupported`,
+  `unsupported_cwd`, `unsupported_mcp_servers`, `unsupported_authentication`,
+  `unsupported_additional_directories`, `unsupported_system_prompt`,
+  `unsupported_content_block`, `unsupported_image_type`,
+  `unsupported_resource_blob`, `invalid_prompt_block`, `message_too_large` - so a
+  client reacts to a condition instead of parsing prose.
+- **`bsh acp connect` is the other role: BSH driving an external agent.**
+  Nothing starts without a digest a user approved, and the approved text is the
+  whole command - program, arguments, working directory and the *names* of the
+  environment variables that reach the child, never a value. The executable must
+  be an absolute path to an executable file (a bare name is refused, because
+  PATH is a search order and not an identity), every `--arg` is one argv element
+  so no shell ever sees it, and the child gets the documented platform baseline
+  plus the named variables rather than an inherited copy of the vault. Frames
+  from the agent are capped and its stderr is drained one bounded line at a time;
+  a turn is followed to its own answer, and a turn that runs out of time is
+  cancelled and reported as a timeout instead of left running.
+- **A delegation run records which backend owns it.** `subagent.rs` gains a
+  `SubagentBackend` seam with a persisted kind (`builtin`, `acp`) and
+  `hosted_locally()`; the built-in local child agent stays the default and the
+  only backend that runs today. Everything that used to assume a local child -
+  stop, follow-up, reopen, the composer's "still running" notice - asks the
+  backend first, so a run BSH only mirrors is never rebuilt or claimed stopped
+  over a transcript someone else owns.
+- **Protocol plumbing that others can reuse.** A version-independent JSON-RPC
+  framing layer, an ACP v1 schema module, a bounded stdio transport and an
+  update projector live in `crates/bsh/src/acp`, and `--echo` swaps in the
+  deterministic executor so a protocol client or a smoke test can exercise the
+  adapter without a model.
+
+Not yet: the rest of the ACP *Client* role - an external agent's updates are not
+yet projected into BSH's subagent presentation, its permission requests do not
+yet reach a BSH approval, and its transcript does not yet persist as a BSH
+delegation; and ACP v2 waits until it leaves draft. See
+[docs/acp.md](docs/acp.md) and the
+[RFC](docs/rfc/acp-shared-runtime.md).
+
 ## v4.1.27 (2026-12-05)
 
 This release is the one where the terminal becomes a first-class way to run

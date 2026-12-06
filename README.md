@@ -39,9 +39,12 @@
 
 ---
 
-> **Release 4.1.22** — tool and skill discovery in the prompt, a workspace ignore
-> file every file tool honours, and rendered file previews. See the
-> [changelog](CHANGELOG.md) for the full set.
+> **Release 4.1.28** — BSH speaks the Agent Client Protocol. `bsh acp` serves the
+> same Host to an editor that hosts ACP agents (Zed, and any other client), so an
+> editor turn and a desktop turn are one session with one history and one
+> approval record; `bsh acp connect` is the same protocol in the other direction,
+> BSH driving an external agent. See the [changelog](CHANGELOG.md) for the full
+> set.
 
 ## What is BOS?
 
@@ -137,6 +140,11 @@ A coordinating workspace can delegate bounded research or engineering tasks to s
 ### Multi-Interface Runtime (GUI / TUI / Web / Mobile)
 
 BSH is evolving toward one standalone Runtime Host with independent desktop, terminal, browser and native mobile clients. See the [Multi-Interface Architecture](docs/bsh-multi-interface-architecture.md), [Runtime RFC](docs/rfc/multi-interface-runtime.md) and [architecture diagram](docs/assets/diagrams/bsh-multi-interface.svg). This is a target architecture; implementation is staged and the documents distinguish current evidence from future requirements.
+
+Editors are one of those clients already: `bsh acp` serves an ACP-speaking
+editor as its agent, and `bsh acp connect` runs BSH as the client of an external
+ACP agent. Both are turns on the Host the window and `bsh tui` use, not a second
+runtime. See [BSH as an ACP agent](docs/acp.md).
 
 ## Architecture
 
@@ -302,6 +310,39 @@ On macOS, a development app can also be packaged with
 `./crates/bsh/make-dev-app.sh`. See the
 [Rust workflow](.github/workflows/rust.yml) for Linux build dependencies.
 
+### Use BSH from your editor (ACP)
+
+`bsh acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com)
+over stdin/stdout, so an editor that hosts ACP agents can drive BSH. The agent
+needs no port, no token and no discovery file; the editor starts it as a child
+process. In Zed, `settings.json`:
+
+```json
+{
+  "agent_servers": {
+    "bsh": {
+      "command": "bsh",
+      "args": ["acp", "--workspace", "/absolute/path/to/project"]
+    }
+  }
+}
+```
+
+A chat opened from the editor is the same session the window and `bsh tui`
+list: it is named by its first prompt, its approvals arrive as permission
+requests, its model is selectable through the session's model option, and the
+Host's automatic context (runtime snapshot, `AGENTS.md`, plan, memory recall)
+rides every editor turn. Deleting it in the editor sends `session/delete` and
+removes it here too.
+
+The other direction is `bsh acp connect --program <path>`: BSH launches one
+external ACP agent, with the exact command approved by digest before anything
+starts, and drives one turn through it.
+
+Supported methods, refusals, and what is deliberately not offered:
+[BSH as an ACP agent](docs/acp.md). Design and scope:
+[ACP on the shared runtime](docs/rfc/acp-shared-runtime.md).
+
 ### Install BSH
 
 Prebuilt installers are published on the
@@ -356,6 +397,9 @@ BSH provides a native GPUI environment for developing, using and operating agent
 - **Extensions** — add tools, commands, panels, prompts, contexts, skills, themes, language services, agent roles, workflows, storage and hooks.
 - **Review and audit** — file changesets with structural diffs, findings and
   decisions, plus an audit timeline over the same tool calls.
+- **Editor protocol** — `bsh acp` serves the same Host to any ACP client, with
+  one history and one approval record per chat; `bsh acp connect` drives an
+  external agent.
 - **Run trajectory** — a run navigator, step timeline, progress and a
   per-step inspector for every turn.
 
@@ -435,7 +479,9 @@ sensitive credentials in its encrypted vault.
 | [Rust user guide](docs/rust-user-guide.md) | Embed and use BOS from Rust |
 | [Python user guide](docs/python-user-guide.md) | Use BOS from Python |
 | [JavaScript user guide](docs/javascript-user-guide.md) | Use BOS from Node.js and JavaScript |
-| [BSH extension platform](docs/bsh-extension.md) | Manifest, providers, lifecycle, capabilities, CLI and security |\n| [Ferris Cordis-inspired evolution RFC](docs/ferris-cordis-evolution-rfc.md) | Target composition, activation generations, services, events, effects, provider lifecycle and migration plan |
+| [BSH extension platform](docs/bsh-extension.md) | Manifest, providers, lifecycle, capabilities, CLI and security |
+| [ACP integration](docs/acp.md) · [RFC](docs/rfc/acp-shared-runtime.md) | Run BSH as an agent inside an editor, and as a client of an external agent |
+| [Ferris Cordis-inspired evolution RFC](docs/ferris-cordis-evolution-rfc.md) | Target composition, activation generations, services, events, effects, provider lifecycle and migration plan |
 | [BSH Built-in Tools 2.0](docs/bsh-built-in-tools-2.0.md) | LLM-oriented tool contracts, batch file operations, output budgets and benchmark plan |
 | [Contributor onboarding](ONBOARDING.md) | Set up a development environment |
 | [Settings](docs/bsh-settings-spec.md) · [Terminal policy](docs/bsh-terminal-policy.md) · [Hooks](docs/bsh-hook-system.md) | Subsystem specifications |

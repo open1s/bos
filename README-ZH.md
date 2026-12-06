@@ -39,7 +39,7 @@
 
 ---
 
-> **4.1.22 版本** —— 提示词中的工具与技能发现、所有文件工具统一遵循的工作区忽略文件，以及文件预览。完整内容见[更新日志](CHANGELOG.md)。
+> **4.1.28 版本** —— BSH 支持 Agent Client Protocol。`bsh acp` 把同一个 Host 提供给宿主 ACP Agent 的编辑器（Zed 以及任何其他 ACP 客户端），所以编辑器里的一轮对话和桌面端的一轮对话是同一个 Session，共享同一份历史与同一条审批记录；`bsh acp connect` 是反方向：BSH 作为客户端驱动外部 Agent。完整内容见[更新日志](CHANGELOG.md)。
 
 ## BOS 是什么？
 
@@ -297,6 +297,27 @@ BSH 需要 Rust 1.97+ 和 Zig 0.16（用于构建 Ghostty 终端集成）。
 macOS 也可以使用 `./crates/bsh/make-dev-app.sh` 打包开发版本。
 Linux 构建依赖见 [Rust workflow](.github/workflows/rust.yml)。
 
+### 在编辑器中运行 BSH（ACP）
+
+`bsh acp` 通过 stdin/stdout 讲 [Agent Client Protocol](https://agentclientprotocol.com)，因此任何宿主 ACP Agent 的编辑器都能驱动 BSH。它不需要端口、不需要 Token、也不需要发现文件——由编辑器把它作为子进程启动。Zed 的 `settings.json`：
+
+```json
+{
+  "agent_servers": {
+    "bsh": {
+      "command": "bsh",
+      "args": ["acp", "--workspace", "/absolute/path/to/project"]
+    }
+  }
+}
+```
+
+在编辑器里打开的对话，就是窗口和 `bsh tui` 列出的同一个 Session：它由第一条提示词命名，审批以权限请求的形式到达编辑器，模型通过会话的模型选项选择，Host 自动上下文（运行时快照、`AGENTS.md`、计划、记忆召回）在每一轮编辑器对话中同样注入。在编辑器里删除该对话会发送 `session/delete`，这里也随之删除。
+
+反方向是 `bsh acp connect --program <path>`：BSH 启动一个外部 ACP Agent——启动前要求整条命令按摘要（digest）批准——并通过它驱动一轮对话。
+
+支持的方法、拒绝码以及有意不提供的部分见 [BSH 作为 ACP Agent](docs/acp.md)；设计与范围见 [ACP on the shared runtime](docs/rfc/acp-shared-runtime.md)。
+
 ### 安装 BSH
 
 预编译安装包发布在 [Releases](https://github.com/open1s/bos/releases)。
@@ -346,6 +367,7 @@ BSH 提供基于 GPUI 的原生环境，用于开发、使用和运营 Agent。�
 - **双语界面** —— 中文与英文。
 - **扩展能力** —— 增加工具、命令、面板、提示词、上下文、技能、主题、语言服务、Agent 角色、工作流、存储和 Hooks。
 - **审查与审计** —— 文件变更集、结构化 Diff、发现项与决策，并与工具调用审计时间线互通。
+- **编辑器协议** —— `bsh acp` 把同一个 Host 提供给任意 ACP 客户端，每个对话共享一份历史与一条审批记录；`bsh acp connect` 驱动外部 Agent。
 - **运行轨迹** —— 每轮运行的导航、步骤时间线与进度，以及每个步骤的详情检查器。
 
 ### BSH 界面预览
@@ -425,6 +447,7 @@ model = "nvidia/your-model"
 | [Python 使用指南](docs/python-user-guide.md) | 在 Python 中使用 BOS |
 | [JavaScript 使用指南](docs/javascript-user-guide.md) | 在 Node.js / JavaScript 中使用 BOS |
 | [BSH 扩展平台](docs/bsh-extension.md) | Manifest、Provider、生命周期、Capability、CLI 与安全 |
+| [ACP 集成](docs/acp.md) · [RFC](docs/rfc/acp-shared-runtime.md) | 在编辑器内把 BSH 作为 Agent 运行，以及把 BSH 作为外部 Agent 的客户端 |
 | [BSH 内置工具 2.0](docs/bsh-built-in-tools-2.0.md) | 面向 LLM 的工具契约、批量文件操作、输出预算与基准测试计划 |
 | [贡献者上手指南](ONBOARDING.md) | 配置开发环境 |
 | [设置](docs/bsh-settings-spec.md) · [终端策略](docs/bsh-terminal-policy.md) · [Hooks](docs/bsh-hook-system.md) | 子系统规范 |
