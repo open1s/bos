@@ -90,8 +90,17 @@ and the terminal use.
 stdout carries protocol frames and nothing else, one per line; the log is
 written to <bsh data dir>/log.
 
+A Host serves one folder, so this agent keeps its durable state in a data
+directory of its own per workspace: two editors on two projects run side by
+side, each behind a Host that serves its folder, and two editors on one project
+still share one Host and one history. `bsh host` and `bsh tui` keep using
+<bsh data dir>/runtime, so name that directory here to join the Host they run
+instead of starting one for the folder.
+
 options:
-  --data-dir <dir>   durable state directory (default <bsh data dir>/runtime)
+  --data-dir <dir>   durable state directory (default <bsh data dir>/runtime/
+                     workspaces/<folder>-<digest>; naming one here means the
+                     folder no longer chooses it)
   --workspace <dir>  directory the agent works in; a session whose cwd is
                      outside it is refused (default the directory this agent
                      was started in)
@@ -107,6 +116,12 @@ for its own options.
 /// Parsed `bsh host` arguments.
 struct HostOptions {
     data_dir: PathBuf,
+    /// Directory `host.toml` is read from when it is not `data_dir`.
+    ///
+    /// A launch that serves one workspace keeps its durable state in that
+    /// workspace's own directory, while the configuration the reader edits stays
+    /// in the shared data root they put it in.
+    config_dir: Option<PathBuf>,
     workspace: Option<PathBuf>,
     socket: Option<PathBuf>,
     echo: bool,
@@ -116,6 +131,7 @@ impl HostOptions {
     fn parse(args: &[String]) -> Result<Option<Self>, String> {
         let mut options = Self {
             data_dir: default_data_dir(),
+            config_dir: None,
             workspace: None,
             socket: None,
             echo: false,
@@ -211,7 +227,14 @@ pub(crate) fn host_main(args: &[String]) -> i32 {
 }
 
 fn build_config(options: HostOptions) -> Result<RuntimeConfig, String> {
-    let mut config = RuntimeConfig::with_data_dir(options.data_dir).load()?;
+    let config_dir = options
+        .config_dir
+        .clone()
+        .unwrap_or_else(|| options.data_dir.clone());
+    let mut config = RuntimeConfig::with_data_dir(config_dir).load()?;
+    if config.data_dir != options.data_dir {
+        config.relocate(options.data_dir);
+    }
     let settings = shell_settings(options.workspace.as_deref());
     apply_shell_settings(&mut config, &settings);
     // An explicit flag is the reader's own instruction, so it wins over both
@@ -437,7 +460,11 @@ pub(crate) fn tui_main(args: &[String]) -> i32 {
 
 /// Parsed `bsh acp` arguments.
 struct AcpOptions {
-    data_dir: PathBuf,
+    /// The data directory the reader named, if they named one.
+    ///
+    /// `None` is not "some other default": it is the launch that lets the
+    /// workspace choose, which is what gives each folder a Host of its own.
+    data_dir: Option<PathBuf>,
     workspace: Option<PathBuf>,
     echo: bool,
 }
@@ -445,7 +472,7 @@ struct AcpOptions {
 impl AcpOptions {
     fn parse(args: &[String]) -> Result<Option<Self>, String> {
         let mut options = Self {
-            data_dir: default_data_dir(),
+            data_dir: None,
             workspace: None,
             echo: false,
         };
@@ -462,7 +489,7 @@ impl AcpOptions {
                     index += 1;
                     let path = PathBuf::from(value);
                     if flag == "--data-dir" {
-                        options.data_dir = path;
+                        options.data_dir = Some(path);
                     } else {
                         options.workspace = Some(path);
                     }
@@ -510,8 +537,26 @@ pub(crate) fn acp_main(args: &[String]) -> i32 {
     // never start a turn: the agent serves the directory it was started in,
     // exactly as `bsh tui` does, and `--workspace` still names one outright.
     let workspace = launched_workspace(options.workspace, std::env::current_dir().ok());
+    // One Host serves one workspace, so a data directory every folder shares
+    // hands the second editor the first editor's Host - and refuses its
+    // `session/new` for a cwd nothing serves. Keying the directory on the
+    // workspace gives each folder a Host of its own: two editors on two
+    // projects run side by side, and two editors on one project still attach to
+    // one Host and read one history.
+    let base = default_data_dir();
+    let data_dir = match options.data_dir {
+        Some(named) => named,
+        None => match workspace.as_deref() {
+            Some(root) => workspace_data_dir(&base, root),
+            None => base.clone(),
+        },
+    };
+    // `host.toml` is read from the shared data root even when the durable state
+    // moved: it is the reader's configuration, not one folder's.
+    let config_dir = (data_dir != base).then(|| base.clone());
     let config = match build_config(HostOptions {
-        data_dir: options.data_dir,
+        data_dir,
+        config_dir,
         workspace,
         socket: None,
         echo: options.echo,
@@ -522,9 +567,18 @@ pub(crate) fn acp_main(args: &[String]) -> i32 {
             return 2;
         }
     };
+    // The journal, the lock and the endpoint record name the directory this
+    // launch serves, so a second editor on another folder is visible as such
+    // instead of looking like a Host that went missing.
+    log::info!(
+        "acp: serving {} with data directory {}",
+        config.workspace_root.display(),
+        config.data_dir().display()
+    );
     // The agent is a client of the Host, so the IDE starts one command: this
-    // attaches to whatever Host already serves the data directory - the one the
-    // window or `bsh host` started - and starts one only when there is none.
+    // attaches to whatever Host already serves the data directory - another
+    // editor on the same folder, or `bsh host` pointed at it - and starts one
+    // only when there is none.
     let authority = match crate::runtime::embed::Authority::open(config.clone()) {
         Ok(authority) => authority,
         Err(error) => {
@@ -716,14 +770,80 @@ fn apply_shell_settings(config: &mut RuntimeConfig, settings: &Settings) {
     };
 }
 
-/// The durable state directory both subcommands share.
+/// The durable state directory the standalone surfaces share.
 ///
 /// It sits in the shell's own data root - beside `settings.toml`, under the
 /// same `BSH_HOME` override - so the Host's journal, the configuration it runs
 /// and the configuration the window edits are one directory rather than a
 /// second home the reader has to find.
+///
+/// `bsh acp` keeps its state one level down, in [`workspace_data_dir`]: an
+/// editor is started once per folder, and a Host serves one folder.
 fn default_data_dir() -> PathBuf {
     crate::settings::dir().join("runtime")
+}
+
+/// The durable state directory of one workspace.
+///
+/// A Runtime Host serves one workspace, and the lock, the journal and the
+/// endpoint record under a data directory belong to that one Host. A directory
+/// every folder shares is therefore a directory whose Host belongs to whichever
+/// folder started first: the second editor attaches to it, adopts its
+/// workspace, and refuses every `session/new` with `unsupported_cwd` - the cwd
+/// the second editor sends names a folder nothing serves. Keying the directory
+/// on the workspace gives each folder a Host of its own, so two editors on two
+/// projects run side by side, and two editors on one project still share a Host
+/// (and with a `bsh tui` started there, one history).
+///
+/// The name is `<folder>-<digest>`. The digest - the first eight hex digits of
+/// SHA-256 over the canonical path - is what separates two folders that share a
+/// basename, `work/api` and `play/api`; the folder name is there so a reader
+/// can tell the directories apart in a listing. It is deliberately not a hash
+/// of a `std` hasher: this is a durable path, and it must not move when the
+/// toolchain's hasher changes.
+fn workspace_data_dir(base: &Path, root: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    base.join("workspaces").join(format!(
+        "{}-{}",
+        dir_slug(&canonical),
+        path_digest(&canonical)
+    ))
+}
+
+/// A directory-name-safe form of `path`'s last component.
+fn dir_slug(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut slug = String::new();
+    for character in name.chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
+            slug.push(character);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+        if slug.len() >= 32 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches(|character| character == '-' || character == '.');
+    if slug.is_empty() {
+        "workspace".to_string()
+    } else {
+        slug.to_string()
+    }
+}
+
+/// The stable identity of a workspace path, as eight hex digits.
+fn path_digest(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(path.to_string_lossy().as_bytes());
+    digest
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -929,5 +1049,124 @@ mod tests {
         resolve_session_workspace(&mut second, &settings);
         assert_eq!(second.session_workspace.as_deref(), Some(named.as_str()));
         assert_eq!(second.session_workspace_name, "my project");
+    }
+
+    /// Two editors on two projects must both work: each workspace gets its own
+    /// data directory, so the second one starts its own Host instead of
+    /// attaching to the first - and being refused every `session/new` there.
+    #[test]
+    fn each_workspace_gets_a_data_directory_of_its_own() {
+        let base = scratch("acp-base");
+        let work = scratch("acp-work");
+        let play = scratch("acp-play");
+        let work_dir = workspace_data_dir(&base, &work);
+        let play_dir = workspace_data_dir(&base, &play);
+        assert_ne!(work_dir, play_dir, "two workspaces are two Hosts");
+        assert!(
+            work_dir.starts_with(base.join("workspaces")),
+            "one level below the shared data root: {}",
+            work_dir.display()
+        );
+        // The path is durable state, so the same folder must map to the same
+        // directory on the next launch - not to a fresh one every time.
+        assert_eq!(work_dir, workspace_data_dir(&base, &work));
+        // The canonical root decides, so another spelling of the same folder
+        // (on macOS `/tmp` is `/private/tmp`) is the same Host, not a second one.
+        assert_eq!(
+            work_dir,
+            workspace_data_dir(
+                &base,
+                &std::fs::canonicalize(&work).expect("the scratch root")
+            )
+        );
+        let leaf = work_dir
+            .file_name()
+            .expect("a leaf")
+            .to_string_lossy()
+            .to_string();
+        assert!(leaf.contains("acp-work-"), "{leaf}");
+        assert!(
+            leaf.len() > "acp-work-".len(),
+            "the folder name is qualified by a digest: {leaf}"
+        );
+    }
+
+    /// Two folders that share a basename are still two workspaces.
+    #[test]
+    fn folders_with_the_same_name_get_different_data_directories() {
+        let base = scratch("same-name-base");
+        std::fs::create_dir_all(base.join("work").join("api")).expect("a project");
+        std::fs::create_dir_all(base.join("play").join("api")).expect("a project");
+        let work = workspace_data_dir(&base, &base.join("work").join("api"));
+        let play = workspace_data_dir(&base, &base.join("play").join("api"));
+        assert_ne!(work, play);
+        let leaf = |path: &Path| {
+            path.file_name()
+                .expect("a leaf")
+                .to_string_lossy()
+                .to_string()
+        };
+        assert!(leaf(&work).starts_with("api-"), "{}", leaf(&work));
+        assert!(leaf(&play).starts_with("api-"), "{}", leaf(&play));
+    }
+
+    /// The durable state moves into the workspace's directory, while `host.toml`
+    /// is still read from the shared data root the reader put it in.
+    ///
+    /// This is the pair `build_config` runs for a per-workspace agent: read the
+    /// configuration where the reader keeps it, then put the journal, the audit
+    /// log, the lock and the endpoint record where this workspace's Host owns
+    /// them.
+    #[test]
+    fn a_relocated_host_reads_host_toml_from_the_shared_root() {
+        let base = scratch("relocate-base");
+        std::fs::write(base.join("host.toml"), "[runtime]\nreplay_window = 77\n")
+            .expect("the configuration is writable");
+        let workspace = scratch("relocate-workspace");
+        let data_dir = workspace_data_dir(&base, &workspace);
+        let mut config = RuntimeConfig::with_data_dir(base.clone())
+            .load()
+            .expect("the configuration loads");
+        assert_eq!(
+            config.replay_window, 77,
+            "host.toml was read from the shared data root"
+        );
+        config.relocate(data_dir.clone());
+        assert_eq!(config.data_dir, data_dir);
+        assert_eq!(config.socket_path, data_dir.join("host.sock"));
+        assert_eq!(config.endpoint_path(), data_dir.join("runtime.json"));
+        assert_eq!(config.journal_path(), data_dir.join("journal.jsonl"));
+        assert_eq!(config.replay_window, 77, "the settings came along");
+    }
+
+    /// A socket the reader named does not follow the move: it is their
+    /// instruction, not a default.
+    #[test]
+    fn a_named_socket_survives_a_relocation() {
+        let mut config = RuntimeConfig::with_data_dir(scratch("socket-before"));
+        let socket = scratch("socket").join("custom.sock");
+        config.socket_path = socket.clone();
+        config.relocate(scratch("socket-after"));
+        assert_eq!(config.socket_path, socket);
+    }
+
+    /// A launch that names no `--data-dir` lets the workspace choose; one that
+    /// names a directory keeps it.
+    #[test]
+    fn only_a_named_data_directory_outranks_the_workspace() {
+        assert!(
+            AcpOptions::parse(&[])
+                .expect("parses")
+                .expect("options")
+                .data_dir
+                .is_none()
+        );
+        assert_eq!(
+            AcpOptions::parse(&["--data-dir".to_string(), "/tmp/named".to_string()])
+                .expect("parses")
+                .expect("options")
+                .data_dir,
+            Some(PathBuf::from("/tmp/named"))
+        );
     }
 }

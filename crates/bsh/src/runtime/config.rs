@@ -150,6 +150,23 @@ impl RuntimeConfig {
         }
     }
 
+    /// Move the durable state to `dir`, keeping the settings already loaded.
+    ///
+    /// A surface that serves one workspace keeps its state in that workspace's
+    /// own directory while it still reads the `host.toml` of the shared one, so
+    /// this runs after [`RuntimeConfig::load`]: the configuration stays what the
+    /// data root describes, and only the journal, audit log, lock and endpoint
+    /// record move. The socket follows the move only when it was the default
+    /// one, so a socket the reader named still wins.
+    pub fn relocate(&mut self, dir: impl Into<PathBuf>) {
+        let dir = dir.into();
+        let default_socket = self.data_dir.join("host.sock");
+        if self.socket_path == default_socket {
+            self.socket_path = dir.join("host.sock");
+        }
+        self.data_dir = dir;
+    }
+
     /// Load `<data_dir>/host.toml` when present and apply it.
     ///
     /// A missing file is not an error: a fresh Host starts with defaults and

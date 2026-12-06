@@ -2,10 +2,11 @@
 
 `bsh acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com)
 over stdin/stdout, so an editor that hosts ACP agents can drive BSH. The
-adapter is not a second runtime: every method it answers is a command to the
-Runtime Host the window and `bsh tui` already use, and every update it sends is
-a fact that Host journalled. An editor turn and a desktop turn are one session
-with one history and one approval record.
+adapter is not a second runtime: every method it answers is a command to a
+Runtime Host - the one already serving its data directory, or the one this
+process starts for the folder - and every update it sends is a fact that Host
+journalled. An editor turn is an ordinary BSH session with one history and one
+approval record per folder.
 
 `bsh acp connect` is the same protocol in the other direction - BSH launching an
 external Agent - and is documented under [BSH as an ACP client](#bsh-as-an-acp-client).
@@ -22,15 +23,23 @@ Design and scope: [RFC: ACP integration on the shared BSH runtime](./rfc/acp-sha
   of quietly running turns outside the boundary the Host enforces. `--workspace`
   pins the folder outright, for a client that starts the agent elsewhere and
   still wants a fixed project.
-- The Host is the authority on the folder, not this process. One Host serves one
-  workspace, chosen when it opened, so attaching to a Host another BSH surface
-  started means serving *its* folder; if that is not the folder the editor
-  opened, `session/new` is refused and the log names both folders. Point the
-  editor's `--data-dir` at its own state directory when it must serve a project
-  while another BSH surface serves a different one.
-- `--data-dir` is the Host's state directory, the same one the window and
-  `bsh tui` use. The agent attaches to the Host that already serves it and
-  starts one only when none is running; it never stops a Host it did not start.
+- One Host serves one workspace, and the lock, journal and endpoint record under
+  a data directory belong to that one Host. A data directory every folder shared
+  would therefore belong to whichever editor started first, and the second
+  editor's `session/new` would be refused with `unsupported_cwd` for its own
+  folder. So the agent keeps its state per workspace, in
+  `<bsh data dir>/runtime/workspaces/<folder>-<digest>` (the digest is a hash of
+  the canonical folder path, which keeps `work/api` and `play/api` apart). Two
+  editors on two projects run side by side, each behind a Host that serves its
+  folder; two editors on one project attach to one Host and read one history.
+- The Host is the authority on the folder, not this process, and attaching to a
+  Host another BSH surface started means serving *its* folder. That is what a
+  shared `--data-dir` buys: naming the directory `bsh host` or `bsh tui` runs
+  there joins their Host instead of starting one for the folder - and then a
+  `session/new` for a different folder is refused, with both folders in the log.
+- `--data-dir` names the state directory outright, for a client that needs its
+  own. The agent attaches to the Host that already serves it and starts one only
+  when none is running; it never stops a Host it did not start.
 - `--echo` swaps the real executor for the deterministic echo executor, which
   is what a smoke test or a protocol client wants.
 
