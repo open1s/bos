@@ -153,6 +153,21 @@ pub(crate) mod permission_option {
     pub(crate) const REJECT: &str = "reject";
 }
 
+/// The `_meta` member that makes one tool call a question the reader answers.
+///
+/// ACP has no question kind, and a client that reads only the standard members
+/// sees an ordinary `other`-kind tool call. The protocol reserves `_meta` for
+/// exactly this kind of extension, so the marker rides there: a client that
+/// reads the key draws the options as buttons, and one that does not reads the
+/// same call it read before.
+pub(crate) mod ask_user {
+    /// Key under a `tool_call` update's `_meta`.
+    pub(crate) const META_KEY: &str = "bsh.askUser";
+    /// The value of the marker's `answers` member: the reader's reply arrives
+    /// as the next `session/prompt`, not as this call's result.
+    pub(crate) const ANSWERS_NEXT_PROMPT: &str = "next_prompt";
+}
+
 /// Configuration options this adapter publishes.
 pub(crate) mod config_option {
     /// The model selector: one row per provider-and-model the Host offers.
@@ -890,6 +905,10 @@ pub(crate) struct PlanEntry {
 }
 
 /// One update to the client's view of a session.
+// A projected call carries four strings, two optionals and the payload it was
+// called with; boxing it to even out the variants would cost an allocation per
+// tool call of a turn and buy a smaller enum no one keeps.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "sessionUpdate", rename_all = "snake_case")]
 pub(crate) enum SessionUpdate {
@@ -928,6 +947,15 @@ pub(crate) enum SessionUpdate {
         /// The model's arguments.
         #[serde(rename = "rawInput", skip_serializing_if = "Option::is_none")]
         raw_input: Option<Value>,
+        /// Adapter-to-client metadata, under the protocol's reserved `_meta`
+        /// key.
+        ///
+        /// Only a marker BSH defines rides here - today the one that makes an
+        /// `ask_user` call a question (`ask_user`) - so a client that does not
+        /// read it sees exactly the call it saw before, and a client that does
+        /// reads the same standard members plus one extension.
+        #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+        meta: Option<Value>,
     },
     /// A known call advanced.
     ToolCallUpdate {
@@ -1204,12 +1232,17 @@ mod tests {
                 path: Some("src/main.rs".to_string()),
             }],
             raw_input: Some(serde_json::json!({"path": "src/main.rs"})),
+            meta: None,
         };
         let value = serde_json::to_value(&call).expect("serialize");
         assert_eq!(value["sessionUpdate"], "tool_call");
         assert_eq!(value["toolCallId"], "e-1");
         assert_eq!(value["rawInput"]["path"], "src/main.rs");
         assert_eq!(value["locations"][0]["path"], "src/main.rs");
+        // A call with nothing to say to a client that reads `_meta` sends no
+        // `_meta` member at all, so the standard members stay exactly as the
+        // schema draws them.
+        assert!(value.get("_meta").is_none(), "{value}");
 
         let plan = SessionUpdate::Plan {
             entries: vec![PlanEntry {
@@ -1221,6 +1254,42 @@ mod tests {
         let value = serde_json::to_value(&plan).expect("serialize");
         assert_eq!(value["sessionUpdate"], "plan");
         assert_eq!(value["entries"][0]["priority"], "high");
+    }
+
+    #[test]
+    fn a_question_serializes_under_the_reserved_meta_key() {
+        // The marker is BSH's own extension on a standard update: one `_meta`
+        // member, and the standard members unchanged around it.
+        let call = SessionUpdate::ToolCall {
+            tool_call_id: "e-2".to_string(),
+            title: "Ask: Ship it?".to_string(),
+            kind: "other".to_string(),
+            status: tool_status::IN_PROGRESS.to_string(),
+            content: None,
+            locations: Vec::new(),
+            raw_input: Some(serde_json::json!({
+                "questions": [{"question": "Ship it?", "options": ["Ship", "Hold"]}]
+            })),
+            meta: Some(serde_json::json!({
+                "bsh.askUser": {
+                    "questions": [{
+                        "question": "Ship it?",
+                        "options": ["Ship", "Hold"],
+                        "multiSelect": false
+                    }],
+                    "answers": ask_user::ANSWERS_NEXT_PROMPT,
+                }
+            })),
+        };
+        let value = serde_json::to_value(&call).expect("serialize");
+        assert_eq!(ask_user::META_KEY, "bsh.askUser");
+        assert_eq!(value["sessionUpdate"], "tool_call");
+        assert_eq!(value["kind"], "other");
+        assert_eq!(value["_meta"]["bsh.askUser"]["answers"], "next_prompt");
+        assert_eq!(
+            value["_meta"]["bsh.askUser"]["questions"][0]["options"][1],
+            "Hold"
+        );
     }
 
     #[test]

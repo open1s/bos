@@ -79,7 +79,7 @@ presence in `initialize`'s answer.
 | `session/prompt` | yes; one outstanding prompt per session, a second is refused as a conflict, never queued |
 | `session/cancel`, `$/cancel_request` | yes; the session form and the request-id form both end the turn with `cancelled` |
 | prompt content | text, `resource_link`, `resource` (embedded, `embeddedContext: true`) and `image`; a link becomes a markdown reference in the turn's words, embedded text becomes the turn's words inside a fence, a picture becomes one of the Host's own attachments |
-| `session/update` | message chunks, thought chunks, tool calls, plan entries, `current_mode_update`, `config_option_update`, `session_info_update` |
+| `session/update` | message chunks, thought chunks, tool calls, plan entries, `current_mode_update`, `config_option_update`, `session_info_update`; an `ask_user` call carries its questions under `_meta` (see [Questions](#questions)) |
 | `session/request_permission` | yes; a Host approval becomes one permission request the editor answers |
 
 A new thread is named by its first prompt, not by the folder the editor runs in:
@@ -126,6 +126,53 @@ system prompt, and the methods the schema gates behind `unstable_*`
 (`session/fork`, `session/status`, `providers/*`, proxy chains). Each is
 refused by name or left unadvertised rather than silently accepted, so an
 editor never believes something took effect that did not.
+
+## Questions
+
+BSH's `ask_user` tool is how a turn asks its reader to pick between options, and
+it is not a request: the call returns `{"status":"presented"}` the moment the
+questions are shown, and the answer arrives as the reader's next message. Over
+ACP that message is the next `session/prompt`, so the adapter has nothing to
+block on and sends no client-bound request for it.
+
+What it does do is mark the call, under the `_meta` member the protocol reserves
+for extensions, so a client that reads the mark can draw the options as buttons
+instead of one more anonymous row:
+
+```json
+{
+  "sessionUpdate": "tool_call",
+  "toolCallId": "<execution>:<step>",
+  "title": "Ask: Which shape should the parser take?",
+  "kind": "other",
+  "status": "in_progress",
+  "rawInput": { "questions": [ { "question": "…", "options": ["…", "…"] } ] },
+  "_meta": {
+    "bsh.askUser": {
+      "questions": [
+        { "question": "Which shape should the parser take?",
+          "options": ["Hand-written", "Generated"],
+          "multiSelect": false }
+      ],
+      "answers": "next_prompt"
+    }
+  }
+}
+```
+
+- `title` is the first question on one line, so even a client that ignores
+  `_meta` shows the question rather than `ask_user call`.
+- `questions` is the same parse the window and the terminal draw
+  (`model::QuestionBlock::from_tool_args`), so the three surfaces cannot
+  disagree about which items count as a question.
+- `answers: "next_prompt"` is the whole answer contract: what the reader picks
+  is sent as the next `session/prompt` for that session, and the turn that asked
+  has already ended (`end_turn`) while it waits.
+- Everything else is unchanged. The call keeps kind `other` and settles with a
+  `completed` `tool_call_update`, no `_meta` is sent on any other call, and a
+  client that does not read `_meta` sees exactly what it saw before. Nothing in
+  the Host, the window or the terminal changes: those surfaces answer from the
+  card they already draw.
 
 ## Approvals
 

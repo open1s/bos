@@ -21,7 +21,8 @@ use crate::runtime::contract::{
     SessionConfigChange, ShutdownMode, SkillView,
 };
 use crate::runtime::executor::{
-    EchoExecutor, TurnContext, TurnError, TurnExecutor, TurnOutput, apply_config_change,
+    EchoExecutor, TurnContext, TurnError, TurnExecutor, TurnOutput, TurnProgress,
+    apply_config_change,
 };
 use crate::runtime::test_support::ServedHost;
 
@@ -781,6 +782,108 @@ fn an_approval_reaches_the_editor_and_its_answer_decides_the_action() {
             "a {option} decision reaches the executor: {streamed:?}"
         );
     }
+
+    agent.close();
+    fixture.stop();
+}
+
+/// An executor that asks the reader one question, the way the real agent does:
+/// the call returns the moment its questions are presented, and the answer is
+/// the next prompt.
+struct QuestionExecutor;
+
+#[async_trait::async_trait]
+impl TurnExecutor for QuestionExecutor {
+    async fn execute(&self, context: TurnContext) -> Result<TurnOutput, TurnError> {
+        let args = json!({
+            "questions": [{
+                "question": "Which shape should the parser take?",
+                "options": ["Hand-written", "Generated"],
+            }]
+        })
+        .to_string();
+        context.progress.emit(TurnProgress::ToolCallStarted {
+            step: 1,
+            tool: "ask_user".to_string(),
+            summary: String::new(),
+            args,
+        });
+        context.progress.emit(TurnProgress::ToolCallFinished {
+            step: 1,
+            tool: "ask_user".to_string(),
+            ok: true,
+            output: "{\"status\":\"presented\"}".to_string(),
+            duration_ms: 0,
+        });
+        Ok(TurnOutput {
+            text: "Which shape should the parser take?".to_string(),
+            ..TurnOutput::default()
+        })
+    }
+}
+
+/// A question reaches the editor as a marked call, not as an anonymous one.
+///
+/// `ask_user` has no ACP counterpart: its result is `{"status":"presented"}`
+/// and the reader's reply is their next message, which over ACP is the next
+/// `session/prompt`. So the adapter marks the call under the protocol's `_meta`
+/// with the questions, their options and how the answer arrives - and leaves
+/// every standard member of the call exactly as it was, so a client that does
+/// not read `_meta` is unaffected.
+#[test]
+fn an_ask_user_call_reaches_the_editor_as_a_question() {
+    let fixture = Fixture::start_with(Arc::new(QuestionExecutor));
+    let mut agent = fixture.agent();
+    agent.ok("initialize", initialize_params());
+    let (new, _) = agent.ok(
+        "session/new",
+        json!({"cwd": fixture.workspace.display().to_string(), "mcpServers": []}),
+    );
+    let session = new["sessionId"].as_str().expect("a session id").to_string();
+
+    let (answer, notifications) = agent.ok(
+        "session/prompt",
+        json!({
+            "sessionId": session,
+            "prompt": [{"type": "text", "text": "make the parser"}],
+        }),
+    );
+    assert_eq!(answer["stopReason"], "end_turn");
+
+    let call = notifications
+        .iter()
+        .find(|frame| {
+            frame["params"]["update"]["sessionUpdate"] == "tool_call"
+                && frame["params"]["update"]["rawInput"]["questions"].is_array()
+        })
+        .unwrap_or_else(|| panic!("the question reached the editor: {notifications:?}"));
+    let update = &call["params"]["update"];
+    assert_eq!(
+        update["title"], "Ask: Which shape should the parser take?",
+        "the row reads as the question, not as a tool name"
+    );
+    assert_eq!(update["kind"], "other", "ACP has no question kind");
+    assert_eq!(
+        update["_meta"]["bsh.askUser"]["answers"], "next_prompt",
+        "the answer arrives as the next session/prompt"
+    );
+    assert_eq!(
+        update["_meta"]["bsh.askUser"]["questions"][0]["options"][1],
+        "Generated"
+    );
+    assert_eq!(
+        update["_meta"]["bsh.askUser"]["questions"][0]["multiSelect"],
+        false
+    );
+    // The call still settles as a tool call: the marker adds a member, it does
+    // not turn the update into a request the client has to answer.
+    assert!(
+        notifications.iter().any(|frame| {
+            frame["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                && frame["params"]["update"]["status"] == "completed"
+        }),
+        "the call completes as before: {notifications:?}"
+    );
 
     agent.close();
     fixture.stop();

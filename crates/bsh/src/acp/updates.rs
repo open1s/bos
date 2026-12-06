@@ -10,6 +10,12 @@
 //! keeps the shape of what an IDE sees testable without a Host, a turn or a
 //! socket, which is the same split `runtime::projection` uses for the
 //! terminal.
+//!
+//! One projection goes beyond the standard members: an `ask_user` call is
+//! marked under the protocol's `_meta` with the questions it asked and the fact
+//! that their answer is the next `session/prompt` (`asked`). The call itself
+//! is projected exactly as any other - same kind, same status, same result - so
+//! the mark is additive and a client that does not read it loses nothing.
 
 use crate::runtime::contract::{
     CatalogueView, EventEnvelope, EventPayload, MessagePart, MessageRole, ModelReference,
@@ -20,7 +26,7 @@ use crate::runtime::contract::{
 use super::protocol::v1::{
     AvailableCommand, AvailableCommandInput, ContentChunk, PlanEntry, SessionConfigOption,
     SessionConfigSelectOption, SessionMode, SessionModeState, SessionUpdate, ToolCallContent,
-    ToolCallLocation, config_option, mode, plan_priority, plan_status, tool_status,
+    ToolCallLocation, ask_user, config_option, mode, plan_priority, plan_status, tool_status,
 };
 
 /// The longest tool text one update carries.
@@ -68,6 +74,83 @@ pub(crate) fn tool_kind(tool: &str) -> &'static str {
         "think"
     } else {
         "other"
+    }
+}
+
+/// What one `ask_user` call tells a client that speaks only ACP.
+struct Asked {
+    /// The title the call reads as: its first question, on one line.
+    title: String,
+    /// The `_meta` value: the questions, their options, and how the answer
+    /// comes back.
+    meta: serde_json::Value,
+}
+
+/// The question one call carries, or `None` for every other call.
+///
+/// The tool's own result is `{"status":"presented"}` - the reader's answer is
+/// their next message, which over ACP is the next `session/prompt` - so a
+/// client that is not told what the call is cannot offer the choices and draws
+/// one more generic row. The marker says both halves: the questions with their
+/// options, read through the same [`crate::model::QuestionBlock`] parser the
+/// window and the terminal draw, and the fact that the answer arrives as a new
+/// prompt rather than as this call's output.
+///
+/// Nothing else about the projection changes. The call keeps its `other` kind
+/// and its `completed` update, so a client that ignores `_meta` reads exactly
+/// the row it read before.
+fn asked(tool: &str, args: &str) -> Option<Asked> {
+    if tool != "ask_user" {
+        return None;
+    }
+    let block = crate::model::QuestionBlock::from_tool_args(args)?;
+    let questions: Vec<serde_json::Value> = block
+        .questions
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "question": item.question,
+                "options": item.options,
+                "multiSelect": item.multi_select,
+            })
+        })
+        .collect();
+    let first = block.questions.first()?;
+    let title = format!(
+        "Ask: {}",
+        preview(
+            first
+                .question
+                .lines()
+                .next()
+                .unwrap_or(&first.question)
+                .trim()
+        )
+    );
+    let mut meta = serde_json::Map::new();
+    meta.insert(
+        ask_user::META_KEY.to_string(),
+        serde_json::json!({
+            "questions": questions,
+            "answers": ask_user::ANSWERS_NEXT_PROMPT,
+        }),
+    );
+    Some(Asked {
+        title,
+        meta: serde_json::Value::Object(meta),
+    })
+}
+
+/// The title one call reads as: its question for an `ask_user` call, and the
+/// summary - or the bare tool name - for every other.
+fn call_title(tool: &str, summary: &str, question: Option<&Asked>) -> String {
+    if let Some(question) = question {
+        return question.title.clone();
+    }
+    if summary.trim().is_empty() {
+        format!("{tool} call")
+    } else {
+        preview(summary)
     }
 }
 
@@ -327,18 +410,16 @@ fn push_text(updates: &mut Vec<SessionUpdate>, text: &str) {
 fn push_call(updates: &mut Vec<SessionUpdate>, call: &ToolCallView) {
     let id = format!("{}:{}", call_started_turn(call), call.step);
     let arguments = serde_json::from_str::<serde_json::Value>(&call.args).ok();
+    let question = asked(&call.tool, &call.args);
     updates.push(SessionUpdate::ToolCall {
         tool_call_id: id.clone(),
-        title: if call.summary.trim().is_empty() {
-            format!("{} call", call.tool)
-        } else {
-            preview(&call.summary)
-        },
+        title: call_title(&call.tool, &call.summary, question.as_ref()),
         kind: tool_kind(&call.tool).to_string(),
         status: tool_status::IN_PROGRESS.to_string(),
         content: None,
         locations: locations(arguments.as_ref()),
         raw_input: arguments,
+        meta: question.map(|question| question.meta),
     });
     let status = match call.status {
         ToolCallStatus::Running => tool_status::IN_PROGRESS,
@@ -485,23 +566,23 @@ pub(crate) fn from_event(envelope: &EventEnvelope, turn: &str) -> Option<Session
             tool,
             summary,
             args,
-        } => Some(SessionUpdate::ToolCall {
-            tool_call_id: tool_call_id(turn, *step),
-            title: if summary.trim().is_empty() {
-                format!("{tool} call")
-            } else {
-                preview(summary)
-            },
-            kind: tool_kind(tool).to_string(),
-            status: tool_status::IN_PROGRESS.to_string(),
-            content: None,
-            locations: locations(
-                serde_json::from_str::<serde_json::Value>(args)
-                    .ok()
-                    .as_ref(),
-            ),
-            raw_input: serde_json::from_str::<serde_json::Value>(args).ok(),
-        }),
+        } => {
+            let question = asked(tool, args);
+            Some(SessionUpdate::ToolCall {
+                tool_call_id: tool_call_id(turn, *step),
+                title: call_title(tool, summary, question.as_ref()),
+                kind: tool_kind(tool).to_string(),
+                status: tool_status::IN_PROGRESS.to_string(),
+                content: None,
+                locations: locations(
+                    serde_json::from_str::<serde_json::Value>(args)
+                        .ok()
+                        .as_ref(),
+                ),
+                raw_input: serde_json::from_str::<serde_json::Value>(args).ok(),
+                meta: question.map(|question| question.meta),
+            })
+        }
         EventPayload::ToolCallFinished {
             step,
             tool: _,
@@ -677,8 +758,113 @@ mod tests {
                     path: Some("src/main.rs".to_string()),
                 }],
                 raw_input: Some(serde_json::json!({"path": "src/main.rs"})),
+                meta: None,
             }
         );
+    }
+
+    #[test]
+    fn an_ask_user_call_carries_its_questions_in_meta() {
+        let asked = serde_json::json!({
+            "questions": [
+                {"question": "Which parser?\nThe one in crates or a new one?", "options": ["Hand-written", "Generated"]},
+                {"question": "May it drop fields?", "options": ["Yes", "No"], "multi_select": true}
+            ]
+        })
+        .to_string();
+        let event = envelope(EventPayload::ToolCallStarted {
+            step: 3,
+            tool: "ask_user".to_string(),
+            summary: String::new(),
+            args: asked,
+        });
+        let update = from_event(&event, "turn-2").expect("a call projects");
+        let SessionUpdate::ToolCall {
+            tool_call_id,
+            title,
+            kind,
+            status,
+            raw_input,
+            meta,
+            ..
+        } = update
+        else {
+            panic!("a call projects to a tool_call");
+        };
+        assert_eq!(tool_call_id, "turn-2:3");
+        // The row reads as the question, on one line: the tool's own summary is
+        // empty because its arguments carry no plain string member.
+        assert_eq!(title, "Ask: Which parser?");
+        assert_eq!(kind, "other");
+        assert_eq!(status, "in_progress");
+        assert!(raw_input.is_some());
+        assert_eq!(
+            meta,
+            Some(serde_json::json!({
+                "bsh.askUser": {
+                    "questions": [
+                        {"question": "Which parser?\nThe one in crates or a new one?", "options": ["Hand-written", "Generated"], "multiSelect": false},
+                        {"question": "May it drop fields?", "options": ["Yes", "No"], "multiSelect": true}
+                    ],
+                    "answers": "next_prompt"
+                }
+            }))
+        );
+    }
+
+    #[test]
+    fn a_replayed_question_carries_the_same_marker() {
+        // A session reloaded by another client projects through `push_call`, so
+        // the marker has to come from the stored call as well, not only from a
+        // live turn's event.
+        let at = chrono::Utc::now();
+        let call = ToolCallView {
+            execution_id: None,
+            message_id: None,
+            step: 1,
+            tool: "ask_user".to_string(),
+            summary: String::new(),
+            args: serde_json::json!({
+                "questions": [{"question": "Ship it?", "options": ["Ship", "Hold"]}]
+            })
+            .to_string(),
+            status: ToolCallStatus::Completed,
+            output: Some("{\"status\":\"presented\"}".to_string()),
+            duration_ms: None,
+            started_at: at,
+            finished_at: Some(at),
+        };
+        let mut updates = Vec::new();
+        push_call(&mut updates, &call);
+        let SessionUpdate::ToolCall { title, meta, .. } = &updates[0] else {
+            panic!("a stored call projects to a tool_call");
+        };
+        assert_eq!(title, "Ask: Ship it?");
+        assert_eq!(
+            meta,
+            &Some(serde_json::json!({
+                "bsh.askUser": {
+                    "questions": [{"question": "Ship it?", "options": ["Ship", "Hold"], "multiSelect": false}],
+                    "answers": "next_prompt"
+                }
+            }))
+        );
+    }
+
+    #[test]
+    fn an_ask_user_call_with_unreadable_arguments_stays_an_ordinary_call() {
+        let event = envelope(EventPayload::ToolCallStarted {
+            step: 1,
+            tool: "ask_user".to_string(),
+            summary: String::new(),
+            args: "{}".to_string(),
+        });
+        let update = from_event(&event, "t").expect("a call projects");
+        let SessionUpdate::ToolCall { title, meta, .. } = update else {
+            panic!("a call projects to a tool_call");
+        };
+        assert_eq!(title, "ask_user call");
+        assert_eq!(meta, None);
     }
 
     #[test]
