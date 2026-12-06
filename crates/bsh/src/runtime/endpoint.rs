@@ -2,9 +2,9 @@
 //!
 //! A client finds the Host through `<data_dir>/runtime.json`, then validates
 //! the Host's identity against `Welcome.instance_id` before trusting the
-//! connection. The record is a hint, never an authority: the socket itself is
-//! owner-only and the Host re-derives the caller's identity from peer
-//! credentials.
+//! connection. The record is a hint, never an authority: the directory it names
+//! is owner-only and the Host re-derives the caller's identity from the
+//! connection file's owner.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,8 +22,8 @@ pub struct Endpoint {
     pub instance_id: HostInstanceId,
     /// Workspace this Host serves.
     pub workspace_id: WorkspaceId,
-    /// Local IPC socket path.
-    pub socket_path: PathBuf,
+    /// Directory a client creates its connection queue in.
+    pub queue_dir: PathBuf,
     /// Host process id, for diagnostics only. Never a liveness proof.
     pub pid: u32,
     /// Protocol version the Host speaks.
@@ -138,7 +138,8 @@ impl Endpoint {
 }
 
 // A Host always runs under the user's default umask for these paths; on Unix
-// the socket and record inherit the data directory's 0700 mode.
+// the connection directory and the record inherit the data directory's 0700
+// mode.
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -147,7 +148,7 @@ mod tests {
         Endpoint {
             instance_id: HostInstanceId::new(),
             workspace_id: WorkspaceId::derived("/tmp/workspace"),
-            socket_path: dir.join("host.sock"),
+            queue_dir: dir.join("ipc"),
             pid: 42,
             protocol_version: PROTOCOL_VERSION,
             started_at: Utc::now(),

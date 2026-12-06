@@ -1,9 +1,10 @@
 //! Blocking client for the Runtime Host over local IPC.
 //!
-//! One client is one connection: a reader thread owns the socket's read half,
-//! routes responses to the request that asked for them and forwards committed
-//! events to the caller's frame channel. A client is a *view*: it never owns
-//! execution, so dropping it (or crashing) cannot stop a turn.
+//! One client is one connection: a queue file this process creates in the
+//! Host's directory, whose read side a thread owns, routing responses to the
+//! request that asked for them and forwarding committed events to the caller's
+//! frame channel. A client is a *view*: it never owns execution, so dropping it
+//! (or crashing) cannot stop a turn.
 //!
 //! The TUI is the first consumer. The same client is the shape the GUI
 //! migration (RFC-028) will use once it stops owning execution itself.
@@ -24,6 +25,7 @@ use crate::runtime::contract::{
 };
 use crate::runtime::endpoint::{Endpoint, EndpointError};
 use crate::runtime::ids::{ClientInstanceId, CommandId, HostInstanceId, SessionId, WorkspaceId};
+use crate::runtime::queue::{CLOSE_GRACE, Liveness, PEER_SILENCE, POLL_MAX, POLL_MIN, Queue};
 
 /// How long one request may wait for its response.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -32,7 +34,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// Request frames stay at the protocol's 1 MiB bound, but a `Session` response
 /// carries a transcript; one long chat can exceed a megabyte. The limit is a
-/// memory guard for a local socket, not a statement that a chat is small.
+/// memory guard for one connection, not a statement that a chat is small.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Client failures.
@@ -128,7 +130,7 @@ impl RuntimeClient {
         info: ClientInfo,
     ) -> Result<(Self, Receiver<ServerFrame>), ClientError> {
         let endpoint = Endpoint::discover(data_dir)?;
-        let (conn, reader) = connect_stream(&endpoint)?;
+        let link = Link::open(&endpoint)?;
         let pending = Arc::new(Pending {
             waiters: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
@@ -139,7 +141,9 @@ impl RuntimeClient {
             protocol_version: crate::runtime::contract::PROTOCOL_VERSION,
             client: info.clone(),
         });
-        let (mut write_half, mut read_half) = (conn, reader);
+        // Both halves are the one queue: the reader thread takes a clone so a
+        // response can be consumed while a request is being written.
+        let (mut write_half, mut read_half) = (link.clone(), link);
         write_request(&mut write_half, 1, &hello)?;
         // One reader for the whole connection: a read can carry the welcome and
         // the head of the next frame, so the handshake and the thread below must
@@ -299,6 +303,11 @@ impl RuntimeClient {
                     .lock()
                     .expect("pending lock")
                     .remove(&request_id);
+                // A closed link published nothing, so even a command with an
+                // idempotency key is not in doubt: it never left this process.
+                if matches!(error, ClientError::Closed) {
+                    return Err(error);
+                }
                 if let Some(command_id) = command_id(&request) {
                     return Err(ClientError::OutcomeUnknown { command_id });
                 }
@@ -1349,6 +1358,14 @@ fn command_id(request: &Request) -> Option<crate::runtime::ids::CommandId> {
 impl Drop for Inner {
     fn drop(&mut self) {
         self.pending.closed.store(true, Ordering::SeqCst);
+        // The reader thread holds its own clone of the queue, so dropping this
+        // half would not end the connection: the Host would keep serving a
+        // client that is gone until the heartbeat stopped. Closing this end is
+        // what tells it, and the reader thread then reads end of stream and
+        // releases the last mapping.
+        if let Ok(writer) = self.writer.lock() {
+            writer.close();
+        }
     }
 }
 
@@ -1408,12 +1425,24 @@ fn write_request(writer: &mut Conn, request_id: u64, request: &Request) -> Resul
         request_id,
         request: request.clone(),
     };
-    let bytes = serde_json::to_vec(&frame)
+    let mut bytes = serde_json::to_vec(&frame)
         .map_err(|error| ClientError::Contract(format!("request cannot be encoded: {error}")))?;
-    writer.write_all(&bytes)?;
-    writer.write_all(b"\n")?;
+    // One buffer, one write: the frame reaches the Host whole or the first
+    // attempt publishes nothing, which is what lets a failure say which.
+    bytes.push(b'\n');
+    writer.write_all(&bytes).map_err(link_error)?;
     writer.flush()?;
     Ok(())
+}
+
+/// A transport failure, in the classes this client promises its callers.
+fn link_error(error: std::io::Error) -> ClientError {
+    match error.kind() {
+        // The Host's end is closed or silent: this is the disconnection a
+        // broken socket was, and the caller's retry story is the same one.
+        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::TimedOut => ClientError::Closed,
+        _ => ClientError::Io(error),
+    }
 }
 
 fn read_welcome(frames: &mut FrameReader, reader: &mut Conn) -> Result<Welcome, ClientError> {
@@ -1440,40 +1469,146 @@ fn read_welcome(frames: &mut FrameReader, reader: &mut Conn) -> Result<Welcome, 
     }
 }
 
-#[cfg(unix)]
-type Conn = std::os::unix::net::UnixStream;
+/// The client's end of the connection queue (RFC-015).
+///
+/// `Read` and `Write` are the blocking shape the rest of this file already
+/// speaks, and they keep the two facts a socket gave: a read returns 0 only
+/// after the Host closed its end and the ring is drained, and a write either
+/// lands or fails with a broken pipe. What changed is the cost - a frame is a
+/// copy into shared memory rather than a write syscall - and the failure the
+/// first one carries: a Host that died without closing is noticed by its
+/// heartbeat stopping, not by a signal.
+pub(crate) struct Link {
+    queue: Arc<Queue>,
+    liveness: Liveness,
+    /// How long the next idle wait sleeps, doubling up to [`POLL_MAX`].
+    poll: Duration,
+}
 
-#[cfg(windows)]
-type Conn = std::fs::File;
+impl Link {
+    /// Create this client's queue in the Host's connection directory.
+    fn open(endpoint: &Endpoint) -> Result<Self, ClientError> {
+        let queue =
+            Queue::create_in(&endpoint.queue_dir).map_err(|error| ClientError::Connect {
+                path: endpoint.queue_dir.display().to_string(),
+                source: std::io::Error::other(error.to_string()),
+            })?;
+        Ok(Self::from_queue(queue))
+    }
 
-#[cfg(unix)]
-fn connect_stream(endpoint: &Endpoint) -> Result<(Conn, Conn), ClientError> {
-    let stream =
-        std::os::unix::net::UnixStream::connect(&endpoint.socket_path).map_err(|source| {
-            ClientError::Connect {
-                path: endpoint.socket_path.display().to_string(),
-                source,
+    fn from_queue(queue: Queue) -> Self {
+        let liveness = Liveness::new(&queue);
+        Self {
+            queue: Arc::new(queue),
+            liveness,
+            poll: POLL_MIN,
+        }
+    }
+
+    fn from_shared(queue: Arc<Queue>) -> Self {
+        let liveness = Liveness::new(&queue);
+        Self {
+            queue,
+            liveness,
+            poll: POLL_MIN,
+        }
+    }
+
+    /// Tell the Host this end is done; it reads end of stream after draining.
+    fn close(&self) {
+        self.queue.close();
+    }
+
+    /// Whether the Host's heartbeat stopped moving.
+    fn peer_gone(&mut self) -> bool {
+        self.liveness.stale(&self.queue, PEER_SILENCE)
+    }
+
+    /// Wait one poll interval, publishing this end's heartbeat on the way.
+    fn idle(&mut self) {
+        self.queue.beat();
+        std::thread::sleep(self.poll);
+        self.poll = (self.poll * 2).min(POLL_MAX);
+    }
+}
+
+impl Clone for Link {
+    fn clone(&self) -> Self {
+        Self::from_shared(Arc::clone(&self.queue))
+    }
+}
+
+impl std::io::Read for Link {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let mut closed_for = Duration::ZERO;
+        loop {
+            let read = self.queue.read(out);
+            if read > 0 {
+                self.poll = POLL_MIN;
+                return Ok(read);
             }
-        })?;
-    let reader = stream.try_clone()?;
-    Ok((stream, reader))
+            if self.queue.peer_closed() {
+                // The close and the last frame are two separate stores, so an
+                // end that already closed may still have published a frame
+                // this round read. Only an empty ring for the whole grace
+                // window is the end of stream.
+                if closed_for >= CLOSE_GRACE {
+                    return Ok(0);
+                }
+            } else if self.peer_gone() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the Runtime Host stopped answering",
+                ));
+            }
+            let waiting_since = std::time::Instant::now();
+            self.idle();
+            if self.queue.peer_closed() {
+                closed_for += waiting_since.elapsed();
+            } else {
+                closed_for = Duration::ZERO;
+            }
+        }
+    }
 }
 
-#[cfg(windows)]
-fn connect_stream(endpoint: &Endpoint) -> Result<(Conn, Conn), ClientError> {
-    let stream = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&endpoint.socket_path)
-        .map_err(|source| ClientError::Connect {
-            path: endpoint.socket_path.display().to_string(),
-            source,
-        })?;
-    let reader = stream.try_clone()?;
-    Ok((stream, reader))
+impl std::io::Write for Link {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        loop {
+            // Before the ring, never after: a frame this end cannot deliver
+            // must not look like one it published.
+            if self.queue.peer_closed() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "the Runtime Host closed the connection",
+                ));
+            }
+            let written = self.queue.write(bytes);
+            if written > 0 {
+                self.poll = POLL_MIN;
+                return Ok(written);
+            }
+            if self.peer_gone() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "the Runtime Host stopped answering",
+                ));
+            }
+            self.idle();
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        // A write is visible to the Host the moment the ring's position is
+        // published, so there is nothing left to flush.
+        Ok(())
+    }
 }
 
-/// Newline-delimited frame reader over a blocking socket.
+/// The connection this client holds: the queue, read and written in place.
+type Conn = Link;
+
+/// Newline-delimited frame reader over the connection.
 #[derive(Default)]
 struct FrameReader {
     buf: Vec<u8>,
@@ -1487,9 +1622,9 @@ impl FrameReader {
         reader: &mut R,
         limit: usize,
     ) -> Result<Option<Vec<u8>>, std::io::Error> {
-        // self.buf owns every byte read past the previous newline: one socket
-        // read can carry the tail of this frame and the head of the next, and a
-        // buffer rebuilt per call would throw that tail away.
+        // self.buf owns every byte read past the previous newline: one read can
+        // carry the tail of this frame and the head of the next, and a buffer
+        // rebuilt per call would throw that tail away.
         let mut chunk = [0u8; 8 * 1024];
         loop {
             // Only the bytes appended since the last pass can hold the newline.
@@ -1547,7 +1682,7 @@ mod tests {
     use super::{FrameReader, MAX_RESPONSE_BYTES};
     use std::io::{Read, Result as IoResult};
 
-    /// A source that hands out at most `chunk` bytes per read, the way a socket
+    /// A source that hands out at most `chunk` bytes per read, the way a ring
     /// returns a multi-megabyte frame in pieces.
     struct Trickle {
         bytes: Vec<u8>,

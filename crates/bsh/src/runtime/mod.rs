@@ -66,6 +66,7 @@ pub(crate) mod ids;
 pub(crate) mod journal;
 pub(crate) mod projection;
 pub(crate) mod prompt_facts;
+pub(crate) mod queue;
 pub(crate) mod review;
 pub(crate) mod server;
 pub(crate) mod session_repo;

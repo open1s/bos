@@ -23,14 +23,14 @@ use crate::runtime::server::{IpcServer, ServerError};
 
 /// How long the endpoint may take to publish before startup counts as failed.
 ///
-/// Binding the socket and writing the discovery record happen in the transport
-/// task; a client that connected before the record exists would see "no Host"
-/// for a Host that is already up.
+/// Creating the connection directory and writing the discovery record happen
+/// in the transport task; a client that looked for the record before it exists
+/// would see "no Host" for a Host that is already up.
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long an attaching client waits for a Host that is still starting.
 ///
-/// The owner publishes its endpoint right after it binds, so a `bsh tui` started
+/// The owner publishes its endpoint right after it serves, so a `bsh tui` started
 /// in the same breath as `bsh host` arrives before the record exists; calling
 /// that Host missing would be a race, not a diagnosis.
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -128,7 +128,7 @@ impl EmbeddedHost {
             "embedded runtime host {} serving {} at {}",
             host.instance_id(),
             host.workspace_id(),
-            config.socket_path.display()
+            config.ipc_dir.display()
         );
         Ok(Self {
             host,
@@ -159,8 +159,9 @@ impl EmbeddedHost {
         host.request_shutdown(ShutdownMode::Graceful);
         runtime.block_on(host.drain());
         // The transport ends when the phase leaves `Ready`; waiting for it is
-        // what removes the socket and the discovery record, so the next
-        // `bsh tui` starts a Host instead of dialling a dead endpoint.
+        // what removes the discovery record and the connection directory's
+        // files, so the next `bsh tui` starts a Host instead of dialling a dead
+        // endpoint.
         let _ = runtime.block_on(server);
         runtime.shutdown_timeout(STOP_TIMEOUT);
     }
@@ -184,7 +185,7 @@ fn wait_until_published(
         if server.is_finished() {
             return Err(HostError::Config(format!(
                 "the local IPC transport stopped before it served {}",
-                config.socket_path.display()
+                config.ipc_dir.display()
             )));
         }
         if Instant::now() >= deadline {
@@ -265,7 +266,7 @@ mod tests {
 
         host.stop();
         // The transport removed its record before stopping, so the next
-        // `bsh tui` starts a Host instead of dialling a dead socket.
+        // `bsh tui` starts a Host instead of dialling a dead endpoint.
         assert!(matches!(
             Endpoint::discover(&data_dir),
             Err(EndpointError::Missing { .. })

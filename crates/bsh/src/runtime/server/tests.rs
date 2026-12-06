@@ -62,7 +62,7 @@ fn a_terminal_client_creates_a_session_and_reads_a_turn_over_local_ipc() {
         .recv_timeout(Duration::from_secs(10))
         .expect("the Host thread started");
 
-    // The socket is bound before the discovery record is written, so retry
+    // The transport serves before the discovery record is written, so retry
     // rather than assuming the first connect after `ready` succeeds.
     let deadline = Instant::now() + Duration::from_secs(10);
     let (client, frames) = loop {

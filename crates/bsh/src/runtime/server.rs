@@ -1,33 +1,46 @@
 //! Local IPC transport for the Runtime Host (RFC-015).
 //!
-//! One Host serves one workspace over an owner-only endpoint: a Unix domain
-//! socket on macOS/Linux, a named pipe on Windows. The adapter frames the
-//! Application Contract and proves the caller's identity; it adds no domain
-//! semantics of its own, so a second transport (HTTP/SSE, a future WebSocket)
-//! can carry the same requests without touching the Host.
+//! One Host serves one workspace over a private connection directory: each
+//! client creates a memory-mapped queue file in `<data-dir>/ipc/`, and the Host
+//! attaches to it. The adapter frames the Application Contract and proves the
+//! caller's identity; it adds no domain semantics of its own, so a second
+//! transport (HTTP/SSE, a future WebSocket) can carry the same requests without
+//! touching the Host.
 //!
 //! # What the transport guarantees
 //!
-//! - The socket lives inside the Host's private (0700) data directory and is
-//!   never created outside it.
-//! - Every connection's principal is derived from OS peer credentials
-//!   (`getpeereid` on macOS, `SO_PEERCRED` on Linux). A client cannot claim an
-//!   identity in a frame: `Hello` carries registration data only.
+//! - The connection directory lives inside the Host's private (0700) data
+//!   directory, is created 0700, and nothing is ever mapped from outside it.
+//! - Every connection's principal is the owner of the queue file it arrived on.
+//!   A client cannot claim an identity in a frame: `Hello` carries registration
+//!   data only. Only the Host user can create a file in a 0700 directory, and a
+//!   file this user does not own is refused rather than served as them.
 //! - One request frame is bounded; a frame larger than the configured cap is
 //!   refused instead of buffered.
 //! - A slow client loses its *subscription* (with `SlowConsumer`) and never
 //!   causes a committed event to be dropped: replay from the cursor is always
 //!   available.
-//! - Windows: the pipe is created with the process's default DACL, which
-//!   admits the Host user, SYSTEM and Administrators. An administrator can read
-//!   the data directory anyway, so the pipe is not a weaker path than the
-//!   journal; the peer principal is the Host's local user.
+//! - A Host needs no descriptor per connection, so the connection count is a
+//!   configuration bound rather than a limit of the process's descriptor table.
+//! - Windows: the directory's ACL is the data directory's, which admits the
+//!   Host user, SYSTEM and Administrators. An administrator can read the data
+//!   directory anyway, so the queue is not a weaker path than the journal; the
+//!   peer principal is the Host's local user.
+//!
+//! # Lifetime
+//!
+//! A connection file is created by the client, so the Host learns of a
+//! connection by reading the directory - there is no `accept` to block in. The
+//! scan is short and the directory empty between clients, and a connection
+//! discovered there is served exactly as an accepted socket was: mapped, its
+//! owner proved, and a task per connection under the same `max_connections`
+//! semaphore.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 
 use crate::runtime::authz::Principal;
@@ -40,13 +53,16 @@ use crate::runtime::endpoint::Endpoint;
 use crate::runtime::host::{
     ActivityEvent, ConnectionContext, HostReply, LiveSubscription, RuntimeHost,
 };
+use crate::runtime::queue::{
+    self, CLOSE_GRACE, FrameError, Frames, Liveness, PEER_SILENCE, POLL_MIN, Queue,
+};
 
 /// Failures that stop the transport.
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
-    /// The endpoint cannot be bound.
-    #[error("cannot bind {path}: {source}")]
-    Bind {
+    /// The connection directory cannot be created, read or cleaned.
+    #[error("connection directory {path}: {source}")]
+    Directory {
         /// Path involved.
         path: String,
         /// OS error.
@@ -62,8 +78,8 @@ pub enum ServerError {
         #[source]
         source: std::io::Error,
     },
-    /// The socket path is outside the Host's private data directory.
-    #[error("socket path {0} is outside the Host data directory; refusing to serve it")]
+    /// The connection directory is outside the Host's private data directory.
+    #[error("connection directory {0} is outside the Host data directory; refusing to serve it")]
     UnsafePath(String),
     /// The data directory itself is unusable.
     #[error("data directory {path}: {source}")]
@@ -79,6 +95,13 @@ pub enum ServerError {
 /// How long a connection task gets to flush after the Host starts draining.
 const DRAIN_FLUSH_GRACE: Duration = Duration::from_millis(200);
 
+/// How often the Host looks for a client's connection file.
+///
+/// This is the connect latency a client sees: the file is created and
+/// published before the first frame is written, so a Host that scanned faster
+/// than this would only spend syscalls on an empty directory.
+const SCAN_INTERVAL: Duration = Duration::from_millis(5);
+
 /// The local IPC listener.
 pub struct IpcServer {
     host: RuntimeHost,
@@ -91,26 +114,28 @@ impl IpcServer {
         Self { host }
     }
 
-    /// Bind, publish the discovery record and serve until the Host stops.
+    /// Create the connection directory, publish the discovery record and serve
+    /// until the Host stops.
     ///
-    /// Returns only after the socket and the discovery record are removed and
-    /// every connection task has finished, so a caller can treat the `Ok` as
-    /// "no further client can reach this Host".
+    /// Returns only after the discovery record is removed and every connection
+    /// task has finished, so a caller can treat the `Ok` as "no further client
+    /// can reach this Host".
     pub async fn serve(self) -> Result<(), ServerError> {
         let config = self.host.config().clone();
         self.ensure_private_paths(&config)?;
 
-        let mut listener = Listener::bind(&config).await?;
+        let directory = ConnectionDirectory::create(&config.ipc_dir)?;
         publish_endpoint(&self.host, &config)?;
         let phase = self.host.watch_phase();
         let connections = Arc::new(Semaphore::new(config.max_connections));
+        let mut attached: HashSet<PathBuf> = HashSet::new();
         let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
         log::info!(
             "runtime host {} serving {} at {}",
             self.host.instance_id(),
             self.host.workspace_id(),
-            config.socket_path.display()
+            config.ipc_dir.display()
         );
 
         loop {
@@ -118,33 +143,44 @@ impl IpcServer {
                 Ok(permit) => permit,
                 Err(_) => break,
             };
-            let accepted = tokio::select! {
-                accepted = listener.accept() => accepted,
+            let path = tokio::select! {
+                path = directory.next(&mut attached) => path?,
                 () = host_stopping(phase.clone()) => break,
             };
-            let (connection, peer) = match accepted {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    log::warn!("runtime ipc accept failed: {error}");
-                    continue;
-                }
-            };
-            let principal = match peer {
-                Ok(principal) => principal,
-                Err(error) => {
-                    // Fail closed: an unproven peer is never served.
-                    log::warn!("runtime ipc connection refused: {error}");
-                    drop(connection);
-                    continue;
-                }
-            };
             let host = self.host.clone();
-            let ctx = host.connection(principal);
             let max_frame = config.max_frame_bytes;
             let phase = self.host.watch_phase();
             tasks.push(tokio::spawn(async move {
                 let _permit = permit;
-                if let Err(error) = serve_connection(host, ctx, connection, max_frame, phase).await
+                // Mapping the file opens and maps it, which is the short
+                // blocking work a socket's accept did inside the kernel.
+                let queue = match tokio::task::spawn_blocking({
+                    let path = path.clone();
+                    move || Queue::attach(&path)
+                })
+                .await
+                {
+                    Ok(Ok(queue)) => queue,
+                    Ok(Err(error)) => {
+                        log::warn!("runtime ipc refused {error}");
+                        return;
+                    }
+                    Err(error) => {
+                        log::warn!("runtime ipc attach failed: {error}");
+                        return;
+                    }
+                };
+                // The file is the credential: its owner is the principal, and a
+                // file this user does not own is refused rather than served as
+                // them - the rule the socket's peer credentials applied.
+                let owner = queue.owner();
+                if owner != crate::runtime::authz::current_uid() {
+                    log::warn!("runtime ipc refused a connection owned by another user ({owner})");
+                    return;
+                }
+                let ctx = host.connection(Principal::local(owner));
+                if let Err(error) =
+                    serve_connection(host, ctx, HostLink::new(queue), max_frame, phase).await
                 {
                     log::debug!("runtime ipc connection ended: {error}");
                 }
@@ -170,7 +206,7 @@ impl IpcServer {
         }
 
         remove_endpoint(self.host.instance_id(), &config);
-        listener.cleanup().await;
+        directory.sweep();
         Ok(())
     }
 
@@ -179,32 +215,220 @@ impl IpcServer {
             path: config.data_dir.display().to_string(),
             source,
         })?;
-        if !config.socket_is_private() {
+        if !config.ipc_dir_is_private() {
             return Err(ServerError::UnsafePath(
-                config.socket_path.display().to_string(),
+                config.ipc_dir.display().to_string(),
             ));
         }
         Ok(())
     }
 }
 
+/// The directory a Host publishes to and scans for client queues.
+struct ConnectionDirectory {
+    path: PathBuf,
+}
+
+impl ConnectionDirectory {
+    /// Create the directory and clear what a killed Host left in it.
+    fn create(path: &Path) -> Result<Self, ServerError> {
+        std::fs::create_dir_all(path).map_err(|source| ServerError::Directory {
+            path: path.display().to_string(),
+            source,
+        })?;
+        // Owner-only, like the socket it replaces: the file that lands here is
+        // the connection's credential.
+        restrict(path);
+        // The Host instance lock is held, so no other Host serves this
+        // directory: every queue in it belongs to a client that is gone.
+        for stale in queue::published(path).unwrap_or_default() {
+            let _ = std::fs::remove_file(stale);
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// The next connection file no scan has taken yet.
+    ///
+    /// `attached` keeps one client from being served twice between the attach
+    /// and the file's removal. It is pruned against each listing, so it tracks
+    /// the directory rather than the Host's lifetime.
+    async fn next(&self, attached: &mut HashSet<PathBuf>) -> Result<PathBuf, ServerError> {
+        loop {
+            let files = queue::published(&self.path).map_err(|source| ServerError::Directory {
+                path: self.path.display().to_string(),
+                source,
+            })?;
+            // `published` sorts, so a name that is gone costs one search and a
+            // connection that ended is forgotten instead of accumulating.
+            attached.retain(|path| files.binary_search(path).is_ok());
+            for file in files {
+                if attached.insert(file.clone()) {
+                    return Ok(file);
+                }
+            }
+            tokio::time::sleep(SCAN_INTERVAL).await;
+        }
+    }
+
+    /// Remove whatever a connection left behind, best effort.
+    ///
+    /// An end that can remove its own file has already done so (see
+    /// [`Queue`]); this is the Windows case, where a file stays until the last
+    /// mapping of it is gone, and it runs after every connection task ended.
+    fn sweep(&self) {
+        for left in queue::published(&self.path).unwrap_or_default() {
+            let _ = std::fs::remove_file(left);
+        }
+    }
+}
+
+/// Make the connection directory owner-only.
+fn restrict(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// The Host's end of one connection queue.
+///
+/// Both directions are the one file, read and written in place: `Read`/`Write`
+/// syscalls are gone, so what is left is a poll of the ring, which yields to
+/// the runtime between looks rather than blocking a worker thread.
+struct HostLink {
+    queue: Arc<Queue>,
+    liveness: Liveness,
+    /// How long the next idle wait sleeps, doubling up to [`queue::POLL_MAX`].
+    poll: Duration,
+}
+
+impl HostLink {
+    fn new(queue: Queue) -> Self {
+        let liveness = Liveness::new(&queue);
+        Self {
+            queue: Arc::new(queue),
+            liveness,
+            poll: POLL_MIN,
+        }
+    }
+
+    /// Close this end; the client reads end of stream after draining.
+    fn close(&self) {
+        self.queue.close();
+    }
+
+    /// Wait one poll interval, publishing this end's heartbeat on the way.
+    async fn idle(&mut self) {
+        self.queue.beat();
+        tokio::time::sleep(self.poll).await;
+        self.poll = (self.poll * 2).min(queue::POLL_MAX);
+    }
+
+    /// The next complete frame, or `None` once the client is gone.
+    ///
+    /// Nothing is consumed that does not belong to a whole frame, so a caller
+    /// that cancels this future - `select!` against a Host shutdown - resumes
+    /// on the next call with every byte it had already read.
+    async fn next_frame(
+        &mut self,
+        frames: &mut Frames,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, FrameError> {
+        let mut closed_for = Duration::ZERO;
+        loop {
+            let gained = frames.fill(&self.queue, limit)?;
+            if gained > 0 {
+                self.poll = POLL_MIN;
+            }
+            if let Some(frame) = frames.take() {
+                return Ok(Some(frame));
+            }
+            if self.queue.peer_closed() {
+                // The close and the last frame are two separate stores, so an
+                // end that closed may still have published a frame this round
+                // read. Only an empty ring for the grace window is the end.
+                if closed_for >= CLOSE_GRACE {
+                    return if frames.unterminated() {
+                        Err(FrameError::Unterminated)
+                    } else {
+                        Ok(None)
+                    };
+                }
+            } else if self.liveness.stale(&self.queue, PEER_SILENCE) {
+                return Err(FrameError::Silent);
+            }
+            let waiting_since = std::time::Instant::now();
+            self.idle().await;
+            if self.queue.peer_closed() {
+                closed_for += waiting_since.elapsed();
+            } else {
+                closed_for = Duration::ZERO;
+            }
+        }
+    }
+
+    /// Write one frame whole, waiting for the ring to drain if it is full.
+    async fn write_frame(&mut self, frame: &ServerFrame) -> std::io::Result<()> {
+        let mut bytes = serde_json::to_vec(frame)
+            .map_err(|error| std::io::Error::other(format!("frame cannot be encoded: {error}")))?;
+        crate::runtime::host::host_trace(format!("frame {} bytes", bytes.len()));
+        // One buffer, one frame: the newline belongs to the frame it ends, so
+        // the client's reader cannot mistake a paused writer for a short one.
+        bytes.push(b'\n');
+        let mut sent = 0;
+        while sent < bytes.len() {
+            let written = self.queue.write(&bytes[sent..]);
+            if written > 0 {
+                sent += written;
+                self.poll = POLL_MIN;
+                continue;
+            }
+            if self.queue.peer_closed() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "the client closed the connection",
+                ));
+            }
+            if self.liveness.stale(&self.queue, PEER_SILENCE) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the client stopped answering",
+                ));
+            }
+            self.idle().await;
+        }
+        Ok(())
+    }
+}
+
+impl Clone for HostLink {
+    fn clone(&self) -> Self {
+        Self {
+            queue: Arc::clone(&self.queue),
+            liveness: Liveness::new(&self.queue),
+            poll: POLL_MIN,
+        }
+    }
+}
+
 /// One connection: handshake, then request/response plus live subscriptions.
-async fn serve_connection<C>(
+async fn serve_connection(
     host: RuntimeHost,
     ctx: ConnectionContext,
-    connection: C,
+    mut link: HostLink,
     max_frame: usize,
     phase: watch::Receiver<HostPhase>,
-) -> Result<(), String>
-where
-    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let mut reader = BufReader::new(connection);
-    let mut frames = FrameReader::default();
+) -> Result<(), String> {
+    let mut frames = Frames::default();
 
     // --- handshake ---------------------------------------------------------
-    let first = frames
-        .next(&mut reader, max_frame)
+    let first = link
+        .next_frame(&mut frames, max_frame)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "connection closed before Hello".to_string())?;
@@ -217,14 +441,12 @@ where
             code: ProtocolErrorCode::BadRequest,
             message: "first frame must be a Hello".to_string(),
         });
-        let _ = write_frame(
-            &mut reader,
-            &ServerFrame::Response(ResponseFrame {
+        let _ = link
+            .write_frame(&ServerFrame::Response(ResponseFrame {
                 request_id,
                 response,
-            }),
-        )
-        .await;
+            }))
+            .await;
         return Err("handshake refused: first frame was not Hello".to_string());
     };
     if hello.protocol_version != PROTOCOL_VERSION {
@@ -235,14 +457,12 @@ where
                 hello.protocol_version
             ),
         });
-        let _ = write_frame(
-            &mut reader,
-            &ServerFrame::Response(ResponseFrame {
+        let _ = link
+            .write_frame(&ServerFrame::Response(ResponseFrame {
                 request_id,
                 response,
-            }),
-        )
-        .await;
+            }))
+            .await;
         return Err("handshake refused: protocol version".to_string());
     }
     let welcome = Welcome {
@@ -257,13 +477,10 @@ where
         // rather than the compiled default.
         max_frame_bytes: max_frame,
     };
-    write_frame(
-        &mut reader,
-        &ServerFrame::Response(ResponseFrame {
-            request_id,
-            response: Response::Welcome(welcome),
-        }),
-    )
+    link.write_frame(&ServerFrame::Response(ResponseFrame {
+        request_id,
+        response: Response::Welcome(welcome),
+    }))
     .await
     .map_err(|error| error.to_string())?;
     log::debug!(
@@ -274,27 +491,25 @@ where
     );
 
     // --- request/response --------------------------------------------------
-    let inner = reader.into_inner();
-    let (read_half, write_half) = tokio::io::split(inner);
-    let mut reader = BufReader::new(read_half);
+    // The two directions are one queue, so the writer task gets its own end
+    // of it rather than a split socket half.
     let (outbound, mut outgoing) = mpsc::channel::<ServerFrame>(32);
+    let mut writer_link = link.clone();
     let writer = tokio::spawn(async move {
-        let mut write_half = write_half;
         while let Some(frame) = outgoing.recv().await {
-            if let Err(error) = write_frame(&mut write_half, &frame).await {
+            if let Err(error) = writer_link.write_frame(&frame).await {
                 log::warn!("runtime server writer failed: {error}");
                 break;
             }
             log::debug!("runtime server wrote a frame");
         }
-        let _ = write_half.flush().await;
     });
 
     let mut subscriptions: Vec<(u64, tokio::task::JoinHandle<()>)> = Vec::new();
     let mut budget = Budget::new(host.config().requests_per_second);
     loop {
         let next = tokio::select! {
-            frame = frames.next(&mut reader, max_frame) => frame,
+            frame = link.next_frame(&mut frames, max_frame) => frame,
             () = host_stopping(phase.clone()) => {
                 log::debug!("runtime server: the Host is stopping");
                 break;
@@ -308,7 +523,7 @@ where
                     .send(ServerFrame::Response(ResponseFrame {
                         request_id: 0,
                         response: Response::Error(ProtocolError {
-                            code: error.code(),
+                            code: frame_code(&error),
                             message: error.to_string(),
                         }),
                     }))
@@ -402,6 +617,9 @@ where
     }
     drop(outbound);
     let _ = writer.await;
+    // After the writer drained, so the client reads the frames it is owed
+    // before it reads the end of stream.
+    link.close();
     Ok(())
 }
 
@@ -536,16 +754,12 @@ fn decode_client_frame(bytes: &[u8]) -> Result<ClientFrame, String> {
         .map_err(|error| format!("malformed request frame: {error}"))
 }
 
-async fn write_frame<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    frame: &ServerFrame,
-) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(frame)
-        .map_err(|error| std::io::Error::other(format!("frame cannot be encoded: {error}")))?;
-    crate::runtime::host::host_trace(format!("frame {} bytes", bytes.len()));
-    writer.write_all(&bytes).await?;
-    writer.write_all(b"\n").await?;
-    writer.flush().await
+/// The protocol class of a frame that could not be read.
+fn frame_code(error: &FrameError) -> ProtocolErrorCode {
+    match error {
+        FrameError::TooLarge { .. } => ProtocolErrorCode::FrameTooLarge,
+        FrameError::Unterminated | FrameError::Silent => ProtocolErrorCode::BadRequest,
+    }
 }
 
 /// A per-connection request budget over a one-second window.
@@ -575,235 +789,11 @@ impl Budget {
     }
 }
 
-/// Why one frame could not be read.
-#[derive(Debug, thiserror::Error)]
-enum FrameError {
-    #[error("frame exceeds the {limit}-byte limit")]
-    TooLarge { limit: usize },
-    #[error("frame is not newline-terminated")]
-    Unterminated,
-    #[error("frame read failed: {0}")]
-    Io(#[from] std::io::Error),
-}
-
-impl FrameError {
-    fn code(&self) -> ProtocolErrorCode {
-        match self {
-            Self::TooLarge { .. } => ProtocolErrorCode::FrameTooLarge,
-            Self::Unterminated | Self::Io(_) => ProtocolErrorCode::BadRequest,
-        }
-    }
-}
-
-/// Newline-delimited frame reader.
-///
-/// The scratch buffer lives in the reader, so a cancelled read resumes on the
-/// next call with the bytes it already consumed: `select!` against a Host
-/// shutdown can never split a frame.
-#[derive(Default)]
-struct FrameReader {
-    buf: Vec<u8>,
-}
-
-impl FrameReader {
-    async fn next<R: AsyncBufRead + Unpin>(
-        &mut self,
-        reader: &mut R,
-        limit: usize,
-    ) -> Result<Option<Vec<u8>>, FrameError> {
-        loop {
-            // Everything between `fill_buf` returning and `consume` is
-            // synchronous, so a cancelled read leaves `buf` intact.
-            let available = reader.fill_buf().await?;
-            if available.is_empty() {
-                if self.buf.is_empty() {
-                    return Ok(None);
-                }
-                return Err(FrameError::Unterminated);
-            }
-            let newline = available.iter().position(|byte| *byte == b'\n');
-            let take = newline.unwrap_or(available.len());
-            if self.buf.len() + take > limit {
-                return Err(FrameError::TooLarge { limit });
-            }
-            self.buf.extend_from_slice(&available[..take]);
-            match newline {
-                Some(index) => {
-                    reader.consume(index + 1);
-                    let frame = std::mem::take(&mut self.buf);
-                    return Ok(Some(frame));
-                }
-                None => reader.consume(take),
-            }
-        }
-    }
-}
-
-/// One accepted connection plus its derived principal.
-type Accepted = (Connection, Result<Principal, String>);
-
-#[cfg(unix)]
-type Connection = tokio::net::UnixStream;
-
-#[cfg(unix)]
-struct Listener {
-    inner: tokio::net::UnixListener,
-    path: std::path::PathBuf,
-}
-
-#[cfg(unix)]
-impl Listener {
-    async fn bind(config: &RuntimeConfig) -> Result<Self, ServerError> {
-        let path = config.socket_path.clone();
-        // We hold the Host instance lock, so a file at this path cannot belong
-        // to a live Host; it is a leftover from a crashed process.
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(ServerError::Bind {
-                    path: path.display().to_string(),
-                    source,
-                });
-            }
-        }
-        let inner = tokio::net::UnixListener::bind(&path).map_err(|source| ServerError::Bind {
-            path: path.display().to_string(),
-            source,
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(Self { inner, path })
-    }
-
-    async fn accept(&mut self) -> std::io::Result<Accepted> {
-        let (stream, _addr) = self.inner.accept().await?;
-        let principal = peer_principal(&stream);
-        Ok((stream, principal))
-    }
-
-    async fn cleanup(self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-#[cfg(unix)]
-fn peer_principal(stream: &tokio::net::UnixStream) -> Result<Principal, String> {
-    peer_uid(stream)
-        .map(Principal::local)
-        .map_err(|error| format!("peer credentials unavailable: {error}"))
-}
-
-#[cfg(target_os = "linux")]
-fn peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: `ucred` is a plain C struct; the length is the struct's size.
-    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            std::ptr::addr_of_mut!(credentials).cast(),
-            &mut length,
-        )
-    };
-    if result < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(credentials.uid)
-}
-
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd"
-))]
-fn peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
-    use std::os::fd::AsRawFd;
-    let mut uid: libc::uid_t = 0;
-    let mut gid: libc::gid_t = 0;
-    // SAFETY: both pointers are valid for the duration of the call.
-    let result = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(uid)
-}
-
-#[cfg(all(
-    unix,
-    not(target_os = "linux"),
-    not(target_os = "macos"),
-    not(target_os = "ios"),
-    not(target_os = "freebsd"),
-    not(target_os = "openbsd"),
-    not(target_os = "netbsd")
-))]
-fn peer_uid(_stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
-    Err(std::io::Error::other(
-        "this platform cannot prove a local peer's user id",
-    ))
-}
-
-#[cfg(windows)]
-type Connection = tokio::net::windows::named_pipe::NamedPipeServer;
-
-#[cfg(windows)]
-struct Listener {
-    first: Connection,
-    path: std::path::PathBuf,
-}
-
-#[cfg(windows)]
-impl Listener {
-    async fn bind(config: &RuntimeConfig) -> Result<Self, ServerError> {
-        let path = config.socket_path.clone();
-        // `first_pipe_instance` makes a second Host on the same name fail
-        // instead of silently queueing behind this one.
-        let mut options = tokio::net::windows::named_pipe::ServerOptions::new();
-        options.first_pipe_instance(true);
-        let first = options.create(&path).map_err(|source| ServerError::Bind {
-            path: path.display().to_string(),
-            source,
-        })?;
-        Ok(Self { first, path })
-    }
-
-    async fn accept(&mut self) -> std::io::Result<Accepted> {
-        // Wait for the client this instance was created for, then create the
-        // instance the NEXT client will connect to before serving this one.
-        if let Err(error) = self.first.connect().await {
-            let mut options = tokio::net::windows::named_pipe::ServerOptions::new();
-            options.first_pipe_instance(false);
-            self.first = options.create(&self.path)?;
-            return Err(error);
-        }
-        let mut options = tokio::net::windows::named_pipe::ServerOptions::new();
-        options.first_pipe_instance(false);
-        let connection = std::mem::replace(&mut self.first, options.create(&self.path)?);
-        // The pipe's default DACL admits only the Host user, SYSTEM and
-        // Administrators; see the module note on Windows.
-        Ok((
-            connection,
-            Ok(Principal::local(crate::runtime::authz::current_uid())),
-        ))
-    }
-
-    async fn cleanup(self) {}
-}
-
 fn publish_endpoint(host: &RuntimeHost, config: &RuntimeConfig) -> Result<(), ServerError> {
     let endpoint = Endpoint {
         instance_id: host.instance_id(),
         workspace_id: host.workspace_id(),
-        socket_path: config.socket_path.clone(),
+        queue_dir: config.ipc_dir.clone(),
         pid: std::process::id(),
         protocol_version: PROTOCOL_VERSION,
         started_at: host.status().started_at,

@@ -122,6 +122,12 @@ shellexpand = { workspace = true }
 rust-i18n = "4.2.4"
 dirs = "7.0.0"
 hostkit = { path = "../hostkit" }
+# The local IPC transport (RFC-015) is a memory-mapped queue file per
+# connection. mmap-io maps a file on Unix and on Windows with one API, so the
+# transport names no OS and carries no `unsafe` of its own: its atomic views
+# make a header word a real atomic instead of a pointer cast over the mapping,
+# and `atomic` is not one of its default features.
+mmap-io = { version = "1.2", features = ["atomic"] }
 # The terminal pane's backend. gpui-libghostty vendors Ghostty and builds its
 # static archive with Zig at build time; the pane then draws Ghostty's own Metal
 # surface instead of bsh parsing the PTY with vte into a grid. The vendored

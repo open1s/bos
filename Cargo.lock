@@ -1528,6 +1528,7 @@ dependencies = [
  "log",
  "logging",
  "memchr",
+ "mmap-io",
  "notify 9.0.0",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -7716,6 +7717,17 @@ dependencies = [
  "log",
  "wasi 0.11.1+wasi-snapshot-preview1",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mmap-io"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "033ea625e4736d207fc6fc3a8840ce1c84799abed241cc62c2fca29841397506"
+dependencies = [
+ "libc",
+ "log",
+ "parking_lot",
 ]
 
 [[package]]

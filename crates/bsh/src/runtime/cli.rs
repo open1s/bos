@@ -36,7 +36,7 @@ options:
   --data-dir <dir>   durable state directory (default <bsh data dir>/runtime)
   --workspace <dir>  directory the agent works in (default the workspace bsh
                      has open)
-  --socket <path>    IPC socket path (default <data-dir>/host.sock)
+  --ipc-dir <dir>    connection directory (default <data-dir>/ipc)
   --echo             use the deterministic echo executor instead of a model
   --help             show this message
 ";
@@ -123,7 +123,8 @@ struct HostOptions {
     /// in the shared data root they put it in.
     config_dir: Option<PathBuf>,
     workspace: Option<PathBuf>,
-    socket: Option<PathBuf>,
+    /// Directory connections are made in, when the reader named one.
+    ipc_dir: Option<PathBuf>,
     echo: bool,
 }
 
@@ -133,7 +134,7 @@ impl HostOptions {
             data_dir: default_data_dir(),
             config_dir: None,
             workspace: None,
-            socket: None,
+            ipc_dir: None,
             echo: false,
         };
         let mut index = 0;
@@ -141,7 +142,7 @@ impl HostOptions {
             match args[index].as_str() {
                 "--help" | "-h" => return Ok(None),
                 "--echo" => options.echo = true,
-                "--data-dir" | "--workspace" | "--socket" => {
+                "--data-dir" | "--workspace" | "--ipc-dir" => {
                     let flag = args[index].clone();
                     let value = args
                         .get(index + 1)
@@ -151,7 +152,7 @@ impl HostOptions {
                     match flag.as_str() {
                         "--data-dir" => options.data_dir = path,
                         "--workspace" => options.workspace = Some(path),
-                        _ => options.socket = Some(path),
+                        _ => options.ipc_dir = Some(path),
                     }
                 }
                 other => return Err(format!("unknown argument {other}")),
@@ -245,8 +246,8 @@ fn build_config(options: HostOptions) -> Result<RuntimeConfig, String> {
     // The final root, not the one the settings were read for: a `--workspace`
     // names the folder the sessions belong to.
     resolve_session_workspace(&mut config, &settings);
-    if let Some(socket) = options.socket {
-        config.socket_path = socket;
+    if let Some(ipc_dir) = options.ipc_dir {
+        config.ipc_dir = ipc_dir;
     }
     config.echo = options.echo;
     Ok(config)
@@ -304,7 +305,7 @@ async fn serve(config: RuntimeConfig) -> Result<(), String> {
         host.workspace_id()
     );
     println!("          data dir {}", config.data_dir().display());
-    println!("          socket   {}", config.socket_path.display());
+    println!("          ipc dir  {}", config.ipc_dir.display());
     println!("          executor {executor}");
 
     let mut server = tokio::spawn(IpcServer::new(host.clone()).serve());
@@ -558,7 +559,7 @@ pub(crate) fn acp_main(args: &[String]) -> i32 {
         data_dir,
         config_dir,
         workspace,
-        socket: None,
+        ipc_dir: None,
         echo: options.echo,
     }) {
         Ok(config) => config,
@@ -1133,21 +1134,21 @@ mod tests {
         );
         config.relocate(data_dir.clone());
         assert_eq!(config.data_dir, data_dir);
-        assert_eq!(config.socket_path, data_dir.join("host.sock"));
+        assert_eq!(config.ipc_dir, data_dir.join("ipc"));
         assert_eq!(config.endpoint_path(), data_dir.join("runtime.json"));
         assert_eq!(config.journal_path(), data_dir.join("journal.jsonl"));
         assert_eq!(config.replay_window, 77, "the settings came along");
     }
 
-    /// A socket the reader named does not follow the move: it is their
-    /// instruction, not a default.
+    /// A connection directory the reader named does not follow the move: it is
+    /// their instruction, not a default.
     #[test]
-    fn a_named_socket_survives_a_relocation() {
-        let mut config = RuntimeConfig::with_data_dir(scratch("socket-before"));
-        let socket = scratch("socket").join("custom.sock");
-        config.socket_path = socket.clone();
-        config.relocate(scratch("socket-after"));
-        assert_eq!(config.socket_path, socket);
+    fn a_named_connection_directory_survives_a_relocation() {
+        let mut config = RuntimeConfig::with_data_dir(scratch("ipc-before"));
+        let ipc_dir = scratch("ipc").join("connections");
+        config.ipc_dir = ipc_dir.clone();
+        config.relocate(scratch("ipc-after"));
+        assert_eq!(config.ipc_dir, ipc_dir);
     }
 
     /// A launch that names no `--data-dir` lets the workspace choose; one that

@@ -37,8 +37,9 @@ pub struct RuntimeConfig {
     /// Directory the agent works in. Its canonical path derives the
     /// `WorkspaceId`, so the identity is stable across restarts.
     pub workspace_root: PathBuf,
-    /// Local IPC socket path. Defaults to `<data_dir>/host.sock`.
-    pub socket_path: PathBuf,
+    /// Directory holding one memory-mapped queue file per client connection.
+    /// Defaults to `<data_dir>/ipc`.
+    pub ipc_dir: PathBuf,
     /// Committed events retained for replay.
     pub replay_window: u64,
     /// Per-subscription live buffer.
@@ -77,7 +78,7 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         let data_dir = PathBuf::from(".bos/bsh-runtime");
         Self {
-            socket_path: data_dir.join("host.sock"),
+            ipc_dir: data_dir.join("ipc"),
             data_dir,
             workspace_root: PathBuf::from("."),
             replay_window: DEFAULT_REPLAY_WINDOW,
@@ -144,7 +145,7 @@ impl RuntimeConfig {
     pub fn with_data_dir(data_dir: impl Into<PathBuf>) -> Self {
         let data_dir = data_dir.into();
         Self {
-            socket_path: data_dir.join("host.sock"),
+            ipc_dir: data_dir.join("ipc"),
             data_dir,
             ..Self::default()
         }
@@ -155,14 +156,15 @@ impl RuntimeConfig {
     /// A surface that serves one workspace keeps its state in that workspace's
     /// own directory while it still reads the `host.toml` of the shared one, so
     /// this runs after [`RuntimeConfig::load`]: the configuration stays what the
-    /// data root describes, and only the journal, audit log, lock and endpoint
-    /// record move. The socket follows the move only when it was the default
-    /// one, so a socket the reader named still wins.
+    /// data root describes, and only the journal, audit log, lock, endpoint
+    /// record and connection directory move. The connection directory follows
+    /// the move only when it was the default one, so a directory the reader
+    /// named still wins.
     pub fn relocate(&mut self, dir: impl Into<PathBuf>) {
         let dir = dir.into();
-        let default_socket = self.data_dir.join("host.sock");
-        if self.socket_path == default_socket {
-            self.socket_path = dir.join("host.sock");
+        let default_ipc = self.data_dir.join("ipc");
+        if self.ipc_dir == default_ipc {
+            self.ipc_dir = dir.join("ipc");
         }
         self.data_dir = dir;
     }
@@ -228,10 +230,13 @@ impl RuntimeConfig {
         self.data_dir.join("host.toml")
     }
 
-    /// Whether the configured socket path is inside the data directory.
+    /// Whether the connection directory is inside the data directory.
+    ///
+    /// The files there are the connection credentials: a queue the Host would
+    /// pick up from another user's directory could be planted by that user.
     #[must_use]
-    pub fn socket_is_private(&self) -> bool {
-        self.socket_path.starts_with(&self.data_dir)
+    pub fn ipc_dir_is_private(&self) -> bool {
+        self.ipc_dir.starts_with(&self.data_dir)
     }
 
     /// Normalize the workspace identity: the canonical directory path.
