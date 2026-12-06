@@ -1,5 +1,40 @@
 # Changelog
 
+## v4.1.31 (2026-12-06)
+
+`bsh acp` gives each folder its own Host. One Host serves one workspace, and the
+lock, journal and endpoint record under a data directory belong to that one
+Host - so a data directory every folder shared belonged to whichever editor
+started first: the second editor attached to it, adopted its workspace, and had
+every `session/new` refused with `unsupported_cwd`. The agent now keeps its
+durable state per workspace, under
+`<bsh data dir>/runtime/workspaces/<folder>-<digest>`, so two editors on two
+projects run side by side while two editors on one project still attach to one
+Host and read one history.
+
+- **The workspace chooses the state directory.** `bsh acp` derives it from the
+  folder it serves: the folder's name, qualified by the first eight hex digits
+  of SHA-256 over its canonical path - a digest that separates `work/api` from
+  `play/api` and, being a plain hash of the path, never moves when the toolchain
+  changes. The same folder always maps to the same directory, so a restart joins
+  the Host it left behind instead of starting a second one.
+- **`--data-dir` is an instruction, not a default.** A launch that names no
+  directory lets the workspace choose; naming `runtime`, the state directory
+  `bsh host` and `bsh tui` serve, is how a client joins the Host they run. The
+  configuration still comes from that shared root's `host.toml`:
+  `RuntimeConfig::relocate` moves the journal, the audit log, the lock and the
+  endpoint record, and the socket only when it was the default one, so the
+  settings the reader edited keep applying to every folder.
+
+`bsh acp` also marks `ask_user` calls. ACP has no question kind, so the call
+stays an ordinary `other`-kind tool call with its standard members unchanged,
+and the questions ride under the protocol's reserved `_meta` key `bsh.askUser`:
+`title` is the first question on one line, and `answers: "next_prompt"` is the
+whole answer contract - what the reader picks arrives as the next
+`session/prompt` for that session. A client that reads the marker draws the
+options as buttons; one that does not reads exactly the call it read before.
+Nothing changes in the Host, the window or the terminal.
+
 ## v4.1.30 (2026-12-06)
 
 `bsh acp` can start a session again. The agent used to serve the workspace the
