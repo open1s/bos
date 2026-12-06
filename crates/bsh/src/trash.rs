@@ -143,6 +143,20 @@ pub(crate) fn park_session(
     dir: &Path,
     log_from: &Path,
 ) -> std::io::Result<PathBuf> {
+    park_session_entry(session, workspace_name, dir, log_from).map(|(path, _)| path)
+}
+
+/// Park one session and hand its envelope back with the path it was written to.
+///
+/// The envelope is what a caller needs to UNDO a park it has to abandon, which
+/// is why parking a whole workspace's chats goes through here: a delete that
+/// fails halfway must put back exactly what it had already taken.
+fn park_session_entry(
+    session: &crate::model::Session,
+    workspace_name: &str,
+    dir: &Path,
+    log_from: &Path,
+) -> std::io::Result<(PathBuf, Envelope)> {
     let payload = serde_json::to_value(session)?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -165,7 +179,7 @@ pub(crate) fn park_session(
     let had_log = log_from.exists();
     park_log(dir, log_from, &envelope)?;
     match stash(dir, &envelope) {
-        Ok(path) => Ok(path),
+        Ok(path) => Ok((path, envelope)),
         Err(error) => {
             if had_log && let Some(parent) = log_from.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -199,12 +213,74 @@ pub(crate) fn park_workspace(
     stash(dir, &envelope)
 }
 
+/// Park a workspace AND the chats that lived in it, as one undoable delete.
+///
+/// A workspace's chats belong to it. Parking only the row let the chats survive
+/// the delete as if they had spilled into whichever workspace happened to be
+/// active next - history the reader never put there, under a workspace they did
+/// not choose. They leave WITH the row instead: each chat is parked as its own
+/// envelope (so one can come back on its own), and the workspace record is
+/// parked only once every chat is in the bin. A failure puts the moved logs back
+/// and drops the envelopes already written, so a refused delete leaves the tree
+/// exactly as it was.
+///
+/// `sessions` pairs each chat with the log directory its pages live in, because
+/// the pages sit beside the document and the park has to move them along with
+/// it.
+pub(crate) fn park_workspace_with_sessions(
+    record: &crate::settings::global::WorkspaceRef,
+    sessions: &[(crate::model::Session, PathBuf)],
+    dir: &Path,
+) -> std::io::Result<PathBuf> {
+    let mut parked: Vec<(PathBuf, Envelope, PathBuf)> = Vec::new();
+    for (session, from) in sessions {
+        match park_session_entry(session, &record.name, dir, from) {
+            Ok((path, envelope)) => parked.push((path, envelope, from.clone())),
+            Err(error) => {
+                unpark(dir, parked);
+                return Err(error);
+            }
+        }
+    }
+    match park_workspace(record, &record.name, dir) {
+        Ok(path) => Ok(path),
+        Err(error) => {
+            unpark(dir, parked);
+            Err(error)
+        }
+    }
+}
+
+/// Undo a park that could not finish: put every moved log back and drop the
+/// envelope that described it.
+///
+/// A source that has reappeared since the park is left alone - the caller's own
+/// data wins over a rollback it did not ask for.
+fn unpark(dir: &Path, parked: Vec<(PathBuf, Envelope, PathBuf)>) {
+    for (path, envelope, from) in parked {
+        let moved = log_dir(dir, &envelope);
+        if moved.exists() && !from.exists() {
+            let _ = fs::create_dir_all(from.parent().unwrap_or(Path::new(".")));
+            let _ = fs::rename(&moved, &from);
+        }
+        purge(&path);
+    }
+}
+
 /// Delete one parked item from disk.
 ///
 /// The bin is already gone from the caller's point of view; this function only
 /// removes the pages and workspace state. It is safe to run on a background
 /// executor because it touches no in-memory state.
 pub(crate) fn purge_entry(entry: &Entry, session_dir: Option<&Path>) {
+    // The park MOVED the pages next to the envelope, so the copy to unlink is
+    // the one in the bin: removing only `workspace/history/<id>` left every
+    // purged chat's transcript and trajectory sitting in the bin for good.
+    if !entry.envelope.log.is_empty()
+        && let Some(bin) = entry.path.parent()
+    {
+        let _ = std::fs::remove_dir_all(log_dir(bin, &entry.envelope));
+    }
     if let Some(session) =
         serde_json::from_value::<crate::model::Session>(entry.envelope.payload.clone()).ok()
         && let Some(session_dir) = session_dir
@@ -326,6 +402,51 @@ mod tests {
 
         assert!(purge(&newer), "purging removes the file");
         assert_eq!(entries(&dir).len(), 1, "and the bin shrinks");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A workspace park takes the chats that lived in it, and each one is its own
+    /// envelope so a single chat can still come back on its own.
+    #[test]
+    fn a_workspace_park_takes_its_chats() {
+        let dir = scratch("workspace-tree");
+        let sessions_dir = dir.join("sessions");
+        let bin = dir.join("bin");
+        let record = crate::settings::global::WorkspaceRef {
+            id: "ws".to_string(),
+            name: "ws".to_string(),
+            root: dir.join("root").to_string_lossy().to_string(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        let chat = crate::model::Session::new("ws", "chat");
+        let log_from = crate::history::History::dir_for(&sessions_dir, &chat.id);
+        fs::create_dir_all(&log_from).expect("the log directory");
+        fs::write(log_from.join("msg-000.parquet"), b"page").expect("a transcript page");
+        let sessions = vec![(chat.clone(), log_from.clone())];
+
+        let parked = park_workspace_with_sessions(&record, &sessions, &bin).expect("parked");
+        assert!(parked.is_file(), "the workspace envelope is written");
+        let listed = entries(&bin);
+        assert_eq!(
+            listed.len(),
+            2,
+            "the workspace and its chat are both parked"
+        );
+        let chat_entry = listed
+            .iter()
+            .find(|entry| entry.kind() == Some(Kind::Session))
+            .expect("the chat is parked");
+        assert_eq!(chat_entry.envelope.workspace, "ws");
+        assert_eq!(chat_entry.envelope.workspace_name, "ws");
+        assert!(
+            !log_from.exists(),
+            "the pages moved into the bin with the document"
+        );
+        assert!(
+            log_dir(&bin, &chat_entry.envelope).is_dir(),
+            "so restoring the chat can move them back"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

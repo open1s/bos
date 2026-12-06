@@ -20081,8 +20081,14 @@ fn a_parked_chat_can_be_deleted_for_good() {
     std::fs::write(log.join("traj-000.parquet"), b"page").expect("a trajectory page");
 
     assert!(state.delete_session(&id));
-    let path = state.trash()[0].path.clone();
+    let entry = state.trash()[0].clone();
+    let path = entry.path.clone();
+    let parked_log = crate::trash::log_dir(&state.settings.trash_dir(), &entry.envelope);
     assert!(path.exists(), "the envelope is on disk");
+    assert!(
+        parked_log.is_dir(),
+        "the transcript pages moved into the bin"
+    );
 
     assert!(state.purge_trashed(&path));
 
@@ -20091,6 +20097,11 @@ fn a_parked_chat_can_be_deleted_for_good() {
         !log.exists(),
         "and takes the transcript and trajectory pages with it: {}",
         log.display()
+    );
+    assert!(
+        !parked_log.exists(),
+        "including the copy the park moved into the bin: {}",
+        parked_log.display()
     );
     assert!(state.trash().is_empty());
     assert!(
@@ -24578,14 +24589,25 @@ fn renaming_a_workspace_keeps_its_chats() {
     );
 }
 
-/// Deleting a workspace removes the row and REHOMES its chats: a list row going
-/// away must not take a transcript with it.
+/// Deleting a workspace deletes its chats: they must not survive as rows under
+/// whichever workspace becomes active next.
+///
+/// The delete used to move every chat of the deleted workspace onto the
+/// survivor, so a workspace could be removed and its history quietly reappear in
+/// a neighbour the reader never put it in. The row and its chats now leave
+/// together, each parked so the whole delete is undoable.
 #[test]
-fn deleting_a_workspace_rehomes_its_chats() {
+fn deleting_a_workspace_deletes_its_chats() {
     let mut state = state_with_workspace_tree("ws-delete");
     let first = state.settings.global.general.active_workspace.clone();
     let chat = state.new_session().expect("a chat in the first workspace");
-    // A second workspace, so the delete has somewhere to rehome to.
+    let session_dir = state.store.dir_for_id(&chat);
+    let document = session_dir.join(format!("{chat}.json"));
+    assert!(document.is_file(), "the chat document is on disk");
+    let log = crate::history::History::dir_for(&session_dir, &chat);
+    std::fs::create_dir_all(&log).expect("the log directory");
+    std::fs::write(log.join("msg-000.parquet"), b"page").expect("a transcript page");
+    // A second workspace, so a leaked chat would have somewhere to land.
     let second = state
         .settings
         .note_workspace("second", "/tmp/bsh-delete-second");
@@ -24602,9 +24624,6 @@ fn deleting_a_workspace_rehomes_its_chats() {
             .any(|workspace| workspace.id == first),
         "the row is gone"
     );
-    // The seeded state already registers the launch directory, so the
-    // survivor is whichever workspace is first after the delete - the point is
-    // that the active id moved to a REGISTERED one and the chat followed it.
     let active = state.settings.global.general.active_workspace.clone();
     assert_ne!(active, first, "the deleted workspace cannot stay active");
     assert!(
@@ -24616,10 +24635,46 @@ fn deleting_a_workspace_rehomes_its_chats() {
             .any(|workspace| workspace.id == active),
         "the active id is a workspace that still exists"
     );
-    let kept = state.store.session(&chat).expect("the chat is not deleted");
+    assert!(
+        state.store.session(&chat).is_none(),
+        "the chat left with its workspace instead of escaping into `{active}`"
+    );
+    assert!(!document.is_file(), "and its document is off the workspace");
+    assert!(
+        !log.exists(),
+        "and its transcript pages went to the bin with it"
+    );
+
+    // Undo is per item: the bin holds the workspace AND the chat.
+    let parked = state.trash();
+    let workspace_entry = parked
+        .iter()
+        .find(|entry| {
+            entry.kind() == Some(crate::trash::Kind::Workspace) && entry.envelope.workspace == first
+        })
+        .map(|entry| entry.path.clone())
+        .expect("the workspace is parked");
+    let chat_entry = parked
+        .iter()
+        .find(|entry| {
+            entry.kind() == Some(crate::trash::Kind::Session) && entry.envelope.workspace == first
+        })
+        .map(|entry| entry.path.clone())
+        .expect("the chat is parked with its workspace");
+
+    assert!(
+        state.restore_trashed(&workspace_entry),
+        "the workspace comes back"
+    );
+    assert!(state.restore_trashed(&chat_entry), "and so does the chat");
+    let kept = state.store.session(&chat).expect("the chat is restored");
     assert_eq!(
-        kept.workspace, active,
-        "and it is rehomed onto the workspace that remains"
+        kept.workspace, first,
+        "into the workspace it was deleted from"
+    );
+    assert!(
+        crate::history::History::dir_for(&state.store.dir_for_id(&chat), &chat).is_dir(),
+        "with its transcript pages back beside it"
     );
     let _ = second;
 }
@@ -40022,22 +40077,28 @@ fn the_memory_pane_searches_and_supersedes(cx: &mut TestAppContext) {
 fn deleting_a_workspace_is_parked_asynchronously(cx: &mut TestAppContext) {
     init_test_app(cx);
     let (harness, cx) = cx.add_window_view(move |window, cx| {
-        let state = state_with_workspace_tree("workspace-delete-async");
+        let mut state = state_with_workspace_tree("workspace-delete-async");
+        state
+            .new_session()
+            .expect("a chat in the workspace about to be deleted");
         let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
         Harness { shell }
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
-    let id = cx.update(|_, cx| {
-        shell.read(cx).state.settings.global.workspaces[0]
-            .id
-            .clone()
+    // The chat names the workspace it was opened in, and that is the workspace
+    // the delete has to take: deleting some other row would leave this chat
+    // behind and prove nothing.
+    let (id, chat) = cx.update(|_, cx| {
+        let state = &shell.read(cx).state;
+        let chat = state.store.list().first().cloned().expect("the new chat");
+        (chat.workspace.clone(), chat.id.clone())
     });
     cx.update(|_, cx| {
         shell.update(cx, |this, cx| this.delete_workspace(&id, cx));
     });
     cx.run_until_parked();
-    let (gone, parked) = cx.update(|_, cx| {
+    let (gone, parked, chat_parked, chat_gone, escaped) = cx.update(|_, cx| {
         let shell = shell.read(cx);
         (
             shell
@@ -40051,10 +40112,30 @@ fn deleting_a_workspace_is_parked_asynchronously(cx: &mut TestAppContext) {
                 entry.kind() == Some(crate::trash::Kind::Workspace)
                     && entry.envelope.workspace == id
             }),
+            shell.state.trash().iter().any(|entry| {
+                entry.kind() == Some(crate::trash::Kind::Session) && entry.envelope.workspace == id
+            }),
+            shell.state.store.session(&chat).is_none(),
+            shell
+                .state
+                .store
+                .list()
+                .iter()
+                .map(|session| (session.id.clone(), session.workspace.clone()))
+                .collect::<Vec<_>>(),
         )
     });
     assert!(gone, "the workspace row is gone");
     assert!(parked, "and its record is in the bin");
+    assert!(chat_parked, "and its chats are parked with it");
+    assert!(
+        chat_gone,
+        "the chat row left with the workspace it lived in"
+    );
+    assert!(
+        escaped.iter().all(|(_, workspace)| *workspace != id),
+        "no chat row outlives the workspace it lived in: {escaped:?}"
+    );
 }
 
 #[gpui::test]

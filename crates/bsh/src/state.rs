@@ -727,12 +727,17 @@ pub(crate) struct FederationPeerView {
 
 /// Everything the shell renders from.
 /// Everything a background workspace park needs.
+#[derive(Clone)]
 pub(crate) struct PreparedWorkspace {
     pub(crate) record: crate::settings::global::WorkspaceRef,
     pub(crate) trash_dir: std::path::PathBuf,
+    /// The chats that lived in the workspace. They leave with it, each parked as
+    /// its own envelope, so a delete is one undoable act per chat.
+    pub(crate) sessions: Vec<PreparedSession>,
 }
 
 /// Everything a background session park needs, detached from AppState.
+#[derive(Clone)]
 pub(crate) struct PreparedSession {
     pub(crate) session: crate::model::Session,
     pub(crate) workspace_name: String,
@@ -1959,29 +1964,41 @@ impl AppState {
 
     /// Delete a workspace from the list.
     ///
-    /// The registry entry goes, and its sessions are REHOMED onto the workspace
-    /// that becomes active rather than deleted: a row leaving a list must not
-    /// take a transcript with it. Deleting the last one leaves none, which the
-    /// sidebar and the hero both handle as "no workspace".
+    /// The registry entry goes, and it takes its chats with it: leaving them
+    /// behind would hand history the reader never put there to whichever
+    /// workspace becomes active next, which reads as the chats escaping into a
+    /// neighbour. Both the workspace and every chat in it are parked first, so
+    /// the whole delete can be undone from the bin. Deleting the last workspace
+    /// leaves none, which the sidebar and the hero both handle as "no
+    /// workspace".
     #[cfg(test)]
     pub(crate) fn delete_workspace(&mut self, id: &str) -> bool {
         let Some(prepared) = self.prepare_delete_workspace(id) else {
             return false;
         };
-        if crate::trash::park_workspace(
+        let sessions: Vec<(crate::model::Session, std::path::PathBuf)> = prepared
+            .sessions
+            .iter()
+            .map(|parked| (parked.session.clone(), parked.log_from.clone()))
+            .collect();
+        if crate::trash::park_workspace_with_sessions(
             &prepared.record,
-            &prepared.record.name,
+            &sessions,
             &prepared.trash_dir,
         )
         .is_err()
         {
             return false;
         }
-        self.finish_delete_workspace(&prepared.record)
+        self.finish_delete_workspace(&prepared)
     }
 
-    /// Collect the record and bin path before a background park.
-    pub(crate) fn prepare_delete_workspace(&self, id: &str) -> Option<PreparedWorkspace> {
+    /// Collect the record, its chats and the bin path before a background park.
+    ///
+    /// Every chat's turn is stopped here, because its files are about to move
+    /// and a live turn would write a document back into the directory the
+    /// delete is emptying.
+    pub(crate) fn prepare_delete_workspace(&mut self, id: &str) -> Option<PreparedWorkspace> {
         let record = self
             .settings
             .global
@@ -1989,18 +2006,66 @@ impl AppState {
             .iter()
             .find(|workspace| workspace.id == id)
             .cloned()?;
+        let ids: Vec<String> = self
+            .store
+            .sessions
+            .iter()
+            .filter(|session| session.workspace == id)
+            .map(|session| session.id.clone())
+            .collect();
+        let trash_dir = self.settings.trash_dir();
+        let mut sessions = Vec::with_capacity(ids.len());
+        for session_id in ids {
+            self.stop_session_turns(&session_id);
+            let Some(session) = self.store.session(&session_id).cloned() else {
+                continue;
+            };
+            let log_from =
+                crate::history::History::dir_for(&self.store.dir_for_id(&session_id), &session_id);
+            sessions.push(PreparedSession {
+                session,
+                workspace_name: record.name.clone(),
+                trash_dir: trash_dir.clone(),
+                log_from,
+            });
+        }
         Some(PreparedWorkspace {
-            trash_dir: self.settings.trash_dir(),
             record,
+            trash_dir,
+            sessions,
         })
     }
 
     /// Apply the registry and store changes after the park succeeded.
-    pub(crate) fn finish_delete_workspace(
-        &mut self,
-        record: &crate::settings::global::WorkspaceRef,
-    ) -> bool {
-        let id = record.id.as_str();
+    ///
+    /// The workspace's chats are already in the bin, so they are dropped from
+    /// the list here: a deleted workspace must not leave rows behind under a
+    /// neighbour's name. When the chat the shell was showing just left, the
+    /// selection moves to the first one that remains.
+    pub(crate) fn finish_delete_workspace(&mut self, prepared: &PreparedWorkspace) -> bool {
+        let id = prepared.record.id.as_str();
+        for parked in &prepared.sessions {
+            let session = &parked.session;
+            self.store.remove(&session.id);
+            self.forget_session(&session.id);
+            crate::extension::publish(
+                crate::extension::topics::SESSION_DELETED,
+                serde_json::json!({ "session": session.id, "title": session.title }),
+            );
+        }
+        if self
+            .active_id
+            .as_deref()
+            .is_some_and(|active| self.store.session(active).is_none())
+        {
+            let next = self
+                .store
+                .sessions
+                .first()
+                .map(|session| session.id.clone());
+            self.active_id = next.clone();
+            self.settings.global.general.active_session = next.unwrap_or_default();
+        }
         let before = self.settings.global.workspaces.len();
         self.settings
             .global
@@ -2022,12 +2087,46 @@ impl AppState {
         self.settings.global.general.active_workspace = next.clone();
         self.sync_store_roots();
         if !next.is_empty() {
+            // A chat that still names the deleted workspace - one an older build
+            // left behind, or a row the park could not take - would be invisible
+            // to every row, so it follows the survivor. A delete from this build
+            // does not rely on it: its chats left with the workspace.
             self.store.rehome_orphans(&next);
         }
         let _ = self.settings.save();
         self.refresh_mcp();
         true
     }
+
+    /// Stop whatever one chat is running and forget the per-turn bookkeeping
+    /// around it.
+    ///
+    /// Shared by a chat delete and a workspace delete, because both remove rows
+    /// that may be streaming: the turn has to stop before its files move.
+    fn stop_session_turns(&mut self, id: &str) {
+        if self.streams.contains_key(id) {
+            self.stop(id);
+        } else {
+            self.runner.stop(id);
+            self.steer_mailboxes.remove(id);
+            self.turn_extension_activations.remove(id);
+            self.turn_agents.remove(id);
+            self.restore_orphan_steers(id);
+        }
+        if self.streams.is_empty() {
+            self.turn_started = None;
+        }
+    }
+
+    /// Forget everything the window holds about one chat row.
+    fn forget_session(&mut self, id: &str) {
+        self.inbox.remove(id);
+        self.steering.retain(|_, steering| steering.session != id);
+        self.plans.remove(id);
+        self.goals.remove(id);
+        self.turn_policy_generation.remove(id);
+    }
+
     /// Create a chat in the named workspace and select it.
     ///
     /// Different from [`AppState::set_workspace`]: that one MOVES the chat under
@@ -2091,18 +2190,7 @@ impl AppState {
     /// leave the session intact.
     pub(crate) fn prepare_delete_session(&mut self, id: &str) -> Option<PreparedSession> {
         crate::session_access::SessionRead::new(&self.store).session(id)?;
-        if self.streams.contains_key(id) {
-            self.stop(id);
-        } else {
-            self.runner.stop(id);
-            self.steer_mailboxes.remove(id);
-            self.turn_extension_activations.remove(id);
-            self.turn_agents.remove(id);
-            self.restore_orphan_steers(id);
-        }
-        if self.streams.is_empty() {
-            self.turn_started = None;
-        }
+        self.stop_session_turns(id);
         let session = crate::session_access::SessionRead::new(&self.store)
             .session(id)?
             .clone();
@@ -2130,11 +2218,7 @@ impl AppState {
             return false;
         }
         let id = session.id.as_str();
-        self.inbox.remove(id);
-        self.steering.retain(|_, steering| steering.session != id);
-        self.plans.remove(id);
-        self.goals.remove(id);
-        self.turn_policy_generation.remove(id);
+        self.forget_session(id);
         crate::extension::publish(
             crate::extension::topics::SESSION_DELETED,
             serde_json::json!({ "session": id, "title": session.title }),
@@ -2233,23 +2317,6 @@ impl AppState {
         true
     }
 
-    /// Delete a parked item for good.
-    /// Remove the bsh state folder inside a workspace root.
-    ///
-    /// Only that one directory: a purge removes bsh own state (annotations, the
-    /// terminal policy, the trace index) and never the workspace files. An empty
-    /// or unknown root removes nothing.
-    #[cfg(test)]
-    fn remove_workspace_state(root: &std::path::Path) {
-        if root.as_os_str().is_empty() {
-            return;
-        }
-        let state = root.join(".bsh");
-        if state.is_dir() {
-            let _ = std::fs::remove_dir_all(state);
-        }
-    }
-
     /// Resolve the background half of a permanent delete.
     pub(crate) fn prepare_purge(
         &self,
@@ -2265,40 +2332,18 @@ impl AppState {
         Some((entry, session_dir))
     }
 
+    /// Delete a parked item for good.
+    ///
+    /// The bin holds a chat's pages beside its envelope and a workspace's
+    /// `.bsh` state under its root, so the purge goes through the one function
+    /// that removes both - the window's own path uses the same one.
     #[cfg(test)]
     pub(crate) fn purge_trashed(&mut self, path: &std::path::Path) -> bool {
-        // A parked session's Parquet log outlives its document: the bin holds the
-        // document, the pages never moved. Purging has to take them too, or every
-        // deleted chat leaves its transcript behind on disk.
-        if let Some(entry) = crate::trash::entries(&self.settings.trash_dir())
-            .into_iter()
-            .find(|entry| entry.path == path)
-        {
-            if entry.kind() == Some(crate::trash::Kind::Session)
-                && let Ok(session) =
-                    serde_json::from_value::<crate::model::Session>(entry.envelope.payload.clone())
-            {
-                // The log lives under the session's WORKSPACE directory, not
-                // the store root. The old path named `root/history/<id>`, a
-                // directory that never existed, so every purge left the
-                // transcript and the trajectory behind on disk.
-                let session_dir = self.store.dir_for_workspace(&session.workspace);
-                let dir = crate::history::History::dir_for(&session_dir, &session.id);
-                let _ = std::fs::remove_dir_all(dir);
-            }
-            // Removing a workspace also removes the state bsh wrote into it: its
-            // `.bsh` folder carries the annotations, the terminal policy and the
-            // trace index for that root. The folder itself is never touched - only
-            // the one directory bsh owns inside it.
-            if entry.kind() == Some(crate::trash::Kind::Workspace)
-                && let Ok(workspace) = serde_json::from_value::<crate::settings::global::WorkspaceRef>(
-                    entry.envelope.payload.clone(),
-                )
-            {
-                Self::remove_workspace_state(std::path::Path::new(&workspace.root));
-            }
-        }
-        crate::trash::purge(path)
+        let Some((entry, session_dir)) = self.prepare_purge(path) else {
+            return false;
+        };
+        crate::trash::purge_entry(&entry, session_dir.as_deref());
+        !path.exists()
     }
     /// Whether a message can be the point a branch starts from.
     ///

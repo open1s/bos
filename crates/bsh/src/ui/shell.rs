@@ -7617,17 +7617,27 @@ impl Shell {
             return;
         };
         cx.spawn(async move |this, cx| {
-            let record = prepared.record.clone();
-            let trash_dir = prepared.trash_dir.clone();
-            let parked = cx
-                .background_executor()
-                .spawn(async move {
-                    crate::trash::park_workspace(&record, &record.name, &trash_dir).is_ok()
-                })
-                .await;
+            let parked = {
+                let prepared = prepared.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let sessions: Vec<(crate::model::Session, std::path::PathBuf)> = prepared
+                            .sessions
+                            .iter()
+                            .map(|parked| (parked.session.clone(), parked.log_from.clone()))
+                            .collect();
+                        crate::trash::park_workspace_with_sessions(
+                            &prepared.record,
+                            &sessions,
+                            &prepared.trash_dir,
+                        )
+                        .is_ok()
+                    })
+                    .await
+            };
             let _ = this.update(cx, |shell, cx| {
                 if parked {
-                    shell.state.finish_delete_workspace(&prepared.record);
+                    shell.state.finish_delete_workspace(&prepared);
                     // The file pane's paths belonged to the deleted root.
                     shell.refile_workspace(cx);
                 }

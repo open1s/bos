@@ -4411,3 +4411,35 @@ archived chats, subagent runs, and chats whose workspace is no longer registered
 are not offered, so a removed chat cannot come back through the picker. Pinned by
 `the_at_session_rows_switch_and_hide_removed_chats` (Enter switches, archived
 chat drops out, `delete_session` drops out).
+
+Round 199: deleting a workspace now takes its chats with it. It used to drop
+only the registry row and REHOME every chat of that workspace onto whichever
+workspace became active (`finish_delete_workspace` called
+`store.rehome_orphans(active)`), so a delete looked clean while the history
+reappeared under a neighbour the reader never put it there - the chats
+"escaped" rather than being deleted.
+
+`prepare_delete_workspace` now collects the workspace's chats (stopping each
+turn first, because its files are about to move), `trash::park_workspace_with_sessions`
+parks every chat as its OWN envelope - pages moved into the bin beside it - and
+the workspace record only after all of them, rolling the moved logs back if any
+step fails, and `finish_delete_workspace` drops each row plus its per-chat state
+(`stop_session_turns`/`forget_session`, shared with a chat delete). `rehome_orphans`
+stays, but only as the net for rows an older build left behind; a delete from
+this build does not depend on it. The whole delete is still one undoable act per
+item, so the bin can bring back the workspace, a single chat, or both.
+
+`purge_entry` had to follow: the park MOVES the transcript pages next to the
+envelope, and purging only unlinked `workspace/history/<id>`, so every
+permanently deleted chat left its transcript and trajectory sitting in the bin
+for good. It now removes the log directory beside the parked envelope.
+
+Evidence: `deleting_a_workspace_deletes_its_chats` (row gone, document off the
+workspace root, pages in the bin, restore puts both back into the ORIGINAL
+workspace instead of the survivor), `a_workspace_park_takes_its_chats`,
+`a_parked_chat_can_be_deleted_for_good` (the parked copy is gone too), and
+`deleting_a_workspace_is_parked_asynchronously`, which now deletes the workspace
+the chat actually names - deleting `workspaces[0]` had been exercising a
+different workspace, so its "no chat escapes" assert could never fail.
+Trap: the full `--lib` suite needs `ulimit -n 8192` here; at the default 256 it
+fails ~1286 tests with `Too many open files`, which reads like a regression.
