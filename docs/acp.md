@@ -16,9 +16,18 @@ Design and scope: [RFC: ACP integration on the shared BSH runtime](./rfc/acp-sha
 
     bsh acp [--data-dir <dir>] [--workspace <dir>] [--echo]
 
-- `--workspace` is the folder the editor opened; a `session/new` with the same
-  `cwd` is accepted, any other folder is refused with `unsupported_cwd` instead
-  of quietly running turns outside the boundary the Host enforces.
+- Without `--workspace` the agent serves the folder the editor started it in,
+  which is the folder the editor has open and the `cwd` its `session/new` names;
+  a `session/new` for any other folder is refused with `unsupported_cwd` instead
+  of quietly running turns outside the boundary the Host enforces. `--workspace`
+  pins the folder outright, for a client that starts the agent elsewhere and
+  still wants a fixed project.
+- The Host is the authority on the folder, not this process. One Host serves one
+  workspace, chosen when it opened, so attaching to a Host another BSH surface
+  started means serving *its* folder; if that is not the folder the editor
+  opened, `session/new` is refused and the log names both folders. Point the
+  editor's `--data-dir` at its own state directory when it must serve a project
+  while another BSH surface serves a different one.
 - `--data-dir` is the Host's state directory, the same one the window and
   `bsh tui` use. The agent attaches to the Host that already serves it and
   starts one only when none is running; it never stops a Host it did not start.
@@ -38,7 +47,7 @@ Zed, in `settings.json`:
   "agent_servers": {
     "bsh": {
       "command": "bsh",
-      "args": ["acp", "--workspace", "/absolute/path/to/project"]
+      "args": ["acp"]
     }
   }
 }
@@ -46,6 +55,9 @@ Zed, in `settings.json`:
 
 Any other client that launches an agent as a child process over stdio works the
 same way; the agent needs no port, no token and no discovery file of its own.
+Zed starts the command inside the folder it has open, so the agent serves that
+project without an argument. A client that does not start the agent in the
+project directory should pass `--workspace`.
 
 ## What the agent supports
 

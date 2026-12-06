@@ -31,7 +31,7 @@ use crate::runtime::audit::{AuditLog, AuditRecord};
 use crate::runtime::authz::{Access, Authz, Principal};
 use crate::runtime::config::RuntimeConfig;
 use crate::runtime::contract::{
-    ApprovalDecision, ApprovalRequest, ApprovalStatus, ApprovalTarget, ApprovalView,
+    ApprovalDecision, ApprovalRequest, ApprovalStatus, ApprovalTarget, ApprovalView, CatalogueView,
     CommandEnvelope, CommandOutcome, CommandPayload, ControlEnvelope, ControlPayload, Cursor,
     CursorExpired, EventEnvelope, EventPayload, ExecutionActivity, ExecutionStatus, GoalState,
     HostActivity, HostPhase, HostStatus, ImageAttachment, ImageRef, ImageView, MAX_IMAGE_BYTES,
@@ -1399,7 +1399,14 @@ impl Core {
                 snapshot: Box::new(self.snapshot(&inner)),
             },
             QueryPayload::Catalogue => QueryResult::Catalogue {
-                catalogue: self.executor.catalogue(),
+                // The folder this Host serves is the one its turns run in, and
+                // it is the one fact a client that attached to a Host it did not
+                // start cannot learn any other way: the executor's catalogue
+                // knows providers, not where they will be asked to work.
+                catalogue: CatalogueView {
+                    workspace_root: self.config.canonical_workspace().display().to_string(),
+                    ..self.executor.catalogue()
+                },
             },
             QueryPayload::Memories { query } => QueryResult::Memories {
                 report: self.executor.memories(query.as_deref()),

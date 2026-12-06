@@ -500,6 +500,62 @@ fn the_first_prompt_names_the_thread_and_the_editor_hears_it() {
     fixture.stop();
 }
 
+/// The Host is the authority on the folder an agent serves. Attaching to a Host
+/// another surface started must not make this process claim a folder nothing
+/// serves: an editor's `session/new` names the folder it has open, and a served
+/// folder that was not the Host's refused every one of them as `unsupported_cwd`.
+#[test]
+fn the_host_folder_is_the_folder_served() {
+    let asked = PathBuf::from("/editor/project");
+    let host = PathBuf::from("/desktop/workspace");
+    assert_eq!(
+        super::adopted_workspace(asked.clone(), Some(host.clone())),
+        host,
+        "a Host another surface started keeps serving its own folder"
+    );
+    assert_eq!(
+        super::adopted_workspace(asked.clone(), None),
+        asked,
+        "a Host that names no folder leaves the launch's answer"
+    );
+    assert_eq!(
+        super::adopted_workspace(asked.clone(), Some(PathBuf::new())),
+        asked,
+        "an empty name is no name"
+    );
+}
+
+/// An editor's agent attaching to the Host the desktop already runs must accept
+/// the folder that Host serves, even though it was launched somewhere else. A
+/// served folder taken from the launch instead refused the editor's every
+/// `session/new` as `unsupported_cwd`, so no turn could ever start.
+#[test]
+fn a_session_opens_in_the_folder_the_host_serves() {
+    let fixture = Fixture::start();
+    let launched = std::env::temp_dir().join(format!("bsh-acp-launch-{}", std::process::id()));
+    std::fs::create_dir_all(&launched).expect("a launch folder");
+    let mut agent = Agent::start(&fixture.data_dir, &launched);
+
+    agent.ok("initialize", initialize_params());
+    let (new, _) = agent.ok(
+        "session/new",
+        json!({ "cwd": fixture.workspace, "mcpServers": [] }),
+    );
+    assert!(new["sessionId"].as_str().is_some(), "{new}");
+
+    // The launch folder is still outside this Host's workspace, so a session
+    // there keeps the refusal it always was.
+    let outside = agent.refused(
+        "session/new",
+        json!({ "cwd": launched.display().to_string(), "mcpServers": [] }),
+    );
+    assert_eq!(outside["data"]["code"], "unsupported_cwd");
+
+    agent.close();
+    fixture.stop();
+    let _ = std::fs::remove_dir_all(&launched);
+}
+
 #[test]
 fn the_adapter_refuses_what_it_cannot_serve() {
     let fixture = Fixture::start();

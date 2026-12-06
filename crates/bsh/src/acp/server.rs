@@ -1564,6 +1564,11 @@ impl<W: Write> Server<W> {
         if requested.starts_with(&self.workspace) {
             Ok(())
         } else {
+            log::warn!(
+                "refusing a session in {}: this agent serves {}",
+                requested.display(),
+                self.workspace.display()
+            );
             Err(RpcError::new(
                 INVALID_PARAMS,
                 format!(
@@ -1619,9 +1624,23 @@ where
     R: Read + Send + 'static,
     W: Write,
 {
-    let workspace = std::fs::canonicalize(&workspace).unwrap_or(workspace);
+    let asked = std::fs::canonicalize(&workspace).unwrap_or(workspace);
     let (client, frames) = RuntimeClient::connect(data_dir, client_info())
         .map_err(|error| format!("cannot reach the Runtime Host: {error}"))?;
+    // The Host is the authority on the folder it serves. This process either
+    // started one for the folder it was launched in, or attached to the Host
+    // another BSH surface already runs - and that one keeps serving its own
+    // folder whatever this launch asked for. Taking the Host's answer is what
+    // keeps `session/new` honest: the cwd an editor sends is checked against
+    // the folder the turns really run in, not against a folder nothing serves.
+    let workspace = adopted_workspace(asked.clone(), host_workspace(&client));
+    if workspace != asked {
+        log::warn!(
+            "the Runtime Host this agent attached to serves {}; this launch asked for {}",
+            workspace.display(),
+            asked.display()
+        );
+    }
     client
         .subscribe(None)
         .map_err(|error| format!("cannot subscribe to the Runtime Host: {error}"))?;
@@ -1672,6 +1691,33 @@ where
 /// sleeping a whole bound on a large one.
 fn expire_tick(turn_silence: Duration) -> Duration {
     (turn_silence / 4).clamp(Duration::from_millis(50), Duration::from_secs(1))
+}
+
+/// The folder the Host this connection reached actually serves.
+///
+/// One Host serves one workspace, chosen when it opened, and a client that
+/// attached to a Host another process started cannot learn it any other way.
+/// The catalogue names the directory canonicalized, the same spelling a
+/// `session/new` cwd is compared against.
+fn host_workspace(client: &RuntimeClient) -> Option<PathBuf> {
+    let root = PathBuf::from(client.catalogue().ok()?.workspace_root);
+    if root.as_os_str().is_empty() {
+        return None;
+    }
+    Some(std::fs::canonicalize(&root).unwrap_or(root))
+}
+
+/// The folder this agent serves: the Host's own, when it named one.
+///
+/// `asked` is what the launch resolved - `--workspace`, or the directory the
+/// editor started this process in. It is the answer only when the Host named
+/// nothing, which is the case of a Host that predates the field rather than one
+/// that serves another folder.
+fn adopted_workspace(asked: PathBuf, host_root: Option<PathBuf>) -> PathBuf {
+    match host_root {
+        Some(root) if !root.as_os_str().is_empty() => root,
+        _ => asked,
+    }
 }
 
 fn client_info() -> ClientInfo {

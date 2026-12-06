@@ -93,7 +93,8 @@ written to <bsh data dir>/log.
 options:
   --data-dir <dir>   durable state directory (default <bsh data dir>/runtime)
   --workspace <dir>  directory the agent works in; a session whose cwd is
-                     outside it is refused (default the workspace bsh has open)
+                     outside it is refused (default the directory this agent
+                     was started in)
   --echo             answer with the deterministic echo executor instead of the
                      configured model
   --help             show this message
@@ -503,9 +504,15 @@ pub(crate) fn acp_main(args: &[String]) -> i32 {
     let _ = std::fs::create_dir_all(&log_dir);
     logging::init_tracing_file_only(&log_dir, "bsh-acp");
     reclaim_leftover_engines();
+    // An editor starts this agent inside the folder it has open, and every
+    // `session/new` names that folder. Serving the desktop's last workspace
+    // instead refused each one with `unsupported_cwd`, so the editor could
+    // never start a turn: the agent serves the directory it was started in,
+    // exactly as `bsh tui` does, and `--workspace` still names one outright.
+    let workspace = launched_workspace(options.workspace, std::env::current_dir().ok());
     let config = match build_config(HostOptions {
         data_dir: options.data_dir,
-        workspace: options.workspace,
+        workspace,
         socket: None,
         echo: options.echo,
     }) {
@@ -563,7 +570,7 @@ fn tui_config(options: &TuiOptions) -> RuntimeConfig {
     // makes it the workspace. `--workspace` still names the folder outright, and
     // only a shell with no readable cwd falls back to the one the desktop last
     // had open.
-    let root = terminal_workspace(options.workspace.clone(), std::env::current_dir().ok());
+    let root = launched_workspace(options.workspace.clone(), std::env::current_dir().ok());
     let settings = shell_settings(root.as_deref());
     apply_shell_settings(&mut config, &settings);
     if let Some(root) = root {
@@ -577,15 +584,16 @@ fn tui_config(options: &TuiOptions) -> RuntimeConfig {
     config
 }
 
-/// The folder a terminal Host serves.
+/// The folder a launched Host serves.
 ///
 /// An explicit `--workspace` is the reader naming the folder, so it wins. A
-/// terminal started without one serves the directory it was started in: a
-/// shell in a checkout is the same statement the window's picker makes, and a
-/// Host that served some other folder would run every turn somewhere the
-/// reader is not looking. `None` leaves the decision to the shell's settings,
-/// which is the only remaining source when the cwd cannot be read.
-fn terminal_workspace(explicit: Option<PathBuf>, cwd: Option<PathBuf>) -> Option<PathBuf> {
+/// surface started without one - the terminal, or the ACP agent an editor
+/// starts in its project - serves the directory it was started in: a shell in
+/// a checkout is the same statement the window's picker makes, and a Host that
+/// served some other folder would run every turn somewhere the reader is not
+/// looking. `None` leaves the decision to the shell's settings, which is the
+/// only remaining source when the cwd cannot be read.
+fn launched_workspace(explicit: Option<PathBuf>, cwd: Option<PathBuf>) -> Option<PathBuf> {
     if let Some(root) = explicit {
         // An empty flag is no flag; it must not become the process root or
         // silently fall back to another folder.
@@ -781,30 +789,31 @@ mod tests {
         assert_eq!(config.workspace_root, root);
     }
 
-    /// `bsh tui` serves the folder it was started in, so a terminal opened in a
-    /// checkout runs its turns there instead of in whatever workspace the
-    /// window last had open. `--workspace` still names a folder outright, and a
-    /// shell whose cwd cannot be read keeps the configured one.
+    /// `bsh tui` and `bsh acp` serve the folder they were started in, so a
+    /// terminal opened in a checkout - or an editor opened in a project - runs
+    /// its turns there instead of in whatever workspace the window last had
+    /// open. `--workspace` still names a folder outright, and a launch whose cwd
+    /// cannot be read keeps the configured one.
     #[test]
     fn the_terminal_serves_the_folder_it_was_started_in() {
         let here = scratch("terminal-cwd");
         let named = scratch("terminal-named");
         assert_eq!(
-            terminal_workspace(None, Some(here.clone())),
+            launched_workspace(None, Some(here.clone())),
             Some(std::fs::canonicalize(&here).expect("the scratch root")),
             "the cwd is canonicalized before it becomes a workspace root"
         );
         // An explicit flag outranks the directory, so a client can point at a
         // project it is not standing in.
         assert_eq!(
-            terminal_workspace(Some(named.clone()), Some(scratch("terminal-elsewhere"))),
+            launched_workspace(Some(named.clone()), Some(scratch("terminal-elsewhere"))),
             Some(named)
         );
         // No readable directory is the one case that defers to the settings.
-        assert_eq!(terminal_workspace(None, None), None);
+        assert_eq!(launched_workspace(None, None), None);
         // An empty path is no path: it must not become the process root.
         assert_eq!(
-            terminal_workspace(Some(PathBuf::new()), Some(PathBuf::new())),
+            launched_workspace(Some(PathBuf::new()), Some(PathBuf::new())),
             None
         );
     }
@@ -866,7 +875,7 @@ mod tests {
         std::fs::create_dir_all(root.join(".bsh").join("sessions")).expect("a session store");
         let nested = root.join("crates").join("bsh");
         std::fs::create_dir_all(&nested).expect("a nested folder");
-        let resolved = terminal_workspace(None, Some(nested.clone()));
+        let resolved = launched_workspace(None, Some(nested.clone()));
         assert_eq!(
             resolved
                 .as_deref()
@@ -876,7 +885,7 @@ mod tests {
         );
         let explicit = scratch("explicit-root");
         assert_eq!(
-            terminal_workspace(Some(explicit.clone()), Some(nested)),
+            launched_workspace(Some(explicit.clone()), Some(nested)),
             Some(explicit),
             "an explicit --workspace wins"
         );
