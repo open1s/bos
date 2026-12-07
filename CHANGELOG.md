@@ -1,5 +1,54 @@
 # Changelog
 
+## v4.1.32 (2026-12-07)
+
+A session belongs to the folder that created it, and `bsh acp` now says so.
+Opening the editor in another project used to answer `session/load` for a thread
+created elsewhere with a failure: the connection's Host serves the folder the
+editor opened, and that Host had never heard of the session. The load is
+answered by the Host of the folder that does hold it - reached on the way,
+attached to when one already serves it and started when none does - so the
+conversations an editor had in project `a` open again after it is reopened in
+project `b`.
+
+- **The folder the editor named is the workspace.** `bsh acp` no longer walks
+  up to a project root: started on `<project>/target/debug` it serves exactly
+  that directory, so the file a turn writes lands in the tree the editor shows
+  instead of a parent the reader never opened. `bsh tui` still walks up,
+  because a shell can begin in any subdirectory of a checkout.
+- **A data directory records the folder it serves.** `workspace.json` beside
+  the Host's state is rewritten on every start, so the machine can find the
+  folder that holds a session document while that folder's Host is not running.
+  One small file per data directory, rewritten rather than accumulated.
+
+A message's clock is milliseconds. Rows were stamped in seconds while every
+reader divides by a thousand, so a turn recorded now printed as 1970 in the
+transcript, the audit view and the session list, and the gap between a turn's
+start and its first output read as an offset from the epoch.
+
+- **The unit is read, not assumed.** An instant past a trillion is already
+  milliseconds, so rows the earlier runtime wrote in seconds upgrade on read and
+  old sessions keep their real dates.
+- **An absent instant reads as empty.** A record that carries no time draws no
+  stamp instead of 1970-01-01.
+
+The folders BSH owns inside a workspace stay out of `git status`, and the state
+they hold is cleaned while the machine runs.
+
+- **Each folder carries its own `.gitignore`.** `.bsh`, `.bsh-run` and
+  `.bsh-spill` get one the moment bsh creates them, holding `*`: it covers
+  itself, it covers a workspace that sits below the top of its repository, and a
+  `.gitignore` the reader wrote is never rewritten. `run_code`'s scratch root
+  and the spill folder no longer leave an untracked directory to commit.
+- **The review store sweeps its orphans.** A turn's captured images and
+  manifests only ever accumulated, and a turn that died mid-write left its
+  half-written files behind. A mark and sweep now runs from the first turn of a
+  process and then at most once per five minutes.
+- **Lock files no longer outlive what they guarded.** Deleting a chat left
+  `<id>.lock` beside the directory it protected, one per deleted chat; removing
+  a history removes the lock, and a launch sweeps the orphans a killed process
+  left behind.
+
 ## v4.1.31 (2026-12-06)
 
 `bsh acp` gives each folder its own Host. One Host serves one workspace, and the
