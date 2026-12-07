@@ -19,6 +19,9 @@
 //!   the merged [`transport::Inbox`] the server loop drains.
 //! - [`server`] - the state machine: methods to commands, events to
 //!   `session/update`, approvals to `session/request_permission`.
+//! - [`hosts`] - the Host of *another* folder: a session belongs to the folder
+//!   that created it, so an editor that switched projects loads it from that
+//!   folder's Host, not from the one this process serves.
 //! - [`updates`] - the pure projection from Host facts to ACP updates.
 //! - [`launch`] - the policy in front of an external Agent's process: an
 //!   absolute executable, argv as argv, an owned environment, and one approval
@@ -37,6 +40,7 @@
 //! the Host runs one turn per session).
 
 pub(crate) mod client;
+pub(crate) mod hosts;
 pub(crate) mod jsonrpc;
 pub(crate) mod launch;
 pub(crate) mod protocol;

@@ -590,9 +590,14 @@ pub(crate) fn acp_main(args: &[String]) -> i32 {
             return 1;
         }
     };
+    // A session the editor loads may belong to the folder it was in before it
+    // switched projects; `base` is what names every folder this machine served,
+    // so the Host of that folder can be reached even from this one.
+    let workspaces = crate::acp::hosts::WorkspaceHosts::new(base);
     let outcome = crate::acp::serve(
         config.data_dir(),
         config.workspace_root.clone(),
+        Box::new(workspaces),
         std::io::stdin(),
         std::io::stdout(),
     );
@@ -872,6 +877,54 @@ fn path_digest(path: &Path) -> String {
         .take(4)
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// The configuration this machine would serve `root` with, out of the default
+/// data root.
+///
+/// Exactly the shape `bsh acp` builds for the folder it was started in - the
+/// same per-workspace data directory, the same shared `host.toml`, the same
+/// workspace tag - so a second surface that reaches this folder later attaches
+/// to the very Host this opens: one folder, one store, one history.
+pub(crate) fn workspace_config(root: &Path) -> Result<RuntimeConfig, String> {
+    workspace_config_under(&default_data_dir(), root)
+}
+
+/// [`workspace_config`] over an explicit data root.
+pub(crate) fn workspace_config_under(base: &Path, root: &Path) -> Result<RuntimeConfig, String> {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    build_config(HostOptions {
+        data_dir: workspace_data_dir(base, &root),
+        config_dir: Some(base.to_path_buf()),
+        workspace: Some(root),
+        ipc_dir: None,
+        echo: false,
+    })
+}
+
+/// Every folder this machine knows, as far as its durable records can say.
+///
+/// Two sources, because either one alone misses a real case: the workspace data
+/// directories name the folders a Host has served (see
+/// [`crate::runtime::workspace_record`]), which covers a folder an editor or a
+/// terminal opened and the window never registered; the settings registry names
+/// the folders the window registered, which covers one whose data directory the
+/// reader deleted.
+pub(crate) fn known_workspaces() -> Vec<PathBuf> {
+    known_workspaces_under(&default_data_dir())
+}
+
+/// [`known_workspaces`] over an explicit data root.
+pub(crate) fn known_workspaces_under(base: &Path) -> Vec<PathBuf> {
+    let mut roots = crate::runtime::workspace_record::known_roots(base);
+    for workspace in Settings::load().global.workspaces {
+        let root = PathBuf::from(&workspace.root);
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    roots
 }
 
 #[cfg(test)]

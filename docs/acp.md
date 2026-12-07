@@ -47,6 +47,18 @@ Design and scope: [RFC: ACP integration on the shared BSH runtime](./rfc/acp-sha
 - `--echo` swaps the real executor for the deterministic echo executor, which
   is what a smoke test or a protocol client wants.
 
+A `session/load` or `session/resume` for a session this folder does not hold is
+answered by the Host of the folder that does. An editor closed in one project
+and opened in another asks for the threads it had there, and they live in the
+folder that created them; refusing them by `cwd` left those conversations
+unopenable. The id is looked up in the folders this machine has served (the
+`workspaces/` records a Host writes, plus the window's registry), that folder's
+Host is reached on the way - attached to when one serves it, started when none
+does, and stopped again when this connection ends - and from then on every
+command and update of that session belongs to it. The `cwd` a load carries may
+name either folder: the one the editor has open or the one the session really
+runs in. A session no folder holds is still refused, by id.
+
 stdout carries JSON-RPC frames only. Diagnostics go to the Host's log file
 (`<data dir>/../log/bsh-acp.*`), never to the terminal, so no debug line can
 land in the middle of a frame.

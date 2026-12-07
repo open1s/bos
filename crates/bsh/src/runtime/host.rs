@@ -429,6 +429,21 @@ impl RuntimeHost {
         } else {
             config.session_workspace_name.clone()
         };
+        // The folder this data directory serves, recorded where the directory
+        // outlives the Host: `runtime.json` goes away when the Host drains, and
+        // a session resumed after that still has to be traced back to the folder
+        // whose `.bsh/sessions` holds it. A failure here costs that lookup, not
+        // the Host, so it is logged and not fatal.
+        let served = crate::runtime::workspace_record::WorkspaceRecord {
+            root: workspace_root.clone(),
+            name: workspace_name.clone(),
+        };
+        if let Err(error) = served.write(&config.data_dir) {
+            log::warn!(
+                "cannot record which folder {} serves: {error}",
+                config.data_dir.display()
+            );
+        }
         let repo = SessionRepo::open(
             workspace_key,
             workspace_name,

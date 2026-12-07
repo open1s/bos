@@ -107,6 +107,10 @@ impl Agent {
             super::serve(
                 &serving_data_dir,
                 workspace,
+                // The fixture serves one folder: a session of another one is
+                // unknown to it, which is the adapter's behaviour without a
+                // launch behind it.
+                Box::new(crate::acp::hosts::Local),
                 ScriptedInput {
                     frames: input_rx,
                     buffered: Vec::new(),
@@ -1331,6 +1335,32 @@ impl Write for SharedSink {
     }
 }
 
+/// The adapter under test, serving one folder and no other.
+///
+/// [`super::hosts::Local`] is the answer for a connection whose sessions all
+/// belong to the folder its fixture Host serves; reaching another folder's Host
+/// is exercised in `crates/bsh/tests/acp_sessions.rs`, where real folders exist.
+fn local_server(
+    client: crate::runtime::client::RuntimeClient,
+    sink: SharedSink,
+    workspace: std::path::PathBuf,
+) -> super::Server<SharedSink> {
+    server_over(client, sink, workspace, Box::new(crate::acp::hosts::Local))
+}
+
+/// The adapter under test over a Host client and an answer for other folders.
+fn server_over(
+    client: crate::runtime::client::RuntimeClient,
+    sink: SharedSink,
+    workspace: std::path::PathBuf,
+    workspaces: Box<dyn crate::acp::hosts::Workspaces>,
+) -> super::Server<SharedSink> {
+    // The receiver is dropped: nothing forwards a reached Host's frames in a
+    // stepped test, and the tests that reach one send no turn through it.
+    let (inbox, _events) = std::sync::mpsc::channel();
+    super::Server::new(client, super::Peer::new(sink), workspace, workspaces, inbox)
+}
+
 impl SharedSink {
     /// Every frame written so far, decoded.
     fn frames(&self) -> Vec<Value> {
@@ -1366,8 +1396,8 @@ fn a_silent_host_ends_the_turn_instead_of_wedging_the_session() {
     // what `serve` hands it; on macOS `/var` resolves through `/private`.
     let workspace = std::fs::canonicalize(&fixture.workspace).expect("the workspace");
     let sink = SharedSink::default();
-    let mut server = super::Server::new(client, super::Peer::new(sink.clone()), workspace.clone())
-        .with_turn_silence(SILENCE);
+    let mut server =
+        local_server(client, sink.clone(), workspace.clone()).with_turn_silence(SILENCE);
 
     let mut next_id = 0;
     let mut ask = |server: &mut super::Server<SharedSink>, method: &str, params: Value| {
@@ -1438,9 +1468,9 @@ fn a_permission_past_its_deadline_is_forgotten_and_a_live_one_is_kept() {
     let fixture = Fixture::start();
     let (client, _frames) = host_client(&fixture);
     let sink = SharedSink::default();
-    let mut server = super::Server::new(
+    let mut server = local_server(
         client,
-        super::Peer::new(sink),
+        sink,
         std::fs::canonicalize(&fixture.workspace).expect("the workspace"),
     );
     let entry = |live_for_secs: i64| super::PendingPermission {
@@ -1722,6 +1752,174 @@ fn a_load_replays_the_conversation_a_resume_leaves_to_the_client() {
     resumed.close();
 
     fixture.stop();
+}
+
+/// The other folders a connection can reach, as a test arranges them.
+///
+/// One folder, holding one session, and the Host that serves it: the shape of an
+/// editor that created a conversation in one project and reopened in another.
+struct Elsewhere {
+    root: PathBuf,
+    client: RuntimeClient,
+    held: crate::runtime::ids::SessionId,
+}
+
+impl crate::acp::hosts::Workspaces for Elsewhere {
+    fn home(
+        &mut self,
+        session: crate::runtime::ids::SessionId,
+    ) -> Result<Option<crate::acp::hosts::Home>, String> {
+        if session != self.held {
+            return Ok(None);
+        }
+        Ok(Some(crate::acp::hosts::Home {
+            root: self.root.clone(),
+            client: self.client.clone(),
+            // The sever under test is stepped by hand, so a forwards thread
+            // would write into nobody's inbox.
+            frames: None,
+        }))
+    }
+}
+
+/// A session belongs to the folder that created it, not to the folder the
+/// editor was reopened in.
+///
+/// The reported failure: an editor creates a session in folder `a`, is closed,
+/// and is opened again in folder `b`. `b`'s Host has never heard of the session,
+/// so loading it used to be refused - and the conversation could not be
+/// reopened at all. The load is answered by `a`'s Host instead, and every
+/// command for that session goes there from then on.
+#[test]
+fn a_session_of_another_folder_loads_through_that_folders_host() {
+    let folder_a = Fixture::start();
+    let (client_a, _frames_a) = host_client(&folder_a);
+    let session = client_a
+        .create_session("kept in the other folder".to_string())
+        .expect("folder a holds the session");
+    let root_a = std::fs::canonicalize(&folder_a.workspace).expect("canonical a");
+    let checking_a = client_a.clone();
+
+    let folder_b = Fixture::start();
+    let (client_b, _frames_b) = host_client(&folder_b);
+    let root_b = std::fs::canonicalize(&folder_b.workspace).expect("canonical b");
+    let sink = SharedSink::default();
+    let mut server = server_over(
+        client_b,
+        sink.clone(),
+        root_b.clone(),
+        Box::new(Elsewhere {
+            root: root_a.clone(),
+            client: client_a,
+            held: session,
+        }),
+    );
+
+    let mut next_id = 0;
+    let mut ask = |server: &mut super::Server<SharedSink>, method: &str, params: Value| {
+        next_id += 1;
+        let survived = server.step(super::Inbox::Message(
+            crate::acp::jsonrpc::Message::Request {
+                id: crate::acp::jsonrpc::Id::Number(next_id),
+                method: method.to_string(),
+                params,
+            },
+        ));
+        assert!(survived, "the connection survived {method}");
+        next_id
+    };
+    ask(&mut server, "initialize", initialize_params());
+
+    // `b` is the folder the editor has open, which is the cwd it sends for a
+    // conversation it did not start there.
+    let load_id = ask(
+        &mut server,
+        "session/load",
+        json!({
+            "sessionId": session.to_string(),
+            "cwd": root_b.display().to_string(),
+            "mcpServers": [],
+        }),
+    );
+    let loaded = sink.answer(load_id).expect("session/load is answered");
+    assert!(
+        loaded.get("error").is_none(),
+        "the session of folder a loads in b: {loaded}"
+    );
+    assert_eq!(
+        loaded["result"]["modes"]["availableModes"]
+            .as_array()
+            .map(Vec::len),
+        Some(3),
+        "a load hands over the controls of the Host that holds it: {loaded}"
+    );
+    assert!(
+        server
+            .sessions
+            .get(&session)
+            .and_then(|entry| entry.home.as_ref())
+            .is_some(),
+        "the session is answered by the Host of its own folder"
+    );
+
+    // A command after the load goes to folder a's Host as well: b's Host does
+    // not know the session and would refuse it.
+    let mode_id = ask(
+        &mut server,
+        "session/set_mode",
+        json!({"sessionId": session.to_string(), "modeId": "read-only"}),
+    );
+    let set = sink.answer(mode_id).expect("session/set_mode is answered");
+    assert!(
+        set.get("error").is_none(),
+        "the mode change reached folder a's Host: {set}"
+    );
+    let projection = checking_a
+        .session(session)
+        .expect("the session is readable")
+        .expect("folder a still holds the session");
+    assert_eq!(
+        projection.config.permission, "read-only",
+        "the mode is a fact of folder a's store"
+    );
+
+    // A client that sends the conversation's own cwd - the folder the session
+    // really runs in rather than the one the editor has open - loads it as well.
+    let own_cwd = ask(
+        &mut server,
+        "session/load",
+        json!({
+            "sessionId": session.to_string(),
+            "cwd": root_a.display().to_string(),
+            "mcpServers": [],
+        }),
+    );
+    let reloaded = sink.answer(own_cwd).expect("session/load is answered");
+    assert!(
+        reloaded.get("error").is_none(),
+        "the session's own folder is an accepted cwd: {reloaded}"
+    );
+
+    // A session no folder holds is still refused, and by id: this connection has
+    // nowhere to send it, and inventing a Host for it would be worse.
+    let stray = crate::runtime::ids::SessionId::new();
+    let stray_id = ask(
+        &mut server,
+        "session/load",
+        json!({
+            "sessionId": stray.to_string(),
+            "cwd": root_b.display().to_string(),
+            "mcpServers": [],
+        }),
+    );
+    let refused = sink.answer(stray_id).expect("session/load is answered");
+    assert_eq!(
+        refused["error"]["data"]["code"], "not_found",
+        "a session of no folder is unknown, not unreachable: {refused}"
+    );
+
+    folder_a.stop();
+    folder_b.stop();
 }
 
 /// A Host whose build registered skills, so a session has commands to announce.

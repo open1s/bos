@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -36,6 +36,7 @@ use crate::runtime::contract::{
 };
 use crate::runtime::ids::{ActionDigest, ApprovalId, ExecutionId, SessionId};
 
+use super::hosts::Workspaces;
 use super::jsonrpc::{
     INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, Id, METHOD_NOT_FOUND, REFUSED, RpcError,
 };
@@ -100,12 +101,29 @@ struct PendingPermission {
 }
 
 /// One ACP session, i.e. one Host session this connection adopted.
+/// A session whose folder this connection's Host does not serve.
+///
+/// The folder's own Host is reached when the session is loaded (see
+/// [`Workspaces`]), and from then on every command and frame of this session
+/// belongs to it. Kept per session, not per connection: one connection can hold
+/// sessions of several folders, and the id is what says which Host answers.
+struct Foreign {
+    /// The folder that Host serves.
+    root: PathBuf,
+    /// The connection to it, shared with every other session of that folder.
+    client: RuntimeClient,
+}
+
 struct Session {
     turn: Option<Turn>,
     /// Whether the first prompt still owes this chat its name, see [`owes_title`].
     title_pending: bool,
     /// What this connection last told the client about the session itself.
     told: Told,
+    /// The Host of the session's own folder, when this connection does not
+    /// serve that folder. `None` - the ordinary case - means this connection's
+    /// own Host answers for the session.
+    home: Option<Foreign>,
 }
 
 /// The session facts a `session/update` reports.
@@ -149,11 +167,22 @@ pub(crate) struct Server<W: Write> {
     turn_silence: Duration,
     /// Set when the connection itself failed; the loop then ends.
     broken: bool,
+    /// The folders this connection was not started in, and how to reach them.
+    workspaces: Box<dyn Workspaces>,
+    /// The loop's inbox, which a Host reached after the connection started must
+    /// feed its frames into.
+    inbox: Sender<Inbox>,
 }
 
 impl<W: Write> Server<W> {
     /// Build a server over an already-connected Host client.
-    pub(crate) fn new(client: RuntimeClient, peer: Peer<W>, workspace: PathBuf) -> Self {
+    pub(crate) fn new(
+        client: RuntimeClient,
+        peer: Peer<W>,
+        workspace: PathBuf,
+        workspaces: Box<dyn Workspaces>,
+        inbox: Sender<Inbox>,
+    ) -> Self {
         Self {
             client,
             peer,
@@ -165,6 +194,8 @@ impl<W: Write> Server<W> {
             next_request: 0,
             turn_silence: TURN_SILENCE_LIMIT,
             broken: false,
+            workspaces,
+            inbox,
         }
     }
 
@@ -241,7 +272,8 @@ impl<W: Write> Server<W> {
             return;
         };
         if let Some(execution) = execution {
-            match self.client.cancel_execution(session, execution) {
+            let client = self.host(session).clone();
+            match client.cancel_execution(session, execution) {
                 Ok(CommandOutcome::Accepted { .. }) => {
                     log::info!("asked the Host to stop the silent execution {execution}")
                 }
@@ -506,9 +538,13 @@ impl<W: Write> Server<W> {
 
     /// Attach one existing Host session to this connection.
     ///
-    /// The session has to be one this workspace holds - the Host is asked, and a
-    /// session outside it is refused by id rather than adopted into a connection
-    /// that would then fail its first turn.
+    /// The session's own folder answers. That is this connection's Host when the
+    /// folder is the one it serves; otherwise it is the folder's own Host,
+    /// reached through [`Workspaces`] - an editor that was closed in one project
+    /// and opened in another loads the sessions it had there, and they live in
+    /// the folder that created them, not in the one the editor is now in. A
+    /// session no known folder holds is refused by id rather than adopted into a
+    /// connection that would then fail its first turn.
     fn attach(
         &mut self,
         id: Id,
@@ -520,19 +556,47 @@ impl<W: Write> Server<W> {
         if !mcp_servers.is_empty() {
             return self.send_error(Some(&id), unsupported_mcp_servers());
         }
-        if let Some(cwd) = cwd.as_deref()
-            && let Err(error) = self.check_cwd(cwd)
-        {
-            return self.send_error(Some(&id), error);
-        }
         let Ok(session) = session_id.parse::<SessionId>() else {
             return self.send_error(Some(&id), unknown_session(&session_id));
         };
-        let projection = match self.client.session(session) {
-            Ok(Some(projection)) => projection,
-            Ok(None) => return self.send_error(Some(&id), unknown_session(&session_id)),
+        let (projection, home) = match self.client.session(session) {
+            Ok(Some(projection)) => (projection, None),
+            Ok(None) => match self.workspaces.home(session) {
+                Ok(Some(home)) => match home.client.session(session) {
+                    Ok(Some(projection)) => (projection, Some(home)),
+                    Ok(None) => return self.send_error(Some(&id), unknown_session(&session_id)),
+                    Err(error) => return self.send_error(Some(&id), client_error(error)),
+                },
+                Ok(None) => return self.send_error(Some(&id), unknown_session(&session_id)),
+                Err(error) => return self.send_error(Some(&id), unreachable_host(&error)),
+            },
             Err(error) => return self.send_error(Some(&id), client_error(error)),
         };
+        // The folder the turns really run in is the one that holds the session;
+        // the cwd an editor sends is the folder it has open, which is the same
+        // one unless the editor switched projects. Both are accepted there, and
+        // anything else is refused as it always was.
+        let root = match home.as_ref() {
+            Some(home) => home.root.clone(),
+            None => self.workspace.clone(),
+        };
+        if let Some(cwd) = cwd.as_deref()
+            && let Err(error) = self.check_cwd_in(&root, cwd)
+        {
+            return self.send_error(Some(&id), error);
+        }
+        let foreign = home.map(|home| {
+            if let Some(frames) = home.frames {
+                // The reached Host's frames belong in this connection's inbox,
+                // beside the ones its own Host sends: they are told apart by the
+                // session id, which is what `event` and `activity` read.
+                transport::spawn_host_forwarder(frames, self.inbox.clone());
+            }
+            Foreign {
+                root: home.root,
+                client: home.client,
+            }
+        });
         self.sessions.insert(
             session,
             Session {
@@ -545,8 +609,21 @@ impl<W: Write> Server<W> {
                         projection.config.model.clone(),
                     )),
                 },
+                home: foreign,
             },
         );
+        if let Some(Foreign { root, .. }) = self
+            .sessions
+            .get(&session)
+            .and_then(|entry| entry.home.as_ref())
+            && *root != self.workspace
+        {
+            log::info!(
+                "session {session} belongs to {}; this connection serves {}",
+                root.display(),
+                self.workspace.display()
+            );
+        }
         if replay {
             for update in updates::replay(&projection) {
                 let params = v1::session_update_params(&session.to_string(), &update);
@@ -637,7 +714,8 @@ impl<W: Write> Server<W> {
         let Ok(session) = params.session_id.parse::<SessionId>() else {
             return self.send_error(Some(&id), unknown_session(&params.session_id));
         };
-        match self.client.session(session) {
+        let client = self.host(session).clone();
+        match client.session(session) {
             Ok(Some(_)) => {}
             Ok(None) => return self.send_error(Some(&id), unknown_session(&params.session_id)),
             Err(error) => return self.send_error(Some(&id), client_error(error)),
@@ -645,14 +723,14 @@ impl<W: Write> Server<W> {
         // A session already in the bin refuses to be binned again, which is the
         // state the purge below wants; anything else it says - a turn still in
         // flight, most of all - is left to the purge's own answer.
-        match self.client.trash_session(session) {
+        match client.trash_session(session) {
             Ok(CommandOutcome::Accepted { .. }) => {}
             Ok(CommandOutcome::Rejected { rejection, .. }) => {
                 log::debug!("session {session} was not binned: {}", rejection.message);
             }
             Err(error) => return self.send_error(Some(&id), client_error(error)),
         }
-        match self.client.purge_session(session) {
+        match client.purge_session(session) {
             Ok(CommandOutcome::Accepted { .. }) => {
                 log::info!(
                     "the ACP client {} deleted session {session}",
@@ -743,7 +821,8 @@ impl<W: Write> Server<W> {
             permission: Some(params.mode_id.clone()),
             ..SessionConfigChange::default()
         };
-        match self.client.configure_session(session, change) {
+        let client = self.host(session).clone();
+        match client.configure_session(session, change) {
             Ok(CommandOutcome::Accepted { .. }) => {
                 log::info!(
                     "the ACP client set session {session}'s mode to {}",
@@ -832,7 +911,8 @@ impl<W: Write> Server<W> {
             model: pinned.1.clone(),
             ..SessionConfigChange::default()
         };
-        match self.client.configure_session(session, change) {
+        let client = self.host(session).clone();
+        match client.configure_session(session, change) {
             Ok(CommandOutcome::Accepted { .. }) => {
                 log::info!("the ACP client set session {session}'s model to {value}");
                 // The Host's projection is the record of what the next turn
@@ -879,7 +959,8 @@ impl<W: Write> Server<W> {
             Ok(session) => session,
             Err(error) => return self.send_error(Some(&id), error),
         };
-        let content = match prompt_content(&params.prompt, prompt_frame_limit(&self.client)) {
+        let client = self.host(session).clone();
+        let content = match prompt_content(&params.prompt, prompt_frame_limit(&client)) {
             Ok(content) => content,
             Err(error) => return self.send_error(Some(&id), error),
         };
@@ -929,10 +1010,7 @@ impl<W: Write> Server<W> {
         if let Some(title) = naming {
             self.name(session, title);
         }
-        match self
-            .client
-            .send_message(session, content.text, content.images)
-        {
+        match client.send_message(session, content.text, content.images) {
             Ok(CommandOutcome::Accepted { operation_id, .. }) => {
                 let execution = operation_id.as_str().parse::<ExecutionId>().ok();
                 if let Some(turn) = self
@@ -1016,7 +1094,8 @@ impl<W: Write> Server<W> {
             log::debug!("the turn has no execution id yet: only recording the cancel");
             return;
         };
-        match self.client.cancel_execution(session, execution) {
+        let client = self.host(session).clone();
+        match client.cancel_execution(session, execution) {
             Ok(CommandOutcome::Accepted { .. }) => log::info!("turn cancelled by the ACP client"),
             Ok(CommandOutcome::Rejected { rejection, .. }) => {
                 log::debug!("the Host already ended the turn: {}", rejection.message)
@@ -1227,7 +1306,8 @@ impl<W: Write> Server<W> {
     /// while the answer runs, and so the Host's own first-prompt naming finds a
     /// titled session and leaves it alone.
     fn name(&mut self, session: SessionId, title: String) {
-        match self.client.rename_session(session, title.clone()) {
+        let client = self.host(session).clone();
+        match client.rename_session(session, title.clone()) {
             Ok(CommandOutcome::Accepted { .. }) => {
                 if let Some(entry) = self.sessions.get_mut(&session) {
                     entry.title_pending = false;
@@ -1430,7 +1510,8 @@ impl<W: Write> Server<W> {
             action_digest: pending.digest,
             note: None,
         };
-        match self.client.control(Some(pending.session), payload) {
+        let client = self.host(pending.session).clone();
+        match client.control(Some(pending.session), payload) {
             Ok(CommandOutcome::Accepted { .. }) => {
                 log::info!("approval {} decided by the ACP client", pending.approval)
             }
@@ -1444,6 +1525,24 @@ impl<W: Write> Server<W> {
     }
 
     // --------------------------------------------------------------- helpers
+
+    /// The Host a session's commands and frames belong to.
+    ///
+    /// This connection's own Host for a session of the folder it serves, and
+    /// the session's folder's Host for one reached through [`Workspaces`]. Every
+    /// per-session command goes through here, so a load that landed in another
+    /// folder keeps answering from that folder instead of half-answering from
+    /// this one.
+    fn host(&self, session: SessionId) -> &RuntimeClient {
+        match self
+            .sessions
+            .get(&session)
+            .and_then(|entry| entry.home.as_ref())
+        {
+            Some(home) => &home.client,
+            None => &self.client,
+        }
+    }
 
     /// Record one freshly created Host session as this connection's, and report
     /// the modes it runs under.
@@ -1460,6 +1559,9 @@ impl<W: Write> Server<W> {
                 // a load: the untitled label and no turn yet.
                 title_pending: true,
                 told: Told::default(),
+                // `session/new` creates in the folder this connection serves,
+                // so its own Host answers for the session.
+                home: None,
             },
         );
         match self.client.session(session) {
@@ -1493,7 +1595,10 @@ impl<W: Write> Server<W> {
     /// list would tell the client the session takes no commands at all, which
     /// is a claim this adapter cannot make.
     fn announce_commands(&mut self, session: SessionId) {
-        let catalogue = match self.client.catalogue() {
+        // The catalogue names the skills the session's own workspace registered,
+        // so a session reached in another folder asks that folder's Host.
+        let client = self.host(session).clone();
+        let catalogue = match client.catalogue() {
             Ok(catalogue) => catalogue,
             Err(error) => {
                 log::debug!("cannot read the Host's catalogue: no commands announced: {error}");
@@ -1524,7 +1629,7 @@ impl<W: Write> Server<W> {
                 return None;
             }
         };
-        let config = match self.client.session(session) {
+        let config = match self.host(session).session(session) {
             Ok(Some(projection)) => projection.config,
             Ok(None) => {
                 log::warn!("the Host does not know the session {session}");
@@ -1551,7 +1656,20 @@ impl<W: Write> Server<W> {
     /// serves: the Host enforces that boundary anyway, and an explicit refusal
     /// says which directory would have worked.
     fn check_cwd(&self, cwd: &str) -> Result<(), RpcError> {
-        if self.workspace.as_os_str().is_empty() {
+        self.check_cwd_in(&self.workspace, cwd)
+    }
+
+    /// [`Server::check_cwd`] against `root`, the folder the session's turns run
+    /// in.
+    ///
+    /// `root` is this connection's folder for a session it holds, and the
+    /// session's own folder for one reached elsewhere ([`Workspaces`]). The
+    /// editor's own folder is accepted as well: a client that switched projects
+    /// loads an old session with the cwd it has open, and refusing that would
+    /// refuse the load this adapter exists to serve - while the turns still run
+    /// in the session's folder, which is what the boundary is about.
+    fn check_cwd_in(&self, root: &Path, cwd: &str) -> Result<(), RpcError> {
+        if root.as_os_str().is_empty() {
             return Ok(());
         }
         let requested = std::fs::canonicalize(cwd).map_err(|error| {
@@ -1561,25 +1679,25 @@ impl<W: Write> Server<W> {
             )
             .with_data(serde_json::json!({ "code": "invalid_cwd" }))
         })?;
-        if requested.starts_with(&self.workspace) {
+        if requested.starts_with(root) || requested.starts_with(&self.workspace) {
             Ok(())
         } else {
             log::warn!(
-                "refusing a session in {}: this agent serves {}",
+                "refusing a session in {}: it would run in {}",
                 requested.display(),
-                self.workspace.display()
+                root.display()
             );
             Err(RpcError::new(
                 INVALID_PARAMS,
                 format!(
-                    "this agent serves {}; a session in {} would run outside it",
-                    self.workspace.display(),
-                    requested.display()
+                    "a session in {} runs in {}; neither holds it",
+                    requested.display(),
+                    root.display()
                 ),
             )
             .with_data(serde_json::json!({
                 "code": "unsupported_cwd",
-                "workspace": self.workspace.display().to_string(),
+                "workspace": root.display().to_string(),
             })))
         }
     }
@@ -1617,6 +1735,7 @@ impl<W: Write> Server<W> {
 pub(crate) fn serve<R, W>(
     data_dir: &Path,
     workspace: PathBuf,
+    workspaces: Box<dyn Workspaces>,
     reader: R,
     writer: W,
 ) -> Result<(), String>
@@ -1649,8 +1768,8 @@ where
     let frame_limit = prompt_frame_limit(&client);
     let (inbox, events) = channel();
     transport::spawn_peer_reader(reader, inbox.clone(), frame_limit);
-    transport::spawn_host_forwarder(frames, inbox);
-    let mut server = Server::new(client, Peer::new(writer), workspace);
+    transport::spawn_host_forwarder(frames, inbox.clone());
+    let mut server = Server::new(client, Peer::new(writer), workspace, workspaces, inbox);
     // The loop also wakes on its own timer: a turn whose Host has gone silent is
     // this connection's to end, and silence is exactly what never puts a frame
     // in the inbox.
@@ -1720,7 +1839,7 @@ fn adopted_workspace(asked: PathBuf, host_root: Option<PathBuf>) -> PathBuf {
     }
 }
 
-fn client_info() -> ClientInfo {
+pub(super) fn client_info() -> ClientInfo {
     ClientInfo {
         name: "bsh-acp".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -2138,6 +2257,22 @@ fn unknown_session(text: &str) -> RpcError {
         format!("{text} is not a session of this connection"),
     )
     .with_data(serde_json::json!({ "code": "not_found" }))
+}
+
+/// A session that lives in a folder whose Host could not be reached.
+///
+/// Distinct from an unknown session: the folder does hold it, and the client can
+/// try again once the Host is up, which is a different thing to tell an editor
+/// than "no such session".
+fn unreachable_host(message: &str) -> RpcError {
+    log::warn!("cannot reach the Host of the session's own workspace: {message}");
+    RpcError::new(
+        INTERNAL_ERROR,
+        format!(
+            "the session belongs to another workspace, whose Runtime Host is unreachable: {message}"
+        ),
+    )
+    .with_data(serde_json::json!({ "code": "host_unavailable" }))
 }
 
 fn rejection_error(message: &str) -> RpcError {
