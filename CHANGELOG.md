@@ -1,5 +1,23 @@
 # Changelog
 
+## v4.1.33 (2026-12-07)
+
+The 4.1.32 release did not ship. Its tagged tree failed `cargo fmt --check` on
+one import order, and a test of the bin depended on the order the filesystem
+lists its files in. Both are fixed here; this release carries everything 4.1.32
+described.
+
+- **A delete that shares a second with another keeps one order.** Deleting a
+  workspace parks its chats and then the workspace itself, so the bin holds
+  several envelopes under one timestamp, and the newest-first sort left the tie
+  to `read_dir` - the rows swapped places between draws. The envelope name
+  breaks the tie now, which puts the workspace row above the chats it parked.
+
+Evidence `trash::tests::same_second_deletes_keep_one_order` parks a chat and a
+workspace under one stamp and asserts both the order and that it survives the
+draw, and `ui::shell_tests::purging_a_workspace_removes_its_bsh_state` asks the
+bin for the workspace envelope instead of trusting the row at the top.
+
 ## v4.1.32 (2026-12-07)
 
 A session belongs to the folder that created it, and `bsh acp` now says so.

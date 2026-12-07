@@ -342,7 +342,18 @@ pub(crate) fn entries(dir: &Path) -> Vec<Entry> {
             Some(Entry { path, envelope })
         })
         .collect();
-    found.sort_by_key(|entry| std::cmp::Reverse(entry.envelope.deleted_at));
+    // Newest first. Two deletes land in the same second often enough - a
+    // workspace takes its chats with it - so the name breaks the tie: without a
+    // second key the order of equal stamps is whatever read_dir hands back, and
+    // the rows swap places between draws. The later name wins, which puts the
+    // workspace row above the chats it parked.
+    found.sort_by(|left, right| {
+        right
+            .envelope
+            .deleted_at
+            .cmp(&left.envelope.deleted_at)
+            .then_with(|| right.path.cmp(&left.path))
+    });
     found
 }
 
@@ -402,6 +413,22 @@ mod tests {
 
         assert!(purge(&newer), "purging removes the file");
         assert_eq!(entries(&dir).len(), 1, "and the bin shrinks");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two deletes in the same second hold one order, whatever read_dir returns:
+    /// a workspace parks its chats and itself under one stamp, and the bin must
+    /// not reshuffle those rows between draws.
+    #[test]
+    fn same_second_deletes_keep_one_order() {
+        let dir = scratch("tie");
+        let chat = stash(&dir, &envelope(Kind::Session, "a", "chat", 30)).expect("parked");
+        let workspace =
+            stash(&dir, &envelope(Kind::Workspace, "b", "workspace", 30)).expect("parked");
+
+        let listed = entries(&dir);
+        assert_eq!(listed[0].path, workspace, "the workspace row sits above it");
+        assert_eq!(listed[1].path, chat);
         let _ = fs::remove_dir_all(&dir);
     }
 

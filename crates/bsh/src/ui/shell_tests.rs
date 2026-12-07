@@ -20123,7 +20123,15 @@ fn purging_a_workspace_removes_its_bsh_state() {
     std::fs::write(&marker, b"user content").expect("user content");
 
     assert!(state.delete_workspace(&id));
-    let path = state.trash()[0].path.clone();
+    // Deleting a workspace parks its chats with it, and both envelopes carry the
+    // same second, so this asks for the workspace row instead of trusting the
+    // bin's order: the state folder belongs to that one entry.
+    let path = state
+        .trash()
+        .into_iter()
+        .find(|entry| entry.kind() == Some(crate::trash::Kind::Workspace))
+        .expect("the workspace is in the bin")
+        .path;
     assert!(state.purge_trashed(&path));
 
     assert!(
