@@ -163,6 +163,10 @@ impl IpcServer {
                     Ok(Ok(queue)) => queue,
                     Ok(Err(error)) => {
                         log::warn!("runtime ipc refused {error}");
+                        // A file this build cannot attach is not a connection:
+                        // leaving it would make every later scan of the
+                        // directory carry it again, and nothing else owns it.
+                        let _ = std::fs::remove_file(&path);
                         return;
                     }
                     Err(error) => {
@@ -241,9 +245,7 @@ impl ConnectionDirectory {
         restrict(path);
         // The Host instance lock is held, so no other Host serves this
         // directory: every queue in it belongs to a client that is gone.
-        for stale in queue::published(path).unwrap_or_default() {
-            let _ = std::fs::remove_file(stale);
-        }
+        clear(path);
         Ok(Self {
             path: path.to_path_buf(),
         })
@@ -278,9 +280,21 @@ impl ConnectionDirectory {
     /// [`Queue`]); this is the Windows case, where a file stays until the last
     /// mapping of it is gone, and it runs after every connection task ended.
     fn sweep(&self) {
-        for left in queue::published(&self.path).unwrap_or_default() {
-            let _ = std::fs::remove_file(left);
-        }
+        clear(&self.path);
+    }
+}
+
+/// Remove every queue, and every half-made queue, in `dir` - best effort.
+///
+/// The directory is the Host's own private one, so while the Host holds the
+/// instance lock a file in it is either a connection whose client is gone or
+/// the scratch file of a create that was killed. Both are garbage, and neither
+/// is small: a queue is half a megabyte, a temp file as much again.
+fn clear(dir: &Path) {
+    let queues = queue::published(dir).unwrap_or_default();
+    let temps = queue::leftovers(dir).unwrap_or_default();
+    for path in queues.into_iter().chain(temps) {
+        let _ = std::fs::remove_file(path);
     }
 }
 

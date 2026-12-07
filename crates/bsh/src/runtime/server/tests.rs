@@ -201,6 +201,15 @@ fn a_terminal_client_creates_a_session_and_reads_a_turn_over_local_ipc() {
         !data_dir.join("runtime.json").exists(),
         "the discovery record outlived the Host"
     );
+    // Each connection file is half a megabyte, so one left behind is not a
+    // stale inode but a leak that grows with every run.
+    assert!(
+        std::fs::read_dir(data_dir.join("ipc"))
+            .expect("the connection directory")
+            .next()
+            .is_none(),
+        "the connection directory kept a queue after the Host stopped"
+    );
 
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
@@ -229,4 +238,33 @@ fn a_client_without_a_host_reports_that_the_host_is_not_running() {
         Ok(_) => panic!("a client connected without a Host"),
         Err(other) => panic!("expected discovery failure, got {other}"),
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_connection_directory_is_cleared_of_what_a_killed_host_left() {
+    use super::ConnectionDirectory;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ipc = dir.path().join("ipc");
+    std::fs::create_dir_all(&ipc).unwrap();
+    // A connection file whose client is gone, and the scratch file of a create
+    // that died before it could be renamed: both are the half-megabyte garbage
+    // this directory must not accumulate across runs.
+    let queue = crate::runtime::queue::Queue::create_in(&ipc).expect("a connection file");
+    let queued = queue.path().to_path_buf();
+    let scratch = ipc.join("client-1-0.tmp");
+    std::fs::write(&scratch, b"a half-written header").unwrap();
+
+    let directory = ConnectionDirectory::create(&ipc).expect("the directory opens");
+    assert!(!queued.exists(), "a queue a killed Host left is removed");
+    assert!(!scratch.exists(), "a killed create's scratch is removed");
+    directory.sweep();
+    assert!(
+        std::fs::read_dir(&ipc)
+            .expect("the directory is readable")
+            .next()
+            .is_none(),
+        "nothing of the transport is left behind"
+    );
 }

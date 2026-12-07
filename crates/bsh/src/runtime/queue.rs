@@ -634,6 +634,11 @@ pub(crate) fn published(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut queues = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
+        // A regular file only: the name is a client's, and a directory that
+        // happens to end in the suffix is not something to map.
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
         let path = entry.path();
         if path
             .extension()
@@ -644,6 +649,31 @@ pub(crate) fn published(dir: &Path) -> io::Result<Vec<PathBuf>> {
     }
     queues.sort();
     Ok(queues)
+}
+
+/// The half-made queue files a create that was killed left behind.
+///
+/// [`Queue::create`] writes the header to a `.tmp` file and renames it into
+/// place, so one exists only after a process died between those two steps.
+/// Nothing scans one, and each is the size of a whole queue, which is why the
+/// Host clears them both when it starts and when it stops.
+pub(crate) fn leftovers(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut temps = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == TEMP_SUFFIX)
+        {
+            temps.push(path);
+        }
+    }
+    temps.sort();
+    Ok(temps)
 }
 
 /// Newline-delimited frames reassembled from a queue's byte stream.
@@ -919,5 +949,24 @@ mod tests {
         let queue = Queue::create_in(dir.path()).expect("a queue");
         let found = published(dir.path()).expect("the directory is readable");
         assert_eq!(found, vec![queue.path().to_path_buf()]);
+    }
+
+    #[test]
+    fn a_create_that_was_killed_is_a_temp_file_no_scan_serves() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Queue::create_in(dir.path()).expect("a queue");
+        // What a create leaves when it dies between its header and its rename.
+        let scratch = dir.path().join("client-9-0.tmp");
+        std::fs::write(&scratch, b"a half-written header").unwrap();
+        assert_eq!(
+            published(dir.path()).expect("the directory is readable"),
+            vec![queue.path().to_path_buf()],
+            "a half-made file is never a connection"
+        );
+        assert_eq!(
+            leftovers(dir.path()).expect("the directory is readable"),
+            vec![scratch],
+            "and it is what the sweep removes"
+        );
     }
 }

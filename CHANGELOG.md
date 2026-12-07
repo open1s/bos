@@ -35,6 +35,31 @@ whole answer contract - what the reader picks arrives as the next
 options as buttons; one that does not reads exactly the call it read before.
 Nothing changes in the Host, the window or the terminal.
 
+`bsh host` now talks to its clients through a file instead of a socket. A
+connection is a memory-mapped queue in the Host's private `ipc/` directory - a
+header and two lock-free byte rings - so a connection costs the Host no file
+descriptor, `max_connections` is bounded by configuration rather than by the
+descriptor table, and a response is a copy and a store instead of a syscall per
+frame. The frames did not change: one newline-terminated JSON value, the same
+Application Contract, so every client and the terminal speak to the same Host
+they spoke to before.
+
+- **One file per connection.** `client-<pid>-<n>.queue` is the credential, the
+  way the socket's inode was: the directory is 0700, the queue 0600, and the
+  Host refuses a file whose owner is not its own user before it maps a byte.
+  Disconnection is a flag in the header, not a broken pipe that has to be
+  delivered to somebody.
+- **`mmap-io` maps it on every platform.** One API for Unix and Windows, with
+  atomic views, so the module names no OS and carries no `unsafe` of its own.
+  A file's existence is not the connection: Unix can unlink a mapped queue and
+  Windows cannot, so removal is best effort on both and the header's close flag
+  ends the connection.
+- **Nothing is left behind.** A queue is half a megabyte, and a create killed
+  mid-way leaves a temp file as large again. The Host empties its `ipc/`
+  directory on start - the instance lock proves every file there is garbage -
+  removes a queue it cannot attach instead of re-reading it on every scan, and
+  sweeps the directory once its last connection task ends.
+
 ## v4.1.30 (2026-12-06)
 
 `bsh acp` can start a session again. The agent used to serve the workspace the
