@@ -2304,6 +2304,7 @@ impl Shell {
 
         let loaded_at = self
             .settings_activity_at
+            .filter(|at| *at > 0)
             .map(crate::state::local_stamp)
             .unwrap_or_else(|| "—".to_string());
         let refresh = div()
@@ -14198,15 +14199,19 @@ impl Shell {
                     .flex_1()
                     .min_w_0(),
             )
-            .child(txt(
-                tr_args(
-                    lang,
-                    "settings.vaultCreated",
-                    &[("when", vault_stamp(created))],
-                ),
-                11.0,
-                theme::faint(),
-            ))
+            // An entry that recorded no instant draws no "created" label at
+            // all, rather than dating it 1970.
+            .when(!vault_stamp(created).is_empty(), |head| {
+                head.child(txt(
+                    tr_args(
+                        lang,
+                        "settings.vaultCreated",
+                        &[("when", vault_stamp(created))],
+                    ),
+                    11.0,
+                    theme::faint(),
+                ))
+            })
             .child(controls);
         let mut row = div().flex().flex_col().gap(px(8.0)).py(px(10.0));
         if revealed {
@@ -14784,7 +14789,13 @@ pub(crate) fn preset_sandbox_text(
 /// The vault stores plain unix seconds and the pane shows a readable date; the
 /// civil-date arithmetic is Howard Hinnant's days-from-civil inverse, so one
 /// label does not pull a calendar crate into the shell.
+///
+/// `0` is an entry that recorded no creation instant: it reads as empty, so the
+/// row drops its date rather than claiming 1970.
 fn vault_stamp(created: u64) -> String {
+    if created == 0 {
+        return String::new();
+    }
     let seconds = created as i64;
     let days = seconds.div_euclid(86_400);
     let of_day = seconds.rem_euclid(86_400);
@@ -14841,7 +14852,8 @@ mod capacity_tests {
     /// A stored unix timestamp reads as the civil date the row shows.
     #[test]
     fn a_vault_timestamp_reads_as_a_date() {
-        assert_eq!(super::vault_stamp(0), "1970-01-01 00:00 UTC");
+        assert_eq!(super::vault_stamp(0), "", "an absent instant has no date");
+        assert_eq!(super::vault_stamp(1), "1970-01-01 00:00 UTC");
         assert_eq!(super::vault_stamp(1_700_000_000), "2023-11-14 22:13 UTC");
         assert_eq!(super::vault_stamp(951_782_400), "2000-02-29 00:00 UTC");
     }

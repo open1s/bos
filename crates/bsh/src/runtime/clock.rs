@@ -7,7 +7,11 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Unix seconds, the unit a session document and a message timing use.
+/// Unix seconds, the unit a session document uses.
+///
+/// A message's timing is milliseconds, not seconds: every reader divides
+/// `MessageTiming::start` by a thousand, so a row stamped in seconds prints as
+/// 1970. Use `now_ms` for the rows and `now` for the document.
 pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

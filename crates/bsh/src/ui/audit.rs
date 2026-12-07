@@ -1370,6 +1370,8 @@ impl Shell {
             };
             let at = event
                 .at
+                // `0` is an absent instant, not 1970: the row keeps its dash.
+                .filter(|at| *at > 0)
                 .map(|at| {
                     format!(
                         "{}:{:02}",
@@ -1742,6 +1744,8 @@ impl Shell {
         };
         let time = event
             .at
+            // Same rule as the detail pane: no instant, no clock, no date.
+            .filter(|at| *at > 0)
             .map(|at| {
                 format!(
                     "{}:{:02}",

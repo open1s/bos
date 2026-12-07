@@ -1830,6 +1830,7 @@ impl Shell {
             // blank session leaves the transcript itself empty.
             return div().into_any_element();
         }
+        let opened_at = crate::state::stamp(session.created_at);
         let mut rows: Vec<AnyElement> = Vec::new();
         rows.push(
             div()
@@ -1843,12 +1844,13 @@ impl Shell {
                 .border_1()
                 .border_color(rgb(theme::border_soft()))
                 .bg(rgb(theme::new_session_fill()))
-                .child(icon(IconName::Clock, 11.0, theme::faint()))
-                .child(txt(
-                    crate::state::stamp(session.created_at),
-                    theme::CHIP_SIZE,
-                    theme::faint(),
-                ))
+                // The session's opening instant, when the record carries one.
+                // `stamp(0)` is an absent instant and reads as empty, so the
+                // chip draws the copy control alone rather than 1970.
+                .when(!opened_at.is_empty(), |chip| {
+                    chip.child(icon(IconName::Clock, 11.0, theme::faint()))
+                        .child(txt(opened_at, theme::CHIP_SIZE, theme::faint()))
+                })
                 .child(
                     div()
                         .id("copy-transcript")
@@ -5123,7 +5125,7 @@ impl Shell {
         // the reader sent it rather than the moment the reply settled.
         let at = message
             .timing()
-            .and_then(|timing| timing.start)
+            .and_then(|timing| timing.start_ms())
             .map(|start| start / 1000);
         let mut row = div()
             .debug_selector(move || format!("user-actions-{index}"))
@@ -5233,7 +5235,7 @@ impl Shell {
         // written before timing existed carries none and draws no clock.
         let at = message
             .timing()
-            .and_then(|timing| timing.start)
+            .and_then(|timing| timing.start_ms())
             .map(|start| start / 1000);
         let session_id = self.state.active_id.clone().unwrap_or_default();
         let copied = self.copied_message == Some(index);

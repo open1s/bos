@@ -536,8 +536,11 @@ pub(crate) fn acp_main(args: &[String]) -> i32 {
     // `session/new` names that folder. Serving the desktop's last workspace
     // instead refused each one with `unsupported_cwd`, so the editor could
     // never start a turn: the agent serves the directory it was started in,
-    // exactly as `bsh tui` does, and `--workspace` still names one outright.
-    let workspace = launched_workspace(options.workspace, std::env::current_dir().ok());
+    // and `--workspace` still names one outright. It is that directory itself,
+    // not a project root guessed above it: an editor opened on
+    // `<project>/target/debug` names that folder, so a Host serving `<project>`
+    // writes the agent's `a.txt` outside the folder the editor showed.
+    let workspace = editor_workspace(options.workspace, std::env::current_dir().ok());
     // One Host serves one workspace, so a data directory every folder shares
     // hands the second editor the first editor's Host - and refuses its
     // `session/new` for a cwd nothing serves. Keying the directory on the
@@ -639,15 +642,14 @@ fn tui_config(options: &TuiOptions) -> RuntimeConfig {
     config
 }
 
-/// The folder a launched Host serves.
+/// The folder the terminal's Host serves.
 ///
 /// An explicit `--workspace` is the reader naming the folder, so it wins. A
-/// surface started without one - the terminal, or the ACP agent an editor
-/// starts in its project - serves the directory it was started in: a shell in
-/// a checkout is the same statement the window's picker makes, and a Host that
-/// served some other folder would run every turn somewhere the reader is not
-/// looking. `None` leaves the decision to the shell's settings, which is the
-/// only remaining source when the cwd cannot be read.
+/// terminal started without one serves the project its directory belongs to: a
+/// shell in a checkout is the same statement the window's picker makes, and a
+/// Host that served some other folder would run every turn somewhere the reader
+/// is not looking. `None` leaves the decision to the shell's settings, which is
+/// the only remaining source when the cwd cannot be read.
 fn launched_workspace(explicit: Option<PathBuf>, cwd: Option<PathBuf>) -> Option<PathBuf> {
     if let Some(root) = explicit {
         // An empty flag is no flag; it must not become the process root or
@@ -675,6 +677,31 @@ fn launched_workspace(explicit: Option<PathBuf>, cwd: Option<PathBuf>) -> Option
         }
     }
     Some(cwd)
+}
+
+/// The folder an editor's agent serves.
+///
+/// An editor starts the agent inside the folder it has open, and names that
+/// same folder in every `session/new`, so the directory it was started in *is*
+/// the workspace - no ancestor search. The walk [`launched_workspace`] does for
+/// the terminal is a guess about where a project root is, and taken here it
+/// overrules the one statement the editor made: opened on
+/// `<project>/target/debug`, it served `<project>`, and the agent's `a.txt`
+/// landed in `<project>` while the editor showed `<project>/target/debug`. The
+/// same guess also pointed the store at `<project>/.bsh` and the data directory
+/// at `<project>`'s Host, so the folder the editor named shared another
+/// project's history. `--workspace` still names a folder outright.
+fn editor_workspace(explicit: Option<PathBuf>, cwd: Option<PathBuf>) -> Option<PathBuf> {
+    // An empty flag is no flag: it must not become the process root, and it
+    // must not fall through to the launch directory as if `--workspace ""` had
+    // named it.
+    if let Some(root) = explicit {
+        return (!root.as_os_str().is_empty()).then_some(root);
+    }
+    let cwd = cwd.filter(|root| !root.as_os_str().is_empty())?;
+    // Canonicalized, so the cwd an editor sends - which it canonicalizes too -
+    // is the same folder this agent says it serves.
+    Some(std::fs::canonicalize(&cwd).unwrap_or(cwd))
 }
 
 /// The shell's own configuration, read where `bsh` reads it.
@@ -910,11 +937,10 @@ mod tests {
         assert_eq!(config.workspace_root, root);
     }
 
-    /// `bsh tui` and `bsh acp` serve the folder they were started in, so a
-    /// terminal opened in a checkout - or an editor opened in a project - runs
-    /// its turns there instead of in whatever workspace the window last had
-    /// open. `--workspace` still names a folder outright, and a launch whose cwd
-    /// cannot be read keeps the configured one.
+    /// `bsh tui` serves the folder it was started in, so a terminal opened in a
+    /// checkout runs its turns there instead of in whatever workspace the
+    /// window last had open. `--workspace` still names a folder outright, and a
+    /// launch whose cwd cannot be read keeps the configured one.
     #[test]
     fn the_terminal_serves_the_folder_it_was_started_in() {
         let here = scratch("terminal-cwd");
@@ -987,6 +1013,48 @@ mod tests {
         assert_eq!(settings.workspace.agent.system_prompt, "from this checkout");
         let absent = with_workspace_document(Settings::default(), Some(&scratch("fresh")));
         assert!(absent.workspace.agent.system_prompt.is_empty());
+    }
+
+    /// An editor's folder is the workspace the agent serves, whatever project
+    /// root sits above it.
+    ///
+    /// The bug: Zed opened on `<project>/target/debug` launched the agent, the
+    /// ancestor walk found `<project>` (it carries a `.bsh` store), and the
+    /// agent's `touch a.txt` created `<project>/a.txt` - a file outside the only
+    /// folder the editor had shown. The terminal keeps that walk; the editor's
+    /// own statement wins here.
+    #[test]
+    fn the_editor_serves_the_folder_it_was_started_in() {
+        let root = scratch("editor-root");
+        std::fs::create_dir_all(root.join(".bsh").join("sessions")).expect("a session store");
+        let opened = root.join("target").join("debug");
+        std::fs::create_dir_all(&opened).expect("the folder the editor opened");
+        let canonical = std::fs::canonicalize(&opened).expect("the opened folder");
+        assert_eq!(
+            editor_workspace(None, Some(opened.clone())),
+            Some(canonical),
+            "the editor's folder is the workspace, not the project above it"
+        );
+        // The terminal still takes the project root, which is the difference the
+        // report is about - not a coincidence of this fixture.
+        assert_ne!(
+            launched_workspace(None, Some(opened.clone())),
+            editor_workspace(None, Some(opened)),
+            "the two surfaces disagree on purpose"
+        );
+        // A named folder outranks the launch directory, and an empty flag is no
+        // flag rather than the process root.
+        let named = scratch("editor-named");
+        assert_eq!(
+            editor_workspace(Some(named.clone()), Some(scratch("editor-elsewhere"))),
+            Some(named)
+        );
+        assert_eq!(
+            editor_workspace(Some(PathBuf::new()), Some(root.clone())),
+            None
+        );
+        assert_eq!(editor_workspace(None, None), None);
+        assert_eq!(editor_workspace(None, Some(PathBuf::new())), None);
     }
 
     /// Starting the terminal in a subdirectory serves the project root above it.

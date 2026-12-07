@@ -22,7 +22,11 @@ Design and scope: [RFC: ACP integration on the shared BSH runtime](./rfc/acp-sha
   a `session/new` for any other folder is refused with `unsupported_cwd` instead
   of quietly running turns outside the boundary the Host enforces. `--workspace`
   pins the folder outright, for a client that starts the agent elsewhere and
-  still wants a fixed project.
+  still wants a fixed project. There is no project-root search above the folder
+  the editor named: opened on `<project>/target/debug`, the agent serves exactly
+  that directory, so a file a turn writes lands in the tree the editor shows
+  instead of a parent the reader never opened. `bsh tui` is the surface that
+  walks up, because a shell can be started in any subdirectory of a checkout.
 - One Host serves one workspace, and the lock, journal and endpoint record under
   a data directory belong to that one Host. A data directory every folder shared
   would therefore belong to whichever editor started first, and the second

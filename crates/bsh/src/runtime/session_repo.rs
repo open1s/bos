@@ -503,7 +503,10 @@ impl SessionRepo {
         {
             session.title = crate::model::Session::title_from(text, crate::i18n::Lang::En);
         }
-        let opened = crate::runtime::clock::now();
+        // The row clock is MILLISECONDS - the unit every reader of
+        // `MessageTiming::start` divides by a thousand - while the document's
+        // `updated_at` stays in seconds.
+        let opened = crate::runtime::clock::now_ms();
         let mut prompt = ChatMessage::user(text);
         // The pictures travel with the row, not beside it: a later turn reads
         // the prompt's images back out of the store (the same replayed blocks
@@ -521,7 +524,9 @@ impl SessionRepo {
         for row in session.messages.iter_mut().rev().take(2) {
             row.timing_mut().start.get_or_insert(opened);
         }
-        session.updated_at = opened;
+        // The document's clock is seconds, so the row's millisecond instant
+        // cannot date it.
+        session.updated_at = crate::runtime::clock::now();
         let session = session.clone();
         self.save(&session)?;
         Ok(base)
@@ -547,7 +552,7 @@ impl SessionRepo {
         let Some(session) = self.store.session_mut(id) else {
             return Err(SessionRepoError::Missing(id.to_string()));
         };
-        let opened = crate::runtime::clock::now();
+        let opened = crate::runtime::clock::now_ms();
         let base = session.loaded_from + session.messages.len();
         let Some(goal) = session.goal.as_mut() else {
             return Err(SessionRepoError::Missing(id.to_string()));
@@ -568,7 +573,7 @@ impl SessionRepo {
         // answer reads as the moment the agent picked the work back up.
         answer.timing_mut().start = Some(opened);
         session.messages.push(answer);
-        session.updated_at = opened;
+        session.updated_at = crate::runtime::clock::now();
         let session = session.clone();
         self.save_document(&session)?;
         Ok((base, goal))
@@ -744,14 +749,14 @@ impl SessionRepo {
                 model: model.to_string(),
             });
         }
-        let finished = crate::runtime::clock::now();
+        // The row clock is milliseconds, the same unit as its `start`, so the
+        // duration is the plain difference; `updated_at` stays in seconds.
+        let finished = crate::runtime::clock::now_ms();
         let timing = row.timing_mut();
-        timing.ms = timing
-            .start
-            .map(|start| finished.saturating_sub(start).saturating_mul(1000));
+        timing.ms = timing.start.map(|start| finished.saturating_sub(start));
         timing.first_output = first_output;
         timing.start.get_or_insert(finished);
-        session.updated_at = finished;
+        session.updated_at = crate::runtime::clock::now();
         // Steered rows may sit between the turn's opening user row and its
         // answer row.
         let opening = opening_row(session, at);
@@ -789,7 +794,9 @@ impl SessionRepo {
         let Some(row) = session.messages.get_mut(at) else {
             return;
         };
-        let finished = crate::runtime::clock::now();
+        // Milliseconds, like every other row clock here; the document's
+        // `updated_at` is written in seconds below.
+        let finished = crate::runtime::clock::now_ms();
         if row.text.trim().is_empty()
             && let Some(answer) = answer.filter(|answer| !answer.trim().is_empty())
         {
@@ -805,11 +812,9 @@ impl SessionRepo {
         }
         row.meta.get_or_insert_with(MessageMeta::default).cancelled = true;
         let timing = row.timing_mut();
-        timing.ms = timing
-            .start
-            .map(|start| finished.saturating_sub(start).saturating_mul(1000));
+        timing.ms = timing.start.map(|start| finished.saturating_sub(start));
         timing.start.get_or_insert(finished);
-        session.updated_at = finished;
+        session.updated_at = crate::runtime::clock::now();
         crate::runtime::audit_count::record_session_audit(session);
         let session = session.clone();
         let _ = self.save(&session);
@@ -1832,15 +1837,21 @@ pub(crate) fn session_from_projection(projection: &SessionProjection, workspace:
                     row
                 }
             };
-            row.meta = message.usage.as_ref().map(|usage| MessageMeta {
-                usage: Some(MessageUsage {
+            // The instant rides the row whether or not the turn reported usage:
+            // tying it to `usage` dropped the time for every message a client
+            // sent without token counts. The projection's `at` is MILLISECONDS,
+            // like every other `MessageTiming::start`; reading it as seconds is
+            // what dated those rows 1970 instead of today.
+            let start = message.at.timestamp_millis();
+            row.meta = Some(MessageMeta {
+                usage: message.usage.as_ref().map(|usage| MessageUsage {
                     prompt_tokens: usage.prompt_tokens,
                     completion_tokens: usage.completion_tokens,
                     cached_tokens: usage.cached_tokens,
                     ..MessageUsage::default()
                 }),
                 timing: Some(MessageTiming {
-                    start: Some(message.at.timestamp().max(0) as u64),
+                    start: (start > 0).then_some(start as u64),
                     ..MessageTiming::default()
                 }),
                 ..MessageMeta::default()
@@ -1996,10 +2007,10 @@ fn millis(at: u64) -> DateTime<Utc> {
 
 /// A stored turn clock as a UTC instant.
 ///
-/// The field has two live writers with different units: the desktop stamps a
-/// message from `state::now_ms()`, the runtime from `clock::now()` seconds.
-/// Both share one store, so the magnitude picks the unit - a millisecond epoch
-/// is past a trillion for any date this app can record.
+/// Both writers stamp milliseconds now; rows an earlier runtime wrote carry
+/// seconds in the same field, and the store keeps them. The magnitude picks
+/// the unit - a millisecond epoch is past a trillion for any date this app can
+/// record.
 fn turn_at(at: u64) -> DateTime<Utc> {
     if at >= 1_000_000_000_000 {
         millis(at)
@@ -2093,6 +2104,114 @@ mod tests {
             at_ms,
             "a call with no clock of its own reads on the message's instant"
         );
+    }
+
+    /// The import is the other half of the projection: the Host's own rows
+    /// come back through it, and a row that reported no usage still carries
+    /// its instant - in the milliseconds every row's timing uses.
+    #[test]
+    fn an_imported_row_keeps_its_instant_without_usage() {
+        let mut session = Session::new("ws", "imported clock");
+        let at_ms = 1_795_428_717_121u64;
+        session.messages.push(ChatMessage::user("hello"));
+        session.messages[0].timing_mut().start = Some(at_ms);
+        let mut assistant = ChatMessage::assistant();
+        assistant.text = "hi".to_string();
+        assistant.timing_mut().start = Some(at_ms);
+        session.messages.push(assistant);
+
+        let projection =
+            projection_from_session_slice(&session, &session.messages, 0, 0, "default", 0, false);
+        let imported = session_from_projection(&projection, "ws");
+        let starts: Vec<Option<u64>> = imported
+            .messages
+            .iter()
+            .map(|message| message.timing().and_then(|timing| timing.start))
+            .collect();
+        assert_eq!(
+            starts,
+            vec![Some(at_ms), Some(at_ms)],
+            "the instant survives the import, in milliseconds"
+        );
+        assert!(
+            imported.messages[0]
+                .meta
+                .as_ref()
+                .and_then(|m| m.usage.as_ref())
+                .is_none(),
+            "a row with no usage still carries its instant"
+        );
+    }
+
+    /// The runtime stamps a turn's clock in milliseconds, the unit every
+    /// reader divides by a thousand; its duration is then a plain difference.
+    ///
+    /// Stamped in seconds, a turn made today read as 1970 in the transcript and
+    /// the audit page - which is what a chat driven over ACP showed, because
+    /// this path owns its rows while the window's own send path stamped ms.
+    #[test]
+    fn a_turn_opens_on_a_millisecond_clock() {
+        let base = std::env::temp_dir().join(format!("bsh-repo-clock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut store = Store::open_at(base.clone());
+        let session = Session::new("ws", "clock");
+        let id = session.id.clone();
+        store.save(&session).expect("the session");
+        store.insert(session);
+        drop(store);
+
+        let before = crate::runtime::clock::now_ms();
+        let mut repo = SessionRepo {
+            store: Store::open_at(base.clone()),
+            workspace: "ws".to_string(),
+            workspace_name: "ws".to_string(),
+            trash_dir: base.join("trash"),
+        };
+        let opening = repo
+            .begin_turn(&id, "what time is it", &[])
+            .expect("the prompt row");
+        let stored = repo.snapshot_of(&id).expect("the chat");
+        let prompt = stored
+            .messages
+            .iter()
+            .find(|message| message.text == "what time is it")
+            .expect("the prompt row");
+        let start = prompt
+            .timing()
+            .and_then(|timing| timing.start)
+            .expect("the row clock");
+        assert!(
+            start >= before,
+            "the clock is the wall clock in milliseconds, was {start}"
+        );
+        repo.finish_turn(
+            &id,
+            opening + 1,
+            "it is now",
+            None,
+            "",
+            &[crate::model::TurnPart::Content(9)],
+            None,
+            "model",
+            &[],
+            &[],
+        )
+        .expect("the answer row");
+        let stored = repo.snapshot_of(&id).expect("the chat");
+        let answer = stored
+            .messages
+            .iter()
+            .find(|message| message.text == "it is now")
+            .expect("the answer row");
+        let ms = answer
+            .timing()
+            .and_then(|timing| timing.ms)
+            .expect("the turn's duration");
+        assert!(
+            ms < 60_000,
+            "the duration is a plain millisecond difference, was {ms}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A call is named by the position the timeline gives it: messages in

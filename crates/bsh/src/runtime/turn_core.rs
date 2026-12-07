@@ -237,7 +237,7 @@ pub(crate) async fn run_turn<O: TurnObserver>(
                 Ok(StreamToken::Text(text)) => {
                     outcome
                         .first_output
-                        .get_or_insert_with(crate::runtime::clock::now);
+                        .get_or_insert_with(crate::runtime::clock::now_ms);
                     answer.push_str(&text);
                     if !text.is_empty() {
                         match parts.last_mut() {
@@ -250,7 +250,7 @@ pub(crate) async fn run_turn<O: TurnObserver>(
                 Ok(StreamToken::ReasoningContent(text)) => {
                     outcome
                         .first_output
-                        .get_or_insert_with(crate::runtime::clock::now);
+                        .get_or_insert_with(crate::runtime::clock::now_ms);
                     reasoning.push_str(&text);
                     if !text.is_empty() {
                         match parts.last_mut() {
@@ -266,7 +266,7 @@ pub(crate) async fn run_turn<O: TurnObserver>(
                 Ok(StreamToken::ToolCall { name, args, .. }) => {
                     outcome
                         .first_output
-                        .get_or_insert_with(crate::runtime::clock::now);
+                        .get_or_insert_with(crate::runtime::clock::now_ms);
                     outcome.tool_calls += 1;
                     steps += 1;
                     pending.push((steps, name.clone()));

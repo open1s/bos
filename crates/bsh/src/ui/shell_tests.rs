@@ -33104,16 +33104,18 @@ fn an_audit_refusal_is_drawn_at_its_turn(cx: &mut TestAppContext) {
         shell.update(cx, |this, cx| {
             let id = this.state.active_id.clone().expect("an active session");
             if let Some(session) = this.state.store.session_mut(&id) {
-                session.messages[0].timing_mut().start = Some(1_000);
-                session.messages[1].timing_mut().start = Some(1_000);
+                // A millisecond clock from the present era, the scale every
+                // real record carries; the denial sits inside the second turn.
+                session.messages[0].timing_mut().start = Some(1_699_900_000_000);
+                session.messages[1].timing_mut().start = Some(1_699_900_000_000);
                 session.messages[1].timing_mut().ms = Some(1_000);
-                session.messages[2].timing_mut().start = Some(5_000);
-                session.messages[3].timing_mut().start = Some(5_000);
+                session.messages[2].timing_mut().start = Some(1_699_900_005_000);
+                session.messages[3].timing_mut().start = Some(1_699_900_005_000);
                 session.messages[3].timing_mut().ms = Some(1_000);
             }
             this.state.policy_audit = Some(crate::state::PolicyAuditView {
                 denials: vec![agent::policy::PolicyAuditEntry {
-                    at_ms: 5_500,
+                    at_ms: 1_699_900_005_500,
                     session: id,
                     preset: "default".to_string(),
                     tool: "write_file".to_string(),

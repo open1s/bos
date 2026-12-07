@@ -1851,6 +1851,32 @@ impl Store {
     /// One message with every string run through the secret scrubber.
     fn redact_message(&self, message: &crate::model::ChatMessage) -> crate::model::ChatMessage {
         let mut rows = message.clone();
+        // A row that reaches the log without an instant is stamped here, at the
+        // moment it is saved: the log is what a reader reloads, and a row
+        // written with no time can never be given a truthful one afterwards. A
+        // row that already carries an instant keeps it untouched.
+        let now = crate::runtime::clock::now_ms();
+        let dated = rows
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.timing.as_ref())
+            .and_then(|timing| timing.start)
+            .is_some_and(|start| start > 0);
+        if !dated {
+            let meta = rows
+                .meta
+                .get_or_insert_with(crate::model::MessageMeta::default);
+            meta.timing
+                .get_or_insert_with(crate::model::MessageTiming::default)
+                .start = Some(now);
+        }
+        // A tool call's start is a record of its own in the same row, and the
+        // same rule applies: no instant, stamp it now.
+        for tool in &mut rows.tools {
+            if matches!(tool.at, None | Some(0)) {
+                tool.at = Some(now);
+            }
+        }
         rows.text = self.redact(&rows.text);
         rows.reasoning = self.redact(&rows.reasoning);
         rows.error = rows.error.as_deref().map(|text| self.redact(text));
@@ -2848,6 +2874,65 @@ mod tests {
 #[cfg(test)]
 mod raw_tests {
     use super::*;
+
+    /// A row that carries no instant of its own is stamped as it is written:
+    /// the log is what a reader reloads, so it dates the row at its save. A
+    /// row that already has an instant keeps it, and a second save does not
+    /// move the stamp the first one wrote. The model's text is never touched.
+    #[test]
+    fn a_saved_log_stamps_its_untimed_rows() {
+        let base = std::env::temp_dir().join(format!("bsh-stamped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("the scratch root");
+        let mut session = crate::model::Session::new("w1", "stamps");
+        session.id = "stamps".to_string();
+        session.workspace = "w1".to_string();
+        session
+            .messages
+            .push(crate::model::ChatMessage::user("when"));
+        let mut kept = crate::model::ChatMessage::assistant();
+        kept.text = "answer".to_string();
+        kept.timing_mut().start = Some(1_700_000_000_000);
+        session.messages.push(kept);
+
+        let before = crate::runtime::clock::now_ms();
+        let store = Store::open_at(base.clone());
+        store.save(&session).expect("the untimed row is stamped");
+
+        let dir = crate::history::History::dir_for(&base, "stamps");
+        let stamped = {
+            let log = crate::history::History::open(dir.clone());
+            let rows = log.page(0).expect("a page");
+            assert_eq!(rows.len(), 2, "one row per message");
+            assert_eq!(rows[0].text, "when", "the model's text is not the stamp");
+            assert_eq!(
+                rows[1].timing().and_then(|timing| timing.start),
+                Some(1_700_000_000_000),
+                "a row with its own instant keeps it"
+            );
+            rows[0].timing().and_then(|timing| timing.start)
+        };
+        assert!(
+            stamped.is_some_and(|start| start >= before),
+            "the untimed row is dated at its save, was {stamped:?}"
+        );
+        store
+            .save(&session)
+            .expect("a second save writes nothing new");
+        let again = {
+            let log = crate::history::History::open(dir);
+            log.page(0).expect("a page")[0]
+                .timing()
+                .and_then(|timing| timing.start)
+        };
+        assert_eq!(again, stamped, "a second save does not move the stamp");
+        assert_eq!(session.messages[0].text, "when", "the model is untouched");
+        assert!(
+            session.messages[0].timing().is_none(),
+            "the model keeps no stamp of its own"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     /// A save of a session that was NOT hydrated must never truncate its log.
     ///

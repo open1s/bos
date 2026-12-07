@@ -241,15 +241,27 @@ fn settle_ms(message: &mut ChatMessage, at: u64) {
     message.timing_mut().ms = Some(at.saturating_sub(start));
 }
 
-/// Wall-clock seconds since the Unix epoch.
 /// Format a past instant in the reader's local time.
+///
+/// `0` is the epoch, which is what a record that carries no instant reports.
+/// Reading it as a date would print 1970, so it reads as empty instead and the
+/// caller draws no stamp.
 pub(crate) fn local_stamp(at: u64) -> String {
+    if at == 0 {
+        return String::new();
+    }
     let (year, month, day, hour, minute) = local_parts(at);
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
 }
 
 /// Format a past instant as a UTC date and time.
+///
+/// Empty for `0`, the same way `local_stamp` is: an absent instant is not
+/// 1970-01-01, and a row that has no time should carry no date.
 pub(crate) fn stamp(at: u64) -> String {
+    if at == 0 {
+        return String::new();
+    }
     let days = (at / 86_400) as i64;
     let seconds = at % 86_400;
     // Howard Hinnant's civil-from-days, shifted to the 1970 epoch.
@@ -400,6 +412,12 @@ pub(crate) fn local_zone_name() -> String {
 /// bsh reads the clock on each paint, so a session left open overnight moves to
 /// the dated form on its own next frame.
 pub(crate) fn clock_at(at: u64, lang: Lang) -> String {
+    if at == 0 {
+        // No instant was recorded - a record that predates timing, or one a
+        // foreign client wrote without it. The empty clock draws nothing,
+        // rather than dating the row 1970.
+        return String::new();
+    }
     let (year, month, day, hour, minute) = local_parts(at);
     let (today_year, today_month, today_day, ..) = local_parts(now());
     let clock = format!("{hour:02}:{minute:02}");
@@ -9653,7 +9671,10 @@ mod tests {
 
     #[test]
     fn a_stamp_reads_as_a_utc_date_and_time() {
-        assert_eq!(stamp(0), "1970-01-01 00:00");
+        // The epoch is what a record that carries no instant reports; it is
+        // not a date, so it draws nothing and reads as empty.
+        assert_eq!(stamp(0), "", "an absent instant carries no date");
+        assert_eq!(stamp(1), "1970-01-01 00:00");
         assert_eq!(stamp(86_399), "1970-01-01 23:59");
         assert_eq!(stamp(86_400), "1970-01-02 00:00");
         assert_eq!(stamp(1_000_000_000), "2001-09-09 01:46");
@@ -10600,6 +10621,18 @@ mod tests {
             "a streaming turn is not a branch point"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An instant that was never recorded draws no clock and no date.
+    #[test]
+    fn an_absent_instant_draws_no_clock_and_no_date() {
+        // A row whose instant was never recorded - a journal folded without
+        // timing, or a client that sent none - must not be dated 1970.
+        use super::{clock_at, local_stamp, stamp};
+        let lang = crate::i18n::Lang::En;
+        assert_eq!(clock_at(0, lang), "", "no clock for an absent instant");
+        assert_eq!(stamp(0), "", "no UTC date for an absent instant");
+        assert_eq!(local_stamp(0), "", "no local date for an absent instant");
     }
 
     /// The footer clock reads local wall time, and dates a message that is not

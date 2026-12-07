@@ -1210,6 +1210,7 @@ impl Shell {
                         session_title,
                         lang.tr("traj.started"),
                         started_at
+                            .filter(|at| *at > 0)
                             .map(|at| crate::state::clock_at(at / 1000, lang))
                             .unwrap_or_else(|| "\u{2014}".to_string()),
                         lang.tr("traj.durationLabel"),
@@ -1596,7 +1597,9 @@ impl Shell {
         } else {
             clip(&event.outcome, 120)
         };
-        let meta = match (event.at, event.ms) {
+        // An event without an instant keeps its duration and drops the clock,
+        // rather than leading the row with 1970.
+        let meta = match (event.at.filter(|at| *at > 0), event.ms) {
             (Some(at), Some(ms)) => format!(
                 "{} · {}",
                 crate::state::clock_at(at / 1000, lang),
@@ -3076,13 +3079,17 @@ mod tests {
         session
     }
 
+    /// A millisecond instant from the present era (2023-11-14): the fixtures
+    /// carry the scale real records do, and the clock accessor leaves them.
+    const CLOCK: u64 = 1_699_900_000_000;
+
     fn call(name: &str, output: Option<&str>, ms: Option<u64>) -> ToolEvent {
         ToolEvent {
             name: name.to_string(),
             args: "{}".to_string(),
             output: output.map(str::to_string),
             ms,
-            at: Some(1_000),
+            at: Some(CLOCK + 1_000),
         }
     }
 
@@ -3392,28 +3399,62 @@ mod tests {
     #[test]
     fn a_finished_turn_reports_measured_spans() {
         let mut user = ChatMessage::user("hello");
-        user.timing_mut().start = Some(1_000);
+        user.timing_mut().start = Some(CLOCK + 1_000);
         let mut assistant = ChatMessage::assistant();
         assistant.text = "hi".to_string();
         let timing = assistant.timing_mut();
-        timing.start = Some(1_000);
-        timing.first_output = Some(1_300);
+        timing.start = Some(CLOCK + 1_000);
+        timing.first_output = Some(CLOCK + 1_300);
         timing.ms = Some(2_500);
         let log = events_for(&session_with(vec![user, assistant]), false, Lang::En);
         assert_eq!(log.len(), 2, "a user row and an assistant row");
         assert_eq!(log[0].kind, Kind::User);
-        assert_eq!(log[0].at, Some(1_000));
+        assert_eq!(log[0].at, Some(CLOCK + 1_000));
         assert_eq!(
             log[0].ms,
             Some(300),
             "the input row owns the wait for the reply"
         );
         assert_eq!(log[1].kind, Kind::Assistant);
-        assert_eq!(log[1].at, Some(1_000));
+        assert_eq!(log[1].at, Some(CLOCK + 1_000));
         assert_eq!(
             log[1].ms,
             Some(2_500),
             "the model row owns the turn's settled span"
+        );
+    }
+
+    /// A row the earlier runtime stamped in SECONDS still reads on the clock the
+    /// transcript shows: the accessor upgrades it, so the anchor is an instant
+    /// in this era and the wait stays a duration instead of an offset from 1970.
+    #[test]
+    fn a_seconds_era_row_reads_on_todays_clock() {
+        // 2023-11-14 22:13:20 UTC in seconds, and one second later.
+        let start = 1_700_000_000u64;
+        let mut user = ChatMessage::user("hello");
+        user.timing_mut().start = Some(start);
+        let mut assistant = ChatMessage::assistant();
+        assistant.text = "hi".to_string();
+        let timing = assistant.timing_mut();
+        timing.start = Some(start);
+        timing.first_output = Some(start + 1);
+        timing.ms = Some(2_500);
+        let log = events_for(&session_with(vec![user, assistant]), false, Lang::En);
+        assert_eq!(
+            log[0].at,
+            Some(start * 1_000),
+            "the anchor is that same instant in milliseconds"
+        );
+        assert_eq!(
+            log[0].ms,
+            Some(1_000),
+            "a one second wait, not fifty-three years"
+        );
+        assert_eq!(log[1].at, Some(start * 1_000));
+        // Read back as a clock, it is this century rather than the epoch.
+        assert!(
+            crate::state::clock_at(start, Lang::En).len() > 4,
+            "the row draws a real clock, not the epoch"
         );
     }
 
@@ -3496,12 +3537,12 @@ mod tests {
     #[test]
     fn a_live_turn_does_not_invent_an_elapsed_time() {
         let mut user = ChatMessage::user("hello");
-        user.timing_mut().start = Some(1_000);
+        user.timing_mut().start = Some(CLOCK + 1_000);
         let mut assistant = ChatMessage::assistant();
         assistant.text = "hi".to_string();
         let timing = assistant.timing_mut();
-        timing.start = Some(1_000);
-        timing.first_output = Some(1_200);
+        timing.start = Some(CLOCK + 1_000);
+        timing.first_output = Some(CLOCK + 1_200);
         let log = events_for(&session_with(vec![user, assistant]), true, Lang::En);
         assert_eq!(log[0].ms, Some(200), "the wait is already measured");
         assert_eq!(log[1].ms, None, "the model span is not closed yet");

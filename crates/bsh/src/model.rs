@@ -324,6 +324,38 @@ pub(crate) struct MessageTiming {
     pub(crate) ms: Option<u64>,
 }
 
+impl MessageTiming {
+    /// The turn's opening instant, in milliseconds.
+    ///
+    /// The field is milliseconds, and every reader divides by a thousand to
+    /// print a clock. A row the earlier runtime wrote carries seconds in the
+    /// same field, and both share one store, so the magnitude picks the unit:
+    /// a millisecond epoch is past a trillion for any instant this app can
+    /// record, while a second epoch is not.
+    pub(crate) fn start_ms(&self) -> Option<u64> {
+        self.start.map(as_millis)
+    }
+
+    /// When the first visible output arrived, in milliseconds - the same unit
+    /// as [`MessageTiming::start_ms`], so the gap between them is a duration
+    /// rather than an offset from 1970.
+    pub(crate) fn first_output_ms(&self) -> Option<u64> {
+        self.first_output.map(as_millis)
+    }
+}
+
+/// One stored clock in milliseconds.
+///
+/// A row the earlier runtime stamped in seconds is upgraded by magnitude; see
+/// [`MessageTiming::start_ms`] for why a trillion is the dividing line.
+pub(crate) fn as_millis(at: u64) -> u64 {
+    if at >= 1_000_000_000_000 {
+        at
+    } else {
+        at.saturating_mul(1_000)
+    }
+}
+
 /// The reader's own notes about one message, and what it cost or took.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct MessageMeta {

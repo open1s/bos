@@ -621,7 +621,7 @@ impl AuditView {
                     .messages
                     .get(turn.message)
                     .and_then(|message| match message.role {
-                        Role::User => message.timing().and_then(|timing| timing.start),
+                        Role::User => message.timing().and_then(|timing| timing.start_ms()),
                         Role::Assistant => None,
                     });
             turn.started_at = user_start.or(starts[index]);
@@ -879,6 +879,8 @@ impl AuditView {
         for turn in &self.turns {
             let started = turn
                 .started_at
+                // An absent instant reads as empty, not as 1970 in the export.
+                .filter(|at| *at > 0)
                 .map(|at| format!(" \u{2014} {}", crate::state::stamp(at / 1_000)))
                 .unwrap_or_default();
             out.push_str(&format!(
@@ -1002,10 +1004,10 @@ pub(crate) fn full_text(session: &Session, call: &AuditCall) -> String {
 
 /// The turn's start and end, from its recorded timings and call clocks.
 fn span_of(message: &ChatMessage) -> (Option<u64>, Option<u64>) {
-    let mut start = message.timing().and_then(|timing| timing.start);
+    let mut start = message.timing().and_then(|timing| timing.start_ms());
     let mut end = message
         .timing()
-        .and_then(|timing| timing.start.zip(timing.ms).map(|(at, ms)| at + ms));
+        .and_then(|timing| timing.start_ms().zip(timing.ms).map(|(at, ms)| at + ms));
     for tool in &message.tools {
         let Some(at) = tool.at else {
             continue;
@@ -1448,13 +1450,18 @@ mod tests {
     use crate::model::{ChatMessage, Session, ToolEvent};
     use agent::policy::{Action, PolicyAuditEntry, Target};
 
+    /// A millisecond instant from the present era (2023-11-14): fixtures must
+    /// carry the same scale real records do, or the load-time upgrade would
+    /// rescale them.
+    const CLOCK: u64 = 1_699_900_000_000;
+
     fn tool(name: &str, args: &str, output: Option<&str>, ms: u64, at: u64) -> ToolEvent {
         ToolEvent {
             name: name.to_string(),
             args: args.to_string(),
             output: output.map(str::to_string),
             ms: Some(ms),
-            at: Some(at),
+            at: Some(CLOCK + at),
         }
     }
 
@@ -1463,11 +1470,11 @@ mod tests {
         session.id = "audit".to_string();
         for turn in 0..turns {
             let mut user = ChatMessage::user(format!("turn {turn}"));
-            user.timing_mut().start = Some(1_000 + turn as u64 * 10_000);
+            user.timing_mut().start = Some(CLOCK + 1_000 + turn as u64 * 10_000);
             session.messages.push(user);
             let mut assistant = ChatMessage::assistant();
             assistant.text = "done".to_string();
-            assistant.timing_mut().start = Some(1_000 + turn as u64 * 10_000);
+            assistant.timing_mut().start = Some(CLOCK + 1_000 + turn as u64 * 10_000);
             assistant.timing_mut().ms = Some(2_000);
             session.messages.push(assistant);
         }
@@ -1655,9 +1662,14 @@ mod tests {
             advisory: false,
         };
         let denials = vec![
-            refusal(1_500, "/etc/passwd", "deny-outside", "audit"),
-            refusal(11_500, "/tmp/x", "deny-temp", "audit"),
-            refusal(11_600, "/tmp/y", "deny-other-session", "someone-else"),
+            refusal(CLOCK + 1_500, "/etc/passwd", "deny-outside", "audit"),
+            refusal(CLOCK + 11_500, "/tmp/x", "deny-temp", "audit"),
+            refusal(
+                CLOCK + 11_600,
+                "/tmp/y",
+                "deny-other-session",
+                "someone-else",
+            ),
         ];
         let view = AuditView::build(&session, &denials, &[]);
         assert_eq!(view.totals.refusals, 2, "scoped to this session");

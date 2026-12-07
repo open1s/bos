@@ -111,14 +111,17 @@ fn timing_of(message: &ChatMessage) -> Option<&MessageTiming> {
 /// producing output (a refusal or an immediate stop) reports its whole span; a
 /// record written before timing existed reports none.
 fn user_wait(session: &Session, index: usize, message: &ChatMessage) -> Option<u64> {
-    let start = timing_of(message)?.start?;
+    // Milliseconds, the unit `first_output` is stamped in; a row the earlier
+    // runtime wrote in seconds is read through the same accessor so the
+    // difference stays a duration instead of a 1970 offset.
+    let start = timing_of(message)?.start_ms()?;
     // Only the assistant turn that answers this submission is its reply.
     let reply = session
         .messages
         .get(index + 1)
         .filter(|reply| reply.role == crate::model::Role::Assistant)
         .and_then(timing_of)?;
-    match reply.first_output {
+    match reply.first_output_ms() {
         Some(first) => Some(first.saturating_sub(start)),
         None => reply.ms,
     }
@@ -213,8 +216,12 @@ pub(crate) fn events_for(session: &Session, streaming: bool, lang: Lang) -> Vec<
         // no timing falls back to its first call, then to the call before it,
         // so an old log still places its rows.
         let timing = timing_of(message);
+        // Every clock the trajectory draws is milliseconds: the row's own
+        // accessor, then a call's instant, then the clock carried from the row
+        // before. A seconds-era row is read through the accessor so it does
+        // not land in 1970 beside its neighbours.
         let anchor = timing
-            .and_then(|timing| timing.start)
+            .and_then(|timing| timing.start_ms())
             .or_else(|| message.tools.iter().find_map(|tool| tool.at))
             .or(carry);
         let message_ms = timing.and_then(|timing| timing.ms);
