@@ -801,6 +801,12 @@ impl Store {
         };
         let dirs: Vec<PathBuf> = store.roots.values().cloned().collect();
         store.read(&dirs);
+        // A lock file outlives the files it guarded, so the orphans a machine
+        // collected - one per chat that was deleted while another process held
+        // its lock - are swept here, once per launch.
+        for dir in store.session_dirs() {
+            crate::history::sweep_orphan_locks(&dir);
+        }
         store.sort();
         store.recover_inflight();
         store
@@ -864,6 +870,9 @@ impl Store {
             pending_refresh: RefCell::new(std::collections::HashSet::new()),
         };
         store.read(&[]);
+        for dir in store.session_dirs() {
+            crate::history::sweep_orphan_locks(&dir);
+        }
         store.sort();
         store.recover_inflight();
         store
@@ -1127,6 +1136,7 @@ impl Store {
     pub(crate) fn try_turn_lock(&self, id: &str) -> Option<hostkit::coord::FileLock> {
         let dir = self.dir_for_id(id);
         fs::create_dir_all(&dir).ok()?;
+        self.mark_untracked(&dir);
         // One file per session: the quarantine is shared by every session the
         // store cannot place, so a bare `turn.lock` would make two unrelated
         // chats refuse each other.
@@ -1378,16 +1388,34 @@ impl Store {
                     document.display()
                 );
             }
-            let history = History::dir_for(&dir, id);
-            if history.is_dir() {
-                // Release the journal lock before deleting its file: a held
-                // handle keeps the lock (and on Windows the file) alive.
-                self.drop_inflight(&history);
-                let _ = fs::remove_dir_all(&history);
-            }
+            self.drop_session_files(&dir, id);
         }
         self.sessions.remove(index);
         true
+    }
+
+    /// Remove one session's files under `dir`: its history and both lock files.
+    ///
+    /// `hostkit` never deletes a lock file - removing one races with a process
+    /// already holding it - so the delete used to leave `<id>.lock` beside a
+    /// history directory that no longer existed, plus the turn and document
+    /// locks beside the document. One per archived, purged or deleted chat,
+    /// forever. A parked chat has already moved its directory into the bin, so
+    /// the lock is collected here even when nothing else is left; a lock another
+    /// process still holds is collected by `History::sweep_orphan_locks` at the
+    /// next open.
+    fn drop_session_files(&self, dir: &Path, id: &str) {
+        let history = History::dir_for(dir, id);
+        // Release the journal lock before deleting its file: a held handle
+        // keeps the lock (and on Windows the file) alive.
+        self.drop_inflight(&history);
+        History::remove_dir(&history);
+        let _ = fs::remove_file(dir.join(format!("{id}.progress")));
+        for suffix in ["document", "turn"] {
+            let _ = fs::remove_file(hostkit::durable::lock_path_for(
+                &dir.join(format!("{id}.{suffix}")),
+            ));
+        }
     }
 
     /// Every directory a session document can live in: each registered
@@ -1420,11 +1448,7 @@ impl Store {
                 );
                 let _ = fs::remove_file(&document);
             }
-            let history = History::dir_for(&dir, id);
-            if history.is_dir() {
-                self.drop_inflight(&history);
-                let _ = fs::remove_dir_all(&history);
-            }
+            self.drop_session_files(&dir, id);
         }
     }
 
@@ -1441,6 +1465,23 @@ impl Store {
         self.sessions.insert(0, session);
     }
 
+    /// Leave a `.gitignore` in the `.bsh` folder of a registered workspace.
+    ///
+    /// `dir` is `.bsh/sessions` for a workspace, and the quarantine directory
+    /// for a chat the store cannot place; only the first is inside a checkout,
+    /// so the quarantine is left alone. Sessions are the one part of `.bsh`
+    /// that a run writes before any template does, so the marker is kept here
+    /// (`untracked::keep_untracked`) as well as at the template write: a
+    /// workspace bsh uses is never an untracked folder in the reader's git.
+    fn mark_untracked(&self, dir: &Path) {
+        if !self.roots.values().any(|root| root == dir) {
+            return;
+        }
+        if let Some(folder) = dir.parent() {
+            let _ = crate::untracked::keep_untracked(folder);
+        }
+    }
+
     /// Write a session: its transcript to the Parquet log, its document to JSON.
     ///
     /// The log is append-only, so a save costs the rows written since the last
@@ -1450,6 +1491,7 @@ impl Store {
     pub(crate) fn save(&self, session: &Session) -> anyhow::Result<()> {
         let dir = self.dir_for(session);
         fs::create_dir_all(dir)?;
+        self.mark_untracked(dir);
         let normalized = self.normalized(session);
         // The transcript lands first: a metadata conflict below refuses the
         // document so neither writer silently overwrites the other, and a
@@ -2834,6 +2876,31 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_session_leaves_a_gitignore_beside_the_sessions_and_not_in_the_quarantine() {
+        let base = scratch("untracked");
+        let root = base.join("proj");
+        let store = super::Store::open_over(&registry(&root), base.join("quarantine"));
+
+        let mut mine = row("a", 1, 1);
+        mine.workspace = "w1".to_string();
+        store.save(&mine).expect("saves");
+        let ignore = root.join(".bsh").join(".gitignore");
+        assert_eq!(
+            std::fs::read_to_string(&ignore).expect("the workspace .bsh carries a .gitignore"),
+            crate::untracked::IGNORE_EVERYTHING,
+            "a workspace bsh writes into is never an untracked folder in git"
+        );
+
+        let mut orphan = row("b", 1, 1);
+        orphan.workspace = "gone".to_string();
+        store.save(&orphan).expect("saves");
+        assert!(
+            !base.join("quarantine").join(".gitignore").exists(),
+            "the harness directory is not a checkout, so it is left alone"
+        );
+    }
+
+    #[test]
     fn a_store_reopened_over_a_workspace_finds_its_sessions() {
         let base = scratch("reopen");
         let root = base.join("proj");
@@ -3923,6 +3990,92 @@ mod raw_tests {
         assert!(
             !super::sessions_dir(&second).join("same-id.json").exists(),
             "the stray document is gone too"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Deleting a chat must not leave the lock files it used behind.
+    ///
+    /// `hostkit` never deletes a lock file, so a delete that removed only the
+    /// directory left `<id>.lock`, `<id>.turn.lock` and `<id>.document.lock` on
+    /// disk - one set for every chat the reader ever archived.
+    #[test]
+    fn deleting_a_session_takes_its_lock_files_with_it() {
+        let base = std::env::temp_dir().join(format!("bsh-delete-locks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("the scratch root");
+        let root = base.join("one");
+        let registry = vec![("w1".to_string(), root.to_string_lossy().to_string())];
+        let store = super::Store::open_over(&registry, base.join("quarantine"));
+        let session = crate::model::Session::new("w1", "polluted");
+        store.save(&session).expect("saves");
+        // Reopened, because a row is what the delete resolves the directory by.
+        let mut store = super::Store::open_over(&registry, base.join("quarantine"));
+        assert_eq!(store.list().len(), 1, "the saved session is a row");
+        let dir = super::sessions_dir(&root);
+        let log = crate::history::History::dir_for(&dir, &session.id);
+        std::fs::create_dir_all(&log).expect("the history directory");
+        let history_lock = hostkit::durable::lock_path_for(&log);
+        std::fs::write(&history_lock, b"").expect("the history lock");
+        drop(store.try_turn_lock(&session.id).expect("the turn lock"));
+
+        assert!(store.remove(&session.id), "the delete happens");
+
+        assert!(!log.exists(), "the history directory is gone");
+        assert!(!history_lock.exists(), "and the lock file beside it");
+        assert!(
+            !dir.join(format!("{}.turn.lock", session.id)).exists(),
+            "and the lock of the turn that session would have run"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Opening a store collects the orphan locks an earlier delete left.
+    ///
+    /// This is the healing pass: a machine that accumulated them before the
+    /// delete learned to remove them is clean again on the next launch.
+    #[test]
+    fn opening_a_store_sweeps_the_orphan_locks_an_earlier_delete_left() {
+        let base = std::env::temp_dir().join(format!("bsh-sweep-locks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("the scratch root");
+        let root = base.join("one");
+        let registry = vec![("w1".to_string(), root.to_string_lossy().to_string())];
+        let store = super::Store::open_over(&registry, base.join("quarantine"));
+        store
+            .save(&crate::model::Session::new("w1", "kept"))
+            .expect("saves");
+        let dir = super::sessions_dir(&root);
+        let history = dir.join("history");
+        std::fs::create_dir_all(&history).expect("the history directory");
+        // An orphan: a deleted session's history lock. And a lock that guards a
+        // history still on disk, which must survive the same pass.
+        let orphan = history.join("erased.lock");
+        std::fs::write(&orphan, b"").expect("the orphan lock");
+        let live = history.join("live");
+        std::fs::create_dir_all(&live).expect("the live history");
+        let live_lock = hostkit::durable::lock_path_for(&live);
+        std::fs::write(&live_lock, b"").expect("the live lock");
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(6 * 60 * 60);
+        for path in [&orphan, &live_lock] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("the lock file")
+                .set_modified(long_ago)
+                .expect("age it past the sweep budget");
+        }
+        drop(store);
+
+        let _reopened = super::Store::open_over(&registry, base.join("quarantine"));
+
+        assert!(
+            !orphan.exists(),
+            "the orphan lock of a history that is gone is debris"
+        );
+        assert!(
+            live_lock.is_file(),
+            "a history that still exists keeps its lock"
         );
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -791,6 +791,25 @@ impl History {
         session_dir.join("history").join(id)
     }
 
+    /// Remove a session's history directory and every lock file beside it.
+    ///
+    /// `hostkit` never deletes a lock file - removing one races with a process
+    /// already holding it - so a directory that is removed leaves `<id>.lock`
+    /// beside itself with nothing left to guard. Every archived or purged chat
+    /// used to add one, and a machine that ran for a while accumulated a wall
+    /// of them beside the histories that still exist. A lock another process
+    /// still holds is not removed here (Windows refuses it); the next open
+    /// collects it with [`sweep_orphan_locks`].
+    pub(crate) fn remove_dir(dir: &Path) {
+        let _ = fs::remove_dir_all(dir);
+        // A killed compaction can leave its half-built siblings behind, and each
+        // of those carries a lock file of its own.
+        sweep_siblings(dir, "compact-");
+        sweep_siblings(dir, "compact-backup-");
+        sweep_siblings(dir, "rewrite-");
+        let _ = fs::remove_file(durable::lock_path_for(dir));
+    }
+
     /// Open a history over its directory. Missing files are an empty history.
     ///
     /// The manifest answers the common case, but every entry is validated
@@ -2248,6 +2267,74 @@ fn sweep_stale_siblings(dir: &Path, suffix: &str) {
                 let _ = fs::remove_file(&path);
             }
         }
+    }
+}
+
+/// Remove the lock files a session that no longer exists left behind.
+///
+/// Called when a store opens: it collects the debris a machine accumulated
+/// before [`History::remove_dir`] existed, and the lock file a live process was
+/// still holding when its session was deleted.
+///
+/// Only an orphan older than [`COMPACTION_STALE`] goes: another process may be
+/// creating a session's files this second, and its lock file appears before the
+/// document, or the history directory, that names it.
+pub(crate) fn sweep_orphan_locks(session_dir: &Path) {
+    sweep_orphan_locks_older_than(session_dir, COMPACTION_STALE);
+}
+
+/// [`sweep_orphan_locks`] with an explicit age, so a test need not age a file.
+fn sweep_orphan_locks_older_than(session_dir: &Path, age: Duration) {
+    // A history directory's lock sits beside it, in `history/`.
+    let history = session_dir.join("history");
+    for name in lock_names(&history) {
+        let id = name.strip_suffix(".lock").unwrap_or_default();
+        if id.is_empty() || history.join(id).is_dir() {
+            continue;
+        }
+        remove_if_stale(&history.join(&name), age);
+    }
+    // The turn and document locks sit beside the document itself.
+    for name in lock_names(session_dir) {
+        let rest = name.strip_suffix(".lock").unwrap_or_default();
+        let Some(id) = rest
+            .strip_suffix(".document")
+            .or_else(|| rest.strip_suffix(".turn"))
+        else {
+            continue;
+        };
+        if session_dir.join(format!("{id}.json")).is_file() {
+            continue;
+        }
+        remove_if_stale(&session_dir.join(&name), age);
+    }
+}
+
+/// The names of the `.lock` files directly inside `dir`.
+fn lock_names(dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| name.ends_with(".lock"))
+        .collect()
+}
+
+/// Remove `path` when it is a file older than `age`; a fresh one is a claim.
+fn remove_if_stale(path: &Path, age: Duration) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    let stale = meta.is_file()
+        && meta
+            .modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|elapsed| elapsed > age);
+    if stale {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -4938,6 +5025,62 @@ mod tests {
             .expect("the append succeeds after the lock is released");
         assert_eq!(history.len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A deleted history directory must not leave its lock file behind.
+    ///
+    /// `hostkit` never deletes a lock file, so removing the directory has to
+    /// take it: every archived chat used to leave one more orphan behind.
+    #[test]
+    fn removing_a_history_directory_takes_its_lock_file_with_it() {
+        let dir = scratch("remove-lock");
+        fs::create_dir_all(&dir).expect("the history directory");
+        drop(FileLock::acquire(&dir).expect("the lock"));
+        let lock = durable::lock_path_for(&dir);
+        assert!(lock.is_file(), "the lock file sits beside the directory");
+
+        History::remove_dir(&dir);
+
+        assert!(!dir.exists(), "the history directory is gone");
+        assert!(!lock.exists(), "the lock file it left behind is gone too");
+    }
+
+    /// An orphan lock is debris; a live one is not, and a fresh one is a claim.
+    #[test]
+    fn sweeping_collects_orphan_locks_and_leaves_live_and_fresh_ones() {
+        let sessions = scratch("orphans");
+        let history = sessions.join("history");
+        fs::create_dir_all(&history).expect("the history directory");
+        // A history that still exists keeps the lock that guards it.
+        let live = history.join("live");
+        fs::create_dir_all(&live).expect("the live history");
+        drop(FileLock::acquire(&live).expect("the live lock"));
+        // A deleted history, and a turn lock whose document is gone.
+        let gone = history.join("gone");
+        drop(FileLock::acquire(&gone).expect("the orphan lock"));
+        drop(FileLock::acquire(&sessions.join("erased.turn")).expect("the turn lock"));
+
+        sweep_orphan_locks_older_than(&sessions, Duration::from_secs(3600));
+        assert!(
+            durable::lock_path_for(&gone).is_file(),
+            "a fresh orphan may be another process's claim, so it is left alone"
+        );
+
+        sweep_orphan_locks_older_than(&sessions, Duration::ZERO);
+
+        assert!(
+            durable::lock_path_for(&live).is_file(),
+            "a live history keeps its lock"
+        );
+        assert!(
+            !durable::lock_path_for(&gone).exists(),
+            "a lock over a missing directory is debris"
+        );
+        assert!(
+            !sessions.join("erased.turn.lock").exists(),
+            "and so is a turn lock whose document is gone"
+        );
+        let _ = fs::remove_dir_all(&sessions);
     }
 
     /// A second History (its own lock instance and sequence) cannot collide.

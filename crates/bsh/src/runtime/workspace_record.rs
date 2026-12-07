@@ -102,13 +102,14 @@ mod tests {
     #[test]
     fn known_roots_lists_every_recorded_workspace_once() {
         let base = tempfile::tempdir().unwrap();
-        let one = base.path().join("workspace-one");
-        let two = base.path().join("workspace-two");
+        let workspaces = base.path().join("workspaces");
+        let one = workspaces.join("workspace-one");
+        let two = workspaces.join("workspace-two");
         std::fs::create_dir_all(&one).unwrap();
         std::fs::create_dir_all(&two).unwrap();
         // A second data directory for the same folder - what a renamed data
         // directory leaves behind - does not duplicate the root.
-        let again = base.path().join("workspace-one-again");
+        let again = workspaces.join("workspace-one-again");
         std::fs::create_dir_all(&again).unwrap();
         for (dir, root) in [(&one, "/tmp/one"), (&two, "/tmp/two"), (&again, "/tmp/one")] {
             WorkspaceRecord {
@@ -119,7 +120,7 @@ mod tests {
             .unwrap();
         }
         // Not a workspace data directory: no record, no root.
-        std::fs::create_dir_all(base.path().join("workspaces").join("stray")).unwrap();
+        std::fs::create_dir_all(workspaces.join("stray")).unwrap();
         assert_eq!(
             known_roots(base.path()),
             vec![PathBuf::from("/tmp/one"), PathBuf::from("/tmp/two")]

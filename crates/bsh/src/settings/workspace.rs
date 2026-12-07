@@ -246,9 +246,11 @@ impl WorkspaceSettings {
 
     /// A workspace's settings file, under the workspace it configures.
     ///
-    /// Per workspace by construction: the file travels with the checkout, so a
-    /// second machine that clones it inherits the same agent configuration
-    /// without carrying anyone's credentials (those stay in the global file).
+    /// Per workspace by construction: the file sits beside the checkout it
+    /// configures and carries no credentials (those stay in the global file).
+    /// `.bsh` is kept out of version control (`crate::untracked`), so sharing a
+    /// configuration with a teammate is the deliberate `git add -f`, never a
+    /// side effect of someone else's commit.
     pub(crate) fn path(root: &Path) -> PathBuf {
         root.join(".bsh").join("settings").join("settings.toml")
     }

@@ -5602,6 +5602,10 @@ impl react::engine::ToolSpill for WorkspaceSpill {
             .join(session)
             .join(format!("{tool}-{sequence}.json"));
         let path = self.root.join(&relative);
+        // Spilled output is bsh's own, and it lives in the workspace only so
+        // `read_file` can reach it: the folder is created with a .gitignore so
+        // a long tool result never turns into an untracked file to commit.
+        let _ = crate::untracked::keep_untracked(&self.root.join(".bsh-spill"));
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).ok()?;
         }
@@ -5885,6 +5889,10 @@ impl agent::tools::Tool for RunCodeTool {
                 }
             })
             .collect::<String>();
+        // The scratch root is bsh's, never the reader's to commit: it carries
+        // a .gitignore so a program that runs here leaves `git status` clean.
+        crate::untracked::keep_untracked(&root.join(".bsh-run"))
+            .map_err(|error| ToolError::Failed(error.to_string()))?;
         let directory = root.join(".bsh-run").join(safe_session);
         std::fs::create_dir_all(&directory)
             .map_err(|error| ToolError::Failed(error.to_string()))?;

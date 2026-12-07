@@ -8,4 +8,4 @@ pub(crate) mod diff;
 pub(crate) mod domain;
 pub(crate) mod store;
 
-pub(crate) use store::ReviewRuntime;
+pub(crate) use store::{ReviewRuntime, maintain};

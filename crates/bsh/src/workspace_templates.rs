@@ -376,7 +376,10 @@ pub(crate) fn ensure(root: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     let dir = root.join(BSH_DIR);
-    std::fs::create_dir_all(&dir)?;
+    // The templates are bsh's own files, and the folder that holds them also
+    // holds sessions and settings: it carries a .gitignore from the moment it
+    // exists, so a workspace bsh touches never shows up in `git status`.
+    crate::untracked::keep_untracked(&dir)?;
     for (name, body) in [
         (POLICY_TEMPLATE_NAME, POLICY_TEMPLATE.to_string()),
         (ALLOWLIST_TEMPLATE_NAME, allowlist_template()),

@@ -356,6 +356,9 @@ struct Core {
     // Held for the lifetime of the Host: the OS releases it on crash, so a
     // stale process never blocks a restart.
     _instance_lock: hostkit::coord::FileLock,
+    /// Raised when the Host drains: the stop signal of the review store timer,
+    /// which has no other way to learn that the folder is no longer served.
+    review_stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A standalone BSH Runtime Host.
@@ -444,6 +447,17 @@ impl RuntimeHost {
                 config.data_dir.display()
             );
         }
+        // The review store under `<root>/.bsh/review` only ever gains: every turn
+        // adds captured images, and a process that died mid-capture leaves the
+        // half-written manifest nobody renames. A review no one opens again never
+        // notices, so the Host keeps it: one sweep at start - the moment this
+        // folder is served again - and one every sweep interval for as long as it
+        // runs, so a session that never ends cannot grow a store for the whole of
+        // it. Both happen on a thread of their own, off the launch path: a
+        // workspace with a long history would otherwise read every manifest of it
+        // before the first request. A plain thread, unlike a blocking pool task,
+        // needs no reactor to exist.
+        let review_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let repo = SessionRepo::open(
             workspace_key,
             workspace_name,
@@ -504,8 +518,19 @@ impl RuntimeHost {
             }),
             config,
             _instance_lock: instance_lock,
+            review_stop: Arc::clone(&review_stop),
         });
         core.recover()?;
+        // Only a Host that opened serves the folder, so only that one installs
+        // the timer: the store of a folder nobody serves is not this process's
+        // to walk.
+        {
+            let review_workspace = workspace_root.clone();
+            let review_stop = review_stop.clone();
+            let _ = std::thread::Builder::new()
+                .name("bsh-review-sweep".to_string())
+                .spawn(move || crate::review::maintain(&review_workspace, &review_stop));
+        }
         Ok(Self { core })
     }
 
@@ -974,6 +999,9 @@ impl Core {
         inner.phase = HostPhase::Failed;
         inner.degraded = true;
         let _ = self.phase_tx.send_replace(HostPhase::Failed);
+        // A failed Host serves nothing either, so its store timer stops with it.
+        self.review_stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.audit.try_record(&AuditRecord::new(
             "host",
             "journal_failure",
@@ -4072,6 +4100,10 @@ impl Core {
         }
         inner.phase = HostPhase::Draining;
         let _ = self.phase_tx.send_replace(HostPhase::Draining);
+        // A draining Host serves nothing more, so its store timer stops here
+        // rather than at the next interval it happens to reach.
+        self.review_stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     async fn drain(&self) {

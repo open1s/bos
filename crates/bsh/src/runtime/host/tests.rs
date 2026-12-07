@@ -5361,3 +5361,31 @@ async fn a_picture_below_the_transport_is_refused_before_the_journal() {
     }
     assert_eq!(fix.status().journal_head, before, "nothing was journalled");
 }
+
+/// A start is the one moment a served folder is known to be idle: the review
+/// store a process died in the middle of writing is tidied then, and the sweep
+/// runs off the launch path so a start never waits on a long history.
+#[tokio::test]
+async fn a_start_tidies_the_review_store_a_dead_process_left_dirty() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = runtime_config(&dir);
+    let stale = config
+        .workspace_root
+        .join(".bsh")
+        .join("review")
+        .join("changesets")
+        .join("0190-interrupted.tmp-0190-not-renamed");
+    std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    std::fs::write(&stale, "half a manifest").unwrap();
+    let host = RuntimeHost::open(config).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while stale.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !stale.exists(),
+        "a start removes the write an interrupted capture left behind"
+    );
+    host.request_shutdown(ShutdownMode::Graceful);
+    host.drain().await;
+}

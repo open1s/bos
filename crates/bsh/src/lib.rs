@@ -91,6 +91,8 @@ pub(crate) mod trash;
 // interfaces are one application with two renderers.
 pub(crate) mod tui;
 pub(crate) mod ui;
+// The folders bsh owns in a workspace, kept out of the reader's git.
+pub(crate) mod untracked;
 pub(crate) mod vault;
 pub(crate) mod vcs;
 /// The local web-search tool: the model's own search client.

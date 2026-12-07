@@ -115,22 +115,17 @@ $RECYCLE.BIN/
 .worktrees/
 .opencode
 
-# The harness workspace: the configuration travels with the checkout (that is
-# how a second clone inherits the same agent setup, and it carries no
-# credentials by design), while this machine's sessions, plans and logs do not.
+# The harness's own folders inside this workspace: settings, sessions, the run
+# scratch `run_code` executes in, and spilled tool output. bsh writes this same
+# rule into each folder as it creates it, so a checkout stays clean even where
+# these lines are missing.
 /.bsh/
-/.bsh/*
-/.bsh_run/
-/.bsh_run/*
+/.bsh-run/
 /.bsh-spill/
-/.bsh-spill/*
-/.bsh/settings/
 /.codel/
-/.codel/*
 
 # Generated: the shipped reference bundle corpus (regenerate with the extract-asar.py recipe)
 docs/ui-mirror/reference/pkgs/
 
-# The bsh app's runtime sidecar (sessions, annotations); its settings stay tracked.
-crates/bsh/.bsh/*
-!crates/bsh/.bsh/settings/
+# The bsh app's runtime sidecar written when the app runs from this crate.
+crates/bsh/.bsh/
