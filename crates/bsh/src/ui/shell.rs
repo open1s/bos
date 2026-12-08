@@ -4485,6 +4485,54 @@ impl Shell {
         cx.notify();
     }
 
+    /// Rebuild the workspace's code index, the Index row's handler.
+    ///
+    /// The `codel` tool builds this graph on first use and then reuses it while
+    /// the sources still match the stored manifest, which is `codel_index`'s
+    /// `rebuild`: the stored generation is dropped first, so this genuinely
+    /// parses the workspace instead of answering from what is already there.
+    ///
+    /// The parse is blocking work over every source file, so it runs on the
+    /// background executor and only the answer is applied here: the notice row
+    /// says what the build found, or why it could not run.
+    pub(crate) fn index_codel(&mut self, cx: &mut Context<Self>) {
+        let lang = self.state.lang;
+        let Some(root) = self.state.workspace_root() else {
+            self.state.notice(lang.tr("slash.indexNoWorkspace"));
+            cx.notify();
+            return;
+        };
+        self.state.notice(lang.tr("slash.indexing"));
+        cx.notify();
+        let task = cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move { crate::codel_index::rebuild(&root) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let lang = this.state.lang;
+                let text = match report {
+                    Ok(report) => crate::i18n::tr_args(
+                        lang,
+                        "slash.indexed",
+                        &[
+                            ("files", report.parsed_files.to_string()),
+                            ("nodes", report.nodes.to_string()),
+                            ("edges", report.edges.to_string()),
+                            ("store", report.store.display().to_string()),
+                        ],
+                    ),
+                    Err(error) => {
+                        crate::i18n::tr_args(lang, "slash.indexFailed", &[("error", error)])
+                    }
+                };
+                this.state.notice(text);
+                cx.notify();
+            });
+        });
+        self.keep_task(task);
+    }
+
     /// Compact the active conversation, the /compact command's entry point.
     pub(crate) fn compact_history(&mut self, cx: &mut Context<Self>) {
         let lang = self.state.lang;

@@ -15,7 +15,8 @@
 //! - group title: 11px/15px tertiary, padding 6/8.
 //!
 //! The rows are the reference's own catalog: Add = file, goal, plan, feedback;
-//! Commands = compact, permission, model, export. The skill source supplies the
+//! Commands = compact, permission, model, export, plus this build's index row,
+//! which has no counterpart in the reference. The skill source supplies the
 //! Skills group, and a skill whose manifest restricts it to user invocation
 //! carries the user-only marker as a DESCRIPTION PREFIX, exactly the way the
 //! reference's skill source does. Two commands open a child option list in the
@@ -248,6 +249,13 @@ pub(crate) enum SlashCommand {
     Model,
     /// Download the Session log as a ZIP archive.
     Export,
+    /// Rebuild the workspace's code index now.
+    ///
+    /// The `codel` tool indexes a workspace the first time a session asks and
+    /// then keeps the stored graph while the sources still match; this row is
+    /// the manual trigger, for a reader who wants the index refreshed (or
+    /// built) without waiting for a tool call to need it.
+    Index,
 }
 
 impl SlashCommand {
@@ -261,19 +269,21 @@ impl SlashCommand {
         ]
     }
 
-    /// The Commands section's rows, in the reference's SECTION_ROWS order.
-    pub(crate) fn commands() -> [SlashCommand; 4] {
+    /// The Commands section's rows, in the reference's SECTION_ROWS order, with
+    /// this build's own index row last.
+    pub(crate) fn commands() -> [SlashCommand; 5] {
         [
             SlashCommand::Compact,
             SlashCommand::Permission,
             SlashCommand::Model,
             SlashCommand::Export,
+            SlashCommand::Index,
         ]
     }
 
     /// Every command the card can draw, for the table test.
     #[cfg(test)]
-    pub(crate) fn all() -> [SlashCommand; 8] {
+    pub(crate) fn all() -> [SlashCommand; 9] {
         [
             SlashCommand::File,
             SlashCommand::Goal,
@@ -283,6 +293,7 @@ impl SlashCommand {
             SlashCommand::Permission,
             SlashCommand::Model,
             SlashCommand::Export,
+            SlashCommand::Index,
         ]
     }
 
@@ -297,6 +308,7 @@ impl SlashCommand {
             SlashCommand::Permission => "permission",
             SlashCommand::Model => "model",
             SlashCommand::Export => "export",
+            SlashCommand::Index => "index",
         }
     }
 
@@ -311,6 +323,7 @@ impl SlashCommand {
             SlashCommand::Permission => IconName::ShieldAlert,
             SlashCommand::Model => IconName::Database,
             SlashCommand::Export => IconName::Download,
+            SlashCommand::Index => IconName::Code,
         }
     }
 
@@ -325,6 +338,7 @@ impl SlashCommand {
             SlashCommand::Permission => "slash.permission",
             SlashCommand::Model => "slash.model",
             SlashCommand::Export => "slash.export",
+            SlashCommand::Index => "slash.index",
         }
     }
 
@@ -340,6 +354,7 @@ impl SlashCommand {
             SlashCommand::Permission => Some("slash.permissionDetail"),
             SlashCommand::Model => Some("slash.modelDetail"),
             SlashCommand::Export => Some("slash.exportDetail"),
+            SlashCommand::Index => Some("slash.indexDetail"),
         }
     }
 
@@ -400,6 +415,12 @@ impl SlashCommand {
             }
             SlashCommand::Export => {
                 shell.export_session(window, cx);
+                SlashEffect::Done
+            }
+            SlashCommand::Index => {
+                // The index is the workspace's, not the session's: there is no
+                // argument and no chooser, only the build and its report.
+                shell.index_codel(cx);
                 SlashEffect::Done
             }
         }

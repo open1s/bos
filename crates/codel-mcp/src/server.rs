@@ -12,6 +12,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::{Duration, Instant};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -23,8 +24,24 @@ use serde_json::{Value, json};
 
 use crate::protocol::{PROTOCOL_VERSION, error, success, tool_definitions};
 use crate::workspace::{
-    HostContext, WorkspaceGraph, load_workspace, parse_host_context, roots_from_value,
+    HostContext, WorkspaceGraph, load_workspace, manifest_digest, parse_host_context,
+    patch_workspace, rebuild_workspace, roots_from_value,
 };
+
+/// How long an explicit-root graph is served without re-walking the workspace.
+///
+/// A tool call that names its root is the common case, and rebuilding the graph
+/// behind it costs a walk plus a store load. Inside the window the graph is
+/// served as it stands so a burst of calls - search, inspect, analyze - reads
+/// one build; after it, one walk decides whether the graph is still current.
+const SCOPED_CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// A graph held for an explicit root, with the fingerprint it was built from.
+struct ScopedGraph {
+    graph: WorkspaceGraph,
+    digest: String,
+    checked: Instant,
+}
 
 /// One MCP server over a generic writer.
 pub struct McpServer<W: Write> {
@@ -36,8 +53,7 @@ pub struct McpServer<W: Write> {
     roots_error: Option<String>,
     host: Option<HostContext>,
     workspaces: BTreeMap<PathBuf, HostContext>,
-    workspace: Option<WorkspaceGraph>,
-    scoped_graphs: BTreeMap<PathBuf, WorkspaceGraph>,
+    scoped_graphs: BTreeMap<PathBuf, ScopedGraph>,
     scip_index: Option<PathBuf>,
     next_request_id: u64,
     allow_roots: bool,
@@ -60,7 +76,6 @@ impl<W: Write> McpServer<W> {
             roots_error: None,
             host: None,
             workspaces: BTreeMap::new(),
-            workspace: None,
             scoped_graphs: BTreeMap::new(),
             scip_index: None,
             next_request_id: 1,
@@ -86,9 +101,24 @@ impl<W: Write> McpServer<W> {
             return;
         }
         let dirty = Arc::clone(&self.dirty);
+        let watch_root = root.to_path_buf();
         let watcher = RecommendedWatcher::new(
             move |result: notify::Result<notify::Event>| {
-                if result.is_ok() {
+                if let Ok(event) = &result
+                    && std::env::var_os("CODEL_TRACE_CACHE").is_some()
+                {
+                    eprintln!(
+                        "codel-trace: watch event kind={:?} paths={:?}",
+                        event.kind,
+                        &event.paths[..event.paths.len().min(3)]
+                    );
+                }
+                if let Ok(event) = &result
+                    && event
+                        .paths
+                        .iter()
+                        .any(|path| is_source_change(&watch_root, path))
+                {
                     dirty.store(true, Ordering::SeqCst);
                 }
             },
@@ -139,7 +169,7 @@ impl<W: Write> McpServer<W> {
             self.start_watcher(&root);
         }
         self.host = Some(host);
-        self.workspace = None;
+        self.scoped_graphs.clear();
     }
 
     /// Write one JSON-RPC message.
@@ -176,7 +206,7 @@ impl<W: Write> McpServer<W> {
             }
             "notifications/roots/list_changed" => {
                 self.roots.clear();
-                self.workspace = None;
+                self.scoped_graphs.clear();
                 if self.roots_capable {
                     self.request_roots()?;
                 }
@@ -205,7 +235,7 @@ impl<W: Write> McpServer<W> {
                 self.host = Some(host);
                 self.host_explicit = true;
                 self.identity_source = "host";
-                self.workspace = None;
+                self.scoped_graphs.clear();
             }
             Ok(None) => {}
             Err(message) => return self.send(error(id, -32602, message)),
@@ -242,7 +272,7 @@ impl<W: Write> McpServer<W> {
                 Ok(roots) => {
                     self.roots = roots;
                     self.roots_error = None;
-                    self.workspace = None;
+                    self.scoped_graphs.clear();
                 }
                 Err(error) => self.roots_error = Some(error),
             }
@@ -592,7 +622,7 @@ impl<W: Write> McpServer<W> {
                 let depth = optional_usize(arguments, "depth", 4)?.clamp(1, 8);
                 let workspace = self.workspace_arg(arguments)?;
                 let id = resolve_node(&workspace.graph, node)?;
-                let tree = containment_tree(
+                let tree = crate::diagnostics::containment_tree(
                     &workspace.graph,
                     &id,
                     depth,
@@ -714,7 +744,7 @@ impl<W: Write> McpServer<W> {
                 }
                 let _ = std::fs::write(&marker, index.display().to_string());
                 self.scip_index = Some(index.clone());
-                self.workspace = None;
+                self.scoped_graphs.clear();
                 Ok(json!({
                     "index": index.display().to_string(),
                     "count": references.len(),
@@ -750,37 +780,51 @@ impl<W: Write> McpServer<W> {
                 self.set_workspace(root)
             }
             "refresh" => {
-                let previous = self.workspace.as_ref().map(|workspace| {
-                    (
-                        workspace
-                            .graph
-                            .nodes()
-                            .map(|node| node.id.clone())
-                            .collect::<std::collections::BTreeSet<_>>(),
-                        workspace.graph.edges().len(),
-                    )
-                });
-                self.dirty.store(false, Ordering::SeqCst);
-                if let Some(root) = arguments
+                let active = self.ensure_host()?;
+                let root = match arguments
                     .get("root")
                     .or_else(|| arguments.get("workspace"))
                     .and_then(Value::as_str)
                 {
-                    let canonical = canonical_root(root)?;
-                    self.scoped_graphs.remove(&canonical);
-                    let active = self
-                        .host
-                        .as_ref()
-                        .and_then(|host| host.root.as_deref())
-                        .map(canonical_key);
-                    if active.as_ref() == Some(&canonical) {
-                        self.workspace = None;
-                    }
-                } else {
-                    self.workspace = None;
-                    self.scoped_graphs.clear();
-                }
-                let workspace = self.workspace_arg(arguments)?;
+                    Some(selector) => canonical_root(selector)?,
+                    None => self.resolve_root(&active)?,
+                };
+                // The cache is keyed on canonical paths, and a host root can
+                // arrive as a symlinked spelling. Inserting under the raw
+                // spelling would leave the entry the next lookup reads - built
+                // before this rebuild - serving the graph this call replaced.
+                let root = canonical_key(&root);
+                let host = self.host_for_root(&root)?;
+                let previous = self.scoped_graphs.get(&root).map(|entry| {
+                    (
+                        entry
+                            .graph
+                            .graph
+                            .nodes()
+                            .map(|node| node.id.clone())
+                            .collect::<std::collections::BTreeSet<_>>(),
+                        entry.graph.graph.edges().len(),
+                    )
+                });
+                // A refresh is a rebuild: the stored generation is dropped and
+                // the sources are parsed again, so the answer reports a real
+                // index pass instead of handing back the stored graph.
+                let graph = rebuild_workspace(&host, &root)?;
+                let digest = graph.manifest_digest.clone();
+                self.scoped_graphs.insert(
+                    root.clone(),
+                    ScopedGraph {
+                        graph,
+                        digest,
+                        checked: Instant::now(),
+                    },
+                );
+                self.dirty.store(false, Ordering::SeqCst);
+                let workspace = self
+                    .scoped_graphs
+                    .get(&root)
+                    .map(|entry| &entry.graph)
+                    .ok_or_else(|| "refreshed workspace is unavailable".to_owned())?;
                 let coverage = workspace.graph.coverage();
                 let current = workspace
                     .graph
@@ -812,8 +856,9 @@ impl<W: Write> McpServer<W> {
                     "edgeDelta": edges_delta,
                     "workspaceId": workspace.graph.workspace_id().to_string(),
                     "root": workspace.descriptor.canonical_root().display().to_string(),
-                    "indexStatus": status_label(workspace.status),
-                    "source": if workspace.loaded_from_store { "store" } else { "index" },
+                    "indexStatus": index_status(workspace),
+                    "source": workspace.origin(),
+                    "patchedFiles": workspace.patched_files,
                     "coverage": coverage,
                     "nodes": workspace.graph.nodes().count(),
                     "edges": workspace.graph.edges().len(),
@@ -829,8 +874,9 @@ impl<W: Write> McpServer<W> {
                 Ok(json!({
                     "workspaceId": workspace.graph.workspace_id().to_string(),
                     "root": workspace.descriptor.canonical_root().display().to_string(),
-                    "indexStatus": status_label(workspace.status),
-                    "source": if workspace.loaded_from_store { "store" } else { "index" },
+                    "indexStatus": index_status(workspace),
+                    "source": workspace.origin(),
+                    "patchedFiles": workspace.patched_files,
                     "coverage": coverage,
                     "nodes": workspace.graph.nodes().count(),
                     "edges": workspace.graph.edges().len(),
@@ -949,11 +995,11 @@ impl<W: Write> McpServer<W> {
             .find(|(_, host)| host.workspace_id.to_string() == selector)
             .map(|(root, host)| (root.clone(), host.clone()))
         {
-            let graph = load_workspace(&host, &canonical, self.scip_index.as_deref())?;
-            self.scoped_graphs.insert(canonical.clone(), graph);
+            self.refresh_scoped_graph(&canonical, &host)?;
             return self
                 .scoped_graphs
                 .get(&canonical)
+                .map(|entry| &entry.graph)
                 .ok_or_else(|| "scoped workspace is unavailable".to_owned());
         }
         let canonical = canonical_root(selector)?;
@@ -962,6 +1008,14 @@ impl<W: Write> McpServer<W> {
             .as_ref()
             .and_then(|host| host.root.as_deref())
             .map(canonical_key);
+        if std::env::var_os("CODEL_TRACE_CACHE").is_some() {
+            eprintln!(
+                "codel-trace: arg selector={selector} canonical={} active={:?} scoped={}",
+                canonical.display(),
+                active.as_ref().map(|path| path.display().to_string()),
+                self.scoped_graphs.len()
+            );
+        }
         if active.as_ref() == Some(&canonical) {
             return self.workspace();
         }
@@ -972,29 +1026,102 @@ impl<W: Write> McpServer<W> {
             self.workspaces.insert(canonical.clone(), host.clone());
             host
         };
-        // Explicit roots are reloaded so a cached graph cannot bleed across
-        // edits made while another root was active.
-        let graph = load_workspace(&host, &canonical, self.scip_index.as_deref())?;
-        self.scoped_graphs.insert(canonical.clone(), graph);
+        self.refresh_scoped_graph(&canonical, &host)?;
         self.scoped_graphs
             .get(&canonical)
+            .map(|entry| &entry.graph)
             .ok_or_else(|| "scoped workspace is unavailable".to_owned())
     }
 
-    fn workspace(&mut self) -> Result<&WorkspaceGraph, String> {
-        if self.dirty.swap(false, Ordering::SeqCst) {
-            self.workspace = None;
+    /// Serve the graph for one explicit root, rebuilding only when the sources moved.
+    ///
+    /// The root in a tool call is explicit, so the caller cannot rely on the
+    /// active-workspace cache: without this, every call walked the tree,
+    /// fingerprinted it by reading every byte, and loaded the graph out of the
+    /// store before answering one question. A held graph is served while it is
+    /// fresh (inside [`SCOPED_CACHE_TTL`], or while its fingerprint still
+    /// matches the tree), and rebuilt otherwise.
+    /// Host context for a root this call named.
+    fn host_for_root(&mut self, root: &Path) -> Result<HostContext, String> {
+        if let Some(host) = self.workspaces.get(root) {
+            return Ok(host.clone());
         }
-        if self.workspace.is_none() {
-            let host = self.ensure_host()?;
-            let root = self.resolve_root(&host)?;
-            if self.watch_enabled {
-                self.start_watcher(&root);
-            }
-            self.workspace = Some(load_workspace(&host, &root, self.scip_index.as_deref())?);
-        }
-        self.workspace
+        if let Some(host) = self
+            .host
             .as_ref()
+            .filter(|host| host.root.as_deref().map(canonical_key) == Some(root.to_path_buf()))
+        {
+            return Ok(host.clone());
+        }
+        let host = implicit_host(root)?;
+        self.workspaces.insert(root.to_path_buf(), host.clone());
+        Ok(host)
+    }
+
+    fn refresh_scoped_graph(&mut self, canonical: &Path, host: &HostContext) -> Result<(), String> {
+        let dirty = self.dirty.load(Ordering::SeqCst);
+        if let Some(entry) = self.scoped_graphs.get(canonical) {
+            if !dirty && entry.checked.elapsed() < SCOPED_CACHE_TTL {
+                return Ok(());
+            }
+            if !dirty && manifest_digest(host, canonical).is_ok_and(|digest| digest == entry.digest)
+            {
+                if let Some(entry) = self.scoped_graphs.get_mut(canonical) {
+                    entry.checked = Instant::now();
+                }
+                return Ok(());
+            }
+        }
+        // A graph already in hand answers an edited tree by patching the files
+        // that moved into it, so a reading call pays one walk, one parse of
+        // those files and a merge instead of loading the whole stored
+        // generation and writing it back. A SCIP index contributes edges a
+        // patch cannot regenerate, so a configured one keeps the rebuild.
+        if self.scip_index.is_none()
+            && let Some(previous) = self.scoped_graphs.get(canonical)
+            && let Ok(Some(patched)) = patch_workspace(host, canonical, &previous.graph)
+        {
+            let digest = patched.manifest_digest.clone();
+            self.scoped_graphs.insert(
+                canonical.to_path_buf(),
+                ScopedGraph {
+                    graph: patched,
+                    digest,
+                    checked: Instant::now(),
+                },
+            );
+            self.dirty.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
+        let graph = load_workspace(host, canonical, self.scip_index.as_deref())?;
+        let digest = graph.manifest_digest.clone();
+        self.scoped_graphs.insert(
+            canonical.to_path_buf(),
+            ScopedGraph {
+                graph,
+                digest,
+                checked: Instant::now(),
+            },
+        );
+        // The rebuild just read the tree this watcher flagged, so the flag is
+        // satisfied; leaving it set would reload on the next call as well.
+        self.dirty.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn workspace(&mut self) -> Result<&WorkspaceGraph, String> {
+        let host = self.ensure_host()?;
+        let root = self.resolve_root(&host)?;
+        if self.watch_enabled {
+            self.start_watcher(&root);
+        }
+        // The active workspace is one more root with a graph behind it, so it
+        // lives in the same cache and answers from it when nothing moved.
+        let canonical = canonical_key(&root);
+        self.refresh_scoped_graph(&canonical, &host)?;
+        self.scoped_graphs
+            .get(&canonical)
+            .map(|entry| &entry.graph)
             .ok_or_else(|| "workspace is unavailable".to_owned())
     }
 
@@ -1085,7 +1212,7 @@ impl<W: Write> McpServer<W> {
         self.host = Some(host);
         self.host_explicit = true;
         self.identity_source = source;
-        self.workspace = None;
+        self.scoped_graphs.clear();
         self.watcher = None;
         if self.watch_enabled
             && let Some(root) = root
@@ -1198,7 +1325,27 @@ fn canonical_key(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn implicit_host(root: &Path) -> Result<HostContext, String> {
+/// Whether a watched path is a change the graph could see.
+///
+/// The watcher covers the whole worktree, so it also reports codel's own store
+/// and every scratch directory a build writes. Counting those would drop the
+/// cached graph after the server's own index write and rebuild it on the next
+/// call, which is exactly the cost the cache exists to avoid.
+fn is_source_change(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .all(|component| {
+            let name = component.as_os_str().to_string_lossy();
+            !(name.starts_with('.') || name == "node_modules" || name == "target")
+        })
+}
+
+/// Host context for a root named by a caller rather than by the host process.
+///
+/// Uses the worktree's own workspace marker and store, so every entry point -
+/// server, refresh, watch - reads and writes the same generation.
+pub fn implicit_host(root: &Path) -> Result<HostContext, String> {
     let workspace_id = implicit_workspace_id(root)?;
     let store_root = std::env::var_os("CODEL_STORE_ROOT")
         .map(PathBuf::from)
@@ -1212,6 +1359,13 @@ fn implicit_host(root: &Path) -> Result<HostContext, String> {
 
 fn implicit_workspace_id(root: &Path) -> Result<WorkspaceId, String> {
     let marker = root.join(".codel").join("workspace-id");
+    // The marker and the store are codel's own state inside the worktree: the
+    // folder keeps its own ignore file so a reader's `git status` never lists
+    // them. This runs on every open, so a worktree indexed before the rule
+    // existed picks it up.
+    if let Some(directory) = marker.parent() {
+        let _ = codel::store::keep_untracked(directory);
+    }
     if let Ok(text) = std::fs::read_to_string(&marker) {
         return text
             .trim()
@@ -1219,9 +1373,6 @@ fn implicit_workspace_id(root: &Path) -> Result<WorkspaceId, String> {
             .map_err(|error| format!("invalid {}: {error}", marker.display()));
     }
     let workspace_id = WorkspaceId::new();
-    if let Some(parent) = marker.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     let _ = std::fs::write(&marker, workspace_id.to_string());
     Ok(workspace_id)
 }
@@ -1256,25 +1407,6 @@ fn optional_usize(arguments: &Value, key: &str, default: usize) -> Result<usize,
             .map(|value| value.min(usize::MAX as u64) as usize)
             .ok_or_else(|| format!("argument '{key}' must be a non-negative integer")),
     }
-}
-
-fn containment_tree(graph: &CodeGraph, id: &NodeId, depth: usize, root: &Path) -> Option<Value> {
-    let explanation = graph.explain(id, 512)?;
-    let mut value = json!(explanation.node);
-    if depth == 0 {
-        return Some(value);
-    }
-    if let Some(context) = crate::context::enrich(&explanation.node, root) {
-        value["context"] = context;
-    }
-    let children = explanation
-        .outgoing
-        .iter()
-        .filter(|neighbor| neighbor.edge.kind == EdgeKind::Contains)
-        .filter_map(|neighbor| containment_tree(graph, &neighbor.node.id, depth - 1, root))
-        .collect::<Vec<_>>();
-    value["children"] = Value::Array(children);
-    Some(value)
 }
 
 fn tool_help(topic: &str) -> Value {
@@ -1447,6 +1579,15 @@ fn status_label(status: Option<SourceIndexStatus>) -> &'static str {
         Some(SourceIndexStatus::Partial) => "partial",
         Some(SourceIndexStatus::Cancelled) => "cancelled",
         Some(SourceIndexStatus::Failed) => "failed",
+    }
+}
+
+/// Index state of a served workspace, naming an incremental pass as such.
+fn index_status(workspace: &WorkspaceGraph) -> &'static str {
+    if workspace.patched_files.is_some() {
+        "incremental"
+    } else {
+        status_label(workspace.status)
     }
 }
 

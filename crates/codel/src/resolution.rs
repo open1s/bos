@@ -280,6 +280,17 @@ pub fn build_symbol_candidates(
     let mut unresolved_references = 0u64;
     let mut unsupported_references = 0u64;
 
+    // `symbols` is sorted by name, so the declarations one reference may bind to
+    // are a contiguous window: two binary searches find it instead of comparing
+    // the spelling against every declaration in the workspace. The old linear
+    // scan was quadratic - a checkout with tens of thousands of references spent
+    // its entire scan budget here before any graph was built.
+    let by_name = |name: &str| {
+        let start = symbols.partition_point(|symbol| symbol.name.as_str() < name);
+        let end = symbols.partition_point(|symbol| symbol.name.as_str() <= name);
+        symbols.get(start..end).unwrap_or_default()
+    };
+
     for (path, start_byte, end_byte, kind, spelling) in raw_references {
         let lookup_name = match kind {
             ReferenceKind::Import => match import_leaf(&spelling) {
@@ -308,21 +319,16 @@ pub fn build_symbol_candidates(
             | ReferenceKind::Scip => spelling.rsplit("::").next().unwrap_or(&spelling).trim(),
         };
 
-        let candidates: Vec<_> = symbols
+        let candidates: Vec<_> = by_name(lookup_name)
             .iter()
-            .filter(|symbol| {
-                symbol.name == lookup_name
-                    && match kind {
-                        ReferenceKind::FunctionCall => symbol.id.kind == SymbolKind::Function,
-                        ReferenceKind::MethodCall => symbol.id.kind == SymbolKind::Method,
-                        ReferenceKind::Import | ReferenceKind::TypeReference => true,
-                        ReferenceKind::FieldAccess | ReferenceKind::FieldWrite => {
-                            symbol.id.kind == SymbolKind::Field
-                        }
-                        ReferenceKind::ScipRead
-                        | ReferenceKind::ScipWrite
-                        | ReferenceKind::Scip => true,
-                    }
+            .filter(|symbol| match kind {
+                ReferenceKind::FunctionCall => symbol.id.kind == SymbolKind::Function,
+                ReferenceKind::MethodCall => symbol.id.kind == SymbolKind::Method,
+                ReferenceKind::Import | ReferenceKind::TypeReference => true,
+                ReferenceKind::FieldAccess | ReferenceKind::FieldWrite => {
+                    symbol.id.kind == SymbolKind::Field
+                }
+                ReferenceKind::ScipRead | ReferenceKind::ScipWrite | ReferenceKind::Scip => true,
             })
             .map(|symbol| symbol.id.clone())
             .collect();

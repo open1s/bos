@@ -126,6 +126,38 @@ pub fn content_manifest_digest(
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// Metadata fingerprint of the scanned files: path, size and modification time.
+///
+/// Computing this costs nothing beyond the walk that produced the report -
+/// [`content_manifest_digest`] reads every byte of the inventory on top of it.
+/// A file whose size or modification time moved is exactly the change a
+/// content comparison reports, except for a rewrite that preserves both, which
+/// an editor has to arrange on purpose.
+#[must_use]
+pub fn metadata_manifest_digest(report: &WorkspaceScanReport) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    for entry in report
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == WorkspaceEntryKind::File)
+    {
+        hasher.update(entry.relative_path.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(entry.size_bytes.unwrap_or(0).to_le_bytes());
+        let nanos = entry
+            .modified
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since| since.as_nanos())
+            .unwrap_or(0);
+        hasher.update(nanos.to_le_bytes());
+        hasher.update(b"\0");
+    }
+    let digest = hasher.finalize();
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// Scan a workspace using an explicit stack and one shared resource budget.
 ///
 /// The function is synchronous and performs inventory only. Hosts should run

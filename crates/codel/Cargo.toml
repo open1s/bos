@@ -1,6 +1,6 @@
 [package]
 name = "codel"
-version = "4.1.22"
+version = "4.1.33"
 edition = "2024"
 rust-version = "1.97"
 authors = ["BrickOS Team"]
@@ -14,8 +14,45 @@ cap-std = "=4.0.3"
 scip = "=0.10.0"
 protobuf = "=3.7.2"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+# `float_roundtrip`: the stored codec canonicalises a JSON column by parsing
+# its row text and re-serialising it, so a lossy parse (serde_json's default
+# fast float path is not correctly rounded) would spend a stored `f64` one ULP
+# on every encode/decode round trip.
+serde_json = { version = "1.0.154", features = ["raw_value", "float_roundtrip"] }
 thiserror = "2.0.21"
+# The xerj storage engine and query DSL (src/storage, src/query) are cloned
+# from xerj; these are the crates they need. Pinned to the versions already in
+# the workspace lock so the clone adds no new resolution.
+anyhow = "1.0.104"
+byteorder = "1.5.0"
+compact_str = "0.9.1"
+crc32fast = "1.5.0"
+dashmap = "6.2.1"
+lz4_flex = "0.14.0"
+base64 = "0.22.1"
+memchr = "2"
+# The graph store serialises its writes across processes with an advisory file
+# lock (crates/codel/src/graph_store.rs).
+fs2 = { workspace = true }
+# FxHash maps for the stored-codec dictionary encoder (trusted, non-tenant keys).
+rustc-hash = "2"
+# The xerj stored-section codec (src/storage/stored_codec.rs) and the
+# doc-values column store (src/storage/doc_values.rs) need zstd frames,
+# block bit-packing, compressed bitsets and an FST term dictionary.
+zstd = "0.13"
+rayon = "1.10"
+roaring = "0.10"
+fst = "0.4"
+bitpacking = "0.9"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+chrono-tz = "0.10.4"
+# The xerj analysis pipeline (src/analysis.rs) and its BM25 scorer
+# (src/bm25.rs) are cloned verbatim from xerj; these are the crates it needs.
+regex = "1.12.3"
+rust-stemmers = "1.2"
+tracing = "0.1"
+unicode-normalization = "0.1.26"
+unicode-segmentation = "1.13.3"
 tree-sitter = "=0.26.13"
 tree-sitter-c = "=0.24.2"
 tree-sitter-c-sharp = "=0.23.5"

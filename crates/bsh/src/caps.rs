@@ -5233,6 +5233,34 @@ struct CodelTool {
     workspace: Arc<Mutex<Option<Arc<codel_mcp::workspace::WorkspaceGraph>>>>,
 }
 
+/// Graphs by workspace root, shared by every tool instance in the process.
+///
+/// The tool is rebuilt with the agent, so the instance cache behind it dies
+/// with the turn and the next turn's first query would load the store again -
+/// two seconds before it can answer. A graph whose manifest digest still
+/// matches the tree is the graph a load would rebuild, so it is handed back
+/// instead. Bounded: a handful of workspaces, oldest dropped first.
+/// One cached graph: its root, the manifest digest it was loaded at, and the
+/// graph itself.
+type CachedGraph = (PathBuf, String, Arc<codel_mcp::workspace::WorkspaceGraph>);
+static PROCESS_GRAPHS: OnceLock<Mutex<Vec<CachedGraph>>> = OnceLock::new();
+const PROCESS_GRAPHS_LIMIT: usize = 4;
+
+/// Puts a freshly loaded or rebuilt graph where the next turn finds it.
+fn remember_graph(root: &Path, graph: &Arc<codel_mcp::workspace::WorkspaceGraph>) {
+    let cache = PROCESS_GRAPHS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut graphs = cache.lock().expect("codel graphs");
+    graphs.retain(|(cached_root, _, _)| cached_root != root);
+    if graphs.len() >= PROCESS_GRAPHS_LIMIT {
+        graphs.remove(0);
+    }
+    graphs.push((
+        root.to_path_buf(),
+        graph.manifest_digest.clone(),
+        Arc::clone(graph),
+    ));
+}
+
 impl CodelTool {
     fn workspace(&self) -> Result<Arc<codel_mcp::workspace::WorkspaceGraph>, ToolError> {
         let root = self
@@ -5242,27 +5270,48 @@ impl CodelTool {
         if let Some(graph) = self.workspace.lock().expect("codel cache").as_ref() {
             return Ok(Arc::clone(graph));
         }
-        let id_path = root.join(".codel/workspace-id");
-        let workspace_id = std::fs::read_to_string(&id_path)
-            .ok()
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or_else(|| {
-                let id = codel_mcp::codel::WorkspaceId::new();
-                if let Some(parent) = id_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(&id_path, id.to_string());
-                id
-            });
+        let workspace_id = crate::codel_index::workspace_id(root);
         let host = codel_mcp::workspace::HostContext {
             workspace_id,
             root: Some(root.clone()),
-            store_root: Some(root.join(".codel/store")),
+            store_root: Some(crate::codel_index::store_root(root)),
         };
+        let cache = PROCESS_GRAPHS.get_or_init(|| Mutex::new(Vec::new()));
+        // Fingerprinting the tree is one walk and a stat per file; it is what
+        // decides whether the cached graph is still the one the store holds.
+        let digest = codel_mcp::workspace::manifest_digest(&host, root).ok();
+        if let Some(digest) = digest.as_deref()
+            && let Some((_, _, graph)) = cache.lock().expect("codel graphs").iter().find(
+                |(cached_root, cached_digest, _)| cached_root == root && cached_digest == digest,
+            )
+        {
+            let graph = Arc::clone(graph);
+            *self.workspace.lock().expect("codel cache") = Some(Arc::clone(&graph));
+            return Ok(graph);
+        }
+        // The graph held for this root answers an edited tree on its own: the
+        // patch parses the files the last walk did not see and merges them into
+        // it, where a load would read the whole stored generation - or re-parse
+        // the workspace - and write the result back for a reading call.
+        let warm = cache
+            .lock()
+            .expect("codel graphs")
+            .iter()
+            .find(|(cached_root, _, _)| cached_root == root)
+            .map(|(_, _, graph)| Arc::clone(graph));
+        if let Some(previous) = warm
+            && let Ok(Some(patched)) = codel_mcp::workspace::patch_workspace(&host, root, &previous)
+        {
+            let graph = Arc::new(patched);
+            *self.workspace.lock().expect("codel cache") = Some(Arc::clone(&graph));
+            remember_graph(root, &graph);
+            return Ok(graph);
+        }
         let graph = codel_mcp::workspace::load_workspace(&host, root, None)
             .map_err(|error| ToolError::Failed(format!("codel index failed: {error}")))?;
         let graph = Arc::new(graph);
         *self.workspace.lock().expect("codel cache") = Some(Arc::clone(&graph));
+        remember_graph(root, &graph);
         Ok(graph)
     }
 }
@@ -5274,7 +5323,7 @@ impl react::tool::registry::AsyncTool for CodelTool {
     }
 
     fn description(&self) -> String {
-        "Code intelligence over the active workspace. action=search first; action=inspect before editing; action=analyze after. No root argument is needed.".to_string()
+        "Code intelligence over the active workspace. action=search first; action=inspect {view:explain|tree|ast|compare} before editing; action=analyze {analysis:affected|path|cycles|dead_code|god_nodes} after; action=export returns the graph as text; action=index rebuilds the stored graph after edits so later searches see them. No root argument is needed.".to_string()
     }
 
     fn category(&self) -> String {
@@ -5292,15 +5341,56 @@ impl react::tool::registry::AsyncTool for CodelTool {
             .unwrap_or("search");
         if action == "help" {
             return Ok(serde_json::json!({
-                "actions": ["search", "inspect", "analyze", "ast_query", "workspace", "help"],
+                "actions": [
+                    "search",
+                    "query",
+                    "inspect",
+                    "analyze",
+                    "ast_query",
+                    "workspace",
+                    "export",
+                    "index",
+                    "help"
+                ],
+                "views": ["explain", "tree", "ast", "compare"],
+                "analyses": ["affected", "path", "cycles", "dead_code", "god_nodes"],
                 "example": {"action": "search", "query": "quick_sort"}
+            }));
+        }
+        if action == "index" {
+            // The cached graph is what search and inspect answer from, so a
+            // rebuild is only visible to them once it replaces that cache. The
+            // build parses every source in the workspace; the generation it
+            // publishes is also what the next process start loads.
+            let root = self
+                .root
+                .clone()
+                .ok_or_else(|| ToolError::Failed("codel needs an open workspace".to_string()))?;
+            let graph = crate::codel_index::rebuild_graph(&root)
+                .map_err(|error| ToolError::Failed(format!("codel index failed: {error}")))?;
+            let report = crate::codel_index::IndexReport::of(&root, &graph);
+            let workspace_id = graph.graph.workspace_id().to_string();
+            let shown_root = graph.descriptor.canonical_root().display().to_string();
+            let graph = Arc::new(graph);
+            *self.workspace.lock().expect("codel cache") = Some(Arc::clone(&graph));
+            remember_graph(&root, &graph);
+            return Ok(serde_json::json!({
+                "action": "index",
+                "indexed": true,
+                "workspaceId": workspace_id,
+                "root": shown_root,
+                "nodes": report.nodes,
+                "edges": report.edges,
+                "parsedFiles": report.parsed_files,
+                "failedFiles": report.failed_files,
+                "store": report.store.display().to_string(),
             }));
         }
         let workspace = self.workspace()?;
         let graph = &workspace.graph;
         let root = workspace.descriptor.canonical_root();
         match action {
-            "search" => {
+            "search" | "query" => {
                 let query = input
                     .get("query")
                     .and_then(|value| value.as_str())
@@ -5343,6 +5433,63 @@ impl react::tool::registry::AsyncTool for CodelTool {
                 }))
             }
             "inspect" => {
+                let view = input
+                    .get("view")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("explain");
+                let depth = input.get("depth").and_then(|value| value.as_u64());
+                if view == "ast" {
+                    let path = input
+                        .get("path")
+                        .and_then(|value| value.as_str())
+                        .ok_or_else(|| {
+                            ToolError::InvalidInput("path is required for view=ast".to_string())
+                        })?;
+                    let path = codel_mcp::ast::safe_relative(path).ok_or_else(|| {
+                        ToolError::InvalidInput("path must be workspace-relative".to_string())
+                    })?;
+                    return codel_mcp::ast::parse(
+                        root,
+                        &path,
+                        depth.unwrap_or(8).clamp(1, 16) as usize,
+                    )
+                    .map_err(ToolError::Failed);
+                }
+                if view == "compare" {
+                    let side = |key: &str| -> Result<serde_json::Value, ToolError> {
+                        let value =
+                            input
+                                .get(key)
+                                .and_then(|value| value.as_str())
+                                .ok_or_else(|| {
+                                    ToolError::InvalidInput(format!(
+                                        "{key} is required for view=compare"
+                                    ))
+                                })?;
+                        let id =
+                            resolve_codel_node(graph, value).map_err(ToolError::InvalidInput)?;
+                        let answer = graph.explain_budgeted(
+                            &id,
+                            512,
+                            codel_mcp::codel::graph::AnswerBudget::new(6_000),
+                        );
+                        let explanation = answer
+                            .ok_or_else(|| ToolError::Failed(format!("node disappeared: {id}")))?;
+                        let mut value = serde_json::json!(explanation.value.node);
+                        if let Some(context) =
+                            codel_mcp::context::enrich(&explanation.value.node, root)
+                        {
+                            value["context"] = context;
+                        }
+                        value["incoming"] = serde_json::json!(explanation.value.incoming.len());
+                        value["outgoing"] = serde_json::json!(explanation.value.outgoing.len());
+                        Ok(value)
+                    };
+                    return Ok(serde_json::json!({
+                        "left": side("left")?,
+                        "right": side("right")?,
+                    }));
+                }
                 let node = input
                     .get("node")
                     .and_then(|value| value.as_str())
@@ -5353,6 +5500,15 @@ impl react::tool::registry::AsyncTool for CodelTool {
                     .unwrap_or(50)
                     .clamp(1, 200) as usize;
                 let id = resolve_codel_node(graph, node).map_err(ToolError::InvalidInput)?;
+                if view == "tree" {
+                    let tree = codel_mcp::diagnostics::containment_tree(
+                        graph,
+                        &id,
+                        depth.unwrap_or(4).clamp(1, 8) as usize,
+                        root,
+                    );
+                    return Ok(serde_json::json!({"tree": tree}));
+                }
                 let answer = graph
                     .explain_budgeted(
                         &id,
@@ -5374,6 +5530,71 @@ impl react::tool::registry::AsyncTool for CodelTool {
                 match analysis {
                     "cycles" => Ok(codel_mcp::diagnostics::cycles(graph, &[], 50)),
                     "dead_code" => Ok(codel_mcp::diagnostics::dead_code(graph, 100)),
+                    "path" => {
+                        let from = input
+                            .get("from")
+                            .and_then(|value| value.as_str())
+                            .ok_or_else(|| {
+                                ToolError::InvalidInput(
+                                    "from is required for analysis=path".to_string(),
+                                )
+                            })?;
+                        let to = input
+                            .get("to")
+                            .and_then(|value| value.as_str())
+                            .ok_or_else(|| {
+                                ToolError::InvalidInput(
+                                    "to is required for analysis=path".to_string(),
+                                )
+                            })?;
+                        let from =
+                            resolve_codel_node(graph, from).map_err(ToolError::InvalidInput)?;
+                        let to = resolve_codel_node(graph, to).map_err(ToolError::InvalidInput)?;
+                        let max_depth = input
+                            .get("max_depth")
+                            .and_then(|value| value.as_u64())
+                            .unwrap_or(8)
+                            .clamp(1, 32) as usize;
+                        let undirected = input
+                            .get("undirected")
+                            .and_then(|value| value.as_bool())
+                            .unwrap_or(false);
+                        Ok(
+                            match graph.path_budgeted(
+                                &from,
+                                &to,
+                                codel_mcp::codel::graph::PathOptions {
+                                    max_depth,
+                                    undirected,
+                                },
+                                codel_mcp::codel::graph::AnswerBudget::new(6_000),
+                            ) {
+                                Some(answer) => serde_json::json!({
+                                    "found": true,
+                                    "path": answer.value,
+                                    "estimatedTokens": answer.estimated_tokens,
+                                    "truncated": answer.truncated,
+                                }),
+                                None => serde_json::json!({"found": false}),
+                            },
+                        )
+                    }
+                    "god_nodes" => {
+                        let limit = input
+                            .get("limit")
+                            .and_then(|value| value.as_u64())
+                            .unwrap_or(10)
+                            .clamp(1, 50) as usize;
+                        let answer = graph.god_nodes_budgeted(
+                            limit,
+                            codel_mcp::codel::graph::AnswerBudget::new(6_000),
+                        );
+                        Ok(serde_json::json!({
+                            "nodes": answer.value,
+                            "estimatedTokens": answer.estimated_tokens,
+                            "truncated": answer.truncated,
+                        }))
+                    }
                     _ => {
                         let mut changed = input
                             .get("changed")
@@ -5442,6 +5663,59 @@ impl react::tool::registry::AsyncTool for CodelTool {
                         .map_err(ToolError::Failed),
                 }
             }
+            "export" => {
+                // Serialization only: the documents come back in the result and
+                // the tool writes nothing, so it stays read-only. A whole-graph
+                // dump is larger than any other answer this tool gives, so it is
+                // capped to one page and says where it stopped.
+                let format = input
+                    .get("format")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("markdown");
+                let title = input
+                    .get("title")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("codel graph");
+                if format == "json" {
+                    let content = graph
+                        .to_json()
+                        .map_err(|error| ToolError::Failed(error.to_string()))?;
+                    let (content, truncated) = cap_document(content);
+                    return Ok(serde_json::json!({
+                        "format": format,
+                        "content": content,
+                        "truncated": truncated,
+                    }));
+                }
+                let documents = graph.export(format, title).ok_or_else(|| {
+                    ToolError::InvalidInput(format!(
+                        "unknown export format '{format}'; use markdown, wiki, obsidian, html, svg, graphml, neo4j or json"
+                    ))
+                })?;
+                Ok(if documents.len() == 1 {
+                    let document = documents.into_iter().next().expect("one document");
+                    let (content, truncated) = cap_document(document.content);
+                    serde_json::json!({
+                        "format": format,
+                        "path": document.path,
+                        "content": content,
+                        "truncated": truncated,
+                    })
+                } else {
+                    let documents = documents
+                        .into_iter()
+                        .map(|document| {
+                            let (content, truncated) = cap_document(document.content);
+                            serde_json::json!({
+                                "path": document.path,
+                                "content": content,
+                                "truncated": truncated,
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    serde_json::json!({"format": format, "documents": documents})
+                })
+            }
             "workspace" => Ok(serde_json::json!({
                 "workspaceId": graph.workspace_id().to_string(),
                 "root": root.display().to_string(),
@@ -5452,7 +5726,7 @@ impl react::tool::registry::AsyncTool for CodelTool {
                 "parsedFiles": workspace.parsed_files,
             })),
             other => Err(ToolError::InvalidInput(format!(
-                "unknown codel action '{other}'; use search, inspect, analyze, ast_query, workspace or help"
+                "unknown codel action '{other}'; use search, query, inspect, analyze, ast_query, workspace, export, index or help"
             ))),
         }
     }
@@ -5461,14 +5735,23 @@ impl react::tool::registry::AsyncTool for CodelTool {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["search", "inspect", "analyze", "ast_query", "workspace", "help"], "default": "search"},
-                "query": {"type": "string", "description": "Name/path words for search or a tree-sitter query for ast_query."},
+                "action": {"type": "string", "enum": ["search", "query", "inspect", "analyze", "ast_query", "workspace", "export", "index", "help"], "default": "search"},
+                "query": {"type": "string", "description": "Name/path words for search; a tree-sitter query for ast_query."},
                 "node": {"type": "string", "description": "Node id or path#name for inspect/analyze."},
-                "analysis": {"type": "string", "description": "affected, cycles or dead_code."},
+                "view": {"type": "string", "enum": ["explain", "tree", "ast", "compare"], "description": "inspect: explain (default), containment tree, parsed syntax tree, or two nodes side by side."},
+                "analysis": {"type": "string", "enum": ["affected", "path", "cycles", "dead_code", "god_nodes"], "description": "affected (default) takes changed or node; path takes from and to; god_nodes ranks the most connected symbols."},
                 "changed": {"type": "array", "items": {"type": "string"}},
-                "path": {"type": "string", "description": "Workspace-relative file for ast_query."},
+                "from": {"type": "string", "description": "Start node for analysis=path."},
+                "to": {"type": "string", "description": "End node for analysis=path."},
+                "undirected": {"type": "boolean", "description": "analysis=path: follow edges against their direction."},
+                "left": {"type": "string", "description": "First node for view=compare."},
+                "right": {"type": "string", "description": "Second node for view=compare."},
+                "path": {"type": "string", "description": "Workspace-relative file for ast_query or view=ast."},
                 "preset": {"type": "string", "description": "functions, classes, methods, calls, imports."},
+                "format": {"type": "string", "description": "export: markdown (default), wiki, obsidian, html, svg, graphml, neo4j or json; the returned content is capped at 24 KB."},
+                "title": {"type": "string", "description": "export: document title."},
                 "limit": {"type": "integer", "minimum": 1},
+                "depth": {"type": "integer", "minimum": 1, "description": "view=tree (default 4) or view=ast (default 8) nesting depth."},
                 "max_depth": {"type": "integer", "minimum": 1}
             },
             "required": ["action"],
@@ -5488,6 +5771,24 @@ impl react::tool::registry::AsyncTool for CodelTool {
         react::tool::ToolDefinition::new(self.name(), self.description())
             .with_parameters(parameters)
     }
+}
+
+/// The most bytes of an exported graph the model is handed in one answer.
+///
+/// Every other codel answer is already token-budgeted; an export is the one
+/// payload that grows with the whole repository, so it is cut at a character
+/// boundary and reports that it was cut rather than crowding out the turn.
+const CODEL_EXPORT_CAP: usize = 24_000;
+
+fn cap_document(content: String) -> (String, bool) {
+    if content.len() <= CODEL_EXPORT_CAP {
+        return (content, false);
+    }
+    let mut end = CODEL_EXPORT_CAP;
+    while end > 0 && !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    (content[..end].to_string(), true)
 }
 
 fn resolve_codel_node(
@@ -19305,6 +19606,233 @@ verdict := {"allow": false, "rule": "require-sandbox", "reason": "this workspace
             "{result}"
         );
     }
+    /// The `index` action is the model's own rebuild. The graph a session
+    /// answers from is cached in the tool, so the witness is a symbol added
+    /// after the cache was filled: absent from a search until `index` runs, and
+    /// present after it.
+    #[tokio::test]
+    async fn codel_index_action_rebuilds_the_cached_graph() {
+        use super::CodelTool;
+        use react::tool::registry::AsyncTool as _;
+        use std::sync::{Arc, Mutex};
+
+        let root = scratch("codel-index-action");
+        std::fs::write(root.join("a.py"), "def alpha():\n    return 1\n").expect("source");
+        let tool = CodelTool {
+            metadata: crate::tool_metadata::builtin_metadata("codel").expect("metadata"),
+            root: Some(root.clone()),
+            workspace: Arc::new(Mutex::new(None)),
+        };
+        // The first read builds the graph and keeps it in the tool's cache.
+        let before = tool
+            .run(&serde_json::json!({"action": "workspace"}))
+            .await
+            .expect("codel workspace");
+        assert_eq!(before["parsedFiles"], 1, "{before}");
+
+        std::fs::write(root.join("b.py"), "def beta():\n    return 2\n").expect("the new source");
+
+        // The cached graph is what search answers from, so the new symbol is
+        // not there until the index is rebuilt.
+        let stale = tool
+            .run(&serde_json::json!({"action": "search", "query": "beta"}))
+            .await
+            .expect("codel search");
+        assert!(
+            stale["hits"].as_array().is_some_and(|hits| hits.is_empty()),
+            "the cached graph does not hold beta yet: {stale}"
+        );
+
+        let indexed = tool
+            .run(&serde_json::json!({"action": "index"}))
+            .await
+            .expect("codel index");
+        assert_eq!(indexed["indexed"], true, "{indexed}");
+        assert_eq!(indexed["parsedFiles"], 2, "{indexed}");
+        assert_eq!(indexed["failedFiles"], 0, "{indexed}");
+        assert!(
+            indexed["nodes"].as_u64().is_some_and(|nodes| nodes > 0),
+            "{indexed}"
+        );
+        assert!(
+            indexed["store"]
+                .as_str()
+                .is_some_and(|store| store.contains(".codel")),
+            "the answer says where the build was written: {indexed}"
+        );
+
+        let fresh = tool
+            .run(&serde_json::json!({"action": "search", "query": "beta"}))
+            .await
+            .expect("codel search after index");
+        assert!(
+            fresh["hits"]
+                .as_array()
+                .is_some_and(|hits| hits.iter().any(|hit| hit["node"]["name"] == "beta")),
+            "index replaced the cached graph: {fresh}"
+        );
+    }
+
+    /// A turn builds its own tool, so the graph the previous turn cached is
+    /// reachable through the process cache. An edited tree is answered by
+    /// patching that graph: the pass parses the files that moved, not the
+    /// workspace, and no stored generation is read back.
+    #[tokio::test]
+    async fn codel_patches_the_graph_it_already_holds() {
+        use super::CodelTool;
+        use react::tool::registry::AsyncTool as _;
+        use std::sync::{Arc, Mutex};
+
+        let root = scratch("codel-warm-patch");
+        // One edit in a workspace of seven files is what a patch is for; a
+        // change that covers a large share of the tree is a rebuild.
+        for index in 0..6 {
+            std::fs::write(
+                root.join(format!("a{index}.py")),
+                format!("def alpha{index}():\n    return {index}\n"),
+            )
+            .expect("source");
+        }
+        let first = CodelTool {
+            metadata: crate::tool_metadata::builtin_metadata("codel").expect("metadata"),
+            root: Some(root.clone()),
+            workspace: Arc::new(Mutex::new(None)),
+        };
+        let built = first
+            .run(&serde_json::json!({"action": "workspace"}))
+            .await
+            .expect("codel workspace");
+        assert_eq!(built["parsedFiles"], 6, "{built}");
+        assert_eq!(built["loadedFromStore"], false, "{built}");
+
+        std::fs::write(root.join("b.py"), "def beta():\n    return 2\n").expect("the new source");
+
+        // A new turn: the instance cache is empty, the process cache holds the
+        // graph the edit made stale.
+        let second = CodelTool {
+            metadata: crate::tool_metadata::builtin_metadata("codel").expect("metadata"),
+            root: Some(root.clone()),
+            workspace: Arc::new(Mutex::new(None)),
+        };
+        let patched = second
+            .run(&serde_json::json!({"action": "workspace"}))
+            .await
+            .expect("codel workspace after the edit");
+        assert_eq!(
+            patched["parsedFiles"], 1,
+            "only the file that moved is parsed: {patched}"
+        );
+        assert_eq!(patched["loadedFromStore"], false, "{patched}");
+        let found = second
+            .run(&serde_json::json!({"action": "search", "query": "beta"}))
+            .await
+            .expect("codel search after the edit");
+        assert!(
+            found["hits"]
+                .as_array()
+                .is_some_and(|hits| hits.iter().any(|hit| hit["node"]["name"] == "beta")),
+            "the patched graph holds the new declaration: {found}"
+        );
+        let kept = second
+            .run(&serde_json::json!({"action": "search", "query": "alpha5"}))
+            .await
+            .expect("codel search for the untouched file");
+        assert!(
+            kept["hits"]
+                .as_array()
+                .is_some_and(|hits| hits.iter().any(|hit| hit["node"]["name"] == "alpha5")),
+            "the patch keeps the files it did not touch: {kept}"
+        );
+    }
+
+    /// The built-in codel tool answers the same surfaces the MCP server does:
+    /// a containment tree, a route between two symbols, and a serialized graph.
+    /// Each is a different payload shape from the same cached workspace.
+    #[tokio::test]
+    async fn codel_answers_tree_path_and_export() {
+        use super::CodelTool;
+        use react::tool::registry::AsyncTool as _;
+        use std::sync::{Arc, Mutex};
+
+        let root = scratch("codel-views");
+        std::fs::write(
+            root.join("a.py"),
+            "class Holder:\n    def inner(self):\n        return helper()\n\n\ndef helper():\n    return 1\n",
+        )
+        .expect("source");
+        let tool = CodelTool {
+            metadata: crate::tool_metadata::builtin_metadata("codel").expect("metadata"),
+            root: Some(root.clone()),
+            workspace: Arc::new(Mutex::new(None)),
+        };
+
+        let tree = tool
+            .run(&serde_json::json!({
+                "action": "inspect",
+                "view": "tree",
+                "node": "Holder",
+                "depth": 3
+            }))
+            .await
+            .expect("view=tree");
+        assert_eq!(tree["tree"]["name"], "Holder", "{tree}");
+        assert!(
+            tree["tree"]["children"]
+                .as_array()
+                .is_some_and(|children| { children.iter().any(|child| child["name"] == "inner") }),
+            "the tree carries the contained method: {tree}"
+        );
+
+        let syntax = tool
+            .run(&serde_json::json!({
+                "action": "inspect",
+                "view": "ast",
+                "path": "a.py",
+                "depth": 2
+            }))
+            .await
+            .expect("view=ast");
+        assert_eq!(syntax["language"], "Python", "{syntax}");
+        assert!(
+            syntax["sexp"].as_str().is_some_and(|sexp| !sexp.is_empty()),
+            "{syntax}"
+        );
+
+        let joined = tool
+            .run(&serde_json::json!({"action": "analyze", "analysis": "god_nodes"}))
+            .await
+            .expect("analysis=god_nodes");
+        assert!(
+            joined["nodes"]
+                .as_array()
+                .is_some_and(|nodes| !nodes.is_empty()),
+            "{joined}"
+        );
+
+        let route = tool
+            .run(&serde_json::json!({
+                "action": "analyze",
+                "analysis": "path",
+                "from": "inner",
+                "to": "helper"
+            }))
+            .await
+            .expect("analysis=path");
+        assert_eq!(route["found"], true, "inner reaches helper: {route}");
+
+        let exported = tool
+            .run(&serde_json::json!({"action": "export", "format": "markdown"}))
+            .await
+            .expect("export");
+        assert_eq!(exported["format"], "markdown", "{exported}");
+        assert!(
+            exported["content"]
+                .as_str()
+                .is_some_and(|content| !content.is_empty()),
+            "the document comes back in the result: {exported}"
+        );
+    }
+
     #[test]
     fn run_code_calls_builtin_tools_through_the_broker() {
         let root = scratch("run-code-broker");

@@ -45,7 +45,7 @@ pub(crate) const EDIT_FILE: &str =
     "Read a file before editing it, unless you just created or edited it in this session.";
 
 /// Guidance for the built-in codel tool.
-pub(crate) const CODEL: &str = "Use the codel tool for code relationships before broad file reading. Start with action=search {query}; then action=inspect {node} before editing and action=analyze {analysis:\"affected\", node} after editing. codel is scoped to the active workspace; never pass another workspace root. Use action=cycles or action=dead_code for repository diagnostics; it is not a replacement for reading the target code.";
+pub(crate) const CODEL: &str = "Use the codel tool for code relationships before broad file reading. Start with action=search {query}; then action=inspect {node} before editing and action=analyze {analysis:\"affected\", node} after editing. codel is scoped to the workspace; never pass a root. Use analysis=cycles, dead_code, god_nodes or path for diagnostics, and action=export to serialize the graph; it does not replace reading the code.";
 
 /// Guidance for the programmatic batch tool.
 pub(crate) const RUN_CODE: &str = "run_code is a first-class execution tool, available directly wherever bash is: use it as the DEFAULT whenever a task needs more than one read, search, or command. Do not serialize individual read_file, grep, or bash calls that one Python program can batch. Print only logs; put the completion value in a final expression, and include a short description. Never print whole files or repeated data. Use a dedicated tool only for a single narrow call, an edit, or when the next action truly depends on that exact result.
@@ -60,7 +60,7 @@ Script API (bsh is preloaded; no import needed):
 - bsh.write_file(path, content)
 - bsh.edit_file(path, old_string, new_string)
 - bsh.patch(patch_text)
-- bsh.codel(action, query=None, node=None, analysis=None, path=None, preset=None)\n  actions: search, inspect, analyze, ast_query, workspace, help
+- bsh.codel(action, **kwargs)\n  actions: search, query, inspect (view), analyze (analysis), ast_query, workspace, export, index, help
 - bsh.remember(content, kind='note')
 - bsh.recall(query, limit=10)
 - bsh.forget(id)

@@ -16,6 +16,9 @@ pub(crate) mod assets;
 pub(crate) mod atomic_replace;
 pub(crate) mod browser;
 pub(crate) mod caps;
+// The workspace's code index: the identity the `codel` tool and the manual
+// `/` palette trigger share, and the rebuild they both write.
+pub(crate) mod codel_index;
 pub(crate) mod command_invocation;
 pub(crate) mod compositions;
 pub(crate) mod context;

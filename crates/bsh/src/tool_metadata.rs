@@ -15,6 +15,10 @@ use agent::tools::ToolMetadata;
 /// built-in this host composes.
 pub(crate) fn builtin_metadata(name: &str) -> Option<ToolMetadata> {
     let metadata = match name {
+        // codel reads the reader's sources; the graph it builds (and its
+        // `index` action rebuilds) lands in the workspace's own `.codel` state
+        // folder, which is cache, not reader data, so the declared scope stays
+        // the read scope and a read-only policy can still index.
         "codel" => read_only("fs.read:workspace"),
         "bash" | "run_code" => ToolMetadata::new()
             .with_version("1.0.0")

@@ -1,6 +1,7 @@
 //! Bounded, no-follow directory enumeration for a workspace capability.
 
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use cap_fs_ext::DirExt;
 use cap_std::fs::Dir;
@@ -30,6 +31,12 @@ pub struct WorkspaceEntry {
     /// This is a pre-read estimate. Callers must still enforce the byte limit
     /// when opening and reading because the file may change after enumeration.
     pub size_bytes: Option<u64>,
+    /// Modification time reported by the same no-follow metadata.
+    ///
+    /// A manifest can fingerprint an inventory from this and the size alone,
+    /// without opening one file, which is what makes a freshness check cost a
+    /// walk instead of a read of every byte.
+    pub modified: Option<SystemTime>,
 }
 
 /// A bounded result from enumerating one directory.
@@ -148,10 +155,14 @@ impl WorkspaceFs {
                         source,
                     })?;
 
-            let (kind, size_bytes) = if metadata.is_file() {
-                (WorkspaceEntryKind::File, Some(metadata.len()))
+            let (kind, size_bytes, modified) = if metadata.is_file() {
+                (
+                    WorkspaceEntryKind::File,
+                    Some(metadata.len()),
+                    metadata.modified().ok().map(|time| time.into_std()),
+                )
             } else if metadata.is_dir() {
-                (WorkspaceEntryKind::Directory, None)
+                (WorkspaceEntryKind::Directory, None, None)
             } else {
                 // Symlinks, sockets, pipes, devices, and other special entries
                 // are not eligible for indexing.
@@ -162,6 +173,7 @@ impl WorkspaceFs {
                 relative_path: relative_path.join(name),
                 kind,
                 size_bytes,
+                modified,
             });
         }
 

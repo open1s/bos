@@ -11,6 +11,7 @@
 //! against the fingerprinted snapshot, so a consumer resolves text through the
 //! workspace capability and can verify it against the fingerprint.
 
+use crate::analysis::{StandardTokenizer, Tokenizer, word_delimiter_subwords};
 use std::{
     fmt,
     path::{Path, PathBuf},
@@ -457,41 +458,63 @@ impl UnitRef {
 
 /// Lowercase word tokens used by the lexical index.
 ///
-/// Identifiers are split on non-alphanumerics and on camel-case boundaries,
-/// so `HybridRetriever` also yields `hybrid` and `retriever`. Tokens shorter
-/// than two bytes are dropped to keep the posting lists meaningful.
+/// The analysis is xerj's `code` analyzer — [`StandardTokenizer`], then
+/// `WordDelimiterFilter`, then `LowercaseFilter` — run through the same cloned
+/// code the registry's `code` pipeline is built from. Each word is split into
+/// sub-words by
+/// [`word_delimiter_subwords`], the
+/// splitter behind that filter:
+///
+/// - lower-to-upper: `hybridRetriever` → `hybrid`, `retriever`
+/// - upper-run acronym: `HTTPResponse` → `http`, `response`
+/// - letter-to-digit and digit-to-letter: `utf8` → `utf`, `8`
+///
+/// The split runs on both sides of a query, so `http_response`,
+/// `HTTPResponse` and `httpResponse` reach the same terms.
+///
+/// Two choices are codel's own index policy, not the upstream analyser: the
+/// whole word xerj also emits last (`build_index` itself) is dropped once the
+/// word has sub-words, because every spelling reaches those sub-words anyway —
+/// the runs it is made of (`build`, `index`) stay; and tokens shorter than two
+/// bytes are dropped, except a lone digit, which is meaningful inside
+/// identifiers (`chunk_id_2`).
 #[must_use]
 pub fn tokenize(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut previous_lower = false;
-    for ch in text.chars() {
-        if ch.is_alphanumeric() {
-            if ch.is_uppercase() && previous_lower && !current.is_empty() {
-                push_token(&mut tokens, &mut current);
-            }
-            for lower in ch.to_lowercase() {
-                current.push(lower);
-            }
-            previous_lower = ch.is_lowercase() || ch.is_numeric();
-        } else {
-            push_token(&mut tokens, &mut current);
-            previous_lower = false;
-        }
-    }
-    push_token(&mut tokens, &mut current);
-    tokens
+    tokenize_runs(text).into_iter().flatten().collect()
 }
 
-fn push_token(tokens: &mut Vec<String>, current: &mut String) {
+/// [`tokenize`] with the sub-words of one source word kept together.
+///
+/// A caller that ranks text needs this grouping: the sub-words of a single
+/// identifier are alternatives for one query word, not independent query words
+/// — `bm25` is `bm` *and* `25`, while `bm25 index` is two words.
+#[must_use]
+pub fn tokenize_runs(text: &str) -> Vec<Vec<String>> {
+    StandardTokenizer
+        .tokenize(text)
+        .into_iter()
+        .filter_map(|token| {
+            // `WordDelimiterFilter` emits the sub-words and then the whole
+            // token at the same position, so "has sub-words" is what decides
+            // between them; a word that splits no further keeps itself.
+            let mut words = word_delimiter_subwords(&token.text);
+            if words.is_empty() {
+                words.push(token.text);
+            }
+            let words: Vec<String> = words
+                .into_iter()
+                .map(|word| word.to_lowercase())
+                .filter(|word| keep_word(word))
+                .collect();
+            (!words.is_empty()).then_some(words)
+        })
+        .collect()
+}
+
+fn keep_word(word: &str) -> bool {
     // Single-character *letters* are separator noise ("a::b"), but a lone digit
     // is meaningful inside identifiers (`utf8`, `chunk_id_2`), so keep it.
-    let keep = current.len() > 1 || current.bytes().all(|byte| byte.is_ascii_digit());
-    if keep && !current.is_empty() {
-        tokens.push(std::mem::take(current));
-    } else {
-        current.clear();
-    }
+    !word.is_empty() && (word.len() > 1 || word.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 #[cfg(test)]
@@ -509,8 +532,113 @@ mod tests {
     }
 
     #[test]
+    fn tokenizer_splits_acronym_runs_and_digit_boundaries() {
+        assert_eq!(
+            tokenize("HTTPResponse"),
+            vec!["http", "response"],
+            "an acronym run splits before its trailing capitalised word"
+        );
+        assert_eq!(
+            tokenize("parseHTTPHeaders"),
+            vec!["parse", "http", "headers"]
+        );
+        assert_eq!(
+            tokenize("utf8_string"),
+            vec!["utf8", "utf", "8", "string"],
+            "an underscore-delimited word is one Unicode word, so its runs are kept"
+        );
+        assert_eq!(tokenize("sha256"), vec!["sha", "256"]);
+        assert_eq!(
+            tokenize("IoError"),
+            vec!["io", "error"],
+            "two-letter acronym plus word"
+        );
+    }
+
+    #[test]
+    fn tokenizer_groups_the_parts_of_one_identifier() {
+        assert_eq!(
+            tokenize_runs("bm25 index"),
+            vec![
+                vec!["bm".to_owned(), "25".to_owned()],
+                vec!["index".to_owned()]
+            ],
+            "one word contributes the sub-words of a single identifier"
+        );
+        assert_eq!(tokenize("bm25"), vec!["bm", "25"]);
+    }
+
+    #[test]
+    fn tokenizer_agrees_across_identifier_spellings() {
+        let snake = tokenize("http_response_parser");
+        let upper = tokenize("HTTPResponseParser");
+        let camel = tokenize("httpResponseParser");
+        assert_eq!(snake, vec!["http", "response", "parser"]);
+        assert_eq!(upper, vec!["http", "response", "parser"]);
+        assert_eq!(camel, vec!["http", "response", "parser"]);
+    }
+
+    #[test]
+    fn tokenizer_is_the_cloned_xerj_code_analyzer_minus_the_whole_word() {
+        // xerj's `code` analyzer is `StandardTokenizer` + `WordDelimiterFilter`
+        // + `LowercaseFilter`, and the filter emits the sub-words of one word
+        // and then the whole word at the same position. codel's policy is that
+        // last token dropped, so this pins the two to the same split.
+        let analyzer = crate::analysis::AnalyzerRegistry::with_defaults()
+            .get_analyzer("code")
+            .expect("the clone registers `code`");
+        for text in [
+            "HybridRetriever::build_index(chunk_id_2)",
+            "HTTPResponse utf8 sha256 IoError",
+            "fn second_symbol(beta: u8)",
+        ] {
+            let mut groups: Vec<Vec<String>> = Vec::new();
+            let mut position = u32::MAX;
+            for token in analyzer.analyze(text) {
+                if token.position == position {
+                    groups.last_mut().expect("a group").push(token.text);
+                } else {
+                    groups.push(vec![token.text]);
+                    position = token.position;
+                }
+            }
+            for group in &mut groups {
+                if group.len() > 1 {
+                    group.pop();
+                }
+            }
+            let expected: Vec<Vec<String>> = groups
+                .into_iter()
+                .map(|group| {
+                    group
+                        .into_iter()
+                        .filter(|word| keep_word(word))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|group: &Vec<String>| !group.is_empty())
+                .collect();
+            assert_eq!(tokenize_runs(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn tokenizer_does_not_split_inside_single_case_words() {
+        assert_eq!(tokenize("lowercase"), vec!["lowercase".to_owned()]);
+        assert_eq!(tokenize("ALLCAPS"), vec!["allcaps".to_owned()]);
+        assert_eq!(
+            tokenize_runs("lowercase"),
+            vec![vec!["lowercase".to_owned()]]
+        );
+    }
+
+    #[test]
     fn tokenizer_drops_single_character_tokens() {
         assert_eq!(tokenize("a b cc"), vec!["cc".to_owned()]);
+        assert_eq!(
+            tokenize_runs("a b cc"),
+            vec![vec!["cc".to_owned()]],
+            "a run that keeps no token does not open a group"
+        );
     }
 
     #[test]

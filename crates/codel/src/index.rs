@@ -4,6 +4,7 @@
 //! reads, shared byte reservations, and language providers. This operation is
 //! synchronous; embedding hosts must invoke it on a bounded worker.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use crate::{
@@ -134,6 +135,151 @@ pub fn index_workspace(
     )
 }
 
+/// How many reserved files one parallel parse batch covers.
+///
+/// Parsing is the expensive phase of an index pass and it is pure per file, so
+/// a batch of reserved files is parsed concurrently and its results are applied
+/// in scan order: the report stays deterministic while the CPU-bound work
+/// overlaps instead of running one file at a time.
+const PARSE_BATCH: usize = 32;
+
+/// Tally of per-file outcomes the report is built from.
+#[derive(Default)]
+struct FileCounters {
+    parsed: u64,
+    unsupported: u64,
+    recovered: u64,
+    limited: u64,
+    failed: u64,
+}
+
+/// One source file whose byte budget is reserved and whose parse is pending.
+struct PendingFile<'a> {
+    path: PathBuf,
+    language: LanguageId,
+    provider: &'a dyn LanguageProvider,
+    max_bytes: usize,
+}
+
+/// Outcome of reading and parsing one reserved file.
+enum PendingOutcome {
+    /// The provider produced facts; the result carries its own status.
+    Parsed(ParseResult),
+    /// The read or the parse failed, and this is the diagnostic that says why.
+    Failed(SourceIndexDiagnosticKind),
+}
+
+/// Read and parse one already-reserved file against the shared budget.
+fn parse_pending_file(
+    workspace: &WorkspaceFs,
+    budget: &ScanBudget,
+    parse_limits: &ParseLimits,
+    file: &PendingFile<'_>,
+) -> PendingOutcome {
+    let source = match workspace.read_file(&file.path, file.max_bytes) {
+        Ok(source) => source,
+        Err(error) => {
+            return PendingOutcome::Failed(SourceIndexDiagnosticKind::Filesystem(
+                error.to_string(),
+            ));
+        }
+    };
+    match file.provider.parse_with_control(
+        ParseInput {
+            workspace_id: workspace.workspace_id(),
+            relative_path: &file.path,
+            source: &source,
+        },
+        &ParseControl::new(budget, parse_limits),
+    ) {
+        Ok(parse) => PendingOutcome::Parsed(parse),
+        Err(error) => PendingOutcome::Failed(match &error {
+            ProviderError::Budget(error) => SourceIndexDiagnosticKind::Budget(*error),
+            _ => SourceIndexDiagnosticKind::Provider(error.to_string()),
+        }),
+    }
+}
+
+/// Parse every pending file in parallel and apply the results in scan order.
+///
+/// Returns `true` when the batch hit cancellation or the shared deadline, which
+/// ends the pass where the sequential loop ended: the files after the
+/// interrupted one are left unparsed.
+fn flush_pending_files(
+    workspace: &WorkspaceFs,
+    budget: &ScanBudget,
+    parse_limits: &ParseLimits,
+    pending: &mut Vec<PendingFile<'_>>,
+    files: &mut Vec<SourceFileResult>,
+    diagnostics: &mut Vec<SourceIndexDiagnostic>,
+    counters: &mut FileCounters,
+) -> bool {
+    use rayon::prelude::*;
+
+    let mut batch = std::mem::take(pending);
+    if batch.is_empty() {
+        return false;
+    }
+    let outcomes: Vec<PendingOutcome> = batch
+        .par_iter()
+        .map(|file| parse_pending_file(workspace, budget, parse_limits, file))
+        .collect();
+
+    let mut interrupted = false;
+    for (file, outcome) in batch.drain(..).zip(outcomes) {
+        match outcome {
+            PendingOutcome::Parsed(parse) => {
+                let status = match parse.status {
+                    crate::ParseStatus::Complete => SourceFileStatus::Parsed,
+                    crate::ParseStatus::Recovered => SourceFileStatus::Recovered,
+                    crate::ParseStatus::Limited => SourceFileStatus::Limited,
+                    crate::ParseStatus::Failed => SourceFileStatus::Failed,
+                };
+                if status == SourceFileStatus::Failed {
+                    counters.failed = counters.failed.saturating_add(1);
+                } else {
+                    counters.parsed = counters.parsed.saturating_add(1);
+                    if status == SourceFileStatus::Recovered {
+                        counters.recovered = counters.recovered.saturating_add(1);
+                    }
+                    if status == SourceFileStatus::Limited {
+                        counters.limited = counters.limited.saturating_add(1);
+                    }
+                }
+                files.push(SourceFileResult {
+                    path: file.path,
+                    language: Some(file.language),
+                    status,
+                    parse: Some(parse),
+                });
+            }
+            PendingOutcome::Failed(kind) => {
+                interrupted = matches!(
+                    kind,
+                    SourceIndexDiagnosticKind::Budget(
+                        ScanBudgetError::Cancelled | ScanBudgetError::DeadlineExceeded
+                    )
+                );
+                diagnostics.push(SourceIndexDiagnostic {
+                    path: file.path.clone(),
+                    kind,
+                });
+                counters.failed = counters.failed.saturating_add(1);
+                files.push(SourceFileResult {
+                    path: file.path,
+                    language: Some(file.language),
+                    status: SourceFileStatus::Failed,
+                    parse: None,
+                });
+                if interrupted {
+                    break;
+                }
+            }
+        }
+    }
+    interrupted
+}
+
 /// Index a workspace with explicit per-file syntax extraction limits.
 pub fn index_workspace_with_limits(
     workspace: &WorkspaceFs,
@@ -142,27 +288,132 @@ pub fn index_workspace_with_limits(
     providers: &[&dyn LanguageProvider],
     parse_limits: &ParseLimits,
 ) -> SourceIndexReport {
+    index_workspace_filtered(workspace, budget, ignore, providers, parse_limits, None)
+}
+
+/// Index a workspace whose inventory walk already ran.
+///
+/// A load that had to fingerprint the tree before it could ask the store - and
+/// a patch that already knows which files moved - hold an inventory and would
+/// otherwise walk the workspace a second time for this pass alone. Passing the
+/// walk in makes one load one walk, and one budget: the entries and files the
+/// walk counted are the same entries and files this pass reads, so the limits
+/// are spent once instead of once per stage.
+///
+/// The scan is copied into the returned report, so the caller keeps the
+/// inventory it passed; a copy of the entries is cheaper than the walk it
+/// replaces.
+pub fn index_workspace_scanned(
+    workspace: &WorkspaceFs,
+    budget: &ScanBudget,
+    scan: &WorkspaceScanReport,
+    providers: &[&dyn LanguageProvider],
+) -> SourceIndexReport {
+    index_scanned(
+        workspace,
+        budget,
+        scan,
+        providers,
+        &ParseLimits::default(),
+        None,
+    )
+}
+
+/// Index only the named source files of a workspace whose walk already ran.
+///
+/// The sibling of [`index_workspace_subset`] for a caller that holds the
+/// inventory: a patch diffs a fresh walk against the per-file manifest, and the
+/// files it must re-parse are named by that diff. Every file outside `only` is
+/// skipped before it is classified, read or parsed.
+pub fn index_workspace_scanned_subset(
+    workspace: &WorkspaceFs,
+    budget: &ScanBudget,
+    scan: &WorkspaceScanReport,
+    providers: &[&dyn LanguageProvider],
+    only: &BTreeSet<PathBuf>,
+) -> SourceIndexReport {
+    index_scanned(
+        workspace,
+        budget,
+        scan,
+        providers,
+        &ParseLimits::default(),
+        Some(only),
+    )
+}
+
+/// Index only the named source files of a workspace.
+///
+/// An incremental refresh re-parses the files whose metadata moved and reuses
+/// the stored graph for everything else, so the parse phase must be able to
+/// cover a subset. The scan still walks the whole tree: the inventory it returns
+/// is what lets resolvers place an import into a file this pass did not read.
+/// Every file outside `only` is skipped before it is classified, read or
+/// parsed, and contributes nothing to the returned counters.
+pub fn index_workspace_subset(
+    workspace: &WorkspaceFs,
+    budget: &ScanBudget,
+    ignore: &IgnorePolicy,
+    providers: &[&dyn LanguageProvider],
+    only: &BTreeSet<PathBuf>,
+) -> SourceIndexReport {
+    index_workspace_filtered(
+        workspace,
+        budget,
+        ignore,
+        providers,
+        &ParseLimits::default(),
+        Some(only),
+    )
+}
+
+fn index_workspace_filtered(
+    workspace: &WorkspaceFs,
+    budget: &ScanBudget,
+    ignore: &IgnorePolicy,
+    providers: &[&dyn LanguageProvider],
+    parse_limits: &ParseLimits,
+    only: Option<&BTreeSet<PathBuf>>,
+) -> SourceIndexReport {
     let scan = scan_workspace_with_policy(workspace, budget, ignore);
+    index_scanned(workspace, budget, &scan, providers, parse_limits, only)
+}
+
+/// Read and parse the source files one inventory walk accepted.
+///
+/// The walk is an argument rather than a step here: a load fingerprints the
+/// tree before it can ask the store, and a patch diffs a fresh walk against the
+/// per-file manifest, so both already hold the inventory this pass reads.
+fn index_scanned(
+    workspace: &WorkspaceFs,
+    budget: &ScanBudget,
+    scan: &WorkspaceScanReport,
+    providers: &[&dyn LanguageProvider],
+    parse_limits: &ParseLimits,
+    only: Option<&BTreeSet<PathBuf>>,
+) -> SourceIndexReport {
     let mut files = Vec::new();
     let mut diagnostics = Vec::new();
-    let mut parsed_files = 0u64;
-    let mut unsupported_files = 0u64;
-    let mut recovered_files = 0u64;
-    let mut limited_files = 0u64;
-    let mut failed_files = 0u64;
+    let mut counters = FileCounters::default();
+    let mut pending: Vec<PendingFile<'_>> = Vec::new();
 
-    for entry in scan
+    'entries: for entry in scan
         .entries
         .iter()
         .filter(|entry| entry.kind == WorkspaceEntryKind::File)
     {
+        if let Some(only) = only
+            && !only.contains(&entry.relative_path)
+        {
+            continue;
+        }
         if let Err(error) = budget.check() {
             diagnostics.push(SourceIndexDiagnostic {
                 path: entry.relative_path.clone(),
                 kind: SourceIndexDiagnosticKind::Budget(error),
             });
-            failed_files = failed_files.saturating_add(1);
-            break;
+            counters.failed = counters.failed.saturating_add(1);
+            break 'entries;
         }
 
         let Some(classification) = classify_entry(entry) else {
@@ -176,7 +427,7 @@ pub fn index_workspace_with_limits(
                 path: entry.relative_path.clone(),
                 kind: SourceIndexDiagnosticKind::NotSource,
             });
-            failed_files = failed_files.saturating_add(1);
+            counters.failed = counters.failed.saturating_add(1);
             files.push(SourceFileResult {
                 path: entry.relative_path.clone(),
                 language: None,
@@ -195,7 +446,7 @@ pub fn index_workspace_with_limits(
                 path: entry.relative_path.clone(),
                 kind: SourceIndexDiagnosticKind::UnsupportedLanguage(language),
             });
-            unsupported_files = unsupported_files.saturating_add(1);
+            counters.unsupported = counters.unsupported.saturating_add(1);
             files.push(SourceFileResult {
                 path: entry.relative_path.clone(),
                 language: Some(language),
@@ -210,7 +461,7 @@ pub fn index_workspace_with_limits(
                 path: entry.relative_path.clone(),
                 kind: SourceIndexDiagnosticKind::MissingSize,
             });
-            failed_files = failed_files.saturating_add(1);
+            counters.failed = counters.failed.saturating_add(1);
             files.push(SourceFileResult {
                 path: entry.relative_path.clone(),
                 language: Some(language),
@@ -227,7 +478,7 @@ pub fn index_workspace_with_limits(
                     path: entry.relative_path.clone(),
                     kind: SourceIndexDiagnosticKind::Budget(ScanBudgetError::FileTooLarge),
                 });
-                failed_files = failed_files.saturating_add(1);
+                counters.failed = counters.failed.saturating_add(1);
                 files.push(SourceFileResult {
                     path: entry.relative_path.clone(),
                     language: Some(language),
@@ -243,7 +494,7 @@ pub fn index_workspace_with_limits(
                 path: entry.relative_path.clone(),
                 kind: SourceIndexDiagnosticKind::Budget(error),
             });
-            failed_files = failed_files.saturating_add(1);
+            counters.failed = counters.failed.saturating_add(1);
             files.push(SourceFileResult {
                 path: entry.relative_path.clone(),
                 language: Some(language),
@@ -254,91 +505,41 @@ pub fn index_workspace_with_limits(
                 error,
                 ScanBudgetError::Cancelled | ScanBudgetError::DeadlineExceeded
             ) {
-                break;
+                break 'entries;
             }
             continue;
         }
 
-        let source = match workspace.read_file(&entry.relative_path, max_bytes) {
-            Ok(source) => source,
-            Err(error) => {
-                diagnostics.push(SourceIndexDiagnostic {
-                    path: entry.relative_path.clone(),
-                    kind: SourceIndexDiagnosticKind::Filesystem(error.to_string()),
-                });
-                failed_files = failed_files.saturating_add(1);
-                files.push(SourceFileResult {
-                    path: entry.relative_path.clone(),
-                    language: Some(language),
-                    status: SourceFileStatus::Failed,
-                    parse: None,
-                });
-                continue;
-            }
-        };
-
-        match provider.parse_with_control(
-            ParseInput {
-                workspace_id: workspace.workspace_id(),
-                relative_path: &entry.relative_path,
-                source: &source,
-            },
-            &ParseControl::new(budget, parse_limits),
-        ) {
-            Ok(parse) => {
-                let status = match parse.status {
-                    crate::ParseStatus::Complete => SourceFileStatus::Parsed,
-                    crate::ParseStatus::Recovered => SourceFileStatus::Recovered,
-                    crate::ParseStatus::Limited => SourceFileStatus::Limited,
-                    crate::ParseStatus::Failed => SourceFileStatus::Failed,
-                };
-                if status == SourceFileStatus::Failed {
-                    failed_files = failed_files.saturating_add(1);
-                } else {
-                    parsed_files = parsed_files.saturating_add(1);
-                    if status == SourceFileStatus::Recovered {
-                        recovered_files = recovered_files.saturating_add(1);
-                    }
-                    if status == SourceFileStatus::Limited {
-                        limited_files = limited_files.saturating_add(1);
-                    }
-                }
-                files.push(SourceFileResult {
-                    path: entry.relative_path.clone(),
-                    language: Some(language),
-                    status,
-                    parse: Some(parse),
-                });
-            }
-            Err(error) => {
-                let budget_error = match &error {
-                    ProviderError::Budget(error) => Some(*error),
-                    _ => None,
-                };
-                diagnostics.push(SourceIndexDiagnostic {
-                    path: entry.relative_path.clone(),
-                    kind: if let Some(error) = budget_error {
-                        SourceIndexDiagnosticKind::Budget(error)
-                    } else {
-                        SourceIndexDiagnosticKind::Provider(error.to_string())
-                    },
-                });
-                failed_files = failed_files.saturating_add(1);
-                files.push(SourceFileResult {
-                    path: entry.relative_path.clone(),
-                    language: Some(language),
-                    status: SourceFileStatus::Failed,
-                    parse: None,
-                });
-                if matches!(
-                    budget_error,
-                    Some(ScanBudgetError::Cancelled | ScanBudgetError::DeadlineExceeded)
-                ) {
-                    break;
-                }
-            }
+        pending.push(PendingFile {
+            path: entry.relative_path.clone(),
+            language,
+            provider,
+            max_bytes,
+        });
+        if pending.len() >= PARSE_BATCH
+            && flush_pending_files(
+                workspace,
+                budget,
+                parse_limits,
+                &mut pending,
+                &mut files,
+                &mut diagnostics,
+                &mut counters,
+            )
+        {
+            break 'entries;
         }
     }
+
+    let _ = flush_pending_files(
+        workspace,
+        budget,
+        parse_limits,
+        &mut pending,
+        &mut files,
+        &mut diagnostics,
+        &mut counters,
+    );
 
     files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
     diagnostics.sort_unstable_by(|left, right| left.path.cmp(&right.path));
@@ -355,10 +556,10 @@ pub fn index_workspace_with_limits(
             ScanStatus::Failed => SourceIndexStatus::Failed,
             ScanStatus::Partial => SourceIndexStatus::Partial,
             ScanStatus::Complete
-                if failed_files > 0
-                    || unsupported_files > 0
-                    || recovered_files > 0
-                    || limited_files > 0 =>
+                if counters.failed > 0
+                    || counters.unsupported > 0
+                    || counters.recovered > 0
+                    || counters.limited > 0 =>
             {
                 SourceIndexStatus::Partial
             }
@@ -368,14 +569,14 @@ pub fn index_workspace_with_limits(
 
     SourceIndexReport {
         status,
-        scan,
+        scan: scan.clone(),
         files,
         diagnostics,
-        parsed_files,
-        unsupported_files,
-        recovered_files,
-        limited_files,
-        failed_files,
+        parsed_files: counters.parsed,
+        unsupported_files: counters.unsupported,
+        recovered_files: counters.recovered,
+        limited_files: counters.limited,
+        failed_files: counters.failed,
     }
 }
 

@@ -17,6 +17,8 @@
 //! root. Callers that need identity to survive restarts must persist the ID in
 //! host-managed metadata and supply it again when opening the workspace.
 
+pub mod analysis;
+pub mod bm25;
 pub mod classification;
 pub mod context;
 pub mod evidence;
@@ -25,13 +27,21 @@ pub mod export;
 pub mod export_formats;
 pub mod fs;
 pub mod graph;
+pub mod graph_store;
 pub mod ignore;
+pub mod incremental;
 pub mod index;
 pub mod language_resolver;
 pub mod leiden;
 pub mod lexical;
 pub mod model;
 pub mod module_graph;
+// The query DSL is cloned from `xerj-query` and the storage engine from
+// `xerj-storage`. Their public items carry upstream's documentation, which does
+// not cover every struct field; that gap is upstream's, not a codel regression.
+pub mod normalizer;
+#[allow(missing_docs)]
+pub mod query;
 pub mod resolution;
 pub mod retrieve;
 pub mod rust_imports;
@@ -42,9 +52,13 @@ pub mod scan_budget;
 pub mod scanner;
 pub mod scip_semantics;
 pub mod scope;
+// Cloned from `xerj-storage`; see the note on `pub mod query` above.
+#[allow(missing_docs)]
+pub mod storage;
 pub mod store;
 pub mod symbol_resolver;
 pub mod syntax;
+mod t2s_table;
 pub mod workspace;
 
 pub use context::{
@@ -70,10 +84,18 @@ pub use graph::{
     MAX_PATH_DEPTH, MAX_PATH_NODES, MAX_QUERY_RESULTS, Neighbor, NodeId, NodeKind, PathOptions,
     QueryHit, ReferenceEvidence,
 };
+pub use graph_store::GraphStore;
 pub use ignore::{IgnoreAction, IgnorePolicy, IgnorePolicyError, IgnoreRule};
+pub use incremental::{
+    CarriedCoverage, FILE_MANIFEST_KEY, FileDelta, FileManifest, FileRecord, FileStat,
+    MAX_INCREMENTAL_FILES, MergeStats, carried_coverage, catalog_from_snapshot, compute_delta,
+    extend_catalog, file_statistics, is_incremental_candidate, manifest_for_pass, merge_snapshot,
+    scan_fingerprints,
+};
 pub use index::{
     SourceFileResult, SourceFileStatus, SourceIndexDiagnostic, SourceIndexDiagnosticKind,
     SourceIndexReport, SourceIndexStatus, index_rust_workspace, index_workspace,
+    index_workspace_scanned, index_workspace_scanned_subset, index_workspace_subset,
     index_workspace_with_limits,
 };
 pub use language_resolver::{
@@ -114,7 +136,7 @@ pub use rust_symbols::{
 pub use scan_budget::{ScanBudget, ScanBudgetError, ScanLimits, ScanUsage};
 pub use scanner::{
     ScanDiagnostic, ScanDiagnosticKind, ScanStatus, WorkspaceScanReport, content_manifest_digest,
-    scan_manifest_digest, scan_workspace, scan_workspace_with_policy,
+    metadata_manifest_digest, scan_manifest_digest, scan_workspace, scan_workspace_with_policy,
 };
 pub use scip_semantics::{
     ScipExternalReference, ScipExternalSymbol, ScipReference,
@@ -123,8 +145,7 @@ pub use scip_semantics::{
     resolve_index as resolve_scip_index, to_symbol_edges as scip_symbol_edges,
 };
 pub use store::{
-    GraphStore, IndexStore, LoadedIndex, MAX_STORE_BYTES, Recovery, STORE_SCHEMA_VERSION,
-    StoreError,
+    IndexStore, LoadedIndex, MAX_STORE_BYTES, Recovery, STORE_SCHEMA_VERSION, StoreError,
 };
 pub use symbol_resolver::{
     CIncludeSymbolResolver, CSharpReceiverResolver, CSharpSymbolResolver, CppSymbolResolver,

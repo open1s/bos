@@ -16,9 +16,13 @@ use tree_sitter::Node;
 /// the parser rejects the source.
 pub fn parse(root: &Path, relative: &Path, depth: usize) -> Result<Value, String> {
     let (_, _, tree) = parse_file(root, relative)?;
+    // The same spelling ast_query uses: "Python", not "Some(Python)".
+    let language_name = classify_path(relative)
+        .language
+        .map_or_else(|| "unknown".to_owned(), |language| format!("{language:?}"));
     Ok(json!({
         "path": relative.display().to_string(),
-        "language": format!("{:?}", classify_path(relative).language),
+        "language": language_name,
         "sexp": tree.root_node().to_sexp(),
         "tree": json_node(tree.root_node(), depth),
     }))

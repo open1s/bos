@@ -14,8 +14,21 @@ use crate::fs::WorkspaceEntryKind;
 const BUILTIN_IGNORED_DIRECTORY_NAMES: &[&str] = &[
     ".git",
     ".codel",
+    // The shell's own state, next to the store: history, review changesets and
+    // the spill files a truncated tool answer lands in. They are not sources,
+    // and they are rewritten constantly - a scan that indexed them would both
+    // pollute the graph and see a new manifest digest on every turn, which
+    // sends every reading call down the patch path instead of reusing the
+    // stored generation.
+    ".bsh",
+    ".bsh-run",
+    ".bsh-spill",
+    ".bos",
     ".hg",
+    ".jj",
     ".svn",
+    ".bzr",
+    ".pijul",
     ".next",
     ".turbo",
     ".cache",
@@ -309,10 +322,16 @@ mod tests {
 
         for path in [
             "src/.git/config",
+            ".jj/repo/store/op_store/operations/0002",
+            ".hg/hgrc",
+            ".svn/entries",
             "target/debug/app",
             "node_modules/pkg/index.js",
             "web/.next/cache",
             "python/.venv/lib/site.py",
+            ".bsh/history/session.jsonl",
+            ".bsh-run/tool.stdout",
+            ".bsh-spill/session/read_file-0.json",
         ] {
             assert!(
                 policy.is_ignored(Path::new(path), WorkspaceEntryKind::File),

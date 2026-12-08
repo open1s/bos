@@ -19,7 +19,7 @@ isolated, every partial result explicit.
 |---|---|---|
 | Evidence | Edge labels `EXTRACTED`, `INFERRED`, `AMBIGUOUS` | Every record binds workspace, relative path, source fingerprint, provider version, query version, capture, and byte range |
 | Isolation | `graphify-out/` per scanned folder; identity is the path/repository | Host-supplied `WorkspaceId`; one store root holds one directory per worktree; a snapshot with the wrong identity is rejected |
-| Durability | `graph.json`, manifest, cache; freshness by re-extraction | Checksummed atomic generation plus `snapshot.prev.json` fallback; schema and workspace identity checked before any record is accepted |
+| Durability | `graph.json`, manifest, cache; freshness by re-extraction | Graph stored as documents in the segment/shard engine (`graph.shard/`): a save appends only what changed, the manifest names the generation and carries a fingerprint per document; schema and workspace identity checked before any record is accepted, and the evidence index keeps a checksummed generation with a `snapshot.prev.json` fallback |
 | Source verification | Graph nodes/edges reference files | Context assembly re-reads source and verifies the fingerprint; a changed or missing source is an explicit omission, never a quote |
 | Partial results | Confidence labels | Explicit parse/query coverage and stale marks; budget exhaustion is observable |
 | Execution safety | Tree-sitter locally; LLM only for non-code | No project code, build script, compiler, package manager, or test runner is executed for indexing |

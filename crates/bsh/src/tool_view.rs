@@ -213,20 +213,37 @@ projection!(view_grep {
 });
 
 // Code intelligence. One view covers every action: a search returns hits, an
-// inspect returns the explained node and its neighbour lists, the diagnostics
-// return their own rows, and a missing key is simply absent. workspaceId and
-// root are host identity, not answers.
+// inspect returns the explained node and its neighbour lists (or the tree/ast/
+// compare shape), the diagnostics return their own rows, an export returns the
+// serialized graph, and a missing key is simply absent. workspaceId and root are
+// host identity, not answers.
 projection!(view_codel {
     "path" => "path": Keep::Always,
     "hits" => "hits": Keep::Always,
     "node" => "node": Keep::Always,
     "incoming" => "incoming": Keep::Always,
     "outgoing" => "outgoing": Keep::Always,
+    "context" => "context": Keep::NonEmpty,
+    "type" => "type": Keep::NonEmpty,
+    "selector" => "selector": Keep::NonEmpty,
+    "tree" => "tree": Keep::NonEmpty,
+    "sexp" => "sexp": Keep::NonEmpty,
+    "left" => "left": Keep::NonEmpty,
+    "right" => "right": Keep::NonEmpty,
+    "found" => "found": Keep::Always,
+    "format" => "format": Keep::NonEmpty,
+    "content" => "content": Keep::NonEmpty,
+    "documents" => "documents": Keep::NonEmpty,
     "estimatedTokens" => "estimated_tokens": Keep::NonZero,
     "actions" => "actions": Keep::NonEmpty,
+    "views" => "views": Keep::NonEmpty,
+    "analyses" => "analyses": Keep::NonEmpty,
     "example" => "example": Keep::NonEmpty,
     "nodes" => "nodes": Keep::NonZero,
     "edges" => "edges": Keep::NonZero,
+    "indexed" => "indexed": Keep::True,
+    "store" => "store": Keep::NonEmpty,
+    "failedFiles" => "failed_files": Keep::NonZero,
     "loadedFromStore" => "loaded_from_store": Keep::True,
     "parsedFiles" => "parsed_files": Keep::NonZero,
     "language" => "language": Keep::NonEmpty,

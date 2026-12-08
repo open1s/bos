@@ -185,6 +185,51 @@ opt-level = 3
 [profile.dev.package.zune-jpeg]
 opt-level = 3
 
+# The code index. `codel` loads its stored graph column by column and parses
+# every source on a rebuild, so a debug build of it pays for the same missing
+# optimisation on both the reading call and the index pass behind it.
+#
+# MEASURED on this checkout's own store (2 267 files, 463 325 documents), with
+# `CODEL_TIMING=1 codel-mcp` answering two searches from a cold process, each
+# row a full rebuild of the debug profile:
+#     nothing optimised                10.8 s store load, 12.7 s total  <- what
+#                                                                      debug bsh paid
+#     + codel, codel-mcp                4.3 s store load,  4.7 s total
+#     + serde_json                      3.7 s store load,  4.1 s total
+#     + zstd, lz4_flex          (this)  2.7 s store load,  3.2 s total
+#     release profile                   1.9 s store load,  2.2 s total
+# The release profile is unaffected by all of these; the debug binary is the one
+# the round recipes launch, and the built-in `codel` tool runs in it.
+[profile.dev.package.codel]
+opt-level = 3
+
+# The transport and dispatch in front of it, for the same reason: every codel
+# call enters through codel-mcp.
+[profile.dev.package.codel-mcp]
+opt-level = 3
+
+# The row decoder hands every stored document through `serde_json::Value`, so
+# part of the load lives in this package rather than in codel's own loops.
+[profile.dev.package.serde_json]
+opt-level = 3
+
+# A stored column is a compressed `[value,value,…]` blob, so every column decode
+# is a decompress followed by a parse. This is where the remaining debug-only
+# second was: `zstd-sys` is C built with the profile's own OPT_LEVEL, so at
+# opt-level 0 the decompressor alone was slower than the whole decode is
+# optimised. `lz4_flex` is the alternative codec for the same columns.
+[profile.dev.package.zstd]
+opt-level = 3
+
+[profile.dev.package.zstd-safe]
+opt-level = 3
+
+[profile.dev.package.zstd-sys]
+opt-level = 3
+
+[profile.dev.package.lz4_flex]
+opt-level = 3
+
 [workspace.lints.rust]
 linker_messages = "allow"
 

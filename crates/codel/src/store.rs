@@ -44,7 +44,6 @@ use crate::evidence_index::{
     EvidenceIndex, FileEvidence, IndexError, IndexLimits, IndexSnapshot, QueryEvidence, StaleMarks,
     StaleReason,
 };
-use crate::graph::{CodeGraph, GraphSnapshot};
 use crate::syntax::query::QueryOutputLimit;
 use crate::syntax::{SourceRange, valid_relative_path};
 
@@ -55,12 +54,44 @@ const CURRENT_FILE: &str = "snapshot.json";
 const PREVIOUS_FILE: &str = "snapshot.prev.json";
 const TEMP_FILE: &str = "snapshot.json.tmp";
 
-const GRAPH_FILE: &str = "graph.json";
-const GRAPH_PREVIOUS_FILE: &str = "graph.prev.json";
-const GRAPH_TEMP_FILE: &str = "graph.json.tmp";
-
 /// Absolute ceiling on one serialized snapshot file.
 pub const MAX_STORE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The ignore file git reads in a directory.
+pub const GITIGNORE: &str = ".gitignore";
+
+/// The body written into a folder codel owns: a note saying who wrote it, then
+/// every name at every depth.
+pub const IGNORE_EVERYTHING: &str =
+    "# codel keeps this folder and everything under it out of version control.\n*\n";
+
+/// Create `dir` and leave a `.gitignore` in it that hides the folder and its
+/// contents from git.
+///
+/// The store lives inside the worktree (`.codel/store`) so it travels with the
+/// checkout it belongs to. Without an ignore file the whole index, and the
+/// workspace marker next to it, show up as untracked files in `git status` the
+/// moment the first index is written. The rule is `*`: it matches every name at
+/// every depth below the folder that carries it, so the ignore file ignores
+/// itself too and git reports nothing at all.
+///
+/// Idempotent and cheap: an existing ignore file is the reader's and is left
+/// untouched, so a narrower or extended rule survives. A directory that cannot
+/// be written is an error the caller may log; it must not fail the indexing that
+/// the directory exists for.
+///
+/// # Errors
+///
+/// Returns the I/O error when the directory cannot be created or the ignore
+/// file cannot be written.
+pub fn keep_untracked(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let file = dir.join(GITIGNORE);
+    if file.exists() {
+        return Ok(());
+    }
+    fs::write(file, IGNORE_EVERYTHING)
+}
 
 /// Durable store rooted at a host-managed metadata directory.
 #[derive(Clone, Debug)]
@@ -122,6 +153,9 @@ impl IndexStore {
         }
 
         let directory = self.workspace_dir();
+        // One ignore file at the store ROOT covers every workspace directory
+        // below it, whatever store root an embedder picked.
+        keep_untracked(&self.root)?;
         fs::create_dir_all(&directory)?;
         let temporary = directory.join(TEMP_FILE);
         let current = directory.join(CURRENT_FILE);
@@ -224,213 +258,6 @@ impl IndexStore {
     }
 }
 
-/// Durable store for one workspace's candidate graph.
-#[derive(Clone, Debug)]
-pub struct GraphStore {
-    root: PathBuf,
-    workspace_id: WorkspaceId,
-}
-
-impl GraphStore {
-    /// Bind a graph store root to one workspace identity.
-    #[must_use]
-    pub fn new(root: impl Into<PathBuf>, workspace_id: WorkspaceId) -> Self {
-        Self {
-            root: root.into(),
-            workspace_id,
-        }
-    }
-
-    /// This workspace's isolated graph directory.
-    #[must_use]
-    pub fn workspace_dir(&self) -> PathBuf {
-        self.root.join(self.workspace_id.to_string())
-    }
-
-    /// Persist one graph snapshot atomically.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::WorkspaceMismatch`] when the graph belongs to a
-    /// different workspace, and I/O or validation errors from the store.
-    pub fn save(&self, graph: &CodeGraph) -> Result<(), StoreError> {
-        self.save_with_digest(graph, "")
-    }
-
-    /// Persist one graph snapshot together with a source manifest digest.
-    ///
-    /// # Errors
-    ///
-    /// Returns StoreError::WorkspaceMismatch when the graph belongs to a
-    /// different workspace, and I/O or validation errors from the store.
-    pub fn save_with_digest(
-        &self,
-        graph: &CodeGraph,
-        source_digest: &str,
-    ) -> Result<(), StoreError> {
-        self.save_with_digest_and_metadata(graph, source_digest, &BTreeMap::new())
-    }
-
-    /// Persist one graph snapshot with source and enrichment metadata.
-    ///
-    /// # Errors
-    ///
-    /// Returns StoreError::WorkspaceMismatch when the graph belongs to a
-    /// different workspace, and I/O or validation errors from the store.
-    pub fn save_with_digest_and_metadata(
-        &self,
-        graph: &CodeGraph,
-        source_digest: &str,
-        metadata: &BTreeMap<String, String>,
-    ) -> Result<(), StoreError> {
-        if graph.workspace_id() != self.workspace_id {
-            return Err(StoreError::WorkspaceMismatch {
-                found: graph.workspace_id().to_string(),
-                expected: self.workspace_id.to_string(),
-            });
-        }
-        let mut snapshot = graph.to_snapshot();
-        snapshot.source_digest = source_digest.to_owned();
-        snapshot.metadata = metadata.clone();
-        let payload = serde_json::to_vec(&snapshot)?;
-        let envelope = GraphEnvelope {
-            schema_version: STORE_SCHEMA_VERSION,
-            checksum: hex_digest(&payload),
-            snapshot,
-        };
-        let bytes = serde_json::to_vec(&envelope)?;
-        if bytes.len() as u64 > MAX_STORE_BYTES {
-            return Err(StoreError::TooLarge {
-                bytes: bytes.len() as u64,
-                max: MAX_STORE_BYTES,
-            });
-        }
-
-        let directory = self.workspace_dir();
-        fs::create_dir_all(&directory)?;
-        let temporary = directory.join(GRAPH_TEMP_FILE);
-        let current = directory.join(GRAPH_FILE);
-        let previous = directory.join(GRAPH_PREVIOUS_FILE);
-
-        {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&temporary)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        if current.exists() {
-            if previous.exists() {
-                fs::remove_file(&previous)?;
-            }
-            fs::rename(&current, &previous)?;
-        }
-        fs::rename(&temporary, &current)?;
-        sync_directory(&directory)?;
-        Ok(())
-    }
-
-    /// Load this workspace's graph, or [`None`] when no snapshot exists.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Corrupt`] when a snapshot exists but neither the
-    /// current nor the previous generation can be read and validated.
-    pub fn load(&self) -> Result<Option<CodeGraph>, StoreError> {
-        Ok(self.load_with_digest()?.map(|(graph, _digest)| graph))
-    }
-
-    /// Load this workspace's graph and its source manifest digest.
-    ///
-    /// # Errors
-    ///
-    /// Returns StoreError::Corrupt when a snapshot exists but neither the
-    /// current nor the previous generation can be read and validated.
-    pub fn load_with_digest(&self) -> Result<Option<(CodeGraph, String)>, StoreError> {
-        Ok(self
-            .load_with_metadata()?
-            .map(|(graph, digest, _metadata)| (graph, digest)))
-    }
-
-    /// Load this workspace's graph, digest, and enrichment metadata.
-    ///
-    /// # Errors
-    ///
-    /// Returns StoreError::Corrupt when a snapshot exists but neither the
-    /// current nor the previous generation can be read and validated.
-    #[allow(clippy::type_complexity)]
-    pub fn load_with_metadata(
-        &self,
-    ) -> Result<Option<(CodeGraph, String, BTreeMap<String, String>)>, StoreError> {
-        let directory = self.workspace_dir();
-        let current = directory.join(GRAPH_FILE);
-        let previous = directory.join(GRAPH_PREVIOUS_FILE);
-
-        let mut current_error = None;
-        if current.is_file() {
-            match self.read_graph_with_metadata(&current) {
-                Ok(graph) => return Ok(Some(graph)),
-                Err(error) => current_error = Some(error),
-            }
-        }
-
-        let mut previous_error = None;
-        if previous.is_file() {
-            match self.read_graph_with_metadata(&previous) {
-                Ok(graph) => return Ok(Some(graph)),
-                Err(error) => previous_error = Some(error),
-            }
-        }
-
-        if current_error.is_none() && previous_error.is_none() {
-            return Ok(None);
-        }
-        Err(StoreError::Corrupt(format!(
-            "current: {}; previous: {}",
-            describe(current_error),
-            describe(previous_error),
-        )))
-    }
-
-    fn read_graph_with_metadata(
-        &self,
-        path: &Path,
-    ) -> Result<(CodeGraph, String, BTreeMap<String, String>), StoreError> {
-        let metadata = fs::metadata(path)?;
-        if metadata.len() > MAX_STORE_BYTES {
-            return Err(StoreError::TooLarge {
-                bytes: metadata.len(),
-                max: MAX_STORE_BYTES,
-            });
-        }
-        let bytes = fs::read(path)?;
-        let envelope: GraphEnvelope = serde_json::from_slice(&bytes)?;
-        if envelope.schema_version != STORE_SCHEMA_VERSION {
-            return Err(StoreError::Schema {
-                found: envelope.schema_version,
-                expected: STORE_SCHEMA_VERSION,
-            });
-        }
-        let payload = serde_json::to_vec(&envelope.snapshot)?;
-        if hex_digest(&payload) != envelope.checksum {
-            return Err(StoreError::Checksum);
-        }
-        let digest = envelope.snapshot.source_digest.clone();
-        let metadata = envelope.snapshot.metadata.clone();
-        let graph = CodeGraph::from_snapshot(envelope.snapshot)
-            .map_err(|error| StoreError::Invalid(error.to_string()))?;
-        if graph.workspace_id() != self.workspace_id {
-            return Err(StoreError::WorkspaceMismatch {
-                found: graph.workspace_id().to_string(),
-                expected: self.workspace_id.to_string(),
-            });
-        }
-        Ok((graph, digest, metadata))
-    }
-}
-
 /// Which generation a load returned.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Recovery {
@@ -516,14 +343,6 @@ struct StoredEnvelope {
     schema_version: u32,
     checksum: String,
     snapshot: StoredSnapshot,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct GraphEnvelope {
-    schema_version: u32,
-    checksum: String,
-    snapshot: GraphSnapshot,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -934,22 +753,22 @@ impl From<StoredOutputLimit> for QueryOutputLimit {
     }
 }
 
-fn describe(error: Option<StoreError>) -> String {
+pub(crate) fn describe(error: Option<StoreError>) -> String {
     error.map_or_else(|| "absent".to_owned(), |error| error.to_string())
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
+pub(crate) fn hex_digest(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(unix)]
-fn sync_directory(directory: &Path) -> io::Result<()> {
+pub(crate) fn sync_directory(directory: &Path) -> io::Result<()> {
     File::open(directory)?.sync_all()
 }
 
 #[cfg(not(unix))]
-fn sync_directory(_directory: &Path) -> io::Result<()> {
+pub(crate) fn sync_directory(_directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -964,11 +783,6 @@ mod tests {
     use crate::evidence_index::{
         ChangeKind, FileEvidence, IndexUpdate, QueryEvidence, SourceObservation,
     };
-    use crate::graph::{
-        EdgeKind, EvidenceClass, GraphCoverage, GraphEdge, GraphNode, GraphSnapshot, NodeId,
-        NodeKind,
-    };
-    use crate::resolution::{SymbolId, SymbolKind};
 
     const SOURCE: &[u8] = b"fn main() {}\n";
 
@@ -1262,112 +1076,17 @@ mod tests {
 
         assert_eq!(changes.count(ChangeKind::Modified), 1);
     }
-    fn graph_fixture(workspace: WorkspaceId) -> CodeGraph {
-        let path = PathBuf::from("src/main.rs");
-        let file = NodeId::file(&path);
-        let symbol_id = SymbolId {
-            workspace_id: workspace,
-            path: path.clone(),
-            start_byte: 0,
-            end_byte: 12,
-            kind: SymbolKind::Function,
-        };
-        let symbol = NodeId::symbol(&symbol_id);
-        let snapshot = GraphSnapshot {
-            workspace_id: workspace.to_string(),
-            nodes: vec![
-                GraphNode {
-                    id: file.clone(),
-                    kind: NodeKind::File,
-                    name: "src/main.rs".to_owned(),
-                    path: path.clone(),
-                    range: None,
-                },
-                GraphNode {
-                    id: symbol.clone(),
-                    kind: NodeKind::Symbol(SymbolKind::Function),
-                    name: "main".to_owned(),
-                    path,
-                    range: Some(SourceRange {
-                        start_byte: 0,
-                        end_byte: 12,
-                    }),
-                },
-            ],
-            edges: vec![GraphEdge {
-                from: file,
-                to: symbol,
-                kind: EdgeKind::Contains,
-                class: EvidenceClass::Extracted,
-                references: Vec::new(),
-            }],
-            coverage: GraphCoverage {
-                symbols: 1,
-                files: 1,
-                edges: 1,
-                ..GraphCoverage::default()
-            },
-            source_digest: String::new(),
-            metadata: BTreeMap::new(),
-        };
-        CodeGraph::from_snapshot(snapshot).expect("graph snapshot")
-    }
 
     #[test]
-    fn graph_store_round_trips_enrichment_metadata() {
+    fn an_existing_ignore_file_is_the_readers_and_stays() {
         let directory = tempdir().expect("temp dir");
-        let workspace = WorkspaceId::new();
-        let store = GraphStore::new(directory.path(), workspace);
-        let graph = graph_fixture(workspace);
-        let mut metadata = BTreeMap::new();
-        metadata.insert("scip_digest".to_owned(), "abc".to_owned());
-        metadata.insert("symbol_types".to_owned(), "{}".to_owned());
-        store
-            .save_with_digest_and_metadata(&graph, "digest", &metadata)
-            .expect("save");
-        let (_, digest, loaded) = store.load_with_metadata().expect("load").expect("present");
-        assert_eq!(digest, "digest");
-        assert_eq!(loaded, metadata);
-    }
-    #[test]
-    fn graph_store_round_trips_and_falls_back() {
-        let directory = tempdir().expect("temp dir");
-        let workspace = WorkspaceId::new();
-        let store = GraphStore::new(directory.path(), workspace);
+        let file = directory.path().join(GITIGNORE);
+        fs::write(&file, "!keep.json\n").expect("the reader's rules");
+        keep_untracked(directory.path()).expect("the folder");
 
-        assert!(store.load().expect("empty").is_none());
-        store.save(&graph_fixture(workspace)).expect("save");
-        let loaded = store.load().expect("load").expect("graph");
-        assert_eq!(loaded.workspace_id(), workspace);
-        assert_eq!(loaded.nodes().count(), 2);
-        assert_eq!(loaded.edges().len(), 1);
-
-        store.save(&graph_fixture(workspace)).expect("save second");
-        fs::write(store.workspace_dir().join(GRAPH_FILE), b"not json").expect("corrupt");
-        let loaded = store.load().expect("fallback").expect("previous graph");
-        assert_eq!(loaded.nodes().count(), 2);
-    }
-
-    #[test]
-    fn graph_store_checks_checksum_and_workspace() {
-        let directory = tempdir().expect("temp dir");
-        let workspace = WorkspaceId::new();
-        let other = WorkspaceId::new();
-        let store = GraphStore::new(directory.path(), workspace);
-        store.save(&graph_fixture(workspace)).expect("save");
-
-        let path = store.workspace_dir().join(GRAPH_FILE);
-        let mut value: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).expect("read")).expect("json");
-        value["snapshot"]["workspace_id"] = serde_json::json!(other.to_string());
-        fs::write(&path, serde_json::to_vec(&value).expect("json")).expect("write");
-        let error = store.read_graph_with_metadata(&path).expect_err("checksum");
-        assert!(matches!(error, StoreError::Checksum));
-
-        let foreign = GraphStore::new(directory.path(), other);
-        let error = foreign
-            .save(&graph_fixture(workspace))
-            .expect_err("workspace mismatch");
-        assert!(matches!(error, StoreError::WorkspaceMismatch { .. }));
+        assert_eq!(
+            fs::read_to_string(&file).expect("the rules"),
+            "!keep.json\n"
+        );
     }
 }

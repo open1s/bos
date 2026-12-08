@@ -5,6 +5,7 @@
 //! calls to those imported symbols. It is still candidate-only: an ambiguous or
 //! unresolved name produces no edge.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -135,6 +136,7 @@ impl SymbolResolver for JavaScriptSymbolResolver {
         imports: &[ImportEdge],
     ) -> Vec<ScopedSymbolEdge> {
         let mut edges = Vec::new();
+        let index = SymbolsByPath::new(symbols);
         for file in files {
             if file.language != Some(LanguageId::JavaScript) {
                 continue;
@@ -142,9 +144,8 @@ impl SymbolResolver for JavaScriptSymbolResolver {
             let mut aliases = Vec::new();
             for import in imports.iter().filter(|import| import.from == file.path) {
                 for (target, local) in named_imports(&import.spelling) {
-                    if let Some(symbol) = symbols
-                        .symbols
-                        .iter()
+                    if let Some(symbol) = index
+                        .of(&import.to)
                         .find(|symbol| symbol.id.path == import.to && symbol.name == target)
                     {
                         aliases.push((local, symbol));
@@ -161,7 +162,7 @@ impl SymbolResolver for JavaScriptSymbolResolver {
                 let Some((_, symbol)) = aliases.iter().find(|(local, _)| *local == name) else {
                     continue;
                 };
-                let Some(from) = enclosing_symbol(symbols, &file.path, fact.range) else {
+                let Some(from) = index.enclosing(&file.path, fact.range) else {
                     continue;
                 };
                 let kind = match fact.kind {
@@ -256,6 +257,7 @@ impl SymbolResolver for JavaReceiverResolver {
         _imports: &[ImportEdge],
     ) -> Vec<ScopedSymbolEdge> {
         let mut edges = Vec::new();
+        let index = SymbolsByPath::new(symbols);
         for file in files {
             if file.language != Some(LanguageId::Java) {
                 continue;
@@ -274,7 +276,7 @@ impl SymbolResolver for JavaReceiverResolver {
                 .collect();
             let mut fields: BTreeMap<(String, String), String> = BTreeMap::new();
             for variable in &variables {
-                let Some(owner) = enclosing_type_symbol(symbols, &file.path, variable.range) else {
+                let Some(owner) = index.enclosing_type(&file.path, variable.range) else {
                     continue;
                 };
                 if let (Some(name), Some(ty)) =
@@ -343,7 +345,7 @@ impl SymbolResolver for JavaReceiverResolver {
                 else {
                     continue;
                 };
-                let owner = enclosing_type_symbol(symbols, &file.path, call.range);
+                let owner = index.enclosing_type(&file.path, call.range);
                 let Some(ty) = resolve_java_receiver(
                     receiver,
                     owner.map(|symbol| symbol.name.as_str()),
@@ -355,9 +357,8 @@ impl SymbolResolver for JavaReceiverResolver {
                 ) else {
                     continue;
                 };
-                let type_symbols: Vec<_> = symbols
-                    .symbols
-                    .iter()
+                let type_symbols: Vec<_> = index
+                    .named(&ty)
                     .filter(|symbol| {
                         symbol.name == ty
                             && matches!(
@@ -379,9 +380,8 @@ impl SymbolResolver for JavaReceiverResolver {
                         infer_argument_type(argument, &variables, call.range.start_byte)
                     })
                     .collect();
-                let members: Vec<_> = symbols
-                    .symbols
-                    .iter()
+                let members: Vec<_> = index
+                    .of(&type_symbol.id.path)
                     .filter(|symbol| {
                         if symbol.name != method
                             || symbol.id.path != type_symbol.id.path
@@ -418,7 +418,7 @@ impl SymbolResolver for JavaReceiverResolver {
                 let [member] = members.as_slice() else {
                     continue;
                 };
-                let Some(from) = enclosing_symbol(symbols, &file.path, call.range) else {
+                let Some(from) = index.enclosing(&file.path, call.range) else {
                     continue;
                 };
                 edges.push(ScopedSymbolEdge {
@@ -439,7 +439,7 @@ impl SymbolResolver for JavaReceiverResolver {
                 else {
                     continue;
                 };
-                let owner = enclosing_type_symbol(symbols, &file.path, access.range);
+                let owner = index.enclosing_type(&file.path, access.range);
                 let Some(ty) = resolve_java_receiver(
                     receiver,
                     owner.map(|symbol| symbol.name.as_str()),
@@ -451,9 +451,8 @@ impl SymbolResolver for JavaReceiverResolver {
                 ) else {
                     continue;
                 };
-                let type_symbols: Vec<_> = symbols
-                    .symbols
-                    .iter()
+                let type_symbols: Vec<_> = index
+                    .named(&ty)
                     .filter(|symbol| {
                         symbol.name == ty
                             && matches!(
@@ -468,9 +467,8 @@ impl SymbolResolver for JavaReceiverResolver {
                 let [type_symbol] = type_symbols.as_slice() else {
                     continue;
                 };
-                let members: Vec<_> = symbols
-                    .symbols
-                    .iter()
+                let members: Vec<_> = index
+                    .of(&type_symbol.id.path)
                     .filter(|symbol| {
                         symbol.name == field
                             && symbol.id.kind == crate::resolution::SymbolKind::Field
@@ -482,7 +480,7 @@ impl SymbolResolver for JavaReceiverResolver {
                 let [member] = members.as_slice() else {
                     continue;
                 };
-                let Some(from) = enclosing_symbol(symbols, &file.path, access.range) else {
+                let Some(from) = index.enclosing(&file.path, access.range) else {
                     continue;
                 };
                 let write = access.scope_path.get(1).is_some_and(|mode| mode == "write");
@@ -510,29 +508,6 @@ impl SymbolResolver for JavaReceiverResolver {
         }
         edges
     }
-}
-
-fn enclosing_type_symbol<'a>(
-    symbols: &'a SymbolCandidateReport,
-    path: &Path,
-    range: SourceRange,
-) -> Option<&'a SymbolRecord> {
-    symbols
-        .symbols
-        .iter()
-        .filter(|symbol| {
-            symbol.id.path == path
-                && matches!(
-                    symbol.id.kind,
-                    crate::resolution::SymbolKind::Struct
-                        | crate::resolution::SymbolKind::Enum
-                        | crate::resolution::SymbolKind::Union
-                        | crate::resolution::SymbolKind::Trait
-                )
-                && symbol.id.start_byte <= range.start_byte
-                && range.end_byte <= symbol.id.end_byte
-        })
-        .min_by_key(|symbol| symbol.id.end_byte.saturating_sub(symbol.id.start_byte))
 }
 
 fn normalize_type(text: &str) -> String {
@@ -856,6 +831,7 @@ fn resolve_typed_receivers(
     symbols: &SymbolCandidateReport,
     language: LanguageId,
 ) -> Vec<ScopedSymbolEdge> {
+    let index = SymbolsByPath::new(symbols);
     let mut edges = Vec::new();
     for file in files {
         if file.language != Some(language) {
@@ -875,7 +851,7 @@ fn resolve_typed_receivers(
             .collect();
         let mut fields: BTreeMap<(String, String), String> = BTreeMap::new();
         for variable in &variables {
-            let Some(owner) = enclosing_type_symbol(symbols, &file.path, variable.range) else {
+            let Some(owner) = index.enclosing_type(&file.path, variable.range) else {
                 continue;
             };
             if let (Some(name), Some(ty)) = (variable.name.as_deref(), variable.scope_path.first())
@@ -921,7 +897,7 @@ fn resolve_typed_receivers(
             else {
                 continue;
             };
-            let owner = enclosing_type_symbol(symbols, &file.path, call.range);
+            let owner = index.enclosing_type(&file.path, call.range);
             let Some(ty) = resolve_receiver(
                 receiver,
                 owner.map(|symbol| symbol.name.as_str()),
@@ -932,9 +908,8 @@ fn resolve_typed_receivers(
             ) else {
                 continue;
             };
-            let type_symbols: Vec<_> = symbols
-                .symbols
-                .iter()
+            let type_symbols: Vec<_> = index
+                .named(&ty)
                 .filter(|symbol| {
                     symbol.name == ty
                         && matches!(
@@ -952,9 +927,8 @@ fn resolve_typed_receivers(
                 .iter()
                 .map(|argument| infer_argument_type(argument, &variables, call.range.start_byte))
                 .collect();
-            let members: Vec<_> = symbols
-                .symbols
-                .iter()
+            let members: Vec<_> = index
+                .of(&type_symbol.id.path)
                 .filter(|symbol| {
                     if symbol.name != method
                         || symbol.id.path != type_symbol.id.path
@@ -984,7 +958,7 @@ fn resolve_typed_receivers(
             let [member] = members.as_slice() else {
                 continue;
             };
-            let Some(from) = enclosing_symbol(symbols, &file.path, call.range) else {
+            let Some(from) = index.enclosing(&file.path, call.range) else {
                 continue;
             };
             edges.push(ScopedSymbolEdge {
@@ -1004,7 +978,7 @@ fn resolve_typed_receivers(
             else {
                 continue;
             };
-            let owner = enclosing_type_symbol(symbols, &file.path, access.range);
+            let owner = index.enclosing_type(&file.path, access.range);
             let Some(ty) = resolve_receiver(
                 receiver,
                 owner.map(|symbol| symbol.name.as_str()),
@@ -1015,9 +989,8 @@ fn resolve_typed_receivers(
             ) else {
                 continue;
             };
-            let type_symbols: Vec<_> = symbols
-                .symbols
-                .iter()
+            let type_symbols: Vec<_> = index
+                .named(&ty)
                 .filter(|symbol| {
                     symbol.name == ty
                         && matches!(
@@ -1030,9 +1003,8 @@ fn resolve_typed_receivers(
             let [type_symbol] = type_symbols.as_slice() else {
                 continue;
             };
-            let members: Vec<_> = symbols
-                .symbols
-                .iter()
+            let members: Vec<_> = index
+                .of(&type_symbol.id.path)
                 .filter(|symbol| {
                     symbol.name == field
                         && symbol.id.kind == crate::resolution::SymbolKind::Field
@@ -1044,7 +1016,7 @@ fn resolve_typed_receivers(
             let [member] = members.as_slice() else {
                 continue;
             };
-            let Some(from) = enclosing_symbol(symbols, &file.path, access.range) else {
+            let Some(from) = index.enclosing(&file.path, access.range) else {
                 continue;
             };
             let write = access.scope_path.get(1).is_some_and(|mode| mode == "write");
@@ -1146,6 +1118,7 @@ impl SymbolResolver for GoReceiverResolver {
         _imports: &[ImportEdge],
     ) -> Vec<ScopedSymbolEdge> {
         let mut edges = Vec::new();
+        let index = SymbolsByPath::new(symbols);
         for file in files {
             if file.language != Some(LanguageId::Go) {
                 continue;
@@ -1163,12 +1136,11 @@ impl SymbolResolver for GoReceiverResolver {
                 })
                 .collect();
             let mut fields: BTreeMap<(String, String), ()> = BTreeMap::new();
-            for symbol in symbols
-                .symbols
-                .iter()
+            for symbol in index
+                .of(&file.path)
                 .filter(|symbol| symbol.id.kind == crate::resolution::SymbolKind::Field)
             {
-                for ty in symbols.symbols.iter().filter(|ty| {
+                for ty in index.of(&symbol.id.path).filter(|ty| {
                     matches!(
                         ty.id.kind,
                         crate::resolution::SymbolKind::Struct
@@ -1192,10 +1164,8 @@ impl SymbolResolver for GoReceiverResolver {
                 else {
                     continue;
                 };
-                if let Some(method) = symbols.symbols.iter().find(|symbol| {
-                    symbol.name == name
-                        && symbol.id.path == file.path
-                        && symbol.id.start_byte == signature.range.start_byte
+                if let Some(method) = index.of(&file.path).find(|symbol| {
+                    symbol.name == name && symbol.id.start_byte == signature.range.start_byte
                 }) {
                     methods.insert((normalize_type(owner), name.to_owned()), method);
                 }
@@ -1224,7 +1194,7 @@ impl SymbolResolver for GoReceiverResolver {
                 let Some(target) = methods.get(&(normalize_type(ty), method.to_owned())) else {
                     continue;
                 };
-                let Some(from) = enclosing_symbol(symbols, &file.path, call.range) else {
+                let Some(from) = index.enclosing(&file.path, call.range) else {
                     continue;
                 };
                 edges.push(ScopedSymbolEdge {
@@ -1260,13 +1230,11 @@ impl SymbolResolver for GoReceiverResolver {
                 if !fields.contains_key(&key) {
                     continue;
                 }
-                let target = symbols.symbols.iter().find(|symbol| {
-                    symbol.name == field
-                        && symbol.id.kind == crate::resolution::SymbolKind::Field
-                        && symbol.id.path == file.path
+                let target = index.of(&file.path).find(|symbol| {
+                    symbol.name == field && symbol.id.kind == crate::resolution::SymbolKind::Field
                 });
                 let (Some(target), Some(from)) =
-                    (target, enclosing_symbol(symbols, &file.path, access.range))
+                    (target, index.enclosing(&file.path, access.range))
                 else {
                     continue;
                 };
@@ -1346,6 +1314,7 @@ fn resolve_file_imports_for(
     imports: &[ImportEdge],
     languages: &[LanguageId],
 ) -> Vec<ScopedSymbolEdge> {
+    let index = SymbolsByPath::new(symbols);
     let mut edges = Vec::new();
     for file in files {
         if !file
@@ -1356,9 +1325,8 @@ fn resolve_file_imports_for(
         }
         let mut aliases: BTreeMap<&str, Vec<&SymbolRecord>> = BTreeMap::new();
         for import in imports.iter().filter(|import| import.from == file.path) {
-            for symbol in symbols
-                .symbols
-                .iter()
+            for symbol in index
+                .of(&import.to)
                 .filter(|symbol| symbol.id.path == import.to)
             {
                 aliases
@@ -1380,7 +1348,7 @@ fn resolve_file_imports_for(
             let [symbol] = candidates.as_slice() else {
                 continue;
             };
-            let Some(from) = enclosing_symbol(symbols, &file.path, fact.range) else {
+            let Some(from) = index.enclosing(&file.path, fact.range) else {
                 continue;
             };
             let kind = match fact.kind {
@@ -1407,6 +1375,7 @@ fn resolve_qualified(
     imports: &[ImportEdge],
     language: LanguageId,
 ) -> Vec<ScopedSymbolEdge> {
+    let index = SymbolsByPath::new(symbols);
     let mut edges = Vec::new();
     for file in files {
         if file.language != Some(language) {
@@ -1417,9 +1386,8 @@ fn resolve_qualified(
             let Some(name) = qualified_import_name(&import.spelling) else {
                 continue;
             };
-            if let Some(symbol) = symbols
-                .symbols
-                .iter()
+            if let Some(symbol) = index
+                .of(&import.to)
                 .find(|symbol| symbol.id.path == import.to && symbol.name == name)
             {
                 aliases.push((name, symbol));
@@ -1435,7 +1403,7 @@ fn resolve_qualified(
             let Some((_, symbol)) = aliases.iter().find(|(local, _)| *local == name) else {
                 continue;
             };
-            let Some(from) = enclosing_symbol(symbols, &file.path, fact.range) else {
+            let Some(from) = index.enclosing(&file.path, fact.range) else {
                 continue;
             };
             let kind = match fact.kind {
@@ -1492,20 +1460,115 @@ fn named_imports(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn enclosing_symbol<'a>(
+/// Declarations grouped by declaring file and by spelling.
+///
+/// Resolution asks the same two questions for every syntax fact - "which
+/// declarations does this file own" and "which declarations carry this name" -
+/// so the catalog is grouped once per resolver pass instead of rescanned per
+/// fact. Both groups keep the catalog order, which keeps the result
+/// deterministic.
+///
+/// The grouping is built on the first question, not in [`new`](Self::new): a
+/// pass runs every resolver, and a resolver whose language no parsed file
+/// speaks answers nothing without ever asking - grouping the whole catalog for
+/// it cost a pass-wide scan per resolver and made a one-file patch pay sixteen
+/// times for one workspace.
+struct SymbolsByPath<'a> {
     symbols: &'a SymbolCandidateReport,
-    path: &Path,
-    range: SourceRange,
-) -> Option<&'a SymbolRecord> {
-    symbols
-        .symbols
-        .iter()
-        .filter(|symbol| {
-            symbol.id.path == path
-                && symbol.id.start_byte <= range.start_byte
-                && range.end_byte <= symbol.id.end_byte
+    grouped: OnceCell<GroupedSymbols<'a>>,
+}
+
+/// The catalog, grouped by declaring file and by spelling.
+struct GroupedSymbols<'a> {
+    by_path: BTreeMap<&'a Path, Vec<&'a SymbolRecord>>,
+    by_name: BTreeMap<&'a str, Vec<&'a SymbolRecord>>,
+}
+
+impl<'a> SymbolsByPath<'a> {
+    fn new(symbols: &'a SymbolCandidateReport) -> Self {
+        Self {
+            symbols,
+            grouped: OnceCell::new(),
+        }
+    }
+
+    fn grouped(&self) -> &GroupedSymbols<'a> {
+        self.grouped.get_or_init(|| {
+            let mut by_path: BTreeMap<&'a Path, Vec<&'a SymbolRecord>> = BTreeMap::new();
+            let mut by_name: BTreeMap<&'a str, Vec<&'a SymbolRecord>> = BTreeMap::new();
+            for symbol in &self.symbols.symbols {
+                by_path
+                    .entry(symbol.id.path.as_path())
+                    .or_default()
+                    .push(symbol);
+                by_name
+                    .entry(symbol.name.as_str())
+                    .or_default()
+                    .push(symbol);
+            }
+            GroupedSymbols { by_path, by_name }
         })
-        .min_by_key(|symbol| symbol.id.end_byte.saturating_sub(symbol.id.start_byte))
+    }
+
+    /// Declarations owned by `path`.
+    fn of(&self, path: &Path) -> impl Iterator<Item = &'a SymbolRecord> + '_ {
+        self.grouped()
+            .by_path
+            .get(path)
+            .into_iter()
+            .flat_map(|entries| entries.iter().copied())
+    }
+
+    /// Declarations spelled `name`.
+    fn named(&self, name: &str) -> impl Iterator<Item = &'a SymbolRecord> + '_ {
+        self.grouped()
+            .by_name
+            .get(name)
+            .into_iter()
+            .flat_map(|entries| entries.iter().copied())
+    }
+
+    /// The smallest declaration in `path` that contains `range`.
+    fn enclosing(&self, path: &Path, range: SourceRange) -> Option<&'a SymbolRecord> {
+        self.enclosing_where(path, range, |_| true)
+    }
+
+    /// The smallest type declaration in `path` that contains `range`.
+    fn enclosing_type(&self, path: &Path, range: SourceRange) -> Option<&'a SymbolRecord> {
+        self.enclosing_where(path, range, |symbol| {
+            matches!(
+                symbol.id.kind,
+                crate::resolution::SymbolKind::Struct
+                    | crate::resolution::SymbolKind::Enum
+                    | crate::resolution::SymbolKind::Union
+                    | crate::resolution::SymbolKind::Trait
+            )
+        })
+    }
+
+    fn enclosing_where(
+        &self,
+        path: &Path,
+        range: SourceRange,
+        keep: impl Fn(&SymbolRecord) -> bool,
+    ) -> Option<&'a SymbolRecord> {
+        let mut best: Option<&'a SymbolRecord> = None;
+        for symbol in self.of(path) {
+            if !keep(symbol)
+                || symbol.id.start_byte > range.start_byte
+                || range.end_byte > symbol.id.end_byte
+            {
+                continue;
+            }
+            let width = symbol.id.end_byte.saturating_sub(symbol.id.start_byte);
+            let narrower =
+                best.is_none_or(|best| width < best.id.end_byte.saturating_sub(best.id.start_byte));
+            if narrower {
+                best = Some(symbol);
+            }
+        }
+        best
+    }
 }
 
 #[cfg(test)]

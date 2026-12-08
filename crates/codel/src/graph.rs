@@ -12,10 +12,12 @@
 //! `affected` walks reverse call/import edges to find dependents. Nothing here
 //! reads the filesystem or executes project code.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::WorkspaceId;
@@ -288,6 +290,69 @@ pub struct CodeGraph {
     outgoing: BTreeMap<NodeId, Vec<usize>>,
     incoming: BTreeMap<NodeId, Vec<usize>>,
     coverage: GraphCoverage,
+    /// Token postings behind [`CodeGraph::query`], built on first use.
+    ///
+    /// Derived state: never serialized, and rebuilt when a store load
+    /// reconstructs the graph. Behind an `Arc` so cloning a graph - the store
+    /// and the tool both hand one around - does not copy the postings.
+    query_index: OnceLock<Arc<QueryIndex>>,
+}
+
+/// Token postings that answer a label query.
+///
+/// [`CodeGraph::query`] used to tokenize every node name and path on every
+/// call - 36k nodes meant ~70k tokenizer runs per search, which was most of the
+/// latency of a warm `codel search`. The postings are built once per graph, so
+/// a search costs a walk of the posting lists for the query words instead of a
+/// pass over the whole catalog.
+#[derive(Debug)]
+struct QueryIndex {
+    /// Node identity per slot, in graph order, so a posting can name a node.
+    order: Vec<NodeId>,
+    /// Full name, ASCII-lowercased, to the slots that carry it.
+    exact: HashMap<String, Vec<usize>>,
+    /// Name token to the slots whose name splits into it.
+    name_tokens: HashMap<String, Vec<usize>>,
+    /// Path token to the slots whose path splits into it.
+    path_tokens: HashMap<String, Vec<usize>>,
+}
+
+impl QueryIndex {
+    fn build(nodes: &BTreeMap<NodeId, GraphNode>) -> Self {
+        let mut index = Self {
+            order: Vec::with_capacity(nodes.len()),
+            exact: HashMap::new(),
+            name_tokens: HashMap::new(),
+            path_tokens: HashMap::new(),
+        };
+        for (id, node) in nodes {
+            let slot = index.order.len();
+            index.order.push(id.clone());
+            index
+                .exact
+                .entry(node.name.to_ascii_lowercase())
+                .or_default()
+                .push(slot);
+            for token in tokenize(&node.name) {
+                push_posting(&mut index.name_tokens, token, slot);
+            }
+            for token in tokenize(&node.path.to_string_lossy()) {
+                push_posting(&mut index.path_tokens, token, slot);
+            }
+        }
+        index
+    }
+}
+
+/// Append one slot to a token's posting list, once.
+///
+/// Slots arrive in increasing order, so the last entry is the only repeat
+/// possible; a node that spells the same token twice must still score once.
+fn push_posting(postings: &mut HashMap<String, Vec<usize>>, token: String, slot: usize) {
+    let list = postings.entry(token).or_default();
+    if list.last() != Some(&slot) {
+        list.push(slot);
+    }
 }
 
 /// Serializable snapshot of one graph.
@@ -484,24 +549,37 @@ impl CodeGraph {
             }
         }
 
+        // A relation names its endpoints by path and name, and the catalog is
+        // far larger than the relation list: resolving each one against every
+        // node made the build cost the product of the two - 3.8k relations over
+        // a 36k-node catalog, which was the single slowest phase of a cold
+        // index. Two lookups answer the same question, and both keep the node
+        // order the scans returned, so the edges and their evidence order are
+        // unchanged.
+        let mut by_path_name: BTreeMap<(&Path, &str), &NodeId> = BTreeMap::new();
+        let mut by_name: BTreeMap<&str, Vec<&NodeId>> = BTreeMap::new();
+        for (id, node) in &nodes {
+            if !node.kind.is_symbol() {
+                continue;
+            }
+            by_path_name
+                .entry((node.path.as_path(), node.name.as_str()))
+                .or_insert(id);
+            by_name.entry(node.name.as_str()).or_default().push(id);
+        }
+
         for (path, relation) in relations {
-            let source = nodes
-                .values()
-                .find(|node| {
-                    node.kind.is_symbol()
-                        && node.path.as_path() == path.as_path()
-                        && node.name == relation.source_name
-                })
-                .map(|node| node.id.clone());
+            let source = by_path_name
+                .get(&(path.as_path(), relation.source_name.as_str()))
+                .map(|id| (*id).clone());
             let Some(source) = source else {
                 coverage.unresolved_relations += 1;
                 continue;
             };
-            let targets: Vec<NodeId> = nodes
-                .values()
-                .filter(|node| node.kind.is_symbol() && node.name == relation.target_name)
-                .map(|node| node.id.clone())
-                .collect();
+            let targets: Vec<NodeId> = by_name
+                .get(relation.target_name.as_str())
+                .map(|ids| ids.iter().map(|id| (*id).clone()).collect())
+                .unwrap_or_default();
             if targets.is_empty() {
                 coverage.unresolved_relations += 1;
                 continue;
@@ -591,6 +669,7 @@ impl CodeGraph {
             let Some(class) = reference_class(reference) else {
                 continue;
             };
+            let candidates = bounded_candidates(reference, class);
             let source = enclosing_symbol(&by_path, reference)
                 .unwrap_or_else(|| NodeId::file(&reference.path));
             let edge_kind = match reference.kind {
@@ -603,7 +682,7 @@ impl CodeGraph {
                 ReferenceKind::ScipWrite => EdgeKind::Writes,
                 ReferenceKind::Scip => EdgeKind::Scip,
             };
-            for candidate in &reference.candidates {
+            for candidate in candidates {
                 if candidate.workspace_id != report.workspace_id {
                     return Err(GraphError::MixedWorkspaces);
                 }
@@ -676,6 +755,7 @@ impl CodeGraph {
             outgoing,
             incoming,
             coverage,
+            query_index: OnceLock::new(),
         })
     }
 
@@ -721,21 +801,27 @@ impl CodeGraph {
         }
 
         let mut edges = snapshot.edges;
-        edges.sort_by(|left, right| {
+        // A load of a few hundred thousand edges spends most of this function
+        // ordering them: the comparison is by node id, so it walks four strings
+        // per step, and the sort is stable, so the pool cannot reorder anything.
+        edges.par_sort_by(|left, right| {
             left.from
                 .cmp(&right.from)
                 .then_with(|| left.to.cmp(&right.to))
                 .then_with(|| left.kind.cmp(&right.kind))
         });
+        // Membership is asked twice per edge; a borrowed hash set answers by
+        // hash instead of by a string comparison down a tree.
+        let node_ids: std::collections::HashSet<&NodeId> = nodes.keys().collect();
         let mut outgoing: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
         let mut incoming: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
         let mut inferred = 0usize;
         let mut ambiguous = 0usize;
         for (index, edge) in edges.iter().enumerate() {
-            if !nodes.contains_key(&edge.from) {
+            if !node_ids.contains(&edge.from) {
                 return Err(GraphError::UnknownCandidate(edge.from.to_string()));
             }
-            if !nodes.contains_key(&edge.to) {
+            if !node_ids.contains(&edge.to) {
                 return Err(GraphError::UnknownCandidate(edge.to.to_string()));
             }
             outgoing.entry(edge.from.clone()).or_default().push(index);
@@ -772,6 +858,7 @@ impl CodeGraph {
             outgoing,
             incoming,
             coverage,
+            query_index: OnceLock::new(),
         })
     }
 
@@ -807,7 +894,8 @@ impl CodeGraph {
     /// Rank nodes whose name or path matches the query words.
     ///
     /// Matching uses the same identifier tokenizer as retrieval; it is a label
-    /// search, not a natural-language embedding query.
+    /// search, not a natural-language embedding query. The token postings are
+    /// built on the first query and reused afterwards.
     #[must_use]
     pub fn query(&self, text: &str, limit: usize) -> Vec<QueryHit> {
         let terms = tokenize(text);
@@ -816,44 +904,59 @@ impl CodeGraph {
         }
         let limit = limit.clamp(1, MAX_QUERY_RESULTS);
         let exact = text.trim().to_ascii_lowercase();
-        let mut hits = Vec::new();
-        for node in self.nodes.values() {
-            let name = node.name.to_ascii_lowercase();
-            let name_tokens = tokenize(&node.name);
-            let path_tokens = tokenize(&node.path.to_string_lossy());
-            let mut score = 0u32;
-            if !exact.is_empty() && name == exact {
-                score += 10;
+        let index = self.query_index();
+        let mut scores: BTreeMap<usize, u32> = BTreeMap::new();
+        if !exact.is_empty()
+            && let Some(postings) = index.exact.get(&exact)
+        {
+            for slot in postings {
+                *scores.entry(*slot).or_default() += 10;
             }
-            for term in &terms {
-                if name_tokens.iter().any(|token| token == term) {
-                    score += 3;
-                }
-                if path_tokens.iter().any(|token| token == term) {
-                    score += 1;
+        }
+        for term in &terms {
+            if let Some(postings) = index.name_tokens.get(term) {
+                for slot in postings {
+                    *scores.entry(*slot).or_default() += 3;
                 }
             }
-            if score == 0 {
-                continue;
+            if let Some(postings) = index.path_tokens.get(term) {
+                for slot in postings {
+                    *scores.entry(*slot).or_default() += 1;
+                }
             }
+        }
+        // Slots ascend with node identity, so ties keep the catalog order the
+        // full-scan ranking produced before the postings existed.
+        let mut ranked: Vec<(u32, usize, &GraphNode)> = Vec::with_capacity(scores.len());
+        for (slot, score) in scores {
+            let node = &self.nodes[&index.order[slot]];
             let degree = self.outgoing.get(&node.id).map_or(0, Vec::len)
                 + self.incoming.get(&node.id).map_or(0, Vec::len);
-            hits.push(QueryHit {
+            ranked.push((score, degree, node));
+        }
+        ranked.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| right.1.cmp(&left.1))
+                .then_with(|| left.2.name.cmp(&right.2.name))
+                .then_with(|| left.2.id.cmp(&right.2.id))
+        });
+        ranked.truncate(limit);
+        ranked
+            .into_iter()
+            .map(|(score, degree, node)| QueryHit {
                 node: node.clone(),
                 score,
                 degree,
-            });
-        }
-        hits.sort_by(|left, right| {
-            right
-                .score
-                .cmp(&left.score)
-                .then_with(|| right.degree.cmp(&left.degree))
-                .then_with(|| left.node.name.cmp(&right.node.name))
-                .then_with(|| left.node.id.cmp(&right.node.id))
-        });
-        hits.truncate(limit);
-        hits
+            })
+            .collect()
+    }
+
+    fn query_index(&self) -> &QueryIndex {
+        self.query_index
+            .get_or_init(|| Arc::new(QueryIndex::build(&self.nodes)))
+            .as_ref()
     }
 
     /// Summarize one node and its direct neighbours.
@@ -1326,6 +1429,43 @@ fn insert_edge(
     if let Some(reference) = reference {
         entry.1.push(reference);
     }
+}
+
+/// How many same-name declarations one ambiguous reference may link to.
+///
+/// A name shared by hundreds of declarations says the resolver does not know
+/// which one a reference means, not that it means all of them. Linking every
+/// pair makes a workspace's graph grow with the product of call sites and
+/// declarations - a 2.5k-file checkout reached 1.3M edges and a 545 MB snapshot,
+/// past the store ceiling - so an ambiguous reference keeps the handful of
+/// candidates nearest the reference and drops the rest as noise. Resolved and
+/// two-or-three-way references are unaffected.
+const MAX_AMBIGUOUS_CANDIDATES: usize = 8;
+
+/// The candidates one reference contributes to the graph.
+///
+/// Ambiguous references are capped and ordered by proximity: a candidate in the
+/// reference's own file is the most plausible target, and the rest follow in
+/// path order so the choice is deterministic.
+fn bounded_candidates(reference: &ReferenceCandidates, class: EvidenceClass) -> Vec<&SymbolId> {
+    let candidates: Vec<&SymbolId> = reference.candidates.iter().collect();
+    if class != EvidenceClass::Ambiguous || candidates.len() <= MAX_AMBIGUOUS_CANDIDATES {
+        return candidates;
+    }
+    let mut ordered = candidates;
+    ordered.sort_by(|left, right| {
+        let left_local = left.path != reference.path;
+        let right_local = right.path != reference.path;
+        left_local.cmp(&right_local).then_with(|| {
+            (&left.path, left.start_byte, left.kind as u8).cmp(&(
+                &right.path,
+                right.start_byte,
+                right.kind as u8,
+            ))
+        })
+    });
+    ordered.truncate(MAX_AMBIGUOUS_CANDIDATES);
+    ordered
 }
 
 fn reference_class(reference: &ReferenceCandidates) -> Option<EvidenceClass> {
@@ -1896,6 +2036,112 @@ mod tests {
         let fixture = fixture();
         let graph = CodeGraph::build(&fixture.report).expect("graph");
         assert_eq!(graph.query("src", 1).len(), 1);
+    }
+
+    #[test]
+    fn query_scores_one_term_once_per_node_and_survives_a_snapshot_round_trip() {
+        let workspace = WorkspaceId::new();
+        let doubled = symbol(
+            workspace,
+            "src/lib.rs",
+            0,
+            10,
+            SymbolKind::Function,
+            "search_search",
+        );
+        let report = SymbolCandidateReport {
+            workspace_id: workspace,
+            symbols: vec![doubled.clone()],
+            references: Vec::new(),
+            unique_candidate_references: 0,
+            ambiguous_references: 0,
+            unresolved_references: 0,
+            unsupported_references: 0,
+        };
+        let graph = CodeGraph::build(&report).expect("graph");
+        let symbol_id = NodeId::symbol(&doubled.id);
+
+        // A name that spells the same token twice still scores its term once.
+        let hits = graph.query("search", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].node.id, symbol_id);
+        assert_eq!(hits[0].score, 3);
+
+        // A path token scores on top of the name, and the file node that names
+        // the path in its own name ranks above it.
+        let hits = graph.query("lib", 10);
+        let symbol_hit = hits
+            .iter()
+            .find(|hit| hit.node.id == symbol_id)
+            .expect("path token reaches the symbol");
+        assert_eq!(symbol_hit.score, 1);
+        assert_eq!(hits[0].node.id, NodeId::file(Path::new("src/lib.rs")));
+
+        let reloaded = CodeGraph::from_snapshot(graph.to_snapshot()).expect("snapshot round trip");
+        let rebuilt = reloaded.query("search", 10);
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].node.id, symbol_id);
+        assert_eq!(rebuilt[0].score, 3);
+    }
+
+    #[test]
+    fn relation_targets_keep_every_same_name_candidate() {
+        let workspace = WorkspaceId::new();
+        let root = symbol(workspace, "src/lib.rs", 0, 20, SymbolKind::Struct, "Alpha");
+        let left = symbol(workspace, "src/a.rs", 0, 10, SymbolKind::Struct, "Target");
+        let right = symbol(workspace, "src/b.rs", 0, 10, SymbolKind::Struct, "Target");
+        let report = SymbolCandidateReport {
+            workspace_id: workspace,
+            symbols: vec![root.clone(), left.clone(), right.clone()],
+            references: Vec::new(),
+            unique_candidate_references: 0,
+            ambiguous_references: 0,
+            unresolved_references: 0,
+            unsupported_references: 0,
+        };
+        let relations = vec![(
+            PathBuf::from("src/lib.rs"),
+            RelationFact {
+                kind: RelationKind::Inherits,
+                source_name: "Alpha".to_owned(),
+                target_name: "Target".to_owned(),
+                range: SourceRange {
+                    start_byte: 0,
+                    end_byte: 20,
+                },
+            },
+        )];
+        let graph = CodeGraph::build_with_relations(&report, &relations).expect("graph");
+
+        let edges: Vec<&GraphEdge> = graph
+            .edges()
+            .iter()
+            .filter(|edge| edge.from == NodeId::symbol(&root.id) && edge.kind == EdgeKind::Inherits)
+            .collect();
+        assert_eq!(edges.len(), 2, "both same-name targets keep an edge");
+        for edge in edges {
+            assert_eq!(edge.class, EvidenceClass::Ambiguous);
+            assert_eq!(
+                edge.references[0].state,
+                CandidateState::AmbiguousCandidates
+            );
+        }
+        assert_eq!(graph.coverage().unresolved_relations, 0);
+
+        let unknown = vec![(
+            PathBuf::from("src/lib.rs"),
+            RelationFact {
+                kind: RelationKind::Inherits,
+                source_name: "Alpha".to_owned(),
+                target_name: "Missing".to_owned(),
+                range: SourceRange {
+                    start_byte: 0,
+                    end_byte: 20,
+                },
+            },
+        )];
+        let graph = CodeGraph::build_with_relations(&report, &unknown).expect("graph");
+        assert_eq!(graph.coverage().unresolved_relations, 1);
     }
 
     #[test]

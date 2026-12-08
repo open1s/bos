@@ -28988,6 +28988,7 @@ fn the_slash_palette_groups_add_commands_and_skills(cx: &mut TestAppContext) {
         "slash-row-cmd-permission",
         "slash-row-cmd-model",
         "slash-row-cmd-export",
+        "slash-row-cmd-index",
         "slash-row-skill-alpha",
         "slash-row-skill-motion",
     ] {
@@ -28997,7 +28998,7 @@ fn the_slash_palette_groups_add_commands_and_skills(cx: &mut TestAppContext) {
         slash_group_counts(&shell, cx),
         vec![
             (SlashKind::Add, 4),
-            (SlashKind::Command, 4),
+            (SlashKind::Command, 5),
             (SlashKind::Skill, 2)
         ],
         "the groups and their counts"
@@ -29398,7 +29399,11 @@ fn the_slash_view_model_filters_every_source_and_the_trigger_is_the_leading_slas
     assert_eq!(groups[1].kind, SlashKind::Command);
     assert_eq!(groups[2].kind, SlashKind::Skill);
     assert_eq!(groups[0].items.len(), 4, "File, Goal, Plan and Feedback");
-    assert_eq!(groups[1].items.len(), 4, "four backed commands");
+    assert_eq!(
+        groups[1].items.len(),
+        5,
+        "the four reference commands plus this build's Index row"
+    );
     assert_eq!(groups[2].items.len(), 2, "both skills");
     let listed: Vec<&str> = groups
         .iter()
@@ -29417,6 +29422,7 @@ fn the_slash_view_model_filters_every_source_and_the_trigger_is_the_leading_slas
             "cmd-permission",
             "cmd-model",
             "cmd-export",
+            "cmd-index",
             "skill-alpha",
             "skill-beta"
         ],
@@ -29754,7 +29760,7 @@ fn every_listed_command_runs_a_real_handler(cx: &mut TestAppContext) {
     expected_commands.sort_by_key(|command| command.id());
     assert_eq!(
         listed_commands, expected_commands,
-        "the Commands section is exactly the reference's four rows"
+        "the Commands section is the reference's four rows plus Index"
     );
 
     for command in SlashCommand::all() {
@@ -29879,6 +29885,76 @@ fn every_listed_command_runs_a_real_handler(cx: &mut TestAppContext) {
                     rows,
                     vec!["model-local-local-model".to_string()],
                     "the catalogue the build resolves is the list"
+                );
+            }
+            SlashCommand::Index => {
+                assert_eq!(effect, SlashEffect::Done);
+                // The row reports before it builds: the start when a root is
+                // registered, the refusal when there is none. Which of the two
+                // this shell gets depends on the workspace its scratch store
+                // carried, so the report itself is the claim here and the build
+                // below is the real one.
+                let noticed = cx.update(|_, cx| shell.read(cx).state.notice.is_some());
+                assert!(noticed, "the Index row reports rather than running silent");
+                // Register a scratch checkout and run the row again: the store
+                // it writes is that workspace's, below its own `.codel`.
+                let root = skills_scratch("slash-index-ws");
+                std::fs::write(root.join("lib.rs"), "pub fn answer() -> u32 { 42 }\n")
+                    .expect("a source file");
+                cx.update(|_, cx| {
+                    shell.update(cx, |this, _| {
+                        this.state.settings.global.workspaces.push(
+                            crate::settings::global::WorkspaceRef {
+                                id: "ws-index".to_string(),
+                                name: "Index".to_string(),
+                                root: root.to_string_lossy().to_string(),
+                                created_at: 0,
+                                updated_at: 0,
+                            },
+                        );
+                        this.state.settings.global.general.active_workspace =
+                            "ws-index".to_string();
+                    });
+                });
+                let effect = cx.update(|window, cx| {
+                    shell.update(cx, |this, cx| command.run(this, window, cx))
+                });
+                assert_eq!(effect, SlashEffect::Done);
+                // The build runs on the background executor and its answer is
+                // applied on the GPUI one, so both queues are drained before
+                // the frame pump looks for the graph.
+                cx.run_until_parked();
+                let store = crate::codel_index::store_root(&root)
+                    .join(crate::codel_index::workspace_id(&root).to_string());
+                draw_until(
+                    cx,
+                    "the manual index build published a graph",
+                    DRAW_UNTIL_MAX,
+                    |_| store.join("graph.shard/manifest.json").exists(),
+                );
+                assert!(
+                    root.join(".codel").join(".gitignore").exists(),
+                    "the folder codel owns carries the ignore file git reads"
+                );
+                // The build parsed THIS workspace's source, not the root the
+                // shell happened to have before: the published generation
+                // carries the function the scratch file declares. The notice is
+                // not asserted on - two builds can be in flight at once and the
+                // later report wins the line.
+                let graph = codel_mcp::codel::GraphStore::new(
+                    crate::codel_index::store_root(&root),
+                    crate::codel_index::workspace_id(&root),
+                )
+                .load()
+                .expect("the published graph loads")
+                .expect("a generation was published");
+                assert!(
+                    graph.nodes().any(|node| node.name == "answer"),
+                    "the graph holds the workspace's own symbol: {:?}",
+                    graph
+                        .nodes()
+                        .map(|node| node.name.as_str())
+                        .collect::<Vec<_>>()
                 );
             }
             SlashCommand::Export => {

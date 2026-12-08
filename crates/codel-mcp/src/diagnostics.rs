@@ -1,6 +1,7 @@
 //! Graph diagnostics: cycles and dead-code candidates.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use codel::graph::{CodeGraph, EdgeKind, NodeId};
 use serde_json::{Value, json};
@@ -147,6 +148,36 @@ pub fn dead_code(graph: &CodeGraph, max: usize) -> Value {
     });
     candidates.truncate(max);
     json!({"count": candidates.len(), "candidates": candidates})
+}
+
+/// The containment subtree under `id`, `depth` levels deep, with source context
+/// on every level that has one.
+///
+/// The MCP server's `view=tree` and the built-in `codel` tool's `view=tree`
+/// both answer from here, so the two surfaces cannot drift apart.
+#[must_use]
+pub fn containment_tree(
+    graph: &CodeGraph,
+    id: &NodeId,
+    depth: usize,
+    root: &Path,
+) -> Option<Value> {
+    let explanation = graph.explain(id, 512)?;
+    let mut value = json!(explanation.node);
+    if depth == 0 {
+        return Some(value);
+    }
+    if let Some(context) = crate::context::enrich(&explanation.node, root) {
+        value["context"] = context;
+    }
+    let children = explanation
+        .outgoing
+        .iter()
+        .filter(|neighbor| neighbor.edge.kind == EdgeKind::Contains)
+        .filter_map(|neighbor| containment_tree(graph, &neighbor.node.id, depth - 1, root))
+        .collect::<Vec<_>>();
+    value["children"] = Value::Array(children);
+    Some(value)
 }
 
 fn is_entrypoint(name: &str) -> bool {

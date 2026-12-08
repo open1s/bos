@@ -380,6 +380,7 @@ mod tests {
             relative_path: PathBuf::from("src"),
             kind: WorkspaceEntryKind::Directory,
             size_bytes: None,
+            modified: None,
         };
         assert_eq!(classify_entry(&entry), None);
     }

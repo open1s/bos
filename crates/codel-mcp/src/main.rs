@@ -25,7 +25,7 @@ fn main() {
                 .unwrap_or_else(|| "127.0.0.1:8765".to_owned());
             serve_http(&address)
         }
-        Some("--refresh") => refresh_once(),
+        Some("--refresh") => refresh_once(args.get(2).map(PathBuf::from)),
         Some("--watch") => watch_loop(),
         Some("--hook") => install_hooks(args.get(2).map(String::as_str)),
         _ => run_stdio(),
@@ -52,22 +52,29 @@ fn host() -> Result<workspace::HostContext, String> {
         .ok_or_else(|| "CODEL_WORKSPACE_ID is required for this mode".to_owned())
 }
 
-fn refresh_once() -> Result<(), String> {
-    let host = host()?;
-    let root = host
-        .root
-        .clone()
-        .ok_or_else(|| "CODEL_ROOT is required for refresh".to_owned())?;
+fn refresh_once(root: Option<PathBuf>) -> Result<(), String> {
+    let root = match root.or_else(|| std::env::var_os("CODEL_ROOT").map(PathBuf::from)) {
+        Some(root) => root,
+        None => return Err("a root argument or CODEL_ROOT is required for refresh".to_owned()),
+    };
+    // A refresh has to land in the store the server reads, so a host context
+    // that names a workspace id but no store still gets the worktree store
+    // rather than a graph that is built and dropped.
+    let host = match workspace::host_from_env() {
+        Some(mut host) => {
+            if host.store_root.is_none() {
+                host.store_root = Some(root.join(".codel").join("store"));
+            }
+            host
+        }
+        None => server::implicit_host(&root)?,
+    };
     let graph = workspace::load_workspace(&host, &root, None)?;
     eprintln!(
         "codel-mcp: refreshed {} nodes, {} edges (source: {})",
         graph.graph.nodes().count(),
         graph.graph.edges().len(),
-        if graph.loaded_from_store {
-            "store"
-        } else {
-            "index"
-        }
+        graph.origin(),
     );
     Ok(())
 }
@@ -98,7 +105,7 @@ fn watch_loop() -> Result<(), String> {
         // Coalesce editor save bursts into one refresh.
         std::thread::sleep(Duration::from_millis(250));
         while receiver.try_recv().is_ok() {}
-        if let Err(error) = refresh_once() {
+        if let Err(error) = refresh_once(None) {
             eprintln!("codel-mcp: watch refresh failed: {error}");
         }
     }
@@ -114,7 +121,9 @@ fn install_hooks(root: Option<&str>) -> Result<(), String> {
         return Err(format!("not a git repository: {}", root.display()));
     }
     let state = root.join(".codel");
-    std::fs::create_dir_all(&state).map_err(|error| error.to_string())?;
+    // `.codel` carries its own ignore file, so the marker and the store below it
+    // never reach the reader's `git status`.
+    codel::store::keep_untracked(&state).map_err(|error| error.to_string())?;
     let id_path = state.join("workspace-id");
     if !id_path.is_file() {
         std::fs::write(&id_path, codel::WorkspaceId::new().to_string())

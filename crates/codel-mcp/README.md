@@ -46,6 +46,13 @@ The server also sends an `instructions` field in `initialize`. Legacy names
 (`query`, `explain`, `path`, ...) are rejected; only the seven
 tools above are accepted and advertised.
 
+BSH registers the same surface as the built-in `codel` tool, answered
+in-process: `search` (or `query`), `inspect` (`view=explain|tree|ast|compare`),
+`analyze` (`analysis=affected|path|cycles|dead_code|god_nodes`), `ast_query`,
+`workspace`, `export`, `index`, and `help`. It is scoped to the session's
+workspace and takes no `root`; `action=index` is the model's own rebuild after
+edits, which the MCP server spells `workspace action=refresh`.
+
 Every tool response carries a `workspace` object:
 
 ```json
@@ -106,10 +113,16 @@ one root. When `root` is present and roots are listed, the host root must be one
 of them. Two worktrees therefore stay separate even when one MCP server template
 is reused.
 
-When `storeRoot` is present, startup loads `<storeRoot>/<workspaceId>/graph.json`
-instead of re-indexing. A miss indexes once and saves the graph atomically. Each
-snapshot carries a content-hash manifest; any source edit re-indexes the graph
-automatically. Parsing is skipped when the digest matches. `--watch` uses the
+When `storeRoot` is present, startup loads the graph from
+`<storeRoot>/<workspaceId>/graph.shard/` instead of re-indexing. A miss indexes
+once and saves the graph into the segment/shard engine: one document per node,
+one per edge, plus a manifest that names the generation. A save appends only the
+documents whose content changed and tombstones the ones that disappeared, so a
+rebuild that touches one file no longer rewrites the whole graph. The manifest
+carries a content-hash digest of the source inventory; any source edit
+re-indexes the graph automatically, and parsing is skipped when the digest
+matches. A workspace still holding the older `graph.json` is read through the
+legacy path and migrated on the next save. `--watch` uses the
 platform filesystem watcher and refreshes on events, while `--hook` installs
 post-commit/post-checkout/post-merge hooks that call `--refresh` with a stable
 workspace id.
