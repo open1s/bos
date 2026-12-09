@@ -6235,6 +6235,16 @@ impl agent::tools::Tool for RunCodeTool {
                         while !stop_thread.load(Ordering::Relaxed) {
                             match listener.accept() {
                                 Ok((stream, _)) => {
+                                    // macOS and the BSDs hand back an accepted stream
+                                    // that inherits the listener's nonblocking flag, so a
+                                    // result past one socket buffer was written in part
+                                    // and the program decoded a cut JSON frame. Serve this
+                                    // connection at the blocking pace the write expects,
+                                    // with a timeout so a program that never reads cannot
+                                    // wedge the broker thread.
+                                    let _ = stream.set_nonblocking(false);
+                                    let _ = stream
+                                        .set_write_timeout(Some(std::time::Duration::from_secs(5)));
                                     let mut reader =
                                         BufReader::new(stream.try_clone().expect("broker stream"));
                                     let mut line = String::new();
@@ -19934,6 +19944,32 @@ print('two')
             serde_json::json!({"count": 2, "ok": true}),
             "{result}"
         );
+    }
+
+    /// macOS and the BSDs hand back an accepted stream that inherits the
+    /// listener's nonblocking flag: a helper result past one socket buffer used
+    /// to be written only in part, so the program decoded a cut JSON frame.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_result_past_one_socket_buffer_arrives_whole() {
+        let root = scratch("run-code-big-result");
+        let mut settings = confined(&root);
+        settings.workspace.agent.permission = FULL_ACCESS.to_string();
+        let built = build(&settings);
+        let registry = built.agent.registry().expect("registry");
+        let fixture = root.join("big.txt");
+        std::fs::write(&fixture, "x".repeat(40_000)).expect("fixture");
+        let literal =
+            serde_json::to_string(&fixture.to_string_lossy().to_string()).expect("path literal");
+        let result = registry
+            .execute(
+                "run_code",
+                &serde_json::json!({
+                    "code": format!("bsh.read_file({literal})[\"bytes\"]")
+                }),
+            )
+            .expect("a result past one socket buffer arrives whole");
+        assert_eq!(result["result"], serde_json::json!(40_000), "{result}");
     }
 
     #[test]

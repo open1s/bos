@@ -1,5 +1,21 @@
 # Changelog
 
+## v4.1.35 (2026-12-09)
+
+A `run_code` program whose completion value was larger than one socket buffer
+now receives the whole frame instead of a cut JSON document.
+
+- **The broker serves each accepted connection at the blocking pace the write
+  expects.** macOS and the BSDs hand back an accepted stream that inherits the
+  listener's nonblocking flag, so a helper result past one buffer was written in
+  part and the program decoded a truncated frame. The broker clears that flag
+  and sets a five-second write timeout, so a program that never reads its side
+  cannot wedge the broker thread.
+
+Evidence `caps::tests::a_helper_result_past_one_socket_buffer_arrives_whole`
+reads a 40 KB file through a `run_code` program and asserts the byte count comes
+back whole.
+
 ## v4.1.34 (2026-12-09)
 
 codel's index sits on the storage engine and the query layer cloned from xerj,
