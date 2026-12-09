@@ -14342,8 +14342,14 @@ fn the_mcp_pane_manages_the_draft(cx: &mut TestAppContext) {
             this.mcp_name.update(cx, |state, cx| {
                 state.set_value("github".to_string(), window, cx);
             });
+            // The line as it is written on a shell prompt: the prefix is the
+            // child's environment, and the rest is the program and its args.
             this.mcp_command.update(cx, |state, cx| {
-                state.set_value("npx".to_string(), window, cx);
+                state.set_value(
+                    "USE_PROXY=true PROXY_URL=http://127.0.0.1:7890 npx".to_string(),
+                    window,
+                    cx,
+                );
             });
             this.mcp_args.update(cx, |state, cx| {
                 state.set_value("-y @mcp/github".to_string(), window, cx);
@@ -14367,8 +14373,29 @@ fn the_mcp_pane_manages_the_draft(cx: &mut TestAppContext) {
     assert_eq!(global[0]["name"], "github");
     assert_eq!(global[0]["command"], "npx");
     assert_eq!(global[0]["args"], serde_json::json!(["-y", "@mcp/github"]));
+    assert_eq!(
+        global[0]["env"],
+        serde_json::json!({
+            "USE_PROXY": "true",
+            "PROXY_URL": "http://127.0.0.1:7890"
+        }),
+        "the prefix in the command field became the child's environment"
+    );
     assert!(cx.debug_bounds("mcp-form").is_none(), "a saved form closes");
     assert!(cx.debug_bounds("mcp-row-0").is_some(), "and the row draws");
+
+    // The form loads that environment back, so an edit is not a silent reset.
+    cx.update(|window, cx| {
+        shell.update(cx, |this, cx| {
+            this.mcp_begin_edit(McpScope::Global, "github", window, cx);
+            assert_eq!(
+                this.mcp_env.read(cx).value().to_string(),
+                "PROXY_URL=http://127.0.0.1:7890\nUSE_PROXY=true",
+                "the form shows the stored environment"
+            );
+            this.mcp_cancel(cx);
+        })
+    });
 
     // Edit it onto HTTP.
     cx.update(|window, cx| {

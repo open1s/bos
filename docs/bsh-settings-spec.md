@@ -375,11 +375,22 @@ workspace's is the project's; a workspace entry with the same name wins. An
 entry with no `name` cannot be matched, so it is appended rather than dropped.
 The global order survives and a collision is replaced in place.
 
-An entry is `{name, command, args}` for a stdio server or `{name, url,
+An entry is `{name, command, args, env}` for a stdio server or `{name, url,
 headers}` for a streamable HTTP one, plus an optional `enabled` (default
 `true`) so a server can be parked without deleting it. The name is the tool
 namespace, so it is limited to `[A-Za-z0-9._-]`: the registry exposes a
 server's tool as `<name>_<tool>`.
+
+`command` is a launch line, not a bare executable name. A reader who pastes
+`USE_PROXY=true PROXY_URL=http://127.0.0.1:7890 qsearch serve` gets a child
+started as `qsearch serve` with those two variables in its environment: the
+leading `Name=value` words are lifted out and merged into `env`, and the rest
+is split the way a POSIX shell splits words (quotes, backslashes). Nothing else
+of the shell is honoured -- no `$VAR`, no `$(...)`, no `&&`, no globbing, no
+redirections and no implicit `sh -c` -- so a line is always one program and its
+arguments, and an explicit `args` list is appended after the words in `command`
+rather than re-split. A launch that genuinely needs the shell names it: `sh` in
+`command`, `["-c", "..."]` in `args`.
 
 `headers` is the credential slot: `{"Authorization": "Bearer ..."}` or
 `{"X-API-Key": "..."}`, sent on every JSON-RPC request so a server that
@@ -389,6 +400,28 @@ from another client keeps its credentials. The protocol's own header names
 (`Content-Type`, `Accept`, `Mcp-Session-Id`, `Mcp-Protocol-Version`) are
 dropped from a configured entry rather than sent twice, and a name that is not
 an RFC 9110 token (or a value spanning lines) refuses the save.
+
+`env` is the stdio counterpart of `headers`: the variables the child is started
+with, for the settings a server expects from its environment (a proxy, a
+region, a token) that would otherwise need a wrapper script or a shell. The
+pane edits it one `Name=value` per line and stores it as an object. A line
+still being typed (no `=`, or a blank name) is skipped the way a half-typed
+header line is; a name that is not a variable name, or a value spanning lines,
+refuses the save instead of starting a child without the setting the reader
+believed it had. An assignment
+written into `command` lands here too, and an explicit `env` value for the same
+name wins.
+
+The saved document writes `env` and `headers` INSIDE the block that owns them -
+`env = { USE_PROXY = "true" }` on the entry's own lines - and never as
+`[mcp_servers.env]` below the list. A TOML sub-table is positional: it belongs to
+whichever `[[mcp_servers]]` block was written last above it, and nothing in the
+text names the server, so a block inserted between them would move a proxy - or a
+credential - from one child to another without touching either entry, and a reader
+reading the file sees a table that looks like it belongs to the whole list. The
+positional shape is still READ, so a hand-edited file keeps its work; the next
+save rewrites it inline (`settings::mcp::inline_server_objects`), and the same rule
+covers a workspace's own list under `[agent]`.
 
 **Connections are a pool, not a document read.** `src/mcp.rs` keeps one live
 connection per enabled server, reconciled at launch, after the MCP pane saves,

@@ -2282,8 +2282,14 @@ impl GlobalSettings {
     }
 
     /// Render the global settings as TOML.
+    ///
+    /// `inline_server_objects` is what binds a server's `env` and `headers` to
+    /// that server's own block; as TOML sub-tables they belong to whichever
+    /// `[[mcp_servers]]` block happens to sit above them.
     pub(crate) fn to_toml(&self) -> Result<String, SettingsError> {
-        toml::to_string_pretty(self).map_err(|e| SettingsError::Parse(e.to_string()))
+        toml::to_string_pretty(self)
+            .map(|text| super::mcp::inline_server_objects(&text))
+            .map_err(|e| SettingsError::Parse(e.to_string()))
     }
 
     /// Refuse a file whose references cannot be honoured.
@@ -3447,6 +3453,47 @@ search_depth = "advanced"
         assert_eq!(
             reparsed, original,
             "a field that renders under one name and parses under another would vanish"
+        );
+    }
+
+    /// The saved file says which server owns an environment.
+    ///
+    /// Two servers with one proxy between them is the reported bug: the file
+    /// used to write `[mcp_servers.env]` below the list, which binds to the
+    /// block above it rather than to the server that declared it, so an
+    /// inserted block moved the proxy onto another child. The positional shape
+    /// is still READ (a hand-edited file keeps working); what this checks is
+    /// that a save writes the object inside its own block.
+    #[test]
+    fn the_saved_file_binds_each_environment_to_its_own_server() {
+        let positional = r#"
+[[mcp_servers]]
+name = "exa"
+command = "npx"
+
+[mcp_servers.env]
+PROXY_URL = "http://127.0.0.1:9981"
+USE_PROXY = "true"
+
+[[mcp_servers]]
+name = "zgrep"
+command = "zg"
+"#;
+        let settings =
+            GlobalSettings::from_toml(positional).expect("the positional shape still reads");
+        let text = settings.to_toml().expect("renders");
+        assert!(
+            !text.contains("[mcp_servers.env]"),
+            "a server's environment is not a section below the list:\n{text}"
+        );
+        assert!(
+            text.contains("env = {"),
+            "it is written inside the block that owns it:\n{text}"
+        );
+        assert_eq!(
+            GlobalSettings::from_toml(&text).expect("re-parses"),
+            settings,
+            "the inline shape is the same configuration"
         );
     }
 }

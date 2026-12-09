@@ -21,7 +21,8 @@ use crate::settings::Settings;
 // One capacity parser for the dialog and the Host: a terminal write must accept
 // exactly the spellings this form accepts.
 use crate::settings::mcp::{
-    McpScope, McpServer, McpTransport, format_headers, join_args, parse_headers, split_args,
+    McpScope, McpServer, McpTransport, format_env, format_headers, join_args, parse_env,
+    parse_headers, split_args, split_command_line,
 };
 use crate::settings::parse_capacity;
 use crate::settings::resolve::DiscoveredSkill;
@@ -13077,12 +13078,13 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (name, command, args, url, headers, http) = match server {
+        let (name, command, args, env, url, headers, http) = match server {
             Some(server) => {
-                let (command, args, url, headers, http) = match &server.transport {
-                    McpTransport::Stdio { command, args } => (
+                let (command, args, env, url, headers, http) = match &server.transport {
+                    McpTransport::Stdio { command, args, env } => (
                         command.clone(),
                         join_args(args),
+                        format_env(env),
                         String::new(),
                         String::new(),
                         false,
@@ -13090,14 +13092,16 @@ impl Shell {
                     McpTransport::Http { url, headers } => (
                         String::new(),
                         String::new(),
+                        String::new(),
                         url.clone(),
                         format_headers(headers),
                         true,
                     ),
                 };
-                (server.name.clone(), command, args, url, headers, http)
+                (server.name.clone(), command, args, env, url, headers, http)
             }
             None => (
+                String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -13109,6 +13113,7 @@ impl Shell {
         set(&self.mcp_name, name, window, cx);
         set(&self.mcp_command, command, window, cx);
         set(&self.mcp_args, args, window, cx);
+        set_textarea_value(&self.mcp_env, env, window, cx);
         set(&self.mcp_url, url, window, cx);
         set_textarea_value(&self.mcp_headers, headers, window, cx);
         self.mcp_http = http;
@@ -13158,10 +13163,23 @@ impl Shell {
                 headers: parse_headers(&self.mcp_headers.read(cx).value()),
             }
         } else {
-            McpTransport::Stdio {
-                command: self.mcp_command.read(cx).value().trim().to_string(),
-                args: split_args(&self.mcp_args.read(cx).value()),
+            // The command field takes the line as it is written on a shell
+            // prompt, so a leading `NAME=value` prefix becomes the child's
+            // environment and the rest is the program and its arguments. What
+            // is saved is the split form: the file then says exactly what the
+            // child is launched with, and no shell is involved in running it.
+            let (inline_env, command, inline_args) =
+                split_command_line(self.mcp_command.read(cx).value().trim());
+            let mut args = inline_args;
+            args.extend(split_args(&self.mcp_args.read(cx).value()));
+            let mut env = parse_env(&self.mcp_env.read(cx).value());
+            for (key, value) in inline_env {
+                // The environment field wins: it is where an edit is made.
+                if !env.iter().any(|(existing, _)| existing == &key) {
+                    env.push((key, value));
+                }
             }
+            McpTransport::Stdio { command, args, env }
         };
         // An edit keeps the row's enabled state: changing an address must not
         // silently reconnect a server the reader had parked.
@@ -13585,6 +13603,10 @@ impl Shell {
                 .child(self.editor_field(
                     "settings.mcpArgs",
                     self.editor_input(&self.mcp_args, "mcp-field-args".to_string()),
+                ))
+                .child(self.editor_field(
+                    "settings.mcpEnv",
+                    self.editor_textarea(&self.mcp_env, "mcp-field-env".to_string()),
                 ));
         }
         fields = fields.child(self.editor_field("settings.mcpScope", scope));

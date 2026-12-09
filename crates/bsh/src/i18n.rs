@@ -586,6 +586,8 @@ mod tests {
             "settings.mcpHttp",
             "settings.mcpCommand",
             "settings.mcpArgs",
+            "settings.mcpEnv",
+            "settings.mcpEnvInvalid",
             "settings.mcpUrl",
             "settings.mcpScope",
             "settings.mcpScopeGlobal",

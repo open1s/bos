@@ -90,7 +90,7 @@ impl ExtensionMcp {
     /// The launch description a disclosure or audit row may keep.
     pub(crate) fn launch(&self) -> McpLaunch {
         let command = match &self.transport {
-            McpTransport::Stdio { command, args } => {
+            McpTransport::Stdio { command, args, .. } => {
                 let mut text = quote_arg(command);
                 for arg in args {
                     text.push(' ');
@@ -124,7 +124,7 @@ impl ExtensionMcp {
 /// the headers that carry the credential.
 pub(crate) fn transport_label(transport: &McpTransport) -> String {
     match transport {
-        McpTransport::Stdio { command, args } => {
+        McpTransport::Stdio { command, args, .. } => {
             let mut text = quote_arg(command);
             for arg in args {
                 text.push(' ');
@@ -160,8 +160,18 @@ impl Launch {
     fn from_server(server: &McpServer) -> Self {
         Self {
             name: server.name.clone(),
-            transport: server.transport.clone(),
-            env: Vec::new(),
+            // The environment travels beside the transport, exactly as it does
+            // for an extension's server: one channel reaches the child, and the
+            // signature hashes it instead of printing a value.
+            transport: match &server.transport {
+                McpTransport::Stdio { command, args, .. } => McpTransport::Stdio {
+                    command: command.clone(),
+                    args: args.clone(),
+                    env: Vec::new(),
+                },
+                other => other.clone(),
+            },
+            env: server.env().to_vec(),
             cwd: None,
         }
     }
@@ -530,6 +540,9 @@ fn extension_server(
         McpTransport::Stdio {
             command: expand(command),
             args,
+            // An extension keeps its environment beside the transport, the way
+            // it always has; the `env` object read below is that channel.
+            env: Vec::new(),
         }
     };
     let env = config
@@ -666,7 +679,7 @@ fn connect(
     let outcome = rt.block_on(async {
         tokio::time::timeout(CONNECT_TIMEOUT, async {
             let client = match &launch.transport {
-                McpTransport::Stdio { command, args } => {
+                McpTransport::Stdio { command, args, .. } => {
                     let args: Vec<&str> = args.iter().map(String::as_str).collect();
                     let env: Vec<(&str, &str)> = launch
                         .env
@@ -895,6 +908,7 @@ mod tests {
             transport: McpTransport::Stdio {
                 command: command.to_string(),
                 args: Vec::new(),
+                env: Vec::new(),
             },
             enabled,
             scope: McpScope::Global,
@@ -909,6 +923,7 @@ mod tests {
             transport_label(&McpTransport::Stdio {
                 command: "npx".to_string(),
                 args: vec!["-y".to_string(), "@docs/server".to_string()],
+                env: Vec::new(),
             }),
             "npx -y @docs/server"
         );
@@ -916,6 +931,7 @@ mod tests {
             transport_label(&McpTransport::Stdio {
                 command: "my server".to_string(),
                 args: Vec::new(),
+                env: Vec::new(),
             }),
             "'my server'",
             "an argument that needs quoting is quoted for the reader"
@@ -1216,6 +1232,72 @@ verdict := {"allow": false, "rule": "no-mcp-spawn", "reason": "mcp spawns are re
         assert!(failed.is_empty(), "a disabled entry is not an error");
         assert!(pool.error("off").is_none());
         assert_eq!(pool.tools().count(), 0);
+    }
+
+    /// A settings entry whose command is the line a shell prompt takes: the
+    /// child must actually see the environment it names.
+    #[test]
+    fn a_settings_server_runs_with_the_environment_its_command_line_names() {
+        let root = std::env::temp_dir().join(format!(
+            "bsh-settings-env-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("a clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("the probe directory");
+        // The probe refuses to start without the variable, so a successful
+        // handshake is the proof that the environment reached the child.
+        let probe = root.join("env_probe.py");
+        std::fs::write(
+            &probe,
+            r#"import json, os, sys
+if os.environ.get("BSH_PROXY_PROBE") != "1":
+    sys.stderr.write("no environment\n")
+    raise SystemExit(3)
+def send(result, identifier):
+    print(json.dumps({"jsonrpc": "2.0", "id": identifier, "result": result}), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    if method == "initialize":
+        send({"protocolVersion": "2025-03-26", "capabilities": {"tools": {}},
+              "serverInfo": {"name": "probe", "version": "1"}}, request["id"])
+    elif method == "tools/list":
+        send({"tools": [{"name": "env_probe", "inputSchema": {"type": "object"}}]},
+             request["id"])
+"#,
+        )
+        .expect("the probe server");
+        let server = McpServer::parse(
+            &serde_json::json!({
+                "name": "probe",
+                "command": format!("BSH_PROXY_PROBE=1 python3 {}", probe.display()),
+            }),
+            McpScope::Global,
+        )
+        .expect("a stdio entry");
+        assert_eq!(
+            server.env().to_vec(),
+            vec![("BSH_PROXY_PROBE".to_string(), "1".to_string())],
+            "the prefix is the entry's environment"
+        );
+
+        let rt = runtime();
+        let mut pool = McpPool::default();
+        let failed = pool.sync_all(&rt, std::slice::from_ref(&server), &[]);
+        assert!(
+            failed.is_empty(),
+            "the child starts with its environment: {failed:?}"
+        );
+        let names = pool
+            .tool_names("probe")
+            .expect("the settings server is connected");
+        assert!(
+            names.iter().any(|name| name.ends_with("_env_probe")),
+            "the server's tools are listed: {names:?}"
+        );
     }
 
     /// A scratch package directory, unique per test and process.

@@ -293,8 +293,14 @@ impl WorkspaceSettings {
     }
 
     /// Render the workspace settings as TOML.
+    ///
+    /// A workspace may add MCP servers of its own, and the same rule holds
+    /// there: a server's `env` and `headers` are written inside its block, so
+    /// position cannot decide which child a proxy belongs to.
     pub(crate) fn to_toml(&self) -> Result<String, SettingsError> {
-        toml::to_string_pretty(self).map_err(|e| SettingsError::Parse(e.to_string()))
+        toml::to_string_pretty(self)
+            .map(|text| super::mcp::inline_server_objects(&text))
+            .map_err(|e| SettingsError::Parse(e.to_string()))
     }
 }
 
@@ -562,6 +568,41 @@ extensions = ["plan"]
             reloaded.general.legacy_active_session, "",
             "and neither does the retired session id"
         );
+    }
+
+    /// A workspace's own servers get the same treatment as the global list:
+    /// the environment is written inside the block that owns it, so appending a
+    /// server cannot move a proxy onto it.
+    #[test]
+    fn the_saved_workspace_file_binds_each_environment_to_its_own_server() {
+        let positional = r#"
+[agent]
+
+[[agent.mcp_servers]]
+name = "exa"
+command = "npx"
+
+[agent.mcp_servers.env]
+USE_PROXY = "true"
+
+[[agent.mcp_servers]]
+name = "zgrep"
+command = "zg"
+"#;
+        let settings =
+            WorkspaceSettings::from_toml(positional).expect("the positional shape still reads");
+        assert_eq!(settings.agent.mcp_servers.len(), 2);
+        let text = settings.to_toml().expect("renders");
+        assert!(
+            !text.contains("[agent.mcp_servers.env]"),
+            "a server's environment is not a section below the list:\n{text}"
+        );
+        assert!(
+            text.contains("env = {"),
+            "it lives in its own block:\n{text}"
+        );
+        let reparsed = WorkspaceSettings::from_toml(&text).expect("re-parses");
+        assert_eq!(reparsed.agent.mcp_servers, settings.agent.mcp_servers);
     }
 
     #[test]

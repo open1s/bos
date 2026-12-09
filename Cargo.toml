@@ -33,6 +33,13 @@ semver = "1"
 # Cargo ignores semver build metadata, so `+spec-1.1.0` only produced a
 # manifest warning on every build.
 toml = "1.1.8"
+# The settings files are TOML, and one shape they carry - a server's `env` and
+# `headers` objects - must be written INSIDE its own `[[mcp_servers]]` block
+# rather than as a positional `[mcp_servers.env]` sub-table below the list;
+# `toml` has no way to ask for that, and `toml_edit` writes the document it
+# already parses. It is in the graph through `toml` itself, so naming it adds
+# no package.
+toml_edit = "0.25"
 serde_yaml = "0.9"
 dashmap = "6.2.1"
 anyhow = "1.0.104"
