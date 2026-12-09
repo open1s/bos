@@ -622,6 +622,10 @@ fn run_workload(workload: &Workload, runs: usize) -> WorkloadResult {
         &compact_store,
         &edited_snapshot(&prepared, COMPACTION_APPENDS),
     );
+    // Back to what the app runs: the stages of the next workload must time a
+    // save the way production hands it back, not one that folds its segments
+    // before it returns.
+    codel::graph_store::set_background_merges(true);
 
     let counts = vec![
         ("files", files_scanned),

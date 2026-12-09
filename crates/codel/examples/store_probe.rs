@@ -46,7 +46,10 @@ fn main() {
         );
         let started = std::time::Instant::now();
         let _ = snapshot.live_docs();
-        eprintln!("probe: live_docs rebuilt in {} ms", started.elapsed().as_millis());
+        eprintln!(
+            "probe: live_docs rebuilt in {} ms",
+            started.elapsed().as_millis()
+        );
         let distinct: std::collections::HashSet<&std::path::Path> =
             graph.nodes().map(|node| node.path.as_path()).collect();
         eprintln!("probe: distinct node paths {}", distinct.len());

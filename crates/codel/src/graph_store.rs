@@ -243,7 +243,9 @@ pub fn set_background_merges(enabled: bool) {
 /// every load and every save that extends it.
 fn schedule_merge_pass(directory: &Path, shard_dir: &Path) {
     if !BACKGROUND_MERGES.load(std::sync::atomic::Ordering::Relaxed) {
-        if let Err(error) = merge_pass_locked(directory, shard_dir) {
+        // The save calling this still holds the store lock, so the pass runs
+        // on the lock it already has instead of waiting for itself.
+        if let Err(error) = merge_pass(directory, shard_dir) {
             eprintln!("codel: graph merge failed: {error}");
         }
         return;
@@ -297,6 +299,13 @@ fn schedule_merge_pass(directory: &Path, shard_dir: &Path) {
 /// pointed at the generation the merge published.
 fn merge_pass_locked(directory: &Path, shard_dir: &Path) -> Result<(), StoreError> {
     let _lock = StoreLock::exclusive(directory)?;
+    merge_pass(directory, shard_dir)
+}
+
+/// The pass itself, for a caller that already holds the store lock - the save
+/// that runs it in its own thread of control, and never beside the lock it
+/// holds on another descriptor.
+fn merge_pass(directory: &Path, shard_dir: &Path) -> Result<(), StoreError> {
     let shard = Shard::open_with(shard_dir, graph_shard_config())
         .map_err(|error| StoreError::Corrupt(format!("graph shard open: {error}")))?;
     shard
