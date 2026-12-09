@@ -2887,7 +2887,9 @@ mod tests {
                 ("c".to_owned(), json!({ "text": "no column" })),
             ])
             .unwrap();
-        shard.append(vec![("a".to_owned(), json!({ "f": 33 }))]).unwrap();
+        shard
+            .append(vec![("a".to_owned(), json!({ "f": 33 }))])
+            .unwrap();
         shard.delete(vec!["b".to_owned()]).unwrap();
         let snapshot = shard.snapshot();
 
@@ -2931,7 +2933,9 @@ mod tests {
         let watermark = snapshot.doc("b").unwrap().expect("present").seq_no;
         drop(snapshot);
 
-        shard.append(vec![("a".to_owned(), json!({ "f": 33 }))]).unwrap();
+        shard
+            .append(vec![("a".to_owned(), json!({ "f": 33 }))])
+            .unwrap();
         shard.delete(vec!["b".to_owned()]).unwrap();
         let snapshot = shard.snapshot();
 

@@ -1,5 +1,43 @@
 # Changelog
 
+## v4.1.34 (2026-12-09)
+
+codel's index sits on the storage engine and the query layer cloned from xerj,
+and the index a workspace keeps is cheap to update again: a save asks the shard
+only what moved since the last one, and the merge pass runs after the save has
+returned instead of inside it.
+
+- **The store is a shard of segments.** Documents land in segments that carry
+  their own doc values, term index and stored columns; each append is made
+  durable by the write-ahead log, and the stored columns decode through one
+  codec that hydrates the rows a query named instead of the whole section.
+- **A save starts from its watermark.** The manifest records the sequence the
+  last generation published, so a save walks only the documents whose newest
+  copy sits above it and skips a segment whose rows all sit at or below it,
+  instead of decoding every segment's stored column to rebuild the fingerprints
+  the save already knows.
+- **The merge pass leaves the save.** Compaction folds the small segments the
+  appends accumulate. It now takes the store lock the save released, so nothing
+  a save publishes waits behind it, and a load that meets a side-car naming the
+  older generation decodes the manifest out of the segment rather than failing.
+  `graph_store::set_background_merges(false)` keeps a caller that inspects the
+  directory - a benchmark, a test asserting the segment layout - on the
+  foreground pass.
+- **The query layer parses, plans and executes.** The `xerj` query DSL arrives
+  with its parser and analyzer registry, a planner over shard doc values and term
+  index, and a shard-level executor, so a request names terms, phrases, ranges,
+  prefixes and wildcards against the same documents the graph is stored in.
+
+Evidence `crates/codel/tests/xerj_clone.rs` holds the upstream analyzer, BM25
+and normalizer expectations; `crates/codel/tests/query_shard_exec.rs` executes a
+parsed request against a real shard;
+`shard::tests::the_watermarked_walk_answers_only_what_moved_after_it` and
+`graph_store::tests::a_full_save_keeps_the_copies_it_holds_and_drops_a_stray_document`
+pin the watermarked walk and the save that extends a generation.
+`crates/codel/benches/pipeline.rs` measures the stages against
+`benches/baseline.json`, and `crates/codel/examples/store_probe.rs` prints the
+same numbers for one workspace.
+
 ## v4.1.33 (2026-12-07)
 
 The 4.1.32 release did not ship. Its tagged tree failed `cargo fmt --check` on
