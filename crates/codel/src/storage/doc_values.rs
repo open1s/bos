@@ -1177,6 +1177,26 @@ pub fn encode_columns_at_level(columns: &BTreeMap<String, Column>, level: i32) -
 }
 
 pub fn decode_columns(bytes: &[u8]) -> Result<BTreeMap<String, Column>> {
+    decode_columns_projected(bytes, None)
+}
+
+/// Decode only the named columns of a doc-values sidecar.
+///
+/// A column nobody asked for is stepped over instead of decompressed: the body
+/// column of a graph sidecar is the bulk of its bytes, and a query that wants
+/// `path` and a fingerprint should not pay to inflate every node and edge body
+/// beside them. `None` decodes everything, which is what a caller holding no
+/// field list needs.
+///
+/// # Errors
+///
+/// The same framing errors as [`decode_columns`], plus a column whose declared
+/// length runs past the sidecar. A skipped payload is not decompressed, so
+/// damage inside a column the caller did not name cannot fail this decode.
+pub fn decode_columns_projected(
+    bytes: &[u8],
+    wanted: Option<&BTreeSet<&str>>,
+) -> Result<BTreeMap<String, Column>> {
     let mut cur = Cursor::new(bytes);
     let magic = cur.read_u32::<LittleEndian>().map_err(io_to_storage)?;
     if magic != MAGIC {
@@ -1197,6 +1217,16 @@ pub fn decode_columns(bytes: &[u8]) -> Result<BTreeMap<String, Column>> {
         let name = String::from_utf8(name_bytes)
             .map_err(|e| StorageError::Other(anyhow::anyhow!("dv field name utf8: {e}")))?;
         let payload_len = cur.read_u64::<LittleEndian>().map_err(io_to_storage)? as usize;
+        if wanted.is_some_and(|wanted| !wanted.contains(name.as_str())) {
+            let skipped = cur.position() + payload_len as u64;
+            if skipped > bytes.len() as u64 {
+                return Err(StorageError::Other(anyhow::anyhow!(
+                    "dv column '{name}' runs past the end of its sidecar"
+                )));
+            }
+            cur.set_position(skipped);
+            continue;
+        }
         let mut compressed = vec![0u8; payload_len];
         cur.read_exact(&mut compressed).map_err(io_to_storage)?;
         let payload = if is_zstd {
@@ -2011,5 +2041,88 @@ mod tests {
         assert_eq!(note.doc_count, 2);
         assert_eq!(note.count(), 0);
         assert_eq!(build_columns(&[]).len(), 0);
+    }
+
+    /// A two-column sidecar whose second column (`zz_body`, so it sorts last
+    /// and its payload is the final bytes) is the byte bulk.
+    fn two_column_sidecar() -> Vec<u8> {
+        let mut columns = BTreeMap::new();
+        columns.insert(
+            "path".to_owned(),
+            Column::Keyword(
+                KeywordColumn::from_iter([
+                    Some("src/lib.rs".to_owned()),
+                    Some("src/main.rs".to_owned()),
+                ])
+                .unwrap(),
+            ),
+        );
+        let bulk: String = "the quick brown fox jumps over the lazy dog 0123456789 ".repeat(96);
+        columns.insert(
+            "zz_body".to_owned(),
+            Column::Keyword(
+                KeywordColumn::from_iter([Some(bulk), Some("short".to_owned())]).unwrap(),
+            ),
+        );
+        encode_columns(&columns)
+    }
+
+    /// A projected decode returns the named column and nothing else.
+    #[test]
+    fn projected_decode_keeps_only_the_named_columns() {
+        let bytes = two_column_sidecar();
+        let wanted: BTreeSet<&str> = ["path"].into_iter().collect();
+        let got = decode_columns_projected(&bytes, Some(&wanted)).unwrap();
+        assert_eq!(got.keys().collect::<Vec<_>>(), vec!["path"]);
+        let Some(Column::Keyword(path)) = got.get("path") else {
+            panic!("path column");
+        };
+        assert_eq!(path.doc_ids("src/lib.rs"), vec![0]);
+        assert_eq!(path.doc_ids("src/main.rs"), vec![1]);
+    }
+
+    /// A column the caller did not name is stepped over, not decompressed, so
+    /// damage inside its payload cannot fail the decode. That is what makes the
+    /// projection a saving rather than a filter: the skipped payload is never
+    /// touched.
+    #[test]
+    fn projected_decode_never_reads_a_skipped_payload() {
+        let mut bytes = two_column_sidecar();
+        let tail = bytes.len() - 4;
+        for byte in &mut bytes[tail..] {
+            *byte = 0xFF;
+        }
+        assert!(
+            decode_columns(&bytes).is_err(),
+            "the unprojected decode must still hit the damage"
+        );
+        let wanted: BTreeSet<&str> = ["path"].into_iter().collect();
+        let got = decode_columns_projected(&bytes, Some(&wanted)).unwrap();
+        assert!(got.contains_key("path"));
+        assert!(!got.contains_key("zz_body"));
+    }
+
+    /// `None` is the unprojected decode; an empty projection decodes no column
+    /// and still walks past every payload.
+    #[test]
+    fn projection_none_matches_the_full_decode_and_empty_skips_all() {
+        let bytes = two_column_sidecar();
+        let full = decode_columns(&bytes).unwrap();
+        let none = decode_columns_projected(&bytes, None).unwrap();
+        assert_eq!(
+            none.keys().collect::<Vec<_>>(),
+            full.keys().collect::<Vec<_>>()
+        );
+        let Some(Column::Keyword(none_path)) = none.get("path") else {
+            panic!("path column");
+        };
+        assert_eq!(none_path.doc_ids("src/lib.rs"), vec![0]);
+
+        let none_wanted: BTreeSet<&str> = BTreeSet::new();
+        assert!(
+            decode_columns_projected(&bytes, Some(&none_wanted))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

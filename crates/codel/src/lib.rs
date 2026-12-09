@@ -151,8 +151,8 @@ pub use symbol_resolver::{
     CIncludeSymbolResolver, CSharpReceiverResolver, CSharpSymbolResolver, CppSymbolResolver,
     GoReceiverResolver, GoSymbolResolver, JavaReceiverResolver, JavaScriptSymbolResolver,
     JavaSymbolResolver, KotlinReceiverResolver, KotlinSymbolResolver, PhpSymbolResolver,
-    RubySymbolResolver, ScalaReceiverResolver, ScalaSymbolResolver, ScopedSymbolEdge,
-    SymbolResolver, TypeScriptReceiverResolver,
+    ResolverContext, RubySymbolResolver, ScalaReceiverResolver, ScalaSymbolResolver,
+    ScopedSymbolEdge, SymbolResolver, SymbolsByPath, TypeScriptReceiverResolver,
 };
 pub use syntax::generic::GrammarProvider;
 pub use syntax::python::PythonProvider;
@@ -172,3 +172,5 @@ pub use syntax::{
     SyntaxFactKind,
 };
 pub use workspace::{WorkspaceDescriptor, WorkspaceError, WorkspaceId, WorkspaceRegistry};
+
+// probe5

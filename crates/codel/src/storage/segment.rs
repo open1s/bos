@@ -125,6 +125,14 @@ pub enum SectionType {
     /// Numeric point values (1-D BKD trees) for fast range queries.
     /// One BKD tree per indexed numeric field.
     Points = 0x07,
+    /// Numeric term index: `value -> doc ordinals` per repeated numeric
+    /// column, so a term lookup never decodes the column (see
+    /// [`term_index`](super::term_index)).
+    TermIndex = 0x08,
+    /// Identity rows: `(doc_id, seq_no)` in ordinal order, so a reader that
+    /// names a few ordinals inflates a few hundred kilobytes rather than the
+    /// whole `Stored` section, which holds every body the segment carries.
+    Identity = 0x09,
     /// Unknown — read by older versions; will be skipped.
     #[serde(other)]
     Unknown = 0xFF,
@@ -140,6 +148,8 @@ impl SectionType {
             0x05 => Self::Tombstones,
             0x06 => Self::Schema,
             0x07 => Self::Points,
+            0x08 => Self::TermIndex,
+            0x09 => Self::Identity,
             _ => Self::Unknown,
         }
     }

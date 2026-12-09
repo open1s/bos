@@ -3,19 +3,28 @@
 use std::path::{Path, PathBuf};
 
 use codel::classification::classify_path;
-use codel::syntax::LanguageProvider;
-use codel::{GrammarProvider, PythonProvider, RustProvider, TypeScriptProvider};
 use serde_json::{Value, json};
-use tree_sitter::Node;
+use tree_sitter::{Language, Node, QueryCursor, StreamingIterator, Tree};
+
+use crate::documents::Documents;
 
 /// Parse a file and return its S-expression and a bounded JSON tree.
+///
+/// The bytes and the tree come from the document cache, so a second `ast` or
+/// `ast_query` on a file that has not moved pays for neither the read nor the
+/// parse.
 ///
 /// # Errors
 ///
 /// Returns a message when the path has no provider, the file cannot be read, or
 /// the parser rejects the source.
-pub fn parse(root: &Path, relative: &Path, depth: usize) -> Result<Value, String> {
-    let (_, _, tree) = parse_file(root, relative)?;
+pub fn parse(
+    documents: &Documents,
+    root: &Path,
+    relative: &Path,
+    depth: usize,
+) -> Result<Value, String> {
+    let (_, tree) = parse_tree(documents, root, relative)?;
     // The same spelling ast_query uses: "Python", not "Some(Python)".
     let language_name = classify_path(relative)
         .language
@@ -28,23 +37,20 @@ pub fn parse(root: &Path, relative: &Path, depth: usize) -> Result<Value, String
     }))
 }
 
-fn provider_language(path: &Path) -> Option<tree_sitter::Language> {
-    let language = classify_path(path).language?;
-    let rust = RustProvider;
-    let typescript = TypeScriptProvider;
-    let python = PythonProvider;
-    let providers: [&dyn LanguageProvider; 3] = [&rust, &typescript, &python];
-    if let Some(language) = providers
-        .iter()
-        .find(|provider| provider.language() == language)
-        .and_then(|provider| provider.tree_sitter_language())
-    {
-        return Some(language);
+/// The grammar and parse tree of one file, read through the document cache.
+fn parse_tree(
+    documents: &Documents,
+    root: &Path,
+    relative: &Path,
+) -> Result<(Language, Tree), String> {
+    let document = documents.parsed(root, relative)?;
+    match (document.language, document.tree) {
+        (Some(language), Some(tree)) => Ok((language, tree)),
+        _ => Err(format!(
+            "no Tree-sitter provider for {}",
+            relative.display()
+        )),
     }
-    GrammarProvider::ALL
-        .iter()
-        .find(|provider| provider.language() == language)
-        .and_then(|provider| provider.tree_sitter_language())
 }
 
 /// Run a Tree-sitter query against one file.
@@ -54,26 +60,39 @@ fn provider_language(path: &Path) -> Option<tree_sitter::Language> {
 /// Returns a message when the path has no provider, the file cannot be read,
 /// the parser rejects the source, or the query is invalid.
 pub fn query(
+    documents: &Documents,
     root: &Path,
     relative: &Path,
     query_text: &str,
     captures: &[String],
     max: usize,
 ) -> Result<Value, String> {
-    use tree_sitter::{Query, QueryCursor, StreamingIterator};
-
-    let (language, source, tree) = parse_file(root, relative)?;
-    let language_id = classify_path(relative).language;
+    let document = documents.parsed(root, relative)?;
+    let (Some(language), Some(tree)) = (document.language.clone(), document.tree.clone()) else {
+        return Err(format!(
+            "no Tree-sitter provider for {}",
+            relative.display()
+        ));
+    };
+    let source = &document.source[..];
+    let language_id = document.language_id;
     let language_name =
         language_id.map_or_else(|| "unknown".to_owned(), |language| format!("{language:?}"));
-    let query = Query::new(&language, query_text).map_err(|error| {
-        format!(
-            "invalid Tree-sitter query for {language_name}: {error}; use preset=functions|classes|methods|calls|imports"
-        )
-    })?;
+    let language_id =
+        language_id.ok_or_else(|| format!("no language for {}", relative.display()))?;
+    // A compiled query is immutable and reusable, so the cache hands back the
+    // one this language and this text already produced instead of compiling it
+    // again for every call.
+    let query = documents
+        .compiled_query(&language, language_id, query_text)
+        .map_err(|error| {
+            format!(
+                "invalid Tree-sitter query for {language_name}: {error}; use preset=functions|classes|methods|calls|imports"
+            )
+        })?;
     let names = query.capture_names();
     let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&query, tree.root_node(), source.as_slice());
+    let mut matches = cursor.matches(&query, tree.root_node(), source);
     let mut output = Vec::new();
     while let Some(query_match) = matches.next() {
         let mut captured = Vec::new();
@@ -95,7 +114,7 @@ pub fn query(
                 "kind": node.kind(),
                 "startByte": start,
                 "endByte": end,
-                "startLine": line_number(&source, start),
+                "startLine": line_number(source, start),
                 "text": String::from_utf8_lossy(text),
             }));
         }
@@ -119,6 +138,7 @@ pub fn query(
 ///
 /// Returns a message when the language has no preset or the query fails.
 pub fn query_preset(
+    documents: &Documents,
     root: &Path,
     relative: &Path,
     preset: &str,
@@ -133,7 +153,7 @@ pub fn query_preset(
             "preset '{preset}' is not supported for {language:?}; use an explicit Tree-sitter query"
         )
     })?;
-    let mut value = query(root, relative, query_text, captures, max)?;
+    let mut value = query(documents, root, relative, query_text, captures, max)?;
     value["preset"] = json!(preset);
     Ok(value)
 }
@@ -175,23 +195,6 @@ fn preset_query(language: codel::classification::LanguageId, preset: &str) -> Op
         _ => return None,
     };
     Some(query)
-}
-
-fn parse_file(
-    root: &Path,
-    relative: &Path,
-) -> Result<(tree_sitter::Language, Vec<u8>, tree_sitter::Tree), String> {
-    let language = provider_language(relative)
-        .ok_or_else(|| format!("no Tree-sitter provider for {}", relative.display()))?;
-    let source = std::fs::read(root.join(relative)).map_err(|error| error.to_string())?;
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&language)
-        .map_err(|error| error.to_string())?;
-    let tree = parser
-        .parse(&source, None)
-        .ok_or_else(|| "parser returned no tree".to_owned())?;
-    Ok((language, source, tree))
 }
 
 fn line_number(source: &[u8], byte: usize) -> usize {

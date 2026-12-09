@@ -6,16 +6,15 @@ use std::path::{Path, PathBuf};
 use codel::{
     CIncludeResolver, CIncludeSymbolResolver, CSharpReceiverResolver, CSharpResolver,
     CSharpSymbolResolver, CodeGraph, CppSymbolResolver, FileManifest, GoReceiverResolver,
-    GoResolver, GoSymbolResolver, GrammarProvider, GraphStore, ImportEdge,
-    JavaReceiverResolver, JavaResolver, JavaScriptResolver, JavaScriptSymbolResolver,
-    JavaSymbolResolver, KotlinReceiverResolver, KotlinResolver, KotlinSymbolResolver,
-    LanguageProvider, LanguageResolver, NodeId, PhpResolver, PhpSymbolResolver, PythonProvider,
-    RelationFact, RubyResolver, RubySymbolResolver, RustProvider, ScalaReceiverResolver,
+    GoResolver, GoSymbolResolver, GrammarProvider, GraphStore, ImportEdge, JavaReceiverResolver,
+    JavaResolver, JavaScriptResolver, JavaScriptSymbolResolver, JavaSymbolResolver,
+    KotlinReceiverResolver, KotlinResolver, KotlinSymbolResolver, LanguageProvider,
+    LanguageResolver, NodeId, PhpResolver, PhpSymbolResolver, PythonProvider, RelationFact,
+    ResolverContext, RubyResolver, RubySymbolResolver, RustProvider, ScalaReceiverResolver,
     ScalaResolver, ScalaSymbolResolver, ScanBudget, ScanLimits, ScopedSymbolEdge,
     SourceIndexReport, SourceIndexStatus, SymbolCandidateReport, SymbolResolver, SyntaxFactKind,
     TypeScriptProvider, TypeScriptReceiverResolver, WorkspaceDescriptor, WorkspaceEntryKind,
-    WorkspaceFs, WorkspaceId, build_symbol_candidates,
-    metadata_manifest_digest, scan_workspace,
+    WorkspaceFs, WorkspaceId, build_symbol_candidates, metadata_manifest_digest, scan_workspace,
 };
 use serde_json::Value;
 
@@ -515,54 +514,37 @@ fn resolve_edges(
     let scala_receivers = ScalaReceiverResolver;
     let go_receivers = GoReceiverResolver;
     let phase = Phase::start("symbol-resolvers");
+    let context = ResolverContext::new(&report.files, candidates, &imports);
     let mut symbol_edges = Vec::new();
-    symbol_edges.extend(timed_resolve("java", || {
-        java_symbols.resolve(&report.files, candidates, &imports)
-    }));
+    symbol_edges.extend(timed_resolve("java", || java_symbols.resolve(&context)));
     symbol_edges.extend(timed_resolve("javascript", || {
-        javascript_symbols.resolve(&report.files, candidates, &imports)
+        javascript_symbols.resolve(&context)
     }));
-    symbol_edges.extend(timed_resolve("kotlin", || {
-        kotlin_symbols.resolve(&report.files, candidates, &imports)
-    }));
-    symbol_edges.extend(timed_resolve("scala", || {
-        scala_symbols.resolve(&report.files, candidates, &imports)
-    }));
-    symbol_edges.extend(timed_resolve("php", || {
-        php_symbols.resolve(&report.files, candidates, &imports)
-    }));
-    symbol_edges.extend(timed_resolve("go", || {
-        go_symbols.resolve(&report.files, candidates, &imports)
-    }));
-    symbol_edges.extend(timed_resolve("csharp", || {
-        csharp_symbols.resolve(&report.files, candidates, &imports)
-    }));
-    symbol_edges.extend(timed_resolve("ruby", || {
-        ruby_symbols.resolve(&report.files, candidates, &imports)
-    }));
-    symbol_edges.extend(timed_resolve("c", || {
-        c_symbols.resolve(&report.files, candidates, &imports)
-    }));
-    symbol_edges.extend(timed_resolve("cpp", || {
-        cpp_symbols.resolve(&report.files, candidates, &imports)
-    }));
+    symbol_edges.extend(timed_resolve("kotlin", || kotlin_symbols.resolve(&context)));
+    symbol_edges.extend(timed_resolve("scala", || scala_symbols.resolve(&context)));
+    symbol_edges.extend(timed_resolve("php", || php_symbols.resolve(&context)));
+    symbol_edges.extend(timed_resolve("go", || go_symbols.resolve(&context)));
+    symbol_edges.extend(timed_resolve("csharp", || csharp_symbols.resolve(&context)));
+    symbol_edges.extend(timed_resolve("ruby", || ruby_symbols.resolve(&context)));
+    symbol_edges.extend(timed_resolve("c", || c_symbols.resolve(&context)));
+    symbol_edges.extend(timed_resolve("cpp", || cpp_symbols.resolve(&context)));
     symbol_edges.extend(timed_resolve("java-receiver", || {
-        java_receivers.resolve(&report.files, candidates, &imports)
+        java_receivers.resolve(&context)
     }));
     symbol_edges.extend(timed_resolve("typescript-receiver", || {
-        typescript_receivers.resolve(&report.files, candidates, &imports)
+        typescript_receivers.resolve(&context)
     }));
     symbol_edges.extend(timed_resolve("csharp-receiver", || {
-        csharp_receivers.resolve(&report.files, candidates, &imports)
+        csharp_receivers.resolve(&context)
     }));
     symbol_edges.extend(timed_resolve("kotlin-receiver", || {
-        kotlin_receivers.resolve(&report.files, candidates, &imports)
+        kotlin_receivers.resolve(&context)
     }));
     symbol_edges.extend(timed_resolve("scala-receiver", || {
-        scala_receivers.resolve(&report.files, candidates, &imports)
+        scala_receivers.resolve(&context)
     }));
     symbol_edges.extend(timed_resolve("go-receiver", || {
-        go_receivers.resolve(&report.files, candidates, &imports)
+        go_receivers.resolve(&context)
     }));
     drop(phase);
     (imports, symbol_edges)

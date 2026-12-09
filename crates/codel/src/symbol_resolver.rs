@@ -5,7 +5,6 @@
 //! calls to those imported symbols. It is still candidate-only: an ambiguous or
 //! unresolved name produces no edge.
 
-use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -30,18 +29,73 @@ pub struct ScopedSymbolEdge {
     pub range: SourceRange,
 }
 
+/// Everything one resolution pass resolves against, indexed once and shared.
+///
+/// A pass runs every [`SymbolResolver`] over the same files, symbol catalog and
+/// import edges, so grouping the catalog by declaring file and by spelling, and
+/// bucketing the edges by their source file, is done in [`new`](Self::new) once
+/// for the whole pass. Each resolver then reads the same immutable indexes: a
+/// resolver whose language no parsed file speaks costs no grouping work, and a
+/// per-file loop looks its imports up instead of filtering the whole edge
+/// catalog for every file. Every bucket keeps the catalog order, so the edges a
+/// resolver produces are unchanged.
+pub struct ResolverContext<'a> {
+    files: &'a [SourceFileResult],
+    imports_by_source: BTreeMap<&'a Path, Vec<&'a ImportEdge>>,
+    symbols: SymbolsByPath<'a>,
+}
+
+impl<'a> ResolverContext<'a> {
+    /// Index one pass' files, symbol catalog and import edges.
+    pub fn new(
+        files: &'a [SourceFileResult],
+        symbols: &'a SymbolCandidateReport,
+        imports: &'a [ImportEdge],
+    ) -> Self {
+        let mut imports_by_source: BTreeMap<&'a Path, Vec<&'a ImportEdge>> = BTreeMap::new();
+        for import in imports {
+            imports_by_source
+                .entry(import.from.as_path())
+                .or_default()
+                .push(import);
+        }
+        Self {
+            files,
+            imports_by_source,
+            symbols: SymbolsByPath::new(symbols),
+        }
+    }
+
+    /// Files this pass resolved.
+    pub fn files(&self) -> &'a [SourceFileResult] {
+        self.files
+    }
+
+    /// The symbol catalog, grouped by declaring file and by spelling.
+    pub fn symbols(&self) -> &SymbolsByPath<'a> {
+        &self.symbols
+    }
+
+    /// Imports declared by `path`, in the order the catalog lists them.
+    pub fn imports_by_source(&self, path: &Path) -> impl Iterator<Item = &&'a ImportEdge> + '_ {
+        self.imports_by_source
+            .get(path)
+            .into_iter()
+            .flat_map(|edges| edges.iter())
+    }
+}
+
 /// One language's symbol-scope resolver.
 pub trait SymbolResolver: Send + Sync {
     /// Language this resolver understands.
     fn language(&self) -> LanguageId;
 
     /// Resolve imported aliases and bind references to imported symbols.
-    fn resolve(
-        &self,
-        files: &[SourceFileResult],
-        symbols: &SymbolCandidateReport,
-        imports: &[ImportEdge],
-    ) -> Vec<ScopedSymbolEdge>;
+    ///
+    /// The pass' files, symbol catalog and import edges arrive grouped once in
+    /// [`ResolverContext`], so a resolver reads shared indexes instead of
+    /// building its own copy of them.
+    fn resolve(&self, context: &ResolverContext<'_>) -> Vec<ScopedSymbolEdge>;
 }
 
 /// Java import-scope resolver.
@@ -53,13 +107,8 @@ impl SymbolResolver for JavaSymbolResolver {
         LanguageId::Java
     }
 
-    fn resolve(
-        &self,
-        files: &[SourceFileResult],
-        symbols: &SymbolCandidateReport,
-        imports: &[ImportEdge],
-    ) -> Vec<ScopedSymbolEdge> {
-        resolve_qualified(files, symbols, imports, LanguageId::Java)
+    fn resolve(&self, context: &ResolverContext<'_>) -> Vec<ScopedSymbolEdge> {
+        resolve_qualified(context, LanguageId::Java)
     }
 }
 
@@ -72,13 +121,8 @@ impl SymbolResolver for KotlinSymbolResolver {
         LanguageId::Kotlin
     }
 
-    fn resolve(
-        &self,
-        files: &[SourceFileResult],
-        symbols: &SymbolCandidateReport,
-        imports: &[ImportEdge],
-    ) -> Vec<ScopedSymbolEdge> {
-        resolve_qualified(files, symbols, imports, LanguageId::Kotlin)
+    fn resolve(&self, context: &ResolverContext<'_>) -> Vec<ScopedSymbolEdge> {
+        resolve_qualified(context, LanguageId::Kotlin)
     }
 }
 
@@ -91,13 +135,8 @@ impl SymbolResolver for ScalaSymbolResolver {
         LanguageId::Scala
     }
 
-    fn resolve(
-        &self,
-        files: &[SourceFileResult],
-        symbols: &SymbolCandidateReport,
-        imports: &[ImportEdge],
-    ) -> Vec<ScopedSymbolEdge> {
-        resolve_qualified(files, symbols, imports, LanguageId::Scala)
+    fn resolve(&self, context: &ResolverContext<'_>) -> Vec<ScopedSymbolEdge> {
+        resolve_qualified(context, LanguageId::Scala)
     }
 }
 
@@ -110,13 +149,8 @@ impl SymbolResolver for PhpSymbolResolver {
         LanguageId::Php
     }
 
-    fn resolve(
-        &self,
-        files: &[SourceFileResult],
-        symbols: &SymbolCandidateReport,
-        imports: &[ImportEdge],
-    ) -> Vec<ScopedSymbolEdge> {
-        resolve_qualified(files, symbols, imports, LanguageId::Php)
+    fn resolve(&self, context: &ResolverContext<'_>) -> Vec<ScopedSymbolEdge> {
+        resolve_qualified(context, LanguageId::Php)
     }
 }
 
@@ -129,20 +163,16 @@ impl SymbolResolver for JavaScriptSymbolResolver {
         LanguageId::JavaScript
     }
 
-    fn resolve(
-        &self,
-        files: &[SourceFileResult],
-        symbols: &SymbolCandidateReport,
-        imports: &[ImportEdge],
-    ) -> Vec<ScopedSymbolEdge> {
+    fn resolve(&self, context: &ResolverContext<'_>) -> Vec<ScopedSymbolEdge> {
         let mut edges = Vec::new();
-        let index = SymbolsByPath::new(symbols);
+        let files = context.files();
+        let index = context.symbols();
         for file in files {
             if file.language != Some(LanguageId::JavaScript) {
                 continue;
             }
             let mut aliases = Vec::new();
-            for import in imports.iter().filter(|import| import.from == file.path) {
+            for import in context.imports_by_source(&file.path) {
                 for (target, local) in named_imports(&import.spelling) {
                     if let Some(symbol) = index
                         .of(&import.to)
@@ -193,13 +223,8 @@ impl SymbolResolver for GoSymbolResolver {
         LanguageId::Go
     }
 
-    fn resolve(
-        &self,
-        files: &[SourceFileResult],
-        symbols: &SymbolCandidateReport,
-        imports: &[ImportEdge],
-    ) -> Vec<ScopedSymbolEdge> {
-        resolve_file_imports(files, symbols, imports, LanguageId::Go)
+    fn resolve(&self, context: &ResolverContext<'_>) -> Vec<ScopedSymbolEdge> {
+        resolve_file_imports(context, LanguageId::Go)
     }
 }
 
@@ -212,13 +237,8 @@ impl SymbolResolver for CSharpSymbolResolver {
         LanguageId::CSharp
     }
 
-    fn resolve(
-        &self,
-        files: &[SourceFileResult],
-        symbols: &SymbolCandidateReport,
-        imports: &[ImportEdge],
-    ) -> Vec<ScopedSymbolEdge> {
-        resolve_file_imports(files, symbols, imports, LanguageId::CSharp)
+    fn resolve(&self, context: &ResolverContext<'_>) -> Vec<ScopedSymbolEdge> {
+        resolve_file_imports(context, LanguageId::CSharp)
     }
 }
 
@@ -231,13 +251,8 @@ impl SymbolResolver for RubySymbolResolver {
         LanguageId::Ruby
     }
 
-    fn resolve(
-        &self,
-        files: &[SourceFileResult],
-        symbols: &SymbolCandidateReport,
-        imports: &[ImportEdge],
-    ) -> Vec<ScopedSymbolEdge> {
-        resolve_file_imports(files, symbols, imports, LanguageId::Ruby)
+    fn resolve(&self, context: &ResolverContext<'_>) -> Vec<ScopedSymbolEdge> {
+        resolve_file_imports(context, LanguageId::Ruby)
     }
 }
 
@@ -250,14 +265,10 @@ impl SymbolResolver for JavaReceiverResolver {
         LanguageId::Java
     }
 
-    fn resolve(
-        &self,
-        files: &[SourceFileResult],
-        symbols: &SymbolCandidateReport,
-        _imports: &[ImportEdge],
-    ) -> Vec<ScopedSymbolEdge> {
+    fn resolve(&self, context: &ResolverContext<'_>) -> Vec<ScopedSymbolEdge> {
         let mut edges = Vec::new();
-        let index = SymbolsByPath::new(symbols);
+        let files = context.files();
+        let index = context.symbols();
         for file in files {
             if file.language != Some(LanguageId::Java) {
                 continue;
@@ -816,22 +827,17 @@ impl SymbolResolver for TypeScriptReceiverResolver {
         LanguageId::TypeScript
     }
 
-    fn resolve(
-        &self,
-        files: &[SourceFileResult],
-        symbols: &SymbolCandidateReport,
-        _imports: &[ImportEdge],
-    ) -> Vec<ScopedSymbolEdge> {
-        resolve_typed_receivers(files, symbols, LanguageId::TypeScript)
+    fn resolve(&self, context: &ResolverContext<'_>) -> Vec<ScopedSymbolEdge> {
+        resolve_typed_receivers(context, LanguageId::TypeScript)
     }
 }
 
 fn resolve_typed_receivers(
-    files: &[SourceFileResult],
-    symbols: &SymbolCandidateReport,
+    context: &ResolverContext<'_>,
     language: LanguageId,
 ) -> Vec<ScopedSymbolEdge> {
-    let index = SymbolsByPath::new(symbols);
+    let files = context.files();
+    let index = context.symbols();
     let mut edges = Vec::new();
     for file in files {
         if file.language != Some(language) {
@@ -1054,13 +1060,8 @@ impl SymbolResolver for CSharpReceiverResolver {
         LanguageId::CSharp
     }
 
-    fn resolve(
-        &self,
-        files: &[SourceFileResult],
-        symbols: &SymbolCandidateReport,
-        _imports: &[ImportEdge],
-    ) -> Vec<ScopedSymbolEdge> {
-        resolve_typed_receivers(files, symbols, LanguageId::CSharp)
+    fn resolve(&self, context: &ResolverContext<'_>) -> Vec<ScopedSymbolEdge> {
+        resolve_typed_receivers(context, LanguageId::CSharp)
     }
 }
 
@@ -1073,13 +1074,8 @@ impl SymbolResolver for KotlinReceiverResolver {
         LanguageId::Kotlin
     }
 
-    fn resolve(
-        &self,
-        files: &[SourceFileResult],
-        symbols: &SymbolCandidateReport,
-        _imports: &[ImportEdge],
-    ) -> Vec<ScopedSymbolEdge> {
-        resolve_typed_receivers(files, symbols, LanguageId::Kotlin)
+    fn resolve(&self, context: &ResolverContext<'_>) -> Vec<ScopedSymbolEdge> {
+        resolve_typed_receivers(context, LanguageId::Kotlin)
     }
 }
 
@@ -1092,13 +1088,8 @@ impl SymbolResolver for ScalaReceiverResolver {
         LanguageId::Scala
     }
 
-    fn resolve(
-        &self,
-        files: &[SourceFileResult],
-        symbols: &SymbolCandidateReport,
-        _imports: &[ImportEdge],
-    ) -> Vec<ScopedSymbolEdge> {
-        resolve_typed_receivers(files, symbols, LanguageId::Scala)
+    fn resolve(&self, context: &ResolverContext<'_>) -> Vec<ScopedSymbolEdge> {
+        resolve_typed_receivers(context, LanguageId::Scala)
     }
 }
 
@@ -1111,14 +1102,10 @@ impl SymbolResolver for GoReceiverResolver {
         LanguageId::Go
     }
 
-    fn resolve(
-        &self,
-        files: &[SourceFileResult],
-        symbols: &SymbolCandidateReport,
-        _imports: &[ImportEdge],
-    ) -> Vec<ScopedSymbolEdge> {
+    fn resolve(&self, context: &ResolverContext<'_>) -> Vec<ScopedSymbolEdge> {
         let mut edges = Vec::new();
-        let index = SymbolsByPath::new(symbols);
+        let files = context.files();
+        let index = context.symbols();
         for file in files {
             if file.language != Some(LanguageId::Go) {
                 continue;
@@ -1260,18 +1247,8 @@ impl SymbolResolver for CIncludeSymbolResolver {
         LanguageId::C
     }
 
-    fn resolve(
-        &self,
-        files: &[SourceFileResult],
-        symbols: &SymbolCandidateReport,
-        imports: &[ImportEdge],
-    ) -> Vec<ScopedSymbolEdge> {
-        resolve_file_imports_for(
-            files,
-            symbols,
-            imports,
-            &[LanguageId::C, LanguageId::CHeader],
-        )
+    fn resolve(&self, context: &ResolverContext<'_>) -> Vec<ScopedSymbolEdge> {
+        resolve_file_imports_for(context, &[LanguageId::C, LanguageId::CHeader])
     }
 }
 
@@ -1284,37 +1261,24 @@ impl SymbolResolver for CppSymbolResolver {
         LanguageId::Cpp
     }
 
-    fn resolve(
-        &self,
-        files: &[SourceFileResult],
-        symbols: &SymbolCandidateReport,
-        imports: &[ImportEdge],
-    ) -> Vec<ScopedSymbolEdge> {
-        resolve_file_imports_for(
-            files,
-            symbols,
-            imports,
-            &[LanguageId::Cpp, LanguageId::CHeader],
-        )
+    fn resolve(&self, context: &ResolverContext<'_>) -> Vec<ScopedSymbolEdge> {
+        resolve_file_imports_for(context, &[LanguageId::Cpp, LanguageId::CHeader])
     }
 }
 
 fn resolve_file_imports(
-    files: &[SourceFileResult],
-    symbols: &SymbolCandidateReport,
-    imports: &[ImportEdge],
+    context: &ResolverContext<'_>,
     language: LanguageId,
 ) -> Vec<ScopedSymbolEdge> {
-    resolve_file_imports_for(files, symbols, imports, &[language])
+    resolve_file_imports_for(context, &[language])
 }
 
 fn resolve_file_imports_for(
-    files: &[SourceFileResult],
-    symbols: &SymbolCandidateReport,
-    imports: &[ImportEdge],
+    context: &ResolverContext<'_>,
     languages: &[LanguageId],
 ) -> Vec<ScopedSymbolEdge> {
-    let index = SymbolsByPath::new(symbols);
+    let files = context.files();
+    let index = context.symbols();
     let mut edges = Vec::new();
     for file in files {
         if !file
@@ -1324,7 +1288,7 @@ fn resolve_file_imports_for(
             continue;
         }
         let mut aliases: BTreeMap<&str, Vec<&SymbolRecord>> = BTreeMap::new();
-        for import in imports.iter().filter(|import| import.from == file.path) {
+        for import in context.imports_by_source(&file.path) {
             for symbol in index
                 .of(&import.to)
                 .filter(|symbol| symbol.id.path == import.to)
@@ -1369,20 +1333,16 @@ fn resolve_file_imports_for(
     edges
 }
 
-fn resolve_qualified(
-    files: &[SourceFileResult],
-    symbols: &SymbolCandidateReport,
-    imports: &[ImportEdge],
-    language: LanguageId,
-) -> Vec<ScopedSymbolEdge> {
-    let index = SymbolsByPath::new(symbols);
+fn resolve_qualified(context: &ResolverContext<'_>, language: LanguageId) -> Vec<ScopedSymbolEdge> {
+    let files = context.files();
+    let index = context.symbols();
     let mut edges = Vec::new();
     for file in files {
         if file.language != Some(language) {
             continue;
         }
         let mut aliases = Vec::new();
-        for import in imports.iter().filter(|import| import.from == file.path) {
+        for import in context.imports_by_source(&file.path) {
             let Some(name) = qualified_import_name(&import.spelling) else {
                 continue;
             };
@@ -1464,77 +1424,55 @@ fn named_imports(text: &str) -> Vec<(String, String)> {
 ///
 /// Resolution asks the same two questions for every syntax fact - "which
 /// declarations does this file own" and "which declarations carry this name" -
-/// so the catalog is grouped once per resolver pass instead of rescanned per
-/// fact. Both groups keep the catalog order, which keeps the result
-/// deterministic.
-///
-/// The grouping is built on the first question, not in [`new`](Self::new): a
-/// pass runs every resolver, and a resolver whose language no parsed file
-/// speaks answers nothing without ever asking - grouping the whole catalog for
-/// it cost a pass-wide scan per resolver and made a one-file patch pay sixteen
-/// times for one workspace.
-struct SymbolsByPath<'a> {
-    symbols: &'a SymbolCandidateReport,
-    grouped: OnceCell<GroupedSymbols<'a>>,
-}
-
-/// The catalog, grouped by declaring file and by spelling.
-struct GroupedSymbols<'a> {
+/// so the catalog is grouped once per pass, in [`ResolverContext::new`], instead
+/// of being rescanned per fact or regrouped per resolver. Both groups keep the
+/// catalog order, which keeps the result deterministic.
+pub struct SymbolsByPath<'a> {
     by_path: BTreeMap<&'a Path, Vec<&'a SymbolRecord>>,
     by_name: BTreeMap<&'a str, Vec<&'a SymbolRecord>>,
 }
 
 impl<'a> SymbolsByPath<'a> {
+    /// Group `symbols` by declaring file and by spelling.
     fn new(symbols: &'a SymbolCandidateReport) -> Self {
-        Self {
-            symbols,
-            grouped: OnceCell::new(),
+        let mut by_path: BTreeMap<&'a Path, Vec<&'a SymbolRecord>> = BTreeMap::new();
+        let mut by_name: BTreeMap<&'a str, Vec<&'a SymbolRecord>> = BTreeMap::new();
+        for symbol in &symbols.symbols {
+            by_path
+                .entry(symbol.id.path.as_path())
+                .or_default()
+                .push(symbol);
+            by_name
+                .entry(symbol.name.as_str())
+                .or_default()
+                .push(symbol);
         }
-    }
-
-    fn grouped(&self) -> &GroupedSymbols<'a> {
-        self.grouped.get_or_init(|| {
-            let mut by_path: BTreeMap<&'a Path, Vec<&'a SymbolRecord>> = BTreeMap::new();
-            let mut by_name: BTreeMap<&'a str, Vec<&'a SymbolRecord>> = BTreeMap::new();
-            for symbol in &self.symbols.symbols {
-                by_path
-                    .entry(symbol.id.path.as_path())
-                    .or_default()
-                    .push(symbol);
-                by_name
-                    .entry(symbol.name.as_str())
-                    .or_default()
-                    .push(symbol);
-            }
-            GroupedSymbols { by_path, by_name }
-        })
+        Self { by_path, by_name }
     }
 
     /// Declarations owned by `path`.
-    fn of(&self, path: &Path) -> impl Iterator<Item = &'a SymbolRecord> + '_ {
-        self.grouped()
-            .by_path
+    pub fn of(&self, path: &Path) -> impl Iterator<Item = &'a SymbolRecord> + '_ {
+        self.by_path
             .get(path)
             .into_iter()
             .flat_map(|entries| entries.iter().copied())
     }
 
     /// Declarations spelled `name`.
-    fn named(&self, name: &str) -> impl Iterator<Item = &'a SymbolRecord> + '_ {
-        self.grouped()
-            .by_name
+    pub fn named(&self, name: &str) -> impl Iterator<Item = &'a SymbolRecord> + '_ {
+        self.by_name
             .get(name)
             .into_iter()
             .flat_map(|entries| entries.iter().copied())
     }
 
     /// The smallest declaration in `path` that contains `range`.
-    fn enclosing(&self, path: &Path, range: SourceRange) -> Option<&'a SymbolRecord> {
+    pub fn enclosing(&self, path: &Path, range: SourceRange) -> Option<&'a SymbolRecord> {
         self.enclosing_where(path, range, |_| true)
     }
 
     /// The smallest type declaration in `path` that contains `range`.
-    fn enclosing_type(&self, path: &Path, range: SourceRange) -> Option<&'a SymbolRecord> {
+    pub fn enclosing_type(&self, path: &Path, range: SourceRange) -> Option<&'a SymbolRecord> {
         self.enclosing_where(path, range, |symbol| {
             matches!(
                 symbol.id.kind,
@@ -1671,7 +1609,7 @@ mod tests {
             },
         }];
 
-        let edges = JavaSymbolResolver.resolve(&files, &symbols, &imports);
+        let edges = JavaSymbolResolver.resolve(&ResolverContext::new(&files, &symbols, &imports));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].from, main.id);
         assert_eq!(edges[0].to, foo.id);
@@ -1721,7 +1659,7 @@ mod tests {
             },
         }];
 
-        let edges = GoSymbolResolver.resolve(&files, &symbols, &imports);
+        let edges = GoSymbolResolver.resolve(&ResolverContext::new(&files, &symbols, &imports));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].to, helper.id);
         assert_eq!(edges[0].from, main.id);
@@ -1757,7 +1695,7 @@ mod tests {
             },
         }];
 
-        let edges = CSharpSymbolResolver.resolve(&files, &symbols, &imports);
+        let edges = CSharpSymbolResolver.resolve(&ResolverContext::new(&files, &symbols, &imports));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].to, widget.id);
     }
@@ -1792,7 +1730,7 @@ mod tests {
             },
         }];
 
-        let edges = RubySymbolResolver.resolve(&files, &symbols, &imports);
+        let edges = RubySymbolResolver.resolve(&ResolverContext::new(&files, &symbols, &imports));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].to, helper.id);
     }
@@ -1826,7 +1764,8 @@ mod tests {
             },
         }];
 
-        let edges = CIncludeSymbolResolver.resolve(&files, &symbols, &imports);
+        let edges =
+            CIncludeSymbolResolver.resolve(&ResolverContext::new(&files, &symbols, &imports));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].to, widget.id);
     }
@@ -1878,7 +1817,7 @@ mod tests {
                 },
             });
 
-        let edges = JavaReceiverResolver.resolve(&[source], &symbols, &[]);
+        let edges = JavaReceiverResolver.resolve(&ResolverContext::new(&[source], &symbols, &[]));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].from, run.id);
         assert_eq!(edges[0].to, helper.id);
@@ -1932,7 +1871,7 @@ mod tests {
                 },
             });
 
-        let edges = JavaReceiverResolver.resolve(&[source], &symbols, &[]);
+        let edges = JavaReceiverResolver.resolve(&ResolverContext::new(&[source], &symbols, &[]));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].from, holder.id);
         assert_eq!(edges[0].to, helper.id);
@@ -1986,7 +1925,7 @@ mod tests {
                 },
             });
 
-        let edges = JavaReceiverResolver.resolve(&[source], &symbols, &[]);
+        let edges = JavaReceiverResolver.resolve(&ResolverContext::new(&[source], &symbols, &[]));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].to, helper.id);
     }
@@ -2051,7 +1990,7 @@ mod tests {
             });
         }
 
-        let edges = JavaReceiverResolver.resolve(&[source], &symbols, &[]);
+        let edges = JavaReceiverResolver.resolve(&ResolverContext::new(&[source], &symbols, &[]));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].to, one.id);
         assert_eq!(edges[0].from, run.id);
@@ -2113,7 +2052,7 @@ mod tests {
                 },
             });
 
-        let edges = JavaReceiverResolver.resolve(&[source], &symbols, &[]);
+        let edges = JavaReceiverResolver.resolve(&ResolverContext::new(&[source], &symbols, &[]));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].from, run.id);
         assert_eq!(edges[0].to, field.id);
@@ -2190,7 +2129,7 @@ mod tests {
             });
         }
 
-        let edges = JavaReceiverResolver.resolve(&[source], &symbols, &[]);
+        let edges = JavaReceiverResolver.resolve(&ResolverContext::new(&[source], &symbols, &[]));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].to, string_helper.id);
         assert_eq!(edges[0].from, run.id);
@@ -2252,7 +2191,7 @@ mod tests {
                 },
             });
 
-        let edges = JavaReceiverResolver.resolve(&[source], &symbols, &[]);
+        let edges = JavaReceiverResolver.resolve(&ResolverContext::new(&[source], &symbols, &[]));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].kind, ReferenceKind::FieldWrite);
         assert!(edges[0].spelling.contains("+="));
@@ -2315,7 +2254,7 @@ mod tests {
                 },
             });
 
-        let edges = JavaReceiverResolver.resolve(&[source], &symbols, &[]);
+        let edges = JavaReceiverResolver.resolve(&ResolverContext::new(&[source], &symbols, &[]));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].to, field.id);
         assert_eq!(edges[0].from, owner.id);
@@ -2377,7 +2316,7 @@ mod tests {
                 },
             });
 
-        let edges = JavaReceiverResolver.resolve(&[source], &symbols, &[]);
+        let edges = JavaReceiverResolver.resolve(&ResolverContext::new(&[source], &symbols, &[]));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].to, field.id);
     }
@@ -2429,7 +2368,8 @@ mod tests {
                 },
             });
 
-        let edges = TypeScriptReceiverResolver.resolve(&[source], &symbols, &[]);
+        let edges =
+            TypeScriptReceiverResolver.resolve(&ResolverContext::new(&[source], &symbols, &[]));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].from, run.id);
         assert_eq!(edges[0].to, helper.id);
@@ -2482,7 +2422,7 @@ mod tests {
                 },
             });
 
-        let edges = KotlinReceiverResolver.resolve(&[source], &symbols, &[]);
+        let edges = KotlinReceiverResolver.resolve(&ResolverContext::new(&[source], &symbols, &[]));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].from, run.id);
         assert_eq!(edges[0].to, helper.id);
@@ -2535,7 +2475,7 @@ mod tests {
                 },
             });
 
-        let edges = ScalaReceiverResolver.resolve(&[source], &symbols, &[]);
+        let edges = ScalaReceiverResolver.resolve(&ResolverContext::new(&[source], &symbols, &[]));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].from, run.id);
         assert_eq!(edges[0].to, helper.id);
@@ -2602,7 +2542,7 @@ mod tests {
             });
         }
 
-        let edges = GoReceiverResolver.resolve(&[source], &symbols, &[]);
+        let edges = GoReceiverResolver.resolve(&ResolverContext::new(&[source], &symbols, &[]));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].from, run.id);
         assert_eq!(edges[0].to, helper.id);
@@ -2665,7 +2605,7 @@ mod tests {
                 },
             });
 
-        let edges = JavaReceiverResolver.resolve(&[source], &symbols, &[]);
+        let edges = JavaReceiverResolver.resolve(&ResolverContext::new(&[source], &symbols, &[]));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].to, field.id);
         assert_eq!(edges[0].from, run.id);
@@ -2769,7 +2709,7 @@ mod tests {
             });
         }
 
-        let edges = JavaReceiverResolver.resolve(&[source], &symbols, &[]);
+        let edges = JavaReceiverResolver.resolve(&ResolverContext::new(&[source], &symbols, &[]));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].to, next.id);
         assert_eq!(edges[0].from, run.id);
@@ -2844,7 +2784,7 @@ mod tests {
             });
         }
 
-        let edges = JavaReceiverResolver.resolve(&[source], &symbols, &[]);
+        let edges = JavaReceiverResolver.resolve(&ResolverContext::new(&[source], &symbols, &[]));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].to, next.id);
         assert_eq!(edges[0].from, run.id);
@@ -2930,7 +2870,7 @@ mod tests {
             });
         }
 
-        let edges = JavaReceiverResolver.resolve(&[source], &symbols, &[]);
+        let edges = JavaReceiverResolver.resolve(&ResolverContext::new(&[source], &symbols, &[]));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].to, next.id);
     }
@@ -3005,7 +2945,7 @@ mod tests {
             });
         }
 
-        let edges = JavaReceiverResolver.resolve(&[source], &symbols, &[]);
+        let edges = JavaReceiverResolver.resolve(&ResolverContext::new(&[source], &symbols, &[]));
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].to, next.id);
     }

@@ -41,7 +41,10 @@
 //! fingerprint for each of the others. A save appends only the documents whose
 //! bytes changed, tombstones the ids that disappeared, and publishes the
 //! manifest last, so a build costs the size of the edit instead of the size of
-//! the graph.
+//! the graph. The merge pass a save asks for runs after it returns, on a thread
+//! holding the store lock: the generation is complete without the merge, and in
+//! the foreground the pass rewrote segments no reader of that generation had
+//! asked for yet.
 //!
 //! ## What this port does not drive
 //!
@@ -66,6 +69,7 @@ pub mod packed_f32;
 pub mod segment;
 pub mod shard;
 pub mod stored_codec;
+pub mod term_index;
 pub mod thread_spawn;
 pub mod version_map;
 pub mod wal;

@@ -55,7 +55,7 @@
 //! selective decoder cannot split, falls back to the whole-frame decode, so both
 //! on-disk shapes answer the same.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -68,6 +68,7 @@ use crate::storage::segment::{
     SectionType, SegmentId, SegmentMeta, SegmentReader, SegmentWriter, StoredSkipIndex,
     decode_tombstones_v2, encode_tombstones_v2,
 };
+use crate::storage::term_index::TermIndex;
 use crate::storage::{Result, SeqNo, StorageError, stored_codec};
 
 /// Current manifest format version.
@@ -119,6 +120,38 @@ pub struct StoredTypedDoc<T> {
     pub body: T,
     /// Sequence number assigned when this copy was written.
     pub seq_no: SeqNo,
+}
+
+/// One live row of a typed read: a body decoded while its column was parsed, or
+/// a whole document a segment could only hand over as values.
+///
+/// A generation's segments are written by different builds and hold different
+/// shapes - the one-document manifest segment the writer appends behind the
+/// graph is constant-coded per column, which is not a row-by-row read - so the
+/// reader mixes the two instead of paying the value path for every segment
+/// because one of them declined.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LiveTypedRow<T> {
+    /// The body column was parsed straight into `T`.
+    Typed(StoredTypedDoc<T>),
+    /// The segment could not serve the typed read; its row is still a value.
+    Values(StoredDoc),
+}
+
+impl<T> LiveRow for LiveTypedRow<T> {
+    fn id(&self) -> &str {
+        match self {
+            Self::Typed(doc) => &doc.id,
+            Self::Values(doc) => &doc.id,
+        }
+    }
+
+    fn seq_no(&self) -> SeqNo {
+        match self {
+            Self::Typed(doc) => doc.seq_no,
+            Self::Values(doc) => doc.seq_no,
+        }
+    }
 }
 
 /// What resolving the live set needs from one decoded row.
@@ -214,11 +247,114 @@ fn stored_columns(docs: &[StoredDoc]) -> BTreeMap<String, Column> {
     doc_values::build_columns(&rows)
 }
 
+/// Magic of the `Identity` section payload.
+const IDENTITY_MAGIC: &[u8; 4] = b"CID1";
+
+/// The `(doc_id, seq_no)` of every row of `docs`, in ordinal order.
+///
+/// The payload is [`IDENTITY_MAGIC`], the uncompressed body length as a `u32`,
+/// and the body behind one zstd frame: a varint row count, then per row a
+/// varint id length, the id, and the row's sequence number as a varint. The
+/// sequence number is stored next to the id because a reader that resolved a row
+/// by identity needs both, and inflating the `Stored` section to learn the
+/// second one is what this section exists to avoid.
+fn encode_identity(docs: &[StoredDoc]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(docs.len() * 24);
+    write_varint(&mut body, docs.len() as u64);
+    for doc in docs {
+        write_varint(&mut body, doc.id.len() as u64);
+        body.extend_from_slice(doc.id.as_bytes());
+        write_varint(&mut body, doc.seq_no);
+    }
+    let compressed = zstd::encode_all(&body[..], 1).unwrap_or_else(|_| body.clone());
+    let mut payload = Vec::with_capacity(compressed.len() + 8);
+    payload.extend_from_slice(IDENTITY_MAGIC);
+    payload.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&compressed);
+    payload
+}
+
+/// `(id, seq_no)` for each of `wanted` - sorted and deduplicated - from an
+/// `Identity` section payload.
+///
+/// `None` when the payload is not this section's frame or does not hold every
+/// row asked for: the caller then reads the `Stored` section, which is the
+/// authority on a row the identity section cannot name.
+fn decode_identity_at(bytes: &[u8], wanted: &[usize]) -> Option<(Vec<String>, Vec<SeqNo>)> {
+    if bytes.len() < 8 || &bytes[..4] != IDENTITY_MAGIC {
+        return None;
+    }
+    let declared = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let body = zstd::decode_all(&bytes[8..]).ok()?;
+    if body.len() != declared {
+        return None;
+    }
+    let (count, mut position) = read_varint(&body, 0)?;
+    let count = usize::try_from(count).ok()?;
+    let mut ids = Vec::with_capacity(wanted.len());
+    let mut seqs = Vec::with_capacity(wanted.len());
+    let mut next = wanted.iter().copied();
+    let mut wanted_row = next.next();
+    for ordinal in 0..count {
+        let (length, id_at) = read_varint(&body, position)?;
+        let id_end = id_at.checked_add(usize::try_from(length).ok()?)?;
+        let raw = body.get(id_at..id_end)?;
+        let (seq_no, after) = read_varint(&body, id_end)?;
+        position = after;
+        if wanted_row == Some(ordinal) {
+            ids.push(std::str::from_utf8(raw).ok()?.to_owned());
+            seqs.push(seq_no);
+            wanted_row = next.next();
+        }
+    }
+    // A row the section does not hold is one only the stored section can settle.
+    if wanted_row.is_some() {
+        return None;
+    }
+    Some((ids, seqs))
+}
+
+/// Append `value` as an LEB128 varint.
+fn write_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+/// Read the LEB128 varint at `position`, and where the next one starts.
+fn read_varint(bytes: &[u8], position: usize) -> Option<(u64, usize)> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    let mut at = position;
+    loop {
+        let byte = *bytes.get(at)?;
+        at += 1;
+        if shift >= 64 {
+            return None;
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some((value, at));
+        }
+        shift += 7;
+    }
+}
+
 /// Write `docs` into `writer` as a `Stored` section plus, when the bodies have
 /// any field, a `Columns` section over the same documents.
 fn write_docs(writer: &mut SegmentWriter, docs: &[StoredDoc]) -> Result<()> {
     let encode = std::time::Instant::now();
     writer.add_section(SectionType::Stored, encode_stored(docs)?)?;
+    // Identity rides in its own section, beside the bodies rather than inside
+    // them: a writer resolving a handful of ordinals - "which documents sit
+    // behind these rows" - inflates this instead of every body in the segment.
+    writer.add_section(SectionType::Identity, encode_identity(docs))?;
     let encode_ms = encode.elapsed().as_millis();
     // `id -> ordinal` for the `.sidx` side-car, in the order the rows went into
     // the stored section. A point read answers from this without decoding the
@@ -235,6 +371,13 @@ fn write_docs(writer: &mut SegmentWriter, docs: &[StoredDoc]) -> Result<()> {
     let columns = stored_columns(docs);
     let columns_ms = columns_at.elapsed().as_millis();
     if !columns.is_empty() {
+        // The term index rides beside the columns in its own section: a lookup
+        // by value inflates this instead of the column, which is what makes a
+        // "which documents sit behind this path" question cheap on a segment of
+        // half a million rows (see `term_index`).
+        if let Some(index) = TermIndex::build(&columns) {
+            writer.add_section(SectionType::TermIndex, index.encode())?;
+        }
         writer.add_section(SectionType::Columns, doc_values::encode_columns(&columns))?;
     }
     if std::env::var_os("CODEL_TIMING").is_some() {
@@ -314,6 +457,17 @@ impl ShardSnapshot {
     #[must_use]
     pub fn deletes(&self) -> &DeleteTable {
         &self.deletes
+    }
+
+    /// `true` when `id`'s copy at `seq_no` is hidden by a delete at or after it.
+    ///
+    /// The sequence-number form of [`ShardSnapshot::is_deleted`], for a caller
+    /// that has already read the copy's sequence number and must ask without
+    /// building the version table over the whole generation.
+    fn is_deleted_at(&self, id: &str, seq_no: SeqNo) -> bool {
+        self.deletes
+            .get(id)
+            .is_some_and(|delete_seq| *delete_seq >= seq_no)
     }
 
     /// `true` when `id` was deleted at or after its newest copy.
@@ -400,21 +554,49 @@ impl ShardSnapshot {
     /// body's raw JSON, so a type that depends on the document identity is
     /// chosen per row.
     ///
-    /// `Ok(None)` when a segment cannot serve the typed read - a stored section
+    /// `Ok(None)` when no segment can serve the typed read - a stored section
     /// written before the columnar format, or a body column in a codec that is
     /// not read row by row - and the caller then loads with
-    /// [`take_all_live`](Self::take_all_live).
+    /// [`take_all_live`](Self::take_all_live). A segment that declines on its
+    /// own is read as values and mixed in, so one manifest segment the writer
+    /// appended with a constant-coded column does not cost the whole graph a
+    /// second decode.
     pub fn take_all_live_typed<T, F>(
         &self,
         body_column: &str,
         fields: &[&str],
         decode: F,
-    ) -> Result<Option<Vec<StoredTypedDoc<T>>>>
+    ) -> Result<Vec<LiveTypedRow<T>>>
     where
         T: Send,
         F: Fn(&str, &str) -> std::result::Result<T, StorageError> + Sync,
     {
-        self.collect_live(|segment| read_stored_typed(segment, body_column, fields, &decode))
+        let rows = self.collect_live(|segment| {
+            let rows = match read_stored_typed(segment, body_column, fields, &decode)? {
+                Some(typed) => typed
+                    .into_iter()
+                    .map(LiveTypedRow::Typed)
+                    .collect::<Vec<_>>(),
+                None => {
+                    let started = std::time::Instant::now();
+                    let values = read_stored(segment)?
+                        .into_iter()
+                        .map(LiveTypedRow::Values)
+                        .collect::<Vec<_>>();
+                    if std::env::var_os("CODEL_TIMING").is_some() {
+                        eprintln!(
+                            "codel-timing: segment {} read as values {} ms ({} docs)",
+                            segment.id,
+                            started.elapsed().as_millis(),
+                            values.len()
+                        );
+                    }
+                    values
+                }
+            };
+            Ok(Some(rows))
+        })?;
+        Ok(rows.unwrap_or_default())
     }
 
     /// Decode every segment on the pool and resolve the live copy of each id.
@@ -476,40 +658,54 @@ impl ShardSnapshot {
                 position = position.wrapping_add(1);
             }
         }
-        rows.sort_unstable_by(|left, right| {
-            left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1))
-        });
+        // Order the rows by (id hash, read position) without moving the rows
+        // through the sort: a row carries a decoded document, and a comparison
+        // sort over a few hundred thousand of those moves far more bytes than
+        // the decode it follows. The keys are sixteen bytes each, and the rows
+        // themselves are filtered once, in the order they were read.
+        let mut order: Vec<(u64, u32, u32)> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, (hash, position, _))| (*hash, *position, index as u32))
+            .collect();
+        order.sort_unstable();
         let mut keep = vec![true; rows.len()];
-        let mut row = 0usize;
-        while row < rows.len() {
-            let hash = rows[row].0;
-            let mut end = row + 1;
-            while end < rows.len() && rows[end].0 == hash {
+        let mut start = 0usize;
+        while start < order.len() {
+            let hash = order[start].0;
+            let mut end = start + 1;
+            while end < order.len() && order[end].0 == hash {
                 end += 1;
             }
-            // A run of one is the common case: no other row shares its hash, so
-            // its id is its own and only a delete can hide it.
-            for index in row..end {
-                let doc = &rows[index].2;
-                let shadowed = end - row > 1
-                    && (row..end).any(|other| {
-                        other != index
-                            && rows[other].2.id() == doc.id()
-                            && (rows[other].2.seq_no() > doc.seq_no()
-                                || (rows[other].2.seq_no() == doc.seq_no() && other < index))
+            for index in start..end {
+                let slot = order[index].2 as usize;
+                let row = &rows[slot];
+                // A run of one is the common case: no other row shares its
+                // hash, so its id is its own and only a delete can hide it.
+                let shadowed = end - start > 1
+                    && (start..end).any(|other| {
+                        if other == index {
+                            return false;
+                        }
+                        let peer = &rows[order[other].2 as usize];
+                        peer.2.id() == row.2.id()
+                            && (peer.2.seq_no() > row.2.seq_no()
+                                || (peer.2.seq_no() == row.2.seq_no() && other < index))
                     });
-                keep[index] = !shadowed
-                    && self
-                        .deletes
-                        .get(doc.id())
-                        .is_none_or(|delete_seq| *delete_seq < doc.seq_no());
+                let deleted = self
+                    .deletes
+                    .get(row.2.id())
+                    .is_some_and(|delete_seq| *delete_seq >= row.2.seq_no());
+                if shadowed || deleted {
+                    keep[slot] = false;
+                }
             }
-            row = end;
+            start = end;
         }
         let mut live = Vec::with_capacity(rows.len());
-        for ((_, _, doc), keep) in rows.into_iter().zip(keep) {
+        for ((_, _, row), keep) in rows.into_iter().zip(keep) {
             if keep {
-                live.push(doc);
+                live.push(row);
             }
         }
         if timing {
@@ -606,6 +802,39 @@ impl ShardSnapshot {
         read_stored_row(segment, ordinal)
     }
 
+    /// The live copies of `ids`, each segment's bodies hydrated once.
+    ///
+    /// [`doc`](Self::doc) answers one id, so a caller that wants a few hundred
+    /// documents pays for the whole stored section once per id: a point read
+    /// hydrates its row from an inflated section, and the inflation is the
+    /// cost. This groups the ids by segment, resolves their rows through the
+    /// `.sidx` side-car (falling back to one pass over the identity columns for
+    /// the ids it cannot name), and hydrates every wanted row of a segment in a
+    /// single decode. An id the snapshot does not hold live is absent from the
+    /// answer, so a caller that needs all of them checks what came back.
+    pub fn docs(&self, ids: &[&str]) -> Result<HashMap<String, StoredDoc>> {
+        let mut out = HashMap::with_capacity(ids.len());
+        let mut wanted: HashMap<&str, Vec<(String, SeqNo)>> = HashMap::new();
+        for (id, location) in self.newest_copies(ids) {
+            wanted
+                .entry(
+                    self.segments
+                        .iter()
+                        .find(|meta| meta.id == location.segment)
+                        .map_or("", |meta| meta.id.as_str()),
+                )
+                .or_default()
+                .push((id, location.seq_no));
+        }
+        for (segment_id, wanted) in wanted {
+            let Some(segment) = self.segments.iter().find(|meta| meta.id == segment_id) else {
+                return Err(StorageError::SegmentNotFound(segment_id.to_owned()));
+            };
+            hydrate_segment_rows(segment, &wanted, &mut out)?;
+        }
+        Ok(out)
+    }
+
     /// Where `id`'s newest copy lives in this snapshot.
     ///
     /// `ordinal` comes from the segment's `.sidx` side-car, so it is the real
@@ -628,15 +857,151 @@ impl ShardSnapshot {
             })
     }
 
+    /// Where the newest copy of each of `ids` lives, without the version table.
+    ///
+    /// Walking the segments newest first and asking each one's `.sidx` settles
+    /// which copy answers with one point read per segment per id, so a caller
+    /// naming a few hundred documents pays for those and not for the table over
+    /// the whole generation - the table builds an entry per live document, and
+    /// a save of one file must not pay for the graph.
+    ///
+    /// A segment without a side-car cannot say whether it holds an id, so a
+    /// snapshot holding one is resolved through [`Self::versions`] instead: the
+    /// point read is an optimisation over the table, never a second answer.
+    #[must_use]
+    fn newest_copies(&self, ids: &[&str]) -> HashMap<String, DocLocation> {
+        let mut found: HashMap<String, DocLocation> = HashMap::with_capacity(ids.len());
+        let mut pending: Vec<&str> = ids.to_vec();
+        pending.sort_unstable();
+        pending.dedup();
+        if self.segments.iter().all(|meta| !meta.sidx_path.is_empty()) {
+            for meta in self.segments.iter().rev() {
+                if pending.is_empty() {
+                    break;
+                }
+                let mut ordinals: Vec<u32> = pending
+                    .iter()
+                    .filter_map(|id| skip_index_ordinal(meta, id))
+                    .collect();
+                if ordinals.is_empty() {
+                    continue;
+                }
+                ordinals.sort_unstable();
+                ordinals.dedup();
+                let rows = match read_stored_ids(meta, &ordinals) {
+                    Ok(rows) => rows,
+                    // A damaged identity column answers nothing; the table below
+                    // still can, from the same rows.
+                    Err(_) => break,
+                };
+                for (ordinal, id, seq_no) in rows {
+                    let Some(position) = pending.iter().position(|wanted| **wanted == id) else {
+                        continue;
+                    };
+                    let id = pending.swap_remove(position);
+                    // The first segment that holds the id, walking newest
+                    // first, holds its newest copy.
+                    if self.is_deleted_at(id, seq_no) {
+                        continue;
+                    }
+                    found.insert(
+                        id.to_owned(),
+                        DocLocation {
+                            segment: meta.id.clone(),
+                            ordinal,
+                            seq_no,
+                        },
+                    );
+                }
+            }
+            if pending.is_empty() {
+                return found;
+            }
+        }
+        // Segments the side-cars could not settle - a segment without one, or a
+        // hash collision they answered with another id's row - come from the
+        // version table, and from the scan one segment pays to name an ordinal.
+        let versions = self.versions();
+        let mut by_segment: HashMap<&SegmentId, Vec<(String, SeqNo)>> = HashMap::new();
+        for id in pending {
+            let Some((seq_no, segment)) = versions.get(id) else {
+                continue;
+            };
+            if self.is_deleted_at(id, *seq_no) {
+                continue;
+            }
+            by_segment
+                .entry(segment)
+                .or_default()
+                .push((id.to_owned(), *seq_no));
+        }
+        for (segment, wanted) in by_segment {
+            let Some(meta) = self.segments.iter().find(|meta| &meta.id == segment) else {
+                continue;
+            };
+            let wanted_by_id: HashMap<&str, SeqNo> = wanted
+                .iter()
+                .map(|(id, seq_no)| (id.as_str(), *seq_no))
+                .collect();
+            for (id, ordinal) in resolve_segment_ordinals(meta, &wanted_by_id).unwrap_or_default() {
+                let Some(seq_no) = wanted_by_id.get(id.as_str()).copied() else {
+                    continue;
+                };
+                found.insert(
+                    id,
+                    DocLocation {
+                        segment: segment.clone(),
+                        ordinal,
+                        seq_no,
+                    },
+                );
+            }
+        }
+        found
+    }
+
     /// Doc-values columns of one segment, or `None` when the segment carries no
     /// `Columns` section (written before the column store landed).
     pub fn segment_columns(&self, segment: &SegmentId) -> Result<Option<BTreeMap<String, Column>>> {
+        self.segment_columns_of(segment, None)
+    }
+
+    /// Doc-values columns of one segment, decoding only `wanted` when it is
+    /// `Some`.
+    ///
+    /// Every production caller names the one or two columns it reads, and the
+    /// byte bulk of a graph segment's `Columns` section is the `body` column it
+    /// never asks for. Skipping the decode of a column nobody named is what
+    /// makes a fingerprint pass cost one numeric column instead of every node
+    /// and edge body.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::SegmentNotFound`] for an unknown segment, plus the
+    /// side-car framing errors of [`doc_values::decode_columns_projected`].
+    pub fn segment_columns_of(
+        &self,
+        segment: &SegmentId,
+        wanted: Option<&BTreeSet<&str>>,
+    ) -> Result<Option<BTreeMap<String, Column>>> {
         let Some(meta) = self.segments.iter().find(|meta| &meta.id == segment) else {
             return Err(StorageError::SegmentNotFound(segment.clone()));
         };
         let reader = SegmentReader::open(&meta.seg_path)?;
+        let probe = std::env::var_os("CODEL_TIMING").map(|_| std::time::Instant::now());
         match reader.section(SectionType::Columns)? {
-            Some(bytes) => doc_values::decode_columns(bytes).map(Some),
+            Some(bytes) => {
+                let decoded = doc_values::decode_columns_projected(bytes, wanted).map(Some);
+                if let Some(start) = probe {
+                    eprintln!(
+                        "codel-timing:   segment-columns {} docs {} decode {} ms",
+                        segment,
+                        meta.doc_count,
+                        start.elapsed().as_millis()
+                    );
+                }
+                decoded
+            }
             None => Ok(None),
         }
     }
@@ -684,31 +1049,18 @@ impl ShardSnapshot {
     /// column's own encoding - the `f64` bit pattern of the number - because
     /// that is what [`doc_values`] stores and answers range queries with.
     pub fn numeric_values(&self, field: &str) -> Result<HashMap<String, i64>> {
-        let mut out = HashMap::new();
-        for meta in &self.segments {
-            let Some(columns) = self.segment_columns(&meta.id)? else {
-                continue;
-            };
-            let Some(Column::Numeric(column)) = columns.get(field) else {
-                continue;
-            };
-            let ordinals: Vec<u32> = (0..column.doc_count).collect();
-            // Identity only: the bodies are never decoded on this pass.
-            for (ordinal, doc_id, seq_no) in read_stored_ids(meta, &ordinals)? {
-                let live = self
-                    .versions()
-                    .get(&doc_id)
-                    .is_some_and(|(known, _)| *known == seq_no)
-                    && !self.is_deleted(&doc_id);
-                if !live {
-                    continue;
-                }
-                if let Some(value) = column.get(ordinal) {
-                    out.insert(doc_id, value);
-                }
-            }
-        }
-        Ok(out)
+        let wanted: BTreeSet<&str> = std::iter::once(field).collect();
+        self.live_rows(
+            &wanted,
+            |columns| match columns.get(field) {
+                Some(Column::Numeric(column)) => (0..column.doc_count).collect(),
+                _ => Vec::new(),
+            },
+            |columns, ordinal| match columns.get(field) {
+                Some(Column::Numeric(column)) => column.get(ordinal),
+                _ => None,
+            },
+        )
     }
 
     /// `doc_id -> value of numeric `value_field``, for every live document
@@ -731,11 +1083,10 @@ impl ShardSnapshot {
         value_field: &str,
     ) -> Result<HashMap<String, i64>> {
         let mut out = HashMap::new();
-        for meta in &self.segments {
-            let Some(columns) = self.segment_columns(&meta.id)? else {
-                continue;
-            };
-            let Some(Column::Numeric(values)) = columns.get(value_field) else {
+        let wanted: BTreeSet<&str> = fields.iter().copied().chain([value_field]).collect();
+        let mut seen: HashSet<String> = HashSet::new();
+        for meta in self.segments.iter().rev() {
+            let Some(columns) = self.segment_columns_of(&meta.id, Some(&wanted))? else {
                 continue;
             };
             let mut ordinals = BTreeSet::new();
@@ -750,19 +1101,197 @@ impl ShardSnapshot {
             if ordinals.is_empty() {
                 continue;
             }
+            let Some(Column::Numeric(values)) = columns.get(value_field) else {
+                continue;
+            };
             let ordinals: Vec<u32> = ordinals.into_iter().collect();
             // Identity only: the bodies are never decoded on this pass.
             for (ordinal, doc_id, seq_no) in read_stored_ids(meta, &ordinals)? {
-                let live = self
-                    .versions()
-                    .get(&doc_id)
-                    .is_some_and(|(known, _)| *known == seq_no)
-                    && !self.is_deleted(&doc_id);
-                if !live {
+                if !seen.insert(doc_id.clone()) {
+                    continue;
+                }
+                if self.is_deleted_at(&doc_id, seq_no) {
                     continue;
                 }
                 if let Some(value) = values.get(ordinal) {
                     out.insert(doc_id, value);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The values `fields` hold at the rows of the live documents `ids`.
+    ///
+    /// Each answer is aligned with `fields` and in the column's own encoding -
+    /// the `f64` bit pattern of the number, as in
+    /// [`numeric_values`](Self::numeric_values) - with `None` where the row
+    /// carries no value for that field, and no answer at all for an id that is
+    /// not live. A caller that needs the columns a document was filed under
+    /// pays for those columns here instead of the body inflate a point read
+    /// costs.
+    pub fn numeric_at(
+        &self,
+        ids: &[&str],
+        fields: &[&str],
+    ) -> Result<HashMap<String, Vec<Option<i64>>>> {
+        let mut out: HashMap<String, Vec<Option<i64>>> = HashMap::with_capacity(ids.len());
+        if ids.is_empty() || fields.is_empty() {
+            return Ok(out);
+        }
+        let wanted_fields: BTreeSet<&str> = fields.iter().copied().collect();
+        let mut by_segment: HashMap<SegmentId, Vec<(String, u32)>> = HashMap::new();
+        for (id, location) in self.newest_copies(ids) {
+            by_segment
+                .entry(location.segment)
+                .or_default()
+                .push((id, location.ordinal));
+        }
+        for (segment_id, wanted) in by_segment {
+            let Some(meta) = self.segments.iter().find(|meta| meta.id == segment_id) else {
+                return Err(StorageError::SegmentNotFound(segment_id.to_string()));
+            };
+            let ordinals: HashMap<String, u32> = wanted.into_iter().collect();
+            let Some(columns) = self.segment_columns_of(&meta.id, Some(&wanted_fields))? else {
+                // A segment written before the columnar codec carries no column
+                // at all: every field of every row it holds is `None`.
+                for id in ordinals.keys() {
+                    out.insert(id.clone(), vec![None; fields.len()]);
+                }
+                continue;
+            };
+            for (id, ordinal) in ordinals {
+                let values: Vec<Option<i64>> = fields
+                    .iter()
+                    .map(|field| match columns.get(*field) {
+                        Some(Column::Numeric(column)) => column.get(ordinal),
+                        _ => None,
+                    })
+                    .collect();
+                out.insert(id, values);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Ids of live documents whose numeric `fields` hold one of `terms`.
+    ///
+    /// The ids-only counterpart of [`ShardSnapshot::numeric_term_values`], for
+    /// a writer that has to know which documents sit behind a changed value but
+    /// not what they carry. A segment that was written with a term index
+    /// answers from that section, which is a few kilobytes, instead of
+    /// inflating the column and rebuilding its per-row sorted index; a segment
+    /// without one (older, or a column too scattered to index) falls back to
+    /// the column decode. Either way the terms are in the column's own encoding
+    /// — the `f64` reading of the number — as in
+    /// [`ShardSnapshot::numeric_term_values`].
+    pub fn numeric_term_ids(&self, fields: &[&str], terms: &[f64]) -> Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for meta in self.segments.iter().rev() {
+            let ordinals = self.term_ordinals(meta, fields, terms)?;
+            if ordinals.is_empty() {
+                continue;
+            }
+            // Identity only: the bodies are never decoded on this pass.
+            for (_, doc_id, seq_no) in read_stored_ids(meta, &ordinals)? {
+                if !seen.insert(doc_id.clone()) {
+                    continue;
+                }
+                if self.is_deleted_at(&doc_id, seq_no) {
+                    continue;
+                }
+                out.insert(doc_id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Segment-local ordinals whose `fields` hold one of `terms`, from the
+    /// segment's term index where it has one and from the columns where it does
+    /// not.
+    fn term_ordinals(
+        &self,
+        meta: &SegmentMeta,
+        fields: &[&str],
+        terms: &[f64],
+    ) -> Result<Vec<u32>> {
+        let reader = SegmentReader::open(&meta.seg_path)?;
+        // A damaged index is worth exactly what a missing one is: the column
+        // still answers, so a lookup never turns a readable segment into a
+        // failed save.
+        let index = match reader.section(SectionType::TermIndex)? {
+            Some(bytes) => TermIndex::decode(bytes).ok(),
+            None => None,
+        };
+        let mut ordinals = BTreeSet::new();
+        let mut missing: Vec<&str> = Vec::new();
+        for field in fields {
+            match index.as_ref().and_then(|index| index.field(field)) {
+                Some(terms_of_field) => {
+                    for term in terms {
+                        ordinals.extend(terms_of_field.doc_ids(term.to_bits() as i64));
+                    }
+                }
+                None => missing.push(field),
+            }
+        }
+        if !missing.is_empty() {
+            let wanted: BTreeSet<&str> = missing.iter().copied().collect();
+            if let Some(columns) = self.segment_columns_of(&meta.id, Some(&wanted))? {
+                for field in missing {
+                    let Some(Column::Numeric(column)) = columns.get(field) else {
+                        continue;
+                    };
+                    for term in terms {
+                        ordinals.extend(column.range_doc_ids(*term, *term, true, true));
+                    }
+                }
+            }
+        }
+        Ok(ordinals.into_iter().collect())
+    }
+
+    /// Resolve the rows `select` picks to the live documents behind them.
+    ///
+    /// Segments are walked newest first, so the first row that names an id is
+    /// that id's newest copy and a superseded one is skipped without building
+    /// the version table over the whole generation - which is what a writer
+    /// paying for one changed file must not do. A copy hidden by a newer delete
+    /// hides the older copies with it, because a delete is compared against the
+    /// newest copy, so a marked id never comes back from an older segment.
+    fn live_rows<T, S, V>(
+        &self,
+        wanted: &BTreeSet<&str>,
+        mut select: S,
+        mut value: V,
+    ) -> Result<HashMap<String, T>>
+    where
+        S: FnMut(&BTreeMap<String, Column>) -> Vec<u32>,
+        V: FnMut(&BTreeMap<String, Column>, u32) -> Option<T>,
+    {
+        let mut out = HashMap::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for meta in self.segments.iter().rev() {
+            let Some(columns) = self.segment_columns_of(&meta.id, Some(wanted))? else {
+                continue;
+            };
+            let mut matched = select(&columns);
+            if matched.is_empty() {
+                continue;
+            }
+            matched.sort_unstable();
+            matched.dedup();
+            // Identity only: the bodies are never decoded on this pass.
+            for (ordinal, doc_id, seq_no) in read_stored_ids(meta, &matched)? {
+                if !seen.insert(doc_id.clone()) {
+                    continue;
+                }
+                if self.is_deleted_at(&doc_id, seq_no) {
+                    continue;
+                }
+                if let Some(payload) = value(&columns, ordinal) {
+                    out.insert(doc_id, payload);
                 }
             }
         }
@@ -775,8 +1304,9 @@ impl ShardSnapshot {
     {
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
+        let wanted: BTreeSet<&str> = std::iter::once(field).collect();
         for meta in &self.segments {
-            let Some(columns) = self.segment_columns(&meta.id)? else {
+            let Some(columns) = self.segment_columns_of(&meta.id, Some(&wanted))? else {
                 continue;
             };
             if !columns.contains_key(field) {
@@ -860,6 +1390,21 @@ fn read_stored(segment: &SegmentMeta) -> Result<Vec<StoredDoc>> {
     decode_stored(bytes)
 }
 
+/// Record why a segment could not serve the typed read, and answer that it did
+/// not.
+///
+/// A load that falls back decodes the segment twice, so the segment that
+/// declined and the reason are worth naming: `CODEL_TIMING=1` prints them.
+fn typed_declined<T>(segment: &SegmentMeta, reason: &str) -> Option<Vec<StoredTypedDoc<T>>> {
+    if std::env::var_os("CODEL_TIMING").is_some() {
+        eprintln!(
+            "codel-timing: typed read declined for segment {} ({} docs): {reason}",
+            segment.id, segment.doc_count
+        );
+    }
+    None
+}
+
 /// One segment's rows with its body column decoded straight into typed values.
 ///
 /// The envelope's other top-level fields are hydrated as usual and the body
@@ -879,10 +1424,13 @@ where
     let path = PathBuf::from(&segment.seg_path);
     let reader = SegmentReader::open(&path)?;
     let Some(bytes) = reader.section(SectionType::Stored)? else {
-        return Ok(None);
+        return Ok(typed_declined(segment, "no stored section"));
     };
     if !is_stored_frame(bytes) {
-        return Ok(None);
+        return Ok(typed_declined(
+            segment,
+            "stored section is not a columnar frame",
+        ));
     }
     let ordinals: Vec<usize> = segment_ordinals(segment)
         .into_iter()
@@ -891,10 +1439,16 @@ where
     let stored_codec::StoredV2RowHydrationResult::Hydrated { rows, .. } =
         stored_codec::decode_stored_v2_rows_projected_parallel(bytes, &ordinals, Some(fields))?
     else {
-        return Ok(None);
+        return Ok(typed_declined(
+            segment,
+            "envelope columns are not readable row by row",
+        ));
     };
     if rows.len() != ordinals.len() {
-        return Ok(None);
+        return Ok(typed_declined(
+            segment,
+            "envelope hydration returned a different row count",
+        ));
     }
     // The hydrate sorts the ordinals it is given and answers one row per
     // ordinal, so row `position` is the id of the body at that position.
@@ -914,7 +1468,10 @@ where
         },
     )?;
     let Some(bodies) = bodies else {
-        return Ok(None);
+        return Ok(typed_declined(
+            segment,
+            "body column is not readable row by row",
+        ));
     };
     let mut documents = Vec::with_capacity(rows.len());
     for (row, body) in rows.into_iter().zip(bodies) {
@@ -1017,6 +1574,115 @@ fn read_stored_row(segment: &SegmentMeta, ordinal: u32) -> Result<Option<StoredD
     Ok(decode_stored(bytes)?.into_iter().nth(ordinal as usize))
 }
 
+/// Hydrate the rows `wanted` names - `(id, seq_no)` pairs' newest copies - into
+/// `out`, with one decode of the segment's stored section.
+///
+/// A row the `.sidx` side-car points at is taken as a hint and verified: an id
+/// or sequence number that disagrees with the copy the version table resolved
+/// is re-resolved with one pass over the identity columns, the same price a
+/// single point read pays for a segment without a side-car.
+fn hydrate_segment_rows(
+    segment: &SegmentMeta,
+    wanted: &[(String, SeqNo)],
+    out: &mut HashMap<String, StoredDoc>,
+) -> Result<()> {
+    let path = PathBuf::from(&segment.seg_path);
+    let reader = SegmentReader::open(&path)?;
+    let Some(bytes) = reader.section(SectionType::Stored)? else {
+        return Ok(());
+    };
+    let by_id: HashMap<&str, SeqNo> = wanted
+        .iter()
+        .map(|(id, seq_no)| (id.as_str(), *seq_no))
+        .collect();
+    let ordinals: Vec<u32> = resolve_segment_ordinals(segment, &by_id)?
+        .into_values()
+        .collect();
+    hydrate_rows_at(bytes, &ordinals, &by_id, out)
+}
+
+/// `id -> segment-local ordinal` for the ids `wanted` names, each of which has
+/// its newest copy in `segment`.
+///
+/// The `.sidx` side-car names the row directly. An id it does not name - a
+/// segment without one, or a hint that points at another row - is resolved with
+/// one pass over the segment's identity columns, which is the price a point read
+/// pays for such a segment anyway. A copy whose sequence number is not the one
+/// the version table resolved is not that id's row and is left out.
+fn resolve_segment_ordinals(
+    segment: &SegmentMeta,
+    wanted: &HashMap<&str, SeqNo>,
+) -> Result<HashMap<String, u32>> {
+    let mut resolved: HashMap<String, u32> = HashMap::with_capacity(wanted.len());
+    let mut candidates: Vec<u32> = Vec::with_capacity(wanted.len());
+    for id in wanted.keys() {
+        if let Some(ordinal) = skip_index_ordinal(segment, id) {
+            candidates.push(ordinal);
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    if !candidates.is_empty() {
+        for (ordinal, row_id, row_seq) in read_stored_ids(segment, &candidates)? {
+            if wanted.get(row_id.as_str()) == Some(&row_seq) {
+                resolved.entry(row_id).or_insert(ordinal);
+            }
+        }
+    }
+    if resolved.len() == wanted.len() {
+        return Ok(resolved);
+    }
+    for (ordinal, row_id, row_seq) in read_stored_ids(segment, &segment_ordinals(segment))? {
+        if resolved.contains_key(&row_id) || wanted.get(row_id.as_str()) != Some(&row_seq) {
+            continue;
+        }
+        resolved.insert(row_id, ordinal);
+    }
+    Ok(resolved)
+}
+
+/// Hydrate the stored rows at `ordinals` into `out`, keeping a row only when it
+/// is the copy `by_id` names and that copy is not already hydrated.
+fn hydrate_rows_at(
+    bytes: &[u8],
+    ordinals: &[u32],
+    by_id: &HashMap<&str, SeqNo>,
+    out: &mut HashMap<String, StoredDoc>,
+) -> Result<()> {
+    if ordinals.is_empty() {
+        return Ok(());
+    }
+    if is_stored_frame(bytes) {
+        let wanted: Vec<usize> = ordinals.iter().map(|ordinal| *ordinal as usize).collect();
+        if let Ok(stored_codec::StoredV2RowHydrationResult::Hydrated { rows, .. }) =
+            stored_codec::decode_stored_v2_rows(bytes, &wanted)
+        {
+            for row in rows {
+                let doc = stored_doc_from_row_hydrated(row)?;
+                keep_if_wanted(doc, by_id, out);
+            }
+            return Ok(());
+        }
+    }
+    // A segment written before the columnar codec has no rows to hydrate
+    // selectively, so it is decoded whole.
+    for doc in decode_stored(bytes)? {
+        keep_if_wanted(doc, by_id, out);
+    }
+    Ok(())
+}
+
+/// Insert `doc` when it is the copy `by_id` names and nothing hydrated it yet.
+fn keep_if_wanted(
+    doc: StoredDoc,
+    by_id: &HashMap<&str, SeqNo>,
+    out: &mut HashMap<String, StoredDoc>,
+) {
+    if by_id.get(doc.id.as_str()) == Some(&doc.seq_no) {
+        out.entry(doc.id.clone()).or_insert(doc);
+    }
+}
+
 /// `(ordinal, id, seq_no)` for the requested segment-local ordinals.
 ///
 /// A filter answers in terms of identity and sequence numbers, so a canonical
@@ -1045,6 +1711,21 @@ fn read_stored_ids(segment: &SegmentMeta, ordinals: &[u32]) -> Result<Vec<(u32, 
     }
     let path = PathBuf::from(&segment.seg_path);
     let reader = SegmentReader::open(&path)?;
+    let mut asked: Vec<usize> = ordinals.iter().map(|&ordinal| ordinal as usize).collect();
+    asked.sort_unstable();
+    asked.dedup();
+    // Identity alone, when the segment carries it: a few hundred kilobytes of
+    // inflate and no body parsed, whatever the segment's documents hold.
+    if let Some(bytes) = reader.section(SectionType::Identity)?
+        && let Some((ids, seqs)) = decode_identity_at(bytes, &asked)
+    {
+        return Ok(asked
+            .into_iter()
+            .zip(ids)
+            .zip(seqs)
+            .map(|((ordinal, id), seq_no)| (ordinal.min(u32::MAX as usize) as u32, id, seq_no))
+            .collect());
+    }
     let Some(bytes) = reader.section(SectionType::Stored)? else {
         return Ok(Vec::new());
     };
@@ -1065,9 +1746,21 @@ fn read_stored_ids(segment: &SegmentMeta, ordinals: &[u32]) -> Result<Vec<(u32, 
     if !is_stored_frame(bytes) {
         return whole();
     }
-    let mut wanted: Vec<usize> = ordinals.iter().map(|&ordinal| ordinal as usize).collect();
-    wanted.sort_unstable();
-    wanted.dedup();
+    let wanted = asked;
+    // Identity alone, column by column: each identity column is inflated and
+    // scanned once and only the rows asked for are parsed, so resolving a few
+    // hundred ordinals costs a scan of half a million ids instead of a parse of
+    // them. The generic hydration below stays the fallback - it is the selective
+    // path for the codecs this one does not read row by row, and the authority
+    // on a frame that cannot be read at all.
+    if let Some((ids, seqs)) = decode_identity_rows(bytes, &wanted) {
+        return Ok(wanted
+            .into_iter()
+            .zip(ids)
+            .zip(seqs)
+            .map(|((ordinal, id), seq_no)| (ordinal.min(u32::MAX as usize) as u32, id, seq_no))
+            .collect());
+    }
     let rows = match stored_codec::decode_stored_v2_rows_projected(bytes, &wanted, &[]) {
         Ok(stored_codec::StoredV2RowHydrationResult::Hydrated { rows, .. }) => rows,
         // A dependency shape this decoder cannot hydrate selectively, or a
@@ -1089,6 +1782,42 @@ fn read_stored_ids(segment: &SegmentMeta, ordinals: &[u32]) -> Result<Vec<(u32, 
             Ok((row.ordinal.min(u32::MAX as usize) as u32, id, seq_no))
         })
         .collect()
+}
+
+/// `(id, seq_no)` for each of `wanted`, from the identity columns alone.
+///
+/// `wanted` must be sorted and deduplicated, and the values come back in that
+/// order. `None` means the frame is not columnar, holds no identity column, or
+/// holds one in a codec that is not read row by row - a dictionary, a typed
+/// integer - or names a row the frame does not hold. Every one of those is left
+/// to the generic hydration, which is selective for exactly those codecs and is
+/// the one place a defect in the frame is reported.
+fn decode_identity_rows(bytes: &[u8], wanted: &[usize]) -> Option<(Vec<String>, Vec<SeqNo>)> {
+    let corrupt = |reason: String| StorageError::CorruptSection {
+        section: "Stored",
+        reason,
+    };
+    let ids = stored_codec::decode_stored_v2_column_typed::<String, _>(
+        bytes,
+        wanted,
+        "__id",
+        |_, raw| {
+            serde_json::from_str(raw)
+                .map_err(|error| corrupt(format!("stored row has a non-string _id: {error}")))
+        },
+    )
+    .ok()??;
+    let seqs = stored_codec::decode_stored_v2_column_typed::<SeqNo, _>(
+        bytes,
+        wanted,
+        "__seq_no",
+        |_, raw| {
+            serde_json::from_str(raw)
+                .map_err(|error| corrupt(format!("stored row has no _seq_no: {error}")))
+        },
+    )
+    .ok()??;
+    Some((ids, seqs))
 }
 
 // ── Manifest ─────────────────────────────────────────────────────────────────
@@ -1250,10 +1979,42 @@ impl Shard {
     /// the new body and [`Shard::merge`] is free to drop the old one. Returns the
     /// snapshot the write published.
     pub fn append(&self, docs: Vec<(String, Value)>) -> Result<Arc<ShardSnapshot>> {
+        self.commit(docs, Vec::new())
+    }
+
+    /// Append `docs` and tombstone `deletes` as **one** durable commit.
+    ///
+    /// A commit is one segment and one manifest publication, so the whole change
+    /// becomes durable at a single `fsync` boundary: a crash before it lands
+    /// leaves neither the documents nor their tombstones, and a reader never sees
+    /// one without the other. The writer stage that needs both - a graph save
+    /// that both drops and writes documents, then records a manifest naming the
+    /// result - would otherwise pay one manifest `fsync` per call.
+    ///
+    /// The tombstone section is written before the documents and takes the lower
+    /// sequence numbers, so a document whose id is also tombstoned in the same
+    /// commit (a caller is not prevented from doing that) resolves to the copy
+    /// this commit wrote. Returns the snapshot the commit published.
+    pub fn commit(
+        &self,
+        docs: Vec<(String, Value)>,
+        deletes: Vec<String>,
+    ) -> Result<Arc<ShardSnapshot>> {
         let mut state = self.write_state();
-        let mut stored = Vec::with_capacity(docs.len());
+        if docs.is_empty() && deletes.is_empty() {
+            return Ok(Arc::clone(&state.snapshot));
+        }
         let mut min_seq = state.next_seq_no;
         let mut max_seq = state.next_seq_no;
+        let mut pairs: Vec<(SeqNo, String)> = Vec::with_capacity(deletes.len());
+        for id in deletes {
+            let seq_no = state.next_seq_no;
+            state.next_seq_no += 1;
+            pairs.push((seq_no, id));
+            min_seq = min_seq.min(seq_no);
+            max_seq = seq_no;
+        }
+        let mut stored = Vec::with_capacity(docs.len());
         for (id, source) in docs {
             let seq_no = state.next_seq_no;
             state.next_seq_no += 1;
@@ -1261,12 +2022,18 @@ impl Shard {
             min_seq = min_seq.min(seq_no);
             max_seq = seq_no;
         }
-        if stored.is_empty() {
-            return Ok(Arc::clone(&state.snapshot));
-        }
 
         let mut writer = SegmentWriter::new(&self.dir, SHARD_SCHEMA_VERSION, 0, 0)?;
-        write_docs(&mut writer, &stored)?;
+        if !pairs.is_empty() {
+            let borrowed: Vec<(u64, &str)> = pairs
+                .iter()
+                .map(|(seq_no, id)| (*seq_no, id.as_str()))
+                .collect();
+            writer.add_section(SectionType::Tombstones, encode_tombstones_v2(&borrowed))?;
+        }
+        if !stored.is_empty() {
+            write_docs(&mut writer, &stored)?;
+        }
         let finish = std::time::Instant::now();
         let meta = writer.finish(stored.len() as u64, min_seq, max_seq)?;
         let meta = rebase_segment(&self.dir, meta)?;
@@ -1277,9 +2044,20 @@ impl Shard {
             );
         }
 
+        let deletes = if pairs.is_empty() {
+            Arc::clone(&state.snapshot.deletes)
+        } else {
+            let mut table = (*state.snapshot.deletes).clone();
+            for (seq_no, id) in pairs {
+                // Max-seq-wins, so a later delete overwrites an earlier one and
+                // an older delete never resurrects a document.
+                let entry = table.entry(id).or_insert(seq_no);
+                *entry = (*entry).max(seq_no);
+            }
+            Arc::new(table)
+        };
         let mut segments = state.snapshot.segments.clone();
         segments.push(Arc::new(meta));
-        let deletes = Arc::clone(&state.snapshot.deletes);
         self.publish(&mut state, segments, deletes)
     }
 
@@ -1289,41 +2067,7 @@ impl Shard {
     /// a restart without any replay log: reopening a shard unions every
     /// tombstone section into the snapshot's delete set.
     pub fn delete(&self, ids: Vec<String>) -> Result<Arc<ShardSnapshot>> {
-        let mut state = self.write_state();
-        if ids.is_empty() {
-            return Ok(Arc::clone(&state.snapshot));
-        }
-        let mut pairs: Vec<(SeqNo, String)> = Vec::with_capacity(ids.len());
-        let mut min_seq = state.next_seq_no;
-        let mut max_seq = state.next_seq_no;
-        for id in ids {
-            let seq_no = state.next_seq_no;
-            state.next_seq_no += 1;
-            pairs.push((seq_no, id));
-            min_seq = min_seq.min(seq_no);
-            max_seq = seq_no;
-        }
-        let borrowed: Vec<(u64, &str)> = pairs
-            .iter()
-            .map(|(seq_no, id)| (*seq_no, id.as_str()))
-            .collect();
-        let payload = encode_tombstones_v2(&borrowed);
-
-        let mut writer = SegmentWriter::new(&self.dir, SHARD_SCHEMA_VERSION, 0, 0)?;
-        writer.add_section(SectionType::Tombstones, payload)?;
-        let meta = writer.finish(0, min_seq, max_seq)?;
-        let meta = rebase_segment(&self.dir, meta)?;
-
-        let mut deletes = (*state.snapshot.deletes).clone();
-        for (seq_no, id) in pairs {
-            // Max-seq-wins, so a later delete overwrites an earlier one and an
-            // older delete never resurrects a document.
-            let entry = deletes.entry(id).or_insert(seq_no);
-            *entry = (*entry).max(seq_no);
-        }
-        let mut segments = state.snapshot.segments.clone();
-        segments.push(Arc::new(meta));
-        self.publish(&mut state, segments, Arc::new(deletes))
+        self.commit(Vec::new(), ids)
     }
 
     /// Rewrite the snapshot from the shard directory.
@@ -1371,6 +2115,7 @@ impl Shard {
                 "need at least 2 segments to merge".into(),
             ));
         }
+        let probe = std::env::var_os("CODEL_TIMING").map(|_| std::time::Instant::now());
         let mut state = self.write_state();
         let inputs: Vec<Arc<SegmentMeta>> = state
             .snapshot
@@ -1408,6 +2153,12 @@ impl Shard {
             })
             .collect();
 
+        if let Some(start) = probe {
+            eprintln!(
+                "codel-timing:   merge-inputs {} ms",
+                start.elapsed().as_millis()
+            );
+        }
         let input_ids: BTreeSet<&SegmentId> = inputs.iter().map(|meta| &meta.id).collect();
         let mut segments: Vec<Arc<SegmentMeta>> = state
             .snapshot
@@ -1431,6 +2182,12 @@ impl Shard {
             .map(|(id, seq_no)| (*seq_no, id.clone()))
             .collect();
 
+        if let Some(start) = probe {
+            eprintln!(
+                "codel-timing:   merge-tombstone-check {} ms",
+                start.elapsed().as_millis()
+            );
+        }
         if !live.is_empty() || !carried.is_empty() {
             let min_seq = live
                 .iter()
@@ -1458,6 +2215,12 @@ impl Shard {
             let meta = writer.finish(live.len() as u64, min_seq, max_seq)?;
             let meta = rebase_segment(&self.dir, meta)?;
             segments.push(Arc::new(meta));
+        }
+        if let Some(start) = probe {
+            eprintln!(
+                "codel-timing:   merge-write {} ms",
+                start.elapsed().as_millis()
+            );
         }
         // Keep the merged segment in creation order: it carries sequences older
         // than some of the segments it replaces, and the version table resolves
@@ -1498,6 +2261,13 @@ impl Shard {
             .map(|meta| (**meta).clone())
             .collect();
         let groups = policy.select_merges(&metas);
+        if std::env::var_os("CODEL_TIMING").is_some() {
+            eprintln!(
+                "codel-timing: merge-pass groups {:?} of {} segments",
+                groups,
+                metas.len()
+            );
+        }
         let mut performed = 0;
         for group in groups {
             self.merge(&group)?;
@@ -2006,6 +2776,77 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_writes_tombstones_and_documents_as_one_segment() {
+        let (dir, shard) = shard();
+        shard
+            .append(vec![doc("a", "alpha"), doc("b", "beta")])
+            .unwrap();
+        let generation = shard.snapshot().generation();
+        let snapshot = shard
+            .commit(vec![doc("c", "gamma")], vec!["a".to_owned()])
+            .unwrap();
+
+        assert_eq!(
+            snapshot.generation(),
+            generation + 1,
+            "one commit is one publication, so the generation advances once"
+        );
+        assert_eq!(snapshot.segments().len(), 2);
+        assert!(snapshot.is_deleted("a"));
+        assert!(snapshot.doc("a").unwrap().is_none());
+        assert_eq!(
+            snapshot.doc("c").unwrap().unwrap().source,
+            json!({ "text": "gamma" }),
+            "the documents of the commit are live in it"
+        );
+        // The tombstones travel in the same segment as the documents, so the
+        // reopen has to find both in one file.
+        let committed = snapshot.segments()[1].clone();
+        drop(snapshot);
+        drop(shard);
+        let reopened = Shard::open(dir.path()).unwrap();
+        let reopened = reopened.snapshot();
+        assert_eq!(reopened.live_docs(), 2);
+        assert!(reopened.is_deleted("a"));
+        assert_eq!(
+            reopened.doc("c").unwrap().unwrap().source,
+            json!({ "text": "gamma" })
+        );
+        assert_eq!(
+            reopened.segments()[1].id,
+            committed.id,
+            "the commit appended exactly one segment"
+        );
+    }
+
+    #[test]
+    fn a_commit_of_one_document_and_one_tombstone_shares_the_commit_order() {
+        let (_dir, shard) = shard();
+        shard.append(vec![doc("a", "alpha")]).unwrap();
+        // The tombstone takes the lower sequence number, so a commit that both
+        // hides and writes the same id resolves to the copy it wrote.
+        let snapshot = shard
+            .commit(vec![doc("a", "second")], vec!["a".to_owned()])
+            .unwrap();
+
+        assert!(!snapshot.is_deleted("a"));
+        assert_eq!(
+            snapshot.doc("a").unwrap().unwrap().source,
+            json!({ "text": "second" })
+        );
+    }
+
+    #[test]
+    fn an_empty_commit_publishes_nothing() {
+        let (_dir, shard) = shard();
+        let before = shard.append(vec![doc("a", "alpha")]).unwrap();
+        let after = shard.commit(Vec::new(), Vec::new()).unwrap();
+
+        assert_eq!(after.generation(), before.generation());
+        assert_eq!(after.segments().len(), 1);
+    }
+
+    #[test]
     fn a_snapshot_is_point_in_time_across_later_writes() {
         let (_dir, shard) = shard();
         let before = shard.append(vec![doc("a", "alpha")]).unwrap();
@@ -2262,6 +3103,67 @@ mod tests {
             "the live segments are not orphans"
         );
         assert_eq!(shard.snapshot().live_docs(), 2);
+    }
+
+    /// The batched read answers exactly what the point reads answer: the
+    /// newest copy of an id spread over segments, nothing for a deleted one,
+    /// nothing for an id the shard never held, and an answer that survives a
+    /// segment without its `.sidx` side-car.
+    #[test]
+    fn a_batched_read_answers_what_point_reads_answer() {
+        let (_dir, shard) = shard();
+        shard
+            .append(vec![doc("a", "first"), doc("b", "beta"), doc("c", "gamma")])
+            .unwrap();
+        shard
+            .append(vec![doc("a", "second"), doc("d", "delta")])
+            .unwrap();
+        shard
+            .append(vec![doc("e", "epsilon"), doc("gone", "ephemeral")])
+            .unwrap();
+        let snapshot = shard.delete(vec!["gone".to_owned()]).unwrap();
+        assert_eq!(snapshot.live_docs(), 5);
+
+        let ids = ["a", "b", "c", "d", "e", "gone", "absent"];
+        let batched = snapshot.docs(&ids).unwrap();
+        for id in ids {
+            let single = snapshot.doc(id).unwrap();
+            assert_eq!(
+                batched.get(id).map(|doc| doc.source.clone()),
+                single.map(|doc| doc.source),
+                "the batched read disagrees with the point read for {id}"
+            );
+            assert_eq!(
+                batched.get(id).map(|doc| doc.seq_no),
+                snapshot.doc(id).unwrap().map(|doc| doc.seq_no),
+                "the batched read returned the wrong copy of {id}"
+            );
+        }
+        assert_eq!(
+            batched.get("a").map(|doc| doc.source.clone()),
+            Some(json!({ "text": "second" })),
+            "the newest copy of `a` wins"
+        );
+        assert!(!batched.contains_key("gone"), "a deleted id is not live");
+
+        // A segment whose side-car is gone cannot name its rows, so the batched
+        // read has to scan the identity columns to find them.
+        for meta in snapshot.segments() {
+            let _ = std::fs::remove_file(&meta.sidx_path);
+        }
+        let without_sidecars = shard.snapshot().docs(&ids).unwrap();
+        assert_eq!(
+            without_sidecars.len(),
+            batched.len(),
+            "a missing side-car must not cost an answer"
+        );
+        for (id, doc) in &batched {
+            assert_eq!(
+                without_sidecars.get(id).map(|doc| doc.source.clone()),
+                Some(doc.source.clone()),
+                "{id} must answer the same without a side-car"
+            );
+        }
     }
 
     /// A point read resolves the row through the segment's `.sidx` side-car,

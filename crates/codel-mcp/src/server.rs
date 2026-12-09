@@ -22,6 +22,8 @@ use codel::{
 };
 use serde_json::{Value, json};
 
+use crate::cache::{AnswerKey, Answers};
+use crate::documents::Documents;
 use crate::protocol::{PROTOCOL_VERSION, error, success, tool_definitions};
 use crate::workspace::{
     HostContext, WorkspaceGraph, load_workspace, manifest_digest, parse_host_context,
@@ -62,6 +64,8 @@ pub struct McpServer<W: Write> {
     watch_enabled: bool,
     dirty: Arc<AtomicBool>,
     watcher: Option<RecommendedWatcher>,
+    documents: Documents,
+    answers: Answers,
 }
 
 impl<W: Write> McpServer<W> {
@@ -85,6 +89,8 @@ impl<W: Write> McpServer<W> {
             watch_enabled: false,
             dirty: Arc::new(AtomicBool::new(false)),
             watcher: None,
+            documents: Documents::new(),
+            answers: Answers::new(),
         }
     }
 
@@ -362,9 +368,11 @@ impl<W: Write> McpServer<W> {
                     })
                     .unwrap_or_default();
                 let max = optional_usize(arguments, "max", 50)?.clamp(1, 500);
+                let documents = self.documents.clone();
                 let workspace = self.workspace_arg(arguments)?;
                 if let Some(query) = query {
                     crate::ast::query(
+                        &documents,
                         workspace.descriptor.canonical_root(),
                         &path,
                         query,
@@ -373,6 +381,7 @@ impl<W: Write> McpServer<W> {
                     )
                 } else {
                     crate::ast::query_preset(
+                        &documents,
                         workspace.descriptor.canonical_root(),
                         &path,
                         preset,
@@ -449,18 +458,33 @@ impl<W: Write> McpServer<W> {
                 {
                     return self.query_many(query, limit, token_budget, arguments);
                 }
+                let documents = self.documents.clone();
+                let answers = self.answers.clone();
                 let workspace = self.workspace_arg(arguments)?;
+                let root = workspace.descriptor.canonical_root();
+                // The answer is a function of the generation it was computed
+                // against, so the manifest digest is in the key and a cache hit
+                // can only ever describe this exact tree.
+                let key = AnswerKey::new(
+                    workspace.graph.workspace_id().to_string(),
+                    workspace.manifest_digest.clone(),
+                    query,
+                    limit,
+                    token_budget,
+                );
+                if let Some(cached) = answers.get(&key) {
+                    return Ok(cached);
+                }
                 let answer =
                     workspace
                         .graph
                         .query_budgeted(query, limit, AnswerBudget::new(token_budget));
-                let root = workspace.descriptor.canonical_root();
                 let hits = answer
                     .value
                     .iter()
                     .map(|hit| {
                         let mut value = json!(hit);
-                        if let Some(context) = crate::context::enrich(&hit.node, root) {
+                        if let Some(context) = crate::context::enrich(&documents, &hit.node, root) {
                             value["context"] = context;
                         }
                         if let Some(ty) = workspace.symbol_types.get(hit.node.id.as_str()) {
@@ -471,19 +495,22 @@ impl<W: Write> McpServer<W> {
                         value
                     })
                     .collect::<Vec<_>>();
-                Ok(json!({
+                let value = json!({
                     "workspaceId": workspace.graph.workspace_id().to_string(),
                     "root": root.display().to_string(),
                     "hits": hits,
                     "estimatedTokens": answer.estimated_tokens,
                     "truncated": answer.truncated,
-                }))
+                });
+                answers.put(key, value.clone());
+                Ok(value)
             }
             "explain" => {
                 let node = required_str(arguments, "node")?;
                 let limit = optional_usize(arguments, "limit", 50)?;
                 let token_budget =
                     optional_usize(arguments, "token_budget", DEFAULT_ANSWER_TOKENS)?;
+                let documents = self.documents.clone();
                 let workspace = self.workspace_arg(arguments)?;
                 let id = resolve_node(&workspace.graph, node)?;
                 let answer = workspace
@@ -492,6 +519,7 @@ impl<W: Write> McpServer<W> {
                     .ok_or_else(|| format!("node disappeared: {id}"))?;
                 let mut explanation = json!(answer.value);
                 if let Some(context) = crate::context::enrich(
+                    &documents,
                     &answer.value.node,
                     workspace.descriptor.canonical_root(),
                 ) {
@@ -561,6 +589,7 @@ impl<W: Write> McpServer<W> {
             "compare" => {
                 let left = required_str(arguments, "left")?;
                 let right = required_str(arguments, "right")?;
+                let documents = self.documents.clone();
                 let workspace = self.workspace_arg(arguments)?;
                 let left = resolve_node(&workspace.graph, left)?;
                 let right = resolve_node(&workspace.graph, right)?;
@@ -568,7 +597,9 @@ impl<W: Write> McpServer<W> {
                 let side = |id: &NodeId| {
                     let explanation = workspace.graph.explain(id, 512)?;
                     let mut value = json!(explanation.node);
-                    if let Some(context) = crate::context::enrich(&explanation.node, root) {
+                    if let Some(context) =
+                        crate::context::enrich(&documents, &explanation.node, root)
+                    {
                         value["context"] = context;
                     }
                     if let Some(ty) = workspace.symbol_types.get(explanation.node.id.as_str()) {
@@ -600,8 +631,10 @@ impl<W: Write> McpServer<W> {
                     })
                     .unwrap_or_default();
                 let max = optional_usize(arguments, "max", 50)?.clamp(1, 500);
+                let documents = self.documents.clone();
                 let workspace = self.workspace_arg(arguments)?;
                 crate::ast::query(
+                    &documents,
                     workspace.descriptor.canonical_root(),
                     &path,
                     query,
@@ -614,15 +647,23 @@ impl<W: Write> McpServer<W> {
                 let path = crate::ast::safe_relative(path)
                     .ok_or_else(|| "path must be workspace-relative".to_owned())?;
                 let depth = optional_usize(arguments, "depth", 8)?.min(16);
+                let documents = self.documents.clone();
                 let workspace = self.workspace_arg(arguments)?;
-                crate::ast::parse(workspace.descriptor.canonical_root(), &path, depth)
+                crate::ast::parse(
+                    &documents,
+                    workspace.descriptor.canonical_root(),
+                    &path,
+                    depth,
+                )
             }
             "tree" => {
                 let node = required_str(arguments, "node")?;
                 let depth = optional_usize(arguments, "depth", 4)?.clamp(1, 8);
+                let documents = self.documents.clone();
                 let workspace = self.workspace_arg(arguments)?;
                 let id = resolve_node(&workspace.graph, node)?;
                 let tree = crate::diagnostics::containment_tree(
+                    &documents,
                     &workspace.graph,
                     &id,
                     depth,
@@ -869,6 +910,8 @@ impl<W: Write> McpServer<W> {
                 }))
             }
             "status" => {
+                let documents = self.documents.stats();
+                let answers = self.answers.stats();
                 let workspace = self.workspace_arg(arguments)?;
                 let coverage = workspace.graph.coverage();
                 Ok(json!({
@@ -884,6 +927,20 @@ impl<W: Write> McpServer<W> {
                     "unsupportedFiles": workspace.unsupported_files,
                     "recoveredFiles": workspace.recovered_files,
                     "failedFiles": workspace.failed_files,
+                    // What the caches saved, so a slow call can be read against
+                    // the work it repeated instead of the work it did.
+                    "documents": {
+                        "held": self.documents.len(),
+                        "hits": documents.hits,
+                        "misses": documents.misses,
+                        "queryHits": documents.query_hits,
+                        "queryMisses": documents.query_misses,
+                    },
+                    "answers": {
+                        "held": self.answers.len(),
+                        "hits": answers.hits,
+                        "misses": answers.misses,
+                    },
                 }))
             }
             other => Err(format!("unknown tool: {other}")),
@@ -1037,11 +1094,7 @@ impl<W: Write> McpServer<W> {
     ///
     /// The root in a tool call is explicit, so the caller cannot rely on the
     /// active-workspace cache: without this, every call walked the tree,
-    /// fingerprinted it by reading every byte, and loaded the graph out of the
-    /// store before answering one question. A held graph is served while it is
-    /// fresh (inside [`SCOPED_CACHE_TTL`], or while its fingerprint still
-    /// matches the tree), and rebuilt otherwise.
-    /// Host context for a root this call named.
+    /// Host context for a root this call named, or one derived from it.
     fn host_for_root(&mut self, root: &Path) -> Result<HostContext, String> {
         if let Some(host) = self.workspaces.get(root) {
             return Ok(host.clone());
@@ -1058,10 +1111,19 @@ impl<W: Write> McpServer<W> {
         Ok(host)
     }
 
+    /// Serve one workspace root's graph, rebuilding only when its sources moved.
+    ///
+    /// The root in a tool call is explicit, so the caller cannot rely on the
+    /// active-workspace cache: without this, every call walked the tree,
+    /// fingerprinted it by reading every byte, and loaded the graph out of the
+    /// store before answering one question. A held graph is served while it is
+    /// fresh (inside [`SCOPED_CACHE_TTL`], or while its fingerprint still
+    /// matches the tree), and rebuilt otherwise.
     fn refresh_scoped_graph(&mut self, canonical: &Path, host: &HostContext) -> Result<(), String> {
         let dirty = self.dirty.load(Ordering::SeqCst);
         if let Some(entry) = self.scoped_graphs.get(canonical) {
             if !dirty && entry.checked.elapsed() < SCOPED_CACHE_TTL {
+                trace_graph("reused (fresh)", canonical);
                 return Ok(());
             }
             if !dirty && manifest_digest(host, canonical).is_ok_and(|digest| digest == entry.digest)
@@ -1069,6 +1131,7 @@ impl<W: Write> McpServer<W> {
                 if let Some(entry) = self.scoped_graphs.get_mut(canonical) {
                     entry.checked = Instant::now();
                 }
+                trace_graph("reused (digest)", canonical);
                 return Ok(());
             }
         }
@@ -1091,6 +1154,7 @@ impl<W: Write> McpServer<W> {
                 },
             );
             self.dirty.store(false, Ordering::SeqCst);
+            trace_graph("patched", canonical);
             return Ok(());
         }
         let graph = load_workspace(host, canonical, self.scip_index.as_deref())?;
@@ -1106,6 +1170,7 @@ impl<W: Write> McpServer<W> {
         // The rebuild just read the tree this watcher flagged, so the flag is
         // satisfied; leaving it set would reload on the next call as well.
         self.dirty.store(false, Ordering::SeqCst);
+        trace_graph("loaded", canonical);
         Ok(())
     }
 
@@ -1209,15 +1274,24 @@ impl<W: Write> McpServer<W> {
 
     fn activate(&mut self, host: HostContext, source: &'static str) {
         let root = host.root.clone();
+        let previous = self
+            .host
+            .as_ref()
+            .and_then(|host| host.root.as_deref())
+            .map(canonical_key);
+        let next = root.as_deref().map(canonical_key);
         self.host = Some(host);
         self.host_explicit = true;
         self.identity_source = source;
-        self.scoped_graphs.clear();
-        self.watcher = None;
-        if self.watch_enabled
-            && let Some(root) = root
-        {
-            self.start_watcher(&root);
+        // The graphs stay. Each is keyed by its canonical root and revalidated
+        // against the manifest digest before it answers, so switching workspaces
+        // keeps the one just left warm instead of rebuilding it on the way back;
+        // only the watch, which follows one root, has to move.
+        if self.watch_enabled && previous != next {
+            self.watcher = None;
+            if let Some(root) = root {
+                self.start_watcher(&root);
+            }
         }
     }
 
@@ -1323,6 +1397,16 @@ fn canonical_root(root: &str) -> Result<PathBuf, String> {
 
 fn canonical_key(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Report why a scoped graph was served or rebuilt under `CODEL_TRACE_CACHE`.
+///
+/// A warm call should say "reused"; a "loaded" after a workspace switch means
+/// the graph cache dropped the workspace that was just left.
+fn trace_graph(reason: &str, canonical: &Path) {
+    if std::env::var_os("CODEL_TRACE_CACHE").is_some() {
+        eprintln!("codel-trace: graph {reason} {}", canonical.display());
+    }
 }
 
 /// Whether a watched path is a change the graph could see.

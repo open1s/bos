@@ -939,3 +939,5 @@ mod tests {
         assert_eq!(graph.coverage().files, 1);
     }
 }
+
+// probe4

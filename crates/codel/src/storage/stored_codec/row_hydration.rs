@@ -1086,6 +1086,7 @@ fn hydrate_v2_rows<F>(
 where
     F: FnMut(StoredDecodeCheckpoint) -> std::ops::ControlFlow<()>,
 {
+    let setup = std::env::var_os("CODEL_TIMING").map(|_| std::time::Instant::now());
     // #415: a ZBS3 wrapper carries a sparse present-null sidecar around an
     // inner ZBS2 blob. Strip it so the hydration below runs on the ZBS2 body,
     // and re-insert the present explicit nulls for hydrated rows (see the
@@ -1098,7 +1099,24 @@ where
     if !is_columnar_stored_magic(bytes) {
         return Ok(StoredDecodeRun::Complete(StoredV2RowHydrationResult::NotV2));
     }
-    let present_null_set: HashSet<(u32, u32)> = present_nulls.iter().copied().collect();
+    // Only a hydration that reads a column can meet a present explicit null: an
+    // identity-only read (no fields) never consults the sidecar, so it must not
+    // pay to hash every entry of one - a big segment carries hundreds of
+    // thousands, and that hash is a whole-column cost paid for a handful of
+    // rows.
+    let present_null_set: HashSet<(u32, u32)> =
+        if source_fields.is_none_or(|fields| !fields.is_empty()) {
+            present_nulls.iter().copied().collect()
+        } else {
+            HashSet::new()
+        };
+    if let Some(start) = setup {
+        eprintln!(
+            "codel-timing: stored-sidecar {} present nulls, {} ms setup",
+            present_nulls.len(),
+            start.elapsed().as_millis()
+        );
+    }
     let directory = parse_v2_directory(&bytes[4..])?;
     let id_index = directory
         .columns

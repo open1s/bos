@@ -72,5 +72,11 @@ uuid = { version = "1.29.0", features = ["v4"] }
 [dev-dependencies]
 tempfile = "3"
 
+# The checked-in pipeline baseline (benches/baseline.json) is produced by this
+# harness-less binary: criterion is not a dependency of this crate.
+[[bench]]
+name = "pipeline"
+harness = false
+
 [lints.rust]
 linker_messages = "allow"

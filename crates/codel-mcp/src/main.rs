@@ -1,8 +1,10 @@
 //! codel MCP server: stdio by default, optional JSON-RPC over HTTP.
 
 mod ast;
+mod cache;
 mod context;
 mod diagnostics;
+mod documents;
 mod http;
 mod protocol;
 mod server;

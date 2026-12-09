@@ -1,0 +1,189 @@
+{
+  "generated_at": "2026-12-09",
+  "host": {
+    "arch": "aarch64",
+    "os": "macos"
+  },
+  "workloads": [
+    {
+      "counts": {
+        "compact_documents": 4501,
+        "compact_segments": 3,
+        "documents": 4500,
+        "documents_read": 4501,
+        "documents_written": 4500,
+        "edges": 2500,
+        "files": 501,
+        "nodes": 2000
+      },
+      "name": "small",
+      "stages": {
+        "cold_index": {
+          "p50_ms": 18.549
+        },
+        "cold_index_graph_build": {
+          "p50_ms": 5.253
+        },
+        "cold_index_parse": {
+          "p50_ms": 13.346
+        },
+        "compact": {
+          "p50_ms": 39.153
+        },
+        "load_decode": {
+          "p50_ms": 2.527
+        },
+        "load_open": {
+          "p50_ms": 0.097
+        },
+        "load_reconcile": {
+          "p50_ms": 2.524
+        },
+        "load_reconstruct": {
+          "p50_ms": 1.134
+        },
+        "load_total": {
+          "p50_ms": 5.44
+        },
+        "load_validate": {
+          "p50_ms": 0.259
+        },
+        "refresh_nochange": {
+          "p50_ms": 7.111
+        },
+        "save_add_one_file": {
+          "p50_ms": 33.596
+        },
+        "save_delete_one_file": {
+          "p50_ms": 31.214
+        },
+        "save_full": {
+          "p50_ms": 37.568
+        },
+        "save_incremental": {
+          "p50_ms": 31.427
+        }
+      }
+    },
+    {
+      "counts": {
+        "compact_documents": 45001,
+        "compact_segments": 3,
+        "documents": 45000,
+        "documents_read": 45001,
+        "documents_written": 45000,
+        "edges": 25000,
+        "files": 5001,
+        "nodes": 20000
+      },
+      "name": "medium",
+      "stages": {
+        "cold_index": {
+          "p50_ms": 199.629
+        },
+        "cold_index_graph_build": {
+          "p50_ms": 69.198
+        },
+        "cold_index_parse": {
+          "p50_ms": 130.684
+        },
+        "compact": {
+          "p50_ms": 166.604
+        },
+        "load_decode": {
+          "p50_ms": 23.234
+        },
+        "load_open": {
+          "p50_ms": 0.425
+        },
+        "load_reconcile": {
+          "p50_ms": 23.854
+        },
+        "load_reconstruct": {
+          "p50_ms": 11.602
+        },
+        "load_total": {
+          "p50_ms": 40.433
+        },
+        "load_validate": {
+          "p50_ms": 3.903
+        },
+        "refresh_nochange": {
+          "p50_ms": 23.112
+        },
+        "save_add_one_file": {
+          "p50_ms": 56.19
+        },
+        "save_delete_one_file": {
+          "p50_ms": 54.639
+        },
+        "save_full": {
+          "p50_ms": 163.668
+        },
+        "save_incremental": {
+          "p50_ms": 57.268
+        }
+      }
+    },
+    {
+      "counts": {
+        "compact_documents": 52998,
+        "compact_segments": 3,
+        "documents": 52997,
+        "documents_read": 52998,
+        "documents_written": 52997,
+        "edges": 39997,
+        "files": 1001,
+        "nodes": 13000
+      },
+      "name": "dense",
+      "stages": {
+        "cold_index": {
+          "p50_ms": 82.303
+        },
+        "cold_index_graph_build": {
+          "p50_ms": 45.178
+        },
+        "cold_index_parse": {
+          "p50_ms": 37.22
+        },
+        "compact": {
+          "p50_ms": 194.7
+        },
+        "load_decode": {
+          "p50_ms": 27.463
+        },
+        "load_open": {
+          "p50_ms": 0.563
+        },
+        "load_reconcile": {
+          "p50_ms": 33.628
+        },
+        "load_reconstruct": {
+          "p50_ms": 16.902
+        },
+        "load_total": {
+          "p50_ms": 52.798
+        },
+        "load_validate": {
+          "p50_ms": 5.014
+        },
+        "refresh_nochange": {
+          "p50_ms": 25.051
+        },
+        "save_add_one_file": {
+          "p50_ms": 61.555
+        },
+        "save_delete_one_file": {
+          "p50_ms": 62.148
+        },
+        "save_full": {
+          "p50_ms": 189.919
+        },
+        "save_incremental": {
+          "p50_ms": 63.028
+        }
+      }
+    }
+  ]
+}

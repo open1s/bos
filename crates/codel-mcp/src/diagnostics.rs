@@ -157,6 +157,7 @@ pub fn dead_code(graph: &CodeGraph, max: usize) -> Value {
 /// both answer from here, so the two surfaces cannot drift apart.
 #[must_use]
 pub fn containment_tree(
+    documents: &crate::documents::Documents,
     graph: &CodeGraph,
     id: &NodeId,
     depth: usize,
@@ -167,14 +168,16 @@ pub fn containment_tree(
     if depth == 0 {
         return Some(value);
     }
-    if let Some(context) = crate::context::enrich(&explanation.node, root) {
+    if let Some(context) = crate::context::enrich(documents, &explanation.node, root) {
         value["context"] = context;
     }
     let children = explanation
         .outgoing
         .iter()
         .filter(|neighbor| neighbor.edge.kind == EdgeKind::Contains)
-        .filter_map(|neighbor| containment_tree(graph, &neighbor.node.id, depth - 1, root))
+        .filter_map(|neighbor| {
+            containment_tree(documents, graph, &neighbor.node.id, depth - 1, root)
+        })
         .collect::<Vec<_>>();
     value["children"] = Value::Array(children);
     Some(value)
