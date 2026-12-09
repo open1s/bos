@@ -68,6 +68,7 @@ use serde_json::Value;
 
 use crate::WorkspaceId;
 use crate::graph::{CodeGraph, GraphCoverage, GraphEdge, GraphNode, GraphSnapshot};
+use crate::storage::SeqNo;
 use crate::storage::StorageError;
 use crate::storage::segment::SegmentId;
 use crate::storage::shard::{LiveTypedRow, Shard, ShardConfig, ShardSnapshot, StoredTypedDoc};
@@ -114,8 +115,9 @@ const EDGE_DOC_PREFIX: &str = "edge:";
 /// Top-level field a graph document keeps its own content fingerprint in.
 ///
 /// The engine publishes every top-level field as a doc-values column, so this
-/// one doubles as the change-detection index: [`ShardSnapshot::numeric_values`]
-/// answers `document id -> stored fingerprint` without decoding a body.
+/// one doubles as the change-detection index: a save reads the stored
+/// fingerprint of every live document from that column, without decoding a
+/// body and without a per-document entry in the manifest.
 const FINGERPRINT_FIELD: &str = "f";
 
 /// Top-level field a graph document keeps its body in.
@@ -881,44 +883,82 @@ impl GraphStore {
                 }
             },
         };
-        // What the stored generation records behind each path, and whether this
-        // save may extend it at all: the manifest must name what stands behind
-        // each path, and the shard must hold exactly the documents it counted. A
-        // generation an earlier schema wrote, or one an interrupted save left
-        // half written, is replaced whole instead - and then publishes the
-        // summaries that make the save after it incremental.
-        let summaries: Option<&BTreeMap<String, PathDocuments>> =
-            previous.as_ref().and_then(|manifest| {
-                // The side-car naming this generation already answers whether
-                // the shard holds what the manifest counted: no shard write
-                // happened after the save that wrote it. Counting the live
-                // documents answers the same question when it does not, and that
-                // count builds the snapshot's version table - the one cost a
-                // no-change refresh of a large graph must not pay. The shard
-                // holds one document the manifest does not count, the manifest
-                // document the save appends with it, so the count that adds up
-                // is the recorded one plus that document.
-                let counted = at_published_generation || {
-                    let manifest_live = usize::from(
-                        snapshot
-                            .doc(GRAPH_MANIFEST_DOC)
-                            .ok()
-                            .flatten()
-                            .is_some(),
-                    );
-                    snapshot.live_docs() == manifest.document_count + manifest_live
-                };
-                let extends = extend && !manifest.paths.is_empty() && counted;
-                if std::env::var_os("CODEL_TIMING").is_some() {
-                    eprintln!(
-                        "codel-timing: store-extend extend={extends} sidecar={at_published_generation} counted={counted} manifest={} paths={}",
-                        manifest.document_count,
-                        manifest.paths.len()
-                    );
-                }
-                extends.then_some(&manifest.paths)
+        // What the stored generation records behind each path, the sequence
+        // number it was published at, and whether this save may extend it at
+        // all.
+        //
+        // The document that carries the manifest is the last one the save that
+        // published it wrote, so every document of that generation sits at or
+        // below its number and every document a writer appended afterwards sits
+        // above it. That is the watermark the fingerprint scan below starts from,
+        // and it is what lets a save that cannot extend pay for the documents
+        // that moved instead of for the whole generation. A side-car naming this
+        // very generation answers it without a shard read: no write happened
+        // after the save that published it - an append, a delete and a merge
+        // each number the next generation - so the top of the range is the
+        // watermark and the scan visits nothing.
+        let manifest_doc = if at_published_generation || previous.is_none() {
+            None
+        } else {
+            snapshot.doc(GRAPH_MANIFEST_DOC).ok().flatten()
+        };
+        // The shard holds one document the manifest does not count, the manifest
+        // document the save appends with it, so the count that adds up is the
+        // recorded one plus that document. Counting the live documents builds
+        // the snapshot's version table - the one cost a no-change refresh of a
+        // large graph must not pay.
+        let counted = at_published_generation
+            || previous.as_ref().is_some_and(|manifest| {
+                snapshot.live_docs()
+                    == manifest.document_count + usize::from(manifest_doc.is_some())
             });
-        let incremental = summaries.is_some();
+        // A delete recorded above the manifest's own number hides a document the
+        // manifest counted: the shard no longer holds what it described, so no
+        // per-path summary of it can be trusted.
+        let deleted_after = manifest_doc.as_ref().is_some_and(|doc| {
+            snapshot
+                .deletes()
+                .values()
+                .any(|delete_seq| *delete_seq > doc.seq_no)
+        });
+        // The record of what stands behind each path. A save extends from it,
+        // and a save that cannot extend still reads it: a path whose fresh
+        // summary equals the stored one holds the same documents either way, so
+        // it is the list of paths that need no lookup at all.
+        let summaries: Option<&BTreeMap<String, PathDocuments>> = previous
+            .as_ref()
+            .map(|manifest| &manifest.paths)
+            .filter(|paths| !paths.is_empty() && !deleted_after);
+        // Extending needs the manifest to name what stands behind each path and
+        // the shard to hold exactly the documents it counted: a generation an
+        // earlier schema wrote, or one an interrupted save left half written, is
+        // replaced whole instead - and then publishes the summaries that make
+        // the save after it incremental.
+        let extends = extend && summaries.is_some() && counted;
+        // The rows this save has to read to learn what the shard holds: none when
+        // nothing moved after the publish, the ones above the watermark when the
+        // manifest still describes the rest, and the whole generation when there
+        // is no record to start from.
+        let watermark: Option<SeqNo> = match summaries {
+            None => None,
+            Some(_) if at_published_generation => Some(SeqNo::MAX),
+            Some(_) => manifest_doc.as_ref().map(|doc| doc.seq_no),
+        };
+        if std::env::var_os("CODEL_TIMING").is_some() {
+            eprintln!(
+                "codel-timing: store-extend extend={extends} sidecar={at_published_generation} counted={counted} manifest={} paths={} scanned={}",
+                previous
+                    .as_ref()
+                    .map_or(0, |manifest| manifest.document_count),
+                previous.as_ref().map_or(0, |manifest| manifest.paths.len()),
+                if extends {
+                    "none".to_owned()
+                } else {
+                    watermark.map_or_else(|| "whole".to_owned(), |since| format!("above {since}"))
+                }
+            );
+        }
+        let incremental = extends;
         // A path the caller says is unchanged is carried only when the stored
         // generation names it: the manifest is the record of what the shard
         // holds, and a path it does not name holds nothing to carry. The set
@@ -936,22 +976,44 @@ impl GraphStore {
         // generation this save extends needs none of it - it keeps each path's
         // stored contribution to the digest instead of re-deriving it from the
         // fingerprints of documents it is not written.
+        //
+        // The table is keyed by the same id hash the walk folds, and the
+        // streaming read hands each row over instead of building a
+        // `doc_id -> value` map: a full save of a large graph then costs one
+        // hash per stored document rather than a cloned id string and a second
+        // hash, which is what made this phase the bulk of the save.
         let phase = Phase::start("stored-fingerprints");
-        let stored: Option<HashMap<String, u64>> = if incremental {
+        let stored: Option<FxHashMap<u64, u64>> = if incremental {
             None
         } else {
-            Some(
-                snapshot
-                    .numeric_values(FINGERPRINT_FIELD)
-                    .map_err(|error| {
-                        StoreError::Corrupt(format!(
-                            "graph fingerprints could not be read: {error}"
-                        ))
-                    })?
-                    .into_iter()
-                    .map(|(id, bits)| (id, decode_number(bits)))
-                    .collect(),
-            )
+            // A save that has a watermark only asks what moved above it; the
+            // documents below it are the ones the manifest counted, and their
+            // paths say whether they still stand.
+            let capacity = if watermark.is_some() {
+                0
+            } else {
+                usize::try_from(snapshot.doc_count()).unwrap_or(0)
+            };
+            let mut table: FxHashMap<u64, u64> =
+                FxHashMap::with_capacity_and_hasher(capacity, Default::default());
+            let mut visit = |id: &str, value: Option<i64>| {
+                // A stored row that carries no fingerprint - one an older
+                // schema wrote - matches nothing, so the save writes that
+                // document back with the column it now has.
+                if let Some(bits) = value {
+                    table.insert(fold(FNV_OFFSET, id.as_bytes()), decode_number(bits));
+                }
+            };
+            match watermark {
+                Some(since) => {
+                    snapshot.for_each_live_number_after(FINGERPRINT_FIELD, since, &mut visit)
+                }
+                None => snapshot.for_each_live_number(FINGERPRINT_FIELD, &mut visit),
+            }
+            .map_err(|error| {
+                StoreError::Corrupt(format!("graph fingerprints could not be read: {error}"))
+            })?;
+            Some(table)
         };
         drop(phase);
 
@@ -1224,7 +1286,6 @@ impl GraphStore {
                 }
             }
         }
-        drop(snapshot);
         drop(phase);
 
         let mut writes: Vec<(String, Value)> = Vec::with_capacity(pending.len());
@@ -1234,17 +1295,19 @@ impl GraphStore {
                 .zip(held.get(&document.document.0).map(|(stored, _)| *stored))
                 .is_some_and(|(fresh, stored)| fresh == stored);
             if !unchanged {
+                let (id, body) = document.document;
+                let fingerprint = document.fingerprint.unwrap_or_default();
                 // A generation this save extends starts from the digest it
                 // published, so what it writes goes back in - under every path
                 // the document names - on top of the copies it takes out below.
-                if incremental && let Some(fingerprint) = document.fingerprint {
+                if incremental && document.fingerprint.is_some() {
                     digest = digest.wrapping_add(document_contribution(
-                        &document.document.0,
+                        &id,
                         fingerprint,
                         document.paths,
                     ));
                 }
-                writes.push(document.document);
+                writes.push((id, document_envelope(fingerprint, document.paths, &body)?));
             }
         }
 
@@ -1253,18 +1316,53 @@ impl GraphStore {
         // changed path, a document the new graph dropped; for a generation read
         // whole, also what an interrupted save appended without ever recording
         // it in a manifest.
+        //
+        // The stored table is keyed by the id hash the walk folds, so finding
+        // those is one set lookup per stored document and no string hash at all.
+        // Their ids come back from the identity columns in a second pass, and
+        // only when the generation does drop something: a save that drops
+        // nothing - every save of a graph whose shard agrees with it - never
+        // decodes an id to name it.
         let removed: Vec<String> = match &stored {
-            Some(stored) => stored
-                .keys()
-                .filter(|id| !ids.contains(&fold(FNV_OFFSET, id.as_bytes())))
-                .cloned()
-                .collect(),
+            Some(stored) => {
+                let dropped: FxHashSet<u64> = stored
+                    .keys()
+                    .filter(|hash| !ids.contains(hash))
+                    .copied()
+                    .collect();
+                if dropped.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut removed = Vec::with_capacity(dropped.len());
+                    let mut visit = |id: &str| {
+                        if dropped.contains(&fold(FNV_OFFSET, id.as_bytes())) {
+                            removed.push(id.to_owned());
+                        }
+                    };
+                    // The dropped ids are the ones the stored table named, and
+                    // that table is the watermark's rows and no others: naming
+                    // them costs a walk of the same rows.
+                    match watermark {
+                        Some(since) => snapshot.for_each_live_id_after(since, &mut visit),
+                        None => snapshot.for_each_live_id(&mut visit),
+                    }
+                    .map_err(|error| {
+                        StoreError::Corrupt(format!(
+                            "graph document ids could not be read: {error}"
+                        ))
+                    })?;
+                    removed
+                }
+            }
             None => stale
                 .iter()
                 .filter(|id| !ids.contains(&fold(FNV_OFFSET, id.as_bytes())))
                 .cloned()
                 .collect(),
         };
+        // Held until here for the identity pass above: the shard view is what
+        // names the documents this generation drops.
+        drop(snapshot);
 
         if incremental {
             // The copies behind a changed path that this save replaces or drops
@@ -1906,9 +2004,12 @@ struct RecordedDocument {
     paths: DocumentPaths,
     /// Encoded body bytes, checked against [`MAX_STORE_BYTES`].
     bytes: u64,
-    /// The id and envelope to append, when the shard does not already hold
-    /// exactly this content.
-    written: Option<(String, Value)>,
+    /// The id and encoded body to append, when the shard does not already hold
+    /// exactly this content. The envelope around the body is built only once
+    /// the save knows it appends the document: a full save walks every
+    /// document and most of them stand still, so building one here would
+    /// materialise a parse tree per document only to drop it again.
+    written: Option<(String, Vec<u8>)>,
 }
 
 /// A document a save built and may append, with what decides whether it has to.
@@ -1917,8 +2018,8 @@ struct PendingWrite {
     paths: DocumentPaths,
     /// The fingerprint of the body it carries.
     fingerprint: Option<u64>,
-    /// The id and envelope to append.
-    document: (String, Value),
+    /// The id and encoded body to append.
+    document: (String, Vec<u8>),
 }
 
 /// Write one edge's document id, with `ordinal`'s suffix, into `buffer`.
@@ -1964,7 +2065,7 @@ fn edge_document_id_hash(edge: &GraphEdge, ordinal: u32) -> u64 {
 /// is never encoded at all.
 fn record_document(
     id: &str,
-    stored: Option<&HashMap<String, u64>>,
+    stored: Option<&FxHashMap<u64, u64>>,
     unchanged: bool,
     paths: DocumentPaths,
     encode: impl FnOnce() -> serde_json::Result<Vec<u8>>,
@@ -1984,32 +2085,49 @@ fn record_document(
     }
     let bytes = encode()?;
     let fingerprint = content_fingerprint(paths, &bytes);
-    let written = if stored.and_then(|stored| stored.get(id).copied()) == Some(fingerprint) {
+    let encoded_bytes = bytes.len() as u64;
+    // The table is keyed by the id hash computed above, so this asks the shard
+    // what it holds for this very document without a string compare.
+    let written = if stored.and_then(|stored| stored.get(&id_hash).copied()) == Some(fingerprint) {
         None
     } else {
-        // The envelope keeps the fingerprint and the paths the document belongs
-        // to on top level, where the engine publishes them as doc-values
-        // columns: the body is re-parsed from the bytes the fingerprint was
-        // taken over instead of serialised twice, and a later save finds the
-        // document by path without reading either.
-        let mut envelope = serde_json::Map::with_capacity(4);
-        envelope.insert(FINGERPRINT_FIELD.to_owned(), Value::from(fingerprint));
-        if let Some(path) = paths.0 {
-            envelope.insert(PATH_FIELD.to_owned(), Value::from(path));
-        }
-        if let Some(path) = paths.1 {
-            envelope.insert(TARGET_PATH_FIELD.to_owned(), Value::from(path));
-        }
-        envelope.insert(BODY_FIELD.to_owned(), serde_json::from_slice(&bytes)?);
-        Some((id.to_owned(), Value::Object(envelope)))
+        // The body travels as the bytes the fingerprint was taken over, and
+        // [`document_envelope`] wraps it in the doc-values envelope when the
+        // save appends it: a document whose paths all stand still is dropped
+        // before that, so it never becomes a parse tree.
+        Some((id.to_owned(), bytes))
     };
     Ok(RecordedDocument {
         id_hash,
         fingerprint: Some(fingerprint),
         paths,
-        bytes: bytes.len() as u64,
+        bytes: encoded_bytes,
         written,
     })
+}
+
+/// The document a save appends: the body under the doc-values envelope.
+///
+/// The envelope keeps the fingerprint and the paths the document belongs to on
+/// top level, where the engine publishes them as doc-values columns: the body
+/// is re-parsed from the bytes the fingerprint was taken over instead of
+/// serialised twice, and a later save finds the document by path without
+/// reading either.
+fn document_envelope(
+    fingerprint: u64,
+    paths: DocumentPaths,
+    body: &[u8],
+) -> Result<Value, StoreError> {
+    let mut envelope = serde_json::Map::with_capacity(4);
+    envelope.insert(FINGERPRINT_FIELD.to_owned(), Value::from(fingerprint));
+    if let Some(path) = paths.0 {
+        envelope.insert(PATH_FIELD.to_owned(), Value::from(path));
+    }
+    if let Some(path) = paths.1 {
+        envelope.insert(TARGET_PATH_FIELD.to_owned(), Value::from(path));
+    }
+    envelope.insert(BODY_FIELD.to_owned(), serde_json::from_slice(body)?);
+    Ok(Value::Object(envelope))
 }
 
 /// The integer a doc-values numeric column stores, decoded.
@@ -2191,6 +2309,63 @@ mod tests {
         assert!(
             loaded.nodes().any(|node| node.name == "src/renamed.rs"),
             "the load answers with the renamed graph"
+        );
+    }
+
+    #[test]
+    fn a_full_save_keeps_the_copies_it_holds_and_drops_a_stray_document() {
+        let directory = tempdir().expect("temp dir");
+        let workspace = WorkspaceId::new();
+        let store = GraphStore::new(directory.path(), workspace);
+        store.save(&graph_fixture(workspace)).expect("save");
+
+        let shard = Shard::open(store.shard_dir()).expect("shard");
+        let before = shard.snapshot();
+        let file_doc = format!("{NODE_DOC_PREFIX}file:src/main.rs");
+        let kept_seq = before
+            .doc(&file_doc)
+            .expect("read")
+            .expect("present")
+            .seq_no;
+        drop(shard);
+
+        // Another writer appended a document behind the generation the
+        // side-car names, so the shard holds one more than the manifest counts
+        // and the save cannot extend what it published: it publishes the whole
+        // graph instead. The appended copy carries the fingerprint column, as
+        // a document an interrupted graph save wrote does.
+        let ghost = format!("{NODE_DOC_PREFIX}ghost:src/ghost.rs");
+        Shard::open(store.shard_dir())
+            .expect("shard")
+            .append(vec![(
+                ghost.clone(),
+                serde_json::json!({
+                    FINGERPRINT_FIELD: 1234,
+                    PATH_FIELD: path_hash(Path::new("src/ghost.rs")),
+                    BODY_FIELD: { "name": "ghost" },
+                }),
+            )])
+            .expect("append");
+        store.save(&graph_fixture(workspace)).expect("full save");
+
+        let shard = Shard::open(store.shard_dir()).expect("shard");
+        let after = shard.snapshot();
+        assert_eq!(
+            after.doc(&file_doc).expect("read").expect("present").seq_no,
+            kept_seq,
+            "a document the shard already holds byte for byte is not appended again"
+        );
+        assert!(
+            after.doc(&ghost).expect("read").is_none(),
+            "the generation that replaced the published one drops what it does not hold"
+        );
+        drop(shard);
+
+        let loaded = store.load().expect("load").expect("graph");
+        assert_eq!(
+            loaded.nodes().count(),
+            graph_fixture(workspace).nodes().count(),
+            "the graph the full save published reads back whole"
         );
     }
 

@@ -1063,6 +1063,78 @@ impl ShardSnapshot {
         )
     }
 
+    /// Visit every live document once, with the value numeric `field` holds at
+    /// its row.
+    ///
+    /// The streaming counterpart of [`ShardSnapshot::numeric_values`]: a writer
+    /// that compares each stored value against a table it already holds pays the
+    /// column decode and one visit per document, where the bulk read costs a
+    /// cloned id string and a second hash for every row of the generation.
+    /// `None` is a row that holds no value for `field` - a document written
+    /// before the column existed, or one a segment carries no columns for - and
+    /// is the value a caller that compares by fingerprint reads as "not this
+    /// one".
+    ///
+    /// # Errors
+    ///
+    /// The side-car and identity errors [`ShardSnapshot::numeric_values`] has.
+    pub fn for_each_live_number(
+        &self,
+        field: &str,
+        visit: &mut impl FnMut(&str, Option<i64>),
+    ) -> Result<()> {
+        self.visit_live(Some(field), visit)
+    }
+
+    /// Visit the id of every live document once, decoding no column at all.
+    ///
+    /// For a writer that has to name the documents a generation no longer holds
+    /// - the few a shard holds and a manifest does not count - and so needs the
+    /// ids and none of their values.
+    ///
+    /// # Errors
+    ///
+    /// The identity errors [`ShardSnapshot::numeric_values`] has.
+    pub fn for_each_live_id(&self, visit: &mut impl FnMut(&str)) -> Result<()> {
+        self.visit_live(None, &mut |id, _| visit(id))
+    }
+
+    /// Visit every live document whose newest copy sits above `since`, with the
+    /// value numeric `field` holds at its row.
+    ///
+    /// The watermarked counterpart of [`ShardSnapshot::for_each_live_number`]:
+    /// a writer that holds a record of everything the shard held up to `since`
+    /// asks only what moved after it, so a segment whose rows all sit at or
+    /// below the watermark is skipped without decoding a column. The
+    /// newest-copy rule is the unconditional walk's, so a row this visits is
+    /// the copy the shard answers for that id today.
+    ///
+    /// # Errors
+    ///
+    /// The side-car and identity errors [`ShardSnapshot::numeric_values`] has.
+    pub fn for_each_live_number_after(
+        &self,
+        field: &str,
+        since: SeqNo,
+        visit: &mut impl FnMut(&str, Option<i64>),
+    ) -> Result<()> {
+        self.visit_live_after(Some(field), since, visit)
+    }
+
+    /// Visit the id of every live document whose newest copy sits above
+    /// `since`, decoding no column at all.
+    ///
+    /// The watermarked counterpart of [`ShardSnapshot::for_each_live_id`], for
+    /// a writer that has to name the documents a shard holds above the
+    /// generation it published.
+    ///
+    /// # Errors
+    ///
+    /// The identity errors [`ShardSnapshot::numeric_values`] has.
+    pub fn for_each_live_id_after(&self, since: SeqNo, visit: &mut impl FnMut(&str)) -> Result<()> {
+        self.visit_live_after(None, since, &mut |id, _| visit(id))
+    }
+
     /// `doc_id -> value of numeric `value_field``, for every live document
     /// whose numeric columns `fields` hold one of `terms`.
     ///
@@ -1250,6 +1322,101 @@ impl ShardSnapshot {
             }
         }
         Ok(ordinals.into_iter().collect())
+    }
+
+    /// Walk the live documents newest segment first, exactly once each, with the
+    /// value numeric `field` holds at that row.
+    ///
+    /// [`live_rows`](Self::live_rows) resolves the same rows into a map keyed by
+    /// document id; this hands each one to the caller instead, so a caller that
+    /// keeps its own table - keyed by its own hash of the id - or that only
+    /// collects the few documents a generation dropped pays no per-row map entry
+    /// and no cloned id string.
+    fn visit_live(
+        &self,
+        field: Option<&str>,
+        visit: &mut impl FnMut(&str, Option<i64>),
+    ) -> Result<()> {
+        let wanted: BTreeSet<&str> = field.into_iter().collect();
+        // The id hashes the engine already sorts rows by: a document id is 40
+        // bytes of path, and hashing it once per row beats the two string hashes
+        // a `HashSet<String>` pays to file it and to ask whether a copy is
+        // already resolved.
+        let mut seen: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
+        for meta in self.segments.iter().rev() {
+            let columns = match field {
+                Some(_) => self.segment_columns_of(&meta.id, Some(&wanted))?,
+                None => None,
+            };
+            let rows = u32::try_from(meta.doc_count).unwrap_or(u32::MAX);
+            let ordinals: Vec<u32> = (0..rows).collect();
+            // Identity only: the bodies are never decoded on this pass.
+            for (ordinal, doc_id, seq_no) in read_stored_ids(meta, &ordinals)? {
+                if !seen.insert(id_hash(doc_id.as_bytes())) {
+                    continue;
+                }
+                if self.is_deleted_at(&doc_id, seq_no) {
+                    continue;
+                }
+                let value = field.and_then(|field| {
+                    match columns.as_ref().and_then(|columns| columns.get(field)) {
+                        Some(Column::Numeric(column)) => column.get(ordinal),
+                        _ => None,
+                    }
+                });
+                visit(&doc_id, value);
+            }
+        }
+        Ok(())
+    }
+
+    /// The watermarked form of [`ShardSnapshot::visit_live`]: same resolution,
+    /// same order, but a segment whose newest row is at or below `since` holds
+    /// nothing the caller has not seen, so it is skipped without a column
+    /// decode.
+    fn visit_live_after(
+        &self,
+        field: Option<&str>,
+        since: SeqNo,
+        visit: &mut impl FnMut(&str, Option<i64>),
+    ) -> Result<()> {
+        let wanted: BTreeSet<&str> = field.into_iter().collect();
+        let mut seen: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
+        for meta in self.segments.iter().rev() {
+            if meta.max_seq_no <= since {
+                continue;
+            }
+            let columns = match field {
+                Some(_) => self.segment_columns_of(&meta.id, Some(&wanted))?,
+                None => None,
+            };
+            let rows = u32::try_from(meta.doc_count).unwrap_or(u32::MAX);
+            let ordinals: Vec<u32> = (0..rows).collect();
+            // Identity only: the bodies are never decoded on this pass.
+            for (ordinal, doc_id, seq_no) in read_stored_ids(meta, &ordinals)? {
+                // Marked before the watermark check: the newest copy of an id
+                // is the one the shard answers for, and one at or below the
+                // watermark is not this pass's business, but it still hides
+                // every older copy of the same id.
+                if !seen.insert(id_hash(doc_id.as_bytes())) {
+                    continue;
+                }
+                if seq_no <= since {
+                    continue;
+                }
+                if self.is_deleted_at(&doc_id, seq_no) {
+                    continue;
+                }
+                let value = field.and_then(|field| {
+                    match columns.as_ref().and_then(|columns| columns.get(field)) {
+                        Some(Column::Numeric(column)) => column.get(ordinal),
+                        _ => None,
+                    }
+                });
+                visit(&doc_id, value);
+            }
+        }
+        Ok(())
     }
 
     /// Resolve the rows `select` picks to the live documents behind them.
@@ -2708,6 +2875,107 @@ mod tests {
         assert_eq!(point.seq_no, live[0].seq_no);
         assert_eq!(point.source, live[0].source);
         assert!(snapshot.doc("c").unwrap().is_none());
+    }
+
+    #[test]
+    fn the_live_walk_visits_each_document_once_with_its_own_column_value() {
+        let (_dir, shard) = shard();
+        shard
+            .append(vec![
+                ("a".to_owned(), json!({ "f": 11 })),
+                ("b".to_owned(), json!({ "f": 22 })),
+                ("c".to_owned(), json!({ "text": "no column" })),
+            ])
+            .unwrap();
+        shard.append(vec![("a".to_owned(), json!({ "f": 33 }))]).unwrap();
+        shard.delete(vec!["b".to_owned()]).unwrap();
+        let snapshot = shard.snapshot();
+
+        let mut numbers: Vec<(String, Option<i64>)> = Vec::new();
+        snapshot
+            .for_each_live_number("f", &mut |id, value| numbers.push((id.to_owned(), value)))
+            .unwrap();
+        numbers.sort();
+        assert_eq!(
+            numbers,
+            vec![
+                ("a".to_owned(), Some(33.0_f64.to_bits() as i64)),
+                ("c".to_owned(), None),
+            ],
+            "newest copy per id, deletes dropped, and a row without the column \
+             visited with no value instead of skipped"
+        );
+
+        let mut ids: Vec<String> = Vec::new();
+        snapshot
+            .for_each_live_id(&mut |id| ids.push(id.to_owned()))
+            .unwrap();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec!["a".to_owned(), "c".to_owned()],
+            "the id walk answers the same live set without decoding a column"
+        );
+    }
+
+    #[test]
+    fn the_watermarked_walk_answers_only_what_moved_after_it() {
+        let (_dir, shard) = shard();
+        shard
+            .append(vec![
+                ("a".to_owned(), json!({ "f": 11 })),
+                ("b".to_owned(), json!({ "f": 22 })),
+            ])
+            .unwrap();
+        let snapshot = shard.snapshot();
+        let watermark = snapshot.doc("b").unwrap().expect("present").seq_no;
+        drop(snapshot);
+
+        shard.append(vec![("a".to_owned(), json!({ "f": 33 }))]).unwrap();
+        shard.delete(vec!["b".to_owned()]).unwrap();
+        let snapshot = shard.snapshot();
+
+        let mut visited: Vec<String> = Vec::new();
+        snapshot
+            .for_each_live_id_after(watermark, &mut |id| visited.push(id.to_owned()))
+            .unwrap();
+        assert_eq!(
+            visited,
+            vec!["a".to_owned()],
+            "only the copy appended after the watermark is visited, and the \
+             newest copy is the one that answers for it"
+        );
+
+        let mut numbers: Vec<(String, Option<i64>)> = Vec::new();
+        snapshot
+            .for_each_live_number_after("f", watermark, &mut |id, value| {
+                numbers.push((id.to_owned(), value));
+            })
+            .unwrap();
+        assert_eq!(
+            numbers,
+            vec![("a".to_owned(), Some(33.0_f64.to_bits() as i64))],
+            "the value is the one the newest copy carries, not the one below \
+             the watermark"
+        );
+
+        let mut none: Vec<String> = Vec::new();
+        snapshot
+            .for_each_live_id_after(u64::MAX, &mut |id| none.push(id.to_owned()))
+            .unwrap();
+        assert!(none.is_empty(), "nothing sits above the top of the range");
+
+        let mut all: Vec<String> = Vec::new();
+        snapshot
+            .for_each_live_id_after(0, &mut |id| all.push(id.to_owned()))
+            .unwrap();
+        all.sort();
+        assert_eq!(
+            all,
+            vec!["a".to_owned()],
+            "a watermark at the bottom is the unconditional walk, which drops \
+             the deleted document"
+        );
     }
 
     #[test]

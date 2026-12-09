@@ -5389,6 +5389,10 @@ impl react::tool::registry::AsyncTool for CodelTool {
         let workspace = self.workspace()?;
         let graph = &workspace.graph;
         let root = workspace.descriptor.canonical_root();
+        // One document cache for the whole call: a search enriches every hit
+        // from the file it lives in, so the bytes are read once per file
+        // instead of once per hit.
+        let documents = codel_mcp::documents::Documents::new();
         match action {
             "search" | "query" => {
                 let query = input
@@ -5410,7 +5414,9 @@ impl react::tool::registry::AsyncTool for CodelTool {
                     .iter()
                     .map(|hit| {
                         let mut value = serde_json::json!(hit);
-                        if let Some(context) = codel_mcp::context::enrich(&hit.node, root) {
+                        if let Some(context) =
+                            codel_mcp::context::enrich(&documents, &hit.node, root)
+                        {
                             value["context"] = context;
                         }
                         if let Some(ty) = workspace.symbol_types.get(hit.node.id.as_str()) {
@@ -5449,6 +5455,7 @@ impl react::tool::registry::AsyncTool for CodelTool {
                         ToolError::InvalidInput("path must be workspace-relative".to_string())
                     })?;
                     return codel_mcp::ast::parse(
+                        &documents,
                         root,
                         &path,
                         depth.unwrap_or(8).clamp(1, 16) as usize,
@@ -5477,7 +5484,7 @@ impl react::tool::registry::AsyncTool for CodelTool {
                             .ok_or_else(|| ToolError::Failed(format!("node disappeared: {id}")))?;
                         let mut value = serde_json::json!(explanation.value.node);
                         if let Some(context) =
-                            codel_mcp::context::enrich(&explanation.value.node, root)
+                            codel_mcp::context::enrich(&documents, &explanation.value.node, root)
                         {
                             value["context"] = context;
                         }
@@ -5502,6 +5509,7 @@ impl react::tool::registry::AsyncTool for CodelTool {
                 let id = resolve_codel_node(graph, node).map_err(ToolError::InvalidInput)?;
                 if view == "tree" {
                     let tree = codel_mcp::diagnostics::containment_tree(
+                        &documents,
                         graph,
                         &id,
                         depth.unwrap_or(4).clamp(1, 8) as usize,
@@ -5517,7 +5525,9 @@ impl react::tool::registry::AsyncTool for CodelTool {
                     )
                     .ok_or_else(|| ToolError::Failed(format!("node disappeared: {id}")))?;
                 let mut value = serde_json::json!(answer.value);
-                if let Some(context) = codel_mcp::context::enrich(&answer.value.node, root) {
+                if let Some(context) =
+                    codel_mcp::context::enrich(&documents, &answer.value.node, root)
+                {
                     value["context"] = context;
                 }
                 Ok(value)
@@ -5657,10 +5667,14 @@ impl react::tool::registry::AsyncTool for CodelTool {
                     .unwrap_or(50)
                     .clamp(1, 500) as usize;
                 match input.get("query").and_then(|value| value.as_str()) {
-                    Some(query) => codel_mcp::ast::query(root, &path, query, &captures, max)
-                        .map_err(ToolError::Failed),
-                    None => codel_mcp::ast::query_preset(root, &path, preset, &captures, max)
-                        .map_err(ToolError::Failed),
+                    Some(query) => {
+                        codel_mcp::ast::query(&documents, root, &path, query, &captures, max)
+                            .map_err(ToolError::Failed)
+                    }
+                    None => codel_mcp::ast::query_preset(
+                        &documents, root, &path, preset, &captures, max,
+                    )
+                    .map_err(ToolError::Failed),
                 }
             }
             "export" => {

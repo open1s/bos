@@ -37,6 +37,25 @@ fn main() {
         let shard = codel::storage::shard::Shard::open(store.shard_dir()).expect("shard");
         let snapshot = shard.snapshot();
         eprintln!("probe: shard live_docs {}", snapshot.live_docs());
+        let manifest_doc = snapshot
+            .doc(codel::graph_store::GRAPH_MANIFEST_DOC)
+            .ok()
+            .flatten();
+        eprintln!(
+            "probe: manifest doc live {} seq {:?}",
+            manifest_doc.is_some(),
+            manifest_doc.as_ref().map(|doc| doc.seq_no)
+        );
+        let sidecar = store.workspace_dir().join("graph.generation.json");
+        eprintln!(
+            "probe: side-car {}",
+            if sidecar.exists() {
+                "present"
+            } else {
+                "absent"
+            }
+        );
+        eprintln!("probe: shard deletes {}", snapshot.deletes().len());
         let started = std::time::Instant::now();
         let fingerprints = snapshot.numeric_values("f").expect("fingerprints");
         eprintln!(
@@ -49,6 +68,22 @@ fn main() {
         eprintln!(
             "probe: live_docs rebuilt in {} ms",
             started.elapsed().as_millis()
+        );
+        let big = snapshot
+            .segments()
+            .iter()
+            .max_by_key(|meta| meta.doc_count)
+            .expect("a segment")
+            .clone();
+        let wanted: std::collections::BTreeSet<&str> = ["f"].into_iter().collect();
+        let started = std::time::Instant::now();
+        let _ = snapshot
+            .segment_columns_of(&big.id, Some(&wanted))
+            .expect("f column");
+        eprintln!(
+            "probe: f column decode alone {} ms ({} docs)",
+            started.elapsed().as_millis(),
+            big.doc_count
         );
         let distinct: std::collections::HashSet<&std::path::Path> =
             graph.nodes().map(|node| node.path.as_path()).collect();
@@ -63,6 +98,38 @@ fn main() {
             value["manifest"]["paths"]
                 .as_object()
                 .map_or(0, serde_json::Map::len)
+        );
+        return;
+    }
+
+    if mode == "stream" {
+        let shard = codel::storage::shard::Shard::open(store.shard_dir()).expect("shard");
+        let snapshot = shard.snapshot();
+        let started = std::time::Instant::now();
+        let mut count = 0usize;
+        snapshot
+            .for_each_live_id(&mut |_id| count += 1)
+            .expect("ids");
+        eprintln!(
+            "probe: for_each_live_id {count} ids {} ms",
+            started.elapsed().as_millis()
+        );
+        let started = std::time::Instant::now();
+        let mut count = 0usize;
+        snapshot
+            .for_each_live_number("f", &mut |_id, value| count += usize::from(value.is_some()))
+            .expect("numbers");
+        eprintln!(
+            "probe: for_each_live_number {count} values {} ms",
+            started.elapsed().as_millis()
+        );
+        let started = std::time::Instant::now();
+        let mut count = 0usize;
+        snapshot.numeric_values("f").expect("values").len();
+        count += 1;
+        eprintln!(
+            "probe: numeric_values {count} {} ms",
+            started.elapsed().as_millis()
         );
         return;
     }
@@ -104,6 +171,25 @@ fn main() {
                 .save_with_digest_and_metadata(&graph, &digest, &BTreeMap::from_iter(metadata))
                 .expect("full save");
             eprintln!("probe: full save {} ms", started.elapsed().as_millis());
+        }
+        "stray" => {
+            // Another writer appended a document after the generation the
+            // side-car names: the save cannot extend and publishes in full.
+            let shard = codel::storage::shard::Shard::open(store.shard_dir()).expect("shard");
+            shard
+                .append(vec![(
+                    "stray-document".to_owned(),
+                    serde_json::json!({"stray": 1}),
+                )])
+                .expect("append");
+            let started = std::time::Instant::now();
+            store
+                .save_with_digest_and_metadata(&graph, &digest, &BTreeMap::from_iter(metadata))
+                .expect("stray save");
+            eprintln!(
+                "probe: stray full save {} ms",
+                started.elapsed().as_millis()
+            );
         }
         other => panic!("unknown mode {other}"),
     }
