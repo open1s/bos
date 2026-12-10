@@ -929,6 +929,32 @@ fn memory_capture_action(shell: &mut Shell, on: bool, cx: &mut Context<Shell>) {
     cx.notify();
 }
 
+/// Choose the generation-policy round's mode (issue #466).
+///
+/// A mode, not a switch, so the row offers the three names the builder reads:
+/// `off` runs nothing and is the shipped value, `observe` records the advice a
+/// policy would apply without touching the request, and `adaptive` writes the
+/// validated advice back.
+///
+/// The pick is stored CANONICALLY. `edit::apply` accepts the switch words a
+/// terminal types (`on`, `enabled`, `disabled`) and a hand-edited file may
+/// carry them, but the value that lands in the draft is the mode's own name -
+/// the file the builder reads then spells one of three modes, and a word that
+/// names none stays visible as `off` instead of being stored as a fourth value.
+/// Like every other row in this pane the pick lands on the draft; the pane's
+/// save is what commits it.
+pub(crate) fn generation_policy_action(shell: &mut Shell, key: &str, cx: &mut Context<Shell>) {
+    let Some(mode) = crate::settings::workspace::generation_policy_mode(key) else {
+        return;
+    };
+    preference_action(
+        shell,
+        |settings| &mut settings.workspace.agent.generation_policy,
+        mode.as_str(),
+        cx,
+    );
+}
+
 /// How much of a tool call the transcript shows.
 ///
 /// The reference's own modes, measured from its `TranscriptViewPolicy`
@@ -7907,6 +7933,7 @@ impl Shell {
         &self,
         cx: &mut Context<Shell>,
     ) -> (&'static str, &'static str, Vec<AnyElement>) {
+        let lang = self.state.lang;
         let mut rows = vec![
             // The wait one model request gets is the loop's own bound: the
             // engine's ceiling and the vendor's wire guard are this number.
@@ -7995,6 +8022,33 @@ impl Shell {
                         },
                         cx,
                     ),
+                )
+            },
+            {
+                // Issue #466's round is a MODE rather than a switch, so it is a
+                // select row: the three names the builder reads, one of them
+                // drawn. It sits below the switches because the persona control
+                // above it must keep its slot inside the pane's fold at the
+                // reference window size.
+                let current = crate::settings::workspace::generation_policy_mode(
+                    &self.state.draft().workspace.agent.generation_policy,
+                )
+                .map(|mode| mode.as_str().to_string())
+                .unwrap_or_else(|| String::from("off"));
+                self.select_row(
+                    SelectRow {
+                        id: "set-generation-policy",
+                        title: "settings.generationPolicyTitle",
+                        desc: Some("settings.generationPolicyDescription"),
+                        current,
+                        options: vec![
+                            ("off", tr(lang, "settings.generationPolicyOff")),
+                            ("observe", tr(lang, "settings.generationPolicyObserve")),
+                            ("adaptive", tr(lang, "settings.generationPolicyAdaptive")),
+                        ],
+                        action: generation_policy_action,
+                    },
+                    cx,
                 )
             },
         ];

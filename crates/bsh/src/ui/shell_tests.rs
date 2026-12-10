@@ -8828,6 +8828,85 @@ fn parallel_tool_calls_switch_flips_the_setting(cx: &mut TestAppContext) {
     assert!(!off, "pressing the switch again must turn it back off");
 }
 
+/// Issue #466: the Agent loop pane can choose the generation-policy round's
+/// mode, and the value it writes is the canonical one the builder reads.
+///
+/// The row is a three-way mode, not a switch, so every pick is exercised in
+/// both directions of the round: `observe` and `adaptive` both have to land,
+/// and turning it back `off` has to land too - a row that only ever moved
+/// forward would look wired while leaving no way to stop the round. A switch
+/// word a hand-edited file can carry (`on`) resolves to the mode it means
+/// instead of being stored as a fourth value.
+#[gpui::test]
+fn the_generation_policy_row_writes_the_mode_the_builder_reads(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(|window, cx| {
+        let mut state = state_with_turns("generation-policy", 1);
+        state.settings.workspace.agent.generation_policy = "off".to_string();
+        let shell =
+            cx.new(|cx| Shell::build_for_test(window, section_index("agent-loop"), state, cx));
+        Harness { shell }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+
+    let pick = |shell: &Entity<Shell>, cx: &mut VisualTestContext, key: &'static str| {
+        cx.update(|_, cx| {
+            shell.update(cx, |this, cx| {
+                super::settings::generation_policy_action(this, key, cx)
+            })
+        });
+        cx.update(|_, cx| {
+            shell
+                .read(cx)
+                .state
+                .draft()
+                .workspace
+                .agent
+                .generation_policy
+                .clone()
+        })
+    };
+
+    assert_eq!(pick(&shell, cx, "observe"), "observe");
+    assert_eq!(pick(&shell, cx, "adaptive"), "adaptive");
+    assert_eq!(
+        pick(&shell, cx, "off"),
+        "off",
+        "the round has to be stoppable from the same row"
+    );
+    assert_eq!(
+        pick(&shell, cx, "on"),
+        "adaptive",
+        "`on` is the acting mode, not a fourth value the builder would refuse"
+    );
+    // A pick the three-name row cannot produce changes nothing.
+    assert_eq!(
+        pick(&shell, cx, "adaptve"),
+        "adaptive",
+        "an unknown word must not reset a mode the reader chose"
+    );
+    // The row is only a control if the reader can read it: `tr` falls back to
+    // the key itself, so a key the pane names and the locale files miss would
+    // reach the window as `settings.generationPolicyTitle`. Every string this
+    // row draws has to resolve, in both languages.
+    for key in [
+        "settings.generationPolicyTitle",
+        "settings.generationPolicyDescription",
+        "settings.generationPolicyOff",
+        "settings.generationPolicyObserve",
+        "settings.generationPolicyAdaptive",
+    ] {
+        for lang in [Lang::En, Lang::Zh] {
+            assert_ne!(
+                crate::i18n::tr(lang, key),
+                key,
+                "{key} must be translated for {lang:?}"
+            );
+        }
+    }
+}
+
 /// Capture is the write half of memory, and the pane says so.
 ///
 /// With Memory on, the switch writes the workspace opt-in. With Memory off the

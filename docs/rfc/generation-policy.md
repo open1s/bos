@@ -1,10 +1,11 @@
 # BSH Generation Policy — ADR for issue #466
 
-Status: **Phase 0 (code-path audit + ADR) and Phase 1 (internal
+Status: **Phase 0 (code-path audit + ADR), Phase 1 (internal
 Context/Proposal/Provider/Coordinator/Validator/Audit plus the Off/Observe loop)
-implemented.** Adaptive is deliberately absent: `agent::generation::Mode` has
-exactly two variants, `Off` and `Observe`, and both leave the wire request
-byte-identical to today.
+and Phase 2 (Adaptive, behind a per-workspace setting) implemented.** `Off` is
+the shipped mode and the default, and it leaves the wire request byte-identical
+to today; `Observe` records without touching the request either, so the only
+mode that can change a send is the one an operator turned on.
 
 This is the code-backed record for
 [issue #466](https://github.com/open1s/bos/issues/466). It names the mount point,
@@ -37,7 +38,7 @@ observe:  engine → Ferris observe(point, payload) → bounded queue (1024) →
 decision: engine → AgentReActApp::before_llm_call(&mut LlmRequest)
                  → agent::generation::GenerationPipeline
                  → PolicyCoordinator → PolicyValidator → Decision + Audit
-                 → (Adaptive only, not in this build) write back → provider
+                 → (Adaptive only) write back → provider
 ```
 
 The round is synchronous and allocation-light, bounded by a per-policy CPU
@@ -97,9 +98,11 @@ Two facts the merge rules depend on, both verified against the code:
    are indistinguishable at the seam. `PolicyContext` therefore derives
    `ParamSource` from presence (`HostDefault` when the request carries a value,
    `ModelDefault` when it does not) and honours `RequestFacts::*_source` when the
-   host does know. Carrying a real `UserExplicit` from the settings resolution
-   into the seam needs an internal `Effective` flag that does not exist yet — see
-   §11. Nothing can be lost by that gap today, because no shipped mode writes.
+   host does know. The BSH build supplies that fact from its own settings
+   resolution (`caps::build_agent` marks a temperature or effort the reader
+   configured `UserExplicit`), so an acting round cannot overwrite it; a host
+   that supplies no facts gets the presence reading, under which a value the
+   request carries reads as the host's own and may be advised on.
 
 Priority order the coordinator and validator enforce, highest first:
 
@@ -119,6 +122,7 @@ AgentReActApp::before_llm_call
   ├─ request_id minted, generation_policy    ← new, Option<Arc<GenerationPipeline>>
   │     Off      : not entered at all (`mode().is_active()` is false)
   │     Observe  : build context → coordinator → validator → audit, mutate nothing
+  │     Adaptive : the same round, then `write_back` for every accepted value
   └─ HookRegistry::trigger(BeforeLlmCall)     (unchanged, observe-only)
 ```
 
@@ -134,17 +138,43 @@ Wiring, all additive:
 * `Agent::engine` passes the same handle, so a diagnostic reads the pipeline the
   turn actually ran.
 
-## 6. Config scope (Phase 1)
+## 6. Config scope (Phase 2, implemented)
 
-There is **no** settings-file key and **no** environment variable yet. The mode
-is set through the API above, which is what the Phase 1 tests exercise.
+The mode is one workspace key — `<root>/.bsh/settings/settings.toml`:
 
-The settings surface — a `[agent] generation_policy` key, a Settings row and a
-diagnostics view — belongs to Phase 2 together with Adaptive: publishing a
-control whose only working value is "no effect" would be worse than not
-publishing it. `Mode::from_name` accepts exactly `off` and `observe`; anything
-else, including `adaptive`, is rejected so a typo cannot silently start mutating
-requests.
+```toml
+[agent]
+generation_policy = "off"   # off | observe | adaptive
+```
+
+`off` is what a fresh workspace and an older file both resolve to. `crate::settings::workspace::generation_policy_mode` owns the parse and accepts the
+switch words a hand-edited file or a terminal may carry (`on`/`enabled` →
+`adaptive`, `disabled`/`false`/`none`/blank → `off`, `shadow` → `observe`); the
+canonical names stay owned by `Mode`, so the two can never disagree. An
+unrecognized value is refused at build time and stays **off** — a typo must
+never enable a mode that rewrites a request.
+
+There are three surfaces over that one key, and all three write it:
+
+* **The Settings row** — Settings > Agent loop > *Generation policy round*, a
+  three-way select (`off` / `observe` / `adaptive`), not a switch: `observe` is
+  a real mode with no switch word. A pick lands on the workspace draft like
+  every other row in that pane and is committed by the pane's save; the value
+  written is the canonical mode, so the file the builder reads always spells one
+  of three names. It sits below the pane's switches, which keeps the persona
+  control inside the pane's fold at the reference window size.
+* **The Host's key table** — `crate::settings::edit::apply("generation-policy",
+  …)`, the same one parser the dialog uses, so a terminal client (`/set
+  generation-policy observe`) and the window cannot drift.
+* **The build** — `caps::build_agent` reads the committed value, calls
+  `Agent::set_generation_policy_mode` and fills the round's `RequestFacts` from
+  the BUILD (which parameters the model accepts, whether the reader set the
+  temperature or the effort themselves). A reader-configured temperature stays
+  `UserExplicit` and an acting round may never overwrite it.
+
+The one piece still outstanding is the **diagnostics view over `Audit`**: a
+decision is recorded (`Agent::generation_policy_decision`), but no pane renders
+it yet, so in `observe` the reader sees nothing until that view lands.
 
 ## 7. Public API diff: zero
 
@@ -180,7 +210,7 @@ Deterministic by construction:
   (5 ms shipped) is discarded. Either way the round continues and the request
   keeps its own values (fail-open).
 * `apply::write_back` is the single writer and it matches on `Validated`, which
-  only the validator can produce. In Phase 1 nothing calls it.
+  only the validator can produce, and only `Mode::Adaptive` calls it.
 
 ## 9. Audit fields (implemented)
 
@@ -189,7 +219,7 @@ One `Decision` per observed round, kept in a bounded ring
 
 | Field | Meaning |
 |---|---|
-| `mode` | `off` / `observe` — what ran |
+| `mode` | `off` / `observe` / `adaptive` — what ran |
 | `request_id` | joins the record to the send it shaped |
 | `agent`, `model`, `intent` | who asked, of which model, classified how |
 | `policies` | how many policies were dispatched |
@@ -199,7 +229,7 @@ One `Decision` per observed round, kept in a bounded ring
 | `rejected[]` | `param`, advising policy, `rejection` reason code |
 | `would_change[]` | `param`, `from`, `to`, `policy` — what an acting mode would have written |
 | `elapsed` | whole-round cost |
-| `applied` | always `false` in Phase 1, asserted by the tests |
+| `applied` | whether the request changed; `true` only under `adaptive`, and the tests pin `false` for every other mode |
 
 `Decision::summary()` renders one line; `Decision::is_quiet()` says a round found
 nothing to say. No prompt text, message body, credential or header is ever
@@ -226,14 +256,10 @@ numbers only.
 
 ## 11. What is deliberately absent (roadmap)
 
-* **Reader explicitness inside BSH** — `Effective` has no
-  `temperature_explicit` flag, so the seam cannot yet mark a reader-chosen
-  temperature as `UserExplicit`. The lock itself is implemented and tested; only
-  the wiring from the settings resolution is missing. It must land before
-  Adaptive, because that is the mode in which the lock protects the reader.
-* **Phase 2 — Adaptive**: add `Mode::Adaptive` behind an explicit operator
-  setting, call `apply::write_back`, and publish the settings row plus the
-  diagnostics view over `Audit`.
+* **Diagnostics view over `Audit`** — the one Phase 2 gap. `Mode::Adaptive`,
+  its single writer `apply::write_back` and the settings row are shipped, and
+  every round records a `Decision`, but no pane renders one yet, so a reader in
+  `observe` sees nothing until that view lands.
 * **Phase 3 — Ferris lifecycle**: bind policy registration to
   `ExtensionManager` activation/lease so a builtin policy can be loaded,
   invoked and unloaded through the existing runtime path; evaluate
