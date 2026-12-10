@@ -5152,6 +5152,149 @@ fn the_provider_request_carries_the_configured_sampling() {
     assert_eq!(described.max_tokens, Some(4096));
 }
 
+/// A vendor that records the temperature every request carries.
+///
+/// The generation-policy seam sits in front of the provider, so the temperature
+/// this vendor sees is the one the model would have received: recording it here
+/// proves Observe cannot change a call in either direction.
+struct TemperatureCapturingLlm(Arc<std::sync::Mutex<Vec<Option<f32>>>>);
+
+#[async_trait]
+impl LlmClient<AgentSession, AgentReactContext> for TemperatureCapturingLlm {
+    async fn complete(
+        &self,
+        _persona: Option<String>,
+        req: LlmRequest,
+        _session: &mut AgentSession,
+        _context: &mut AgentReactContext,
+    ) -> Result<LlmResponse, LlmError> {
+        self.0.lock().unwrap().push(req.temperature);
+        Ok(make_text_response("done".to_string()))
+    }
+
+    async fn stream_complete(
+        &self,
+        _persona: Option<String>,
+        req: LlmRequest,
+        _session: &mut AgentSession,
+        _context: &mut AgentReactContext,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamToken, LlmError>> + Send>>, LlmError> {
+        self.0.lock().unwrap().push(req.temperature);
+        Ok(Box::pin(futures::stream::iter(vec![
+            Ok(StreamToken::Text("done".to_string())),
+            Ok(StreamToken::Done),
+        ])))
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "temperature-capturing-mock"
+    }
+}
+
+fn temperature_capturing_agent(
+    temperature: f32,
+) -> (Agent, Arc<std::sync::Mutex<Vec<Option<f32>>>>) {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut provider = LlmProvider::new();
+    provider.register_vendor(
+        "mock".to_string(),
+        Box::new(TemperatureCapturingLlm(seen.clone())),
+    );
+    let agent = Agent::new(
+        AgentConfig {
+            model: "mock/model".to_string(),
+            temperature,
+            ..AgentConfig::default()
+        },
+        Arc::new(provider),
+    );
+    (agent, seen)
+}
+
+/// Issue #466: Off is the default, it records nothing, and the request that
+/// reaches the provider carries the configured sampling.
+#[tokio::test]
+async fn generation_policy_off_records_nothing_and_sends_the_configured_sampling() {
+    let (agent, seen) = temperature_capturing_agent(0.7);
+    assert_eq!(
+        agent.generation_policy().mode(),
+        crate::agent::generation::Mode::Off
+    );
+    agent.set_action_intent(ActionIntent::Action);
+    let _ = agent.react("task".to_string()).await;
+
+    assert!(agent.generation_policy_decision().is_none());
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty(), "the provider was called");
+    assert!(
+        seen.iter().all(|temperature| *temperature == Some(0.7)),
+        "off must send the configured temperature: {seen:?}"
+    );
+}
+
+/// Issue #466: in Observe the round runs end to end on the seam, records what
+/// it *would* change, and the provider still receives the host's value.
+#[tokio::test]
+async fn observing_generation_policy_records_without_changing_the_request() {
+    let (agent, seen) = temperature_capturing_agent(0.7);
+    assert!(agent.set_generation_policy_mode_name("observe"));
+    // A typo is refused rather than silently enabling anything.
+    assert!(!agent.set_generation_policy_mode_name("adaptve"));
+    assert_eq!(
+        agent.generation_policy().mode(),
+        crate::agent::generation::Mode::Observe
+    );
+    agent.set_action_intent(ActionIntent::Action);
+    let _ = agent.react("fix the parser".to_string()).await;
+
+    // The provider received the configured temperature, not the advice.
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty(), "the provider was called");
+    assert!(
+        seen.iter().all(|temperature| *temperature == Some(0.7)),
+        "observe must not change a request: {seen:?}"
+    );
+
+    // The record says exactly what an acting mode would have done.
+    let decision = agent.generation_policy_decision().expect("a decision");
+    assert_eq!(decision.mode, crate::agent::generation::Mode::Observe);
+    assert_eq!(decision.intent, ActionIntent::Action);
+    assert!(
+        decision
+            .request_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty()),
+        "the record is joined to the send by request id: {:?}",
+        decision.request_id
+    );
+    assert!(!decision.applied);
+    assert!(!decision.is_quiet(), "the builtin policy was dispatched");
+    assert_eq!(
+        decision.would_change,
+        vec![crate::agent::generation::Change {
+            param: crate::agent::generation::Param::Temperature,
+            from: "0.7".to_string(),
+            to: "0.2".to_string(),
+            policy: crate::agent::generation::FixedRulePolicy::ID.to_string(),
+        }]
+    );
+}
+
+/// Issue #466: an explanation turn draws no advice, so Observe records a round
+/// that changes nothing - the pipeline ran, and it had nothing to say.
+#[tokio::test]
+async fn observing_a_conversational_turn_records_no_change() {
+    let (agent, _seen) = temperature_capturing_agent(0.7);
+    agent.set_generation_policy_mode(crate::agent::generation::Mode::Observe);
+    agent.set_action_intent(ActionIntent::Explanation);
+    let _ = agent.react("why does it fail?".to_string()).await;
+
+    let decision = agent.generation_policy_decision().expect("a decision");
+    assert!(decision.would_change.is_empty());
+    // The round still ran, so the record proves the pipeline was entered.
+    assert_eq!(decision.policies, 1);
+}
+
 /// Ordinary-language constraints, decisions, open tasks, conflicts and
 /// tool-verified results must be covered; a paraphrase is accepted, an omission
 /// is rejected (issue #429).

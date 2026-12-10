@@ -567,6 +567,15 @@ pub struct Agent {
     /// Optional host hook keeping the full result the model was not sent.
     #[rkyv(with = qserde::rkyv::with::Skip)]
     tool_result_sink: Option<Arc<dyn react::engine::ToolResultSink>>,
+    /// The generation-policy pipeline (issue #466): mode, the immutable policy
+    /// snapshot and the record of what it decided.
+    ///
+    /// Off by default, and off costs nothing: the pipeline is not entered at
+    /// all, so a build that never turns it on behaves exactly as before. In
+    /// `Observe` it records the advice it *would* have acted on and leaves the
+    /// request untouched.
+    #[rkyv(with = qserde::rkyv::with::Skip)]
+    generation_policy: Arc<crate::agent::generation::GenerationPipeline>,
 }
 
 impl Agent {
@@ -645,6 +654,7 @@ impl Agent {
             steers: Arc::new(SteerMailbox::new()),
             tool_spill: None,
             tool_result_sink: None,
+            generation_policy: Arc::new(crate::agent::generation::GenerationPipeline::shipped()),
         }
     }
 
@@ -753,6 +763,44 @@ impl Agent {
     /// The intent currently applied to a turn; `Unknown` applies no policy.
     pub fn action_intent(&self) -> ActionIntent {
         self.classified_action_intent().unwrap_or_default()
+    }
+
+    /// The generation-policy pipeline mounted on this agent (issue #466).
+    ///
+    /// A host turns it on with [`Self::set_generation_policy_mode`] and reads
+    /// the result from [`Self::generation_policy_decision`]. The pipeline is
+    /// shared by clones of the agent, so a diagnostic reads the same record the
+    /// turn wrote.
+    pub fn generation_policy(&self) -> &Arc<crate::agent::generation::GenerationPipeline> {
+        &self.generation_policy
+    }
+
+    /// Enable or disable generation-policy decisions for subsequent requests.
+    ///
+    /// `Off` is the default and costs nothing at all; `Observe` runs the
+    /// pipeline and records what it would have changed without modifying any
+    /// request. No mode that edits a request ships in this phase.
+    pub fn set_generation_policy_mode(&self, mode: crate::agent::generation::Mode) {
+        self.generation_policy.set_mode(mode);
+    }
+
+    /// Set the mode by configuration name (`"off"` or `"observe"`).
+    ///
+    /// Returns false and changes nothing for any other name, so a typo in a
+    /// setting cannot silently enable a policy.
+    pub fn set_generation_policy_mode_name(&self, name: &str) -> bool {
+        match crate::agent::generation::Mode::from_name(name) {
+            Some(mode) => {
+                self.generation_policy.set_mode(mode);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The newest generation-policy decision, when one has been recorded.
+    pub fn generation_policy_decision(&self) -> Option<crate::agent::generation::Decision> {
+        self.generation_policy.audit().latest()
     }
 
     /// Attach the immutable typed request for this turn (issue #421).
@@ -2895,6 +2943,10 @@ impl Clone for Agent {
             steers: Arc::new(SteerMailbox::new()),
             tool_spill: self.tool_spill.clone(),
             tool_result_sink: self.tool_result_sink.clone(),
+            // Shared, like the policy snapshot itself: a clone of the agent
+            // observes the same mode and appends to the same record, so a
+            // diagnostic cannot read a different pipeline than the turn ran.
+            generation_policy: Arc::clone(&self.generation_policy),
         }
     }
 }

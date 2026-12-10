@@ -3,6 +3,7 @@
 pub mod agentic;
 pub mod config;
 pub mod context;
+pub mod generation;
 pub mod hooks;
 pub mod plugin;
 pub mod prompts;
@@ -14,6 +15,9 @@ pub use context::{
     AgentReActApp, AgentReactContext, AgentSession, CHECKPOINT_PREAMBLE, COMPACTION_INSTRUCTION,
     CompactionFailure, CompactionOutcome, MAX_STEER_DEPTH, MessageContext, SteerMailbox,
     SteerMessage,
+};
+pub use generation::{
+    Decision, GenerationPipeline, Mode, PolicyContext as GenerationPolicyContext,
 };
 pub use hooks::external::{EventMatcher, ExternalHook, HookDispatcher, HookOutcome};
 pub use hooks::{AgentHook, HookContext, HookEvent, HookRegistry};

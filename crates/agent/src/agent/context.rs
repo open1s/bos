@@ -3083,6 +3083,8 @@ pub struct AgentReActApp {
     plugins: Arc<PluginRegistry>,
     agent_name: String,
     steers: Option<Arc<SteerMailbox>>,
+    /// The generation-policy pipeline, when the agent mounted one (issue #466).
+    generation_policy: Option<Arc<crate::agent::generation::GenerationPipeline>>,
 }
 
 impl AgentReActApp {
@@ -3093,7 +3095,21 @@ impl AgentReActApp {
             plugins,
             agent_name,
             steers: None,
+            generation_policy: None,
         }
+    }
+
+    /// Attach the generation-policy pipeline this app consults on the
+    /// `before_llm_call` seam (issue #466).
+    ///
+    /// An app built by [`AgentReActApp::new`] alone consults no policy and
+    /// behaves exactly as it did before this seam existed.
+    pub fn with_generation_policy(
+        mut self,
+        pipeline: Arc<crate::agent::generation::GenerationPipeline>,
+    ) -> Self {
+        self.generation_policy = Some(pipeline);
+        self
     }
 
     /// Attach the mailbox this app drains at the top of every step.
@@ -3232,6 +3248,7 @@ impl ReActApp for AgentReActApp {
         let agent_name = self.agent_name.clone();
         let hooks = self.hooks.clone();
         let plugins = self.plugins.clone();
+        let generation_policy = self.generation_policy.clone();
         let messages = message_traces(session);
         let request_id = next_request_id();
         req.request_id = Some(request_id.clone());
@@ -3246,6 +3263,26 @@ impl ReActApp for AgentReActApp {
                     req.top_p = modified.top_p;
                     req.top_k = modified.top_k;
                 }
+            }
+            // Issue #466: the generation-policy round runs HERE, on the one seam
+            // where a request can still be changed, after every plugin has had
+            // its say - so it observes the values that will actually be sent.
+            // In the shipped modes it only records; the request is not touched,
+            // which is why Observe cannot alter a call. Off never enters here.
+            if let Some(pipeline) = generation_policy.as_ref()
+                && pipeline.mode().is_active()
+            {
+                let facts = crate::agent::generation::RequestFacts {
+                    allowed: crate::agent::generation::Param::ALL.into_iter().collect(),
+                    history_messages: messages.len(),
+                    // The host does not version its configuration yet, so 0
+                    // means "unversioned" and the record says so.
+                    config_version: 0,
+                    ..Default::default()
+                };
+                let policy_context =
+                    crate::agent::generation::PolicyContext::read(req, &agent_name, &facts);
+                pipeline.observe(&policy_context);
             }
             let mut ctx = crate::agent::hooks::HookContext::new(&agent_name);
             ctx.set("model", &req.model);

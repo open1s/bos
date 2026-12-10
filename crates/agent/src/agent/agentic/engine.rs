@@ -263,7 +263,10 @@ impl Agent {
         // The same mailbox the host steers into: the app drains it at the top
         // of every ReAct step, which is the only point a message can enter a
         // request without corrupting the one already in flight.
-        .with_steers(self.steers.clone());
+        .with_steers(self.steers.clone())
+        // Issue #466: the generation-policy round runs on the app's
+        // `before_llm_call` seam, in the mode the agent currently holds.
+        .with_generation_policy(Arc::clone(&self.generation_policy));
 
         // Zero is "the shipped guard", the same spelling the vendor layer uses:
         // a host that never chose a wait gets the generous default rather than
