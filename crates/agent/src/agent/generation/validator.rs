@@ -147,6 +147,15 @@ impl Validated {
             Validated::ReasoningEffort(_) => Param::ReasoningEffort,
         }
     }
+
+    /// The value as audit text (`"0.2"`, `"high"`), formatted only when a
+    /// record is written.
+    pub fn describe(&self) -> String {
+        match self {
+            Validated::Temperature(value) => format!("{value}"),
+            Validated::ReasoningEffort(effort) => effort.as_str().to_string(),
+        }
+    }
 }
 
 /// The round's accepted advice plus everything that was thrown away.
@@ -161,6 +170,14 @@ pub struct ValidatedMerge {
 }
 
 impl ValidatedMerge {
+    /// The winning candidate for `param`, before it is turned into a value.
+    pub fn candidate(&self, param: Param) -> Option<&Candidate> {
+        match param {
+            Param::Temperature => self.temperature.as_ref(),
+            Param::ReasoningEffort => self.reasoning_effort.as_ref(),
+        }
+    }
+
     /// The accepted value for `param`.
     pub fn value(&self, param: Param) -> Option<Validated> {
         match param {

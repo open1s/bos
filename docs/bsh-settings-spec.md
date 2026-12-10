@@ -242,6 +242,7 @@ llm_max_retries = 3            # retries after the first attempt on a transient 
 shell_timeout_secs = 300
 skills_dir = "…"               # absent inherits the global one
 memory_path = "…"              # absent uses the shared default
+generation_policy = "off"      # off | observe | adaptive (on/off accepted); issue #466
 mcp_servers = []               # merged with the global list; this one wins
 
 [disabled]

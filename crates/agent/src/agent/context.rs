@@ -3266,23 +3266,20 @@ impl ReActApp for AgentReActApp {
             }
             // Issue #466: the generation-policy round runs HERE, on the one seam
             // where a request can still be changed, after every plugin has had
-            // its say - so it observes the values that will actually be sent.
-            // In the shipped modes it only records; the request is not touched,
-            // which is why Observe cannot alter a call. Off never enters here.
+            // its say - so it reads, and under Adaptive rewrites, the values
+            // that will actually be sent. Observe only records, which is why it
+            // cannot alter a call. Off never enters here.
             if let Some(pipeline) = generation_policy.as_ref()
                 && pipeline.mode().is_active()
             {
                 let facts = crate::agent::generation::RequestFacts {
-                    allowed: crate::agent::generation::Param::ALL.into_iter().collect(),
                     history_messages: messages.len(),
-                    // The host does not version its configuration yet, so 0
-                    // means "unversioned" and the record says so.
-                    config_version: 0,
-                    ..Default::default()
+                    // Provenance, capabilities and the allow-list are the
+                    // build's own facts, configured on the pipeline; the seam
+                    // only adds what is true of THIS request.
+                    ..pipeline.facts()
                 };
-                let policy_context =
-                    crate::agent::generation::PolicyContext::read(req, &agent_name, &facts);
-                pipeline.observe(&policy_context);
+                pipeline.decide(req, &agent_name, &facts);
             }
             let mut ctx = crate::agent::hooks::HookContext::new(&agent_name);
             ctx.set("model", &req.model);

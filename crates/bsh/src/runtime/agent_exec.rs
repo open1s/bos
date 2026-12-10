@@ -1737,6 +1737,15 @@ fn settings_sections(
                 flag(effective.parallel_tool_calls),
                 "settings",
             ),
+            // Issue #466: whether a policy may shape this workspace's requests,
+            // and how far. The row carries the stored spelling, so a terminal
+            // reads back exactly what `generation-policy` will write.
+            editable_row(
+                "generation-policy",
+                "generation policy",
+                settings.workspace.agent.generation_policy.clone(),
+                "settings",
+            ),
             row("memory", flag(effective.memory_enabled), "settings"),
             row(
                 "skills",

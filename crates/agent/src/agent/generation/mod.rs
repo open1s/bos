@@ -16,8 +16,11 @@
 //! | [`apply`] | mode, audit record and the only sanctioned write-back path |
 //!
 //! Phase 0+1 ships [`apply::Mode::Off`] (default) and [`apply::Mode::Observe`]:
-//! the pipeline runs and records, and the request is not modified. Adaptive
-//! behaviour is not implemented, so nothing here can change a model call.
+//! the pipeline runs and records, and the request is not modified. Phase 2 adds
+//! [`apply::Mode::Adaptive`], where the values validation accepted are written
+//! back - and only those, so a rejected, clamped-away or reader-locked value can
+//! never reach a model call. The mode is a workspace setting, so a host that
+//! never asks for it pays nothing and shapes nothing.
 //!
 //! Two invariants hold across the whole module and are pinned by tests:
 //!

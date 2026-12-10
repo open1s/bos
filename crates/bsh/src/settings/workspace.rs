@@ -174,8 +174,43 @@ pub(crate) struct AgentSection {
     /// The memory file, overriding the global one when set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) memory_path: Option<String>,
+    /// Whether a policy may shape this workspace's requests, and how far
+    /// (issue #466).
+    ///
+    /// `off` (the default) costs nothing and records nothing. `observe` runs
+    /// the round and writes a decision without touching the request, so a
+    /// reader can see what a policy would do before letting it. `adaptive`
+    /// writes the validated values back. `on`/`enabled` mean `adaptive`,
+    /// `disabled`/`false` mean `off`; anything else is refused at build time
+    /// and stays off, because a typo must never enable a mode that rewrites a
+    /// request.
+    #[serde(default = "default_generation_policy")]
+    pub(crate) generation_policy: String,
     /// MCP servers this workspace adds, merged with the global list.
     pub(crate) mcp_servers: Vec<serde_json::Value>,
+}
+
+/// The generation-policy setting a fresh workspace starts on: off.
+pub(crate) fn default_generation_policy() -> String {
+    "off".to_string()
+}
+
+/// The mode a workspace's `generation_policy` value names.
+///
+/// `None` means the value is not a mode at all. A build refuses it and stays
+/// off: the alternative - silently picking a mode - would let a typo turn on
+/// request rewriting.
+pub(crate) fn generation_policy_mode(value: &str) -> Option<agent::generation::Mode> {
+    let value = value.trim().to_ascii_lowercase();
+    // The ordinary-language spellings a switch can produce; the canonical
+    // names stay owned by `Mode`, so the two can never disagree.
+    match value.as_str() {
+        "" | "disabled" | "false" | "0" | "none" => return Some(agent::generation::Mode::Off),
+        "on" | "enabled" | "true" | "1" => return Some(agent::generation::Mode::Adaptive),
+        "shadow" => return Some(agent::generation::Mode::Observe),
+        _ => {}
+    }
+    agent::generation::Mode::from_name(&value)
 }
 
 impl Default for AgentSection {
@@ -219,6 +254,7 @@ impl Default for AgentSection {
             tool_output_cap: 0,
             skills_dir: None,
             memory_path: None,
+            generation_policy: default_generation_policy(),
             mcp_servers: Vec::new(),
         }
     }
@@ -614,5 +650,51 @@ command = "zg"
         assert_eq!(reparsed.agent, original.agent);
         assert_eq!(reparsed.disabled, original.disabled);
         assert_eq!(reparsed.general.legacy_pair(), None);
+    }
+
+    /// Issue #466: the generation-policy switch is a setting like any other.
+    ///
+    /// A file written before the field existed installs it as `off`, so an
+    /// upgrade never starts shaping requests; once the reader names a mode it
+    /// survives the save/load round trip; and every spelling the resolver
+    /// accepts means the mode it names.
+    #[test]
+    fn the_generation_policy_setting_round_trips_and_defaults_to_off() {
+        let older = WorkspaceSettings::from_toml("[agent]\ntemperature = 0.2\n")
+            .expect("a file without the field still parses");
+        assert_eq!(older.agent.generation_policy, "off");
+        assert_eq!(
+            generation_policy_mode(&older.agent.generation_policy),
+            Some(agent::generation::Mode::Off)
+        );
+
+        let mut settings = older;
+        settings.agent.generation_policy = "adaptive".to_string();
+        let text = settings.to_toml().expect("renders");
+        assert!(
+            text.contains("generation_policy = \"adaptive\""),
+            "the switch is written:\n{text}"
+        );
+        let reparsed = WorkspaceSettings::from_toml(&text).expect("re-parses");
+        assert_eq!(reparsed.agent.generation_policy, "adaptive");
+
+        // The accepted spellings, and the refusal that keeps a typo from
+        // enabling a mode: `None` is what a build reports and treats as off.
+        for (value, expected) in [
+            ("", agent::generation::Mode::Off),
+            ("off", agent::generation::Mode::Off),
+            ("disabled", agent::generation::Mode::Off),
+            ("false", agent::generation::Mode::Off),
+            ("observe", agent::generation::Mode::Observe),
+            ("OBserve", agent::generation::Mode::Observe),
+            ("adaptive", agent::generation::Mode::Adaptive),
+            ("on", agent::generation::Mode::Adaptive),
+            ("enabled", agent::generation::Mode::Adaptive),
+        ] {
+            assert_eq!(generation_policy_mode(value), Some(expected), "{value}");
+        }
+        for value in ["adaptve", "always", "obs"] {
+            assert_eq!(generation_policy_mode(value), None, "{value} is not a mode");
+        }
     }
 }

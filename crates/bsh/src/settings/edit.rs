@@ -20,7 +20,7 @@ use super::Settings;
 /// vocabulary: the row it draws is the key it sends. [`apply`] refuses a key
 /// outside this list and names the ones it has, so an old client asking for a
 /// removed field is told what replaced it.
-pub(crate) const EDITABLE_KEYS: [&str; 13] = [
+pub(crate) const EDITABLE_KEYS: [&str; 14] = [
     "temperature",
     "max-tokens",
     "context-budget",
@@ -32,6 +32,7 @@ pub(crate) const EDITABLE_KEYS: [&str; 13] = [
     "files",
     "hosted-web-search",
     "parallel-tool-calls",
+    "generation-policy",
     "web-search-base-url",
     "web-search-results",
 ];
@@ -159,6 +160,30 @@ pub(crate) fn apply(settings: &mut Settings, key: &str, value: &str) -> Result<(
             agent.parallel_tool_calls = switch(value)?;
             Ok(())
         }
+        // Issue #466: the generation-policy round is opt-in. `off`, the shipped
+        // value, records nothing and costs nothing; `observe` writes a decision
+        // without touching the request; `adaptive` lets a validated policy value
+        // through. The switch words are accepted because that is how a reader
+        // enables a feature, and the canonical spelling is what gets stored - but
+        // an invented word is refused rather than resolved to a mode nobody
+        // asked for, because the wrong answer here rewrites the request.
+        "generation-policy" => {
+            if value.is_empty() {
+                return Err(
+                    "generation-policy takes off, observe or adaptive, not an empty value"
+                        .to_string(),
+                );
+            }
+            match super::workspace::generation_policy_mode(value) {
+                Some(mode) => {
+                    agent.generation_policy = mode.as_str().to_string();
+                    Ok(())
+                }
+                None => Err(format!(
+                    "generation-policy must be off, observe or adaptive (or on/off), not '{value}'"
+                )),
+            }
+        }
         // A cleared base URL is the shipped default, not an empty endpoint: an
         // empty one makes every search fail with a setup error, and a reader
         // who empties the field means "put back what it was".
@@ -268,6 +293,42 @@ mod tests {
         assert!(settings.workspace.agent.web_tools_enabled);
         apply(&mut settings, "parallel-tool-calls", "yes").expect("parallel switch");
         assert!(settings.workspace.agent.parallel_tool_calls);
+        apply(&mut settings, "generation-policy", "observe").expect("generation policy");
+        assert_eq!(settings.workspace.agent.generation_policy, "observe");
+    }
+
+    /// Issue #466: the generation-policy round is a real switch. `off` is the
+    /// shipped value, `on`/`enabled` mean the acting mode, and an invented word
+    /// is refused instead of leaving a mode nobody asked for in place.
+    #[test]
+    fn the_generation_policy_takes_its_three_modes_and_the_switch_words() {
+        let mut settings = fixture();
+        assert_eq!(
+            settings.workspace.agent.generation_policy, "off",
+            "a fresh workspace runs no policy round"
+        );
+        apply(&mut settings, "generation-policy", "ADAPTIVE").expect("canonical mode");
+        assert_eq!(settings.workspace.agent.generation_policy, "adaptive");
+        // The words a toggle writes resolve to a mode, and the canonical
+        // spelling is what the file then holds.
+        apply(&mut settings, "generation-policy", "on").expect("switch on");
+        assert_eq!(settings.workspace.agent.generation_policy, "adaptive");
+        apply(&mut settings, "generation-policy", "disabled").expect("switch off");
+        assert_eq!(settings.workspace.agent.generation_policy, "off");
+        apply(&mut settings, "generation-policy", "off").expect("off");
+        assert_eq!(settings.workspace.agent.generation_policy, "off");
+        for value in ["", "adaptve", "always", "2"] {
+            let error = apply(&mut settings, "generation-policy", value)
+                .expect_err("an unknown mode is refused");
+            assert!(
+                error.contains("off, observe or adaptive"),
+                "{value}: {error}"
+            );
+            assert_eq!(
+                settings.workspace.agent.generation_policy, "off",
+                "{value}: a refused write changes nothing"
+            );
+        }
     }
 
     #[test]

@@ -5270,7 +5270,7 @@ async fn observing_generation_policy_records_without_changing_the_request() {
     assert!(!decision.applied);
     assert!(!decision.is_quiet(), "the builtin policy was dispatched");
     assert_eq!(
-        decision.would_change,
+        decision.changes,
         vec![crate::agent::generation::Change {
             param: crate::agent::generation::Param::Temperature,
             from: "0.7".to_string(),
@@ -5278,6 +5278,66 @@ async fn observing_generation_policy_records_without_changing_the_request() {
             policy: crate::agent::generation::FixedRulePolicy::ID.to_string(),
         }]
     );
+}
+
+/// Issue #466: in Adaptive, the value validation accepted is what the provider
+/// receives, and the record names exactly that change. This is the write path
+/// end to end: mode -> coordinator -> validator -> the request on the wire.
+#[tokio::test]
+async fn adaptive_generation_policy_writes_the_advice_the_provider_receives() {
+    let (agent, seen) = temperature_capturing_agent(0.7);
+    assert!(agent.set_generation_policy_mode_name("adaptive"));
+    agent.set_action_intent(ActionIntent::Action);
+    let _ = agent.react("fix the parser".to_string()).await;
+
+    // The provider is behind the seam, so what it saw IS what the model would
+    // have been sent: the advice, on every request of the turn.
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty(), "the provider was called");
+    assert!(
+        seen.iter().all(|temperature| *temperature == Some(0.2)),
+        "the acting round's advice must reach the wire: {seen:?}"
+    );
+
+    let decision = agent.generation_policy_decision().expect("a decision");
+    assert_eq!(
+        decision.mode,
+        crate::agent::generation::Mode::Adaptive
+    );
+    assert!(decision.applied);
+    let applied = decision
+        .changes
+        .iter()
+        .find(|change| change.param == crate::agent::generation::Param::Temperature)
+        .expect("the temperature change the round made");
+    assert_eq!(applied.from, "0.7");
+    assert_eq!(applied.to, "0.2");
+}
+
+/// A temperature the reader configured is theirs: Adaptive refuses to
+/// overwrite it, so the provider keeps receiving the reader's value.
+#[tokio::test]
+async fn adaptive_generation_policy_never_overwrites_the_readers_own_value() {
+    let (agent, seen) = temperature_capturing_agent(0.7);
+    assert!(agent.set_generation_policy_mode_name("adaptive"));
+    agent
+        .generation_policy()
+        .set_facts(crate::agent::generation::RequestFacts {
+            allowed: crate::agent::generation::Param::ALL.into_iter().collect(),
+            temperature_source: Some(crate::agent::generation::ParamSource::UserExplicit),
+            ..crate::agent::generation::RequestFacts::default()
+        });
+    agent.set_action_intent(ActionIntent::Action);
+    let _ = agent.react("fix the parser".to_string()).await;
+
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.iter().all(|temperature| *temperature == Some(0.7)),
+        "a locked value keeps what the reader chose: {seen:?}"
+    );
+    let decision = agent.generation_policy_decision().expect("a decision");
+    assert!(!decision.applied);
+    assert!(decision.changes.is_empty());
 }
 
 /// Issue #466: an explanation turn draws no advice, so Observe records a round
@@ -5290,7 +5350,7 @@ async fn observing_a_conversational_turn_records_no_change() {
     let _ = agent.react("why does it fail?".to_string()).await;
 
     let decision = agent.generation_policy_decision().expect("a decision");
-    assert!(decision.would_change.is_empty());
+    assert!(decision.changes.is_empty());
     // The round still ran, so the record proves the pipeline was entered.
     assert_eq!(decision.policies, 1);
 }

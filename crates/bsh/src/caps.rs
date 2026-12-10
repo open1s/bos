@@ -987,6 +987,41 @@ fn build_agent_for_session_inner(
 
     let mut agent = Agent::from_config(config).with_context_budget(mid_turn_budget);
     agent.add_plugin(Arc::new(DispatcherPlugin));
+    // Issue #466: the generation-policy round runs only when this workspace's
+    // settings ask for it. The facts the round reads are the BUILD's, not the
+    // request's: a temperature the reader configured belongs to the reader and
+    // an acting round may never overwrite it, while the coding default is the
+    // host's own and may be shaped. An unrecognized value is refused here and
+    // stays off - a typo must never enable a mode that rewrites a request.
+    let user_temperature = settings.workspace.agent.temperature.is_some();
+    let user_effort = settings.workspace.agent.reasoning_effort.is_some();
+    let provenance = |configured: bool| {
+        if configured {
+            agent::generation::ParamSource::UserExplicit
+        } else {
+            agent::generation::ParamSource::HostDefault
+        }
+    };
+    match crate::settings::workspace::generation_policy_mode(
+        &settings.workspace.agent.generation_policy,
+    ) {
+        Some(mode) => {
+            agent.set_generation_policy_mode(mode);
+            agent
+                .generation_policy()
+                .set_facts(agent::generation::RequestFacts {
+                    allowed: agent::generation::Param::ALL.into_iter().collect(),
+                    capabilities: agent::generation::ModelCapabilities::SUPPORTED,
+                    temperature_source: Some(provenance(user_temperature)),
+                    reasoning_effort_source: Some(provenance(user_effort)),
+                    ..agent::generation::RequestFacts::default()
+                });
+        }
+        None => log::warn!(
+            "generation policy: '{}' is not a mode (expected off, observe or adaptive); session {session} stays off",
+            settings.workspace.agent.generation_policy
+        ),
+    }
     // Canonicalise once: `resolve_path` canonicalises every target, so the
     // policy data and the shell cwd must carry the same spelling of the root or
     // a symlinked workspace would look outside itself.
@@ -16144,6 +16179,70 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             "{error}"
         );
         assert!(!root.join("blocked.txt").exists());
+    }
+
+    /// Issue #466: the workspace setting is what turns the generation-policy
+    /// round on, and it decides how far it may go.
+    ///
+    /// `off` (the shipped value) records nothing; `observe` records a decision
+    /// without touching a request; `on`/`adaptive` acts. A value that is not a
+    /// mode leaves the round off rather than guessing, and the facts the round
+    /// reads say whether the sampling values came from the reader or from the
+    /// host's own default - which is what stops an acting round from
+    /// overwriting a choice the reader made.
+    #[test]
+    fn the_workspace_setting_chooses_the_generation_policy_mode() {
+        let root = scratch("generation-policy-mode");
+        let mcp = crate::mcp::McpPool::default();
+        let choice = crate::settings::resolve::SessionChoice::default();
+        let mut settings = with_one_source(&root);
+
+        // The shipped value: a fresh workspace runs no round at all.
+        let built = build_agent(&settings, &Vault::disabled(), &choice, &mcp);
+        assert_eq!(
+            built.agent.generation_policy().mode(),
+            agent::generation::Mode::Off,
+            "a workspace that says nothing about the policy round runs none"
+        );
+
+        settings.workspace.agent.generation_policy = "observe".to_string();
+        let built = build_agent(&settings, &Vault::disabled(), &choice, &mcp);
+        assert_eq!(
+            built.agent.generation_policy().mode(),
+            agent::generation::Mode::Observe
+        );
+
+        settings.workspace.agent.generation_policy = "on".to_string();
+        let built = build_agent(&settings, &Vault::disabled(), &choice, &mcp);
+        assert_eq!(
+            built.agent.generation_policy().mode(),
+            agent::generation::Mode::Adaptive,
+            "a reader who switches the feature on gets the acting mode"
+        );
+        assert_eq!(
+            built.agent.generation_policy().facts().temperature_source,
+            Some(agent::generation::ParamSource::HostDefault),
+            "the coding default is the host's, so a policy may shape it"
+        );
+
+        // A typo is refused by staying off. Resolving it to a mode would let a
+        // misspelled settings value rewrite the reader's requests.
+        settings.workspace.agent.generation_policy = "adaptve".to_string();
+        let built = build_agent(&settings, &Vault::disabled(), &choice, &mcp);
+        assert_eq!(
+            built.agent.generation_policy().mode(),
+            agent::generation::Mode::Off
+        );
+
+        // A temperature the reader configured is theirs: the facts say so, and
+        // an acting round refuses to overwrite it.
+        settings.workspace.agent.generation_policy = "adaptive".to_string();
+        settings.workspace.agent.temperature = Some(0.7);
+        let built = build_agent(&settings, &Vault::disabled(), &choice, &mcp);
+        assert_eq!(
+            built.agent.generation_policy().facts().temperature_source,
+            Some(agent::generation::ParamSource::UserExplicit)
+        );
     }
 
     /// A preset can name the tools, skills, MCP servers, extensions and LLM
