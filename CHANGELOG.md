@@ -1,5 +1,105 @@
 # Changelog
 
+## v4.1.36 (2026-12-10)
+
+A request now carries less of what it already has: a tool definition the
+conversation stopped using leaves the array, a repeated tool result folds into
+its newest copy, an idle skill body becomes one line naming the skill, and a host
+context block is injected once instead of once per turn. A policy can shape the
+sampling parameters a turn is about to send, behind a per-workspace setting that
+is off by default, and an MCP stdio server can be started with the environment it
+needs.
+
+- **A definition discovery ages on a clock as well as on idleness.** A schema
+  `find_tool` revealed and the model never called had no call to count idle turns
+  from, so it rode every step of the turn and every later turn of the
+  conversation. It now expires after 300 s, leaves the live context and returns
+  its bytes to the turn's budget; the array the host admitted is never recorded,
+  so `read_file`, `bash` and the rest of the core surface cannot age out, and a
+  definition the model did call is settled for the rest of the turn.
+- **A definition the conversation stopped using leaves the array.** The array is
+  rebuilt from the registry every turn, so nothing remembered that the model had
+  not touched a tool for twenty turns. Over the same `mid_turn_ceiling` the
+  mid-turn compaction uses, a name `find_tool` handed over and the conversation
+  has since left behind is withheld (`WithheldReason::Aged`), stays registered,
+  stays callable by name, is priced into the admission and comes back when it is
+  called again. A request that fits keeps every definition.
+- **A repeated tool result folds into its newest copy.** Reading the same file
+  twice, re-running a command or listing a directory again re-sent the older
+  bodies for the rest of the conversation. The newest byte-identical body is kept
+  verbatim and each older one becomes a one-line stub naming the tool and the
+  turn that holds it - a body only, never a message, so every `tool_call_id`
+  stays paired and in order. The pass is deterministic, idempotent and runs on
+  every step, because a duplicate costs bytes whether or not the request is long.
+- **An idle skill body becomes one line naming its skill.** A `/name` gesture or
+  a `load_skill` attaches the whole instruction block, and it stayed in the
+  history for the rest of the conversation - usually the largest single block it
+  carried. After 8 user turns without a use, the block keeps its framing and its
+  place and its interior names the skill and the `load_skill` call that restores
+  it. Armed only over the ceiling, because there the choice is between that
+  reference and a compaction that drops whole turns.
+- **Host context blocks are deduplicated where they are placed.** A batch
+  carrying two byte-identical blocks used to place both, and nothing downstream
+  could merge them: a context row is neither a tool result nor a skill block. The
+  inject paths now also compare a block against what they just pushed, and each
+  per-turn slot keeps one row, so a long live session carries one runtime
+  snapshot, one time-context and one instructions row rather than one per turn.
+- **One name rides a request once, and it executes the definition the request
+  advertised.** A registry tool that owned a hosted name (`web_search`, the skill
+  search) produced two entries for one name, because the hosted entries were
+  appended after admission deduplicated; a package tool that shadowed a built-in
+  was advertised under the built-in's schema but executed the package's tool,
+  because two registries disagreed about who owns a name. Both now resolve to the
+  build registry's definition on every surface - advertised, validated and
+  executed.
+- **`capability_tool_names` enumerates names instead of materializing every
+  definition.** It sat on the request path and only ever needed names, yet it
+  projected them out of `all_tools`, so a request generated the schema of every
+  withheld tool to answer with a name it already held: 0.366 → 0.017 ms in debug
+  (21×) and 0.036 → 0.002 ms in release (18×) over a 48-tool catalogue. Nothing
+  is sent differently; the saving is internal CPU and allocation.
+- **An MCP stdio server can be given an `env` map.** The variables a server
+  expects from its environment - a proxy, a region, a token - no longer need a
+  wrapper script or a shell: the pane edits them one `Name=value` per line, the
+  leading `Name=value` words of a pasted launch line are lifted into it, and the
+  saved file writes `env` inside the block that owns it. A name that is not a
+  variable name, or a value spanning lines, refuses the save instead of starting a
+  child without the setting the reader believed it had. A changed environment
+  reconnects the server.
+- **A generation-policy round can shape a request, and it is off by default**
+  ([#466](https://github.com/open1s/bos/issues/466)). `generation_policy` is one
+  workspace key - `off`, `observe` or `adaptive` - read at build time; a value
+  that names no mode is refused and stays off, because a typo must never enable a
+  mode that rewrites a request. `Adaptive` samples advice from a policy
+  (temperature, reasoning effort), runs it through a bounded coordinator and a
+  validator, and writes back only a value that passed - a policy that panics,
+  runs past its 5 ms budget, or advises a locked, unknown-capability,
+  unsupported or out-of-range value changes nothing. A temperature or reasoning
+  effort the reader configured is `UserExplicit`, so an acting round may not
+  overwrite it, and a decision record joins the send by `request_id` without ever
+  carrying prompt text or a credential. `Observe` records the same decision and
+  sends the request unchanged.
+- **Settings > Agent loop > Generation policy round** is a three-way select over
+  the same key, not a switch - `observe` is a real mode with no switch word - and
+  `/set generation-policy <mode>` writes it through the same parser. The stored
+  value is always the canonical mode name.
+
+Evidence: the lifecycle audit and its measurements are `docs/tool-schema-lifecycle.md`
+(§3), and the two ageing passes are pinned by
+`react::llm::ageing::tests::an_older_duplicate_is_folded_and_the_newest_is_kept`,
+`…::an_idle_skill_body_is_aged_out` and
+`react::engine::ageing_tests::an_uncalled_discovery_ages_out_of_the_request`;
+admission by `agent::agentic::tests::an_idle_definition_leaves_a_pressed_request`
+and `…::a_core_definition_is_never_aged`; the name ties by
+`…::a_hosted_tool_never_doubles_a_registered_name` and
+`…::a_live_tool_does_not_take_over_a_built_in_name`; the inject paths by
+`caps::tests::one_turn_never_injects_the_same_block_twice`. The generation round
+is recorded in `docs/rfc/generation-policy.md` and pinned end to end by
+`caps::tests::the_workspace_setting_chooses_the_generation_policy_mode`,
+`settings::edit::tests::the_generation_policy_takes_its_three_modes_and_the_switch_words`,
+`ui::shell_tests::the_generation_policy_row_writes_the_mode_the_builder_reads`
+and `agent::generation::apply::tests::the_decision_carries_the_request_id_it_shaped`.
+
 ## v4.1.35 (2026-12-09)
 
 A `run_code` program whose completion value was larger than one socket buffer

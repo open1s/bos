@@ -354,9 +354,22 @@ jobs:
         run: |
           set -euo pipefail
           image="$(basename "$(ls dist/*.AppImage)")"
+          # A distribution's mirror is the one input this step does not control,
+          # and a reset mid-download fails the container's `apt-get update`. That
+          # is what failed the whole v4.1.35 linux-x86_64 build job - on a
+          # package that had already been built and uploaded - so each image gets
+          # three attempts. A real start-up failure fails all three.
+          try() {
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if [[ "$attempt" -eq 3 ]]; then return 1; fi
+              echo "::warning::attempt $attempt failed; retrying in 15s"
+              sleep 15
+            done
+          }
           for distro in ubuntu:22.04 ubuntu:24.04 debian:12; do
             echo "::group::$distro with WebKitGTK"
-            docker run --rm -v "$PWD/dist:/dist:ro" "$distro" bash -c "
+            try docker run --rm -v "$PWD/dist:/dist:ro" "$distro" bash -c "
               set -e
               export DEBIAN_FRONTEND=noninteractive
               apt-get update -qq
@@ -367,7 +380,7 @@ jobs:
             echo "::endgroup::"
           done
           echo "::group::fedora:41 with WebKitGTK"
-          docker run --rm -v "$PWD/dist:/dist:ro" fedora:41 bash -c "
+          try docker run --rm -v "$PWD/dist:/dist:ro" fedora:41 bash -c "
             set -e
             dnf install -y -q webkit2gtk4.1 > /dev/null
             /dist/$image --appimage-extract-and-run --help > /dev/null
