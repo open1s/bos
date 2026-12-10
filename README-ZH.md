@@ -14,7 +14,8 @@
 
 <p align="center">
   将 Agent、工具、运行时与资源组合成面向任务的工作空间。<br>
-  连接独立的 BSH 节点，让 Agent 跨机器、跨信任边界协同工作。
+  连接独立的 BSH 节点，让 Agent 跨机器、跨信任边界协同工作。<br>
+  <strong>只为真正的工作付费，不为重复付费。</strong>
 </p>
 
 <p align="center">
@@ -33,13 +34,14 @@
   <a href="#bos-是什么">BOS 是什么</a> ·
   <a href="#bsh-平台定位">BSH 平台定位</a> ·
   <a href="#总体架构">总体架构</a> ·
+  <a href="#只为真正的工作付费">只为工作付费</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#文档">文档</a>
 </p>
 
 ---
 
-> **4.1.29 版本** —— 删除工作空间时会一并删除其中的会话。过去只删掉注册记录，并把该工作空间的会话重新挂到之后变成活动工作空间的那个空间上，于是历史会出现在读者从未指定的工作空间里。现在工作空间和它的会话一起进入回收站，各自作为一条可撤销条目，转写页随之移动，永久删除时一并清理。完整内容见[更新日志](CHANGELOG.md)。
+> **4.1.36 版本 —— 长对话不再越聊越贵。** 请求只发送下一步真正需要的工作：对话不再使用的工具定义会离开工具数组，重复的工具结果折叠进最新的一份，闲置的 Skill 正文压缩为一行指向该 Skill 的引用，宿主上下文块每轮只注入一次而不是每轮一份。采样参数也可以按工作空间调整，默认关闭。详见[只为真正的工作付费](#只为真正的工作付费)与[更新日志](CHANGELOG.md)。
 
 ## BOS 是什么？
 
@@ -65,6 +67,8 @@ BOS 提供统一执行基础和多语言开发接口；BSH 则把这些能力组
 **One Runtime. Composable Workspaces. Collaborative Agents. Federated Capabilities. Independent Trust Boundaries.**
 
 一个 Runtime、可组合的工作空间、协同工作的 Agent、联邦化的能力，以及相互独立的信任边界。
+
+以及关于花费的一个承诺：**长对话不应该因为长而更贵。** BSH 发送的每一个请求只携带下一步真正需要的工作，而不是把对话读过的一切再重放一遍。
 
 ## BSH 平台定位
 
@@ -197,14 +201,51 @@ Federation Protocol 与底层传输解耦。Zenoh 等传输可以作为实现基
 
 ## 为什么选择 BOS？
 
-- **Rust 原生执行。** 原生应用和语言绑定共享同一套底层实现。
-- **面向组合设计。** 将 Agent、工具、扩展、模型、上下文和资源装配成面向任务的工作空间。
-- **Agent Runtime。** ReAct 执行协调模型响应、工具调用、结果观察和生命周期 Hooks。
+- **账单跟着工作量走，而不是跟着对话长度走。** 重复的工具结果、久未使用的已发现 Schema、闲置的 Skill 正文和重复的宿主上下文块会在每一步从请求中移除，而对话历史本身从不被改写。
+- **自治，但不失控。** Capability 授权、Sandbox、资源限制和审计属于 Runtime 的职责；可选的采样策略轮经过校验、留下记录，且默认关闭。
+- **为组合而设计。** 把 Agent、工具、扩展、模型、上下文和资源装配成面向任务的工作空间，而不是给每个 Agent 打开全部工具。
+- **今天一个节点，明天一支队伍。** 现在一个节点就能运行一个工作空间；独立节点日后可以组成 Federation，而无需合并各自的 Runtime 与安全边界。
+- **面向 Agent 的 Runtime。** ReAct 执行协调模型响应、工具调用、结果观察和生命周期 Hooks。
 - **面向 LLM 的工具设计。** 通过工具契约、Schema 和有界输出，帮助模型更准确地选择和使用能力。
 - **可扩展执行。** Ferris 支持 Declarative、Process、WASM Component、Extism、MCP 和 Built-in 等 Provider。
-- **分布式通信基础。** Bus 为系统组件提供 Pub/Sub、Query/Response 和 RPC 模式。
-- **执行边界治理。** Capability 授权、Sandbox、资源限制和审计属于 Runtime 的职责。
-- **多语言互操作。** Rust、Python 和 JavaScript 接口使用同一套底层实现。
+- **自带消息基础。** Bus 为系统组件提供 Pub/Sub、Query/Response 和 RPC 模式。
+- **一套栈，三种生态。** Rust、Python 和 JavaScript 接口使用同一套底层实现，原型不必为了上线而重写。
+- **Rust 原生执行。** 原生应用和语言绑定共享同一套底层实现。
+
+## 只为真正的工作付费
+
+长对话过去会把同样的内容反复发送：`find_tool` 曾经暴露过的每一个 Schema、每一次重复的工具结果、每一段加载过的 Skill 正文，都会在之后的每一步里重新发送，而每一步都要为携带的内容付费。对话越长，你为「模型早已读过的东西」付的钱就越多。
+
+BSH 会在每一步对**即将发送的请求**做压缩，而不是等到最后才做一次。只重复已有内容的 token 不再计费，下一步真正需要的工作仍然保留，你看到的转写不会被改写。
+
+| 机制 | 从请求中移除的内容，也就是不再计费的部分 |
+|---|---|
+| **重复的工具结果** | 最新一份字节完全相同的结果原样保留，较早的每一份变成一行，指明是哪个工具、由哪一轮持有。每步都执行——重复内容无论请求长短都会在每一步计费。被折叠的只是工具结果，绝不是消息，因此每个 `tool_call_id` 仍然成对且有序。 |
+| **对话已经离开的 Schema** | 超过 mid-turn 上限时，`find_tool` 交付过、但对话已连续 8 轮未使用的名字会被暂时剔除。它仍处于注册状态、仍可按名调用，一旦被调用立即回到请求中——这份节省绝不以牺牲模型的能力为代价。能装下的请求保留全部定义。 |
+| **被发现但从未被调用的 Schema** | 它没有可计数的闲置轮次，因此也按时间老化：300 秒后离开在线上下文，把字节还给本步预算。宿主准入的工具数组不会进入该记录，所以 `read_file`、`bash` 等核心工具面永不老化。 |
+| **闲置的 Skill 正文** | 当请求超过 mid-turn 上限时，连续 8 个用户轮次未被使用的 Skill 保留其框架与位置，内部变为指向该 Skill 以及可恢复它的 `load_skill` 调用的引用。 |
+| **宿主上下文块** | 运行时快照、时间上下文和指令块每个槽位只注入一次，而不是每轮一份；长会话因此各只有一份，而不是每轮各一份。 |
+
+重复正是长会话成本的来源，所以节省也长在这里：第二次出现的工具结果只占一行，没人调用的 Schema 不再随行，宿主上下文块不再按轮翻倍。
+
+每一趟处理都是确定且幂等的，替换的是重复的正文而不是消息：没有任何消息被移动，没有调用失去它的结果，完整正文仍保留在读者看到的转写里，同一段对话永远产生同一个请求——省下的每一份都可以复现、可以复核。
+
+### 把模型预算花在刀刃上
+
+采样参数决定这一步向模型买多少推理。**生成策略**（[#466](https://github.com/open1s/bos/issues/466)）是一个可选的轮次，可以为一次发送塑造这些参数，让简单的步骤不必按难题的强度付费。它默认关闭，在 `<root>/.bsh/settings/settings.toml` 中按工作空间配置一个键：
+
+```toml
+[agent]
+generation_policy = "off"   # off | observe | adaptive
+```
+
+- `off` —— 默认值：线上请求与未启用该功能的构建逐字节一致，账单也一样。
+- `observe` —— 记录策略本会做出的决策，发送内容不做任何改变。
+- `adaptive` —— 采样建议值（`temperature`、`reasoning_effort`），经有界的协调器与校验器处理，只写回通过校验的值。策略 panic、超出 5 毫秒预算，或建议了被锁定的值、模型未声明的推理强度、越界值，都不会改变任何东西；读者自己配置的值永远不会被覆盖。
+
+策略轮运行时，会以 `request_id` 关联一条决策记录，其中不含提示词正文，也不含任何凭据。**设置 → Agent loop → Generation policy round** 与 `/set generation-policy <mode>` 会写入该键；无法识别为任何模式的值会被拒绝并保持关闭，因为笔误绝不应该开启一个会改写请求、进而改写花费的模式。
+
+细节见[生成策略 ADR](docs/rfc/generation-policy.md)、[工具 Schema 生命周期](docs/tool-schema-lifecycle.md)与[上下文组装引擎](docs/context-assembly-engine.md)。
 
 ## BOS 开发者基础
 
@@ -449,6 +490,8 @@ model = "nvidia/your-model"
 | [BSH 扩展平台](docs/bsh-extension.md) | Manifest、Provider、生命周期、Capability、CLI 与安全 |
 | [ACP 集成](docs/acp.md) · [RFC](docs/rfc/acp-shared-runtime.md) | 在编辑器内把 BSH 作为 Agent 运行，以及把 BSH 作为外部 Agent 的客户端 |
 | [BSH 内置工具 2.0](docs/bsh-built-in-tools-2.0.md) | 面向 LLM 的工具契约、批量文件操作、输出预算与基准测试计划 |
+| [生成策略 ADR](docs/rfc/generation-policy.md) | 可选策略轮如何影响采样参数：校验、审计字段与当前限制 |
+| [工具 Schema 生命周期](docs/tool-schema-lifecycle.md) · [上下文组装](docs/context-assembly-engine.md) | 请求如何逐步精简，以及上下文 Provider、来源与预算的目标架构 |
 | [贡献者上手指南](ONBOARDING.md) | 配置开发环境 |
 | [设置](docs/bsh-settings-spec.md) · [终端策略](docs/bsh-terminal-policy.md) · [Hooks](docs/bsh-hook-system.md) | 子系统规范 |
 | [BSH 发布流程](docs/bsh-release.md) | 安装包、签名与发布工作流 |

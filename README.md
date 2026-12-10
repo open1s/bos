@@ -14,7 +14,8 @@
 
 <p align="center">
   Compose agents, tools, runtimes and resources into purpose-built workspaces.<br>
-  Connect independent BSH nodes to collaborate across machines and trust boundaries.
+  Connect independent BSH nodes to collaborate across machines and trust boundaries.<br>
+  <strong>Pay for the work, not for the repetition.</strong>
 </p>
 
 <p align="center">
@@ -33,18 +34,21 @@
   <a href="#what-is-bos">What is BOS?</a> ·
   <a href="#bsh-platform">BSH platform</a> ·
   <a href="#architecture">Architecture</a> ·
+  <a href="#pay-for-the-work-not-for-the-repetition">Frugal by default</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#documentation">Documentation</a>
 </p>
 
 ---
 
-> **Release 4.1.29** — Deleting a workspace now deletes its chats. The delete used
-> to drop the registry row and rehome every chat onto whichever workspace became
-> active, so the history reappeared under a workspace the reader never chose. A
-> workspace and its chats now go to the bin together as separate undoable items,
-> transcript pages included, and a permanent delete frees them for good. See the
-> [changelog](CHANGELOG.md) for the full set.
+> **Release 4.1.36 — long conversations stop getting more expensive.** A request
+> now sends only the work the next step needs: a tool definition the conversation
+> stopped using leaves the tool array, a repeated tool result folds into its newest
+> copy, an idle skill body becomes one line naming the skill, and a host context
+> block is injected once instead of once per turn. Sampling can be tuned per
+> workspace as well, behind a setting that is off by default. See
+> [Pay for the work, not for the repetition](#pay-for-the-work-not-for-the-repetition)
+> and the [changelog](CHANGELOG.md) for the full set.
 
 ## What is BOS?
 
@@ -66,6 +70,10 @@ BOS provides the shared execution foundation and developer interfaces. BSH turns
 ### The platform in one sentence
 
 **One Runtime. Composable Workspaces. Collaborative Agents. Federated Capabilities. Independent Trust Boundaries.**
+
+And one promise about the bill: **a long conversation should not cost more
+because it is long.** Every request BSH sends carries the work the next step
+needs, not a replay of everything the conversation has already read.
 
 ## BSH platform
 
@@ -207,16 +215,75 @@ The federation protocol is transport-agnostic. Transports such as Zenoh may be u
 
 The extension framework is a host-integrated subsystem. It supplies capabilities to BSH through explicit contracts; it is not a second agent runtime. MCP is an integration protocol and adapter, not the canonical capability model of the platform.
 
-## Why BOS?
+## Why teams choose BOS
 
-- **Rust-native execution.** A shared implementation underpins native applications and language bindings.
-- **Composable by design.** Assemble task-specific workspaces from agents, tools, extensions, models, context and resources.
+- **A bill that follows the work, not the length of the chat.** Repeated tool results, unused discovered schemas, idle skill bodies and duplicate host blocks leave the request on every step, while the conversation history itself is never rewritten.
+- **Control that survives autonomy.** Capability authorization, sandboxing, limits and audit are runtime responsibilities; the optional sampling round is validated, recorded and off by default.
+- **Composable by design.** Assemble task-specific workspaces from agents, tools, extensions, models, context and resources, instead of enabling every tool for every agent.
+- **Ready for the fleet you have not built yet.** One node runs a workspace today; independent nodes can join as a federation tomorrow without merging their runtime or security boundaries.
 - **Agent-oriented runtime.** ReAct execution coordinates model responses, tool calls, observations and lifecycle hooks.
 - **LLM-aware tools.** Tool contracts, schemas and bounded outputs help models select and use capabilities effectively.
 - **Extensible execution.** Ferris supports multiple extension providers, including declarative, process, WebAssembly Component, Extism, MCP and built-in integrations.
-- **Distributed communication foundation.** The bus provides publish/subscribe, query/response and RPC patterns for system components.
-- **Policy at execution boundaries.** Capability authorization, sandboxing, limits and audit controls are treated as runtime responsibilities.
-- **Language interoperability.** Rust, Python and JavaScript interfaces use the same underlying implementation.
+- **One stack, three ecosystems.** Rust, Python and JavaScript interfaces use the same underlying implementation, so a prototype does not get rewritten to ship.
+- **Messaging without extra infrastructure.** The bus provides publish/subscribe, query/response and RPC patterns for system components.
+- **Rust-native execution.** A shared implementation underpins native applications and language bindings.
+
+## Pay for the work, not for the repetition
+
+A long conversation used to send the same content again and again: every schema
+`find_tool` had ever revealed, every repeated tool result and every loaded skill
+body rode every later step, and every step is billed for what it carries. The
+longer the conversation ran, the more you paid for what the model had already
+read.
+
+BSH compacts the request it is about to send - on every step, not once at the
+end. A token that only repeats what the request already holds stops being billed,
+the work the next step needs stays, and the transcript you read is not rewritten.
+
+| Mechanism | What leaves the request, and the bill |
+|---|---|
+| **Repeated tool result** | The newest identical body stays verbatim; each older copy becomes one line naming the tool and the turn that holds it. Runs on every step, because a duplicate is billed on every step whether or not the request is long. A folded body is never a message, so every `tool_call_id` stays paired and in order. |
+| **Schema the conversation left behind** | Over the mid-turn ceiling, a name `find_tool` handed over and the conversation has not used for 8 turns is withheld. It stays registered, stays callable by name, and returns the moment it is called again, so the saving never costs the model a capability. A request that fits keeps every definition. |
+| **Schema discovered but never called** | It has no call to count idle turns from, so it ages on a clock as well: after 300 s it leaves the live context and its bytes return to the step's budget. The array the host admitted is never recorded, so `read_file`, `bash` and the rest of the core surface cannot age out. |
+| **Idle skill body** | When the request is over its mid-turn ceiling, a skill untouched for 8 user turns keeps its framing and its place, and its interior names the skill and the `load_skill` call that restores it. |
+| **Host context block** | A runtime snapshot, time context or instructions block is injected once per slot instead of once per turn, so a long session carries one of each rather than one per turn. |
+
+Repetition is where a long session's cost comes from, so this is where the saving
+grows: the second copy of a tool result costs one line, a schema nobody calls
+stops riding along, and a host block stops multiplying per turn.
+
+Every pass is deterministic and idempotent, and it replaces a duplicate body
+rather than a message: no message moves, no call loses its answer, the full text
+stays in the transcript the reader sees, and the same conversation always
+produces the same request - so what a session saves is reproducible and
+reviewable.
+
+### Spend the model budget where it pays
+
+Sampling parameters decide how much reasoning the model buys on a step.
+**Generation policy** ([#466](https://github.com/open1s/bos/issues/466)) is an
+optional round that may shape them for a send, so an easy step is not paid for at
+the effort of a hard one. It is off by default: one key per workspace in
+`<root>/.bsh/settings/settings.toml`.
+
+```toml
+[agent]
+generation_policy = "off"   # off | observe | adaptive
+```
+
+- `off` — the default: the wire request is byte-identical to a build without the feature, and so is the bill.
+- `observe` — records the decision a policy would have made and sends nothing different.
+- `adaptive` — samples advice (`temperature`, `reasoning_effort`), runs it through a bounded coordinator and a validator, and writes back only a value that passed. A policy that panics, runs past its 5 ms budget, or advises a locked value, a reasoning effort the model does not advertise, or an out-of-range value changes nothing; a value the reader configured is never overwritten.
+
+When a round runs it joins the send by `request_id` as a decision record that
+carries no prompt text and no credential. **Settings → Agent loop → Generation
+policy round** and `/set generation-policy <mode>` write the key, and a value that
+names no mode is refused and stays off, because a typo must never enable a mode
+that rewrites a request, or what it costs.
+
+Details: [Generation policy ADR](docs/rfc/generation-policy.md) ·
+[Tool schema lifecycle](docs/tool-schema-lifecycle.md) ·
+[Context assembly engine](docs/context-assembly-engine.md).
 
 ## BOS developer foundation
 
@@ -483,6 +550,8 @@ sensitive credentials in its encrypted vault.
 | [ACP integration](docs/acp.md) · [RFC](docs/rfc/acp-shared-runtime.md) | Run BSH as an agent inside an editor, and as a client of an external agent |
 | [Ferris Cordis-inspired evolution RFC](docs/ferris-cordis-evolution-rfc.md) | Target composition, activation generations, services, events, effects, provider lifecycle and migration plan |
 | [BSH Built-in Tools 2.0](docs/bsh-built-in-tools-2.0.md) | LLM-oriented tool contracts, batch file operations, output budgets and benchmark plan |
+| [Generation policy ADR](docs/rfc/generation-policy.md) | Optional policy round that may shape sampling parameters, with its validation, audit fields and limits |
+| [Tool schema lifecycle](docs/tool-schema-lifecycle.md) · [Context assembly](docs/context-assembly-engine.md) | How a request is compacted step by step, and the target architecture for context providers, provenance and budgets |
 | [Contributor onboarding](ONBOARDING.md) | Set up a development environment |
 | [Settings](docs/bsh-settings-spec.md) · [Terminal policy](docs/bsh-terminal-policy.md) · [Hooks](docs/bsh-hook-system.md) | Subsystem specifications |
 | [BSH release pipeline](docs/bsh-release.md) | Installer artifacts, signing and release workflow |
