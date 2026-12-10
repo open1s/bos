@@ -1,4 +1,5 @@
 //! LLM types and client abstraction.
+pub mod ageing;
 pub mod client;
 pub mod response;
 pub mod types;
@@ -7,6 +8,10 @@ pub mod vendor;
 /// The adapter implementation version used in context identities (issue #432).
 pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub use ageing::{
+    AGED_SKILL_IDLE_TURNS, AgeingPolicy, AgeingReport, age_idle_skill_bodies,
+    fold_duplicate_results, fold_duplicate_skill_bodies,
+};
 pub use client::{LlmClient, LlmResponseResultFuture};
 pub use response::{
     LlmResponse, LlmResponseResult, StreamResponseAccumulator, StreamToken, TokenStream,

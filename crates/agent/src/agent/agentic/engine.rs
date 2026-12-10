@@ -239,6 +239,15 @@ impl Agent {
         }
 
         context.tools.sort_by(|a, b| a.name.cmp(&b.name));
+        // The hosted entries above were appended AFTER the array had been
+        // name-deduplicated (`admit` sorts and dedups its candidates), so a
+        // registry tool that already owns one of their names would ride the
+        // request twice under one name - two definitions of one tool, which is
+        // exactly the duplicate a request must not carry (issue #465). The sort
+        // is stable and the array was pushed first, so the first of a run is
+        // the array's own definition: the one the model was admitted and the
+        // one a call resolves to.
+        context.tools.dedup_by(|a, b| a.name == b.name);
     }
 
     /// Build a ReActEngine with the standard adapter stack (LLM, tools, skills).
@@ -325,7 +334,26 @@ impl Agent {
         }
 
         if let Ok(live) = self.live_tools.read() {
-            for (_name, tool) in live.iter() {
+            // A name the build registry owns stays its tool here too.
+            //
+            // The engine resolves a tool name to the LAST registration, so the
+            // overlay used to win a name both sets carry, while every surface
+            // that publishes a definition (`all_tools`, `model_tools`,
+            // `find_tool`, `capability_tool_names`) resolves it to the build
+            // registry. The model was shown the built-in's definition and a
+            // package's same-named tool ran instead: the request and the
+            // execution disagreed about what one name means (issue #465). The
+            // tie now falls in the same direction on every surface, instead of
+            // following the order two registries happen to be walked.
+            let build_owns = |name: &str| {
+                self.registry.as_deref().is_some_and(|registry| {
+                    registry.get(name).is_some() || registry.get_async(name).is_some()
+                })
+            };
+            for (name, tool) in live.iter() {
+                if build_owns(name) {
+                    continue;
+                }
                 let tool_adapter = Box::new(ExtensibleToolAdapter::new(
                     tool.clone(),
                     self.plugins.clone(),
@@ -335,6 +363,9 @@ impl Agent {
                 builder = builder.with_tool(ToolVariant::Sync(tool_adapter));
             }
             for name in live.async_tool_names() {
+                if build_owns(&name) {
+                    continue;
+                }
                 if let Some(async_tool) = live.get_async(&name) {
                     let tool_adapter = Box::new(AsyncExtensibleToolAdapter::new(async_tool));
                     builder = builder.with_tool(ToolVariant::Async(tool_adapter));
@@ -851,6 +882,12 @@ impl Agent {
 
     /// Drop the previous turn's Skill activations and composed context.
     fn reset_skill_runtime(&self) {
+        // A new turn re-takes the ageing decision: the array a turn starts with
+        // is the one it keeps, and the next turn may see a different history
+        // (issue #465).
+        if let Ok(mut memo) = self.aged_tools.lock() {
+            *memo = None;
+        }
         if let Ok(mut runtime) = self.skill_runtime.lock() {
             runtime.finish(SKILL_TASK);
         }

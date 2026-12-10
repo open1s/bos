@@ -14,7 +14,8 @@ pub mod registry;
 pub mod result;
 
 pub use admission::{
-    Admission, AdmissionPolicy, DEFAULT_DISCOVERY_RESERVE, WithheldReason, WithheldTool, admit,
+    AGED_TOOL_IDLE_TURNS, Admission, AdmissionPolicy, DEFAULT_DISCOVERY_RESERVE, DISCOVERY_TOOL,
+    WithheldReason, WithheldTool, admit, aged_by_idleness, discovered_tool_names,
 };
 pub use descriptor::{ToolDefinition, ToolFunction, ToolParameterProperty, ToolParameters};
 pub use error::{ToolError, ToolErrorCode};

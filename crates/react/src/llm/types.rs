@@ -45,6 +45,23 @@ pub trait ReactSession {
     fn compact_mechanical(&mut self, _keep_recent: usize, _max_summary_chars: usize) -> bool {
         false
     }
+    /// Fold repeated context out of the history a request would carry.
+    ///
+    /// The engine calls this on every step, before it prices or sends the
+    /// request: a byte-identical duplicate of an earlier result body, skill
+    /// body or tool schema is the one kind of bloat that can be removed with no
+    /// information loss - the newest copy is kept and the older ones become a
+    /// reference to it - so duplicates never ride a second request. Mechanical
+    /// compaction still runs only when the request is over its ceiling.
+    ///
+    /// The default does nothing, so a session that does not age keeps the
+    /// pre-existing behaviour.
+    fn age_context(
+        &mut self,
+        _policy: &crate::llm::ageing::AgeingPolicy,
+    ) -> crate::llm::ageing::AgeingReport {
+        crate::llm::ageing::AgeingReport::default()
+    }
 }
 
 // =============================================================================
@@ -321,6 +338,15 @@ pub trait ReactContext {
     fn instructions(&self) -> Option<&[Instruction]>;
     /// Add a tool to the context.
     fn add_tool(&mut self, tool: LlmTool);
+
+    /// Take a tool definition out of the context.
+    ///
+    /// The definition, not the tool: it stays registered and callable by name,
+    /// and `find_tool` reports it again. This is how a definition discovery
+    /// added and the model never called leaves the request (issue #465). The
+    /// default does nothing, so a context that cannot shrink keeps its array
+    /// rather than losing the ageing step.
+    fn remove_tool(&mut self, _name: &str) {}
 
     /// Called before a request is sent.
     fn notify_request(&self, _req: &LlmRequest);
@@ -933,6 +959,10 @@ impl ReactContext for LlmContext {
     }
     fn add_tool(&mut self, tool: LlmTool) {
         self.tools.push(tool);
+    }
+
+    fn remove_tool(&mut self, name: &str) {
+        self.tools.retain(|tool| tool.name != name);
     }
 
     fn notify_request(&self, _req: &LlmRequest) {}

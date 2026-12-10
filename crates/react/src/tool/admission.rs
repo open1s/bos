@@ -21,9 +21,37 @@
 //!   its size and the reason, and the caller adds the discovery search in its
 //!   place, so the model always has a way back to what was withheld.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
-use crate::llm::{ActionIntent, LlmTool, LlmToolKind};
+use crate::llm::{ActionIntent, LlmMessage, LlmTool, LlmToolKind};
+
+/// User turns a called definition may sit idle before it leaves a pressured
+/// request (issue #465).
+///
+/// The number is the working-set horizon, not a cost knob: eight user turns is
+/// longer than a conversation usually spends inside one task, so a definition
+/// that crossed it has genuinely left the working set, while a tool the
+/// conversation still uses is called again well inside it and never ages.
+pub const AGED_TOOL_IDLE_TURNS: usize = 8;
+
+/// Time a definition discovery added to a request may sit uncalled before it
+/// leaves again (issue #465).
+///
+/// This is the second half of the ageing rule, and it exists because a
+/// discovery has no call of its own to count from: the model searched for a
+/// tool, was handed its schema, and then went elsewhere. [`aged_by_idleness`]
+/// can never age such a name - it has no recorded call - so the definition rode
+/// every later step of the turn for nothing.
+///
+/// Discovery is the only place this applies. A tool the request advertised from
+/// the start (`read_file`, `bash`, the rest of the base array) keeps the older
+/// rule - no call, no ageing - because the model was given it without asking
+/// and may reach for it at any point. A tool the model ASKED for is different:
+/// the search that produced it is on the record, so a schema it then ignored
+/// for five minutes of a long turn is a schema it is not using. Recovery costs
+/// one `find_tool` call, which reveals the definition - and its bytes - again.
+pub const AGED_DISCOVERY_IDLE: Duration = Duration::from_secs(300);
 
 /// Bytes the initial advertisement leaves for a later `find_tool` reveal.
 ///
@@ -43,6 +71,16 @@ pub enum WithheldReason {
     /// The tool is outside this turn's initial scope. It stays registered and
     /// callable, and `find_tool` reports it on demand (issue #435).
     IntentScope,
+    /// The conversation called the tool once and has not called it for many
+    /// turns, so its definition left the request while the request was already
+    /// over its send-side ceiling. The tool stays registered, stays callable by
+    /// name, and `find_tool` still reports it; calling it again, or a turn whose
+    /// request is back under the ceiling, puts the definition back (issue #465).
+    ///
+    /// A definition discovery added and then left uncalled ages by the other
+    /// clock (see [`AGED_DISCOVERY_IDLE`]); either way the way back is the same
+    /// `find_tool` call.
+    Aged,
 }
 
 /// One definition the initial request does not carry.
@@ -182,6 +220,168 @@ pub fn split_for_intent(
         }
     }
     (kept, withheld)
+}
+
+/// The tool whose result hands a definition to the model.
+///
+/// Everything ageing may withhold arrived through this search; the name is the
+/// contract between the two crates that agree on it.
+pub const DISCOVERY_TOOL: &str = "find_tool";
+
+/// The names the conversation was handed by a `find_tool` result.
+///
+/// This is the ageing rule's subject set (issue #465). Ageing is a decision
+/// about definitions the conversation ASKED for and then stopped using: the
+/// model searched, was handed a schema, called it, and moved on. A definition
+/// the request advertised from the start - `read_file`, `bash`, the host's core
+/// surface - is not a discovery, and withholding it would be a change to what
+/// the agent offers rather than housekeeping of what it accumulated.
+///
+/// The search's result arrives in the same envelope every tool result uses, so
+/// the definitions are read out of its `data`: a `tools` array of described
+/// definitions, or a single top-level definition for an exact-name lookup. Both
+/// shapes are exactly the ones the engine's reveal accepts, so this set is the
+/// same set the request actually gained.
+pub fn discovered_tool_names(messages: &[LlmMessage]) -> BTreeSet<String> {
+    let mut searches: BTreeSet<&str> = BTreeSet::new();
+    for message in messages {
+        if let LlmMessage::AssistantToolCall {
+            tool_call_id, name, ..
+        } = message
+            && name == DISCOVERY_TOOL
+        {
+            searches.insert(tool_call_id.as_str());
+        }
+    }
+    let mut names = BTreeSet::new();
+    if searches.is_empty() {
+        return names;
+    }
+    for message in messages {
+        let LlmMessage::ToolResult {
+            tool_call_id,
+            content,
+        } = message
+        else {
+            continue;
+        };
+        if !searches.contains(tool_call_id.as_str()) {
+            continue;
+        }
+        let Ok(envelope) = serde_json::from_str::<serde_json::Value>(content) else {
+            continue;
+        };
+        let data = envelope.get("data").unwrap_or(&envelope);
+        if let Some(tools) = data.get("tools").and_then(serde_json::Value::as_array) {
+            for tool in tools {
+                if let Some(name) = tool.get("name").and_then(serde_json::Value::as_str) {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+        if data.get("parameters").is_some()
+            && let Some(name) = data.get("name").and_then(serde_json::Value::as_str)
+        {
+            names.insert(name.to_string());
+        }
+    }
+    names
+}
+
+/// The discovered definitions the conversation stopped using, by idle turns.
+///
+/// A definition the model was handed by `find_tool`, called once and then left
+/// alone for many turns still rides every request afterwards, spending its bytes
+/// on every step of a conversation that has moved on (issue #465). This returns
+/// those names so the caller can withhold them while the request is over its
+/// ceiling.
+///
+/// Three properties keep it from costing a capability the model needs:
+///
+/// - Only a DISCOVERED name can age (see [`discovered_tool_names`]). A core tool
+///   the host advertises from the start never leaves the array, however long it
+///   goes uncalled: the model was given it without asking, so its idleness is
+///   not evidence that the working set moved on.
+/// - Only a name with a recorded call can age. A tool the conversation never
+///   used is a tool it may use next, so it stays. A discovery handed over and
+///   left uncalled has its own clock: [`AGED_DISCOVERY_IDLE`] (see
+///   [`aged_uncalled_discoveries`]).
+/// - Idleness is counted in user turns - the conversation's own clock - not in
+///   messages: a burst of tool results inside one turn leaves every definition
+///   of that turn in place.
+///
+/// The result is name-sorted, so the caller's withholds and the request's array
+/// stay a function of the set.
+pub fn aged_by_idleness(messages: &[LlmMessage], idle_turns: usize) -> BTreeSet<String> {
+    // Index of the newest call per name; a name absent here was never called.
+    let mut last_call: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut user_turns: Vec<usize> = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        match message {
+            LlmMessage::AssistantToolCall { name, .. } => {
+                last_call.insert(name.as_str(), index);
+            }
+            LlmMessage::User { .. } => user_turns.push(index),
+            _ => {}
+        }
+    }
+    let discovered = discovered_tool_names(messages);
+    let mut aged = BTreeSet::new();
+    for (name, call) in last_call {
+        if !discovered.contains(name) {
+            continue;
+        }
+        let idle = user_turns.len() - user_turns.partition_point(|turn| *turn <= call);
+        if idle >= idle_turns {
+            aged.insert(name.to_string());
+        }
+    }
+    aged
+}
+
+/// One definition discovery put into a request, as the ageing rule sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Discovery {
+    /// Registered tool name.
+    pub name: String,
+    /// When the definition joined the request.
+    pub revealed_at: Instant,
+    /// Whether the model has called the tool since.
+    pub called: bool,
+}
+
+/// The discoveries that have sat in the request uncalled for `idle`.
+///
+/// [`aged_by_idleness`] ages a name by the distance from its last CALL, so a
+/// discovery the model never called cannot age there at all. This is the clock
+/// that case needs: the reveal itself is the record, so a definition the model
+/// asked for and then left alone for [`AGED_DISCOVERY_IDLE`] leaves the request
+/// instead of riding every step of a long turn.
+///
+/// Two properties keep it safe:
+///
+/// - Only a discovery is eligible. A definition the request advertised from the
+///   start has no reveal on the record and never appears here, so a base tool
+///   the model has not needed yet (`read_file`) is never aged by time.
+/// - A single successful call settles it. The model used the definition, so it
+///   stays for the rest of the turn whatever the clock says.
+///
+/// The result is name-sorted, so the caller's removal and the request's array
+/// stay a function of the set.
+pub fn aged_uncalled_discoveries(
+    discoveries: &[Discovery],
+    now: Instant,
+    idle: Duration,
+) -> Vec<String> {
+    let mut aged: Vec<String> = discoveries
+        .iter()
+        .filter(|discovery| {
+            !discovery.called && now.saturating_duration_since(discovery.revealed_at) >= idle
+        })
+        .map(|discovery| discovery.name.clone())
+        .collect();
+    aged.sort();
+    aged
 }
 
 /// What one admission did to the array.
@@ -524,6 +724,233 @@ mod tests {
         assert_eq!(
             admission.tools.iter().filter(|t| t.name == "echo").count(),
             1
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Idleness ageing (issue #465)
+    // ---------------------------------------------------------------------
+
+    fn user(text: &str) -> LlmMessage {
+        LlmMessage::User {
+            content: crate::llm::Content::text(text),
+        }
+    }
+
+    fn call(id: &str, name: &str) -> LlmMessage {
+        LlmMessage::AssistantToolCall {
+            tool_call_id: id.to_string(),
+            name: name.to_string(),
+            args: serde_json::json!({}),
+        }
+    }
+
+    fn result(id: &str) -> LlmMessage {
+        LlmMessage::ToolResult {
+            tool_call_id: id.to_string(),
+            content: "ok".to_string(),
+        }
+    }
+
+    /// One user turn that calls `name`, then answers.
+    fn turn(index: usize, name: &str) -> Vec<LlmMessage> {
+        vec![
+            user(&format!("turn {index}")),
+            call(&format!("call-{index}"), name),
+            result(&format!("call-{index}")),
+        ]
+    }
+
+    fn history(names: &[&str]) -> Vec<LlmMessage> {
+        names
+            .iter()
+            .enumerate()
+            .flat_map(|(index, name)| turn(index, name))
+            .collect()
+    }
+
+    /// One `find_tool` step that hands `name` over, in the shape the search
+    /// reports an exact-name lookup.
+    fn searched(index: usize, name: &str) -> Vec<LlmMessage> {
+        vec![
+            user(&format!("find {index}")),
+            call(&format!("search-{index}"), DISCOVERY_TOOL),
+            LlmMessage::ToolResult {
+                tool_call_id: format!("search-{index}"),
+                content: serde_json::json!({
+                    "status": "success",
+                    "data": {
+                        "name": name,
+                        "description": "a tool",
+                        "parameters": {"type": "object"},
+                    },
+                })
+                .to_string(),
+            },
+        ]
+    }
+
+    /// A discovery the conversation called and then left behind is the one that
+    /// ages; one it keeps using stays.
+    #[test]
+    fn only_the_idle_discovery_ages() {
+        let mut messages = searched(90, "idle");
+        messages.extend(turn(91, "idle"));
+        messages.extend(searched(92, "busy"));
+        for index in 0..=AGED_TOOL_IDLE_TURNS {
+            messages.extend(turn(index, "busy"));
+        }
+
+        let aged = aged_by_idleness(&messages, AGED_TOOL_IDLE_TURNS);
+        assert_eq!(
+            aged.into_iter().collect::<Vec<_>>(),
+            vec!["idle".to_string()],
+            "the discovered tool the conversation stopped using is the only one aged"
+        );
+    }
+
+    /// A core definition the host advertises from the start never ages, however
+    /// long it is idle: it was not discovered, so its idleness says nothing
+    /// about the working set.
+    #[test]
+    fn a_core_definition_never_ages() {
+        let mut messages = turn(0, "read_file");
+        messages.extend(history(&["bash"; AGED_TOOL_IDLE_TURNS + 4]));
+
+        assert!(
+            aged_by_idleness(&messages, AGED_TOOL_IDLE_TURNS).is_empty(),
+            "ageing is scoped to what find_tool handed over"
+        );
+    }
+
+    /// The search is what marks a name eligible, so a name no result carried is
+    /// not aged even when it was called and then abandoned.
+    #[test]
+    fn a_search_that_named_another_tool_does_not_make_a_name_eligible() {
+        let mut messages = searched(0, "handed_over");
+        messages.extend(turn(1, "never_handed_over"));
+        messages.extend(history(&["bash"; AGED_TOOL_IDLE_TURNS + 2]));
+
+        let aged = aged_by_idleness(&messages, AGED_TOOL_IDLE_TURNS);
+        assert!(
+            !aged.contains("never_handed_over"),
+            "only the names the result carried are eligible: {aged:?}"
+        );
+    }
+
+    /// A discovered tool the conversation never used is one it may use next.
+    #[test]
+    fn a_definition_never_called_never_ages() {
+        let mut messages = searched(90, "wanted");
+        messages.extend(history(&["busy"; AGED_TOOL_IDLE_TURNS + 4]));
+        assert!(
+            aged_by_idleness(&messages, AGED_TOOL_IDLE_TURNS).is_empty(),
+            "idleness is measured from a call, so an unused tool cannot be idle"
+        );
+    }
+
+    /// The clock is user turns, not messages: a tool loop's burst of calls and
+    /// results inside one turn leaves that turn's definitions alone.
+    #[test]
+    fn a_burst_inside_one_turn_does_not_age() {
+        let mut messages = searched(90, "read_file");
+        messages.extend([user("go"), call("a", "read_file")]);
+        for index in 0..40 {
+            messages.push(result(&format!("a{index}")));
+            messages.push(call(&format!("a{index}"), "read_file"));
+        }
+        messages.push(result("last"));
+        assert!(
+            aged_by_idleness(&messages, AGED_TOOL_IDLE_TURNS).is_empty(),
+            "forty results in one turn is not idleness"
+        );
+    }
+
+    /// A tool used again inside the horizon is back in the working set: the
+    /// newest call resets the clock, which is what makes a `find_tool` reveal
+    /// followed by a call restore the definition.
+    #[test]
+    fn the_newest_call_resets_the_clock() {
+        let mut messages = searched(90, "idle_then_used");
+        let mut names: Vec<&str> = vec!["idle_then_used"];
+        names.extend(std::iter::repeat_n("other", AGED_TOOL_IDLE_TURNS - 1));
+        names.push("idle_then_used");
+        messages.extend(history(&names));
+        assert!(
+            !aged_by_idleness(&messages, AGED_TOOL_IDLE_TURNS).contains("idle_then_used"),
+            "a call inside the horizon keeps the definition"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Discovery ageing (issue #465): the clock for a definition that was
+    // handed over and never called.
+    // ---------------------------------------------------------------------
+
+    /// A definition a search handed over now. The caller states elapsed time by
+    /// the `now` it inspects it at, so no case sleeps and no clock is mocked.
+    fn discovery(name: &str, called: bool) -> Discovery {
+        Discovery {
+            name: name.to_string(),
+            revealed_at: Instant::now(),
+            called,
+        }
+    }
+
+    /// The case the turn-based rule cannot see: a schema the model asked for,
+    /// was given, and then never called.
+    #[test]
+    fn a_discovery_left_uncalled_past_the_horizon_ages() {
+        let discoveries = vec![discovery("deploy", false)];
+        assert_eq!(
+            aged_uncalled_discoveries(
+                &discoveries,
+                Instant::now() + AGED_DISCOVERY_IDLE,
+                AGED_DISCOVERY_IDLE
+            ),
+            vec!["deploy".to_string()],
+            "a schema the model asked for and ignored leaves the request"
+        );
+    }
+
+    /// Two exemptions: a definition the model used, and one that has not been
+    /// idle long enough.
+    #[test]
+    fn a_called_or_fresh_discovery_stays() {
+        let used = vec![discovery("used", true)];
+        let fresh = vec![discovery("fresh", false)];
+        let long = Instant::now() + AGED_DISCOVERY_IDLE * 4;
+        assert!(
+            aged_uncalled_discoveries(&used, long, AGED_DISCOVERY_IDLE).is_empty(),
+            "one call settles a discovery, however long it then sits"
+        );
+        assert!(
+            aged_uncalled_discoveries(
+                &fresh,
+                Instant::now() + AGED_DISCOVERY_IDLE / 4,
+                AGED_DISCOVERY_IDLE
+            )
+            .is_empty(),
+            "a young discovery has not had its chance yet"
+        );
+    }
+
+    /// Several discoveries age in one pass, name-sorted so the request's array
+    /// stays a function of the set.
+    #[test]
+    fn several_discoveries_age_in_name_order() {
+        let discoveries = vec![
+            discovery("zulu", false),
+            discovery("alpha", false),
+            discovery("kept", true),
+        ];
+        assert_eq!(
+            aged_uncalled_discoveries(
+                &discoveries,
+                Instant::now() + AGED_DISCOVERY_IDLE,
+                AGED_DISCOVERY_IDLE
+            ),
+            vec!["alpha".to_string(), "zulu".to_string()]
         );
     }
 }

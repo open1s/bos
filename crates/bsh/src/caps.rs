@@ -20170,4 +20170,99 @@ n²"}),
         assert_eq!(result["logs"], serde_json::json!(["done"]), "{result}");
         assert!(result.get("result").is_none(), "no null result: {result}");
     }
+
+    /// AUDIT PROBE (issue #465): times the schema lifecycle of one build.
+    ///
+    /// Ignored by default because it prints timings rather than asserting them.
+    /// Reproduce with `cargo test --release -p bsh --lib -- --ignored
+    /// --nocapture audit_probe_schema_lifecycle`.
+    #[test]
+    #[ignore = "benchmark: run explicitly with --ignored --nocapture"]
+    fn audit_probe_schema_lifecycle() {
+        let root = scratch("audit-probe-465");
+        let mut settings = rooted(&root);
+        settings.global.general.capability_registry =
+            !matches!(std::env::var("AUDIT_NO_COMPOSE").as_deref(), Ok("1"));
+        let t_build = std::time::Instant::now();
+        let built = build(&settings);
+        let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+
+        let tools = built.agent.all_tools();
+        let admitted = built.agent.model_tools();
+        let schema_bytes: usize = tools.iter().map(|tool| tool.schema_bytes()).sum();
+        let array_bytes = serde_json::to_string(&tools).map(|s| s.len()).unwrap_or(0);
+        let admitted_bytes = serde_json::to_string(&admitted)
+            .map(|s| s.len())
+            .unwrap_or(0);
+
+        let time = |label: &str, mut op: Box<dyn FnMut() + '_>| {
+            let runs = 20;
+            let start = std::time::Instant::now();
+            for _ in 0..runs {
+                op();
+            }
+            let each = start.elapsed().as_secs_f64() * 1e3 / runs as f64;
+            println!("AUDIT {label}: {each:.3} ms");
+        };
+        time(
+            "all_tools",
+            Box::new(|| {
+                std::hint::black_box(built.agent.all_tools());
+            }),
+        );
+        time(
+            "tool_admission",
+            Box::new(|| {
+                std::hint::black_box(built.agent.tool_admission());
+            }),
+        );
+        time(
+            "digest_serialize_all_tools",
+            Box::new(|| {
+                let tools = built.agent.all_tools();
+                std::hint::black_box(serde_json::to_string(&tools).unwrap_or_default());
+            }),
+        );
+        time(
+            "capability_tool_names",
+            Box::new(|| {
+                std::hint::black_box(built.agent.capability_tool_names());
+            }),
+        );
+        // The implementation before the fix: project the names out of the full
+        // definitions. Timed here so the two paths are one build's comparison.
+        time(
+            "capability_tool_names_via_all_tools",
+            Box::new(|| {
+                let names: Vec<String> = built
+                    .agent
+                    .all_tools()
+                    .into_iter()
+                    .map(|tool| tool.name)
+                    .collect();
+                std::hint::black_box(names);
+            }),
+        );
+        time(
+            "clone_provider_tools",
+            Box::new(|| {
+                std::hint::black_box(tools.to_vec());
+            }),
+        );
+        time(
+            "price_schema_bytes",
+            Box::new(|| {
+                let total: usize = tools.iter().map(|tool| tool.schema_bytes()).sum();
+                std::hint::black_box(total);
+            }),
+        );
+        println!(
+            "AUDIT tools={} admitted={} per_tool_schema_bytes={} array_bytes={} admitted_array_bytes={} build_ms={build_ms:.3}",
+            tools.len(),
+            admitted.len(),
+            schema_bytes,
+            array_bytes,
+            admitted_bytes
+        );
+    }
 }

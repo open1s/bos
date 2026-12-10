@@ -710,9 +710,73 @@ mod mcp_projection_tests {
         assert_eq!(value["ran"], "async");
     }
 
+    /// A tool that counts how often its schema is materialized.
+    struct CountingTool {
+        name: &'static str,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Tool for CountingTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> String {
+            "counts schema builds".to_string()
+        }
+
+        fn json_schema(&self) -> serde_json::Value {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            serde_json::json!({ "type": "object" })
+        }
+
+        fn run(&self, _input: &serde_json::Value) -> Result<serde_json::Value, ToolError> {
+            Ok(serde_json::json!({ "ran": "counted" }))
+        }
+    }
+
+    /// The schema cache is per-registry: registration pays for the first build,
+    /// every later validation reads the cache, and a clone starts empty so it can
+    /// never inherit an entry a caller may have inserted against another
+    /// registry's view of the tool.
+    #[test]
+    fn a_clone_starts_with_an_empty_schema_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut r = ToolRegistry::new();
+        r.register(Arc::new(CountingTool {
+            name: "counted",
+            calls: Arc::clone(&calls),
+        }))
+        .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "registration materializes the schema once"
+        );
+
+        r.execute("counted", &serde_json::json!({}))
+            .expect("the call runs");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "validation reads the cached schema instead of rebuilding it"
+        );
+
+        let clone = r.clone();
+        clone
+            .execute("counted", &serde_json::json!({}))
+            .expect("the call runs on the clone");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the clone starts with an empty cache and rebuilds the schema"
+        );
+    }
+
     /// One name identifies one tool: the registries are checked together, so a
-    /// sync and an async tool cannot share a name (and with it a schema cache
-    /// entry).
+    /// sync and an async tool cannot share a name.
     #[test]
     fn a_name_is_unique_across_both_registries() {
         let mut r = ToolRegistry::new();

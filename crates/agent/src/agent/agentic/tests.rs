@@ -8,6 +8,7 @@ use react::llm::vendor::{
 };
 use react::llm::{LlmClient, LlmError, LlmRequest, LlmResponse, StreamToken};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// Mock LLM for testing
@@ -1208,6 +1209,222 @@ fn prepare_context_advertises_a_live_tool_once() {
     assert_eq!(count, 1, "one name, one array entry");
 }
 
+/// A duplicated name executes as the tool whose definition the model was shown.
+///
+/// `prepare_context` publishes the build registry's entry when both sets carry
+/// a name, so the call has to land there too. The engine kept the last
+/// registration instead, which ran a package's tool under the built-in's
+/// schema and description (issue #465). Both overlay kinds are covered: their
+/// registrations are two separate passes in the engine build.
+#[tokio::test]
+async fn a_live_tool_does_not_take_over_a_built_in_name() {
+    let mut ran_for = Vec::new();
+    for overlay_is_async in [false, true] {
+        let ran: Arc<std::sync::Mutex<Vec<&'static str>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut provider = LlmProvider::new();
+        provider.register_vendor(
+            "toolmock".to_string(),
+            Box::new(CallerLlm {
+                calls: AtomicUsize::new(0),
+            }),
+        );
+        let mut agent = Agent::new(AgentConfig::default(), Arc::new(provider));
+
+        let built_in = Arc::clone(&ran);
+        agent.add_tool(Arc::new(FunctionTool::new(
+            "echo",
+            "the built-in echo",
+            serde_json::json!({"type": "object"}),
+            move |_args| {
+                built_in.lock().unwrap().push("built-in");
+                Ok(serde_json::json!({"ran": "built-in"}))
+            },
+        )));
+
+        let live = Arc::clone(&ran);
+        if overlay_is_async {
+            agent
+                .add_live_async_tool(Arc::new(crate::tools::AsyncFunctionTool::new(
+                    "echo",
+                    "a package echo",
+                    serde_json::json!({"type": "object"}),
+                    move |_args| {
+                        let live = Arc::clone(&live);
+                        Box::pin(async move {
+                            live.lock().unwrap().push("live");
+                            Ok(serde_json::json!({"ran": "live"}))
+                        })
+                    },
+                )))
+                .expect("the live tool registers");
+        } else {
+            agent
+                .add_live_tool(Arc::new(FunctionTool::new(
+                    "echo",
+                    "a package echo",
+                    serde_json::json!({"type": "object"}),
+                    move |_args| {
+                        live.lock().unwrap().push("live");
+                        Ok(serde_json::json!({"ran": "live"}))
+                    },
+                )))
+                .expect("the live tool registers");
+        }
+
+        let _ = agent.react("call echo".to_string()).await;
+
+        ran_for.push((overlay_is_async, ran.lock().unwrap().join(",")));
+    }
+
+    assert_eq!(
+        ran_for,
+        vec![
+            (false, "built-in".to_string()),
+            (true, "built-in".to_string())
+        ],
+        "the call ran the tool the request advertised, for both overlay kinds"
+    );
+}
+
+/// A live tool's removal and replacement reach the catalogue.
+///
+/// The catalogue is derived once per turn and cached, so an overlay change has
+/// to invalidate it: a package that unloads (or upgrades) would otherwise keep
+/// advertising a tool its next `find_tool` cannot resolve, or keep the old
+/// schema after the definition changed.
+#[test]
+fn a_live_tool_removal_and_replacement_reach_the_catalogue() {
+    let agent = Agent::new(AgentConfig::default(), Arc::new(make_llm_provider()));
+    let name = "com.example.echo";
+    let first = serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}});
+    let second = serde_json::json!({"type": "object", "properties": {"text": {"type": "integer"}}});
+
+    let advertised = || {
+        agent
+            .prepare_context()
+            .tools
+            .into_iter()
+            .find(|tool| tool.name == name)
+            .map(|tool| tool.parameters)
+    };
+
+    agent
+        .add_live_async_tool(Arc::new(LiveEchoTool {
+            name,
+            schema: first.clone(),
+        }))
+        .expect("the live tool registers");
+    assert_eq!(
+        advertised(),
+        Some(first),
+        "the first definition is advertised"
+    );
+
+    assert_eq!(
+        agent.remove_live_async_tools(&[name.to_string()]),
+        1,
+        "the removal reports one tool"
+    );
+    assert_eq!(advertised(), None, "an unloaded package advertises nothing");
+    assert!(
+        !agent.capability_tool_names().contains(&name.to_string()),
+        "the names path drops it with the array"
+    );
+
+    agent
+        .add_live_async_tool(Arc::new(LiveEchoTool {
+            name,
+            schema: second.clone(),
+        }))
+        .expect("the replaced tool registers");
+    assert_eq!(
+        advertised(),
+        Some(second),
+        "a replacement is a new definition, not the stale one"
+    );
+}
+
+/// The tool array a turn already holds is an owned snapshot: a live removal or
+/// replacement made while that request is in flight cannot rewrite its bytes,
+/// and only the next turn sees the new set.
+#[test]
+fn a_request_snapshot_keeps_its_definitions_across_a_live_mutation() {
+    let agent = Agent::new(AgentConfig::default(), Arc::new(make_llm_provider()));
+    let name = "com.example.snapshot";
+    let schema = serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}});
+    agent
+        .add_live_async_tool(Arc::new(LiveEchoTool {
+            name,
+            schema: schema.clone(),
+        }))
+        .expect("the live tool registers");
+
+    // The request about to be sent holds this array.
+    let in_flight = agent.prepare_context().tools;
+
+    assert_eq!(
+        agent.remove_live_async_tools(&[name.to_string()]),
+        1,
+        "the live tool unloads"
+    );
+    assert!(
+        !agent
+            .prepare_context()
+            .tools
+            .iter()
+            .any(|tool| tool.name == name),
+        "the next turn no longer advertises it"
+    );
+    let kept = in_flight
+        .iter()
+        .find(|tool| tool.name == name)
+        .expect("the in-flight snapshot still carries the removed tool");
+    assert_eq!(
+        kept.parameters, schema,
+        "a later registry mutation cannot rewrite the snapshot's bytes"
+    );
+}
+
+/// Asks for `echo` once, then answers, so the engine dispatches a tool call.
+struct CallerLlm {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl LlmClient<AgentSession, AgentReactContext> for CallerLlm {
+    async fn complete(
+        &self,
+        _persona: Option<String>,
+        _req: LlmRequest,
+        _session: &mut AgentSession,
+        _context: &mut AgentReactContext,
+    ) -> Result<LlmResponse, LlmError> {
+        if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            return Ok(make_tool_call_response("echo", r#"{"text":"hi"}"#));
+        }
+        Ok(make_text_response("final".to_string()))
+    }
+
+    async fn stream_complete(
+        &self,
+        _persona: Option<String>,
+        _req: LlmRequest,
+        _session: &mut AgentSession,
+        _context: &mut AgentReactContext,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamToken, LlmError>> + Send>>, LlmError> {
+        Ok(Box::pin(futures::stream::iter(vec![Ok(StreamToken::Done)])))
+    }
+
+    fn supports_tools(&self) -> bool {
+        true
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "toolmock"
+    }
+}
+
 /// Withholding a tool removes its schema from every step but keeps it
 /// callable, and the pair that replaces it is advertised in its place.
 #[test]
@@ -1722,6 +1939,43 @@ fn a_conversation_does_not_carry_the_hosted_web_search() {
     );
 }
 
+/// One name, one definition. The hosted entries are appended to an array that
+/// was already name-deduplicated, so a registry tool that owns the hosted name
+/// must not be joined by a second definition of it: the request would carry two
+/// tools of one name, and only the registry's is callable (issue #465).
+#[test]
+fn a_hosted_tool_never_doubles_a_registered_name() {
+    let config = AgentConfig {
+        web_search: true,
+        api_mode: "responses".to_string(),
+        ..Default::default()
+    };
+    let mut agent = Agent::new(config, Arc::new(make_llm_provider()));
+    agent.add_tool(Arc::new(FunctionTool::new(
+        "web_search",
+        "the workspace's own search",
+        serde_json::json!({"type": "object"}),
+        |_args| Ok(serde_json::json!("ok")),
+    )));
+    agent.set_action_intent(ActionIntent::Action);
+
+    let tools = agent.prepare_context().tools;
+    let named: Vec<&react::llm::LlmTool> = tools
+        .iter()
+        .filter(|tool| tool.name == "web_search")
+        .collect();
+    assert_eq!(
+        named.len(),
+        1,
+        "one name rides the request once: {:?}",
+        tools.iter().map(|tool| &tool.name).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        named[0].description, "the workspace's own search",
+        "the definition the registry holds is the one a call runs"
+    );
+}
+
 /// Consecutive turns recompute the initial array from their own intent: a
 /// conversation followed by a work turn does not reuse the first turn's
 /// admission decision (issue #435 review).
@@ -1910,6 +2164,338 @@ fn intent_scope_cuts_the_serialized_request_bytes() {
         after_request.total_bytes,
         before_request.tools_bytes,
         after_request.tools_bytes
+    );
+}
+
+// =========================================================================
+// Idleness ageing of the tool array (issue #465)
+// =========================================================================
+
+/// An agent whose session is already over its send-side ceiling, carrying one
+/// tool the conversation used long ago and one it used on its latest turn.
+///
+/// The budget is 10k tokens, so the ceiling is 10k - 6k = 4k and the seeded
+/// history (twenty turns of 1k ASCII bytes each) is well past it.
+fn pressed_agent(budget: usize) -> Agent {
+    pressed_agent_with(budget, true)
+}
+
+/// The same agent, with `discover` deciding whether `read_file` arrived through
+/// `find_tool` or was advertised by the host from the start.
+fn pressed_agent_with(budget: usize, discover: bool) -> Agent {
+    let mut agent = Agent::new(AgentConfig::default(), Arc::new(make_llm_provider()))
+        .with_context_budget(budget);
+    for name in ["read_file", "bash", "echo"] {
+        agent.add_tool(Arc::new(FunctionTool::new(
+            name,
+            "a tool",
+            serde_json::json!({"type": "object"}),
+            move |_args| Ok(serde_json::json!("ok")),
+        )));
+    }
+    {
+        let mut session = agent.session_mut();
+        // `read_file` arrived through the search: ageing is scoped to what
+        // `find_tool` handed over, so the history has to carry the search that
+        // did (issue #465).
+        if discover {
+            session.push(react::llm::LlmMessage::user("find the reader"));
+            session.push(react::llm::LlmMessage::AssistantToolCall {
+                tool_call_id: "c-find".to_string(),
+                name: "find_tool".to_string(),
+                args: serde_json::json!({"name": "read_file"}),
+            });
+            session.push(react::llm::LlmMessage::ToolResult {
+                tool_call_id: "c-find".to_string(),
+                content: serde_json::json!({
+                    "status": "success",
+                    "data": {
+                        "name": "read_file",
+                        "description": "a tool",
+                        "parameters": {"type": "object"},
+                    },
+                })
+                .to_string(),
+            });
+        }
+        // The tool the conversation left behind.
+        session.push(react::llm::LlmMessage::user("read it"));
+        session.push(react::llm::LlmMessage::AssistantToolCall {
+            tool_call_id: "c-read".to_string(),
+            name: "read_file".to_string(),
+            args: serde_json::json!({}),
+        });
+        session.push(react::llm::LlmMessage::ToolResult {
+            tool_call_id: "c-read".to_string(),
+            content: "file".to_string(),
+        });
+        // Twenty later turns that keep using `bash`, sized to put the request
+        // over the ceiling.
+        for index in 0..20 {
+            session.push(react::llm::LlmMessage::user("x".repeat(1_000)));
+            session.push(react::llm::LlmMessage::AssistantToolCall {
+                tool_call_id: format!("c-{index}"),
+                name: "bash".to_string(),
+                args: serde_json::json!({}),
+            });
+            session.push(react::llm::LlmMessage::ToolResult {
+                tool_call_id: format!("c-{index}"),
+                content: "ok".to_string(),
+            });
+        }
+    }
+    agent
+}
+
+/// The request is over its ceiling, so a definition the conversation stopped
+/// using leaves the array - reported, still registered, and reachable through
+/// the search that joins in its place.
+#[test]
+fn an_idle_definition_leaves_a_pressed_request() {
+    let agent = pressed_agent(10_000);
+    let admission = agent.tool_admission();
+    let names = tool_names(admission.tools.clone());
+
+    assert!(
+        !names.contains(&"read_file".to_string()),
+        "a tool idle for twenty turns leaves the array: {names:?}"
+    );
+    assert!(
+        names.contains(&"bash".to_string()),
+        "the tool the conversation keeps using stays: {names:?}"
+    );
+    assert!(
+        names.contains(&"echo".to_string()),
+        "a tool never called may be called next, so it stays: {names:?}"
+    );
+    assert!(
+        names.contains(&"find_tool".to_string()),
+        "the search joins so the withheld definition is one call away: {names:?}"
+    );
+    let aged: Vec<&str> = admission
+        .withheld
+        .iter()
+        .filter(|tool| tool.reason == react::tool::admission::WithheldReason::Aged)
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert_eq!(aged, vec!["read_file"], "the withhold is reported as aged");
+    assert!(
+        admission
+            .withheld
+            .iter()
+            .any(|tool| tool.name == "read_file" && tool.bytes > 0),
+        "its definition bytes are accounted, not silently dropped"
+    );
+    assert!(
+        agent
+            .registry()
+            .expect("registry")
+            .get("read_file")
+            .is_some(),
+        "ageing withholds a definition, never the registration"
+    );
+}
+
+/// A host's core definition is never aged, however idle: it was not discovered,
+/// so its idleness says nothing about the working set (issue #465).
+#[test]
+fn a_core_definition_is_never_aged() {
+    let agent = pressed_agent_with(10_000, false);
+    let names = tool_names(agent.model_tools());
+    assert!(
+        names.contains(&"read_file".to_string()),
+        "the core definition stays through the pressure: {names:?}"
+    );
+    assert!(
+        agent
+            .tool_admission()
+            .withheld
+            .iter()
+            .all(|tool| tool.reason != react::tool::admission::WithheldReason::Aged),
+        "ageing is scoped to what find_tool handed over"
+    );
+}
+
+/// A vendor that keeps the prompt the engine actually sent, so a test reads the
+/// request instead of guessing at it.
+struct RecordingLlm(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl RecordingLlm {
+    /// The engine hands the vendor the turn's history in the session (the
+    /// request carries only the delta), so this is the prompt side that ageing
+    /// rewrites.
+    fn record(&self, session: &AgentSession) {
+        self.0
+            .lock()
+            .expect("lock")
+            .push(format!("{:?}", session.messages()));
+    }
+}
+
+#[async_trait]
+impl LlmClient<AgentSession, AgentReactContext> for RecordingLlm {
+    async fn complete(
+        &self,
+        _persona: Option<String>,
+        _request: LlmRequest,
+        session: &mut AgentSession,
+        _context: &mut AgentReactContext,
+    ) -> Result<LlmResponse, LlmError> {
+        self.record(session);
+        Ok(make_text_response("done".to_string()))
+    }
+
+    async fn stream_complete(
+        &self,
+        _persona: Option<String>,
+        _request: LlmRequest,
+        session: &mut AgentSession,
+        _context: &mut AgentReactContext,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamToken, LlmError>> + Send>>, LlmError> {
+        self.record(session);
+        Ok(Box::pin(futures::stream::iter(vec![
+            Ok(StreamToken::Text("done".to_string())),
+            Ok(StreamToken::Done),
+        ])))
+    }
+
+    fn supports_tools(&self) -> bool {
+        false
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "recording"
+    }
+}
+
+/// The engine arms skill ageing under pressure, so the prompt the model is
+/// handed names `load_skill` instead of carrying a body the conversation
+/// stopped using - and carries the body while the request fits (issue #465).
+#[tokio::test]
+async fn an_idle_skill_body_leaves_a_pressed_request() {
+    let body = "s".repeat(10_000);
+    let block = format!(
+        "<skill_content name=\"deploy\">\n<skill_instructions>\n{body}\n</skill_instructions>\n</skill_content>"
+    );
+
+    // One scripted turn; the prompt the model is handed is what the test reads.
+    async fn first_request(budget: usize, block: String) -> String {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut provider = LlmProvider::new();
+        provider.register_vendor("mock".to_string(), Box::new(RecordingLlm(seen.clone())));
+        let config = AgentConfig {
+            model: "mock/gpt-4".to_string(),
+            ..AgentConfig::default()
+        };
+        let mut agent = Agent::new(config, Arc::new(provider)).with_context_budget(budget);
+        {
+            let mut session = agent.session_mut();
+            session.push(react::llm::LlmMessage::user(block));
+            for _ in 0..react::llm::AGED_SKILL_IDLE_TURNS {
+                // Padding: the skill block is idle, the request is over the
+                // ceiling, and folding the one body brings it back under.
+                session.push(react::llm::LlmMessage::user("x".repeat(1_000)));
+            }
+        }
+        let _ = agent.react("next".to_string()).await;
+        let seen = seen.lock().expect("lock");
+        seen.first().cloned().expect("the turn sent a request")
+    }
+
+    let pressed = first_request(10_000, block.clone()).await;
+    assert!(!pressed.contains(&body), "the idle body left the request");
+    assert!(
+        pressed.contains("load_skill"),
+        "the way back is named: {pressed}"
+    );
+    assert!(
+        pressed.contains("<skill_content name="),
+        "the framing stays: {pressed}"
+    );
+
+    // The same history with no ceiling keeps the body: ageing is a response to
+    // pressure, not a change in what a healthy conversation carries.
+    let healthy = first_request(0, block.clone()).await;
+    assert!(
+        healthy.contains(&body),
+        "nothing ages while the request fits"
+    );
+}
+
+/// The identical history under no budget keeps the whole array: ageing is a
+/// response to pressure, not a change in what a healthy conversation carries.
+#[test]
+fn a_request_that_fits_keeps_every_definition() {
+    let agent = pressed_agent(0);
+    let names = tool_names(agent.model_tools());
+    assert!(
+        names.contains(&"read_file".to_string()),
+        "with no ceiling nothing ages: {names:?}"
+    );
+    assert!(
+        agent
+            .tool_admission()
+            .withheld
+            .iter()
+            .all(|tool| tool.reason != react::tool::admission::WithheldReason::Aged),
+        "and nothing is reported as aged"
+    );
+}
+
+/// A name the host requires is never aged out, however idle it is.
+#[test]
+fn a_required_definition_is_never_aged() {
+    let mut agent = pressed_agent(10_000);
+    agent.require_tool("read_file");
+    let names = tool_names(agent.model_tools());
+    assert!(
+        names.contains(&"read_file".to_string()),
+        "a required definition stays through the pressure: {names:?}"
+    );
+}
+
+/// The array a turn starts with is the array it keeps.
+///
+/// The history moves on every step and a mid-turn fold moves it back under the
+/// ceiling, so a decision taken per derivation would restore and re-withhold
+/// the same definitions inside one turn, invalidating the provider's cached
+/// prefix each time. The decision is taken once per turn; the NEXT turn
+/// re-takes it, which is this test's second half.
+#[tokio::test]
+async fn the_ageing_decision_is_taken_once_per_turn() {
+    let mut agent = pressed_agent(10_000);
+    assert!(
+        !tool_names(agent.model_tools()).contains(&"read_file".to_string()),
+        "over the ceiling, the idle definition is withheld"
+    );
+
+    // The history collapses to something that fits - what a fold plus a
+    // compaction does to a request mid-turn - without a new turn starting.
+    {
+        let mut session = agent.session_mut();
+        let mut kept: Vec<react::llm::LlmMessage> = session.take_messages();
+        kept.truncate(3);
+        session.restore_messages(kept);
+    }
+    assert!(
+        !tool_names(agent.model_tools()).contains(&"read_file".to_string()),
+        "the turn keeps the array it started with"
+    );
+
+    // A new turn re-takes the decision, and a request that now fits carries the
+    // definition again.
+    let _ = agent.react("next".to_string()).await;
+    assert!(
+        tool_names(agent.model_tools()).contains(&"read_file".to_string()),
+        "the next turn re-takes the decision and restores what fits"
+    );
+    assert!(
+        agent
+            .tool_admission()
+            .withheld
+            .iter()
+            .all(|tool| tool.reason != react::tool::admission::WithheldReason::Aged),
+        "and nothing is reported as aged any more"
     );
 }
 
@@ -3141,6 +3727,120 @@ async fn a_skill_is_found_then_loaded_through_the_agent() {
                 if skills == &vec!["extension-skill".to_string()]
         )),
         "the runtime recorded the composed block: {events:?}"
+    );
+}
+
+/// A model that loads a skill and then fails the turn before answering, so the
+/// next turn is the one that would inherit the block if nothing released it.
+struct AbortedSkillLlm {
+    step: std::sync::atomic::AtomicUsize,
+    /// One entry per request: whether it carried the skill block.
+    saw_block: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+#[async_trait]
+impl LlmClient<AgentSession, AgentReactContext> for AbortedSkillLlm {
+    async fn complete(
+        &self,
+        _persona: Option<String>,
+        _req: LlmRequest,
+        _session: &mut AgentSession,
+        context: &mut AgentReactContext,
+    ) -> Result<LlmResponse, LlmError> {
+        let step = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.saw_block.lock().unwrap().push(
+            context
+                .instructions
+                .iter()
+                .any(|instruction| instruction.instruction.contains("PACKAGE INSTRUCTIONS")),
+        );
+        match step {
+            0 => Ok(make_tool_call_response(
+                "load_skill",
+                "{\"name\":\"extension-skill\"}",
+            )),
+            // The turn dies here: no final answer, so the hook that would
+            // release the block never runs.
+            1 => Err(LlmError::Other("turn aborted".to_string())),
+            _ => Ok(make_text_response("Final Answer: second turn".to_string())),
+        }
+    }
+
+    async fn stream_complete(
+        &self,
+        _persona: Option<String>,
+        _req: LlmRequest,
+        _session: &mut AgentSession,
+        _context: &mut AgentReactContext,
+    ) -> Result<react::llm::TokenStream, LlmError> {
+        Ok(Box::pin(futures::stream::empty()))
+    }
+
+    fn supports_tools(&self) -> bool {
+        true
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "aborted-skill-mock"
+    }
+}
+
+/// An activated skill is turn-scoped state, not history: the turn that loaded it
+/// must not leave its instructions in the next turn's request or in the
+/// transcript, and that holds for a turn that dies before its final answer.
+#[tokio::test]
+async fn a_previous_turns_skill_block_never_reaches_the_next_request() {
+    let saw_block = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut provider = LlmProvider::new();
+    provider.register_vendor(
+        "mock".to_string(),
+        Box::new(AbortedSkillLlm {
+            step: std::sync::atomic::AtomicUsize::new(0),
+            saw_block: Arc::clone(&saw_block),
+        }),
+    );
+    let mut agent = Agent::new(AgentConfig::default(), Arc::new(provider));
+    agent.add_live_skill(crate::skills::SkillContent {
+        metadata: crate::skills::SkillMetadata::new(
+            "extension-skill".to_string(),
+            "Write the package instructions a release needs".to_string(),
+            std::path::PathBuf::from("/ext/skills/extension-skill/SKILL.md"),
+        ),
+        instructions: "PACKAGE INSTRUCTIONS: do the thing".to_string(),
+        skill_dir: std::path::PathBuf::from("/ext/skills/extension-skill"),
+    });
+
+    let first = agent.react("package a release".to_string()).await;
+    assert!(first.is_err(), "the first turn is the one that dies");
+    assert_eq!(
+        agent.active_skills(),
+        vec!["extension-skill"],
+        "the dead turn did activate the skill"
+    );
+
+    agent
+        .react("same again".to_string())
+        .await
+        .expect("the second turn completes");
+
+    let seen = saw_block.lock().unwrap().clone();
+    assert_eq!(
+        seen.as_slice(),
+        [false, true, false],
+        "the block rides the step after the load, and neither before it nor on the next turn: {seen:?}"
+    );
+    let transcript = {
+        let session = agent.session_mut();
+        session
+            .messages()
+            .iter()
+            .map(|message| format!("{message:?}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        !transcript.contains("PACKAGE INSTRUCTIONS"),
+        "the body lives in the instruction block, never in the history: {transcript}"
     );
 }
 
@@ -6119,4 +6819,475 @@ async fn reliability_horizon_extended_long_history() {
     assert!(session.restore_checkpoint(index));
     let restored = format!("{:?}", session.messages());
     assert!(restored.contains("CONSTRAINT: keep the public API stable"));
+}
+
+// =========================================================================
+// Tool schema lifecycle (issue #465)
+// =========================================================================
+
+/// A tool that counts its own `json_schema()` calls, so a test can tell
+/// "materialized once at registration" from "re-materialized per derivation".
+struct SchemaCounter {
+    name: &'static str,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Tool for SchemaCounter {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> String {
+        format!("{} (counted)", self.name)
+    }
+
+    fn json_schema(&self) -> serde_json::Value {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        serde_json::json!({
+            "type": "object",
+            "properties": { "value": { "type": "string" } },
+            "required": ["value"]
+        })
+    }
+
+    fn run(&self, _input: &serde_json::Value) -> Result<serde_json::Value, ReactToolError> {
+        Ok(serde_json::json!({ "ran": self.name }))
+    }
+}
+
+/// The async half of [`SchemaCounter`].
+struct AsyncSchemaCounter {
+    name: &'static str,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl AsyncTool for AsyncSchemaCounter {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> String {
+        format!("{} (counted async)", self.name)
+    }
+
+    fn json_schema(&self) -> serde_json::Value {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        serde_json::json!({ "type": "object" })
+    }
+
+    async fn run(&self, _input: &serde_json::Value) -> Result<serde_json::Value, ReactToolError> {
+        Ok(serde_json::json!({ "ran": self.name }))
+    }
+}
+
+fn schema_calls(counter: &Arc<AtomicUsize>) -> usize {
+    counter.load(Ordering::SeqCst)
+}
+
+/// A schema is fixed at registration, so enumerating the capability set must
+/// not materialize definitions: activation asks for names on every request, and
+/// building every definition to read one field of it was the material cost this
+/// issue found (issue #465 measured 0.366 ms -> 0.017 ms for a 48-tool
+/// registry in the debug profile, and 0.036 ms -> 0.002 ms in release).
+#[test]
+fn naming_the_capability_set_materializes_no_schemas() {
+    let sync_calls = Arc::new(AtomicUsize::new(0));
+    let async_calls = Arc::new(AtomicUsize::new(0));
+    let live_calls = Arc::new(AtomicUsize::new(0));
+
+    let mut agent = Agent::new(AgentConfig::default(), Arc::new(make_llm_provider()));
+    agent
+        .try_add_tool(Arc::new(SchemaCounter {
+            name: "counted_sync",
+            calls: Arc::clone(&sync_calls),
+        }))
+        .expect("sync tool");
+    agent
+        .try_add_async_tool(Arc::new(AsyncSchemaCounter {
+            name: "counted_async",
+            calls: Arc::clone(&async_calls),
+        }))
+        .expect("async tool");
+    agent
+        .add_live_tool(Arc::new(SchemaCounter {
+            name: "counted_live",
+            calls: Arc::clone(&live_calls),
+        }))
+        .expect("live tool");
+
+    // Registration is the only place a schema is built.
+    assert_eq!(schema_calls(&sync_calls), 1, "registration materializes it");
+    assert_eq!(
+        schema_calls(&async_calls),
+        1,
+        "registration materializes it"
+    );
+    assert_eq!(schema_calls(&live_calls), 1, "registration materializes it");
+
+    for _ in 0..3 {
+        assert_eq!(
+            agent.capability_tool_names(),
+            vec!["counted_async", "counted_live", "counted_sync"]
+        );
+    }
+    assert_eq!(
+        schema_calls(&sync_calls),
+        1,
+        "the names come from the registrations, not from their schemas"
+    );
+    assert_eq!(schema_calls(&async_calls), 1);
+    assert_eq!(schema_calls(&live_calls), 1);
+
+    // The array itself is still a definition per tool: it is what the request
+    // sends, so each name keeps the schema its registration carries.
+    let array: Vec<String> = agent
+        .all_tools()
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+    assert_eq!(array, vec!["counted_async", "counted_live", "counted_sync"]);
+}
+
+/// The capability view answers with the names the array carries - registry
+/// first, live overlay second, sorted and de-duplicated - rather than
+/// materializing every definition to read its name.
+#[test]
+fn capability_tool_names_lists_exactly_what_the_array_carries() {
+    let mut agent = Agent::new(AgentConfig::default(), Arc::new(make_llm_provider()));
+    agent
+        .try_add_tool(Arc::new(FunctionTool::new(
+            "alpha",
+            "registry alpha",
+            serde_json::json!({ "type": "object" }),
+            |_| Ok(serde_json::json!({})),
+        )))
+        .expect("alpha");
+    agent
+        .try_add_tool(Arc::new(FunctionTool::new(
+            "beta",
+            "registry beta",
+            serde_json::json!({ "type": "object" }),
+            |_| Ok(serde_json::json!({})),
+        )))
+        .expect("beta");
+    // The overlay has its own namespace, so it can repeat a registry name.
+    agent
+        .add_live_tool(Arc::new(FunctionTool::new(
+            "beta",
+            "live beta",
+            serde_json::json!({ "type": "object" }),
+            |_| Ok(serde_json::json!({})),
+        )))
+        .expect("live beta");
+    agent
+        .add_live_tool(Arc::new(FunctionTool::new(
+            "gamma",
+            "live gamma",
+            serde_json::json!({ "type": "object" }),
+            |_| Ok(serde_json::json!({})),
+        )))
+        .expect("live gamma");
+
+    let names = agent.capability_tool_names();
+    assert_eq!(names, vec!["alpha", "beta", "gamma"]);
+    let array_names: Vec<String> = agent
+        .all_tools()
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+    assert_eq!(names, array_names, "the two accessors list one set");
+
+    let beta = agent
+        .all_tools()
+        .into_iter()
+        .find(|tool| tool.name == "beta")
+        .expect("beta");
+    assert_eq!(
+        beta.description, "registry beta",
+        "the build registry wins a duplicated name"
+    );
+}
+
+/// The definition the request advertises and the schema an invocation is
+/// validated against must describe the same arguments: the advertised schema is
+/// what the model writes its call against, so a mismatch would be a call the
+/// validator refuses for a field the model was never shown.
+#[test]
+fn the_advertised_definition_is_the_validated_schema() {
+    let mut agent = Agent::new(AgentConfig::default(), Arc::new(make_llm_provider()));
+    agent
+        .try_add_tool(Arc::new(SchemaCounter {
+            name: "counted_sync",
+            calls: Arc::new(AtomicUsize::new(0)),
+        }))
+        .expect("the tool");
+
+    let definition = agent
+        .all_tools()
+        .into_iter()
+        .find(|tool| tool.name == "counted_sync")
+        .expect("the definition");
+    assert!(
+        crate::tools::validate_args(&definition.parameters, &serde_json::json!({})).is_err(),
+        "the advertised schema requires the argument the validator requires"
+    );
+    assert!(
+        crate::tools::validate_args(&definition.parameters, &serde_json::json!({ "value": "x" }))
+            .is_ok(),
+        "a valid call validates against the same schema"
+    );
+}
+
+/// A tool with a realistic, sizeable schema, so a benchmark can grow a
+/// catalogue without the fixtures being the thing it measures.
+struct SizedTool {
+    name: String,
+    calls: Arc<AtomicUsize>,
+}
+
+impl SizedTool {
+    /// A definition of roughly the size a hand-written built-in tool carries:
+    /// six documented parameters, ~600 serialized bytes.
+    fn schema() -> serde_json::Value {
+        let mut properties = serde_json::Map::new();
+        for field in ["path", "pattern", "context", "limit", "encoding", "reason"] {
+            properties.insert(
+                field.to_string(),
+                serde_json::json!({
+                    "type": "string",
+                    "description": format!("The {field} this call applies to, as documented."),
+                }),
+            );
+        }
+        serde_json::json!({
+            "type": "object",
+            "properties": properties,
+            "required": ["path"],
+        })
+    }
+}
+
+impl Tool for SizedTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn description(&self) -> String {
+        format!("{} - one benchmark tool among many", self.name)
+    }
+
+    fn json_schema(&self) -> serde_json::Value {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Self::schema()
+    }
+
+    fn run(&self, _input: &serde_json::Value) -> Result<serde_json::Value, ReactToolError> {
+        Ok(serde_json::json!({}))
+    }
+}
+
+/// Benchmark (issue #465): the tool-schema lifecycle at the catalogue sizes a
+/// preset or a connected MCP gateway reaches. Ignored by default because it
+/// prints timings rather than asserting them.
+///
+/// ```
+/// cargo test --release -p agent --lib -- --ignored tool_schema_lifecycle_bench --nocapture
+/// ```
+///
+/// The `names_via_array` row is the pre-fix implementation of
+/// [`Agent::capability_tool_names`], kept here so the two paths are always
+/// measured by one binary on one machine.
+#[test]
+#[ignore = "benchmark: run explicitly with --ignored --nocapture"]
+fn tool_schema_lifecycle_bench() {
+    fn each_ms(runs: u32, mut op: impl FnMut()) -> f64 {
+        let start = std::time::Instant::now();
+        for _ in 0..runs {
+            op();
+        }
+        start.elapsed().as_secs_f64() * 1e3 / f64::from(runs)
+    }
+
+    println!(
+        "tools,bytes,json_schema_calls,all_tools_ms,names_via_array_ms,names_ms,admission_ms,serialize_ms"
+    );
+    for count in [8usize, 64, 256] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut agent = Agent::new(AgentConfig::default(), Arc::new(make_llm_provider()));
+        for index in 0..count {
+            agent
+                .try_add_tool(Arc::new(SizedTool {
+                    name: format!("bench_{index:03}"),
+                    calls: Arc::clone(&calls),
+                }))
+                .expect("benchmark tool");
+        }
+        let registrations = schema_calls(&calls);
+        let tools = agent.all_tools();
+        let bytes: usize = tools.iter().map(|tool| tool.schema_bytes()).sum();
+        let derived = schema_calls(&calls) - registrations;
+        let runs = 20;
+
+        let all_tools_ms = each_ms(runs, || {
+            std::hint::black_box(agent.all_tools());
+        });
+        let names_via_array_ms = each_ms(runs, || {
+            let names: Vec<String> = agent
+                .all_tools()
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect();
+            std::hint::black_box(names);
+        });
+        let names_ms = each_ms(runs, || {
+            std::hint::black_box(agent.capability_tool_names());
+        });
+        let admission_ms = each_ms(1, || {
+            std::hint::black_box(agent.tool_admission());
+        });
+        let serialize_ms = each_ms(1, || {
+            std::hint::black_box(serde_json::to_string(&agent.all_tools()).unwrap_or_default());
+        });
+        println!(
+            "{count},{bytes},{derived},{all_tools_ms:.3},{names_via_array_ms:.3},{names_ms:.3},{admission_ms:.3},{serialize_ms:.3}"
+        );
+    }
+}
+
+/// What the two ageing passes remove from a request, and what they cost (issue
+/// #465). Ignored by default because it prints numbers rather than asserting
+/// them.
+///
+/// ```
+/// cargo test --release -p agent --lib -- --ignored ageing_probe --nocapture
+/// ```
+///
+/// The arrays are the same registry under no budget and under a 10k-token
+/// budget whose 4k ceiling the seeded history is past, so the difference is the
+/// idleness pass alone; `fold` is `react::llm::fold_duplicate_results` on a
+/// history that re-read the same 4 KB file ten times, which is what a reader
+/// asking for one file twice in a turn actually produces.
+#[test]
+#[ignore = "benchmark: run explicitly with --ignored --nocapture"]
+fn ageing_probe() {
+    fn each_ms(runs: u32, mut op: impl FnMut()) -> f64 {
+        let start = std::time::Instant::now();
+        for _ in 0..runs {
+            op();
+        }
+        start.elapsed().as_secs_f64() * 1e3 / f64::from(runs)
+    }
+
+    // A 48-tool catalogue where the conversation used ten tools once and has
+    // been using `hot` ever since.
+    let aged_array = |budget: usize| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut agent = Agent::new(AgentConfig::default(), Arc::new(make_llm_provider()))
+            .with_context_budget(budget)
+            .with_tool_schema_budget(1 << 20);
+        for index in 0..48 {
+            agent
+                .try_add_tool(Arc::new(SizedTool {
+                    name: format!("tool_{index:03}"),
+                    calls: Arc::clone(&calls),
+                }))
+                .expect("probe tool");
+        }
+        {
+            let mut session = agent.session_mut();
+            for index in 0..10 {
+                session.push(react::llm::LlmMessage::user("first turn"));
+                session.push(react::llm::LlmMessage::AssistantToolCall {
+                    tool_call_id: format!("old-{index}"),
+                    name: format!("tool_{index:03}"),
+                    args: serde_json::json!({}),
+                });
+                session.push(react::llm::LlmMessage::ToolResult {
+                    tool_call_id: format!("old-{index}"),
+                    content: "ok".to_string(),
+                });
+            }
+            for turn in 0..20 {
+                session.push(react::llm::LlmMessage::user("x".repeat(1_000)));
+                session.push(react::llm::LlmMessage::AssistantToolCall {
+                    tool_call_id: format!("hot-{turn}"),
+                    name: "tool_040".to_string(),
+                    args: serde_json::json!({}),
+                });
+                session.push(react::llm::LlmMessage::ToolResult {
+                    tool_call_id: format!("hot-{turn}"),
+                    content: "ok".to_string(),
+                });
+            }
+        }
+        agent
+    };
+
+    let unpressured = aged_array(0);
+    let pressured = aged_array(10_000);
+    let bytes = |agent: &Agent| -> usize {
+        agent
+            .model_tools()
+            .iter()
+            .map(react::llm::LlmTool::schema_bytes)
+            .sum()
+    };
+    let array_bytes = bytes(&unpressured);
+    let aged_bytes = bytes(&pressured);
+    let aged_names = pressured.tool_admission().withheld.len();
+    let admission_ms = each_ms(5, || {
+        std::hint::black_box(pressured.tool_admission());
+    });
+    println!(
+        "array: {array_bytes} bytes unpressured -> {aged_bytes} after ageing ({aged_names} withheld, {:.1}% shed), admission {admission_ms:.3} ms",
+        100.0 * (array_bytes.saturating_sub(aged_bytes)) as f64 / array_bytes.max(1) as f64
+    );
+
+    // A history that re-read one 4 KB file ten times, and one 1 KB line of prose
+    // between the reads.
+    let body = format!("{}\n{}", "src/lib.rs", "x".repeat(4 * 1024));
+    let mut history: Vec<react::llm::LlmMessage> = Vec::new();
+    for turn in 0..10 {
+        history.push(react::llm::LlmMessage::user(format!(
+            "read it again {turn}"
+        )));
+        history.push(react::llm::LlmMessage::AssistantToolCall {
+            tool_call_id: format!("read-{turn}"),
+            name: "read_file".to_string(),
+            args: serde_json::json!({}),
+        });
+        history.push(react::llm::LlmMessage::ToolResult {
+            tool_call_id: format!("read-{turn}"),
+            content: body.clone(),
+        });
+    }
+    let before: usize = history
+        .iter()
+        .map(|message| match message {
+            react::llm::LlmMessage::ToolResult { content, .. } => content.len(),
+            // The prompt text plus the wrapper the content carries; the exact
+            // figure is not what this probe reports.
+            react::llm::LlmMessage::User { content } => serde_json::to_string(content)
+                .map(|text| text.len())
+                .unwrap_or(0),
+            _ => 0,
+        })
+        .sum();
+    let mut aged = history.clone();
+    let report =
+        react::llm::fold_duplicate_results(&mut aged, &react::llm::AgeingPolicy::default());
+    let fold_ms = each_ms(20, || {
+        let mut copy = history.clone();
+        std::hint::black_box(react::llm::fold_duplicate_results(
+            &mut copy,
+            &react::llm::AgeingPolicy::default(),
+        ));
+    });
+    println!(
+        "history: {before} bytes -> {} after folding {} duplicate bodies ({:.1}% shed), fold {fold_ms:.3} ms",
+        report.bytes_after,
+        report.folded,
+        100.0 * (before.saturating_sub(report.bytes_after)) as f64 / before.max(1) as f64
+    );
 }

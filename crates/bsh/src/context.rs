@@ -263,7 +263,7 @@ impl TurnContext {
         let present: Vec<&str> = session.messages().iter().filter_map(message_text).collect();
         let mut injected: Vec<react::llm::LlmMessage> = Vec::new();
         for text in self.injected_messages() {
-            if present.contains(&text) {
+            if present.contains(&text) || already_injected(&injected, text) {
                 continue;
             }
             // Host context is application-level instruction, below system
@@ -355,7 +355,7 @@ pub(crate) fn inject_snapshot(agent: &Agent, snapshot: &crate::context_assembly:
     let present: Vec<&str> = session.messages().iter().filter_map(message_text).collect();
     let mut injected: Vec<react::llm::LlmMessage> = Vec::new();
     for (_, text) in &blocks {
-        if present.contains(&text.as_str()) {
+        if present.contains(&text.as_str()) || already_injected(&injected, text) {
             continue;
         }
         // Every request block is application/harness instruction: it is below
@@ -404,6 +404,23 @@ pub(crate) fn inject_snapshot(agent: &Agent, snapshot: &crate::context_assembly:
     });
     injected.extend(history.cloned());
     session.restore_messages(injected);
+}
+
+/// Whether this turn's own injection has already placed `text`.
+///
+/// The session scan catches a block the log already carries; this catches a
+/// duplicate INSIDE one turn's batch, two blocks with byte-identical text (two
+/// contributions rendering the same body). The engine-side fold pass is no
+/// backstop here - it replaces tool-result bodies and `<skill_content>` blocks,
+/// never a plain context row - so the request would carry the body twice. The
+/// second copy says nothing the first does not, and provenance is not lost: the
+/// transcript's injection records are built from the selected blocks, not from
+/// the rows that landed.
+fn already_injected(injected: &[react::llm::LlmMessage], text: &str) -> bool {
+    injected
+        .iter()
+        .filter_map(message_text)
+        .any(|seen| seen == text)
 }
 
 /// The text of a conversation row that carries reader or host prose.
@@ -1657,5 +1674,69 @@ mod tests {
             !rows.iter().any(|row| row.contains("old rule")),
             "the expired block is gone: {rows:?}"
         );
+    }
+
+    /// Two blocks with byte-identical text in ONE turn land as one row.
+    ///
+    /// The session-wide check only sees rows that were already in the log, so a
+    /// batch carrying two copies of one body used to place both. The engine's
+    /// fold pass cannot merge them afterwards: it replaces tool-result bodies
+    /// and `<skill_content>` blocks, never a plain context row, so the request
+    /// carried the identical body twice for the rest of the turn. Provenance is
+    /// not lost - the transcript's injection records come from the selected
+    /// blocks, not from the rows that landed.
+    ///
+    /// The runtime block is what makes the two extension rows comparable: the
+    /// request manifest rides the first block, so without a host-runtime block
+    /// the first contribution would carry the manifest and the two texts would
+    /// differ by that footer alone.
+    #[test]
+    fn one_turn_never_injects_the_same_block_twice() {
+        use crate::context_assembly::{
+            AssemblySnapshot, ContextBlock, ContextSource, SourceVersions,
+        };
+        let provider = std::sync::Arc::new(agent::agent::agentic::LlmProvider::new());
+        let agent = Agent::new(agent::AgentConfig::default(), provider);
+        let body = format!("SHARED-BODY {}", "x".repeat(200));
+        let extension = |provenance: &str| ContextBlock {
+            source: ContextSource::Extension,
+            trust: ContextSource::Extension.trust(),
+            text: body.clone(),
+            token_estimate: 50,
+            provenance: Some(provenance.to_string()),
+        };
+        let host = ContextBlock {
+            source: ContextSource::HostRuntime,
+            trust: ContextSource::HostRuntime.trust(),
+            text: "runtime context".to_string(),
+            token_estimate: 2,
+            provenance: Some("runtime-context".to_string()),
+        };
+        let snapshot = AssemblySnapshot::build(
+            vec![
+                host,
+                extension("ext:com.example.a@1.0.0#guide#prompt"),
+                extension("ext:com.example.b@1.0.0#guide#prompt"),
+            ],
+            SourceVersions::default(),
+            None,
+        );
+        crate::context::inject_snapshot(&agent, &snapshot);
+
+        let rows = agent
+            .session()
+            .messages()
+            .iter()
+            .filter_map(message_text)
+            .filter(|row| row.contains("SHARED-BODY"))
+            .count();
+        assert_eq!(rows, 1, "the body rides the request once");
+
+        // The fold pass is not what removes it: plain context rows are outside
+        // its reach, which is why the injection layer has to dedupe them.
+        let mut messages = agent.session().messages().to_vec();
+        let report =
+            react::llm::fold_duplicate_results(&mut messages, &react::llm::AgeingPolicy::default());
+        assert_eq!(report.folded, 0, "a context row is not a tool result");
     }
 }

@@ -288,7 +288,12 @@ const MID_TURN_SUMMARY_CHARS: usize = 4_000;
 
 /// The history ceiling for mid-turn compaction, or none when the budget is off
 /// or too small to leave a usable history window.
-fn mid_turn_ceiling(budget: usize) -> Option<usize> {
+///
+/// This is the one definition of "this request is over its send-side ceiling":
+/// the engine's mid-turn check and the agent's tool-schema ageing both ask it,
+/// so a definition the request sheds and a history it condenses are shed for
+/// the same reason at the same moment (issue #465).
+pub fn mid_turn_ceiling(budget: usize) -> Option<usize> {
     (budget > MID_TURN_FIXED_RESERVE).then(|| budget - MID_TURN_FIXED_RESERVE)
 }
 
@@ -375,6 +380,43 @@ fn price_initial_tools<C: ReactContext>(budget: &mut SchemaBudget, context: &C) 
     for tool in context.tools().unwrap_or_default() {
         budget.account_initial(&tool.name, tool.schema_bytes());
     }
+}
+
+/// Take the definitions the model asked for and never called out of the
+/// request before the next step (issue #465).
+///
+/// The turn-based ageing rule counts idle USER TURNS from a call, so a
+/// definition discovery added and then ignored can never age there: it has
+/// no call. Here the reveal is the record instead, and the schema leaves
+/// the array once it has sat uncalled for
+/// [`crate::tool::admission::AGED_DISCOVERY_IDLE`].
+///
+/// What this deliberately does NOT touch is the array the host admitted: an
+/// advertised tool - `read_file`, `bash`, whatever the turn was given - has
+/// no reveal on the record and stays, because the model was handed it
+/// without asking and may reach for it at any point.
+///
+/// Nothing is lost by dropping it: the tool stays registered and callable,
+/// the search still reports it, and a later `find_tool` puts the definition
+/// back - priced again, which is the point, since the bytes went back to the
+/// budget when it left.
+fn age_discovered_tools<C: ReactContext>(
+    budget: &mut SchemaBudget,
+    context: &mut C,
+    now: Instant,
+) -> Vec<String> {
+    let aged = budget.expire_aged(now, crate::tool::admission::AGED_DISCOVERY_IDLE);
+    if aged.is_empty() {
+        return aged;
+    }
+    for name in &aged {
+        context.remove_tool(name);
+    }
+    log::debug!(
+        "aged {} discovered definition(s) the model did not call: {aged:?}",
+        aged.len()
+    );
+    aged
 }
 
 /// Report what one request is made of, before it is dispatched.
@@ -800,6 +842,11 @@ impl<A: ReActApp> ReActEngine<A> {
                 HookDecision::Error(msg) => return Err(ReactError::HookAbort(msg)),
             }
 
+            // A definition discovery the model was handed and never called
+            // leaves this request; the array the turn started with is untouched
+            // (issue #465).
+            age_discovered_tools(&mut self.schema_budget, context, Instant::now());
+            self.fold_duplicate_bodies(session, persona.as_deref());
             self.ensure_context_fits(session, persona.as_deref());
             emit_request_composition(
                 &self.telemetry,
@@ -1047,6 +1094,12 @@ impl<A: ReActApp> ReActEngine<A> {
                                 // ran was a dispatcher for another one.
                                 let observed =
                                     hook_names.remove(&call_id).unwrap_or_else(|| name.clone());
+                                // A discovered definition the model actually
+                                // used is settled for the rest of the turn
+                                // (issue #465); only an uncalled one ages.
+                                if result.is_ok() {
+                                    self.schema_budget.mark_called(&observed);
+                                }
                                 match self
                                     .react_app
                                     .after_tool_result(
@@ -1330,6 +1383,12 @@ impl<A: ReActApp> ReActEngine<A> {
                                 let tool_started = Instant::now();
                                 let mut result =
                                     self.run_tool_resilient(&name, &mut args, &call_id).await;
+                                // A discovered definition the model actually
+                                // used is settled for the rest of the turn
+                                // (issue #465); only an uncalled one ages.
+                                if result.is_ok() {
+                                    self.schema_budget.mark_called(&observed);
+                                }
                                 self.tool_call_count.fetch_add(1, Ordering::Relaxed);
                                 self.tool_time_nanos.fetch_add(
                                     tool_started.elapsed().as_nanos() as u64,
@@ -1622,6 +1681,11 @@ impl<A: ReActApp> ReActEngine<A> {
                     }
                 }
 
+                // A definition discovery the model was handed and never called
+                // leaves this request; the array the turn started with is
+                // untouched (issue #465).
+                age_discovered_tools(&mut self.schema_budget, context, Instant::now());
+                self.fold_duplicate_bodies(session, persona.as_deref());
                 self.ensure_context_fits(session, persona.as_deref());
                 emit_request_composition(
                     &self.telemetry,
@@ -1771,6 +1835,12 @@ impl<A: ReActApp> ReActEngine<A> {
                             } else {
                                 self.run_tool_resilient(&name, &mut args, &call_id).await
                             };
+                            // A discovered definition the model actually used
+                            // is settled for the rest of the turn (issue #465);
+                            // only an uncalled one ages.
+                            if result.is_ok() {
+                                self.schema_budget.mark_called(&observed);
+                            }
                             self.tool_call_count.fetch_add(1, Ordering::Relaxed);
                             self.tool_time_nanos
                                 .fetch_add(tool_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2046,6 +2116,49 @@ impl<A: ReActApp> ReActEngine<A> {
         std::time::Duration::from_nanos(self.tool_time_nanos.load(Ordering::Relaxed))
     }
 
+    /// Fold every repeated body out of the history and retire a skill the
+    /// conversation stopped using, on every step.
+    ///
+    /// A request that reads the same file twice, re-runs the same command or
+    /// lists the same directory again carries the identical body once per
+    /// copy on every later step. The copy is not information: the newest one
+    /// says exactly what the older ones said, so the older bodies are replaced
+    /// by a one-line reference to it and every message keeps its place, its
+    /// call id and its pairing. This runs unconditionally - not only when a
+    /// request is already over its ceiling - because a duplicate costs bytes
+    /// whether or not the request happens to be long, and the pass is
+    /// idempotent and never grows a request.
+    ///
+    /// A skill body the conversation stopped using is the one part of this that
+    /// DOES cost information, so it is armed only when the request is over its
+    /// send-side ceiling: there, the choice is between a one-line reference that
+    /// `load_skill` can undo and a compaction that drops whole turns. The array
+    /// of tool definitions is aged the same way, on the other side of the
+    /// request (issue #465).
+    fn fold_duplicate_bodies(&self, session: &mut A::Session, persona: Option<&str>) {
+        let mut policy = crate::llm::AgeingPolicy::default();
+        if let Some(ceiling) = mid_turn_ceiling(self.context_budget) {
+            let persona_tokens = persona
+                .map(|text| text.chars().count().div_ceil(4))
+                .unwrap_or(0);
+            if session
+                .estimate_tokens()
+                .is_some_and(|tokens| tokens + persona_tokens >= ceiling)
+            {
+                policy = policy.with_idle_skill_turns(crate::llm::AGED_SKILL_IDLE_TURNS);
+            }
+        }
+        let report = session.age_context(&policy);
+        if report.changed() {
+            log::debug!(
+                "aged {} body/bodies out of the request: {} -> {} bytes",
+                report.folded,
+                report.bytes_before,
+                report.bytes_after
+            );
+        }
+    }
+
     /// Mechanically condense the history when the next request would exceed
     /// the send-side budget.
     ///
@@ -2061,7 +2174,10 @@ impl<A: ReActApp> ReActEngine<A> {
         let persona_tokens = persona
             .map(|text| text.chars().count().div_ceil(4))
             .unwrap_or(0);
-        for _ in 0..4 {
+        // Compact only while the request is still over its ceiling, and only
+        // after the duplicate bodies are gone: compaction replaces a span the
+        // model may still need, while a fold replaces a body it already has.
+        for _ in 0..5 {
             let Some(tokens) = session.estimate_tokens() else {
                 return;
             };
@@ -2353,5 +2469,127 @@ mod repeat_guard_tests {
         assert_eq!(full["status"], "success");
         assert_eq!(full["summary"], "bash completed");
         assert_eq!(full["data"]["sandbox"], "heel", "the full payload is kept");
+    }
+}
+
+#[cfg(test)]
+mod ageing_tests {
+    use super::*;
+    use crate::llm::types::{LlmContext, LlmTool, LlmToolKind};
+    use crate::tool::admission::AGED_DISCOVERY_IDLE;
+
+    fn tool(name: &str, description: &str) -> LlmTool {
+        LlmTool {
+            name: name.to_string(),
+            description: description.to_string(),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+            kind: LlmToolKind::Function,
+            config: None,
+        }
+    }
+
+    /// A context with one advertised definition, priced, plus one discovery.
+    fn turn_with_one_discovery() -> (LlmContext, SchemaBudget) {
+        let mut context = LlmContext::default();
+        context.add_tool(tool("read_file", "the array the host admitted"));
+        let mut budget = SchemaBudget::new(4096, 1024);
+        price_initial_tools(&mut budget, &context);
+        let discovered = tool("mildly_used_tool", "a definition discovery added");
+        let bytes = discovered.schema_bytes();
+        context.add_tool(discovered);
+        budget
+            .account("mildly_used_tool", SchemaRevision::of(None, "{}"), bytes)
+            .expect("a discovery fits the budget");
+        (context, budget)
+    }
+
+    fn names(context: &LlmContext) -> Vec<String> {
+        context.tools.iter().map(|t| t.name.clone()).collect()
+    }
+
+    /// A definition the model asked for and never called leaves the request; the
+    /// definition the host admitted stays, and the bytes go back to the budget.
+    #[test]
+    fn an_uncalled_discovery_ages_out_of_the_request() {
+        let (mut context, mut budget) = turn_with_one_discovery();
+        let advertised = budget.spent();
+        let bytes = tool("mildly_used_tool", "a definition discovery added").schema_bytes();
+
+        let aged = age_discovered_tools(
+            &mut budget,
+            &mut context,
+            Instant::now() + AGED_DISCOVERY_IDLE * 2,
+        );
+
+        assert_eq!(aged, vec!["mildly_used_tool".to_string()]);
+        assert_eq!(names(&context), vec!["read_file".to_string()]);
+        assert!(
+            !budget.was_revealed("mildly_used_tool"),
+            "the reveal is gone, so a later find_tool prices it again"
+        );
+        assert_eq!(
+            budget.spent() + bytes,
+            advertised,
+            "the aged bytes were given back"
+        );
+    }
+
+    /// A definition the model called is what it is working with: it stays, no
+    /// matter how long the call takes.
+    #[test]
+    fn a_called_discovery_stays() {
+        let (mut context, mut budget) = turn_with_one_discovery();
+        budget.mark_called("mildly_used_tool");
+        let before = budget.spent();
+
+        let aged = age_discovered_tools(
+            &mut budget,
+            &mut context,
+            Instant::now() + AGED_DISCOVERY_IDLE * 10,
+        );
+
+        assert!(aged.is_empty());
+        assert_eq!(
+            names(&context),
+            vec!["read_file".to_string(), "mildly_used_tool".to_string()]
+        );
+        assert_eq!(budget.spent(), before);
+    }
+
+    /// Nothing ages before its idle window has run out.
+    #[test]
+    fn a_fresh_discovery_stays() {
+        let (mut context, mut budget) = turn_with_one_discovery();
+
+        let aged = age_discovered_tools(
+            &mut budget,
+            &mut context,
+            Instant::now() + AGED_DISCOVERY_IDLE / 4,
+        );
+
+        assert!(aged.is_empty());
+        assert_eq!(names(&context).len(), 2);
+    }
+
+    /// A context that cannot shrink keeps its array instead of losing the step.
+    #[test]
+    fn a_context_that_cannot_remove_a_tool_keeps_it() {
+        let mut budget = SchemaBudget::new(4096, 1024);
+        budget
+            .account("ghost", SchemaRevision::of(None, "{}"), 10)
+            .expect("reveal");
+
+        let mut context = ();
+        let aged = age_discovered_tools(
+            &mut budget,
+            &mut context,
+            Instant::now() + AGED_DISCOVERY_IDLE * 2,
+        );
+
+        assert_eq!(aged, vec!["ghost".to_string()]);
+        assert!(
+            !budget.was_revealed("ghost"),
+            "the record still ages, so the reveal is priced again"
+        );
     }
 }

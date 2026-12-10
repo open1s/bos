@@ -147,6 +147,13 @@ request auditing. A content edit cannot
 change the execution identity; a key rotation changes only the content
 identity while recording the new key id.
 
+Tool-schema specifics — where each definition is materialized, what the `tool
+schema` version covers, and the admission/ageing passes that decide which
+definitions a request carries — are mapped in `docs/tool-schema-lifecycle.md`
+(issue #465). One fact from there that matters here: the tool-schema digest is a
+turn-scoped identity of the tool **catalogue**, computed once per turn, not a
+per-step fingerprint of the array a particular call serialized.
+
 ### Adapter flattening (documented)
 
 A provider protocol here carries only roles and text, so the host uses an

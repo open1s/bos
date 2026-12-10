@@ -2787,6 +2787,37 @@ impl ReactSession for AgentSession {
         self.estimate_tokens().is_some_and(|after| after < before)
     }
 
+    /// Fold repeated tool results out of the request (issue #465).
+    ///
+    /// A conversation that reads the same file, lists the same directory or
+    /// re-runs the same command carries each identical body again in every
+    /// later request. The session keeps the newest copy and replaces the older
+    /// ones with a stub naming it, so the request loses the duplicate bytes
+    /// while every call and its answer stay paired and in order. The transcript
+    /// the reader sees is not this list: it is the host's own rows.
+    fn age_context(&mut self, policy: &react::llm::AgeingPolicy) -> react::llm::AgeingReport {
+        // Three passes over one rule: a body the request does not need to carry
+        // again leaves, and every message keeps its place, its pairing and its
+        // framing. Results and tool schemas arrive as tool-result bodies, skills
+        // as the `<skill_content>` block a `/name` gesture attaches to a
+        // message. The first two folds are unconditional - a duplicate is
+        // information the request already has. The third ages a skill body the
+        // conversation stopped using, which only a policy asks for.
+        let mut report = react::llm::fold_duplicate_results(&mut self.messages, policy);
+        let skills = react::llm::fold_duplicate_skill_bodies(&mut self.messages, policy);
+        report.folded += skills.folded;
+        report.bytes_before += skills.bytes_before;
+        report.bytes_after += skills.bytes_after;
+        let idle = react::llm::age_idle_skill_bodies(&mut self.messages, policy);
+        report.folded += idle.folded;
+        report.bytes_before += idle.bytes_before;
+        report.bytes_after += idle.bytes_after;
+        if report.changed() {
+            self.update_metadata();
+        }
+        report
+    }
+
     fn clear_reasoning(&mut self) {
         // Reasoning is turn-local: a tool loop replays it inside the turn,
         // never to a later turn. Keeping the transcript's display rows is the
@@ -2913,6 +2944,14 @@ impl ReactContext for AgentReactContext {
             return;
         }
         self.tools.push(tool);
+    }
+
+    /// Drop a definition discovery revealed and the model never called (issue
+    /// #465). The tool stays registered and callable, and `find_tool` still
+    /// reports it; the next turn's array is derived from the agent's policy
+    /// again, so nothing is lost across the turn boundary either.
+    fn remove_tool(&mut self, name: &str) {
+        self.tools.retain(|tool| tool.name != name);
     }
 
     fn notify_request(&self, _req: &ReactLlmRequest) {}

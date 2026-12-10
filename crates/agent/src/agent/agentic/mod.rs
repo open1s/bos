@@ -494,6 +494,18 @@ pub struct Agent {
     /// search exactly like one that withheld itself.
     #[rkyv(with = qserde::rkyv::with::Skip)]
     schema_withheld: Arc<std::sync::RwLock<BTreeSet<String>>>,
+    /// The ageing decision for the current turn, if one has been taken (issue
+    /// #465).
+    ///
+    /// Memoized rather than recomputed per derivation because the tool array is
+    /// the provider's cached prompt prefix: a decision that followed the live
+    /// token estimate step by step would flap between two array shapes whenever
+    /// a mid-turn fold moved the history back under the ceiling, paying a full
+    /// prefix miss each time to save a few kilobytes. One decision per turn
+    /// keeps the array - and the cache - stable within the turn; each turn
+    /// starts empty, so the next one re-takes it.
+    #[rkyv(with = qserde::rkyv::with::Skip)]
+    aged_tools: Arc<std::sync::Mutex<Option<BTreeSet<String>>>>,
     #[rkyv(with = qserde::rkyv::with::Map<qserde::rkyv::with::AsString>)]
     skills_dir: Option<std::path::PathBuf>,
     skills: Vec<crate::skills::SkillContent>,
@@ -608,6 +620,7 @@ impl Agent {
             tool_schema_budget: 0,
             required_tools: Vec::new(),
             schema_withheld: Arc::new(std::sync::RwLock::new(BTreeSet::new())),
+            aged_tools: Arc::new(std::sync::Mutex::new(None)),
             skills_dir: None,
             skills: Vec::new(),
             resilience,
@@ -1650,6 +1663,11 @@ impl Agent {
     /// provider-owned definitions, and every local execution tool becomes
     /// discoverable. An UNCLASSIFIED agent keeps the broad array, which is the
     /// safe fallback for a host that has not classified the turn.
+    ///
+    /// A definition the conversation has stopped using leaves here too, when the
+    /// request is over its send-side ceiling (see `Agent::aged_tool_names`). It
+    /// is reported with [`react::tool::admission::WithheldReason::Aged`], so
+    /// `find_tool` still lists it and the model still has a way back to it.
     fn scope_candidates(
         &self,
     ) -> (
@@ -1657,12 +1675,30 @@ impl Agent {
         Vec<react::tool::admission::WithheldTool>,
     ) {
         let withheld = self.policy_withheld_names();
+        let aged = self.aged_tool_names();
+        let mut aged_withheld: Vec<react::tool::admission::WithheldTool> = Vec::new();
         let tools: Vec<react::llm::LlmTool> = self
             .all_tools()
             .into_iter()
-            .filter(|tool| !withheld.contains(&tool.name))
+            .filter(|tool| {
+                if withheld.contains(&tool.name) {
+                    return false;
+                }
+                if !aged.contains(&tool.name) {
+                    return true;
+                }
+                if self.required_tools.iter().any(|name| name == &tool.name) {
+                    return true;
+                }
+                aged_withheld.push(react::tool::admission::WithheldTool {
+                    name: tool.name.clone(),
+                    bytes: tool.schema_bytes(),
+                    reason: react::tool::admission::WithheldReason::Aged,
+                });
+                false
+            })
             .collect();
-        match (
+        let (tools, mut scoped_withheld) = match (
             self.classified_action_intent(),
             self.initial_tool_scope.as_ref(),
         ) {
@@ -1670,7 +1706,77 @@ impl Agent {
                 react::tool::admission::split_for_intent(intent, tools, scope)
             }
             _ => (tools, Vec::new()),
+        };
+        scoped_withheld.append(&mut aged_withheld);
+        scoped_withheld.sort_by(|left, right| left.name.cmp(&right.name));
+        (tools, scoped_withheld)
+    }
+
+    /// Names whose definitions left the request because the conversation
+    /// stopped using them (issue #465).
+    ///
+    /// The motivating cost is a long conversation's tool array: a request that
+    /// is already over its send-side ceiling still pays every definition on
+    /// every step, including the ones the model has not touched for many turns.
+    /// A definition that was called once and then idle for
+    /// [`AGED_TOOL_IDLE_TURNS`] user turns is withheld from the array and stays
+    /// one `find_tool` call away, which is the trade the intent scope and the
+    /// byte budget already make.
+    ///
+    /// Three rules keep it safe:
+    ///
+    /// - **Discovered only.** Ageing is about what the conversation ASKED for:
+    ///   the eligible set is read from the `find_tool` results in the history
+    ///   (`react::tool::admission::discovered_tool_names`). A core tool the host
+    ///   advertises from the start is never withheld, however long it goes
+    ///   unused - that would be a change to what the agent offers, not
+    ///   housekeeping of what it accumulated.
+    /// - **Pressure only.** Nothing is aged while the request fits: the array a
+    ///   healthy conversation carries is the array it always carried.
+    /// - **Called at least once.** A tool the conversation never used is one it
+    ///   may use next; only a tool that left the working set after being in it
+    ///   is stale. A discovery handed over and never called has its own clock
+    ///   (the engine's `AGED_DISCOVERY_IDLE`).
+    /// - **Required tools stay.** A name the host promised is never aged out.
+    ///
+    /// The history is read with `try_lock`: a caller that already holds the
+    /// session (a host rendering its own transcript) gets the unaged array
+    /// rather than a deadlock, and the next turn, whose lock is free, ages it.
+    ///
+    /// The decision is taken ONCE per user turn and then reused (see
+    /// `Agent::aged_tools`). A conversation's history moves every step, and the
+    /// mid-turn fold moves it back under the ceiling, so a decision that
+    /// followed it step by step would restore and re-withhold the same
+    /// definitions several times inside one turn - each time invalidating the
+    /// provider's cached prefix, which costs more than the definitions save. The
+    /// array a turn starts with is the array it keeps; a definition that comes
+    /// back mid-turn does so through `find_tool`'s reveal, which is per step by
+    /// design.
+    fn aged_tool_names(&self) -> BTreeSet<String> {
+        if let Ok(memo) = self.aged_tools.lock()
+            && let Some(aged) = memo.as_ref()
+        {
+            return aged.clone();
         }
+        let Ok(session) = self.session.try_lock() else {
+            return BTreeSet::new();
+        };
+        let aged = match react::engine::mid_turn_ceiling(self.context_budget) {
+            Some(ceiling)
+                if react::llm::ReactSession::estimate_tokens(&*session)
+                    .is_some_and(|tokens| tokens >= ceiling) =>
+            {
+                react::tool::admission::aged_by_idleness(
+                    session.messages(),
+                    react::tool::admission::AGED_TOOL_IDLE_TURNS,
+                )
+            }
+            _ => BTreeSet::new(),
+        };
+        if let Ok(mut memo) = self.aged_tools.lock() {
+            *memo = Some(aged.clone());
+        }
+        aged
     }
 
     /// Admit the initial array under this agent's schema budget.
@@ -1805,8 +1911,24 @@ impl Agent {
     /// an admitted deferred capability is absent from the request by design, and
     /// its absence must not make its extension invisible to activation (issue
     /// #436). Invocation authorization is still a separate decision.
+    ///
+    /// The names are collected from the registrations, not projected from
+    /// [`Agent::all_tools`]: activation compares a set of names, so materializing
+    /// every definition (and pricing its schema) to answer with the name it
+    /// already holds was work no caller can observe. The set is
+    /// [`Agent::all_tools`]' own - registry first, live overlay second, sorted,
+    /// de-duplicated - so the two accessors cannot list different tools.
     pub fn capability_tool_names(&self) -> Vec<String> {
-        self.all_tools().into_iter().map(|tool| tool.name).collect()
+        let mut names: Vec<String> = Vec::new();
+        if let Some(ref registry) = self.registry {
+            names.extend(registry.list());
+        }
+        if let Ok(live) = self.live_tools.read() {
+            names.extend(live.list());
+        }
+        names.sort();
+        names.dedup();
+        names
     }
 
     /// Register an extension tool without requiring a mutable Agent.
@@ -2735,12 +2857,16 @@ impl Clone for Agent {
             required_tools: self.required_tools.clone(),
             // A clone gets its own record: the array it advertises is its own
             // decision, and a shared set would let one agent's budget withhold
-            // a definition for the other.
+            // a definition for the other. The ageing memo travels with the
+            // session copy the clone took, so it starts at the same turn index.
             schema_withheld: Arc::new(std::sync::RwLock::new(
                 self.schema_withheld
                     .read()
                     .map(|set| set.clone())
                     .unwrap_or_default(),
+            )),
+            aged_tools: Arc::new(std::sync::Mutex::new(
+                self.aged_tools.lock().ok().and_then(|memo| memo.clone()),
             )),
             skills_dir: self.skills_dir.clone(),
             skills: self.skills.clone(),
