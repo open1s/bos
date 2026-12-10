@@ -178,6 +178,16 @@ compiles extension components at runtime.
 A signed but unnotarized macOS app is still refused by Gatekeeper on first
 launch; the build prints a warning when that is the case.
 
+## Installing a local build into /Applications
+
+Copying `target/release/bsh` over `BSH.app/Contents/MacOS/bsh` breaks the app:
+the bundle keeps its previous `Contents/_CodeSignature/CodeResources` seal and
+`Info.plist`, so `codesign --verify` reports `code has no resources but
+signature indicates they must be present` and macOS answers every launch with
+*The application "BSH" can't be opened.* Use
+`scripts/install-macos-app.sh` instead; it rebuilds the bundle, writes the
+workspace version, re-seals it and swaps it into place.
+
 ## How the pieces fit
 
 | File | Responsibility |
@@ -185,6 +195,7 @@ launch; the build prints a warning when that is the case.
 | `.github/workflows/release.yml` | Tag trigger, five-platform matrix, artifact verification, GitHub release. |
 | `scripts/ci/resolve-release-version.sh` | Tag/manifest agreement, SemVer validation, publish/prerelease flags. |
 | `scripts/ci/package-macos.sh` | Staged `BSH.app`, optional signing/notarization/stapling, dmg, zip. |
+| `scripts/install-macos-app.sh` | Local `BSH.app` install: stages the bundle, writes the version, signs, swaps it into `/Applications`. |
 | `scripts/ci/package-linux.sh` | AppDir staging, the host-guaranteed library split, pinned `appimagetool`. |
 | `installer/appimage/AppRun` | Start-up preflight (glibc, WebKitGTK), `--integrate`/`--uninstall`, exec. |
 | `installer/appimage/bsh.desktop` | The desktop entry inside the image; `--integrate` writes the same keys with the image's own path. |
