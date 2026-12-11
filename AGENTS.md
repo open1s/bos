@@ -165,6 +165,50 @@ const result = await agent.ask('What is 2+2?');
     stale installed native build; unrelated to the memory kernel)
   - JS (`cd crates/jsbos && npx ava`): 140 tests passed
 
+
+## Code Comments and Documentation
+
+Follow **minimal but meaningful comments**: comments must add information that
+the code, names, types, and structure do not already communicate. Prefer
+self-explanatory code over narration.
+
+- **Do not narrate code.** Do not add line-by-line comments for assignments,
+  loops, conditionals, straightforward transformations, or obvious function
+  calls. Do not restate a function or variable name in prose.
+- **Do not add boilerplate comments.** Avoid comments that merely announce the
+  next operation, repeat a section heading, or claim what the immediately
+  following statement plainly does.
+- **Explain intent and constraints.** Add comments where they preserve
+  non-obvious design rationale, trade-offs, domain rules, invariants,
+  assumptions, compatibility requirements, or reasons a seemingly simpler
+  alternative is incorrect.
+- **Explain complex algorithms selectively.** Document the key idea, important
+  boundary conditions, and non-obvious complexity or ordering requirements;
+  do not paraphrase every implementation step.
+- **Make safety contracts explicit.** Unsafe Rust must have an accurate
+  `// SAFETY:` explanation covering the actual preconditions that make the
+  operation sound. Concurrency and shared-state code should document
+  non-obvious synchronization requirements, ownership/lifetime assumptions,
+  and invariants where the types alone do not make them clear.
+- **Document public APIs.** Keep Rust public API documentation (`///`) accurate
+  and useful, including behavior, parameters, return values, errors, and
+  examples where they materially help. Keep the workspace's
+  `#![warn(missing_docs)]` requirement satisfied. API docs are not a reason to
+  add redundant inline comments inside the implementation.
+- **Keep comments truthful.** Update or remove comments when behavior changes.
+  Never leave speculative, stale, misleading, or unverified explanations.
+  TODO/FIXME comments must identify a concrete unresolved task; link an issue
+  when one exists.
+- **Do not optimize for comment count.** There is no required comment density
+  or coverage target. Do not remove a necessary explanation merely to reduce
+  comments, and do not add comments merely to make generated code look
+  thorough.
+
+During AI-assisted implementation and review, check for redundant, misleading,
+stale, and missing high-value comments. Prefer improving names, types, function
+boundaries, and module structure over using comments to compensate for unclear
+code.
+
 ---
 ## Key Patterns
 
