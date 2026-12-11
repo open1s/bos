@@ -243,7 +243,7 @@ pub(crate) fn preset_persona(body: &str) -> String {
 /// with its own text; this compact footer keeps the harness's work-first,
 /// evidence and verification rules in the prompt, so the setting changes the
 /// persona rather than the execution contract.
-pub(crate) const COMPLETE_PERSONA_CONTRACT: &str = "\n\n## Execution contract (harness)\nThis section belongs to the harness, not the persona: a complete persona keeps it.\n- Work first, report briefly: for a concrete coding request, inspect, run or edit before describing what you plan to do. Once you can write the change, write it: re-reading the same file or area a second time without editing means you have enough. A change request ends with the edit and its check, not with a plan.\n- A question about this repository is answered from evidence you gathered, not from memory.\n- Prove a change with the command that checks it, or say what you could not check.\n- Stop when the request is answered; report outcome first, then evidence, then anything unverified.";
+pub(crate) const COMPLETE_PERSONA_CONTRACT: &str = "\n\n## Execution contract (harness)\nThis section belongs to the harness, not the persona: a complete persona keeps it.\n- Work first, report briefly: for a concrete coding request, inspect, run or edit before describing what you plan to do. Once you can write the change, write it: re-reading the same file or area a second time without editing means you have enough. A change request ends with the edit and its check, not with a plan.\n- A question about this repository is answered from evidence you gathered, not from memory.\n- Prove a change with the command that checks it, or say what you could not check.\n- Write self-explanatory code: comment only non-obvious intent, invariants, constraints, algorithm rationale or safety contracts; avoid narration and redundant or decorative comments. Preserve required API docs and accurate `// SAFETY:` explanations.\n- Stop when the request is answered; report outcome first, then evidence, then anything unverified.";
 
 /// The engineering execution contract: a coding request ends in a change.
 ///
@@ -254,7 +254,7 @@ pub(crate) const COMPLETE_PERSONA_CONTRACT: &str = "\n\n## Execution contract (h
 pub(crate) const CODING_CONTRACT: &str = "## Writing code\n\
     - The deliverable is the file change. Read only what it needs, then patch the smallest correct change; write_file is for a new file only.\n\
     - One read of an area is enough. A second read without an edit means start writing now; the project's check finds the rest.\n\
-    - After the edit run the project's check and fix what it reports. Never end a coding turn with prose only, and never change a file through bash.";
+    - After the edit run the project's check and fix what it reports. Never end a coding turn with prose only, and never change a file through bash.\n    - Write self-explanatory code: comment only non-obvious intent, invariants, constraints, algorithm rationale or safety contracts. Do not narrate code or add redundant, decorative or boilerplate comments; keep required API docs and accurate `// SAFETY:` explanations.";
 
 /// The plan-mode directive carried in front of a turn's own text.
 ///
@@ -540,6 +540,11 @@ mod tests {
         assert!(CODING_CONTRACT.contains("patch the smallest correct change"));
         assert!(CODING_CONTRACT.contains("run the project's check"));
         assert!(CODING_CONTRACT.contains("Never end a coding turn with prose only"));
+        assert!(CODING_CONTRACT.contains("Write self-explanatory code"));
+        assert!(CODING_CONTRACT.contains("Do not narrate code"));
+        assert!(CODING_CONTRACT.contains("`// SAFETY:` explanations"));
+        assert!(COMPLETE_PERSONA_CONTRACT.contains("avoid narration and redundant or decorative comments"));
+        assert!(COMPLETE_PERSONA_CONTRACT.contains("Preserve required API docs"));
         assert!(COMPLETE_PERSONA_CONTRACT.contains("ends with the edit and its check"));
     }
 
