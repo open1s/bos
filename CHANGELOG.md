@@ -1,5 +1,35 @@
 # Changelog
 
+## v4.1.37 (2026-12-11)
+
+A machine that installed BSH still had no `bsh` to type, and the one file it
+was told to edit was a `host.toml` it did not have. The account menu now
+installs the command, and `bsh config` writes both configuration files as
+commented templates where the window, `bsh tui` and `bsh host` read them.
+
+- **`Install CLI command` is in the account menu.** On macOS and Linux it links
+  the running executable into `/opt/homebrew/bin`, `/usr/local/bin` or
+  `~/.local/bin`, whichever is writable, and the notice names the directory and
+  says whether a shell already searches it. Windows copies nothing: the command
+  is `bsh.exe` in the folder the app already runs from, so the install adds that
+  folder to the user `PATH` under `HKCU\Environment` and broadcasts
+  `WM_SETTINGCHANGE` - no administrator and no Environment Variables dialog. A
+  terminal already open keeps the `PATH` it started with, which is what the
+  notice tells the reader.
+- **`bsh config` writes both configuration templates.** A commented
+  `settings.toml` in the bsh home - the file the window, `bsh tui` and `bsh host`
+  resolve the model out of first - and a commented `host.toml` in the runtime
+  data directory, whose `[agent]` is the fallback for a machine whose
+  `settings.toml` names no model. Every value a template shows is the built-in
+  default, so writing one changes nothing until a line is filled in; an existing
+  file is never replaced without `--force`, and `--print` shows both without
+  touching disk. The command is answered before any window exists, so it works
+  on a machine with no display.
+- **The "no model configured" refusal names a file that exists.** It names
+  `settings.toml`, the `host.toml` path the Host actually reads and
+  `bsh config`, instead of pointing a fresh machine at one file it does not
+  have.
+
 ## v4.1.36 (2026-12-10)
 
 A request now carries less of what it already has: a tool definition the
