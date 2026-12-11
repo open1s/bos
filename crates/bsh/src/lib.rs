@@ -16,6 +16,9 @@ pub(crate) mod assets;
 pub(crate) mod atomic_replace;
 pub(crate) mod browser;
 pub(crate) mod caps;
+// Installing the running app as the `bsh` command: the account menu's setup
+// gesture, shared by the window and the surfaces it documents.
+pub(crate) mod cli_install;
 // The workspace's code index: the identity the `codel` tool and the manual
 // `/` palette trigger share, and the rebuild they both write.
 pub(crate) mod codel_index;
@@ -143,6 +146,15 @@ pub fn runtime_tui_main(args: &[String]) -> i32 {
     runtime::tui_main(args)
 }
 
+/// Run `bsh config`, the template writer for both configuration files.
+///
+/// It resolves `settings.toml` and the runtime data directory the same way the
+/// window, `bsh host` and `bsh tui` do, so the templates it writes are the files
+/// those surfaces read when bsh has no model configured.
+pub fn runtime_config_main(args: &[String]) -> i32 {
+    runtime::config_main(args)
+}
+
 /// Run the federation management CLI, returning its exit code.
 ///
 /// This is the headless surface for a node's identity and peer grants: it works
@@ -169,7 +181,7 @@ pub fn set_federation_profile(name: &str) -> bool {
 /// typo in the shell's launch flags, which launches keep their console on
 /// Windows, and which dispatch the binary answers before it builds a window.
 /// Keeping them in one place is what stops those three from drifting apart.
-pub const HEADLESS_COMMANDS: [&str; 5] = ["ext", "federation", "fed", "host", "tui"];
+pub const HEADLESS_COMMANDS: [&str; 6] = ["config", "ext", "federation", "fed", "host", "tui"];
 
 /// The hidden mode a browser engine's guardian runs in.
 ///
@@ -343,7 +355,7 @@ mod launch_command_tests {
 
     #[test]
     fn known_commands_are_not_typos() {
-        for value in ["ext", "federation", "fed", "host", "tui"] {
+        for value in ["config", "ext", "federation", "fed", "host", "tui"] {
             assert_eq!(unknown_launch_command(&args(&[value])), None, "{value}");
         }
     }

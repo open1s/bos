@@ -291,7 +291,13 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    # HKCU\Environment, where `Install CLI command` adds the app's directory to
+    # the user PATH - no administrator, and the entry the next terminal reads.
+    "Win32_System_Registry",
     "Win32_System_Threading",
+    # WM_SETTINGCHANGE, the broadcast that makes Explorer hand the new PATH to
+    # the process it starts next.
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 # A bare `bsh` binary has no bundle, so macOS would draw a generic Dock tile;

@@ -1345,13 +1345,16 @@ impl Shell {
                         let lang_shell = shell.clone();
                         let theme_shell = shell.clone();
                         let settings_shell = shell.clone();
+                        let cli_shell = shell.clone();
                         let lang_label = crate::i18n::tr(lang, "settings.language");
                         let theme_label = crate::i18n::tr(lang, "settings.theme");
                         let settings_label = crate::i18n::tr(lang, "menu.settings");
+                        let cli_label = crate::i18n::tr(lang, "menu.installCli");
                         move |menu, _, _| {
                             let toggle_shell = lang_shell.clone();
                             let look_shell = theme_shell.clone();
                             let open_shell = settings_shell.clone();
+                            let install_shell = cli_shell.clone();
                             menu.item(PopupMenuItem::new(lang_label.clone()).on_click(
                                 move |_, _window, cx| {
                                     toggle_shell.update(cx, |this, cx| {
@@ -1375,11 +1378,23 @@ impl Shell {
                                 },
                             ))
                             .item(PopupMenuItem::separator())
+                            .item(PopupMenuItem::new(settings_label.clone()).on_click(
+                                move |_, window, cx| {
+                                    open_shell.update(cx, |this, cx| {
+                                        this.open_settings(window, cx);
+                                    });
+                                },
+                            ))
+                            // The one setup action in this menu: it puts the
+                            // running app on PATH, which is what makes `bsh
+                            // tui`, `bsh config` and an editor's agent reachable
+                            // from a terminal. Last, because it is a one-shot
+                            // act rather than a preference a reader returns to.
                             .item(
-                                PopupMenuItem::new(settings_label.clone()).on_click(
-                                    move |_, window, cx| {
-                                        open_shell.update(cx, |this, cx| {
-                                            this.open_settings(window, cx);
+                                PopupMenuItem::new(cli_label.clone()).on_click(
+                                    move |_, _window, cx| {
+                                        install_shell.update(cx, |this, cx| {
+                                            this.install_cli(cx);
                                         });
                                     },
                                 ),

@@ -11,7 +11,8 @@
 //! model, endpoint, credential, persona and workspace come from `settings.toml`
 //! and the vault, so a turn typed in the terminal is the same request a turn
 //! typed in the window would send. `[agent]` in `host.toml` remains the fallback
-//! for a Host that runs with no shell configuration at all.
+//! for a Host that runs with no shell configuration at all; `bsh config` writes
+//! that file as a commented template where these subcommands read it.
 
 use std::path::{Path, PathBuf};
 
@@ -55,6 +56,10 @@ bsh window is configured for: the same `settings.toml` and the same vault entry,
 so a terminal turn and a window turn send one request. The workspace is the
 folder `bsh tui` was started in - the project this terminal is open on - and
 --workspace names another one.
+
+A machine with no model configured refuses the first turn. `bsh config` writes
+a commented `host.toml` template into the data directory this command reads, so
+that file names the two fields to fill in; `--echo` answers turns without one.
 
 options:
   --data-dir <dir>   durable state directory (default <bsh data dir>/runtime)
@@ -111,6 +116,34 @@ options:
 `bsh acp connect --program <path>` is the other role: it launches an external
 Agent, negotiates the version and reports what it supports. Run it with --help
 for its own options.
+";
+
+const CONFIG_USAGE: &str = "\
+usage: bsh config [options]
+
+Write commented templates for the two configuration files bsh reads, so a fresh
+machine can be configured from a terminal without opening the window.
+
+The first is `settings.toml` in the bsh home (~/.bos/bsh, or BSH_HOME). That is
+the file the window's panes edit, and the one the window, `bsh tui` and
+`bsh host` all resolve the model out of first.
+
+The second is `host.toml` in the runtime data directory, beside the journal it
+configures (<bsh home>/runtime). It holds the Host's `[runtime]` settings, and
+its `[agent]` is the fallback for a machine whose `settings.toml` names no
+model - which is what makes a terminal turn possible on a machine that has never
+opened the window.
+
+Both templates are all comments: every value they show is the built-in default,
+so writing them changes nothing until a line is filled in. An existing file is
+never replaced unless --force is given - the app maintains both.
+
+options:
+  --data-dir <dir>      write host.toml to another data directory
+  --settings-dir <dir>  write settings.toml into another bsh home
+  --force               replace existing files with the templates
+  --print               print both templates instead of writing them
+  --help                show this message
 ";
 
 /// Parsed `bsh host` arguments.
@@ -612,6 +645,132 @@ pub(crate) fn acp_main(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// Parsed `bsh config` arguments.
+struct ConfigOptions {
+    data_dir: PathBuf,
+    /// Directory `settings.toml` is written to.
+    ///
+    /// The bsh home, where the window and every terminal surface read it from.
+    /// A scratch directory is how a test writes a template without touching the
+    /// reader's own configuration.
+    settings_dir: PathBuf,
+    force: bool,
+    print_only: bool,
+}
+
+impl ConfigOptions {
+    fn parse(args: &[String]) -> Result<Option<Self>, String> {
+        let mut options = Self {
+            data_dir: default_data_dir(),
+            settings_dir: crate::settings::dir(),
+            force: false,
+            print_only: false,
+        };
+        let mut index = 0;
+        while index < args.len() {
+            match args[index].as_str() {
+                "--help" | "-h" => return Ok(None),
+                "--force" => options.force = true,
+                "--print" => options.print_only = true,
+                "--data-dir" | "--settings-dir" => {
+                    let flag = args[index].clone();
+                    let value = args
+                        .get(index + 1)
+                        .ok_or_else(|| format!("{flag} needs a value"))?;
+                    index += 1;
+                    let path = PathBuf::from(value);
+                    if flag == "--data-dir" {
+                        options.data_dir = path;
+                    } else {
+                        options.settings_dir = path;
+                    }
+                }
+                other => return Err(format!("unknown argument {other}")),
+            }
+            index += 1;
+        }
+        Ok(Some(options))
+    }
+}
+
+/// Run `bsh config` and return its exit code.
+///
+/// A fresh machine has no configuration at all, and the first thing it does is
+/// refuse a turn: "no model configured". Guessing where that file goes is part
+/// of the problem, so the command that writes it resolves the paths the same way
+/// `bsh host`, `bsh tui` and the window read them, and says where it wrote.
+///
+/// Two files, because bsh reads two and they are not interchangeable:
+/// `settings.toml` in the bsh home is the configuration the window's panes edit
+/// and the one every surface resolves the model out of first, while the Host's
+/// `host.toml` is the fallback a machine with no model in `settings.toml` would
+/// otherwise not have. A reader who configures a machine from a terminal only is
+/// the one who never sees the panes, so leaving `settings.toml` out would hide
+/// the file that actually decides their turns.
+pub(crate) fn config_main(args: &[String]) -> i32 {
+    let options = match ConfigOptions::parse(args) {
+        Ok(Some(options)) => options,
+        Ok(None) => {
+            println!("{CONFIG_USAGE}");
+            return 0;
+        }
+        Err(message) => {
+            crate::runtime::report(message);
+            eprintln!("{CONFIG_USAGE}");
+            return 2;
+        }
+    };
+    let host_path = RuntimeConfig::with_data_dir(&options.data_dir).config_path();
+    let settings_path = options.settings_dir.join("settings.toml");
+    if options.print_only {
+        // Labelled, because these are two different files for two different
+        // readers of the same model setting; a bare concatenation would let a
+        // reader pipe one over the other.
+        println!("# {}", host_path.display());
+        print!("{}", crate::runtime::config::TEMPLATE);
+        println!("\n# {}", settings_path.display());
+        print!("{}", crate::settings::global::GUI_TEMPLATE);
+        return 0;
+    }
+    // Each file is attempted whatever the other did: on a machine that already
+    // has one of them, the missing one is still the reason this command ran.
+    let mut code = 0;
+    match RuntimeConfig::with_data_dir(&options.data_dir).write_template(options.force) {
+        Ok(path) => {
+            println!("bsh config: wrote {}", path.display());
+            // The precedence, not just the location: a machine whose bsh already
+            // has a model ignores [agent] here, so promising that filling it in
+            // changes the next `bsh tui` would be wrong on the very machine that
+            // runs the app.
+            println!("  [agent] is the fallback for a machine whose bsh has no model of its own");
+            println!(
+                "  [runtime] applies either way; `bsh host` and `bsh tui` both read this file"
+            );
+        }
+        Err(message) => {
+            crate::runtime::report(message);
+            code = 1;
+        }
+    }
+    match crate::settings::global::GlobalSettings::write_template(
+        &options.settings_dir,
+        options.force,
+    ) {
+        Ok(path) => {
+            println!("bsh config: wrote {}", path.display());
+            println!(
+                "  the window, `bsh tui` and `bsh host` read their model from this file first"
+            );
+            println!("  uncomment the provider example and fill in base_url and the model id");
+        }
+        Err(message) => {
+            crate::runtime::report(message);
+            code = 1;
+        }
+    }
+    code
 }
 
 /// Configuration for a Host this process would start.
@@ -1289,6 +1448,112 @@ mod tests {
                 .expect("options")
                 .data_dir,
             Some(PathBuf::from("/tmp/named"))
+        );
+    }
+
+    /// The template goes where the runtime reads it: `bsh config` and `bsh tui`
+    /// resolve the data directory the same way, so a template written with no
+    /// flags is the file the terminal loads.
+    #[test]
+    fn the_config_command_defaults_to_the_runtime_data_directory() {
+        let config = ConfigOptions::parse(&[]).expect("parses").expect("options");
+        assert_eq!(config.data_dir, default_data_dir());
+        assert_eq!(
+            RuntimeConfig::with_data_dir(&config.data_dir).config_path(),
+            config.data_dir.join("host.toml")
+        );
+        let tui = TuiOptions::parse(&[]).expect("parses").expect("options");
+        assert_eq!(config.data_dir, tui.data_dir);
+        // `settings.toml` goes to the bsh home the window reads it from - one
+        // directory, not a second home beside the runtime data.
+        assert_eq!(config.settings_dir, crate::settings::dir());
+        assert_eq!(
+            config.settings_dir.join("settings.toml"),
+            crate::settings::global::GlobalSettings::path()
+        );
+        // `--help` is answered with the usage text, not a write.
+        assert!(
+            ConfigOptions::parse(&["--help".to_string()])
+                .expect("parses")
+                .is_none()
+        );
+        assert!(ConfigOptions::parse(&["--nonsense".to_string()]).is_err());
+    }
+
+    /// `bsh config` writes both templates, refuses to replace a file that is
+    /// there, and `--force` is how a reader asks for them back.
+    ///
+    /// `--settings-dir` is what keeps this test off the reader's own
+    /// `~/.bos/bsh/settings.toml`: the home the command writes to is the same
+    /// one the window reads, which is exactly why it cannot be assumed in a test.
+    #[test]
+    fn the_config_command_writes_refuses_and_forces() {
+        let base = scratch("config-data-dir");
+        let home = scratch("config-home");
+        let mut args = vec![
+            "--data-dir".to_string(),
+            base.display().to_string(),
+            "--settings-dir".to_string(),
+            home.display().to_string(),
+        ];
+        assert_eq!(config_main(&args), 0);
+        assert_eq!(
+            std::fs::read_to_string(base.join("host.toml")).expect("the template was written"),
+            crate::runtime::config::TEMPLATE
+        );
+        // The window's own file, in the bsh home rather than the runtime data
+        // directory: the two are different readers of the same model setting.
+        assert_eq!(
+            std::fs::read_to_string(home.join("settings.toml")).expect("the template was written"),
+            crate::settings::global::GUI_TEMPLATE
+        );
+        assert_eq!(config_main(&args), 1, "existing files are refused");
+        args.push("--force".to_string());
+        assert_eq!(config_main(&args), 0);
+
+        // `--print` is the templates with no write: a reader piping them
+        // somewhere gets the same bytes without touching either directory.
+        let other = scratch("config-print");
+        let other_home = scratch("config-print-home");
+        assert_eq!(
+            config_main(&[
+                "--data-dir".to_string(),
+                other.display().to_string(),
+                "--settings-dir".to_string(),
+                other_home.display().to_string(),
+                "--print".to_string()
+            ]),
+            0
+        );
+        assert!(!other.join("host.toml").exists());
+        assert!(!other_home.join("settings.toml").exists());
+    }
+
+    /// Each file is attempted whatever the other did, and a file that is
+    /// already there is reported without swallowing the one that is missing:
+    /// a machine with `host.toml` but no `settings.toml` is the case this
+    /// command exists for.
+    #[test]
+    fn a_refused_host_template_still_writes_the_settings_template() {
+        let base = scratch("config-partial");
+        let home = scratch("config-partial-home");
+        std::fs::write(base.join("host.toml"), "[agent]\nmodel = \"mine\"\n")
+            .expect("the reader's host.toml");
+        let args = vec![
+            "--data-dir".to_string(),
+            base.display().to_string(),
+            "--settings-dir".to_string(),
+            home.display().to_string(),
+        ];
+        assert_eq!(config_main(&args), 1, "the refusal is the exit code");
+        assert_eq!(
+            std::fs::read_to_string(base.join("host.toml")).expect("the reader's file survives"),
+            "[agent]\nmodel = \"mine\"\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("settings.toml"))
+                .expect("the missing template is still written"),
+            crate::settings::global::GUI_TEMPLATE
         );
     }
 }

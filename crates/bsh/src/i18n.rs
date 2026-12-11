@@ -342,6 +342,13 @@ mod tests {
             "menu.unpin",
             "menu.archive",
             "menu.stop",
+            // The account menu's install item and the four notices it can
+            // answer with, which is the only UI that writes the `bsh` command.
+            "menu.installCli",
+            "menu.installCliDone",
+            "menu.installCliOnPath",
+            "menu.installCliAddedPath",
+            "menu.installCliFailed",
             "chat.railTurn",
             "stats.counts",
             "stats.cacheHit",

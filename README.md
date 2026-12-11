@@ -447,6 +447,16 @@ reads the imports with `dumpbin` rather than assuming them. Newer builds can be
 unzipped over the old folder: configuration and chats live in your user profile
 (`%USERPROFILE%\.bos`), not next to the binary.
 
+`Install CLI command` in the app's account menu makes `bsh` run from a terminal.
+On Windows the command is `bsh.exe` itself, in the folder it already runs from -
+the MSI's `%LOCALAPPDATA%\Programs\BOS\BSH`, or where the zip was unpacked - and
+the install adds that folder to your own `PATH` (`HKCU\Environment`), so no
+administrator and no Environment Variables dialog is involved. Open a new
+terminal afterwards: one already open keeps the `PATH` it started with. On macOS
+and Linux the install links `bsh` into `/opt/homebrew/bin`, `/usr/local/bin` or
+`~/.local/bin`, whichever is writable, and says so when the chosen directory is
+not on `PATH` yet.
+
 The tag-driven build, signing and notarization setup is documented in
 [docs/bsh-release.md](docs/bsh-release.md).
 

@@ -3511,6 +3511,37 @@ impl Shell {
         cx.notify();
     }
 
+    /// Install this app as the `bsh` command on PATH - the account menu's item.
+    ///
+    /// The window is the only place a reader can ask for this, and the answer
+    /// says which directory received the link: a directory the shell already
+    /// searches is a plain success, while `~/.local/bin` costs a PATH line and a
+    /// reader who is not told so would find `bsh` "missing" in the next terminal.
+    /// Windows has no such directory to fall back on, so there the install adds
+    /// the entry to the user PATH itself - present for the next terminal, not
+    /// the one already open, which is what that third notice says.
+    pub(crate) fn install_cli(&mut self, cx: &mut Context<Self>) {
+        let lang = self.state.lang;
+        match crate::cli_install::install() {
+            Ok(installed) => {
+                let path = installed.path.display().to_string();
+                let key = if installed.added_to_path {
+                    "menu.installCliAddedPath"
+                } else if installed.on_path {
+                    "menu.installCliDone"
+                } else {
+                    "menu.installCliOnPath"
+                };
+                self.state
+                    .notice(crate::i18n::tr_args(lang, key, &[("path", path)]))
+            }
+            Err(error) => self
+                .state
+                .notice(format!("{} {error}", lang.tr("menu.installCliFailed"))),
+        }
+        cx.notify();
+    }
+
     /// Open the active workspace's egress allowlist in the platform browser.
     ///
     /// The same reveal seam the settings file uses, on the workspace file the

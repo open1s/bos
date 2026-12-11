@@ -697,10 +697,10 @@ fn select_executor(config: &RuntimeConfig) -> Result<(Arc<dyn TurnExecutor>, Str
             label,
         ));
     }
-    Err(HostError::Executor(
-        "no model configured; choose a model in bsh, add [agent] model/base_url to host.toml, or run with --echo"
-            .to_string(),
-    ))
+    Err(HostError::Executor(format!(
+        "no model configured; choose a model in bsh, name a provider and default model in settings.toml, add [agent] model/base_url to {}, or run `bsh config` to write both templates; `bsh tui --echo` runs without a model",
+        config.config_path().display()
+    )))
 }
 
 impl Core {

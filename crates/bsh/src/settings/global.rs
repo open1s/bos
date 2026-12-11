@@ -2244,6 +2244,61 @@ pub(crate) struct WorkspaceRef {
     pub(crate) updated_at: u64,
 }
 
+/// The commented template `bsh config` writes to the bsh home's `settings.toml`.
+///
+/// This is the file the window edits and every surface reads FIRST - the
+/// window's Models pane, `bsh tui` and `bsh host` all resolve the model out of
+/// it, and a `host.toml` in the runtime data directory is only the fallback for
+/// a machine whose file here names no model. A terminal-only install still has
+/// to know that, and where the file goes, so the same command that writes
+/// `host.toml` writes this beside it.
+///
+/// Every line is a comment: an empty settings document is the built-in
+/// defaults, so writing this changes nothing until the example is uncommented
+/// and filled in. Shipping a live placeholder provider instead would put a
+/// provider in the Models pane that answers no request, and a `default_model`
+/// naming it would make the first send fail at an endpoint that does not exist.
+pub(crate) const GUI_TEMPLATE: &str = "\
+# BSH settings, shared by every workspace on this machine.
+#
+# The app's panes write this file; hand edits are read again at the next
+# launch. Nothing here is active as shipped: an empty file means the built-in
+# defaults, so uncomment the example below and fill in the endpoint and the
+# model id.
+#
+# The model configuration in this file is what the window, `bsh tui` and
+# `bsh host` all read first. A `host.toml` in the runtime data directory is
+# only the fallback for a machine whose file here names no model.
+#
+# [providers.<id>] is one endpoint and the models it serves. A model sits
+# directly under its provider, keyed by the nickname the composer shows, and
+# its `model` is the id the API is called with. `[default_model]` is the pair a
+# new chat starts with.
+#
+# [providers.example]
+# base_url = \"https://api.example.com/v1\"
+#
+# [providers.example.fast]
+# model = \"example-fast-1\"
+#
+# [default_model]
+# provider = \"example\"
+# model = \"fast\"
+#
+# A nickname containing a dot must be quoted: [providers.example.\"v1.5\"]. An
+# OpenAI-compatible endpoint needs nothing else; a provider that speaks another
+# wire (or must send no credential) adds `api_mode` or `requires_key = false`
+# under its own table.
+#
+# The credential is never in this file. It is a vault entry: `api_key_vault`
+# under the provider names it, and with no id there bsh reads the conventional
+# `provider:<id>:api_key` entry.
+#
+# Everything else - general preferences, presets, MCP servers, skill sources,
+# the extension inventory, the workspace registry - is written by the panes, and
+# its absence means the defaults.
+";
+
 impl GlobalSettings {
     /// Parse the global settings from TOML text.
     pub(crate) fn from_toml(text: &str) -> Result<Self, SettingsError> {
@@ -2256,6 +2311,31 @@ impl GlobalSettings {
     /// The global settings file inside the harness data directory.
     pub(crate) fn path() -> PathBuf {
         super::dir().join("settings.toml")
+    }
+
+    /// Write the commented [`GUI_TEMPLATE`] into `directory` as `settings.toml`.
+    ///
+    /// `bsh config` calls this with the bsh home, which is where [`GlobalSettings::path`]
+    /// reads the file from, so a machine configured from a terminal ends up with
+    /// the file the window edits rather than only the Host's fallback. The
+    /// directory is created, so this works before the app has ever run.
+    ///
+    /// An existing file is refused unless `force`: the panes maintain this one,
+    /// and a second `bsh config` must not replace a working configuration - nor
+    /// the workspace registry it carries - with a template.
+    pub(crate) fn write_template(directory: &Path, force: bool) -> Result<PathBuf, String> {
+        let path = directory.join("settings.toml");
+        if path.exists() && !force {
+            return Err(format!(
+                "{} already exists; edit it, or run `bsh config --force` to replace it with the template",
+                path.display()
+            ));
+        }
+        std::fs::create_dir_all(directory)
+            .map_err(|error| format!("{}: {error}", directory.display()))?;
+        std::fs::write(&path, GUI_TEMPLATE)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(path)
     }
 
     /// Read the global settings file.
@@ -3034,6 +3114,56 @@ root = "/tmp/bsh"
             .join(format!("{name}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         dir
+    }
+
+    /// The window's template is a valid document that leaves every setting at
+    /// its default, so a machine configured from a terminal and one that opened
+    /// the window resolve the same configuration until a line is filled in.
+    ///
+    /// This also pins the failure mode: the file must PARSE. `settings.toml`
+    /// denies unknown fields, so an example block that drifted from the parser -
+    /// a live `[providers.example]` with no base URL, a model leaf with no
+    /// `model` - would break `Settings::load` for a machine that ran `bsh config`
+    /// and nothing else.
+    #[test]
+    fn the_settings_template_parses_as_the_defaults() {
+        let parsed = GlobalSettings::from_toml(GUI_TEMPLATE).expect("the template parses");
+        assert_eq!(parsed, GlobalSettings::default());
+        // Nothing is live: the example is commented out, so no provider exists
+        // to fail at its first request.
+        assert!(parsed.providers.is_empty());
+        assert!(parsed.default_model.is_none());
+        // The example is still there to be uncommented.
+        assert!(GUI_TEMPLATE.contains("[providers.example]"), "the example");
+        assert!(GUI_TEMPLATE.contains("[default_model]"), "the default pair");
+    }
+
+    /// The template lands where the window reads it, creates the directory on a
+    /// machine that has never run the app, and never replaces a file the panes
+    /// already maintain.
+    #[test]
+    fn the_settings_template_is_written_once_and_kept() {
+        let home = scratch("gui-template");
+        let path = GlobalSettings::write_template(&home, false).expect("a fresh home takes it");
+        assert_eq!(path, home.join("settings.toml"));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("the template was written"),
+            GUI_TEMPLATE
+        );
+        // What was written then loads: the reader can edit it in place.
+        assert!(GlobalSettings::load(&path).is_ok());
+
+        let refused = GlobalSettings::write_template(&home, false)
+            .expect_err("an existing settings.toml is not replaced");
+        assert!(refused.contains("already exists"), "{refused}");
+        std::fs::write(&path, "[default_model]\nprovider = \"mine\"\n")
+            .expect("the reader edited the file");
+        assert!(GlobalSettings::write_template(&home, false).is_err());
+        GlobalSettings::write_template(&home, true).expect("--force replaces it");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("the template was written"),
+            GUI_TEMPLATE
+        );
     }
 
     /// One of every surface the global file carries, so a dropped field shows.

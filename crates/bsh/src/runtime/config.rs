@@ -97,6 +97,54 @@ impl Default for RuntimeConfig {
     }
 }
 
+/// The commented template `bsh config` writes to `<data_dir>/host.toml`.
+///
+/// Every field [`FileConfig`] parses appears with its built-in default, so the
+/// file documents the whole surface and a written template changes nothing
+/// until a value is filled in. A `[agent]` with no `model`/`base_url` is still
+/// "no model configured", which is why the template names the two fields a
+/// fresh machine has to fill in instead of shipping guesses.
+pub const TEMPLATE: &str = "\
+# BSH Runtime Host configuration.
+#
+# `bsh host` and `bsh tui` read this file from their data directory. Both model
+# their agent on what bsh itself is configured with - `settings.toml`, the vault
+# and the open workspace - so this file is the fallback for a machine whose
+# app has no default model yet: filling in [agent] below is the shortest way to
+# make `bsh tui` send a turn.
+#
+# The values are the built-in defaults. Edit and save; the next `bsh host` or
+# `bsh tui` reads the file again. Delete it to go back to the defaults.
+
+[agent]
+# Wire form is `<provider>/<model>`, the same id the window stores; the prefix
+# picks the vendor, so an OpenAI-compatible endpoint is `openai/<model>`.
+model = \"\"
+# The API root, not the full endpoint: no trailing `/chat/completions`.
+base_url = \"\"
+# Credential for `base_url`. A machine that keeps the key in bsh's vault needs
+# nothing here; this is the plain-text fallback for a Host that has no vault.
+api_key = \"\"
+# Persona for the turns this Host runs. Empty keeps the agent's own default.
+system_prompt = \"\"
+# ReAct step cap; 0 means unbounded, the same as the window's agent.
+max_steps = 0
+
+[runtime]
+# Committed events kept for cursor replay.
+replay_window = 4096
+# Per-subscription live buffer, in events.
+subscription_buffer = 256
+# Largest accepted IPC frame, in bytes.
+max_frame_bytes = 1048576
+# Simultaneous client connections.
+max_connections = 64
+# Per-connection request budget, per second.
+requests_per_second = 200
+# Grace a graceful shutdown gives in-flight turns, in seconds.
+shutdown_grace_secs = 5
+";
+
 /// The on-disk `host.toml` surface.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -230,6 +278,28 @@ impl RuntimeConfig {
         self.data_dir.join("host.toml")
     }
 
+    /// Write the commented [`TEMPLATE`] to [`RuntimeConfig::config_path`].
+    ///
+    /// The data directory is created, so this works on a machine that has never
+    /// run the app. An existing file is refused unless `force`: it is the
+    /// reader's configuration, and a second `bsh config` must not replace a
+    /// working one with the template. Returns the path written.
+    pub fn write_template(&self, force: bool) -> Result<PathBuf, String> {
+        let path = self.config_path();
+        if path.exists() && !force {
+            return Err(format!(
+                "{} already exists; edit it, or run `bsh config --force` to replace it with the template",
+                path.display()
+            ));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("{}: {error}", parent.display()))?;
+        }
+        std::fs::write(&path, TEMPLATE).map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(path)
+    }
+
     /// Whether the connection directory is inside the data directory.
     ///
     /// The files there are the connection credentials: a queue the Host would
@@ -249,5 +319,94 @@ impl RuntimeConfig {
     #[must_use]
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch directory under the test's own name, emptied first.
+    fn scratch(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bsh-config-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// The template is a valid document: it parses, and every value in it is
+    /// the built-in default, so writing one changes nothing until it is edited.
+    #[test]
+    fn the_template_matches_the_defaults_it_documents() {
+        let file: FileConfig = toml::from_str(TEMPLATE).expect("the template parses");
+        let runtime = FileRuntime::default();
+        assert_eq!(file.runtime.replay_window, runtime.replay_window);
+        assert_eq!(
+            file.runtime.subscription_buffer,
+            runtime.subscription_buffer
+        );
+        assert_eq!(file.runtime.max_frame_bytes, runtime.max_frame_bytes);
+        assert_eq!(file.runtime.max_connections, runtime.max_connections);
+        assert_eq!(
+            file.runtime.requests_per_second,
+            runtime.requests_per_second
+        );
+        assert_eq!(
+            file.runtime.shutdown_grace_secs,
+            runtime.shutdown_grace_secs
+        );
+        // The two fields a fresh machine has to fill in are the two whose
+        // absence produces "no model configured".
+        assert!(file.agent.model.is_empty());
+        assert!(file.agent.base_url.is_empty());
+        assert!(!ReactSettings::default().is_configured());
+    }
+
+    /// `bsh config` writes beside the journal it configures, creates the data
+    /// directory on a machine that has none, and never replaces a file the
+    /// reader already has unless asked to.
+    #[test]
+    fn the_template_lands_in_the_data_directory_and_is_not_replaced_by_accident() {
+        let data_dir = scratch("write").join("never").join("created");
+        let config = RuntimeConfig::with_data_dir(&data_dir);
+        let path = config
+            .write_template(false)
+            .expect("a fresh data directory takes the template");
+        assert_eq!(path, config.config_path());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("the template was written"),
+            TEMPLATE
+        );
+
+        // A second run refuses: the file there is the reader's now.
+        let refused = config
+            .write_template(false)
+            .expect_err("an existing host.toml is not replaced");
+        assert!(refused.contains("already exists"), "{refused}");
+        std::fs::write(&path, "[agent]\nmodel = \"mine\"\n").expect("the reader edited the file");
+        assert!(config.write_template(false).is_err());
+
+        // `--force` is how a reader asks for the template back.
+        config.write_template(true).expect("--force replaces it");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("the template was written"),
+            TEMPLATE
+        );
+    }
+
+    /// A written template loads without error and leaves the provider
+    /// unconfigured, so the failure a reader sees is still the one that names
+    /// the fields to fill in - not a parse error.
+    #[test]
+    fn a_written_template_loads_as_the_defaults() {
+        let config = RuntimeConfig::with_data_dir(scratch("load"));
+        config
+            .write_template(false)
+            .expect("the template is written");
+        let loaded = config.load().expect("the template loads");
+        let defaults = RuntimeConfig::default();
+        assert_eq!(loaded.replay_window, defaults.replay_window);
+        assert_eq!(loaded.max_connections, defaults.max_connections);
+        assert_eq!(loaded.subscription_buffer, defaults.subscription_buffer);
+        assert!(!loaded.provider.is_configured());
     }
 }

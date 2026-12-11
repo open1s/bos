@@ -125,6 +125,12 @@ fn main() {
     if args.first().is_some_and(|arg| arg == "tui") {
         std::process::exit(bsh::runtime_tui_main(&args[1..]));
     }
+    // Writing `host.toml` is a file operation with no display, and it is the
+    // documented answer to "no model configured" on a fresh machine, so the
+    // command that does it is answered before a window can exist.
+    if args.first().is_some_and(|arg| arg == "config") {
+        std::process::exit(bsh::runtime_config_main(&args[1..]));
+    }
     // `bsh acp` is the editor's interface: an ACP client (Zed, Neovim, ...)
     // starts it as a child process and speaks JSON-RPC over stdin/stdout.
     if args.first().is_some_and(|arg| arg == "acp") {
@@ -134,13 +140,14 @@ fn main() {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
             "bsh - BOS Harness\n\nUSAGE: bsh [--settings[=SECTION]] [--panel=PANE] [--browser=URL] [--federation-profile=NAME]\n       bsh ext <command> [options]\n       bsh federation [--profile NAME] <command> [options]\n       bsh host [options]\n       bsh tui [options]
-       bsh acp [options]\n\n  --settings  open the settings dialog on launch\n  SECTION     a rail cell - account | vault | general | models | web-search |\n              extensions | agent-presets - or a hosted view: tools |\n              plugin-inventory | shell | agent-loop | mcp | archived-sessions |\n              workspaces | context | plugins | automation | policy | extensions\n              (default: account)\n  --panel     open a right-hand pane on launch: files | terminal | diff |
+       bsh acp [options]
+       bsh config [options]\n\n  --settings  open the settings dialog on launch\n  SECTION     a rail cell - account | vault | general | models | web-search |\n              extensions | agent-presets - or a hosted view: tools |\n              plugin-inventory | shell | agent-loop | mcp | archived-sessions |\n              workspaces | context | plugins | automation | policy | extensions\n              (default: account)\n  --panel     open a right-hand pane on launch: files | terminal | diff |
               browser | extensions | federation | tasks | memory
   --browser   open the Browser pane on URL (http or https)
   --federation-profile NAME
               run this instance's federation node under NAME, so several BSH
               instances on one machine are several nodes\n  ext         run the extension developer CLI; bsh ext help for the commands
-  federation  manage this node's identity and peer grants; bsh federation help\n  host        run the Runtime Host - sessions, executions, approvals and\n              durable state served over local IPC; bsh host --help\n  tui         run the terminal interface; it attaches to a running Host or\n              starts one itself; bsh tui --help"
+  federation  manage this node's identity and peer grants; bsh federation help\n  host        run the Runtime Host - sessions, executions, approvals and\n              durable state served over local IPC; bsh host --help\n  tui         run the terminal interface; it attaches to a running Host or\n              starts one itself; bsh tui --help\n  acp         run the Agent Client Protocol agent an editor drives; bsh acp --help\n  config      write template settings.toml and host.toml where the window and\n              bsh read them - the fix for \"no model configured\" on a fresh\n              machine; bsh config --help"
         );
         return;
     }
@@ -153,7 +160,7 @@ fn main() {
             eprintln!("  did you mean: bsh federation --profile NAME <status|serve|pair|profiles>");
         } else {
             eprintln!(
-                "  commands: bsh ext <command> | bsh federation <command> | bsh host | bsh tui"
+                "  commands: bsh ext <command> | bsh federation <command> | bsh host | bsh tui | bsh config"
             );
         }
         eprintln!("  run bsh --help for the launch flags");

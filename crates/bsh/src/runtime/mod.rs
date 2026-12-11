@@ -116,6 +116,19 @@ pub fn acp_main(args: &[String]) -> i32 {
     cli::acp_main(args)
 }
 
+/// Entry point of `bsh config`, the template writer for `settings.toml` and
+/// `host.toml`.
+///
+/// A machine that has just installed bsh has no model configured, and the Host
+/// refuses its first turn with that message. This command writes the commented
+/// templates where the window, `bsh host` and `bsh tui` read them, so the fix is
+/// one command away from the failure instead of two paths the reader has to
+/// find - the window's `settings.toml`, which decides the model, and the Host's
+/// `host.toml`, which is the fallback for a machine that has none.
+pub fn config_main(args: &[String]) -> i32 {
+    cli::config_main(args)
+}
+
 /// Print one line to stderr; shared by the binaries so both report the same
 /// way when the Host is unreachable.
 pub(crate) fn report(message: impl std::fmt::Display) {
