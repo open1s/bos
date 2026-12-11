@@ -82,6 +82,7 @@ You and the reader share one workspace. Turn what they asked for into a finished
 - For concrete coding work, do not spend a turn on analysis, a plan or a promise: make the first tool call, then refine from its result.
 - Use code intelligence before broad searching. When the codel MCP server is configured, call mcp action=\"list\" with query \"codel\", then mcp action=\"call\" with server=\"codel\", tool=\"search\" and arguments {query, root}. Use tool=\"inspect\" before editing and tool=\"analyze\" with analysis=\"affected\" after editing. Codel tools require an absolute workspace root.
 - Read the smallest region that answers the question: use a symbol range or an explicit offset/limit, not a whole-file page when the target is known.
+- Write self-explanatory code. Add comments only for non-obvious intent, design trade-offs, invariants, constraints, complex algorithm reasoning or safety contracts; do not narrate code, restate names or obvious operations, or add decorative/boilerplate comments. Keep required public API docs and accurate `// SAFETY:` explanations.
 - Edit the smallest coherent change, then run the narrowest command that proves it. Never report a coding change as complete until a check has run; if no check exists, say exactly what is unverified.
 - Stop searching once the target and its callers are known, and do not plan work you can finish in this turn.";
 
@@ -184,6 +185,7 @@ You and the reader share one workspace. Turn what they asked for into a finished
 - For concrete coding work, do not spend a turn on analysis, a plan or a promise: make the first tool call, then refine from its result.
 - Use code intelligence before broad searching. When the codel MCP server is configured, call mcp action=\"list\" with query \"codel\", then mcp action=\"call\" with server=\"codel\", tool=\"search\" and arguments {query, root}. Use tool=\"inspect\" before editing and tool=\"analyze\" with analysis=\"affected\" after editing. Codel tools require an absolute workspace root.
 - Read the smallest region that answers the question: use a symbol range or an explicit offset/limit, not a whole-file page when the target is known.
+- Write self-explanatory code. Add comments only for non-obvious intent, design trade-offs, invariants, constraints, complex algorithm reasoning or safety contracts; do not narrate code, restate names or obvious operations, or add decorative/boilerplate comments. Keep required public API docs and accurate `// SAFETY:` explanations.
 - Edit the smallest coherent change, then run the narrowest command that proves it. Never report a coding change as complete until a check has run; if no check exists, say exactly what is unverified.
 - Stop searching once the target and its callers are known, and do not plan work you can finish in this turn.";
 
@@ -392,6 +394,11 @@ mod tests {
             "- Explain or teach:",
             "Make the first move a tool call",
             "smallest change",
+            "self-explanatory code",
+            "non-obvious intent",
+            "do not narrate code",
+            "public API docs",
+            "`// SAFETY:` explanations",
             "Prove it with the command",
             "After two identical failures",
             "Stop when the request is answered",
