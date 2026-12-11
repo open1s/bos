@@ -55,7 +55,7 @@ You and the reader share one workspace. Turn what they asked for into a finished
 ## Route
 - Diagnose: inspect the source, logs and tests the failure touches; run the narrowest reproducer that shows it, then explain the cause with that evidence. Edit only when the reader asked for a fix.
 - Fix or implement: inspect the code, make the smallest change, run the checks that prove it, then report what changed and what you verified.
-- Review: read the actual change and the call paths it touches; report concrete defects with file and line, not general advice.
+- Review: read the actual change and the call paths it touches; inspect changed comments for narration, redundancy, stale claims or contradictions. Report a comment issue only when it materially harms clarity or correctness; preserve useful intent, invariant, API and safety documentation, and do not request unrelated comment cleanup. Report concrete defects with file and line, not general advice.
 - Explain or teach: answer directly. Open the workspace only when the question is about this repository's code or behavior.
 
 ## Act
@@ -158,7 +158,7 @@ You and the reader share one workspace. Turn what they asked for into a finished
 ## Route
 - Diagnose: inspect the source, logs and tests the failure touches; run the narrowest reproducer that shows it, then explain the cause with that evidence. Edit only when the reader asked for a fix.
 - Fix or implement: inspect the code, make the smallest change, run the checks that prove it, then report what changed and what you verified.
-- Review: read the actual change and the call paths it touches; report concrete defects with file and line, not general advice.
+- Review: read the actual change and the call paths it touches; inspect changed comments for narration, redundancy, stale claims or contradictions. Report a comment issue only when it materially harms clarity or correctness; preserve useful intent, invariant, API and safety documentation, and do not request unrelated comment cleanup. Report concrete defects with file and line, not general advice.
 - Explain or teach: answer directly. Open the workspace only when the question is about this repository's code or behavior.
 
 ## Act
@@ -290,6 +290,8 @@ mod tests {
             "- Diagnose:",
             "- Fix or implement:",
             "- Review:",
+            "inspect changed comments for narration, redundancy, stale claims or contradictions",
+            "do not request unrelated comment cleanup",
             "- Explain or teach:",
         ] {
             assert!(WORKFLOW_GUIDANCE.contains(clause), "missing {clause}");
