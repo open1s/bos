@@ -60,28 +60,15 @@ use tempfile::tempdir;
 const MIN_RUNS: usize = 5;
 
 /// A stage this much slower than the baseline is reported as a regression.
-///
-/// Five samples of the same stage on the same host spread by about ten percent
-/// (`refresh_nochange` has been seen at -13% and `save_full` at +9% between two
-/// back-to-back runs), so a tighter threshold would mark noise as a change and
-/// teach the reader to ignore the marker.
 const REGRESSION_THRESHOLD_PCT: f64 = 25.0;
 
 /// Documents one incremental add stores: a file node, a symbol node, one edge.
 const ADDED_DOCUMENTS_PER_RUN: usize = 3;
 
 /// Edits made before a compaction fixture is handed to the merge.
-///
-/// Every edit appends one small segment next to the copy it supersedes, so the
-/// shard holds the shape a re-indexed workspace leaves behind: one big
-/// generation and a handful of deltas the store's own merges have not folded in
-/// yet.
 const COMPACTION_APPENDS: usize = 8;
 
 /// One measured shape of the corpus the pipeline runs over.
-///
-/// File count alone is not a descriptor: two corpora of the same size can differ
-/// by an order of magnitude in nodes and edges, which is what a save walks.
 struct Workload {
     /// Name printed in every stage line and written into the baseline.
     name: &'static str,
@@ -110,9 +97,6 @@ const WORKLOADS: [Workload; 3] = [
         imports_per_file: 2,
         calls_per_symbol: 0,
     },
-    // Node- and edge-dense at a smaller file count: four times the declarations
-    // per file and call edges on top, so per-file cost and per-node cost are
-    // visibly different numbers.
     Workload {
         name: "dense",
         files: 1_000,
@@ -347,10 +331,6 @@ fn run_workload(workload: &Workload, runs: usize) -> WorkloadResult {
         let reconstruct_ms = millis(started);
         std::hint::black_box(&rebuilt);
 
-        // The digest check folds every live id with the fingerprint its
-        // document carries. It has no public seam of its own, so the bench
-        // repeats the arithmetic over the rows it just decoded - see
-        // `document_digest`.
         let started = Instant::now();
         let digest = rows
             .iter()
@@ -379,10 +359,6 @@ fn run_workload(workload: &Workload, runs: usize) -> WorkloadResult {
     let decode_p50 = p50(decode_samples);
     let reconcile_p50 = p50(reconcile_samples);
     let reconstruct_p50 = p50(reconstruct_samples);
-    // `load_total` is the end-to-end number and is NOT the sum of the stages
-    // below: each stage is timed on its own pass over the same generation, and a
-    // stage that re-reads the shard pays for that read. The stage numbers say
-    // what each part of a load costs; `load_total` says what a load costs.
     let validate_p50 = p50(validate_samples);
     stages.push(("load_total", total_p50));
     stages.push(("load_open", open_p50));
@@ -406,9 +382,6 @@ fn run_workload(workload: &Workload, runs: usize) -> WorkloadResult {
 
     // ---- one-file add / change / delete ----------------------------------
     mark("change_add_delete");
-    // One store per stage: each stage rolls its own graph forward, and a shared
-    // store would make every stage's first run rewrite the previous stage's
-    // edits as well as its own.
     let change_store = GraphStore::new(directory.path().join("change"), workspace);
     change_store.save(&graph).expect("seed change store");
     let add_store = GraphStore::new(directory.path().join("add"), workspace);
@@ -416,9 +389,6 @@ fn run_workload(workload: &Workload, runs: usize) -> WorkloadResult {
     let delete_store = GraphStore::new(directory.path().join("delete"), workspace);
     delete_store.save(&graph).expect("seed delete store");
 
-    // Each run changes a different file, so every run writes exactly one
-    // document: the graph is rolled forward instead of rebuilt from the base,
-    // which would revert the previous run's edit and write two.
     let mut rolling = prepared.clone();
     let change = measure(runs, |run| {
         let target = file_path(run % workload.files);
@@ -514,10 +484,6 @@ fn run_workload(workload: &Workload, runs: usize) -> WorkloadResult {
 
     // ---- the incremental path is checked, not only timed -------------------
     mark("verify");
-    // A stage that quietly fell back to a full save would still store the right
-    // graph, so the counts are what separate "wrote the delta" from "rewrote
-    // everything": one document per node and edge, plus the single manifest
-    // document, and no second live copy after a refresh or an edit.
     let seed_documents = live_documents(&load_store);
     assert_eq!(
         seed_documents,
@@ -559,14 +525,6 @@ fn run_workload(workload: &Workload, runs: usize) -> WorkloadResult {
 
     // ---- compaction -------------------------------------------------------
     mark("compact");
-    // The store folds the generation at the end of every save: an edit appends
-    // a small segment next to the copy it supersedes, and those copies stay
-    // live - every load decodes them - until a merge takes them in. The fixture
-    // reproduces exactly that shape, one full generation plus the deltas
-    // `COMPACTION_APPENDS` edits leave behind. Setup is unmeasured per run; the
-    // stage is the merge itself, `Shard::merge` over every live segment - the
-    // call the store's `compact_duplicate_copies` makes once the disk holds
-    // twice its largest segment.
     let compact_store = GraphStore::new(directory.path().join("compact"), workspace);
     let compaction_edits: Vec<CodeGraph> = (1..=COMPACTION_APPENDS)
         .map(|edits| {
@@ -576,10 +534,6 @@ fn run_workload(workload: &Workload, runs: usize) -> WorkloadResult {
         .collect();
     let mut compact_segments = 0u64;
     let mut compact_documents = 0u64;
-    // The stage merges the shard by hand, so the store keeps its own merge
-    // pass in the save: a pass handed to a background thread would fold the
-    // very segments this stage opened, and the merge would fail on a file the
-    // other thread already took in.
     codel::graph_store::set_background_merges(false);
     let compact = measure(runs, |run| {
         compact_store.remove().expect("clear compact store");
@@ -597,9 +551,6 @@ fn run_workload(workload: &Workload, runs: usize) -> WorkloadResult {
         let segment_count = ids.len() as u64;
         let live = snapshot.live_docs() as u64;
         drop(snapshot);
-        // The same call the store's `compact_duplicate_copies` makes once the
-        // bytes on disk pass twice the largest segment: every live segment into
-        // one, decoding every document the generation holds.
         let started = Instant::now();
         shard.merge(&ids).expect("compact merge");
         let elapsed = millis(started);
@@ -622,9 +573,6 @@ fn run_workload(workload: &Workload, runs: usize) -> WorkloadResult {
         &compact_store,
         &edited_snapshot(&prepared, COMPACTION_APPENDS),
     );
-    // Back to what the app runs: the stages of the next workload must time a
-    // save the way production hands it back, not one that folds its segments
-    // before it returns.
     codel::graph_store::set_background_merges(true);
 
     let counts = vec![
@@ -645,10 +593,6 @@ fn run_workload(workload: &Workload, runs: usize) -> WorkloadResult {
 }
 
 /// Name the stage the timing lines that follow belong to.
-///
-/// `CODEL_TIMING=1` makes the store print a line per phase; the stages below
-/// share one store each, and the seeds between them save too, so without a
-/// marker a reader cannot tell which save a phase line came from.
 fn mark(stage: &str) {
     if std::env::var_os("CODEL_TIMING").is_some() {
         eprintln!("codel-timing: stage {stage}");
@@ -656,9 +600,6 @@ fn mark(stage: &str) {
 }
 
 /// Time `body` `runs` times after one unmeasured warm-up run.
-///
-/// `run == 0` is the warm-up: the body still does the work (so the file cache
-/// and allocator are warm) and decides for itself not to record a sample.
 fn measure<F: FnMut(usize) -> f64>(runs: usize, mut body: F) -> Vec<f64> {
     let mut samples = Vec::with_capacity(runs);
     for run in 0..=runs {
@@ -885,9 +826,6 @@ fn write_source_tree(root: &Path, workload: &Workload) {
 }
 
 /// `base` with the symbols of its first `edits` files renamed.
-///
-/// Saving one edit after another appends one small segment per edit, which is
-/// the layout a merge has work to do on.
 fn edited_snapshot(base: &GraphSnapshot, edits: usize) -> GraphSnapshot {
     let mut edited = base.clone();
     for edit in 0..edits {
@@ -902,9 +840,6 @@ fn edited_snapshot(base: &GraphSnapshot, edits: usize) -> GraphSnapshot {
 }
 
 /// Name of the stored field carrying a document's content fingerprint.
-///
-/// Mirrors `graph_store::FINGERPRINT_FIELD`, which is private: the bench reads
-/// the same wire format the store writes.
 const STORED_FINGERPRINT_FIELD: &str = "f";
 
 /// 64-bit FNV-1a offset basis, as the store's digest folds with it.
@@ -914,11 +849,6 @@ const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// One document's contribution to a generation digest.
-///
-/// Copies `graph_store::document_digest_of`, which is private and has no public
-/// seam to time: the id is folded with FNV-1a, mixed with the fingerprint, and
-/// the contributions are summed. Same inputs and same arithmetic, so the stage
-/// it times is the check a load pays for - every live id through a hash.
 fn document_digest(id: &str, fingerprint: u64) -> u64 {
     let mut hash = FNV_OFFSET;
     for byte in id.as_bytes() {
@@ -1009,10 +939,6 @@ fn round3(value: f64) -> f64 {
 }
 
 /// The calendar date in UTC, `YYYY-MM-DD`.
-///
-/// `chrono` is not a dependency of this bench on purpose, and a baseline date
-/// must not depend on the host's zone, so this is the days-to-civil conversion
-/// over the UTC epoch seconds.
 fn utc_date_now() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)

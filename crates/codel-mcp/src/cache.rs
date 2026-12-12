@@ -1,17 +1,4 @@
 //! Query answers memoized by the generation they were computed against.
-//!
-//! A search is answered by walking the graph's posting lists, scoring the
-//! matches and reading a snippet out of every hit's file, and an agent asks the
-//! same handful of searches over and over - once to find a symbol, again after
-//! reading a file. The answer is therefore remembered under the workspace
-//! identity, the manifest digest of the graph it came from, the query text and
-//! the two limits that shaped it. A single edited byte moves the digest, so a
-//! cached answer can only ever describe the tree it was computed from; nothing
-//! has to invalidate it.
-//!
-//! The cache is interior-mutable and bounded: a host holds one beside its graph
-//! cache and asks it with `&Answers` from a borrow that is still holding the
-//! graph.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -78,10 +65,6 @@ struct Inner {
 }
 
 /// Query answers, memoized by generation and question.
-///
-/// Cloning shares the cache: a host keeps one handle and hands a clone to a
-/// call that already borrows its graph, so the borrow checker never forces a
-/// second cache.
 #[derive(Clone)]
 pub struct Answers {
     inner: Arc<Mutex<Inner>>,

@@ -126,6 +126,7 @@ AgentBuilder(bus, options=None)
 | `with_web_search(enabled=True)` | Offer the provider's hosted web-search tool | `AgentBuilder` |
 | `with_context_budget(tokens)` | Set the send-side history ceiling for mid-turn compaction | `AgentBuilder` |
 | `with_skill_catalogue(enabled=True)` | Advertise skills as a catalogue instead of searching | `AgentBuilder` |
+| `with_workspace_root(root)` | Read this workspace's `MODEL.md` tune; unset, no `MODEL.md` is read | `AgentBuilder` |
 | `with_fallback(base_url, model, api_key="")` | Append an alternate endpoint tried after a provider failure | `AgentBuilder` |
 | `with_plan_tool(enabled=True)` | Register the `update_plan` tool at start | `AgentBuilder` |
 | `defer_tool(name)` | Keep a tool out of the advertised array; it stays callable | `AgentBuilder` |
@@ -404,6 +405,7 @@ config.max_retries = 3
 | `web_search` | `False` | Offer the provider's hosted web-search tool (Responses only) |
 | `context_budget` | `None` | Send-side history ceiling for mid-turn compaction |
 | `skill_catalogue` | `None` | Advertise skills as a catalogue instead of searching |
+| `workspace_root` | `None` | Workspace whose `MODEL.md` tune applies; unset, no `MODEL.md` is read |
 | `fallbacks` | `[]` | Alternates added with `add_fallback(base_url, model, api_key="")` |
 
 `AgentConfig.fallback_list()` returns the configured alternates as plain

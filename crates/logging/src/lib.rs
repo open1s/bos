@@ -1,7 +1,4 @@
 //! Logging setup for BrainOS.
-//!
-//! Provides the log-file formatter, the rotating logger initializer, and a
-//! small test helper.
 #![warn(missing_docs)]
 
 use flexi_logger::{Cleanup, Criterion, DeferredNow, FileSpec, Logger, Naming};
@@ -105,13 +102,6 @@ pub fn default_log_dir() -> Option<PathBuf> {
 }
 
 /// Initialize the global logger.
-///
-/// Writes rotating files under [`default_log_dir`] with the basename `bos`
-/// and mirrors them to stdout. The level comes from `RUST_LOG`, then
-/// `BOS_LOG`, then the `logging.level` config key, defaulting to `error`;
-/// an unrecognized level falls back to `info`.
-/// Returns early if the log directory cannot be created; a failure to
-/// install the logger is printed to stderr.
 pub fn auto_init_tracing() {
     if let Some(dir) = default_log_dir() {
         auto_init_tracing_in(dir, "bos");
@@ -120,21 +110,11 @@ pub fn auto_init_tracing() {
 
 /// Initialize the global logger into a caller-chosen directory and file
 /// basename.
-///
-/// `log_dir` is created if missing; rotating files carry `basename` (e.g.
-/// `basename("gui")` writes `gui.log`, keeping rotated files beside it).
-/// Level resolution, rotation policy and stdout mirroring match
-/// [`auto_init_tracing`].
 pub fn auto_init_tracing_in(log_dir: impl AsRef<Path>, basename: &str) {
     init_in(log_dir, basename, true);
 }
 
 /// Initialize the global logger into a file, with nothing mirrored to stdout.
-///
-/// A process whose stdout is the user interface - the terminal client draws its
-/// frame there - cannot afford a console copy: one log line lands in the middle
-/// of the screen. Same directory, file name, level resolution and rotation as
-/// [`auto_init_tracing_in`]; only the stdout duplication is absent.
 pub fn init_tracing_file_only(log_dir: impl AsRef<Path>, basename: &str) {
     init_in(log_dir, basename, false);
 }
@@ -169,14 +149,6 @@ fn init_in(log_dir: impl AsRef<Path>, basename: &str, mirror_stdout: bool) {
         "info".to_string()
     };
 
-    // `ui` is the GUI's decision trail (webview lines and backend choices
-    // alike); it stays at info so the trail survives an error-level default,
-    // and matches no target in non-GUI processes.
-    //
-    // `bsh` and `ferris_runtime` are the extension platform: its warnings are
-    // the only record of a hook that failed to reach a package or a runtime the
-    // host could not stop, so leaving them out of the filter made a silent
-    // failure look like a healthy package.
     let level = format!(
         "bus={level},agent={level},react={level},nbos={level},resource={level},bsh={level},ferris_runtime={level},ui=info,zenoh=off,h2=off,rustls=off"
     );
@@ -191,9 +163,6 @@ fn init_in(log_dir: impl AsRef<Path>, basename: &str, mirror_stdout: bool) {
     };
     let logger = logger
         .log_to_file(file_spec)
-        // Append, not truncate: a plain start renames the previous run's file
-        // and begins a new one, so a reader who looks for "the log" after a
-        // restart finds only the last launch. Rotation still bounds the set.
         .append()
         .rotate(
             Criterion::Size(10_000_000), // 10 MB
@@ -258,9 +227,6 @@ mod tests {
     fn test_auto_init_tracing_in_writes_to_given_dir_and_basename() {
         use crate::auto_init_tracing_in;
 
-        // Own the path this test asserts about: a per-process temp dir,
-        // cleared first so a leftover file from an earlier run cannot make
-        // the assertion pass for the wrong reason.
         let dir = std::env::temp_dir().join(format!("bos-logging-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 

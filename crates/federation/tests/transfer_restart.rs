@@ -1,9 +1,4 @@
 //! A resource transfer interrupted by a restart resumes at the checkpoint.
-//!
-//! The caller reads one small chunk under a four-byte credit window, drops the
-//! stream, and is rebuilt from the same identity and checkpoint path. The
-//! provider must serve the second attempt from the stored offset, and the
-//! checkpoint must disappear only when the stream completes.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

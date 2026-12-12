@@ -52,40 +52,24 @@ impl<A: ReActApp> ReActEngineBuilder<A> {
     }
 
     /// Set a runaway guard on the number of ReAct steps.
-    ///
-    /// Optional on purpose: the loop's exit rule is the model itself - a turn
-    /// ends when a response carries no tool call - so a well-behaved run is
-    /// never cut off. A caller that needs a ceiling asks for one here.
     pub fn max_steps(mut self, steps: usize) -> Self {
         self.max_steps = (steps > 0).then_some(steps);
         self
     }
 
     /// Set the retry budget for a transient provider failure.
-    ///
-    /// Counts retries AFTER the first attempt, so `3` allows at most four
-    /// calls. A configured resilience layer's own `max_retries` keeps
-    /// precedence; this is the budget a host that set none gets.
     pub fn max_retries(mut self, retries: u32) -> Self {
         self.max_retries = retries;
         self
     }
 
     /// Set the send-side token ceiling used for mid-turn compaction.
-    ///
-    /// Zero disables it. The budget covers the request history; the engine
-    /// leaves a fixed reserve for the persona and tool schemas. A host that
-    /// already prices a context window passes that ceiling here.
     pub fn context_budget(mut self, tokens: usize) -> Self {
         self.context_budget = tokens;
         self
     }
 
     /// Set the most text one tool result may add to the model context.
-    ///
-    /// Zero selects the engine default. A host with a workspace-level
-    /// tool-output setting passes that limit here, so the session the model
-    /// reads obeys the same cap its UI does instead of an engine constant.
     pub fn tool_result_cap(mut self, cap: usize) -> Self {
         self.tool_result_cap = if cap == 0 { TOOL_RESULT_CAP } else { cap };
         self
@@ -98,19 +82,12 @@ impl<A: ReActApp> ReActEngineBuilder<A> {
     }
 
     /// Install a host hook that keeps the full envelope of every result.
-    ///
-    /// The model reads a projection; this is how a host keeps the whole
-    /// payload for audit and UI without re-parsing model text.
     pub fn tool_result_sink(mut self, sink: Arc<dyn ToolResultSink>) -> Self {
         self.tool_result_sink = Some(sink);
         self
     }
 
     /// Override the result cap for one tool, keyed by the name it registers.
-    ///
-    /// A tool that bounds its own payload (a line-paged file reader) must not
-    /// be cut again by the generic cap: a second cut would leave its
-    /// continuation pointing past text the model never saw.
     pub fn tool_result_cap_for(mut self, tool: impl Into<String>, cap: usize) -> Self {
         if cap > 0 {
             self.tool_result_caps.insert(tool.into(), cap);
@@ -143,9 +120,6 @@ impl<A: ReActApp> ReActEngineBuilder<A> {
     }
 
     /// Run one response's tool calls concurrently instead of one at a time.
-    ///
-    /// Off by default: a sequential batch keeps the hook and session order a
-    /// caller may depend on, and a batch of one behaves the same either way.
     pub fn parallel_tool_calls(mut self, parallel: bool) -> Self {
         self.parallel_tool_calls = parallel;
         self

@@ -1,8 +1,4 @@
 //! Supervisor: restart policies, restart budgets, and escalation.
-//!
-//! Side effects (spawns) are observed by writing markers to a temp file from
-//! the child itself — that way the test sees *every* spawn, not just the
-//! ones the supervisor happened to report.
 
 use std::io::Read as _;
 use std::sync::Arc;

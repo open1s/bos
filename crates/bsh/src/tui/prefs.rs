@@ -23,12 +23,6 @@ pub(crate) enum Theme {
 }
 
 /// One keyboard chord a client preference can bind.
-///
-/// The vocabulary is deliberately non-printing: a printable character is the
-/// composer's text, so a preference that bound `j` to "quit" would make the
-/// prompt unusable. Control and Alt letters, plus the named editing keys, are
-/// the safe set. The spelling is the storage form as well as the `/tui`
-/// argument form, so a preference file and a typed command say the same thing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Chord {
     /// Control plus one ASCII letter.
@@ -69,10 +63,6 @@ pub(crate) enum Chord {
 
 impl Chord {
     /// Parse one chord spelling, such as `ctrl+p`, `alt+g` or `shift+tab`.
-    ///
-    /// Only the safe set is accepted: a bare printable character, a modifier
-    /// with no key, and an unknown name all return `None` so a typo cannot
-    /// silently leave a stale binding in place.
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let text = text.trim().to_ascii_lowercase();
         if text.is_empty() {
@@ -259,10 +249,6 @@ impl KeyAction {
 }
 
 /// The client's configurable key bindings.
-///
-/// Every field has the historical chord as its serde default, so a preference
-/// file written before the keymap existed keeps the bindings that file was
-/// written under, and an unknown field name never shifts another action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Keymap {
     /// Leave the client.
@@ -336,11 +322,6 @@ impl Keymap {
     }
 
     /// Which action one key event performs, if any.
-    ///
-    /// The order is fixed so a conflicting preference resolves the same way on
-    /// every frame and in every test: quit first, then the session gestures,
-    /// then submission. `/tui keymap` reports the same order so a reader can
-    /// see which binding would win.
     pub(crate) fn action(&self, key: &Key) -> Option<KeyAction> {
         const ORDER: [KeyAction; 8] = [
             KeyAction::Quit,
@@ -417,11 +398,6 @@ fn default_cancel() -> Chord {
 }
 
 /// The most per-session drafts this client keeps.
-///
-/// A draft is the reader's unfinished line, so dropping one is a loss; the cap
-/// only exists so a client that visited thousands of sessions does not grow a
-/// preference file forever. The oldest session id is dropped first, which is
-/// the same order the rail lists them.
 const MAX_DRAFTS: usize = 128;
 
 /// Preferences that belong to this terminal client, not to a Host session.
@@ -433,10 +409,6 @@ pub(crate) struct Preferences {
     /// Configurable key bindings.
     pub(crate) keymap: Keymap,
     /// Composer drafts, keyed by the session they were typed for.
-    ///
-    /// The map is the persistence of the composer: a draft survives a session
-    /// switch and a relaunch, and a send clears that session's entry. An empty
-    /// draft is never stored, so "no entry" and "empty" are one state.
     pub(crate) drafts: BTreeMap<String, String>,
 }
 
@@ -472,10 +444,6 @@ impl Preferences {
     }
 
     /// Store one session's draft, removing the entry when the text is empty.
-    ///
-    /// Whitespace alone is not a draft: an empty composer and a line of spaces
-    /// look the same to the reader, and keeping the spaces would restore a
-    /// prompt that sends nothing.
     pub(crate) fn set_draft(&mut self, session: &str, text: &str) {
         if text.trim().is_empty() {
             self.drafts.remove(session);

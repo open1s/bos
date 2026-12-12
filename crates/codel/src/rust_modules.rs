@@ -1,8 +1,4 @@
 //! Conservative Rust module-file candidate mapping.
-//!
-//! This module uses only parsed module facts and the caller's workspace file
-//! inventory. It never reads files, invokes Cargo/rustc, or assumes a crate
-//! configuration. Results are path candidates, not semantic module edges.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -70,17 +66,6 @@ pub enum RustModuleResolutionError {
 }
 
 /// Build conservative file-path candidates for external Rust module declarations.
-///
-/// `crate_roots` must contain zero or one path supplied by the host from trusted workspace context. Call once per root; a multi-root graph builder performs this scoping automatically.
-/// The engine does not infer Cargo targets or execute Cargo metadata commands.
-/// For a crate root, child module lookup starts in the root file's parent
-/// directory. For `mod.rs`, lookup starts in its parent directory. For other
-/// source files, lookup starts in a sibling directory named after the file stem.
-///
-/// Inline module names in `scope_path` are appended to that base directory.
-/// Both `name.rs` and `name/mod.rs` are checked. Attributed declarations are
-/// reported as uncertain and are not resolved because `cfg`, `cfg_attr`,
-/// `path`, and other attributes require configuration-aware interpretation.
 pub fn resolve_rust_module_candidates(
     parse_results: &[ParseResult],
     inventory_paths: &[PathBuf],
@@ -151,9 +136,6 @@ pub fn resolve_rust_module_candidates(
             mod_candidate.push(&fact.name);
             mod_candidate.push("mod.rs");
             let expected_paths = vec![file_candidate, mod_candidate];
-            // An attributed declaration is not eligible for conventional lookup:
-            // cfg/path semantics are unknown, so an existing file is not evidence
-            // that this declaration refers to it.
             let mut existing_candidates: Vec<PathBuf> = if fact.has_resolution_attributes {
                 Vec::new()
             } else {

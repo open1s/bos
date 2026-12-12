@@ -1,9 +1,4 @@
 //! Resolving slots against a catalogue of providers.
-//!
-//! Resolution is exact: a slot names a surface contract and a version range,
-//! and the catalogue either has exactly one matching provider or the plan
-//! says why not. There is no directory-order or hash-order tie-break, and no
-//! implicit fallback to a nearby contract.
 
 use semver::VersionReq;
 use serde::{Deserialize, Serialize};
@@ -186,11 +181,6 @@ pub struct CompositionPlan {
 }
 
 /// Resolve every slot in a document.
-///
-/// The walk covers the document's own slots; a mounted child surface has its
-/// own document and is planned when its frame arrives. Cycles are detected
-/// against the chain of surfaces entered so far, and the depth and fan-out
-/// ceilings are enforced as the walk descends.
 pub fn plan_composition(
     root: &SurfaceNode,
     catalog: &SurfaceCatalog,

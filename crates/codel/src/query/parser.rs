@@ -1,17 +1,4 @@
 //! ES-compatible query DSL parser.
-//!
-//! Converts raw `serde_json::Value` (from the HTTP request body) into a
-//! [`QueryNode`] tree.  The parser is intentionally lenient in the same places
-//! ES is lenient (e.g. a missing `query` field defaults to `match_all`) and
-//! strict — with **readable** error messages — where ES gives cryptic Java
-//! stack traces.
-//!
-//! ## Entry points
-//!
-//! | Function | Description |
-//! |---|---|
-//! | [`parse_request`] | Parse a full `{ "query": …, "from": …, … }` body. |
-//! | [`parse_query`] | Parse just the `query` object. |
 
 use base64::Engine as _;
 use serde_json::Value;
@@ -27,16 +14,6 @@ use crate::query::dates;
 use crate::query::error::{ParseError, QueryError, Result};
 use crate::query::sort::{SortField, SortMissing, SortMode, SortOrder};
 
-// ── Recursion depth limit ──────────────────────────────────────────────────────
-//
-// Bool, dis_max, boosting and constant_score recurse into parse_query for every
-// nested clause. Without a cap, a `{"bool":{"filter":[{"bool":{"filter":[…]}}]}}`
-// payload of arbitrary depth blows the stack — a trivial unauthenticated DOS.
-//
-// ES uses a default of 20. We allow 64 (Rust frames are small relative to JVM
-// frames). The counter is thread-local because parse_query is sync and runs on
-// whichever tokio worker handles the request; parallel requests on different
-// workers each get their own counter.
 const MAX_QUERY_DEPTH: usize = 64;
 
 /// Parse-time ceiling on `from + size`: the largest value ES's
@@ -48,19 +25,6 @@ const MAX_QUERY_DEPTH: usize = 64;
 /// per-index setting. Deep pagination should use `search_after`/PIT.
 pub const MAX_RESULT_WINDOW: usize = i32::MAX as usize;
 
-// ── Boolean clause limit ──────────────────────────────────────────────────────
-//
-// Issue #122, second half. `MAX_QUERY_DEPTH` bounds how deeply a query nests;
-// nothing bounded how WIDE it is, so a single `bool` could carry an unbounded
-// number of clauses. That is not merely a big query: there is no compiled-script
-// cache in this engine, so every `script` clause is re-tokenised and re-parsed
-// for every document it is evaluated against, and the cost of a `bool` with N
-// script clauses over D documents is N x D full script parses. The clause count
-// is the only place that product can be bounded before any work starts.
-//
-// 1,024 is Elasticsearch's documented `indices.query.bool.max_clause_count`
-// default, and ES answers `too_many_clauses` above it — so a query this
-// rejects is a query that was already rejected by the system being emulated.
 const MAX_CLAUSE_COUNT: usize = 1_024;
 
 thread_local! {
@@ -141,24 +105,7 @@ fn unknown_type<T>(name: impl Into<String>) -> Result<T> {
     Err(QueryError::Parse(ParseError::UnknownQueryType(name.into())))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Capability manifest — the single source of truth for "what queries exist"
-// ─────────────────────────────────────────────────────────────────────────────
-//
-// Issue #211: hand-maintained lists of supported query types drifted from the
-// dispatch table in `parse_query`, in both directions — docs advertised
-// `has_child`/`has_parent`, which are rejected with a 400, and omitted a dozen
-// types that do run. Every such list now derives from these two constants, and
-// `dispatch_table_matches_capability_manifest` (below) fails the build if a
-// `parse_query` arm is added or removed without updating them. Docs are checked
-// against the same constants by `xerj-engine/tests/docs_capability_lists.rs`.
-
 /// Every query-type name [`parse_query`] dispatches to a real implementation.
-///
-/// **Acceptance, not fidelity.** A name here means the parser builds a
-/// [`QueryNode`] the planner and executor will run; it is not a claim that the
-/// semantics match Elasticsearch in every corner. Per-type gaps are tracked in
-/// `ROADMAP.md`.
 pub const SUPPORTED_QUERY_TYPES: &[&str] = &[
     "bool",
     "boosting",
@@ -214,24 +161,12 @@ pub const SUPPORTED_QUERY_TYPES: &[&str] = &[
 
 /// Query-type names [`parse_query`] recognises and **deliberately rejects**
 /// with a 400.
-///
-/// These are listed separately rather than dropped so the rejection is a
-/// documented contract: an ES client sending `has_child` gets a specific
-/// "not supported, denormalize the relationship" message instead of the
-/// generic unknown-query-type error — and never gets silently wrong hits.
 pub const REJECTED_QUERY_TYPES: &[&str] = &["has_child", "has_parent"];
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Public entry points
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// ES's refusal for a search body whose `track_total_hits` is an integer below
 /// `-1`, or `None` when the value is fine.
-///
-/// Mirrors `SearchSourceBuilder#trackTotalHitsUpTo` (ES 8.13.4): `-1` turns
-/// tracking off, any other negative integer is an `illegal_argument_exception`
-/// with this reason. `_msearch` calls it on every item before running any, so
-/// one bad item refuses the whole request as it does in ES.
 pub fn track_total_hits_refusal(body: &Value) -> Option<String> {
     let n = body.get("track_total_hits")?.as_i64()?;
     (n < -1)
@@ -280,9 +215,6 @@ pub fn parse_request(body: &Value) -> Result<SearchRequest> {
         None => 10,
     };
 
-    // The per-index / per-node window is checked by the engine (it needs the
-    // index settings, which the parser does not have), ahead of every
-    // allocation sized by `from + size`; see `MAX_RESULT_WINDOW`.
     if from.saturating_add(size) > MAX_RESULT_WINDOW {
         return invalid(format!(
             "from + size must be <= {MAX_RESULT_WINDOW} (got {})",
@@ -328,9 +260,6 @@ pub fn parse_request(body: &Value) -> Result<SearchRequest> {
         Some(Value::Bool(true)) | None => TrackTotalHits::True,
         Some(Value::Bool(false)) => TrackTotalHits::False,
         Some(Value::Number(n)) => {
-            // `-1` is ES's TRACK_TOTAL_HITS_DISABLED, the value `false` sets
-            // (`SearchContext`, `SearchSourceBuilder#trackTotalHits`), so it
-            // turns tracking off. Anything below it was refused above.
             if n.as_i64() == Some(-1) {
                 TrackTotalHits::False
             } else {
@@ -394,17 +323,10 @@ pub fn parse_request(body: &Value) -> Result<SearchRequest> {
 }
 
 /// Parse just the query portion of a search body.
-///
-/// The `json` value should be the object **value** of the `"query"` key,
-/// e.g. `{ "match": { "title": "hello" } }`.
 pub fn parse_query(json: &Value) -> Result<QueryNode> {
     // Bail out early on excessive nesting. The guard decrements on drop so
     // an error return here does not leak the increment to a sibling call.
     let _depth = DepthGuard::enter()?;
-    // Outermost call for this request: start a fresh clause budget. The
-    // counter cannot unwind with an RAII guard the way depth does — the limit
-    // is on the query's total width, which is a sum over siblings, not a
-    // property of the current path.
     if QUERY_DEPTH.with(Cell::get) == 1 {
         CLAUSE_COUNT.with(|c| c.set(0));
     }
@@ -433,11 +355,6 @@ pub fn parse_query(json: &Value) -> Result<QueryNode> {
         "match" => parse_match(params),
         "match_phrase" => parse_match_phrase(params),
         "multi_match" => parse_multi_match(params),
-        // ES 7.13+ `combined_fields` — treats multiple text fields as a
-        // single virtual field and runs a match query over their
-        // concatenation. We map it to multi_match with `type: cross_fields`
-        // (the closest existing behavior) so the query parses and executes;
-        // scoring doesn't exactly match ES's term-statistics pooling.
         "combined_fields" => parse_combined_fields(params),
         "term" => parse_term(params),
         "terms" => parse_terms(params),
@@ -493,20 +410,12 @@ pub fn parse_query(json: &Value) -> Result<QueryNode> {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Leaf parsers
-// ─────────────────────────────────────────────────────────────────────────────
 
 fn parse_match_all(params: &Value) -> Result<QueryNode> {
     if !params.is_object() && !params.is_null() {
         return invalid("`match_all` value must be an object");
     }
-    // ES scores `match_all { boost }` as exactly `boost` per hit — the
-    // same constant-score semantics as `constant_score { match_all }`
-    // (live-verified vs ES 8.13.4: boost 3.5 → every _score 3.5, boost
-    // 0.0 → 0.0). Dropping the boost scored every doc 1.0. Only wrap
-    // when it changes anything so the plain `match_all` keeps its
-    // dedicated fast paths.
     match params.get("boost").and_then(|v| v.as_f64()) {
         Some(b) if (b as f32) != 1.0 => Ok(QueryNode::Constant {
             score: b as f32,
@@ -527,11 +436,6 @@ fn parse_match(params: &Value) -> Result<QueryNode> {
     let (field, value) = obj.iter().next().unwrap();
     let field = field.clone();
 
-    // An empty query string is valid ES syntax that simply has no analyzed
-    // terms to match — real ES treats it leniently (match_none), not as a
-    // parse error. Kibana's own SavedObjectsClient `_find` builds exactly
-    // this for a trailing-`*` search term (`"*".replace(/\*$/, '')` →
-    // `""`), so without this every `_find?search=*` 400s.
     if matches!(value, Value::String(s) if s.is_empty()) {
         return Ok(QueryNode::MatchNone);
     }
@@ -585,11 +489,6 @@ fn parse_match(params: &Value) -> Result<QueryNode> {
         .and_then(|v| v.as_str())
         .map(str::to_string);
 
-    // #3172: `fuzziness` was never read here, so a fuzzy `match` built a plain
-    // `Match` and typo queries returned nothing. Lower to per-token `Fuzzy`
-    // leaves, the shape the `bool_prefix` paths already build. `prefix_length`
-    // rides along on the leaves; `lenient` has no `Fuzzy` equivalent and is
-    // dropped, as in the `bool_prefix` fuzzy arm.
     if let Some(fz) = vobj.get("fuzziness").map(parse_fuzziness) {
         let prefix_length = parse_prefix_length(vobj);
         let operator_and = matches!(operator, BoolOperator::And);
@@ -676,9 +575,6 @@ fn parse_match_phrase(params: &Value) -> Result<QueryNode> {
         return Ok(QueryNode::MatchNone);
     }
 
-    // Shorthand forms: `match_phrase: {field: "value"}`, `match_phrase:
-    // {field: 42}`, `match_phrase: {field: true}` — ES silently stringifies
-    // non-strings, same as `match` (see `scalar_to_string`).
     if let Some(query) = scalar_to_string(value) {
         return Ok(QueryNode::MatchPhrase {
             field,
@@ -698,10 +594,6 @@ fn parse_match_phrase(params: &Value) -> Result<QueryNode> {
         return Ok(QueryNode::MatchNone);
     }
 
-    // Inside the object form, `query` can also be a number / bool — e.g.
-    // OpenSearch Dashboards filtering on a boolean field sends
-    // `match_phrase: {field: {query: true}}` verbatim (found empirically,
-    // this is what a real OSD dashboard filter on a bool field produces).
     let query = vobj
         .get("query")
         .and_then(scalar_to_string)
@@ -740,16 +632,6 @@ fn parse_match_phrase(params: &Value) -> Result<QueryNode> {
 /// when `coerce == false`; `:171` `intValue(coerce)`, whose `VALUE_STRING`
 /// arm calls `:162` `parseInt`, itself a `Double.parseDouble` narrowed with
 /// `(int)`; AGPL, read for semantics only, nothing copied).
-///
-/// Why it exists: JSON encoders that carry every number as a double emit
-/// `"slop": 2.0`, and ES answers that query with slop 2. Reading it with
-/// `as_i64()` alone leaves two bad options — a 400 on a request ES answers, or
-/// a silent fall back to the default, which is the accept-and-ignore (#204)
-/// this parser exists to remove.
-///
-/// The `as i64` cast saturates on an out-of-range float, so an absurd value
-/// lands on the bound and the caller's range check turns it into a 400 rather
-/// than a wrapped, silently honoured small number.
 fn coerce_es_int(v: &Value) -> Option<i64> {
     if let Some(n) = v.as_i64() {
         return Some(n);
@@ -768,22 +650,6 @@ fn coerce_es_int(v: &Value) -> Option<i64> {
 /// point: the same JSON value must produce the same answer whichever of those
 /// three wraps it, or a client gets a 400 from one spelling and a silently
 /// different answer from the semantically identical other.
-///
-/// Deliberately **not** covered: `span_near`, which also takes a `slop` and
-/// keeps its own `as_u64().unwrap_or(0)` read (see `parse_span_near`).  ES
-/// applies no validation there either — `SpanNearQueryBuilder` stores the int
-/// unchecked (`.../index/query/SpanNearQueryBuilder.java:62`), so a negative
-/// `span_near` slop is a query ES *answers*, and routing it through here would
-/// turn a 200 into a 400.  XERJ still coerces it to 0 instead of honouring it,
-/// which is a real (pre-existing) gap — recorded in `parse_span_near`, not
-/// papered over here.
-///
-/// ES rejects a negative slop from all three phrase builders
-/// (`MatchPhraseQueryBuilder.slop` / `MatchPhrasePrefixQueryBuilder.slop:103`
-/// / `MultiMatchQueryBuilder.slop:350` all throw "No negative slop allowed";
-/// AGPL, read for semantics only).  `u32::try_from` rather than `as u32`
-/// because a wrapping cast turns an out-of-range slop into a small honoured
-/// one — a silently wrong answer, which is worse than a 400.
 fn parse_phrase_slop(v: Option<&Value>, ctx: &str) -> Result<u32> {
     match v {
         None | Some(Value::Null) => Ok(0),
@@ -798,15 +664,6 @@ fn parse_phrase_slop(v: Option<&Value>, ctx: &str) -> Result<u32> {
 /// Parse `max_expansions`, with the same refusal-to-ignore as
 /// [`parse_phrase_slop`]: a value XERJ cannot read is a 400, never a silent
 /// fall back to the default of 50.
-///
-/// The floor differs between the two entry points, and that asymmetry is ES's
-/// rather than an oversight here: `MultiMatchQueryBuilder.maxExpansions`
-/// throws on `<= 0` (`.../index/query/MultiMatchQueryBuilder.java:389`) while
-/// `MatchPhrasePrefixQueryBuilder.maxExpansions` throws only on `< 0`
-/// (`.../index/query/MatchPhrasePrefixQueryBuilder.java:118`, "No negative
-/// maxExpansions allowed").  So `0` is a 400 on `multi_match` and an accepted
-/// (expand-nothing) value on `match_phrase_prefix`; `allow_zero` carries that
-/// distinction instead of us inventing one ES does not have.
 fn parse_max_expansions(v: Option<&Value>, ctx: &str, allow_zero: bool) -> Result<u32> {
     match v {
         None | Some(Value::Null) => Ok(DEFAULT_MAX_EXPANSIONS),
@@ -872,49 +729,13 @@ fn parse_multi_match(params: &Value) -> Result<QueryNode> {
         .and_then(|v| v.as_str())
         .unwrap_or("best_fields");
 
-    // `slop` / `max_expansions` are the phrase parameters of `multi_match`.
-    // They used to be dropped here, so `{"type":"phrase","slop":2}` was
-    // accepted and silently evaluated as slop 0 (issue #230) — parse them
-    // and reject the values ES rejects instead of quietly mis-answering.
-    // ES: negative slop and non-positive max_expansions are 400s, and
-    // `slop` is not allowed with `type: bool_prefix`.
     let slop: u32 = parse_phrase_slop(obj.get("slop"), "multi_match")?;
     let max_expansions: u32 =
         parse_max_expansions(obj.get("max_expansions"), "multi_match", false)?;
     if slop != 0 && type_str == "bool_prefix" {
-        // ES's own wording — `310_match_bool_prefix.yml` catches this exact
-        // regex. The suite's runner only checks that the call is allowed to
-        // fail, so this arm passed while XERJ silently ignored `slop`.
         return invalid("[slop] not allowed for type [bool_prefix]");
     }
-    // `slop` with `type: phrase_prefix` is ACCEPTED and HONOURED, because ES
-    // honours it: `MultiMatchQueryBuilder` rejects slop only for
-    // `bool_prefix` (…/index/query/MultiMatchQueryBuilder.java:673) and
-    // `TextFieldMapper.createPhrasePrefixQuery` calls
-    // `MultiPhrasePrefixQuery.setSlop(slop)` (…/index/mapper/
-    // TextFieldMapper.java:2019, `setSlop` at :2028, reached from the
-    // `phrasePrefixQuery` entry at :1269 — AGPL, read for semantics only).
-    // Both XERJ
-    // evaluators now carry it: `PhrasePrefixQuery.slop` on the segment side
-    // and the sloppy prefix walk in the stored-doc scan. Refusing it here
-    // would have been a wire-compat break on a query ES answers, and would
-    // have left the semantically identical single-field
-    // `{"match_phrase_prefix": {"f": {"query": …, "slop": N}}}` — which
-    // `parse_match_phrase_prefix` accepts — answering a different query.
-    //
-    // `slop` on the FIELD-CENTRIC types (best_fields / most_fields /
-    // cross_fields) is accepted and unused, which is also what ES does:
-    // those types lower to a BOOLEAN match query, and only the PHRASE and
-    // PHRASE_PREFIX types lower to a phrase query that reads slop
-    // (`MultiMatchQueryBuilder.Type`, elasticsearch/server/src/main/java/
-    // org/elasticsearch/index/query/MultiMatchQueryBuilder.java:91 — AGPL,
-    // read for semantics only). Same answer as ES, so there is nothing to
-    // fail loudly about.
 
-    // bool_prefix: rewrite to a Bool::should over per-field match_bool_prefix
-    // clauses. Tokens except the last become Match queries, the last becomes
-    // a Prefix query — matching ES `match_bool_prefix` semantics across all
-    // supplied fields.
     if type_str == "bool_prefix" {
         let analyzer_opt = obj
             .get("analyzer")
@@ -1043,26 +864,12 @@ fn parse_multi_match(params: &Value) -> Result<QueryNode> {
         });
     }
 
-    // #3172: plain (field-centric / term-centric) `multi_match` with
-    // `fuzziness`: the parameter was parsed nowhere and the query ran as a
-    // plain match, so typo queries returned nothing. Lower each field to the
-    // same per-token `Fuzzy` clause `parse_match` builds, then combine per
-    // type the way the engine combines per-field matches (see
-    // `query_node_to_fts`): best_fields goes to dis_max, most_fields and
-    // cross_fields to a bool should. `phrase` / `phrase_prefix` reject
-    // fuzziness in ES. Field patterns (`*`, `title*`) cannot expand at parse
-    // time, so they fall through to the plain node below, and fuzziness stays
-    // ignored there rather than silently zeroing the query.
     if let Some(fz) = obj.get("fuzziness").map(parse_fuzziness) {
         match type_str {
             "phrase" | "phrase_prefix" => {
                 return invalid(format!("[fuzziness] not allowed for type [{type_str}]"));
             }
             "best_fields" | "most_fields" | "cross_fields" => {
-                // Field patterns (`*`, `title*`) cannot expand at parse
-                // time, so they fall through to the plain node below, and
-                // fuzziness stays ignored there rather than silently
-                // zeroing the query.
                 if !fields.iter().any(|f| f.contains(['*', '?'])) {
                     let prefix_length = parse_prefix_length(obj);
                     let operator = parse_bool_operator(obj.get("operator")).ok();
@@ -1187,12 +994,6 @@ fn parse_term(params: &Value) -> Result<QueryNode> {
             .get("case_insensitive")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        // `term` with `case_insensitive:true` is semantically an
-        // exact-match against the lowercased value. Our Wildcard
-        // matcher already lowercases both sides before comparing and
-        // treats a pattern with no `*` / `?` as an exact match, so
-        // routing through Wildcard gives correct semantics without a
-        // new QueryNode variant.
         if case_insensitive {
             let val_str = match value {
                 Value::String(s) => s.clone(),
@@ -1202,17 +1003,6 @@ fn parse_term(params: &Value) -> Result<QueryNode> {
                 field,
                 value: val_str,
                 boost,
-                // KNOWN DIFF (live-verified vs ES 8.13.4): ES lowers
-                // `term{case_insensitive:true}` to a case-insensitive
-                // automaton query with the CONSTANT_SCORE rewrite
-                // (max_score 1.0), while this keeps BM25 (1.2821425).
-                // `constant_score: true` here is NOT safe yet: it
-                // admits the shape to the columnar KeywordWildcard
-                // leaf, whose dictionary narrowing is CASE-SENSITIVE —
-                // a mixed-case value then returns 0 hits (hit-set
-                // regression ≫ score diff). Fixing the score requires
-                // threading `case_insensitive` through
-                // QueryNode::Wildcard into the columnar/FST arms.
                 constant_score: false,
                 case_insensitive: true,
             };
@@ -1247,17 +1037,6 @@ fn parse_terms(params: &Value) -> Result<QueryNode> {
     let (field, raw) = field_entries[0];
     let field = field.clone();
 
-    // Terms lookup: {"terms": {"category": {"index": "other", "id": "1", "path": "categories"}}}
-    //
-    // These are RESOLVED before parsing: the HTTP layer's
-    // `resolve_terms_lookups` fetches the source doc and substitutes the
-    // concrete value array, so a lookup object should not reach this parser on
-    // a supported endpoint. Reaching here means an endpoint parsed the query
-    // WITHOUT resolving first. Previously that returned `MatchNone` (empty
-    // results) with only a `warn` — a silent wrong answer: `_count` returned 0
-    // for a filter `_search` counted correctly. Fail loudly so the gap is
-    // visible instead of silently miscounting; the real fix is to resolve at
-    // the endpoint, as `_count` now does.
     if raw.is_object() {
         return invalid(format!(
             "terms lookup on `{field}` reached the query parser unresolved — \
@@ -1374,14 +1153,6 @@ fn parse_range(params: &Value) -> Result<QueryNode> {
         .and_then(|v| v.as_f64())
         .map(|b| b as f32);
 
-    // ES date bound resolution — date math (`now-24h`, `2026-01-01||+1M/d`),
-    // partial-date round-up/round-down fills (`lte: "2026-02"` covers through
-    // 2026-02-01T23:59:59.999), and the `format` parameter (`uuuu`,
-    // `dd/MM/yyyy`, `epoch_millis`, …).  Bounds resolve to canonical ISO
-    // instants here so every downstream comparator (JSON-scan, doc-values
-    // prefilter, memtable) sees the same concrete value.  An invalid
-    // `format` or a value that fails an explicit format is a hard 400,
-    // matching live ES 8.13.4.
     let fmt_raw = inner.get("format").and_then(|v| v.as_str());
     let formats = match fmt_raw {
         Some(f) => Some(dates::compile_formats(f).map_err(|e| date_resolve_err(e, fmt_raw, ""))?),
@@ -1557,12 +1328,6 @@ fn parse_ids(params: &Value) -> Result<QueryNode> {
         .collect::<Result<Vec<_>>>()?;
 
     let node = QueryNode::Ids { values };
-    // `ids.boost` IS the hit score: ES scores an ids query as the constant
-    // `boost` (default 1.0) — live-verified on 8.13.4: boost 2.0 / 0.37 /
-    // 0.0 all come back verbatim as `_score`. Carried as a `Boosted`
-    // wrapper (whose scorer arm already yields the constant `boost` on
-    // match) instead of a new AST field, so match semantics are untouched.
-    // Was silently dropped (always scored 1.0).
     if let Some(boost) = obj.get("boost").and_then(|v| v.as_f64()) {
         let boost = boost as f32;
         if boost != 1.0 {
@@ -1598,12 +1363,6 @@ fn parse_query_string(params: &Value) -> Result<QueryNode> {
         .ok_or_else(|| qerr("`query_string` must be an object"))?;
 
     let query = string_field(obj, "query")?;
-    // Defense-in-depth: bound the raw query string length before tokenizing.
-    // The depth guard in `parse_qs_unary`'s `LParen` arm caps paren nesting to
-    // `MAX_QUERY_DEPTH`, but a pathological non-paren query (e.g. millions of
-    // juxtaposed terms) can still blow up the token stream. 64 KiB is far
-    // above any realistic Lucene query string (ES effectively limits this too)
-    // and well within the 100 MiB request body cap.
     const MAX_QUERY_STRING_LEN: usize = 65_536;
     if query.len() > MAX_QUERY_STRING_LEN {
         return Err(qerr(format!(
@@ -1616,14 +1375,6 @@ fn parse_query_string(params: &Value) -> Result<QueryNode> {
         .get("default_field")
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    // `fields` was accepted and ignored: the key never reached this parser, so
-    // `query_string {"query":"x","fields":["title"]}` searched every field —
-    // and, once `index: false` became a real rejection, disagreed with
-    // `{"default_field":"title"}`, which is the same request written the other
-    // way. It is now read and used, the way `simple_query_string` already used
-    // its own `fields` list: an unqualified clause is searched over exactly
-    // these fields (a `^boost` suffix is honoured), while a `field:value`
-    // clause inside the string keeps naming its own field, as in ES.
     let fields: Vec<String> = obj
         .get("fields")
         .and_then(Value::as_array)
@@ -1636,20 +1387,12 @@ fn parse_query_string(params: &Value) -> Result<QueryNode> {
         .unwrap_or_default();
     let default_operator = parse_bool_operator(obj.get("default_operator")).ok();
     let boost = obj.get("boost").and_then(|v| v.as_f64()).map(|b| b as f32);
-    // #1284: explicit `lenient`, else ES's default, which is lenient only when
-    // the clause's field set is every field. That is why `bytes:abc` with no
-    // `default_field` is a 200 on ES even though the clause names `bytes`.
     let lenient =
         parse_lenient(obj.get("lenient")).unwrap_or_else(|| match default_field.as_deref() {
             Some(df) if fields.is_empty() => df == "*",
             _ => targets_every_field(&fields),
         });
 
-    // Try to lower the query string into a Bool tree so downstream matchers
-    // can honor `field:value` + OR/AND syntax.  Fall back to the opaque
-    // QueryString node if lowering isn't possible (the FTS path still
-    // tokenizes it) — but malformed range syntax is a hard parse error,
-    // never a silent term-match fallback.
     if let Some(lowered) = try_lower_query_string(
         &query,
         QsFields {
@@ -1668,12 +1411,6 @@ fn parse_query_string(params: &Value) -> Result<QueryNode> {
         });
     }
 
-    // Lowering declined (a string this tokenizer cannot handle, e.g. an
-    // unterminated quote): the opaque node hands the whole string to the FTS
-    // path. A one-element `fields` list means exactly what `default_field`
-    // means, so it is carried across rather than dropped. A multi-element list
-    // has no representation on this node — that residue is stated as a known
-    // gap in the CHANGELOG rather than papered over.
     if default_field.is_none() && fields.len() == 1 {
         default_field = Some(qs_split_boost(&fields[0]).0);
     }
@@ -1687,10 +1424,6 @@ fn parse_query_string(params: &Value) -> Result<QueryNode> {
 }
 
 /// Split a `fields` entry into its field name and optional `^boost`.
-///
-/// `"title^3"` → `("title", Some(3.0))`, `"title"` → `("title", None)`. A
-/// malformed suffix (`"title^x"`) keeps the whole spec as the name, which is
-/// what ES's field-spec parser does with an unparseable boost.
 fn qs_split_boost(spec: &str) -> (String, Option<f32>) {
     match spec.rsplit_once('^') {
         Some((name, b)) if !name.is_empty() => match b.parse::<f32>() {
@@ -1702,11 +1435,6 @@ fn qs_split_boost(spec: &str) -> (String, Option<f32>) {
 }
 
 /// Where a clause that named no field of its own is searched.
-///
-/// `query_string` has two ways to say this and ES treats them as the same
-/// thing: `default_field` (one field) and `fields` (a list, `^boost` allowed).
-/// An empty `fields` with no `default_field` keeps the historical `"*"`
-/// placeholder, which downstream means the field-less scan.
 #[derive(Clone, Copy)]
 struct QsFields<'a> {
     default_field: Option<&'a str>,
@@ -1739,10 +1467,6 @@ impl QsFields<'_> {
 }
 
 /// The (field, boost) targets one query-string clause resolves to.
-///
-/// `explicit` is the `field:` prefix the clause carried, if any: ES keeps an
-/// explicitly named field whatever `fields` / `default_field` say, and only an
-/// unqualified clause fans out over them.
 fn qs_targets(explicit: &str, ctx: QsFields<'_>) -> Vec<(String, Option<f32>)> {
     if explicit.is_empty() {
         ctx.targets()
@@ -1752,10 +1476,6 @@ fn qs_targets(explicit: &str, ctx: QsFields<'_>) -> Vec<(String, Option<f32>)> {
 }
 
 /// Combine the per-field copies of one unqualified clause.
-///
-/// One target stays a bare leaf (the shape every existing query_string test
-/// pins); several become a `dis_max`, which is how ES combines a
-/// `query_string` over multiple fields — best field wins, no tie-breaker.
 fn qs_combine(mut nodes: Vec<QueryNode>) -> Option<QueryNode> {
     match nodes.len() {
         0 => None,
@@ -1768,23 +1488,6 @@ fn qs_combine(mut nodes: Vec<QueryNode>) -> Option<QueryNode> {
 }
 
 /// Lower a Lucene-style query string into a QueryNode::Bool tree.
-///
-/// Supports:
-///  - `field:value` → Match on that field
-///  - `value` → Match on `default_field` / each entry of `fields` (a `dis_max`
-///    when there is more than one), else the `"*"` field-less placeholder
-///  - `A OR B` → Bool.should
-///  - `A AND B` → Bool.must
-///  - `+A` must, `-A` must_not
-///  - parentheses for grouping
-///  - quoted phrases `"foo bar"` → MatchPhrase
-///  - range syntax: `field:>N`, `field:>=N`, `field:<N`, `field:<=N`,
-///    `field:[A TO B]` (inclusive), `field:{A TO B}` (exclusive), mixed
-///    `[A TO B}` forms, and `*` as an open end → Range
-///
-/// Returns `Ok(None)` for anything unrecognized (caller falls back to the
-/// legacy opaque-QueryString path) and `Err` for malformed range syntax —
-/// ranges must never silently degrade to a term match.
 fn try_lower_query_string(
     q: &str,
     ctx: QsFields<'_>,
@@ -1796,11 +1499,6 @@ fn try_lower_query_string(
     if tokens.is_empty() {
         return Ok(None);
     }
-    // Range clauses must target a concrete field: resolve unqualified
-    // ranges against default_field / fields up-front so `>10` with no usable
-    // target errors instead of degrading to a term match.
-    // An unqualified range inside `field:( … )` lands on that field (#1298),
-    // so track which open parens belong to a field group.
     let mut has_range = false;
     let mut groups: Vec<bool> = Vec::new();
     let mut pending_field_group = false;
@@ -1835,9 +1533,6 @@ fn try_lower_query_string(
 }
 
 #[derive(Debug, Clone)]
-// `Range` (a field + four `Option<Value>` bounds) dwarfs the unit
-// operator variants; QsTok is a short-lived per-parse token buffer, so
-// boxing it would cost more indirection than the transient size saves.
 #[allow(clippy::large_enum_variant)]
 enum QsTok {
     Term(String, String),   // (field, value) — field empty if unqualified
@@ -1971,11 +1666,6 @@ fn qs_parse_cmp_range(q: &str, field: &str, rest: &str, mut i: usize) -> Result<
     };
     while i < bytes.len() {
         let c = bytes[i] as char;
-        // ASCII-only: this returns `i` to `tokenize_query_string`, which
-        // resumes scanning there and slices `&q[..]` from it. Stopping on a
-        // Latin-1-looking continuation byte (0xA0) would hand back an offset in
-        // the middle of a character and panic the caller's slice — see the
-        // invariant documented on `tokenize_query_string`.
         if c.is_ascii_whitespace() || c == '(' || c == ')' {
             break;
         }
@@ -2011,24 +1701,6 @@ fn qs_parse_cmp_range(q: &str, field: &str, rest: &str, mut i: usize) -> Result<
 /// back to the opaque QueryString path"; `Err` is a hard parse error
 /// (malformed range syntax must not degrade to a term match).
 /// Tokenise a Lucene `query_string`.
-///
-/// SAFETY-OF-SLICING INVARIANT: this scanner walks BYTES — `bytes[i] as char`
-/// reinterprets each byte as Latin-1 — but slices `&q[start..i]` as a `&str`.
-/// That is only sound if every position it can stop at is a character
-/// boundary, which is why every delimiter test below is `is_ascii_*`: the bytes
-/// of a multi-byte UTF-8 character are all >= 0x80, so an ASCII test can never
-/// match one, and the scan can never stop inside a character.
-///
-/// It used to test `is_whitespace()`, which is true for Latin-1 NBSP (0xA0) —
-/// a *continuation byte*. `query_string: "…_٠…"` (U+0660, encoded D9 A0) broke
-/// the token scan between the two bytes and panicked on the slice. The release
-/// profile sets `panic = "abort"`, so that was not a 400 on an unauthenticated
-/// `?q=`, it was the process. Found by the `query_string` fuzz target (#207).
-///
-/// Nothing is lost by the narrowing: the only non-ASCII bytes `is_whitespace()`
-/// accepted were 0x85 and 0xA0, and both are continuation bytes, never a
-/// standalone character in valid UTF-8. Real Unicode whitespace (U+3000 and
-/// friends) was already token content here.
 fn tokenize_query_string(q: &str) -> Result<Option<Vec<QsTok>>> {
     let bytes = q.as_bytes();
     let mut out: Vec<QsTok> = Vec::new();
@@ -2081,16 +1753,6 @@ fn tokenize_query_string(q: &str) -> Result<Option<Vec<QsTok>>> {
             i = next;
             continue;
         }
-        // Bare token (possibly field:value or field:"value").
-        //
-        // NOTE: `+` / `-` are Lucene unary operators ONLY at the start of a
-        // clause (handled by the top-of-loop checks above, which can only
-        // fire at a fresh scan position). INSIDE a bare token they are
-        // literal characters — `model:claude-haiku-4-5` is ONE term, not
-        // `model:claude NOT haiku NOT 4 NOT 5`. Breaking on mid-token `-`
-        // shredded hyphenated keyword values and made e.g.
-        // `query_string: "model:claude-haiku-4-5 AND status:ok"` match a
-        // garbage clause tree instead of the two field terms.
         let start = i;
         while i < bytes.len() {
             let ch = bytes[i] as char;
@@ -2117,10 +1779,6 @@ fn tokenize_query_string(q: &str) -> Result<Option<Vec<QsTok>>> {
             }
             _ => {}
         }
-        // Lucene query_string unescapes `\X` → `X` for any char X;
-        // common cases are `\/`, `\+`, `\-`, `\(`, etc. Unescape here so
-        // the downstream matcher compares against the literal value
-        // rather than a value-with-stray-backslash.
         fn unescape_qs(s: &str) -> String {
             let mut out = String::with_capacity(s.len());
             let mut chars = s.chars();
@@ -2154,9 +1812,6 @@ fn tokenize_query_string(q: &str) -> Result<Option<Vec<QsTok>>> {
                     if j >= bytes.len() {
                         return Ok(None);
                     }
-                    // `&q[i..j]` begins at the delimiter that ended `tok` (the
-                    // space or paren inside the quote), so concatenate verbatim
-                    // rather than injecting an extra space (#3640).
                     let whole = format!("{buf}{}", &q[i..j]);
                     out.push(QsTok::Phrase(field.to_string(), whole));
                     i = j + 1;
@@ -2177,10 +1832,6 @@ fn tokenize_query_string(q: &str) -> Result<Option<Vec<QsTok>>> {
                     .trim_start_matches(|c: char| c.is_ascii_whitespace())
                     .starts_with('(')
             {
-                // `field:(a OR b)` (also `field: (…)`): the bare-token scan
-                // stopped at the `(`, leaving `field:` with no value. Lucene
-                // scopes the whole group to `field`; before #1298 this became
-                // an empty-valued term and the group searched every field.
                 out.push(QsTok::FieldGroup(field.to_string()));
                 while bytes[i].is_ascii_whitespace() {
                     i += 1;
@@ -2218,23 +1869,6 @@ enum QsConj {
 
 /// Parse one boolean level of a query string: clauses up to the end of the
 /// input or the closing `)` of the current group.
-///
-/// Every clause of one level lands in ONE boolean, with an occur decided the
-/// way Lucene's classic query parser decides it (`QueryParserBase.addClause`,
-/// Apache-2.0; approach only, nothing copied), which is what ES 8.13.4 runs:
-///
-/// - `AND` before a clause makes the clause before it required too, unless
-///   that one is prohibited;
-/// - with `default_operator: AND`, `OR` before a clause makes the clause
-///   before it optional, unless it is prohibited;
-/// - `-` / `NOT` make a clause prohibited (MUST_NOT) whatever the operator;
-/// - otherwise, under `OR` a clause is required only with `+` or after
-///   `AND`; under `AND` every clause not introduced by `OR` is required.
-///
-/// So `kiwi OR lime AND plum` is `kiwi +lime +plum`, not
-/// `kiwi OR (lime AND plum)`. A prohibited clause excludes from the whole
-/// level: before #1299, `alpha -beta` built `alpha OR (NOT beta)`, whose
-/// pure-negative branch matched every document without `beta`.
 fn parse_qs_or(
     toks: &[QsTok],
     pos: &mut usize,
@@ -2262,10 +1896,6 @@ fn parse_qs_or(
             }
             *pos += 1;
         }
-        // A dangling operator (`kiwi AND`, `kiwi -`) has no clause to apply
-        // to: decline, and the caller falls back to the opaque node.
-        // `default_op` is threaded so a `field:( … )` group inside a clause
-        // (#1298) keeps the operator in effect.
         let node = parse_qs_unary(toks, pos, ctx, default_op)?;
 
         if let Some(prev) = clauses.last_mut()
@@ -2330,11 +1960,6 @@ fn parse_qs_unary(
     }
     match toks[*pos].clone() {
         QsTok::FieldGroup(field) => {
-            // `field:( … )` (#1298): parse the group as if `field` were the
-            // only default field, so every unqualified clause inside it
-            // (terms, phrases, wildcards, ranges, nested groups) targets
-            // `field`. A clause inside that names its own field keeps it,
-            // as in ES. The tokenizer always emits `LParen` next.
             *pos += 1;
             if !matches!(toks.get(*pos), Some(QsTok::LParen)) {
                 return None;
@@ -2350,20 +1975,7 @@ fn parse_qs_unary(
         }
         QsTok::LParen => {
             *pos += 1;
-            // Bound paren-nesting depth. The shared thread-local `QUERY_DEPTH`
-            // is already at 1 from the outer `parse_query` call that dispatched
-            // to `parse_query_string` → `try_lower_query_string`. Each `LParen`
-            // recurses `parse_qs_or → parse_qs_and → parse_qs_unary`, so without
-            // this guard a ~100 k-paren query string overflows the tokio worker
-            // stack (default 2 MiB) and aborts the process with SIGSEGV — not
-            // catchable by `catch_unwind`. On overflow we return `None`, which
-            // `try_lower_query_string` turns into a graceful fallback to the
-            // opaque `QueryNode::QueryString` path (iterative tokenizer, no
-            // recursion). The guard decrements on drop when this arm returns.
             let _depth_guard = DepthGuard::enter().ok()?;
-            // `default_operator` applies inside a group too: on ES 8.13.4
-            // `(alpha beta)` with `AND` needs both terms. Passing `None`
-            // here made every group implicitly OR.
             let n = parse_qs_or(toks, pos, ctx, default_op)?;
             if *pos >= toks.len() || !matches!(toks[*pos], QsTok::RParen) {
                 return None;
@@ -2373,30 +1985,8 @@ fn parse_qs_unary(
         }
         QsTok::Term(field, value) => {
             *pos += 1;
-            // A clause that named its own field keeps it; one that did not is
-            // searched over every target `default_field` / `fields` supplies,
-            // combined by `qs_combine`.
             let targets = qs_targets(&field, ctx);
-            // A bare term containing `*` or `?` is a Lucene wildcard —
-            // emit a Wildcard query so `q=shor*` / `q=te?t` match text
-            // tokens with the expected substitution semantics.
-            //
-            // ES lowercases wildcard/prefix terms in `query_string` (the field's
-            // search analyzer normalizes them) — e.g. `q=field:BA*` matches the
-            // indexed lowercased token `bar`.  The raw `wildcard` query does NOT
-            // analyze its pattern (case-sensitive), so this lowering lives HERE
-            // in the query_string path only.  Harmless for keyword fields, whose
-            // FST-wildcard route case-folds both sides regardless.
             if value.contains('*') || value.contains('?') {
-                // ES's query_string parser produces a WildcardQuery (or
-                // PrefixQuery for a trailing `*`) with the default
-                // CONSTANT_SCORE rewrite — every match scores a flat 1.0
-                // (× boost), no BM25 — exactly like the standalone
-                // `wildcard` / `prefix` queries (4c69c05).  Live-verified
-                // vs ES 8.13.4: `model:claude-*` → max_score 1.0,
-                // `model:claude-* AND status:ok` → 1.0 + BM25(status:ok).
-                // `constant_score: true` also admits the keyword shape to
-                // the columnar Filtered plan (seq-ascending → ES tie order).
                 let lowered = value.to_lowercase();
                 return qs_combine(
                     targets
@@ -2450,10 +2040,6 @@ fn parse_qs_unary(
             lte,
         } => {
             *pos += 1;
-            // Unqualified ranges with no usable target were already rejected
-            // in try_lower_query_string. A pattern entry in `fields` has no
-            // meaning for a range, so those targets are dropped here rather
-            // than turned into a `Range` on the literal field name `"*"`.
             let targets: Vec<(String, Option<f32>)> = qs_targets(&field, ctx)
                 .into_iter()
                 .filter(|(f, _)| !field.is_empty() || !f.contains('*'))
@@ -2571,18 +2157,6 @@ fn parse_fuzziness(v: &Value) -> Fuzziness {
 /// `QueryNode::Fuzzy` leaves, the shape the `bool_prefix` paths already
 /// build, instead of a plain `QueryNode::Match`, whose evaluator never sees
 /// the fuzziness (#3172).
-///
-/// Tokenisation mirrors `parse_match_bool_prefix`: a `keyword` analyzer keeps
-/// the whole query as one token, anything else splits on whitespace, and
-/// tokens are lowercased unless the analyzer is case-preserving (`whitespace`
-/// / `keyword`). A single token collapses to the bare `Fuzzy` leaf; several
-/// combine per `operator` (AND goes to `must`, otherwise `should` with
-/// `minimum_should_match`, as the `Match` doc-scan does).
-///
-/// `case_insensitive` folds the doc side for keyword fields: the tokens are
-/// already lowercased at parse time, so without the fold an uppercase keyword
-/// value could never match. Text fields are unaffected, the FTS lowering
-/// forces case-insensitive off there and the doc scan folds either way.
 #[allow(clippy::too_many_arguments)] // one parameter per match option, as parsed; no grouping exists
 fn fuzzy_match_clause(
     field: &str,
@@ -2604,9 +2178,6 @@ fn fuzzy_match_clause(
         .into_iter()
         .map(|t| if lowercases { t.to_lowercase() } else { t })
         .collect();
-    // Callers turn an empty query string into `MatchNone` before reaching
-    // here, so a token list cannot be empty; an all-whitespace query is the
-    // same shape and degrades to no leaves rather than panicking.
     let leaves: Vec<QueryNode> = tokens
         .into_iter()
         .map(|tok| QueryNode::Fuzzy {
@@ -2688,16 +2259,10 @@ fn parse_match_phrase_prefix(params: &Value) -> Result<QueryNode> {
     let (field, raw) = obj.iter().next().unwrap();
     let field = field.clone();
 
-    // Empty query string → match_none, not a parse error. See `parse_match`.
-    // This is exactly what Kibana's own SavedObjectsClient `_find` builds
-    // for a trailing-`*` search term.
     if matches!(raw, Value::String(s) if s.is_empty()) {
         return Ok(QueryNode::MatchNone);
     }
 
-    // Shorthand forms: `match_phrase_prefix: {field: "value"}`, `{field:
-    // 42}`, `{field: true}` — ES silently stringifies non-strings, same as
-    // `match` (see `scalar_to_string`).
     if let Some(query) = scalar_to_string(raw) {
         return Ok(QueryNode::MatchPhrasePrefix {
             field,
@@ -2719,25 +2284,11 @@ fn parse_match_phrase_prefix(params: &Value) -> Result<QueryNode> {
         .get("query")
         .and_then(scalar_to_string)
         .ok_or_else(|| qerr("`match_phrase_prefix.query` must be a non-empty scalar"))?;
-    // `max_expansions` used to be read with `as_u64().unwrap_or(50)`, so
-    // `-1`, `"7"` and `7.0` all silently became 50 — the same accept-and-ignore
-    // (#204) as the dropped `slop` below, one line apart. It is now the shared
-    // parse: a value we cannot read is a 400, and `0` stays accepted because
-    // ES accepts it *here* (it rejects it on `multi_match`; the asymmetry is
-    // ES's own, see `parse_max_expansions`).
     let max_expansions = parse_max_expansions(
         inner.get("max_expansions"),
         "match_phrase_prefix",
         /* allow_zero */ true,
     )?;
-    // `slop` used to be read nowhere here, so
-    // `{"match_phrase_prefix": {"f": {"query": …, "slop": 2}}}` was accepted
-    // and answered as slop 0 — accept-and-ignore (#204 class), and a silent
-    // disagreement with the `multi_match` form of the same query. ES parses
-    // and honours it (`MatchPhrasePrefixQueryBuilder.fromXContent` →
-    // `MatchQueryParser.setPhraseSlop`), and both XERJ evaluators now carry
-    // it: `PhrasePrefixQuery.slop` on segments, the sloppy prefix walk in
-    // the stored-doc scan.
     let slop = parse_phrase_slop(inner.get("slop"), "match_phrase_prefix")?;
 
     Ok(QueryNode::MatchPhrasePrefix {
@@ -2884,9 +2435,6 @@ fn tokenize_simple_query_string(q: &str, prefix_enabled: bool) -> Vec<SqsTok> {
             continue;
         }
 
-        // Bare term: read until whitespace, '(', ')', '|', or '"'
-        // NOTE: '+' or '-' inside a term (e.g. "c++", "node-fetch", "2024-05-01")
-        // is part of the term, so we do not stop on '+' or '-' mid-term.
         let start = i;
         let mut trailing_star = false;
         while i < bytes.len() {
@@ -3186,24 +2734,6 @@ fn make_simple_query_node(
             }
         }
     } else if targets_every_field(fields) {
-        // No fields, or the bare `"*"` pattern (#2427). ES reads `["*"]` as
-        // "every searchable field" — it is also what an absent `fields`
-        // falls back to (`index.query.default_field` defaults to `*`) — so
-        // both spellings lower to the same field-less placeholder, which the
-        // engine projects onto every mapped text field of each segment's
-        // inverted index.
-        //
-        // `["*"]` used to lower to `Match { field: "*" }` instead. No FTS
-        // projection exists for a literal `"*"` field, so that node forced
-        // the per-document stored-section scan on EVERY segment: on the
-        // 1 GB autoindex gate one 5-hit query walked ~1.2M stored docs in
-        // pg-docs and ran into the 30 s request deadline (raw-surface p95
-        // 30.1 s). A `"*^2"` boost has no field to attach to on this node
-        // and is dropped, as it is for the phrase placeholder below.
-        //
-        // Quoted phrases keep their own arm above: the field-less
-        // placeholder is bag-of-words on the FTS path, so routing a phrase
-        // through it would loosen phrase matching.
         QueryNode::QueryString {
             query: term.to_string(),
             default_field: None,
@@ -3401,9 +2931,7 @@ fn parse_lat_lon(value: &Value) -> Result<(f64, f64)> {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Compound parsers
-// ─────────────────────────────────────────────────────────────────────────────
 
 fn parse_bool(params: &Value) -> Result<QueryNode> {
     let obj = params
@@ -3415,22 +2943,12 @@ fn parse_bool(params: &Value) -> Result<QueryNode> {
     let must_not = parse_clause_list(obj, "must_not")?;
     let filter = parse_clause_list(obj, "filter")?;
 
-    // A `boost` on a compound clause must PROPAGATE into the leaf
-    // weights (Lucene multiplies the parent boost into each child's
-    // weight — weights compose multiplicatively down the tree).
-    // Previously dropped silently. The `Boosted` wrapper carries it;
-    // every matching/filter path peels the wrapper, and the scored
-    // paths compose it into the leaves.
     let boost = obj
         .get("boost")
         .and_then(|v| v.as_f64())
         .map(|b| b as f32)
         .filter(|b| *b != 1.0);
 
-    // #681: honor `_name` on a bool clause (a top-level sibling of
-    // must/should/must_not/filter), so a named bool surfaces in
-    // matched_queries when it matches. `parse_bool` ignores unknown keys, so
-    // this was silently dropped before.
     let name = obj
         .get("_name")
         .and_then(|v| v.as_str())
@@ -3483,15 +3001,6 @@ fn parse_constant_score(params: &Value) -> Result<QueryNode> {
         .ok_or_else(|| qerr("`constant_score` requires a `filter` clause"))?;
     let query = parse_query(filter_val)?;
 
-    // Keep the Constant wrapper: ES scores every `constant_score` hit as
-    // exactly `boost` (default 1.0) — flattening returned the INNER query's
-    // score instead (live-diverged vs ES 8.13.4: constant_score(term,
-    // boost=2.5) scored 1.693… where ES returns 2.5 per hit).  The fast
-    // paths the old flatten protected (is_doc_scan_query,
-    // try_doc_values_query, try_shortcut_count, query_node_to_fts,
-    // doc_matches_query, query_node_to_agg_filter) all peel
-    // `QueryNode::Constant` today, and the scored-family columnar path
-    // serves the keyword-filter shape bit-exactly.
     let boost = obj.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
     Ok(QueryNode::Constant {
         score: boost,
@@ -3539,9 +3048,6 @@ fn parse_dis_max(params: &Value) -> Result<QueryNode> {
         .iter()
         .enumerate()
         .map(|(i, v)| {
-            // `dis_max.queries` is a clause list by any other name: each entry
-            // is scored against every document, so it multiplies per-document
-            // work exactly as a `bool` clause does.
             charge_clause()?;
             parse_query(v).map_err(|e| {
                 crate::query::error::QueryError::Parse(crate::query::error::ParseError::Invalid(
@@ -3637,9 +3143,6 @@ fn parse_knn(params: &Value) -> Result<QueryNode> {
 
     let boost = obj.get("boost").and_then(|v| v.as_f64()).map(|b| b as f32);
 
-    // ES `knn.similarity` — raw-metric similarity cutoff (docs below it
-    // are not matches). Kept raw here; the executor converts it into the
-    // equivalent transformed-score threshold per the field's metric.
     let similarity = obj
         .get("similarity")
         .and_then(|v| v.as_f64())
@@ -3707,11 +3210,6 @@ fn parse_hybrid(params: &Value) -> Result<QueryNode> {
                 ))
             })?;
             let query = parse_query(q_val)?;
-            // #3016: the weight is the per-leg RRF (or linear) multiplier, the
-            // knob that tilts fusion toward one leg. A weight that is not a
-            // finite, non-negative number used to fall back to 1 in silence, so
-            // a typo (`"weight": "0.3"`) ran an equal-weight fusion while the
-            // caller believed the vector leg was down-weighted.
             let weight = match entry.get("weight") {
                 None | Some(Value::Null) => 1.0,
                 Some(v) => match v.as_f64() {
@@ -3735,9 +3233,6 @@ fn parse_hybrid(params: &Value) -> Result<QueryNode> {
         Some(Value::String(s)) => match s.as_str() {
             "rrf" => FusionStrategy::Rrf { k: 60 },
             "linear" => FusionStrategy::Linear,
-            // Learned fusion is not implemented — fail loud rather than
-            // silently substituting RRF (which would misrepresent the
-            // ranking the caller asked for). AST variant kept for future.
             "learned" => {
                 return invalid("hybrid fusion learned is not yet supported; use rrf or linear");
             }
@@ -3746,15 +3241,9 @@ fn parse_hybrid(params: &Value) -> Result<QueryNode> {
         Some(Value::Object(m)) => {
             let t = m.get("type").and_then(|v| v.as_str()).unwrap_or("rrf");
             match t {
-                "rrf" => {
-                    // `rank_constant` is the name the ES `rrf` retriever uses
-                    // for the same smoothing constant (#3016). Giving both is
-                    // ambiguous; a value that is not a whole number >= 0 used
-                    // to fall back to 60 in silence.
-                    FusionStrategy::Rrf {
-                        k: parse_rrf_rank_constant(m)?,
-                    }
-                }
+                "rrf" => FusionStrategy::Rrf {
+                    k: parse_rrf_rank_constant(m)?,
+                },
                 "linear" => FusionStrategy::Linear,
                 // Learned fusion is not implemented — fail loud (see above).
                 "learned" => {
@@ -3883,15 +3372,6 @@ fn parse_function_score(params: &Value) -> Result<QueryNode> {
         boost_mode,
         max_boost,
     };
-    // `function_score.boost` multiplies the BASE query score BEFORE the
-    // boost_mode combine (Lucene propagates the boost into the subquery
-    // weight; `_explain` shows `*:*^3.0` = 3.0 as the base branch).
-    // Live-verified on ES 8.13.4: `{boost:3, fvf(rank=5)}` scores 15
-    // (multiply), 8 (sum), 4 (avg), 5 (max), 3 (min), and 5 (replace —
-    // the boost has NO effect when the base is discarded). The engine's
-    // `peel_function_score_boosted` recovers this wrapper's boost and
-    // applies it to the base with exactly those semantics. Was silently
-    // dropped.
     if let Some(boost) = obj.get("boost").and_then(|v| v.as_f64()) {
         let boost = boost as f32;
         if boost != 1.0 {
@@ -3972,9 +3452,6 @@ fn parse_score_function_inline(obj: &serde_json::Map<String, Value>) -> Result<S
         None => None,
     };
 
-    // script_score within a function: literal numeric source goes into
-    // the fast-path `script_score` field; richer Painless source goes
-    // into `script_source` and is evaluated at score time.
     let script_obj = obj.get("script_score").and_then(|ss| ss.get("script"));
     let script_source_str = script_obj
         .and_then(|s| s.get("source"))
@@ -4006,9 +3483,7 @@ fn parse_score_function_inline(obj: &serde_json::Map<String, Value>) -> Result<S
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Sort parsing
-// ─────────────────────────────────────────────────────────────────────────────
 
 fn parse_sort(value: &Value) -> Result<Vec<SortField>> {
     match value {
@@ -4108,9 +3583,6 @@ fn parse_sort_field_spec(field: &str, spec: &Value) -> Result<SortField> {
         .get("unmapped_type")
         .and_then(|v| v.as_str())
         .map(String::from);
-    // ES `numeric_type` (#889): force the epoch scale this sort's values are
-    // produced on, so a field mapped `date` in one index and `date_nanos` in
-    // another compares on one scale instead of as raw longs.
     let numeric_type = obj
         .get("numeric_type")
         .and_then(|v| v.as_str())
@@ -4137,9 +3609,7 @@ fn parse_sort_order(s: &str) -> Result<SortOrder> {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Source filter parsing
-// ─────────────────────────────────────────────────────────────────────────────
 
 fn parse_source_filter(value: &Value) -> Result<SourceFilter> {
     match value {
@@ -4181,9 +3651,7 @@ fn parse_string_list(value: Option<&Value>) -> Result<Vec<String>> {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Helpers
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Construct a `QueryError` for use with `ok_or_else`.
 #[inline(always)]
@@ -4278,10 +3746,6 @@ fn parse_bool_operator(v: Option<&Value>) -> Result<BoolOperator> {
 }
 
 /// Parse a bool clause list.  ES allows a single object or an array.
-///
-/// Every clause is charged against [`MAX_CLAUSE_COUNT`] *before* it is parsed,
-/// so an oversized list is refused after 1,024 clauses rather than after all
-/// of them.
 fn parse_clause_list(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Vec<QueryNode>> {
     match obj.get(key) {
         None => Ok(vec![]),
@@ -4320,9 +3784,7 @@ fn parse_timeout(v: &Value) -> Option<u64> {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // New query type parsers
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Parse a `nested` query.
 ///
@@ -4428,23 +3890,7 @@ fn parse_more_like_this(params: &Value) -> Result<QueryNode> {
         .and_then(|v| v.as_u64())
         .unwrap_or(25) as u32;
 
-    // Rewrite `more_like_this` into a `bool.should` of `match` clauses — one
-    // per (field × like-text) — exactly as Elasticsearch lowers MLT to a
-    // disjunction of term queries over the analyzed like-text. This routes MLT
-    // through the postings + scored path instead of an O(N) per-doc substring
-    // scan, and produces BM25 scores bit-identical to ES (a keyword-field MLT
-    // reduces to the same `term` query ES emits) instead of the old flat 1.0.
-    // `match` handles both keyword (exact-token) and analyzed-text fields, so
-    // no schema lookup is needed here. When `fields` is unspecified we cannot
-    // build the disjunction, so we fall back to the legacy MoreLikeThis node
-    // (which scans all string fields on the brute path).
     if !fields.is_empty() {
-        // Bound the cross-product. `fields.len() × like.len()` QueryNode entries
-        // are pre-allocated below; without a cap a ~200 KB body with 10 000
-        // fields × 10 000 like-texts forces a 10^8-entry Vec (~10 GiB) and
-        // aborts the process on OOM. ES effectively bounds MLT `fields` to a
-        // handful; we enforce hard limits and reject oversized requests
-        // with a 400-style parse error instead of allocating.
         const MAX_MLT_FIELDS: usize = 64;
         const MAX_MLT_LIKE: usize = 1_024;
         const MAX_MLT_CROSS_PRODUCT: usize = 4_096;
@@ -4482,16 +3928,10 @@ fn parse_more_like_this(params: &Value) -> Result<QueryNode> {
                     analyzer: None,
                     boost: None,
                     minimum_should_match: None,
-                    // ES refuses a numeric `more_like_this` field with a
-                    // different error (`only supports text/keyword fields`);
-                    // #1284's type check is not that refusal, so stay out.
                     lenient: true,
                 });
             }
         }
-        // Bool with only `should` clauses defaults to "≥1 should must match",
-        // matching ES's MLT default (`minimum_should_match: "30%"` still lands
-        // at 1 for a single interesting term; we keep the engine default here).
         return Ok(QueryNode::Bool {
             must: vec![],
             should,
@@ -4625,10 +4065,6 @@ fn parse_wrapper(params: &Value) -> Result<QueryNode> {
 }
 
 /// Parse a `span_term` query.
-///
-/// Accepts:
-/// - `{"span_term": {"field": "value"}}` — shorthand string form
-/// - `{"span_term": {"field": {"value": "text"}}}` — long form
 fn parse_span_term(params: &Value) -> Result<QueryNode> {
     let obj = params
         .as_object()
@@ -4656,8 +4092,6 @@ fn parse_span_term(params: &Value) -> Result<QueryNode> {
 }
 
 /// Parse a `span_near` query.
-///
-/// `{"span_near": {"clauses": [...], "slop": 5, "in_order": true}}`
 fn parse_span_near(params: &Value) -> Result<QueryNode> {
     let obj = params
         .as_object()
@@ -4669,20 +4103,6 @@ fn parse_span_near(params: &Value) -> Result<QueryNode> {
         return Ok(QueryNode::MatchNone);
     }
 
-    // KNOWN GAP (pre-existing, deliberately not changed by #230): this read
-    // accepts anything and silently substitutes 0 — `slop: -1`, `slop: 2.0`
-    // and `slop: "2"` all answer as slop 0. It is NOT routed through
-    // `parse_phrase_slop`, and the phrase work in #230 does not cover it.
-    //
-    // It is left alone rather than "fixed" because ES applies no validation
-    // here either: `SpanNearQueryBuilder` takes the int unchecked
-    // (`.../index/query/SpanNearQueryBuilder.java:62`, no negative test)
-    // while every phrase builder throws on a negative slop. So a negative
-    // `span_near` slop is a query ES answers, and rejecting it would be a
-    // wire-compat break on a request that works today. Closing it properly
-    // means honouring the value (float coercion via `coerce_es_int`, and a
-    // decision about what a negative span slop should match), which is a
-    // span-query change, not a phrase one.
     let slop = obj.get("slop").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
     let in_order = obj
         .get("in_order")
@@ -4697,8 +4117,6 @@ fn parse_span_near(params: &Value) -> Result<QueryNode> {
 }
 
 /// Parse a `span_or` query.
-///
-/// `{"span_or": {"clauses": [...]}}`
 fn parse_span_or(params: &Value) -> Result<QueryNode> {
     let obj = params
         .as_object()
@@ -4714,35 +4132,10 @@ fn parse_span_or(params: &Value) -> Result<QueryNode> {
 }
 
 /// Parse the `clauses` array shared by `span_near` and `span_or`.
-///
-/// Both used to collect with `filter_map(|v| parse_query(v).ok())`, which
-/// discards a clause the parser refused and keeps going. That is how a *limit*
-/// becomes a correctness bug rather than an error: [`MAX_CLAUSE_COUNT`] is a
-/// parse error, so a `span_or` whose first clause is an over-wide `bool` used
-/// to answer 200 OK with that clause silently missing — a different query than
-/// the one asked for, scored against and returned as if it were the answer. A
-/// query that is refused is a query the caller can fix; a query that is
-/// quietly rewritten is not. Every clause error propagates.
-///
-/// Clauses are charged against [`MAX_CLAUSE_COUNT`] here for the same reason
-/// they are in `bool`: width is what multiplies per-document work, and a span
-/// clause list is as wide as a `should` list.
 fn parse_span_clauses(obj: &serde_json::Map<String, Value>, _what: &str) -> Result<Vec<QueryNode>> {
     let Some(arr) = obj.get("clauses").and_then(|v| v.as_array()) else {
         return Ok(Vec::new());
     };
-    // The clause CAP is fatal — a `MAX_CLAUSE_COUNT` trip must refuse, not
-    // silently drop (that was the #122 defect: `filter_map(..ok())` turned an
-    // over-cap span into a different query). The cap can trip in TWO places:
-    // `charge_clause()` for the span's own clauses, and INSIDE `parse_query`
-    // when a clause is itself a wide `bool` — both must propagate.
-    //
-    // But an ordinary parse error for a clause type this engine does not
-    // implement (`span_multi`) or a malformed clause stays LENIENT and is
-    // dropped, because that is the pre-#122 behaviour ES-compat conformance
-    // depends on: `search/190_index_prefix_search` sends a `span_near` holding
-    // a `span_multi` and expects the search to run, not to 400. So: propagate
-    // ONLY the cap error; drop every other parse failure.
     let mut out = Vec::with_capacity(arr.len());
     for v in arr {
         charge_clause()?;
@@ -4756,8 +4149,6 @@ fn parse_span_clauses(obj: &serde_json::Map<String, Value>, _what: &str) -> Resu
 }
 
 /// Parse a `span_not` query.
-///
-/// `{"span_not": {"include": {...}, "exclude": {...}}}`
 fn parse_span_not(params: &Value) -> Result<QueryNode> {
     let obj = params
         .as_object()
@@ -4779,8 +4170,6 @@ fn parse_span_not(params: &Value) -> Result<QueryNode> {
 }
 
 /// Parse a `span_first` query.
-///
-/// `{"span_first": {"match": {...}, "end": 3}}`
 fn parse_span_first(params: &Value) -> Result<QueryNode> {
     let obj = params
         .as_object()
@@ -4826,15 +4215,6 @@ fn parse_span_containing_like(query_type: &str, params: &Value) -> Result<QueryN
 }
 
 /// Parse a `has_child` query.
-///
-/// `{"has_child": {"type": "answer", "query": {...}, "score_mode": "avg"}}`
-///
-/// Parent-child joins are NOT supported. XERJ is single-type per index
-/// and never materializes the parent/child join structure, so both the
-/// planner and executor branches for `HasChild` would silently fall back
-/// to running the inner query on flat docs (wrong results). We fail loud
-/// (400) at parse time instead — the `QueryNode::HasChild` AST variant is
-/// therefore never built, and the downstream branches are unreachable.
 fn parse_has_child(_params: &Value) -> Result<QueryNode> {
     invalid(
         "parent-child join queries (has_child/has_parent) are not supported; \
@@ -4843,12 +4223,6 @@ fn parse_has_child(_params: &Value) -> Result<QueryNode> {
 }
 
 /// Parse a `has_parent` query.
-///
-/// `{"has_parent": {"parent_type": "question", "query": {...}, "score": true}}`
-///
-/// See `parse_has_child`: parent-child joins are unsupported and rejected
-/// with a 400 at parse time, so the `QueryNode::HasParent` variant is
-/// never constructed.
 fn parse_has_parent(_params: &Value) -> Result<QueryNode> {
     invalid(
         "parent-child join queries (has_child/has_parent) are not supported; \
@@ -4857,8 +4231,6 @@ fn parse_has_parent(_params: &Value) -> Result<QueryNode> {
 }
 
 /// Parse a `geo_polygon` query.
-///
-/// `{"geo_polygon": {"location": {"points": [{"lat":40,"lon":-74}, ...]}}}`
 fn parse_geo_polygon(params: &Value) -> Result<QueryNode> {
     let obj = params
         .as_object()
@@ -4902,8 +4274,6 @@ fn parse_lat_lon_obj(v: &Value) -> Result<(f64, f64)> {
 }
 
 /// Parse a `geo_shape` query.
-///
-/// `{"geo_shape": {"location": {"shape": {"type": "envelope", "coordinates": [[lon,lat],[lon,lat]]}}}}`
 fn parse_geo_shape(params: &Value) -> Result<QueryNode> {
     let obj = params
         .as_object()
@@ -5042,15 +4412,11 @@ fn parse_distance_to_km(v: &Value) -> Result<f64> {
     invalid("unrecognised distance format")
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Gap 2: Additional ES query type parsers
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// `match_bool_prefix` — tokenise the query string; the last token becomes a
 /// `prefix` query and all preceding tokens become `term` queries, combined in a
 /// `bool { should: [...] }`.
-///
-/// ES docs: <https://www.elastic.co/guide/en/elasticsearch/reference/current/query-dsl-match-bool-prefix-query.html>
 fn parse_match_bool_prefix(params: &Value) -> Result<QueryNode> {
     let obj = params
         .as_object()
@@ -5071,11 +4437,6 @@ fn parse_match_bool_prefix(params: &Value) -> Result<QueryNode> {
                 qerr("`match_bool_prefix` field value must be a string or object")
             })?;
             let q = string_field(inner, "query")?;
-            // #846: go through the shared `minimum_should_match` parser so
-            // negative / negative-% / combination specs reach the evaluator
-            // from this site too. It used to inline a number/percentage-only
-            // subset, which silently dropped every other spec to `None` (=
-            // plain OR) instead of honouring it.
             let mm_val = inner
                 .get("minimum_should_match")
                 .and_then(|v| parse_min_should_match(v).ok());
@@ -5096,9 +4457,6 @@ fn parse_match_bool_prefix(params: &Value) -> Result<QueryNode> {
             (q, mm_val, op_and, analyzer, fuzziness, prefix_length)
         };
 
-    // Analyzer semantics: "whitespace" preserves case, "keyword" treats
-    // input as single token, default/standard lowercases. We approximate
-    // by case-folding unless the requested analyzer is case-preserving.
     let analyzer_lowercases = !matches!(analyzer.as_deref(), Some("whitespace") | Some("keyword"));
     let fold = |t: &str| -> String {
         if analyzer_lowercases {
@@ -5118,13 +4476,6 @@ fn parse_match_bool_prefix(params: &Value) -> Result<QueryNode> {
     }
 
     if raw_tokens.len() == 1 {
-        // Single token: the whole match_bool_prefix collapses to one
-        // standalone prefix clause, which ES rewrites to ConstantScore
-        // (flat 1.0, no BM25) exactly like a top-level `prefix` query —
-        // the same MultiTermQuery rewrite 4c69c05 threaded through
-        // parse_prefix/parse_wildcard; this site was missed (live: xerj
-        // max_score 2.5210621 vs ES 1.0).  Multi-token keeps BM25 (the
-        // trailing prefix is one clause among scored Match clauses).
         return Ok(QueryNode::Prefix {
             field,
             value: fold(&raw_tokens[0]),
@@ -5190,8 +4541,6 @@ fn parse_match_bool_prefix(params: &Value) -> Result<QueryNode> {
 
 /// `terms_set` — like `terms` but with a per-query `minimum_should_match`.
 /// Parsed as `Bool { should: [term1, term2, ...], minimum_should_match: N }`.
-///
-/// ES docs: <https://www.elastic.co/guide/en/elasticsearch/reference/current/query-dsl-terms-set-query.html>
 fn parse_terms_set(params: &Value) -> Result<QueryNode> {
     let obj = params
         .as_object()
@@ -5216,9 +4565,6 @@ fn parse_terms_set(params: &Value) -> Result<QueryNode> {
         .ok_or_else(|| qerr("`terms_set.terms` must be an array"))?
         .clone();
 
-    // `minimum_should_match_field` reads the per-doc required count from a
-    // numeric field; `minimum_should_match_script` computes it from a
-    // Painless script. Fall back to a literal `minimum_should_match`.
     let minimum_should_match = if let Some(field_name) = inner
         .get("minimum_should_match_field")
         .and_then(Value::as_str)
@@ -5262,16 +4608,6 @@ fn parse_terms_set(params: &Value) -> Result<QueryNode> {
 /// `intervals` — position-aware match query.  xerj does not implement a full
 /// interval automaton; we translate each rule to the closest Bool/Match/Phrase
 /// equivalent.
-///
-/// * `match`: `ordered: true` → `match_phrase` with slop from `max_gaps`
-///   (unset → large, effectively ordered-anywhere).
-///   `ordered: false` (default) → `match` with operator AND
-///   (all query tokens must be present; we do not model gap bounds here).
-/// * `prefix`: → `prefix` query.
-/// * `wildcard`: → `wildcard` query.
-/// * `all_of` / `any_of`: → bool { must / should }.
-///
-/// ES docs: <https://www.elastic.co/guide/en/elasticsearch/reference/current/query-dsl-intervals-query.html>
 fn parse_intervals(params: &Value) -> Result<QueryNode> {
     let obj = params
         .as_object()
@@ -5280,9 +4616,6 @@ fn parse_intervals(params: &Value) -> Result<QueryNode> {
         return invalid("`intervals` query must have exactly one field");
     }
     let (field, raw) = obj.iter().next().unwrap();
-    // Emit a specialised `Intervals` node — the executor evaluates the
-    // rule (match/all_of/any_of/prefix/wildcard/fuzzy, with optional
-    // filter:) against the field's tokenised positions at query time.
     Ok(QueryNode::Intervals {
         field: field.clone(),
         rule: raw.clone(),
@@ -5292,8 +4625,6 @@ fn parse_intervals(params: &Value) -> Result<QueryNode> {
 /// `script_score` — wrap the inner query and apply a Painless script
 /// to compute each matched doc's score. The script's returned value
 /// REPLACES the BM25 score (boost_mode: Replace).
-///
-/// ES docs: <https://www.elastic.co/guide/en/elasticsearch/reference/current/query-dsl-script-score-query.html>
 fn parse_script_score(params: &Value) -> Result<QueryNode> {
     let obj = params
         .as_object()
@@ -5335,9 +4666,6 @@ fn parse_script_score(params: &Value) -> Result<QueryNode> {
         query: Box::new(inner),
         functions: vec![func],
         score_mode: crate::query::ast::ScoreMode::Multiply,
-        // `script_score` replaces the inner query score with the script's
-        // returned value (the script can incorporate `_score` if it
-        // wants to combine with the inner score).
         boost_mode: crate::query::ast::BoostMode::Replace,
         max_boost: None,
     })
@@ -5347,8 +4675,6 @@ fn parse_script_score(params: &Value) -> Result<QueryNode> {
 /// this to a `function_score` with a `field_value_factor` on the target field
 /// so the query still filters correctly (the proximity score boost is not
 /// computed exactly but the field is at least scored).
-///
-/// ES docs: <https://www.elastic.co/guide/en/elasticsearch/reference/current/query-dsl-distance-feature-query.html>
 fn parse_distance_feature(params: &Value) -> Result<QueryNode> {
     let obj = params
         .as_object()
@@ -5369,9 +4695,6 @@ fn parse_distance_feature(params: &Value) -> Result<QueryNode> {
     };
 
     Ok(QueryNode::FunctionScore {
-        // Hybrid: the inner query returns every doc that has the field
-        // (so the function_score runs on the full candidate set) and
-        // `boost_mode: replace` substitutes the distance score.
         query: Box::new(QueryNode::Exists { field }),
         functions: vec![ScoreFunction {
             filter: None,
@@ -5394,8 +4717,6 @@ fn parse_distance_feature(params: &Value) -> Result<QueryNode> {
 /// `rank_feature` — logarithmic proximity scoring on a numeric field.
 /// Converted to a `function_score` with a `field_value_factor` and `log1p`
 /// modifier so the field is scored proportionally to its value.
-///
-/// ES docs: <https://www.elastic.co/guide/en/elasticsearch/reference/current/query-dsl-rank-feature-query.html>
 fn parse_rank_feature(params: &Value) -> Result<QueryNode> {
     use crate::query::ast::{RankFeature, RankFeatureFn};
 
@@ -5439,9 +4760,6 @@ fn parse_rank_feature(params: &Value) -> Result<QueryNode> {
     };
 
     Ok(QueryNode::FunctionScore {
-        // The inner Exists query supplies the candidate set (all docs that
-        // have the rank_feature field); `boost_mode: replace` substitutes
-        // the feature's own score for the query score.
         query: Box::new(QueryNode::Exists { field }),
         functions: vec![ScoreFunction {
             filter: None,
@@ -5461,9 +4779,7 @@ fn parse_rank_feature(params: &Value) -> Result<QueryNode> {
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -5492,9 +4808,6 @@ mod tests {
         use crate::query::ast::CombCond;
         let p = |v: serde_json::Value| parse_min_should_match(&v).expect("parse msm");
 
-        // Negative integer (number AND string spellings) — before #846 the
-        // number errored ("must be non-negative") and the string dropped to
-        // Fixed-parse failure; both are now Negative(N) = all-but-N.
         assert_eq!(p(json!(-1)), MinShouldMatch::Negative(1));
         assert_eq!(p(json!("-2")), MinShouldMatch::Negative(2));
         // Plain forms unchanged.
@@ -5593,11 +4906,6 @@ mod tests {
 
     #[test]
     fn test_unresolved_terms_lookup_is_a_loud_error_not_silent_empty() {
-        // An UNRESOLVED lookup object should never reach the parser on a
-        // supported endpoint (`_search`/`_count` substitute the value array
-        // first). If it does — an endpoint that forgot to resolve — this used
-        // to parse to MatchNone and log a warning, i.e. silently match nothing.
-        // It must be a hard parse error so the gap is visible.
         let err = parse_query(&json!({
             "terms": {"user_id": {"index": "customers", "id": "1", "path": "user_id"}}
         }));
@@ -5844,9 +5152,6 @@ mod tests {
 
     #[test]
     fn test_track_total_hits_parsing() {
-        // Absent → exact tracking at the parser level (the ES 10k default is
-        // injected by the HTTP layer, NOT here — `_count` and internal
-        // sub-searches rely on the parser staying exact when unset).
         let req = parse_request(&json!({"query": {"match_all": {}}})).unwrap();
         assert_eq!(req.track_total_hits, TrackTotalHits::True);
 
@@ -5986,16 +5291,9 @@ mod tests {
             // (MultiMatchQueryBuilder.java:673).
             json!({"multi_match": {"query": "a b", "fields": ["body"],
                                    "type": "bool_prefix", "slop": 2}}),
-            // The same values are rejected on the single-field phrase
-            // entry points — one JSON value, one answer, whichever query
-            // wraps it.
             json!({"match_phrase": {"body": {"query": "a b", "slop": -1}}}),
             json!({"match_phrase_prefix": {"body": {"query": "a b", "slop": -1}}}),
             json!({"match_phrase_prefix": {"body": {"query": "a b", "slop": 4294967296i64}}}),
-            // `max_expansions` used to be read here as
-            // `as_u64().unwrap_or(50)`, so both of these were accepted and
-            // silently answered with 50 (#204 class).  ES throws "No negative
-            // maxExpansions allowed" (MatchPhrasePrefixQueryBuilder.java:118).
             json!({"match_phrase_prefix": {"body": {"query": "a b", "max_expansions": -1}}}),
             json!({"match_phrase_prefix": {"body": {"query": "a b", "max_expansions": "many"}}}),
             json!({"match_phrase": {"body": {"query": "a b", "slop": "two"}}}),
@@ -6031,11 +5329,6 @@ mod tests {
             );
         }
 
-        // `max_expansions: 0` is a 400 on `multi_match`
-        // (MultiMatchQueryBuilder.java:389 rejects `<= 0`) and ACCEPTED on
-        // `match_phrase_prefix` (MatchPhrasePrefixQueryBuilder.java:118
-        // rejects only `< 0`). The asymmetry is ES's; XERJ mirrors it rather
-        // than inventing a rule ES does not have.
         let node = q(json!({"match_phrase_prefix": {"body": {"query": "a b",
                                                              "max_expansions": 0}}}));
         assert!(
@@ -6345,10 +5638,6 @@ mod tests {
 
     #[test]
     fn test_constant_score() {
-        // constant_score keeps its Constant wrapper: ES scores every hit as
-        // exactly `boost` (default 1.0), NOT the inner query's score — the
-        // old flatten returned the inner term's brute score (live-diverged
-        // vs ES 8.13.4). Matching fast paths peel the wrapper instead.
         let node = q(json!({
             "constant_score": {
                 "filter": {"term": {"status": "active"}},
@@ -6379,9 +5668,6 @@ mod tests {
 
     #[test]
     fn test_has_child_rejected() {
-        // Parent-child joins are not materialized in XERJ; parsing must
-        // fail loud (400) rather than build an AST node that silently runs
-        // the inner query on flat docs.
         let err = parse_query(&json!({
             "has_child": {
                 "type": "answer",
@@ -6414,10 +5700,6 @@ mod tests {
 
     #[test]
     fn test_query_string() {
-        // `field:value AND field:value` is lowered into a Bool tree by
-        // try_lower_query_string so the FTS / planner fast paths apply.
-        // The opaque QueryString variant is kept only for inputs the
-        // lowerer can't translate.
         let node = q(json!({
             "query_string": {
                 "query": "title:rust AND body:ownership",
@@ -6737,9 +6019,6 @@ mod tests {
             other => panic!("expected Match on body, got {other:?}"),
         }
 
-        // With no `fields` and no `default_field` nothing changes: the
-        // field-less `"*"` placeholder is still what an unqualified clause
-        // resolves to.
         match qs("hello") {
             QueryNode::Match { field, .. } => assert_eq!(field, "*"),
             other => panic!("expected Match on *, got {other:?}"),
@@ -6809,9 +6088,6 @@ mod tests {
 
     #[test]
     fn test_query_string_range_date() {
-        // Date bounds resolve with ES rounding semantics: `>` (exclusive
-        // lower) rounds UP to the last ms of the covered day, `>=`/`<=`
-        // round down/up respectively — live-verified vs ES 8.13.4.
         let (field, gt, ..) = expect_range(qs("ts:>2020-01-01"));
         assert_eq!(field, "ts");
         assert_eq!(gt, Some(json!("2020-01-01T23:59:59.999Z")));
@@ -7416,16 +6692,8 @@ mod tests {
     /// `MAX_QUERY_DEPTH` (64) and falls back to the opaque `QueryString` path.
     #[test]
     fn test_query_string_deep_paren_nesting_does_not_overflow() {
-        // 5000 nested parens is well above the 64-depth cap but well below
-        // the stack-overflow threshold (~100 k). Pre-fix this would have
-        // recursed 5000 deep; post-fix the depth guard trips at 64 and the
-        // parser falls back to QueryString without crashing.
         let deep = "(".repeat(5000) + "a" + &")".repeat(5000);
         let node = q(json!({"query_string": {"query": &deep}}));
-        // The fallback is opaque QueryString (the depth guard returns None
-        // from parse_qs_unary, try_lower_query_string returns Ok(None), and
-        // parse_query_string wraps the raw query in QueryNode::QueryString).
-        // It must NOT panic / abort.
         match &node {
             QueryNode::QueryString { query, .. } => assert_eq!(query, &deep),
             other => panic!("expected QueryString fallback, got {other:?}"),
@@ -7579,16 +6847,6 @@ mod tests {
     }
 
     /// Regression for the crash the `query_string` fuzz target found (#207).
-    ///
-    /// The tokeniser walks bytes and slices `&q[start..i]` as a `&str`, and it
-    /// used to break on `is_whitespace()` — which is true for Latin-1 NBSP
-    /// (0xA0). In valid UTF-8 that byte is only ever a *continuation* byte, so
-    /// `_٠` (U+0660, encoded D9 A0) stopped the scan between the two bytes and
-    /// the slice panicked on a character boundary. `query_string` is reachable
-    /// unauthenticated from a request body and from `?q=`, and the release
-    /// profile sets `panic = "abort"` — so this was the process, not a 400.
-    ///
-    /// Before the fix these abort the test process rather than failing.
     #[test]
     fn a_non_ascii_query_string_is_parsed_or_refused_but_never_panics() {
         // The character libFuzzer landed on, plus other multi-byte widths and
@@ -7630,12 +6888,6 @@ mod tests {
 
     /// Names in `parse_query`'s dispatch table, read out of this file's own
     /// source at compile time.
-    ///
-    /// A pattern line is one whose text before `=>` is nothing but quoted
-    /// string literals, `|` and whitespace — which is true of every match arm
-    /// head and of no arm body, so no marker comments are needed and nothing
-    /// has to be kept in sync by hand. The scan is bounded by the `match` head
-    /// and the catch-all arm that closes it.
     fn dispatch_table_names() -> Vec<String> {
         const SRC: &str = include_str!("parser.rs");
         const START: &str = "match query_type.as_str() {";
@@ -7681,10 +6933,6 @@ mod tests {
 
     /// The drift guard. `SUPPORTED_QUERY_TYPES` + `REJECTED_QUERY_TYPES` must
     /// be exactly the dispatch table — no more, no less.
-    ///
-    /// Without this, adding a `parse_query` arm leaves every published list
-    /// silently short (the pipeline-aggregation half of issue #211) and
-    /// deleting one leaves them advertising a query that 400s.
     #[test]
     fn dispatch_table_matches_capability_manifest() {
         use std::collections::BTreeSet;
@@ -7735,9 +6983,6 @@ mod tests {
     /// relabelled supported with the whole manifest suite green.
     #[test]
     fn manifest_labels_match_observed_behaviour() {
-        // `{ "<type>": {} }` — the minimal body that reaches the dispatch arm.
-        // Most arms then reject it for missing parameters; what matters here is
-        // only whether the *type* was recognised.
         fn bare(name: &str) -> Value {
             let mut obj = serde_json::Map::new();
             obj.insert(name.to_string(), json!({}));
@@ -7751,15 +6996,6 @@ mod tests {
                     "`{name}` is listed as supported but parse_query rejects it as unknown: {t}"
                 );
             }
-            // The unknown-query-type check alone does not prove the *supported*
-            // label: a type that is recognised and then refused with a 400 —
-            // exactly what `has_child` does — never produces
-            // `UnknownQueryType`, so moving it into SUPPORTED_QUERY_TYPES used
-            // to pass here and then oblige the docs guard to publish it as a
-            // capability. That is the #211 defect in the direction this test
-            // exists to catch, so the refusal wording is checked too: the
-            // phrase REJECTED_QUERY_TYPES is required to carry is the phrase
-            // SUPPORTED_QUERY_TYPES is forbidden to carry.
             if let Some(e) = &err {
                 let msg = e.to_string();
                 assert!(
@@ -7939,9 +7175,6 @@ mod tests {
                 "flags `{flags}` enables PREFIX: {leaf:?}"
             );
         }
-        // The integer bit mask form (Lucene SimpleQueryParser): 0 = NONE,
-        // 8 = PREFIX_OPERATOR, 16 = PHRASE_OPERATOR, -1 = ALL. 23 is
-        // AND|NOT|OR|PHRASE without PREFIX (#3662 round-2 review).
         for (mask, prefix) in [
             (0, false),
             (1 | 2 | 4, false),

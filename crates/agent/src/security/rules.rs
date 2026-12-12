@@ -1,22 +1,4 @@
 //! Scoped "allow-always" approval rules for tool invocations.
-//!
-//! A [`RuleSet`] holds a list of [`ToolRule`]s. Each rule names a tool (exact
-//! name or a `*` glob), may narrow the match with an argument predicate, is
-//! scoped to a [`RuleScope`], and carries an [`RuleEffect`]. [`RuleSet::decide`]
-//! evaluates a tool call against the rules and returns a [`Decision`].
-//!
-//! Precedence is explicit and total:
-//!
-//! 1. An explicit [`RuleEffect::Deny`] matches beat any [`RuleEffect::Allow`].
-//! 2. Among rules with the same effect, the most specific rule wins. Specificity
-//!    is evaluated lexicographically: narrower scope first, then "has an
-//!    argument predicate".
-//! 3. When nothing matches, the answer is [`DecisionEffect::Ask`].
-//!
-//! The rule set also keeps a capacity-bounded, oldest-first audit ring that
-//! records every decision, and can be saved to / loaded from a JSON file. A
-//! malformed file never panics: unparseable entries are skipped and reported as
-//! warnings while the remaining entries are kept.
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -46,10 +28,6 @@ impl RuleScope {
     }
 
     /// Whether a rule carrying `self` applies to a call made in `requested`.
-    ///
-    /// A [`RuleScope::Global`] rule applies everywhere. A workspace or session
-    /// rule applies only when the requested scope is the same and names the same
-    /// workspace or session.
     pub fn matches(&self, requested: &RuleScope) -> bool {
         match self {
             RuleScope::Global => true,
@@ -123,9 +101,6 @@ impl ArgMatch {
 }
 
 /// A predicate over one JSON argument key.
-///
-/// Predicates apply to string-valued arguments only: an argument that is
-/// missing, or whose value is not a JSON string, never matches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArgPredicate {
     /// The argument key to inspect.
@@ -244,10 +219,6 @@ impl ToolRule {
 }
 
 /// Glob match supporting `*` as "any run of characters" (including empty).
-///
-/// The matcher backtracks on the most recent `*`, so literal segments must
-/// appear in order: `*a*b` rejects `ba` instead of scanning for `a` and then
-/// finding `b` anywhere after it.
 fn glob_match(pattern: &str, text: &str) -> bool {
     if pattern == "*" {
         return true;
@@ -351,8 +322,6 @@ impl RuleSet {
     }
 
     /// Add `rule`, assigning an id when it does not already carry one.
-    ///
-    /// Returns the id the rule is stored under.
     pub fn add(&mut self, mut rule: ToolRule) -> String {
         if rule.id.trim().is_empty() {
             self.next_id += 1;
@@ -376,8 +345,6 @@ impl RuleSet {
     }
 
     /// Evaluate a tool call and record it in the audit ring.
-    ///
-    /// See the module docs for the precedence rules.
     pub fn decide(&self, tool: &str, args: &serde_json::Value, scope: &RuleScope) -> Decision {
         let matching: Vec<&ToolRule> = self
             .rules
@@ -474,20 +441,12 @@ impl RuleSet {
     }
 
     /// Read rules from the JSON file at `path`.
-    ///
-    /// Returns the parsed set plus one warning per entry that could not be
-    /// parsed. Only I/O failures are returned as errors; a syntactically broken
-    /// file yields an empty set and a warning.
     pub fn load(path: &Path) -> std::io::Result<(RuleSet, Vec<String>)> {
         let text = fs::read_to_string(path)?;
         Ok(Self::from_json_str(&text))
     }
 
     /// Parse rules from a JSON string, tolerating individual bad entries.
-    ///
-    /// Accepts either a top-level array of rules or an object with a `rules`
-    /// array. Each entry is parsed independently; failures are skipped and
-    /// described in the returned warnings.
     pub fn from_json_str(text: &str) -> (RuleSet, Vec<String>) {
         let mut set = RuleSet::new();
         let mut warnings = Vec::new();

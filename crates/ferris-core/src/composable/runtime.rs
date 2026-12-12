@@ -1,13 +1,4 @@
 //! A small live composition runtime.
-//!
-//! This is the driver that turns the primitives (context, effects, epochs,
-//! dependency index) into behavior. It owns fibers, activates components when
-//! their hard dependencies are available, reloads them when a provider changes,
-//! and suspends them when a provider disappears.
-//!
-//! It is deliberately host-agnostic: a component is a closure over a Context.
-//! The BSH host can adapt its install path to this runtime without moving the
-//! package, trust, or capability layers.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -210,16 +201,10 @@ impl CompositionRuntime {
         let context = Context::root(Arc::clone(&self.services), scope);
         let mut fiber = Fiber::with_context(id, context.clone());
         fiber.set_inject(inject);
-        // Snapshot the dependency generations before applying. Without this the
-        // new fiber would start with an empty epoch and a later provider
-        // removal would look like Noop.
         let _ = fiber.refresh(&self.services);
         fiber.transition(FiberState::Loading)?;
         if let Err(message) = component.apply(&context) {
             let _ = fiber.transition(FiberState::Failed);
-            // Effects registered before the failing step must be torn down
-            // before activation reports failure; awaiting disposal also keeps
-            // async cleanups from outliving the failed activation.
             if let Err(cleanup) = fiber.dispose_async().await {
                 return Err(RuntimeError::Apply(format!(
                     "{message}; cleanup failed: {cleanup}"

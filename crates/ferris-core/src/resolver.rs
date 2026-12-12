@@ -1,12 +1,5 @@
 //! Dependency and version resolution, plus the lockfile that makes an
 //! installed set reproducible.
-//!
-//! Resolution is a depth-first walk over the dependency graph. Each extension
-//! has exactly one selected version, the highest available that satisfies every
-//! range pointing at it. A later range that excludes the selected version is a
-//! conflict rather than a second copy of the same id, because two versions of
-//! one extension registered in one host would share a storage namespace and a
-//! tool namespace.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -184,10 +177,6 @@ const MAX_RESOLUTION_ATTEMPTS: usize = 64;
 /// Resolve a set of root extensions against the packages available to the
 /// store. Roots are installed packages the host intends to load; their
 /// transitive dependencies are added from the same pool.
-///
-/// Roots are sorted first, so the resolved set does not depend on the order the
-/// caller names them. A later constraint that excludes a greedy choice retries
-/// with that version excluded instead of failing the whole resolution.
 pub fn resolve(available: &[Package], roots: &[ExtensionId]) -> Result<Resolution, ExtensionError> {
     let mut pool: BTreeMap<String, BTreeMap<Version, &Package>> = BTreeMap::new();
     for package in available {
@@ -234,9 +223,6 @@ pub fn resolve(available: &[Package], roots: &[ExtensionId]) -> Result<Resolutio
                     break;
                 }
                 Err(SolveConflict::Fatal(error)) => {
-                    // Excluding a version can leave no candidate for an earlier
-                    // constraint; report the conflict that caused the exclusion
-                    // rather than the now-empty range.
                     if matches!(error, ExtensionError::NoMatchingVersion { .. }) && last.is_some() {
                         return Err(last.take().expect("checked above"));
                     }

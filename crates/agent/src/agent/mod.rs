@@ -7,6 +7,8 @@ pub mod generation;
 pub mod hooks;
 pub mod plugin;
 pub mod prompts;
+/// The `model:` tune a workspace file or a skill manifest may declare.
+pub mod tune;
 
 pub use self::agentic::{
     Agent, AgentConfig, ConditionalPrompt, DEFAULT_SYSTEM_PROMPT, FallbackProvider,
@@ -30,3 +32,7 @@ pub use prompts::{
     compose_system_prompt_with, guidance_for_tool,
 };
 pub use react::llm::{LlmMessage as Message, LlmRequest, LlmResponse, StreamToken};
+pub use tune::{
+    Frontmatter, ModelTune, Sampling, WORKSPACE_FILE, WORKSPACE_TEMPLATE, ensure_workspace_file,
+    split_frontmatter, workspace_tune,
+};

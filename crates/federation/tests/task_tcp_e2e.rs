@@ -1,8 +1,4 @@
 //! Two real Zenoh sessions on loopback carry a task end to end.
-//!
-//! The in-memory wire tests prove the protocol; this one proves it over a real
-//! transport: create on the caller, claim and settle on the peer, then read the
-//! outcome back from the caller.
 
 use std::net::TcpListener;
 use std::sync::Arc;

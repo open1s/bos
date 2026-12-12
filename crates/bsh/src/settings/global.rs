@@ -1,9 +1,4 @@
 //! The global settings file: everything that crosses workspaces.
-//!
-//! `~/.bos/bsh/settings.toml` holds exactly the information that is the same
-//! whichever workspace is open, or that belongs to no workspace at all:
-//! machine preferences, the provider tree, preset definitions, the extension
-//! inventory and the workspace registry. See `docs/bsh-settings-spec.md`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -11,13 +6,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// One automation task: an instruction that runs in a session on a cadence.
-///
-/// The reference keeps a task beside the session it was created in and lists
-/// it on its Automation tasks panel, which is the `session_id` link. The
-/// cadence here is the "every N" family bsh supports, with
-/// `every_seconds == 0` meaning the one-shot `once` rule. The reference also
-/// offers daily, weekdays, weekly and cron rules, which need date and
-/// time-zone arithmetic bsh does not do yet, so they are not drawn.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Schedule {
     /// Stable identifier, unique within the settings file.
@@ -84,11 +72,6 @@ impl GlobalSettings {
     }
 
     /// Append a task under an id the caller minted.
-    ///
-    /// The model's tools mint the id so the tool result can name the task it
-    /// created; the UI leaves it to [`Self::add_schedule`]. Both paths validate
-    /// and store through this one function, so the two editors cannot disagree
-    /// about what a valid task is.
     pub(crate) fn add_schedule_with_id(
         &mut self,
         id: &str,
@@ -122,9 +105,6 @@ impl GlobalSettings {
     }
 
     /// Change fields on one task; `None` leaves that field alone.
-    ///
-    /// Every provided field is validated before the task is touched, so a
-    /// refused edit changes nothing.
     pub(crate) fn edit_schedule(
         &mut self,
         id: &str,
@@ -287,9 +267,6 @@ pub(crate) enum SettingsError {
     /// Two extension entries carried the same id.
     DuplicateExtention(String),
     /// A preset carries a level or a path scope that cannot be honoured.
-    ///
-    /// The message names the preset, the field and the value: a typo is a load
-    /// error, never a silent default.
     InvalidPreset {
         /// The preset id.
         preset: String,
@@ -319,18 +296,6 @@ impl std::fmt::Display for SettingsError {
 impl std::error::Error for SettingsError {}
 
 /// One directory skills are discovered in.
-///
-/// The list of these is ORDERED and the order is the precedence: a skill name
-/// found in an earlier source wins over the same name in a later one, so a
-/// project directory can shadow a shared one without renaming anything. This
-/// mirrors the reference's own root rank table (measured in
-/// `@deepseek-ai/dsh-skill-filesystem`: project `.dsh/skills` 100, project
-/// `.agents/skills` 200, custom 300, user `.dsh/skills` 400, user
-/// `.agents/skills` 500, bundled 600), which the settings file flattens into
-/// one list the reader can reorder and switch off.
-///
-/// `name` is the label the pane shows; `path` is stored as written (a leading
-/// `~` is expanded at read time) so the file stays portable between machines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(deny_unknown_fields)]
@@ -355,9 +320,6 @@ impl Default for SkillSource {
 }
 
 /// A reference to one model in the provider tree.
-///
-/// The session and the workspace both name a model this way. It is a pointer,
-/// never a copy: no base URL or API key travels with it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ModelRef {
     /// The provider id, as it appears in the tree.
@@ -367,19 +329,6 @@ pub(crate) struct ModelRef {
 }
 
 /// The local web-search tool's endpoint, budget and request shape.
-///
-/// The tool itself is registered by the build; this section is what it asks.
-/// The endpoint is a MACHINE fact rather than a workspace one - the same
-/// deployment serves every checkout - so it lives in the global file. The
-/// credential is not here: it is a vault entry, named by
-/// [`crate::vault::WEB_SEARCH_KEY`], because the settings tree stores no secret.
-///
-/// The shape fields exist because search providers disagree about the wire:
-/// DeepSeek's Search API and Tavily are both `POST <base>/search` with
-/// `Authorization: Bearer`, but Tavily names no count field, reads snippets
-/// from `content` and dates from `published_date`, and a self-hosted SearXNG
-/// wants GET with `q=`. Every field's default is the DeepSeek Search API, so a
-/// file that names none of them speaks exactly the shipped wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(deny_unknown_fields)]
@@ -439,18 +388,9 @@ pub(crate) struct GlobalSettings {
     /// Machine preferences: the app's appearance and behaviour.
     pub(crate) general: General,
     /// The skill folder every workspace inherits unless it sets its own.
-    ///
-    /// Retired INPUT: a file that still carries a single directory parses, and
-    /// its value is migrated into `skill_sources` once, at which point this is
-    /// empty and never written back. Kept as an `Option` so "an old file has
-    /// one" is distinguishable from "a new file has none".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) skills_dir: Option<String>,
     /// Every directory skills are discovered in, in precedence order.
-    ///
-    /// The first source wins a name collision. Empty means the reader has not
-    /// opened the Skills pane yet, in which case `skill_sources()` supplies the
-    /// discovered defaults rather than scanning nothing.
     pub(crate) skill_sources: Vec<SkillSource>,
     /// MCP servers every workspace gets, merged with each workspace's own.
     pub(crate) mcp_servers: Vec<serde_json::Value>,
@@ -458,44 +398,18 @@ pub(crate) struct GlobalSettings {
     #[serde(default)]
     pub(crate) federation: FederationSection,
     /// The provider tree, keyed by a concrete provider id.
-    ///
-    /// This is the reader's own document. A provider a plugin contributes does
-    /// NOT live here - see `plugin_providers` - so a reload can rebuild that
-    /// set from the packages without ever rewriting what the user typed.
     pub(crate) providers: BTreeMap<String, Provider>,
     /// Model providers contributed by installed extension packages, keyed by
     /// provider id.
-    ///
-    /// Runtime state, never serialized: the packages on disk are the source of
-    /// truth, and this is the cache a build reads. It is rebuilt wholesale
-    /// whenever the extension inventory is loaded, so uninstalling a package
-    /// removes its providers without a migration.
-    ///
-    /// A plugin provider is looked up by every ``GlobalSettings`` read path
-    /// ([`GlobalSettings::lookup`], the protocol resolution, the model lists)
-    /// AFTER the reader's own tree, so a package can never shadow a provider the
-    /// reader declared by hand.
     #[serde(skip)]
     pub(crate) plugin_providers: BTreeMap<String, Provider>,
     /// Agent presets contributed by installed extension packages.
-    ///
-    /// Runtime state, never serialized; a declared preset with the same id wins.
     #[serde(skip)]
     pub(crate) plugin_presets: BTreeMap<String, Preset>,
     /// Whether a contributed provider needs a credential.
-    ///
-    /// A package that serves an open or anonymous lane declares
-    /// `requiresKey: false`, and this is where the host remembers it. Absent
-    /// ids read as key-bearing, which is the safe default: demanding a key that
-    /// turns out to be unnecessary is a visible refusal, while omitting one that
-    /// was needed is a request that fails at the endpoint.
     #[serde(skip)]
     pub(crate) plugin_provider_keys: BTreeMap<String, bool>,
     /// The extension ids that contributed each plugin provider.
-    ///
-    /// The Models pane draws a provider's origin from this, so a reader can tell
-    /// a plugin's endpoint from their own at a glance, and a preset that allows
-    /// only some extensions can be honoured without a second scan.
     #[serde(skip)]
     pub(crate) plugin_provider_owners: BTreeMap<String, String>,
     /// Agent preset declarations, keyed by preset id. A declaration with the
@@ -510,9 +424,6 @@ pub(crate) struct GlobalSettings {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) extension_market_url: String,
     /// Remote plugin-market index URLs, in display order.
-    ///
-    /// The market fetches each URL on Refresh; nothing is written back into
-    /// this list except the reader's own add/remove actions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) market_indexes: Vec<String>,
     /// The automation tasks: a machine-level instruction and the session it
@@ -526,11 +437,6 @@ pub(crate) struct GlobalSettings {
     #[serde(default)]
     pub(crate) web_search: WebSearchSection,
     /// The model a session uses when it names none of its own.
-    ///
-    /// One machine-wide fallback, so a fresh chat is sendable without picking a
-    /// model every time. A session that picked one in the composer keeps its own
-    /// choice; the default only fills the gap. Absent means the old behaviour:
-    /// a session with no model is refused at send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) default_model: Option<ModelRef>,
     /// The preset a session takes when it names none. The reference keeps this
@@ -577,26 +483,12 @@ pub(crate) enum SecurityProfile {
     Production,
 }
 /// The federation node's persisted settings.
-///
-/// Enabled by default: a node that only answers enrolled peers is harmless
-/// until a peer is enrolled and granted, and having it on means `bsh
-/// federation` and the right panel work out of the box. Set `enabled = false`
-/// to run the app without a node. An empty path means the default under bsh's
-/// own directory, which is the one the `bsh federation` CLI writes.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FederationSection {
     /// Whether this app runs a federation node.
     #[serde(default = "default_true")]
     pub(crate) enabled: bool,
     /// The node profile this machine runs by default.
-    ///
-    /// One profile is one node: its own key, peer store, delegations and audit
-    /// log under `federation/<profile>/`. The empty/default profile keeps the
-    /// old layout (the files directly under `federation/`), so a node created
-    /// before profiles existed keeps its identity. A launch flag or the
-    /// `BSH_FEDERATION_PROFILE` environment variable overrides this for one
-    /// instance - which is what two app windows on one machine use, since they
-    /// share this file.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) profile: String,
     /// Offer trusted peers' capabilities to the model as tools.
@@ -633,9 +525,6 @@ pub(crate) struct FederationSection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tls_verify_name: Option<bool>,
     /// The federation this node advertises membership in, if any.
-    ///
-    /// Membership is metadata; peers still require explicit enrollment and
-    /// grants. Empty means no federation is advertised.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) federation_id: Option<String>,
     /// Install a local knowledge service for peers with a knowledge grant.
@@ -645,10 +534,6 @@ pub(crate) struct FederationSection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) node_name: Option<String>,
     /// Read-only capability ids this node exposes to granted peers.
-    ///
-    /// Empty by default: a node that answers peers must not expose a file
-    /// surface the reader did not choose. Supported: builtin/read_file,
-    /// builtin/read_files, builtin/glob, builtin/grep.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) expose: Vec<String>,
     /// The directory the exposed file tools are confined to.
@@ -670,11 +555,6 @@ pub(crate) struct FederationSection {
     #[serde(default)]
     pub(crate) security: SecurityProfile,
     /// Where the node identity lives: "file" (default) or "keychain".
-    ///
-    /// Keychain uses the platform store (macOS Keychain, Linux Secret Service)
-    /// and falls back to the identity file, with a warning, when the host has no
-    /// usable backend. A read error never falls back, so a present identity is
-    /// not silently replaced.
     #[serde(default = "default_identity_custody")]
     pub(crate) identity_custody: String,
 }
@@ -702,9 +582,6 @@ fn default_remote_deadline_ms() -> u64 {
 impl FederationSection {
     /// Refuse a production configuration whose transport is not authenticated
     /// and encrypted.
-    ///
-    /// Development is deliberately permissive; production fails closed rather
-    /// than starting a plaintext or unauthenticated node.
     pub(crate) fn validate_transport(&self) -> Result<(), String> {
         if !matches!(self.security, SecurityProfile::Production) {
             return Ok(());
@@ -757,9 +634,6 @@ impl FederationSection {
     }
 
     /// Refuse a delegation when remote work is off.
-    ///
-    /// A delegation's deadline is absolute, not a duration, so it is not compared
-    /// to the wall-clock cap; the owner enforces its own deadline.
     pub(crate) fn admits_delegation(&self) -> Result<(), &'static str> {
         if !self.remote_work_enabled() {
             return Err("remote work is disabled on this node");
@@ -819,15 +693,6 @@ fn default_preset() -> String {
 }
 
 /// The executor directories a fresh install looks in, in precedence order.
-///
-/// The framework's own directory leads because it is the one this build owns and
-/// writes: `~/.bos/skills`. The rest are the directories other agent runtimes
-/// on the machine keep their skills in, in the reference's own rank order
-/// (measured in `@deepseek-ai/dsh-skill-filesystem`: user `~/.dsh/skills` 400,
-/// user `~/.agents/skills` 500), followed by the wider set the pane offers.
-/// Each is only a CANDIDATE: discovery keeps a source whose directory exists and
-/// silently drops one that does not, so a machine that never installed Codex
-/// shows no Codex card and, importantly, nothing is created.
 pub(crate) const EXECUTOR_DIRS: &[(&str, &str)] = &[
     ("Bos", "~/.bos/skills"),
     ("DSH", "~/.dsh/skills"),
@@ -853,10 +718,6 @@ pub(crate) fn source_name_for(path: &str) -> String {
 }
 
 /// The executor directories that exist on this machine, in rank order.
-///
-/// Existence is the only test: a directory that is not there is not a source, so
-/// a fresh install shows the framework directory (created by this build on
-/// demand) and whatever else the machine actually has. Nothing is created here.
 pub(crate) fn default_skill_sources() -> Vec<SkillSource> {
     EXECUTOR_DIRS
         .iter()
@@ -870,21 +731,12 @@ pub(crate) fn default_skill_sources() -> Vec<SkillSource> {
 }
 
 /// Whether a stored directory path exists, expanding a leading tilde.
-///
-/// The framework directory counts as existing even before its first skill is
-/// written, because this build owns it and the pane should show where skills
-/// would go rather than an empty rail on a fresh install.
 fn source_exists(path: &str) -> bool {
     let expanded = PathBuf::from(shellexpand::tilde(path).into_owned());
     expanded.is_dir() || path.trim().trim_end_matches('/') == "~/.bos/skills"
 }
 
 /// Machine preferences and window state.
-///
-/// None of these is workspace configuration: they are the machine's own
-/// choices plus what was last on screen (`active_workspace`,
-/// `active_session`), which several concurrent sessions make a view fact
-/// rather than a workspace setting.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(deny_unknown_fields)]
@@ -926,88 +778,29 @@ pub(crate) struct General {
     /// Show the coding view: the trajectory tab and the Agent preset switch.
     pub(crate) developer_tools: bool,
     /// Register the turn's tools through the capability model.
-    ///
-    /// Opt-in: the composed registry validates, classifies, and dispatches
-    /// through a provider. Live extension tools are included as shims, but the
-    /// whole surface becomes async, so a host that inspects the registry
-    /// synchronously sees a different shape. A build opts in without a fork;
-    /// the raw registry remains the bounded compatibility path.
     #[serde(default)]
     pub(crate) capability_registry: bool,
     /// Whether presets apply at all: the master switch over the whole system.
-    ///
-    /// ABSENT means enabled, so a file written before this field existed keeps
-    /// applying the preset it selects. `Some(false)` keeps the SELECTION - the
-    /// session's own preset and the global default - exactly as it was while
-    /// applying NONE of it: no permission ceiling, no read/write/deny scope, no
-    /// preset egress intersection, no tool, skill, MCP or extension switching,
-    /// no preset sandbox arm and no preset policy module. The declarations are
-    /// still loaded and validated (a broken one is still a load error, so the
-    /// reader can fix it); they are simply inert.
-    ///
-    /// One fact, one switch: the selection is never cleared to apply this, which
-    /// is what makes turning presets back on restore the previous preset rather
-    /// than fall back to the built-in default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) presets_enabled: Option<bool>,
     /// Whether heel is applied at all: the master switch over the SANDBOX.
-    ///
-    /// ABSENT means enabled, so a file written before this field existed keeps
-    /// confining the shell exactly as it did. `Some(false)` is a WIDENING that
-    /// wins over every preset's `sandbox` arm: the shell and the terminal run
-    /// unconfined (the bare spec), whatever a preset declares, including
-    /// `sandbox = "heel"`. It does NOT switch presets off - the permission
-    /// ceiling, the path scopes, the tool sets, the policy modules and
-    /// `policy_mode` all still apply, the Rego tool boundary still refuses the
-    /// paths and endpoints a command line names, and the browser's own loopback
-    /// gate is untouched because it is not heel.
-    ///
-    /// A preset's `sandbox = "none"` is unaffected: it was already unconfined.
-    /// At full access the switch changes nothing, so the attribution stays the
-    /// permission's release rather than claiming this switch did it.
-    ///
-    /// One fact, one switch, and the same absent-means-on rule the preset switch
-    /// uses, which is what makes an enabled file mirror a fresh one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sandbox_enabled: Option<bool>,
     /// How the Diff pane presents a comparison: "unified" or "split".
-    ///
-    /// The reference's review pane carries the same two-way choice
-    /// (`review.unified` / `review.split`) and keeps it for the reader rather
-    /// than per file, so it is one preference here too. Unknown values fall
-    /// back to unified, which is the reference's own default.
     pub(crate) diff_mode: String,
     /// Whether the Diff pane wraps long lines.
-    ///
-    /// The reference's third view control (`review.wrapAria`): a diff of a wide
-    /// file is unreadable without it, and a diff of a narrow one is noisier
-    /// with it, so the reader decides.
     pub(crate) diff_wrap: bool,
     /// The session-list ordering a reader chose.
     pub(crate) session_sort: String,
     /// The application the workspace was last opened in, by catalog id.
-    ///
-    /// The reference remembers the last successful directory choice in
-    /// `dsh.open-in-app.choice` and falls back to the first offered
-    /// application; bsh's store is the settings file. Empty means no choice
-    /// has been made yet.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) open_in_app: String,
     /// Whether the Workspace Launcher opens on the Start surface at launch.
-    ///
-    /// This is a window/layout preference, not a workspace fact: it decides
-    /// whether the right column starts on the launcher instead of closed. The
-    /// launcher's own checkbox writes it, and the next launch reads it.
     #[serde(default = "default_true")]
     pub(crate) launcher_on_start: bool,
     /// The workspace that was open; empty while none is registered.
     pub(crate) active_workspace: String,
     /// The session last on screen; empty while none has been selected.
-    ///
-    /// A window/layout fact, not a workspace setting: several sessions in one
-    /// workspace may run at the same time, and which one is being READ is the
-    /// window's state. It therefore rides here with the other machine
-    /// preferences, and the workspace document carries no session identity.
     pub(crate) active_session: String,
 }
 
@@ -1049,21 +842,11 @@ impl Default for General {
 
 impl General {
     /// Whether presets apply, with the absent value resolving to enabled.
-    ///
-    /// The ONE reader of the master switch: resolution, the pane and the
-    /// composer chip all ask this instead of comparing `presets_enabled`
-    /// against `Some(true)`, so "absent" cannot mean different things in
-    /// different places.
     pub(crate) fn presets_active(&self) -> bool {
         self.presets_enabled.unwrap_or(true)
     }
 
     /// Whether heel is applied, with the absent value resolving to enabled.
-    ///
-    /// The ONE reader of the sandbox master switch: resolution, the General row,
-    /// the preset cards, the confirmation gate and the composer all ask this
-    /// instead of comparing `sandbox_enabled` against `Some(true)`, so "absent"
-    /// cannot mean different things in different places.
     pub(crate) fn sandbox_active(&self) -> bool {
         self.sandbox_enabled.unwrap_or(true)
     }
@@ -1075,10 +858,6 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// One provider: one connection, and the models reached through it.
-///
-/// The connection lives here rather than on each model so that a gateway is
-/// declared once. Two models on one gateway share its base URL and the vault
-/// entry named here.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Provider {
@@ -1088,19 +867,10 @@ pub(crate) struct Provider {
     /// The API base URL.
     pub(crate) base_url: String,
     /// The vault entry id this provider reads its API key from.
-    ///
-    /// The secret itself never lives in this file. When no id is named the
-    /// provider falls back to the conventional `provider:<id>:api_key` entry,
-    /// which is where the old migration filed a moved key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) api_key_vault: Option<String>,
     /// A plaintext key from a settings document written before the vault became
     /// the only credential source.
-    ///
-    /// Accepted so an old file still parses, never written back, and never used
-    /// to authenticate: a credential comes from `api_key_vault` or the
-    /// conventional vault entry. It survives in memory only long enough for the
-    /// session store to scrub it from transcripts.
     #[serde(rename = "api_key", default, skip_serializing)]
     pub(crate) legacy_api_key: Option<String>,
     /// Whether the user declared this connection by hand instead of picking
@@ -1113,20 +883,9 @@ pub(crate) struct Provider {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) api_mode: Option<String>,
     /// Whether the endpoint needs a credential.
-    ///
-    /// Absent reads as key-bearing, which is the safe default for a provider a
-    /// reader declared by hand. A package that serves an open or anonymous
-    /// lane declares `requires_key: false` in its provider descriptor, and the
-    /// build then sends no credential instead of inventing a missing-key
-    /// refusal for an endpoint that was never going to receive one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) requires_key: Option<bool>,
     /// The models this provider offers, keyed by nickname.
-    ///
-    /// Flattened: a model sits directly under its provider, so the file reads
-    /// `[providers.nvidia."glm-5.3-flash"]` rather than requiring a `models`
-    /// table between them. A misspelled provider field is therefore collected
-    /// here and then refused for carrying no model id, rather than ignored.
     #[serde(flatten)]
     pub(crate) models: BTreeMap<String, ModelEntry>,
 }
@@ -1158,12 +917,6 @@ pub(crate) struct ModelEntry {
 }
 
 /// The shell sandbox a preset asks for.
-///
-/// This is a POLICY choice, not a build flag: heel remains the one sandbox
-/// implementation and a required dependency. `Heel` asks for confinement even
-/// when the session's permission would otherwise release it; `Off` asks for an
-/// unconfined shell and is only permitted under a full-access ceiling, because
-/// turning confinement off can otherwise only widen what the session may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) enum SandboxChoice {
     /// Confine shell commands with heel.
@@ -1215,18 +968,6 @@ impl<'de> Deserialize<'de> for SandboxChoice {
 }
 
 /// What a policy refusal means for the call that met it.
-///
-/// This is a PRESET-level choice, and it is applied once, at the policy build
-/// every tool's question passes through. `Required` - the default, and what
-/// every preset written before this field meant - stops the call and returns
-/// the refusal. `Advisory` records the same refusal in the audit and the pane's
-/// warning ring, then lets the call proceed: the preset author asked to be told,
-/// not obeyed.
-///
-/// Advisory relaxes only the modules THE PRESET contributes (its scope, its
-/// egress, its named guard modules and its custom Rego). The baseline, the
-/// session tier and the workspace policy are never advisory, so a preset cannot
-/// use this mode to exceed the session's permission or leave the workspace.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum PolicyMode {
@@ -1251,10 +992,6 @@ impl PolicyMode {
 pub(crate) const MAX_PRESET_LEVEL: u8 = 4;
 
 /// Read a preset's `level`.
-///
-/// An integer 0..=4 is the documented form. The names an older declaration may
-/// carry are accepted and mapped onto the same scale so an existing settings
-/// file keeps loading; an unknown value is an error, never a silent default.
 fn deserialize_level<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1339,19 +1076,6 @@ where
 }
 
 /// One agent preset: the plugin composition a session runs under.
-///
-/// Measured from the reference (`@deepseek-ai/dsh-agent-preset`): the
-/// declaration's fields are exactly `id`, `plugins`, `name`,
-/// `description` and `order`. There is deliberately **no model, no system
-/// prompt and no step cap** - the mounted plugins own the model-visible tools
-/// and prompt sections, and the model is session and workspace state. A shipped
-/// preset publishes no `name`: the dictionaries carry its copy.
-///
-/// BSH adds three fields the reference does not have: `policy`, a Rego module
-/// the preset may contribute; `trusted`, the reader's explicit permission for
-/// it to apply (an untrusted policy is ignored, never failed); and `sandbox`,
-/// the per-preset heel choice, which may narrow to heel or widen to an
-/// unconfined shell only under a full-access ceiling.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(deny_unknown_fields)]
@@ -1371,13 +1095,6 @@ pub(crate) struct Preset {
     pub(crate) order: Option<i64>,
     /// Authorization level, 0..=4. Absent DERIVES it from what the preset
     /// actually grants ([`Preset::derived_level`]).
-    ///
-    /// The levels are documented in [`PRESET_LEVELS`] and in the crate's
-    /// `docs/preset-authorization-plan.md`: 0 inspect grants nothing, 1
-    /// read-only reads the workspace, 2 standard writes inside it with a
-    /// confined shell, 3 elevated holds a full-access ceiling while the shell
-    /// stays confined, and 4 full-access releases the shell. A value outside
-    /// 0..=4 is a LOAD error naming the field, never a silent clamp.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1391,12 +1108,6 @@ pub(crate) struct Preset {
     pub(crate) permission: Option<String>,
     /// The shell sandbox this preset asks for, or none to inherit today's
     /// behaviour (heel whenever the effective permission confines).
-    ///
-    /// `heel` is the narrowing arm: it confines even a full-access session.
-    /// `none` is the widening arm and is only permitted when the preset
-    /// declares `permission = "danger-full-access"` AND the session resolves to
-    /// full access; any narrower ceiling refuses the preset with rule
-    /// `preset-sandbox-widens` and keeps the shell confined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sandbox: Option<SandboxChoice>,
     /// Read roots, workspace-relative. None inherits the workspace; an empty
@@ -1412,11 +1123,6 @@ pub(crate) struct Preset {
     pub(crate) deny: Vec<String>,
     /// Egress allowlist. None inherits the workspace allowlist; an empty list
     /// denies all egress; entries are intersected with the workspace list.
-    ///
-    /// "Inherits" is itself tri-state on the workspace side: no
-    /// `.bsh/egress-allowlist` file leaves the reach UNRESTRICTED, a present
-    /// file with no rule is a deliberate deny-all, and a present file with
-    /// rules is the allowlist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) egress: Option<Vec<String>>,
     /// Whether hosted web search is offered. None inherits the model setting.
@@ -1463,53 +1169,23 @@ pub(crate) struct Preset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) system_prompt: Option<String>,
     /// Whether this preset's persona IS the whole system prompt.
-    ///
-    /// The reference's persona row carries the same flag
-    /// (`complete: true`, only its `minimal` preset sets it): the persona is
-    /// restored as the sole prompt section, so the harness identity, the
-    /// standing workflow and every tool-guidance section are suppressed. It is
-    /// off by default, and it applies only when this preset actually ships a
-    /// [`Self::system_prompt`]; otherwise the workspace persona and its own
-    /// complete flag decide.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) complete: bool,
     /// A Rego module this preset contributes as a policy source.
-    ///
-    /// It may only NARROW the workspace/baseline policy: composition is
-    /// intersection. It is ignored until [`Preset::trusted`] is true, so a
-    /// preset edited into the settings file cannot silently take authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) policy: Option<String>,
     /// Whether the reader trusted this preset to contribute its policy.
-    ///
-    /// A preset with no policy needs no trust. The agent-presets pane writes
-    /// this flag through an explicit control; the value is persisted with the
-    /// preset declaration.
     #[serde(default)]
     pub(crate) trusted: bool,
 }
 
 impl Preset {
     /// The authorization level in force.
-    ///
-    /// A declared level wins; an absent one is DERIVED, never defaulted to a
-    /// number the preset's own facts contradict.
     pub(crate) fn effective_level(&self) -> u8 {
         self.level.unwrap_or_else(|| self.derived_level())
     }
 
     /// Derive the level from what this preset actually grants.
-    ///
-    /// The derivation is deliberately conservative: it reads the DECLARATION,
-    /// not a session, so the same preset grades the same way in every chat.
-    ///
-    /// | Level | Shipped | What it grants |
-    /// |---|---|---|
-    /// | 0 | - | nothing: no bundles, tools, MCP servers, extensions, reads, writes, egress or hosted search |
-    /// | 1 | read-only | reads the workspace (or its declared read scope); no writes, no shell, no local egress |
-    /// | 2 | standard, federation, creator | the session tier capped by the preset: workspace writes and a confined shell |
-    /// | 3 | - | a full-access CEILING with `sandbox = "heel"`: the tier is released but the shell stays confined |
-    /// | 4 | - | a full-access ceiling with the shell released (`sandbox` absent or `none`) |
     pub(crate) fn derived_level(&self) -> u8 {
         let permission = self.permission.as_deref().map(str::trim);
         if permission == Some("danger-full-access") {
@@ -1540,10 +1216,6 @@ impl Preset {
     }
 
     /// Validate every path-scope entry in this declaration.
-    ///
-    /// Returns the first problem as (field, entry, why). The caller prefixes the
-    /// preset id, so the load error names the declaration, the field and the
-    /// value a reader has to fix. Nothing is ever dropped or defaulted.
     pub(crate) fn scope_problem(&self) -> Option<(&'static str, String, String)> {
         let fields: [(&'static str, Option<&Vec<String>>); 3] = [
             ("read", self.read.as_ref()),
@@ -1564,13 +1236,6 @@ impl Preset {
     }
 
     /// Render this declaration as a full, annotated TOML template.
-    ///
-    /// Every field is present: a set field is an active assignment, an unset one
-    /// is a commented example. Opening the editor and saving without changing a
-    /// commented field therefore keeps "inherit" instead of silently turning it
-    /// into a value, while a reader can still discover every option. The output
-    /// parses back into the same declaration; a multi-line `policy` or
-    /// `system_prompt` normalizes its trailing newline.
     pub(crate) fn to_toml_template(&self) -> String {
         let mut out = String::from(
             "# Custom agent preset. Every field is optional.\n\
@@ -1830,12 +1495,6 @@ fn push_policy(out: &mut String, policy: Option<&str>) {
 }
 
 /// The presets the binary itself ships, as (id, mounted plugins).
-///
-/// The reference ships four - `standard`, `ptc`, `minimal` and
-/// `cordis`. BSH's batch-and-delegate preset is named `federation` (the
-/// legacy id `ptc` still loads as an alias); `minimal` and `cordis` mount
-/// against host planes this deployment composes nowhere, so shipping either
-/// would be a name with nothing behind it.
 const BUILT_IN_PRESET_IDS: &[&str] = &["standard", "federation", "creator", "read-only"];
 
 /// The canonical id of a preset: the legacy `ptc` name loads as
@@ -1856,56 +1515,14 @@ fn preset_deny_paths() -> Vec<String> {
 }
 
 /// The shipped declaration for an id, or none.
-///
-/// Standard mounts the three core bundles plus federation, and inherits every
-/// tool, skill, MCP server, extension and the workspace prompt.
-///
-/// # The network policy of a shipped preset
-///
-/// Each shipped preset carries a network policy that matches what it actually
-/// does, derived from the tools it keeps, not guessed:
-///
-/// - `standard` and `ptc` ALLOW NETWORK ACCESS BY DEFAULT: they keep the `shell`
-///   bundle (`bash` can reach the network through its own client) and the MCP
-///   servers, and both declare `web_search = true` (the LOCAL search tool -
-///   see `crate::web`). They declare NO `egress`
-///   field, which INHERITS the workspace allowlist - so the reach is the
-///   workspace's own decision and the preset does not narrow it. On a FRESH
-///   workspace there is no allowlist file, and the tri-state reads that as
-///   UNRESTRICTED egress: that is what "allowed by default" means here. Once a
-///   file exists the same inheritance is constrained by it, and a preset can
-///   never widen that floor. `creator` is the same.
-/// - `read-only` keeps only the read-side tools (`glob`, `grep`, `read_file`,
-///   `read_files`, `list_dir`), `update_plan` and the two goal tools - none of
-///   which opens a socket - so it declares `egress = []`, which DENIES ALL
-///   local egress. A
-///   read of the workspace needs no network, and the derived proxy set is
-///   empty, so the kernel denies outbound traffic with no proxy running.
-///
-/// The `egress` field governs every tool that opens a socket under this host -
-/// the shell, MCP and the local `web_search` tool - and `web_search` decides
-/// only whether the model is offered search at all. That is why `read-only` can
-/// deny egress and stay coherent: it also declines the search grant.
-///
-/// A preset may also declare its network reach as a non-empty list: entries are
-/// intersected with the workspace allowlist, never unioned with it, so a preset
-/// can narrow the workspace's reach and never widen it.
 pub(crate) fn built_in_preset(id: &str) -> Option<Preset> {
     let id = canonical_preset_id(id);
-    // Federation rides the everyday presets: its node is on by default (it
-    // only answers enrolled peers), and a model that cannot see the delegation
-    // tools cannot use the feature at all. A preset that wants a turn with no
-    // federation drops the bundle from its own plugin list, and the reader can
-    // switch the extension off in Settings > Extensions.
     let standard_bundles = vec![
         "shell".to_string(),
         "files".to_string(),
         "plan".to_string(),
         "schedule".to_string(),
         "federation".to_string(),
-        // Agent-authored surfaces ride the everyday write presets for the same
-        // reason federation does: a model that cannot see the bundle cannot
-        // use the feature at all. Read Only drops it with the writes gate.
         "surface".to_string(),
     ];
     let standard_guard = || {
@@ -1920,20 +1537,7 @@ pub(crate) fn built_in_preset(id: &str) -> Option<Preset> {
             plugins: standard_bundles,
             deny: standard_guard().0,
             builtin_policy: standard_guard().1,
-            // No `egress` field: Standard keeps the shell and the MCP servers,
-            // so it ALLOWS NETWORK ACCESS by inheriting the workspace
-            // allowlist. It cannot grant more than the workspace does - a
-            // preset only ever narrows - so "allowed by default" means it does
-            // not restrict here, not that it widens the workspace floor.
-            //
-            // Web search is STATED rather than left to the workspace default:
-            // Standard is the everyday preset and search is part of what it is
-            // for, so the Details row shows the grant instead of a reader
-            // inferring it from a switch somewhere else.
             web_search: Some(true),
-            // Standard keeps the federation queries but not distributed
-            // delegation: work stays on this node unless the reader picks
-            // the Federation preset.
             distributed_delegate: Some(false),
             order: Some(10),
             ..Preset::default()
@@ -1943,9 +1547,6 @@ pub(crate) fn built_in_preset(id: &str) -> Option<Preset> {
             plugins: standard_bundles,
             deny: standard_guard().0,
             builtin_policy: standard_guard().1,
-            // No `egress` field, exactly as Standard: PTC batches the same
-            // tools including the shell, so it ALLOWS NETWORK ACCESS by
-            // inheriting the workspace allowlist and narrows nothing.
             web_search: Some(true),
             parallel_tool_calls: Some(true),
             distributed_delegate: Some(true),
@@ -1960,9 +1561,6 @@ pub(crate) fn built_in_preset(id: &str) -> Option<Preset> {
             plugins: standard_bundles,
             deny: standard_guard().0,
             builtin_policy: standard_guard().1,
-            // No `egress` field: Creator authors extensions by installing
-            // packages through the shell, so it needs the workspace's reach and
-            // inherits it.
             web_search: Some(true),
             system_prompt: Some(crate::prompts::preset_persona(
                 crate::prompts::CREATOR_PERSONA,
@@ -1990,13 +1588,6 @@ pub(crate) fn built_in_preset(id: &str) -> Option<Preset> {
             skills: Some(Vec::new()),
             mcps: Some(Vec::new()),
             extensions: Some(Vec::new()),
-            // Local egress is DENIED: every tool this preset keeps reads the
-            // workspace and none opens a socket, so the reach it needs is none.
-            // The empty list is declared, not absent, which is the difference
-            // between "no network" and "inherit the workspace"; the derived
-            // proxy set is empty, so the kernel denies with no proxy running.
-            // Search is OFF for the same reason: the local `web_search` tool is
-            // local network access, and a preset only ever narrows.
             egress: Some(Vec::new()),
             web_search: Some(false),
             builtin_policy: vec![
@@ -2018,18 +1609,6 @@ pub(crate) fn built_in_preset(id: &str) -> Option<Preset> {
 
 /// The providers the binary itself knows how to speak to, as
 /// (id, display name, default base URL, default protocol).
-///
-/// The reference ships a provider directory and offers its entries in the add
-/// card's first mode; this is the honest counterpart here, because these five
-/// are the only vendors `crates/react` can build a client for. A provider that
-/// is not on this list is not refused - it is what the card's custom mode is
-/// for, where the endpoint and the protocol are typed instead of looked up.
-///
-/// The protocol is the value that reaches `AgentConfig::api_mode`: the
-/// OpenAI-based transports dispatch on it across chat, responses and
-/// Anthropic Messages, while the anthropic vendor sends Messages
-/// unconditionally, so the default recorded here is the one its own transport
-/// implements.
 pub(crate) const BUILT_IN_PROVIDERS: &[(&str, &str, &str, &str)] = &[
     (
         "deepseek",
@@ -2059,9 +1638,6 @@ pub(crate) const BUILT_IN_PROVIDERS: &[(&str, &str, &str, &str)] = &[
 ];
 
 /// The shipped provider matching an id, as (display name, base URL, protocol).
-///
-/// The id is the catalog's own key and the prefix the engine's router is
-/// registered under, so the id a user picks is the id the wire model carries.
 pub(crate) fn built_in(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
     BUILT_IN_PROVIDERS
         .iter()
@@ -2070,9 +1646,6 @@ pub(crate) fn built_in(id: &str) -> Option<(&'static str, &'static str, &'static
 }
 
 /// Whether a preset id is one the build ships.
-///
-/// A declaration with the same id replaces the shipped row rather than adding
-/// to it, so a pane asks this to tell a restored default from a user's own.
 pub(crate) fn ships_preset(id: &str) -> bool {
     BUILT_IN_PRESET_IDS.contains(&canonical_preset_id(id))
 }
@@ -2104,25 +1677,6 @@ impl InstalledStandard {
 }
 
 /// One entry in the installed extension inventory.
-///
-/// `path` is authoritative. When it names a package directory, the manifest is
-/// re-read from that directory on every build and every list refresh, so a
-/// stale `name`, `version` or `description` here can never decide whether the
-/// package loads. The other fields are cached metadata: they make the plugin
-/// list readable without a parse per frame and keep a record readable after its
-/// package directory has gone missing.
-///
-/// Enablement is deliberately NOT a field here. It is the workspace's own
-/// `disabled.extensions` list: enabling is per workspace (a machine-wide flag
-/// would contradict a workspace that switched the package off) and that same
-/// list is what the agent build and the MCP derivation read. Installing,
-/// uninstalling and toggling all persist the inventory and that list together
-/// through `AppState::persist_extension_state`, so a reload sees the same
-/// state without Save.
-///
-/// An old file carrying only `{ id, path }` still parses: every other field is
-/// serde-defaulted, and the missing metadata is re-derived from the package on
-/// first use.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(deny_unknown_fields)]
@@ -2152,11 +1706,6 @@ pub(crate) struct InstalledExtension {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) install_target: String,
     /// The package directory of an installed DSH or Codex extension.
-    ///
-    /// The ONLY field that decides whether a package can load. A path is
-    /// tilde-expanded and read through `agent::extensions` on each build; the
-    /// standard is detected from the package markers, so the same inventory
-    /// entry serves both standards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) path: Option<String>,
     /// Whether the package directory was copied into BOS's managed extension
@@ -2169,29 +1718,15 @@ pub(crate) struct InstalledExtension {
     pub(crate) installed_at: u64,
     /// Whether the reader approved the third-party commands this package
     /// declares (its MCP servers).
-    ///
-    /// Trust is the gate between installing a stranger's package and running
-    /// its child process: an untrusted package contributes no MCP server, so a
-    /// fresh install - and every record written before this field existed -
-    /// executes nothing. Serialized only when true, so a TOML document keeps
-    /// the old shape until someone actually trusts a package.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) trusted: bool,
     /// The package directory the reader approved.
-    ///
-    /// Trust is per (id, path): keeping the approved path beside the flag means
-    /// a record whose directory was repointed - by a reinstall elsewhere, by an
-    /// update, or by hand - is untrusted again even if `trusted` survived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) trusted_path: Option<String>,
 }
 
 impl InstalledExtension {
     /// Whether this package's declared commands may run.
-    ///
-    /// True only when the reader trusted the package AND the directory it is
-    /// installed at is the one they approved. A legacy record (no field), a
-    /// fresh install, and a moved directory are all untrusted.
     pub(crate) fn is_trusted(&self) -> bool {
         if !self.trusted {
             return false;
@@ -2225,9 +1760,6 @@ impl InstalledExtension {
 }
 
 /// One workspace in the registry.
-///
-/// The registry holds the identity and the root; everything about how the
-/// agent runs there lives in the workspace's own settings file.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(deny_unknown_fields)]
@@ -2245,19 +1777,6 @@ pub(crate) struct WorkspaceRef {
 }
 
 /// The commented template `bsh config` writes to the bsh home's `settings.toml`.
-///
-/// This is the file the window edits and every surface reads FIRST - the
-/// window's Models pane, `bsh tui` and `bsh host` all resolve the model out of
-/// it, and a `host.toml` in the runtime data directory is only the fallback for
-/// a machine whose file here names no model. A terminal-only install still has
-/// to know that, and where the file goes, so the same command that writes
-/// `host.toml` writes this beside it.
-///
-/// Every line is a comment: an empty settings document is the built-in
-/// defaults, so writing this changes nothing until the example is uncommented
-/// and filled in. Shipping a live placeholder provider instead would put a
-/// provider in the Models pane that answers no request, and a `default_model`
-/// naming it would make the first send fail at an endpoint that does not exist.
 pub(crate) const GUI_TEMPLATE: &str = "\
 # BSH settings, shared by every workspace on this machine.
 #
@@ -2314,15 +1833,6 @@ impl GlobalSettings {
     }
 
     /// Write the commented [`GUI_TEMPLATE`] into `directory` as `settings.toml`.
-    ///
-    /// `bsh config` calls this with the bsh home, which is where [`GlobalSettings::path`]
-    /// reads the file from, so a machine configured from a terminal ends up with
-    /// the file the window edits rather than only the Host's fallback. The
-    /// directory is created, so this works before the app has ever run.
-    ///
-    /// An existing file is refused unless `force`: the panes maintain this one,
-    /// and a second `bsh config` must not replace a working configuration - nor
-    /// the workspace registry it carries - with a template.
     pub(crate) fn write_template(directory: &Path, force: bool) -> Result<PathBuf, String> {
         let path = directory.join("settings.toml");
         if path.exists() && !force {
@@ -2339,11 +1849,6 @@ impl GlobalSettings {
     }
 
     /// Read the global settings file.
-    ///
-    /// An absent file is a fresh install, not an error: nothing is shipped, so
-    /// the defaults ARE the configuration until something writes a file. Any
-    /// other read failure is reported, because then the file exists and asking
-    /// the reader to guess which one it is would be the wrong move.
     pub(crate) fn load(path: &Path) -> Result<Self, SettingsError> {
         match std::fs::read_to_string(path) {
             Ok(text) => Self::from_toml(&text),
@@ -2362,10 +1867,6 @@ impl GlobalSettings {
     }
 
     /// Render the global settings as TOML.
-    ///
-    /// `inline_server_objects` is what binds a server's `env` and `headers` to
-    /// that server's own block; as TOML sub-tables they belong to whichever
-    /// `[[mcp_servers]]` block happens to sit above them.
     pub(crate) fn to_toml(&self) -> Result<String, SettingsError> {
         toml::to_string_pretty(self)
             .map(|text| super::mcp::inline_server_objects(&text))
@@ -2373,11 +1874,6 @@ impl GlobalSettings {
     }
 
     /// Refuse a file whose references cannot be honoured.
-    ///
-    /// Duplicate provider, preset and extension ids cannot reach here: they are
-    /// map keys, and a repeated key is a TOML parse error. What is left is a
-    /// leaf with no model id, a provider with no base URL, and an extension id
-    /// that is blank or repeated.
     pub(crate) fn validate(&self) -> Result<(), SettingsError> {
         for (id, provider) in &self.providers {
             if provider.base_url.trim().is_empty() {
@@ -2398,10 +1894,6 @@ impl GlobalSettings {
                 return Err(SettingsError::DuplicateExtention(extension.id.clone()));
             }
         }
-        // A preset's level and path scopes are checked HERE, at load, so an
-        // unparsable glob or an out-of-range level names the preset and the
-        // field instead of quietly becoming an allow-everything or a dropped
-        // deny entry.
         for (id, preset) in &self.presets {
             if let Some(level) = preset.level
                 && level > MAX_PRESET_LEVEL
@@ -2422,10 +1914,6 @@ impl GlobalSettings {
     }
 
     /// Validate one preset declaration on its own, for the editor's save path.
-    ///
-    /// The editor parses a `[preset]` table directly, so it never passes
-    /// through [`GlobalSettings::validate`]; this is the same check with the id
-    /// the reader is editing in the message.
     pub(crate) fn validate_preset(id: &str, preset: &Preset) -> Result<(), SettingsError> {
         if let Some(level) = preset.level
             && level > MAX_PRESET_LEVEL
@@ -2445,20 +1933,6 @@ impl GlobalSettings {
     }
 
     /// Every skill source, migrated and defaulted.
-    ///
-    /// Three states fold into one answer, in this order:
-    ///
-    /// 1. a file that still carries the retired single `skills_dir` is read as
-    ///    ONE source, placed first, because it is the directory that build was
-    ///    actually scanning - a migration that dropped it would lose skills;
-    /// 2. a file that already names sources answers with exactly those, in
-    ///    order, so a source the reader removed stays removed;
-    /// 3. a file with neither is a fresh install, and the answer is the
-    ///    discovered defaults.
-    ///
-    /// The migration is a READ, not a write: `Settings::load` never touches the
-    /// disk, so opening the app cannot rewrite a configuration it merely read.
-    /// The pane persists the migrated list the first time it saves.
     pub(crate) fn skill_sources(&self) -> Vec<SkillSource> {
         if !self.skill_sources.is_empty() {
             return self.skill_sources.clone();
@@ -2475,9 +1949,6 @@ impl GlobalSettings {
                     path: legacy.to_string(),
                     enabled: true,
                 }];
-                // The other executor directories still exist beside the legacy
-                // one, so the migration keeps them rather than narrowing the
-                // install to the single directory an old file happened to name.
                 for built in default_skill_sources() {
                     if !sources.iter().any(|s| s.path == built.path) {
                         sources.push(built);
@@ -2498,9 +1969,6 @@ impl GlobalSettings {
     }
 
     /// The preset an id names, or none while nothing defines it.
-    ///
-    /// A declaration wins outright: the reference's own rule is that a user
-    /// override replaces the complete child list and does not merge with it.
     pub(crate) fn preset(&self, id: &str) -> Option<Preset> {
         let id = canonical_preset_id(id);
         if let Some(declared) = self.presets.get(id) {
@@ -2533,12 +2001,6 @@ impl GlobalSettings {
     }
 
     /// The provider a reference names, with the model entry it points at.
-    ///
-    /// The reader's own tree wins: a contributed provider is consulted only
-    /// when no hand-declared one carries the id, so a plugin can never shadow a
-    /// provider the reader wrote by hand. A half-made reference (a provider
-    /// with no such model) resolves to none either way, which is the state a
-    /// session reports as unresolvable rather than silently replacing.
     pub(crate) fn lookup(&self, reference: &ModelRef) -> Option<(&Provider, &ModelEntry)> {
         let provider = self
             .providers
@@ -2549,10 +2011,6 @@ impl GlobalSettings {
     }
 
     /// The provider node an id names, from the reader's tree or a plugin's.
-    ///
-    /// This is the one accessor a surface that only wants the node uses, so
-    /// "is this provider real" has a single answer that already accounts for
-    /// contributions.
     pub(crate) fn provider(&self, id: &str) -> Option<&Provider> {
         self.providers
             .get(id)
@@ -2570,10 +2028,6 @@ impl GlobalSettings {
     }
 
     /// Whether a provider needs a credential.
-    ///
-    /// A contributed provider answers with what its package declared; every
-    /// other provider is key-bearing, because the reader's own tree is entered
-    /// through the form that requires one.
     pub(crate) fn provider_requires_key(&self, id: &str) -> bool {
         if self.is_plugin_provider(id) {
             return self.plugin_provider_keys.get(id).copied().unwrap_or(true);
@@ -2582,10 +2036,6 @@ impl GlobalSettings {
     }
 
     /// Replace the contributed provider set in one shot.
-    ///
-    /// Called once per extension-inventory load, never per frame: the three
-    /// maps are rebuilt together so a provider is never momentarily visible
-    /// without its owner or its key policy.
     pub(crate) fn set_plugin_providers(
         &mut self,
         providers: BTreeMap<String, Provider>,
@@ -2603,9 +2053,6 @@ impl GlobalSettings {
     }
 
     /// Every provider id, the reader's first then the contributed ones.
-    ///
-    /// Order is the contract: the panes and the composer draw this, and a
-    /// plugin's rows must not displace the reader's own.
     pub(crate) fn provider_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.providers.keys().cloned().collect();
         ids.extend(
@@ -3119,12 +2566,6 @@ root = "/tmp/bsh"
     /// The window's template is a valid document that leaves every setting at
     /// its default, so a machine configured from a terminal and one that opened
     /// the window resolve the same configuration until a line is filled in.
-    ///
-    /// This also pins the failure mode: the file must PARSE. `settings.toml`
-    /// denies unknown fields, so an example block that drifted from the parser -
-    /// a live `[providers.example]` with no base URL, a model leaf with no
-    /// `model` - would break `Settings::load` for a machine that ran `bsh config`
-    /// and nothing else.
     #[test]
     fn the_settings_template_parses_as_the_defaults() {
         let parsed = GlobalSettings::from_toml(GUI_TEMPLATE).expect("the template parses");
@@ -3537,10 +2978,6 @@ search_depth = "advanced"
     }
 
     /// A sandbox value outside the two names is a LOAD error naming the field.
-    ///
-    /// The alternative - silently treating an unknown word as "inherit" - would
-    /// turn a misspelled `none` into a confined shell or a misspelled `heel`
-    /// into an unconfined one, so the parser refuses by name.
     #[test]
     fn a_malformed_sandbox_value_is_a_load_error_naming_the_field() {
         let text = "[presets.custom]\nplugins = []\nsandbox = \"seatbelt\"\n";
@@ -3587,13 +3024,6 @@ search_depth = "advanced"
     }
 
     /// The saved file says which server owns an environment.
-    ///
-    /// Two servers with one proxy between them is the reported bug: the file
-    /// used to write `[mcp_servers.env]` below the list, which binds to the
-    /// block above it rather than to the server that declared it, so an
-    /// inserted block moved the proxy onto another child. The positional shape
-    /// is still READ (a hand-edited file keeps working); what this checks is
-    /// that a save writes the object inside its own block.
     #[test]
     fn the_saved_file_binds_each_environment_to_its_own_server() {
         let positional = r#"

@@ -1,38 +1,5 @@
 //! Workspace instruction discovery (`AGENTS.md`), aligned with the shipped
 //! DeepSeek Harness `dsh-agent-instructions` plugin.
-//!
-//! The reference discovers instruction files on every turn and delivers them as
-//! a **user** message framed by `<system-reminder>` - never as a system
-//! section - because a file can change while a session lives and the system
-//! prompt is cached. BSH reproduces that shape: the turn build calls
-//! [`render`], which returns the bounded, framed text (or none when the
-//! workspace has no instruction file), and the runner injects it ahead of the
-//! turn's own input.
-//!
-//! Measured from `dsh-agent-instructions__lib__index.js`:
-//!
-//! - the project root is the first directory at or above the working directory
-//!   that contains a `.git` marker (falling back to the working directory);
-//! - discovery walks that root DOWN to the working directory, broadest first,
-//!   and within one directory takes `AGENTS.md`, `CLAUDE.md`, then
-//!   `AGENTS.local.md`, `CLAUDE.local.md`;
-//! - byte-identical (trimmed) duplicates inside one directory collapse to the
-//!   earlier candidate;
-//! - the framing strings are `AGENT_INSTRUCTIONS_INTRO` and
-//!   `Instructions from: <path>\n\n<content>`, and a single source is capped
-//!   at 1,048,576 bytes. The rendered baseline is capped at 16,384 bytes rather
-//!   than the reference's 65,536 (see [`MAX_RENDERED_BYTES`]): BSH sends the
-//!   text on every turn, so size is a per-request cost here, not a cached one.
-//!
-//! Two deliberate differences, both stated rather than silent:
-//!
-//! - the reference also reads a user-global `AGENTS.md` under its harness
-//!   home. BSH has no user-global instruction scope (its machine state is
-//!   `~/.bos`, and a second prompt source would compete with the workspace
-//!   persona), so discovery is workspace-only;
-//! - a file that cannot be read, is not UTF-8, or exceeds the source cap is
-//!   still named in the injected text. The reference drops such a file, which
-//!   would let a broken `AGENTS.md` disappear without a trace.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -40,9 +7,6 @@ use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 /// The reference's baseline framing sentence.
-///
-/// `dsh-agent-instructions__lib__index.js` `AGENT_INSTRUCTIONS_INTRO`; the
-/// bytes are the reference's.
 pub(crate) const INSTRUCTIONS_INTRO: &str = "The following workspace instructions may be relevant to your work. Use them as guidance when applicable. More specific instructions take precedence over broader ones. They do not override system, developer, or direct user instructions.";
 
 /// The reference's compact replacement used when even the most specific file
@@ -51,18 +15,6 @@ const COMPACT_INTRO: &str =
     "Workspace instructions were omitted or truncated to fit the configured byte budget.";
 
 /// The rendered budget for one baseline.
-///
-/// The reference uses `maxBytes: 65536` for its standard preset, but it renders
-/// that text into the system prompt it caches; BSH prepends it to the turn as a
-/// user message that is rebuilt from the stored transcript on every turn, and
-/// the same request is re-sent on every tool step of that turn. At 65,536 bytes
-/// a large instruction file costs roughly 16k prompt tokens per request for
-/// text the model mostly does not need to act.
-///
-/// 16,384 bytes is the measured compromise: it keeps a normal `AGENTS.md` whole
-/// (the common case), and a larger one is truncated by the most specific file
-/// first with the named marker below, so the model knows the rest exists and
-/// can `read_file` it when a rule matters.
 pub(crate) const MAX_RENDERED_BYTES: usize = 16_384;
 
 /// The reference's per-source cap (`maxSourceBytes: 1048576`).
@@ -77,9 +29,6 @@ pub(crate) const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 pub(crate) const LOCAL_INSTRUCTION_FILES: &[&str] = &["AGENTS.local.md", "CLAUDE.local.md"];
 
 /// The marker whose presence identifies the project root.
-///
-/// The reference's `DEFAULT_PROJECT_ROOT_MARKERS`; it probes any filesystem
-/// entry, not only a directory, because a worktree may record `.git` as a file.
 const PROJECT_ROOT_MARKERS: &[&str] = &[".git"];
 
 const FRAME_OPEN: &str = "<system-reminder>";
@@ -117,12 +66,6 @@ struct CachedFile {
 
 /// The per-path content cache, keyed by the path and validated by
 /// `(mtime, len)`.
-///
-/// A process-wide cache is safe here because it stores *content*, never a
-/// decision: every caller still re-stats the file, so a change is picked up on
-/// the next turn regardless of which session wrote it. Failures are not cached
-/// (a permission fix changes no mtime), which keeps an unreadable file
-/// retryable.
 fn cache() -> &'static Mutex<HashMap<PathBuf, CachedFile>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedFile>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -243,6 +186,15 @@ fn discover(cwd: &Path) -> Vec<(PathBuf, PathBuf)> {
                 }
             }
         }
+        if directory == cwd {
+            let path = directory.join(crate::model_tune::WORKSPACE_FILE);
+            let present = std::fs::metadata(&path)
+                .map(|metadata| metadata.is_file())
+                .unwrap_or(false);
+            if present {
+                found.push((path, root.clone()));
+            }
+        }
     }
     found
 }
@@ -256,6 +208,28 @@ fn display_path(root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
+/// The text a discovered file contributes as instructions.
+fn contributed_text(
+    path: &Path,
+    content: Result<String, String>,
+) -> Option<Result<String, String>> {
+    let is_tune =
+        path.file_name().and_then(|name| name.to_str()) == Some(crate::model_tune::WORKSPACE_FILE);
+    if !is_tune {
+        return Some(content);
+    }
+    let Ok(text) = &content else {
+        return Some(content);
+    };
+    match crate::model_tune::split_frontmatter(text) {
+        Some(split) => {
+            let body = split.body.trim();
+            (!body.is_empty()).then(|| Ok(body.to_string()))
+        }
+        None => Some(Ok(text.clone())),
+    }
+}
+
 /// Load the discovered files, collapsing a trimmed-content duplicate inside one
 /// directory (the reference keeps the earlier candidate and its exact bytes).
 fn load(cwd: &Path) -> Vec<LoadedFile> {
@@ -266,7 +240,9 @@ fn load(cwd: &Path) -> Vec<LoadedFile> {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(PathBuf::new);
-        let content = read_cached(&path);
+        let Some(content) = contributed_text(&path, read_cached(&path)) else {
+            continue;
+        };
         if let Ok(text) = &content {
             let digests = seen.entry(directory).or_default();
             let trimmed = text.trim();
@@ -388,15 +364,6 @@ fn truncate_to_fit(
 
 /// Render the discovered baseline, or none when the workspace has no
 /// instruction file.
-///
-/// `cwd` is the workspace root a turn runs in. The reference's broadest file
-/// is dropped first when the batch is over budget, and the most specific file
-/// is truncated as the last resort; a file that could not be read is rendered
-/// as a named, explicit note instead of vanishing.
-/// The display names of the instruction files a workspace contributes, in the
-/// order the model reads them. The producer label an inject row shows beside
-/// its title (DSH names the file, e.g. `AGENTS.md`, not a generic kind). Uses
-/// the same cached load as `render`, so asking twice in a turn is a cache hit.
 pub(crate) fn sources(cwd: &Path) -> Vec<String> {
     if cwd.as_os_str().is_empty() {
         return Vec::new();
@@ -497,6 +464,34 @@ mod tests {
         assert!(
             !text.contains(".git"),
             "the frame is not the project marker: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The workspace model tune contributes its BODY: the frontmatter is config
+    /// for the build, and a file that carries no body at all contributes
+    /// nothing rather than teaching the model its own temperature.
+    #[test]
+    fn the_model_tune_contributes_a_body_and_never_its_frontmatter() {
+        let root = scratch("tune");
+        std::fs::write(
+            root.join(crate::model_tune::WORKSPACE_FILE),
+            "---\ntemperature: 0.2\n---\n\nPrefer the local lane.\n",
+        )
+        .expect("the tune");
+        let text = render(&root).expect("the file is discovered");
+        assert!(text.contains("Prefer the local lane."), "{text}");
+        assert!(!text.contains("temperature"), "config is not prose: {text}");
+
+        // A tune with no body is a config file: no frame, no prompt tokens.
+        std::fs::write(
+            root.join(crate::model_tune::WORKSPACE_FILE),
+            "---\ntemperature: 0.2\n---\n",
+        )
+        .expect("the tune");
+        assert!(
+            render(&root).is_none(),
+            "a header with no prose is not an instruction"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

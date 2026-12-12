@@ -1,11 +1,4 @@
 //! The declarative UI contract.
-//!
-//! A package returns a bounded tree of components; the host renders it with its
-//! own widgets and owns focus, layout and accessibility. No GPUI type crosses
-//! this boundary, no HTML or script is accepted, and every tree is validated
-//! against depth, node-count, text and payload ceilings before it reaches a
-//! renderer. The revision number is what lets a host reject a patch produced by
-//! a stale view.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -59,11 +52,6 @@ impl Default for UiLimits {
 }
 
 /// A theme contribution's colour tokens.
-///
-/// Values are CSS-style hex strings. The host validates the file and the GPUI
-/// renderer parses the tokens it knows, falling back to the host palette for
-/// anything absent, so a partial theme is a refinement rather than a broken
-/// frame.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemePalette {
     /// Optional display name.
@@ -87,10 +75,6 @@ impl ThemePalette {
 }
 
 /// A semantic colour role the host resolves against the panel's theme.
-///
-/// A component names the role, not a colour: the same document then follows the
-/// reader's light/dark choice and a package's own theme tokens, instead of
-/// freezing one palette into the document.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Tone {
@@ -403,19 +387,11 @@ pub enum UiNode {
         #[serde(default)]
         rows: Vec<Vec<String>>,
         /// Relative column widths, one per column.
-        ///
-        /// A missing or short list means equal columns. Layout is a view
-        /// concern, but only the package knows that a message table needs a
-        /// wide preview column and a narrow index.
         #[serde(default)]
         widths: Vec<f32>,
     },
 
     /// A collapsible section.
-    ///
-    /// The title is a disclosure header and the host remembers the reader's
-    /// choice, so a package can ship a long card without inventing its own
-    /// paging.
     Section {
         /// The disclosure header.
         title: String,
@@ -459,10 +435,6 @@ pub enum UiNode {
         tone: Tone,
     },
     /// An image.
-    ///
-    /// Only `asset/` package-relative paths are drawn in this build: the host
-    /// has no remote image loader, so accepting an https URL would render
-    /// nothing.
     Image {
         /// An `asset/` package-relative path.
         src: String,

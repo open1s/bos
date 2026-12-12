@@ -27,6 +27,9 @@ notify = "9.0.0"
 ferris-sdk = { path = "../ferris-sdk", features = ["host-runtime"] }
 federation = { path = "../federation" }
 bus = { path = "../bus" }
+# Agent mail is published on the bus, whose wire format is rkyv. Already in the
+# graph through bus, so this adds no package to Cargo.lock.
+rkyv.workspace = true
 fs2 = { workspace = true }
 hostname = "0.4"
 arrow =  { version = "60.0.0"}

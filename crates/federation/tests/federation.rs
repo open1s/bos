@@ -1,7 +1,4 @@
 //! Identity, envelope, and transport compose into one federation frame.
-//!
-//! These cases pin the wire contract: the same bytes a peer receives are the
-//! bytes it verifies, and a transport cannot silently drop a message.
 
 use std::sync::Arc;
 

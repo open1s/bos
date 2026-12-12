@@ -1,9 +1,4 @@
 //! Declarative presets: load a preset from JSON or TOML and validate it.
-//!
-//! Validation is field-oriented: every problem is a [`PresetError`](crate::plugins::presets::PresetError) carrying the
-//! dotted path of the offending field (for example `name`, `max_steps`, or
-//! `tools[1]`) so a caller can point at exactly what to fix. All problems in a
-//! document are reported together rather than stopping at the first.
 
 use std::path::Path;
 
@@ -120,8 +115,6 @@ impl Preset {
     }
 
     /// Validate an already-parsed JSON document.
-    ///
-    /// Returns every problem found, in document order.
     pub fn from_value(value: &serde_json::Value) -> Result<Preset, Vec<PresetError>> {
         let Some(object) = value.as_object() else {
             return Err(vec![PresetError::new(

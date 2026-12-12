@@ -1,9 +1,4 @@
 //! What a turn's tool facts prove about a goal's progress.
-//!
-//! The window and the Host both need the same answer to "did this work change
-//! the workspace, and has a later check covered that change?" - the goal's
-//! change-then-verify gate. The predicates live here so a turn run in either
-//! interface is judged by one implementation.
 
 use crate::model::ToolEvent;
 
@@ -30,11 +25,6 @@ fn command_of(args: &str) -> String {
 }
 
 /// Whether a bash call's command is the project's own check.
-///
-/// The match is by RUNNER, not by one fixed sentence: `cargo nextest`, a
-/// workspace script, `npm run lint`, `just check` are all checks. A project
-/// whose command is none of them names it in `verify_command`, which matches
-/// exactly.
 pub(crate) fn command_is_check(args: &str, custom: Option<&str>) -> bool {
     let command = command_of(args);
     if command.is_empty() {
@@ -106,9 +96,6 @@ pub(crate) fn command_is_check(args: &str, custom: Option<&str>) -> bool {
 }
 
 /// Whether a bash call's command writes a workspace file.
-///
-/// The prompt forbids this path, but a round that used it still CHANGED the
-/// workspace; counting it as "no change" would block an honest round.
 pub(crate) fn command_is_edit(args: &str) -> bool {
     let command = command_of(args);
     if command.is_empty() {
@@ -149,9 +136,6 @@ pub(crate) fn command_is_edit(args: &str) -> bool {
     if explicit.iter().any(|mark| command.contains(mark)) {
         return true;
     }
-    // A language one-liner writes without any shell marker; name the calls
-    // that write, not the whole interpreter (an import-heavy reader must not
-    // count).
     let python_writes = [
         "write_text",
         "write_bytes",

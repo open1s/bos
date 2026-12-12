@@ -1,10 +1,4 @@
 //! A Git-backed extension marketplace.
-//!
-//! The provider is a Git repository with an `index.json` at its root. The host
-//! clones it shallowly into the managed extension root and reads the index; no
-//! JavaScript registry, no Codex/DSH package shim. Installing an entry copies
-//! the package directory named by the index into the normal hashed store with
-//! community trust, so the same lifecycle, policy and audit apply.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -131,10 +125,6 @@ fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
 }
 
 /// Group entries by id in first-mention order, versions newest first.
-///
-/// An index advertises one entry per version, so the same id appears once for
-/// each release. One row per extension is what the reader installs, and the
-/// version list under it is the choice that row now offers.
 pub(crate) fn group_by_id(entries: &[MarketEntry]) -> Vec<Vec<MarketEntry>> {
     let mut groups: Vec<Vec<MarketEntry>> = Vec::new();
     let mut positions: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
@@ -154,10 +144,6 @@ pub(crate) fn group_by_id(entries: &[MarketEntry]) -> Vec<Vec<MarketEntry>> {
 }
 
 /// The versions one row offers, newest first.
-///
-/// The index's entries come first, then any version already on disk: a local
-/// install can outlive its index entry, and the reader must still be able to
-/// switch back to it instead of only seeing what the provider still advertises.
 pub(crate) fn version_choices(entries: &[MarketEntry], installed: &[String]) -> Vec<String> {
     let mut versions: Vec<String> = entries
         .iter()
@@ -195,9 +181,6 @@ fn validate_entry(entry: &MarketEntry, path: &Path) -> Result<(), ExtensionError
         path: path.to_path_buf(),
         message: format!("market entry {} has invalid version: {error}", entry.id),
     })?;
-    // The same grammar every other package-relative path must satisfy: it
-    // rejects absolute paths, "." / ".." components and backslashes (which a
-    // split-on-'/' check let through on Windows).
     ferris_sdk::core_manifest::validate_relative_path(&entry.path).map_err(|reason| {
         ExtensionError::Manifest {
             path: path.to_path_buf(),
@@ -211,11 +194,6 @@ fn validate_entry(entry: &MarketEntry, path: &Path) -> Result<(), ExtensionError
 }
 
 /// The refusal a package earns when its bytes disagree with the index.
-///
-/// Both digests travel with it: the reader's next step is to work out which
-/// side moved (an index built from a working tree, or a package replaced after
-/// publication), and naming only the fact turns that into a hunt through the
-/// provider's history.
 fn integrity_denial(extension: &str, declared: &str, actual: &str) -> ExtensionError {
     ExtensionError::Denied {
         extension: extension.to_string(),
@@ -227,14 +205,6 @@ fn integrity_denial(extension: &str, declared: &str, actual: &str) -> ExtensionE
 }
 
 /// A deterministic, filesystem-safe cache name for a repository URL.
-///
-/// Normalizes away the scheme, query, fragment, trailing slashes and a `.git`
-/// suffix, keeps the last two identity segments (owner/repository) sanitized
-/// to `[A-Za-z0-9._-]`, and appends a short digest of the full normalized
-/// identity so two repositories that sanitize alike never share a checkout.
-/// No component can be `.`, `..`, empty, or carry a separator or a
-/// Windows-reserved character, so the joined path stays under the market root
-/// on every host (issue #305).
 fn cache_identity(url: &str) -> String {
     use sha2::Digest as _;
     let without_query = url.split(['?', '#']).next().unwrap_or(url);
@@ -275,9 +245,6 @@ fn cache_identity(url: &str) -> String {
     } else {
         tail.join("-")
     };
-    // A Windows reserved stem (CON, NUL, ...) would be unsafe as a directory
-    // name; the digest suffix already prevents a bare reserved name, but keep
-    // the base from being exactly one by construction.
     format!("{base}-{suffix}")
 }
 
@@ -291,11 +258,6 @@ pub(crate) struct GitMarket {
 
 impl GitMarket {
     /// The checkout under `root/market/<repository identity>`.
-    ///
-    /// The directory name is derived from the validated repository identity,
-    /// never from a raw URL substring (issue #305): query/fragment text, dot
-    /// segments, separators and platform-reserved characters cannot become a
-    /// path component, and equivalent URLs normalize to the same name.
     pub(crate) fn open(root: &Path, url: &str) -> Self {
         let name = cache_identity(url);
         Self {
@@ -383,10 +345,6 @@ impl GitMarket {
                 message: format!("market entry {} has no extension.toml", entry.id),
             });
         }
-        // The index is not trusted to describe what the directory contains: the
-        // installed id and version must match the entry, and a declared hash
-        // must be the hash of the commit that install. The check asks the same
-        // function the index was built with (the revision, not the checkout).
         let declared = Package::load(&source, ExtensionSource::Development, TrustLevel::Community)?;
         if declared.id().as_str() != entry.id || declared.version() != entry.version {
             return Err(ExtensionError::Manifest {
@@ -406,9 +364,6 @@ impl GitMarket {
         {
             return Err(integrity_denial(&entry.id, hash, &committed));
         }
-        // The store installs the checkout's bytes, not the commit's blobs, so a
-        // checkout that drifted from its commit is refused even when the index
-        // agrees with the commit: those bytes are not the ones it describes.
         if !declared.hash.is_empty() && declared.hash != committed {
             return Err(ExtensionError::Denied {
                 extension: entry.id.clone(),

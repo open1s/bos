@@ -1,21 +1,4 @@
 //! Multi-hop routing: reach a node through an intermediate peer.
-//!
-//! Two pieces, inverses of each other:
-//!
-//! - **`RelayResource`** (intermediate / "B" side): a `ResourceHandler`
-//!   registered as `relay://<node_id>`. Its `Forward` handler unwraps the
-//!   inner action and re-invokes it on the downstream transport. Everything
-//!   (fs, proc, vnode member reads) works through the same path — the relay
-//!   doesn't care what kind of resource is downstream.
-//!
-//! - **`RelayTransport`** (origin / "A" side): an endpoint whose `invoke`
-//!   wraps any action as `Forward { uri, payload }` and pushes it through
-//!   the upstream (to-B) transport. The caller never thinks about routing:
-//!   they address `proc://pid` on A, the transport wraps it, B's relay
-//!   resource unwraps it and hits C.
-//!
-//! `list`/`resolve`/`subscribe` are *not* relayed (relay is a datagram path
-//! for actions, not a discovery bus). Use a quality vnode on A for those.
 
 use std::sync::Arc;
 
@@ -150,9 +133,6 @@ impl Transport for RelayTransport {
         offset: u64,
         len: Option<u64>,
     ) -> Result<crate::transport::ChunkStream> {
-        // Relay is not a data-plane fast path: page through with plain
-        // `Read` invokes. Pages are fetched lazily as the consumer polls, so a
-        // large read is never buffered whole on the relay.
         let transport = self.upstream.clone();
         let relay_uri = self.relay_uri.clone();
         let uri = uri.to_string();

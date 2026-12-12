@@ -152,9 +152,6 @@ pub fn dead_code(graph: &CodeGraph, max: usize) -> Value {
 
 /// The containment subtree under `id`, `depth` levels deep, with source context
 /// on every level that has one.
-///
-/// The MCP server's `view=tree` and the built-in `codel` tool's `view=tree`
-/// both answer from here, so the two surfaces cannot drift apart.
 #[must_use]
 pub fn containment_tree(
     documents: &crate::documents::Documents,

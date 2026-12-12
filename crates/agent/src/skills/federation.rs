@@ -1,10 +1,4 @@
 //! Governed federated Skill metadata discovery.
-//!
-//! A peer publishes descriptors only; instruction bodies never cross this
-//! boundary by default. The directory applies local policy (peer, workspace,
-//! publisher, digest, expiry), merges deterministically, and withdraws metadata
-//! that a peer stops publishing. Loading remote instructions is a separate,
-//! explicit grant.
 
 use super::SkillMetadata;
 use super::index::{RemoteAdmission, RemoteSkill, SkillIndex};
@@ -117,11 +111,6 @@ impl FederatedSkills {
     }
 
     /// Refresh from the given peers.
-    ///
-    /// Peers are visited in name order, so the merged result does not depend
-    /// on transport order. A peer that is not listed is treated as withdrawn:
-    /// its previously published names are removed. An unreachable peer keeps
-    /// its last good metadata and reports the failure.
     pub fn refresh(
         &mut self,
         transports: &[(&str, &dyn SkillMetadataTransport)],
@@ -227,10 +216,6 @@ impl FederatedSkills {
     }
 
     /// Authorize loading a remote Skill's instructions.
-    ///
-    /// Discovery never implies this grant: the host must enable remote
-    /// instructions, trust the publisher, and the descriptor must carry a
-    /// digest for integrity verification.
     pub fn authorize_instructions(&self, name: &str) -> Result<&SkillMetadata, FederationError> {
         let metadata = self
             .index

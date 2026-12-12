@@ -113,9 +113,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("\n--- Example 4: Responses API + reasoning_effort + tools ---");
-    // The Responses API (`/v1/responses`) sends `reasoning: {effort}` nested
-    // in the request body. Registering a tool lets the model delegate work to
-    // local functions during `react()`.
     let responses_config = AgentConfig {
         model: nvidia_cfg.model.clone(),
         api_mode: "responses".to_string(),

@@ -1,15 +1,4 @@
 //! Atomic, generation-stamped evidence index with explicit invalidation.
-//!
-//! TS-03D/TS-03E: an index holds generic evidence per source file, keyed by
-//! workspace-relative path, source fingerprint, provider identity, and query
-//! identity. Updates are prepared off to the side, validated as a whole, and
-//! published by swapping a consistent snapshot. A validation failure never
-//! publishes a mixed generation: the last-known-good snapshot is retained and
-//! the affected paths are marked stale against the current source.
-//!
-//! Nothing here persists evidence, selects a storage format, or touches a
-//! filesystem. It is an in-memory contract the embedding host may feed from
-//! [`crate::WorkspaceFs`] scans.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -623,9 +612,6 @@ struct State {
 }
 
 /// In-memory evidence index with atomic generation publication.
-///
-/// Reads clone an [`Arc`] under a short read lock, so a reader never observes a
-/// half-applied update no matter how many writers race.
 #[derive(Debug)]
 pub struct EvidenceIndex {
     workspace_id: WorkspaceId,
@@ -649,10 +635,6 @@ impl EvidenceIndex {
     }
 
     /// Rebuild an index from validated, already-published state.
-    ///
-    /// Used by the durable store after schema, checksum, and workspace
-    /// validation. Every file is re-validated here so a corrupted or
-    /// hand-edited store cannot bypass the in-memory invariants.
     pub(crate) fn restore(
         workspace_id: WorkspaceId,
         limits: IndexLimits,
@@ -730,10 +712,6 @@ impl EvidenceIndex {
     }
 
     /// Compare observed source state against the retained index.
-    ///
-    /// Observations are assumed to be the complete set produced by one bounded
-    /// scan. Paths retained by the index but absent here are reported as
-    /// [`ChangeKind::Removed`].
     pub fn plan(&self, observations: &[SourceObservation]) -> Result<ChangeSet, IndexError> {
         for observation in observations {
             if !crate::syntax::valid_relative_path(&observation.relative_path) {
@@ -771,11 +749,6 @@ impl EvidenceIndex {
     }
 
     /// Validate and publish one update as a new generation.
-    ///
-    /// Every entry is validated before the swap, so a rejected update leaves
-    /// the published generation untouched. Paths named by the rejected update
-    /// that already exist are additionally marked stale with
-    /// [`StaleReason::ReindexFailed`].
     pub fn apply(&self, update: IndexUpdate) -> Result<Publication, IndexError> {
         let mut prepared = self.validate_update(&update)?;
         let mut state = self.state.write().map_err(|_| IndexError::Poisened)?;
@@ -1028,9 +1001,6 @@ impl EvidenceIndex {
     }
 
     /// Drop evidence produced by a superseded query definition version.
-    ///
-    /// Only that query id is affected; evidence from other queries stays
-    /// current. Affected files are marked stale for that query id only.
     pub fn reconcile_query_version(
         &self,
         query_id: &str,

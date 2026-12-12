@@ -1461,9 +1461,6 @@ async fn a_timeout_leaves_no_pending_waiter() {
         .invoke(&provider_id, &capability("echo"), json!({}), &short)
         .await
         .expect_err("the provider never answers");
-    // The provider enforces the same absolute deadline, so the call may end
-    // with a definitive Timeout instead of the caller's UnknownOutcome; both
-    // are failures and both must clear the waiter.
     assert!(
         matches!(
             error,
@@ -1599,10 +1596,6 @@ async fn a_timed_out_call_cancels_the_remote_provider() {
         .invoke(&provider_id, &capability("echo"), json!({}), &short)
         .await
         .expect_err("the deadline expires first");
-    // The provider's workspace enforces the propagated absolute deadline, so
-    // the provider future can be stopped by that timeout before the caller's
-    // cancellation frame arrives. Either outcome stops the work; the deadline
-    // itself must still have reached the provider.
     assert!(
         matches!(
             error,
@@ -2190,10 +2183,6 @@ async fn a_result_from_another_peer_does_not_satisfy_a_request() {
         .await
         .expect("joined")
         .expect_err("still no real reply");
-    // The forged result must not satisfy the waiter. Once the deadline also
-    // reaches the provider, the failure may be a definitive Timeout rather
-    // than the caller's UnknownOutcome; either way the forged result is not
-    // the outcome.
     assert!(
         matches!(
             outcome,

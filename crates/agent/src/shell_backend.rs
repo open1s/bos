@@ -1,17 +1,4 @@
 //! The Bash execution backend: which POSIX shell runs a BashTool command.
-//!
-//! BashTool's contract is the Bash/POSIX command language, NOT "whatever
-//! shell happens to exist" (issue #311). On Unix that is the system sh.
-//! Windows has no system POSIX shell, so the backend resolves an explicitly
-//! installed Bash runtime — Git for Windows Bash or WSL Bash — from native
-//! install locations, never by assuming sh.exe is on PATH. When none is
-//! installed the tool refuses with an actionable error instead of silently
-//! reinterpreting the command as CMD or PowerShell.
-//!
-//! Confinement stays truthful: a WSL runtime cannot be wrapped by the
-//! Windows AppContainer backend (the Linux side runs outside it), so a
-//! confined turn refuses WSL with a specific diagnostic rather than
-//! running unconfined.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -70,18 +57,12 @@ impl BashRuntime {
     }
 
     /// Whether the platform sandbox backend can confine this runtime.
-    ///
-    /// WSL's Linux side runs outside any Windows AppContainer, so a confined
-    /// turn must refuse it rather than claim an isolation it does not have.
     pub fn confinable(&self) -> bool {
         !matches!(self, Self::Wsl(_))
     }
 }
 
 /// Resolve the Bash runtime for this host, or refuse with an actionable error.
-///
-/// Precedence: the BSH_BASH_BIN override (a file that must exist), then the
-/// platform's native resolution. The override is treated as a native bash.
 pub fn resolve() -> Result<BashRuntime, String> {
     if let Some(explicit) = std::env::var_os("BSH_BASH_BIN") {
         let path = PathBuf::from(explicit);

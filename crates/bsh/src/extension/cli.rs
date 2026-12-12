@@ -1,9 +1,4 @@
 //! The developer CLI behind `bsh ext`.
-//!
-//! The CLI is the first consumer of the same host the desktop build uses, which
-//! is the point: validate, install, list, grant and doctor must exercise the
-//! real store, policy and lifecycle, not a second implementation that agrees by
-//! luck. It opens no window and needs no GPUI.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -88,9 +83,6 @@ Exit codes: 0 success, 1 failure, 2 usage.";
 
 /// Run the CLI and return the process exit code.
 pub(crate) fn run(args: &[String]) -> i32 {
-    // §13 makes --json and --root global options. They are accepted before or
-    // after the subcommand: parsing only the prefix silently ignored the
-    // documented trailing form (and aimed `uninstall --root` at the real store).
     let mut rest = Vec::new();
     let mut json = false;
     let mut root: Option<PathBuf> = None;
@@ -117,11 +109,6 @@ pub(crate) fn run(args: &[String]) -> i32 {
         println!("{USAGE}");
         return 2;
     };
-    // `bsh ext <command> --help` used to hand the flag to the command as its
-    // path argument: measured, `bsh ext validate --help` answered
-    // "--help/extension.toml: No such file or directory" and `bsh ext new
-    // --help` refused it as an extension id. A help request is about the
-    // command, so it is answered before the command parses its arguments.
     if rest[1..]
         .iter()
         .any(|arg| arg == "--help" || arg == "-h" || arg == "help")
@@ -195,9 +182,6 @@ pub(crate) fn run(args: &[String]) -> i32 {
 }
 
 /// The usage text for one command: its own line, or the whole block.
-///
-/// One `USAGE` literal stays the single source, so a documented command cannot
-/// drift from the command the dispatcher runs.
 fn command_usage(command: &str) -> String {
     let header = format!("  {command}");
     for line in USAGE.lines() {
@@ -416,10 +400,6 @@ fn command_validate(args: &[String]) -> Result<i32, String> {
 }
 
 /// A throwaway advisory policy for validation paths.
-///
-/// Validation constructs runtimes but never spawns or calls them, so the engine
-/// only has to exist; advisory mode means a future call path cannot turn a
-/// validation into a denial.
 fn validation_policy() -> std::sync::Arc<ferris_sdk::capability::PolicyEngine> {
     let dir = std::env::temp_dir().join(format!("bsh-ext-validate-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
@@ -434,10 +414,6 @@ fn validation_policy() -> std::sync::Arc<ferris_sdk::capability::PolicyEngine> {
 }
 
 /// Load the runtime's contribution files without activating anything.
-///
-/// Manifest validation alone cannot see a missing tools/<id>.json or an
-/// unparseable panel. validate and install call this so a package is refused
-/// before it is copied, not on the first host build after it was installed.
 fn validate_runtime(package: &Package) -> Result<(), String> {
     match package.manifest.runtime.kind {
         RuntimeKind::Declarative => DeclarativeRuntime::new(&package.root, &package.manifest)
@@ -1443,10 +1419,6 @@ fn append_tree(
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        // One rule for the hash, the install copy and the archive: the store
-        // ignores a path or it ships it, so extracting the archive reproduces
-        // the digest `package` reports instead of a tree missing files the
-        // hash counted.
         if is_ignored(&path) {
             continue;
         }
@@ -1588,9 +1560,6 @@ fn command_mock(args: &[String]) -> Result<i32, String> {
                     Arc::new(crate::extension::terminal::HostTerminal),
                 )
                 .map_err(|error| error.to_string())?
-                // The mock grants every capability above; without the policy
-                // attached the bridge's terminal.run is denied, which made
-                // the mock useless for any package that runs a command.
                 .with_authorization(std::sync::Arc::clone(&policy), TrustLevel::Local),
             ),
             RuntimeKind::Builtin => {
@@ -2082,9 +2051,6 @@ id = "echo"
         )
         .expect("tool");
         let hash = ferris_sdk::package::package_hash(&source).expect("hash");
-        // TOML basic strings need Windows separators escaped; the real lock
-        // writer does this through serde, and this fixture writes the document
-        // by hand.
         let source_path = source.display().to_string().replace('\\', "\\\\");
         let lock = format!(
             r#"

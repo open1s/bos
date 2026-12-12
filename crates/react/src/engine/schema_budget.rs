@@ -1,23 +1,4 @@
 //! A turn-scoped budget for every tool definition a request carries.
-//!
-//! The array the host assembled is priced first (`account_initial`), so the
-//! definitions a request starts with and the ones discovery adds spend ONE
-//! budget instead of two. A single find_tool result is also bounded, and a
-//! model can run several searches in one turn and grow the live tool array step
-//! by step; every definition actually added to the next request is priced, a
-//! repeat of the same revision is deduplicated, and growth is refused with an
-//! explicit report instead of silently dropping a schema.
-//!
-//! The initial definitions are deliberately NOT recorded as revealed: the
-//! selection telemetry distinguishes a tool the request advertised from one
-//! the model had to discover.
-//!
-//! A revealed definition also carries its own clock (issue #465): when
-//! discovery added it and whether the model has called it since. A schema the
-//! model asked for and then left alone is dropped from the request by
-//! [`SchemaBudget::expire_aged`], and its bytes go back to the budget, so a
-//! turn that discovers more than it uses does not pay for the unused ones on
-//! every later step.
 
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
@@ -68,9 +49,6 @@ pub enum SchemaRejection {
 }
 
 /// Identity of a revealed definition.
-///
-/// The fingerprint changes when the schema or version changes, so a new
-/// revision is priced again instead of reusing a stale definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaRevision(u64);
 
@@ -85,10 +63,6 @@ impl SchemaRevision {
 }
 
 /// One definition discovery added to this turn's request.
-///
-/// The time and the call flag are what lets a definition leave again (issue
-/// #465): a schema the model asked for and never used is not a capability it
-/// has, and paying for it on every later step is the cost this record removes.
 #[derive(Debug, Clone, Copy)]
 struct Revealed {
     /// Revision the request carries; a new one is priced again.
@@ -162,26 +136,11 @@ impl SchemaBudget {
     }
 
     /// Price one definition the request carries from the start.
-    ///
-    /// The initial array is admitted by the host under the same limit (see
-    /// [`crate::tool::admission`]), so the two halves cannot add up to an
-    /// unbounded request. Unlike `account`, this never refuses: a definition
-    /// already in the request cannot be withheld here, and a required one is
-    /// allowed to overdraw the limit. The spend saturates at the limit, which
-    /// leaves every later reveal refused with the ordinary exhaustion report.
-    ///
-    /// The name is NOT recorded as revealed: the per-step request already
-    /// advertises it, so calling it is not a discovery.
     pub fn account_initial(&mut self, _name: &str, bytes: usize) {
         self.spent = self.spent.saturating_add(bytes).min(self.limit);
     }
 
     /// Account one definition, or refuse it.
-    ///
-    /// Re-accounting the same name with the SAME revision is idempotent and
-    /// costs nothing. A different revision replaces the old definition: only
-    /// the size delta is charged, and a growth that would exceed the budget is
-    /// refused without changing the recorded revision.
     pub fn account(
         &mut self,
         name: &str,
@@ -244,10 +203,6 @@ impl SchemaBudget {
     }
 
     /// Record that the model called a discovered tool.
-    ///
-    /// A definition the model used is settled for the rest of the turn: it is
-    /// how [`SchemaBudget::expire_aged`] tells a schema the model is working
-    /// with from one it asked for and forgot.
     pub fn mark_called(&mut self, name: &str) {
         if let Some(entry) = self.revealed.get_mut(name) {
             entry.called = true;
@@ -256,15 +211,6 @@ impl SchemaBudget {
 
     /// Drop the discovered definitions that have sat in the request uncalled
     /// for `idle`, and give their bytes back.
-    ///
-    /// Returns the names that left, name-sorted. The caller removes them from
-    /// the live context, so the next request no longer carries them; the tool
-    /// stays registered and callable, and `find_tool` reveals the definition
-    /// again - charging its bytes again - if the model asks for it.
-    ///
-    /// Only definitions discovery added are eligible: an advertised one has no
-    /// record here, so a base tool the model has not needed yet is untouched
-    /// (see [`crate::tool::admission::aged_uncalled_discoveries`]).
     pub fn expire_aged(&mut self, now: Instant, idle: Duration) -> Vec<String> {
         if self.revealed.is_empty() {
             return Vec::new();
@@ -400,9 +346,7 @@ mod tests {
         ));
     }
 
-    // ---------------------------------------------------------------------
     // Discovery ageing (issue #465)
-    // ---------------------------------------------------------------------
 
     /// A schema the model asked for and never called leaves the request, and
     /// its bytes go back: the turn should not pay for what it does not use.

@@ -25,11 +25,6 @@ impl LlmProvider {
     }
 
     /// Register a fallback endpoint tried whenever the primary vendor errors.
-    ///
-    /// `model` may carry a `vendor/` prefix; the router strips it with the
-    /// same rule as dispatch, so the fallback receives the bare model id its
-    /// endpoint expects. Fallbacks run in registration order, each at most
-    /// once per request.
     pub fn register_fallback(
         &mut self,
         model: String,
@@ -88,16 +83,6 @@ impl LlmProvider {
 
 /// Selects and constructs the LLM vendor for an agent config. Returns the
 /// router key and the vendor boxed as the concrete agent session/context types.
-///
-/// `api_mode` is left untouched: every vendor (including DeepSeek, which
-/// supports both `/responses` and `/chat/completions`) honors the configured
-/// `api_mode` verbatim. The OpenAI-compatible default dispatches all three
-/// modes, Anthropic Messages included, so a custom provider's protocol choice
-/// reaches the wire.
-///
-/// The exception is the `anthropic/` prefix: that vendor speaks the Messages
-/// protocol at `/v1/messages`, which is not one of the OpenAI modes, so it
-/// ignores `api_mode` entirely.
 pub fn build_vendor(
     config: &AgentConfig,
 ) -> (String, Box<dyn LlmClient<AgentSession, AgentReactContext>>) {
@@ -110,11 +95,6 @@ pub fn build_vendor(
         ("openai".to_string(), config.model.clone())
     };
 
-    // ONE number bounds one LLM request at both layers a reader can see: the
-    // engine's per-call ceiling (`llm_timeout`) and the vendor's idle-socket
-    // guard. A guard shorter than the ceiling fails a slow-but-working
-    // provider with "Request timed out" before the engine ever gives up, so
-    // the host's number reaches the wire here. Zero keeps the shipped guard.
     let read_timeout = if config.timeout_secs == 0 {
         react::llm::vendor::DEFAULT_READ_TIMEOUT
     } else {

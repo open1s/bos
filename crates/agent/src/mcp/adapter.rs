@@ -67,10 +67,6 @@ impl McpGovernance {
     }
 
     /// Enforce the policy for one server/tool pair.
-    ///
-    /// Deny refuses before any request. Ask routes through the approval flow
-    /// and refuses when there is none or it declines. Every outcome is
-    /// recorded in the audit sink.
     pub fn check(&self, server: &str, tool: &str) -> Result<(), ToolError> {
         let decision = self.policy.decide(server, tool);
         let (label, approved) = match decision {
@@ -121,9 +117,6 @@ pub struct McpToolAdapter {
 
 impl McpToolAdapter {
     /// Wrap `mcp_tool_name` from `client`, exposed locally as `registry_name`.
-    ///
-    /// Uses the permissive governance default; a host wires a real policy
-    /// with [`Self::with_governance`].
     pub fn new(
         client: Arc<McpClient>,
         registry_name: String,
@@ -164,12 +157,6 @@ impl McpToolAdapter {
 }
 
 /// What an MCP tool declares about itself.
-///
-/// An MCP tool always reaches the network; the server decides what it does
-/// there. It carries no version of its own, so the catalogue records
-/// `Unknown` rather than inventing one. Risk and permissions are conservative
-/// because the declaration cannot be more specific than "a remote party runs
-/// this".
 pub fn mcp_tool_metadata() -> ToolMetadata {
     ToolMetadata::new()
         .with_risk("medium")

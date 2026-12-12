@@ -1,12 +1,4 @@
 //! The per-workspace settings file: how the agent runs in one directory.
-//!
-//! `<root>/.bsh/settings/settings.toml`. Everything the agent's behaviour
-//! depends on lives here, because it is a property of the project rather than
-//! of the machine. See `docs/bsh-settings-spec.md`.
-//!
-//! Absent is not the same as a value. Every inheritable field is an `Option`,
-//! so `temperature = 0.0` means greedy decoding rather than "inherit" - the
-//! sentinel scheme the previous flat file used is gone.
 
 use std::path::{Path, PathBuf};
 
@@ -30,41 +22,24 @@ pub(crate) struct WorkspaceSettings {
 }
 
 /// The workspace's own facts.
-///
-/// Neither a model nor a session identity belongs here: a model is chosen per
-/// session, and which session is on screen is the window's state (several
-/// sessions can run at once). What stays here is the workspace's agent
-/// configuration.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkspaceGeneral {
     /// A provider id an older build wrote here, when the model was a workspace
     /// setting rather than a session one.
-    ///
-    /// Deserialize-only, the same shape as `Provider::legacy_api_key`: a file
-    /// that still carries it parses, it is read once to seed the session that
-    /// was open, and nothing ever writes it again.
     #[serde(default, rename = "provider", skip_serializing)]
     pub(crate) legacy_provider: String,
     /// The model nickname that accompanied [`Self::legacy_provider`].
     #[serde(default, rename = "model", skip_serializing)]
     pub(crate) legacy_model: String,
     /// The session last open in this workspace, as an older build recorded it.
-    ///
-    /// Deserialize-only like the model pair above. Which session is on screen
-    /// is a WINDOW fact - several sessions can run at once - so it lives on
-    /// the global preferences now, and this field only carries an old file's
-    /// answer into that preference once.
     #[serde(default, rename = "active_session", skip_serializing)]
     pub(crate) legacy_active_session: String,
 }
 
 impl WorkspaceGeneral {
     /// The pair an older file wrote, when it wrote both halves.
-    ///
-    /// A half-made pair is no selection: it could not resolve, so it is not
-    /// migrated onto a session that would then report an unknown name.
     pub(crate) fn legacy_pair(&self) -> Option<ModelRef> {
         let provider = self.legacy_provider.trim();
         let model = self.legacy_model.trim();
@@ -86,12 +61,6 @@ pub(crate) struct AgentSection {
     /// The system prompt.
     pub(crate) system_prompt: String,
     /// Whether [`Self::system_prompt`] is the WHOLE prompt.
-    ///
-    /// The workspace equivalent of a preset persona's `complete` flag: when
-    /// true the prompt is sent as the sole system prompt, with no harness
-    /// identity, standing workflow or per-tool guidance around it. Off by
-    /// default, because the slot composition is what keeps a workspace prompt
-    /// from silently dropping the agent's operating rules.
     pub(crate) complete: bool,
     /// Sampling temperature; absent uses the coding default (0.2).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -107,10 +76,6 @@ pub(crate) struct AgentSection {
     /// Register the filesystem tools.
     pub(crate) file_tools_enabled: bool,
     /// Offer the model a hosted web-search tool.
-    ///
-    /// The provider performs the search, so this registers nothing locally; it
-    /// only decides whether the tool is offered, and the engine then requires the
-    /// Responses protocol, which is the only one that carries hosted tools.
     pub(crate) web_tools_enabled: bool,
     /// Run one assistant turn's tool calls concurrently.
     pub(crate) parallel_tool_calls: bool,
@@ -122,10 +87,6 @@ pub(crate) struct AgentSection {
     /// Attach the file-backed memory store.
     pub(crate) memory_enabled: bool,
     /// Run governed knowledge capture at completed turns (issue #343).
-    ///
-    /// Off by default: automatic extraction is opt-in governance. Explicit
-    /// "remember this" requests are honored whenever memory is enabled,
-    /// independent of this switch.
     #[serde(default)]
     pub(crate) memory_capture: bool,
     /// Completion cap; absent takes the model's declared cap, then the coding
@@ -140,25 +101,11 @@ pub(crate) struct AgentSection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) verify_command: Option<String>,
     /// The old ReAct step ceiling.
-    ///
-    /// Read so a settings file written before the bound was removed still
-    /// parses, and never written again: the loop ends when the model stops
-    /// asking for tools, so the number cannot cut a healthy turn off. The field
-    /// is deliberately not surfaced anywhere - a control for a limit that is not
-    /// enforced would be a lying control.
     #[serde(default, skip_serializing)]
     pub(crate) max_steps: usize,
     /// Seconds one LLM request may wait before the loop gives up on it.
-    ///
-    /// One number bounds both layers a reader can see: the engine's per-call
-    /// ceiling and the vendor's idle-socket read guard. A reasoning model or a
-    /// gateway that buffers is WORKING, not failing, so the shipped value is
-    /// generous; the reader's Stop is what ends a slow turn, in seconds.
     pub(crate) llm_timeout_secs: u64,
     /// Retries after the first attempt when a provider failure is transient.
-    ///
-    /// Zero turns a rate limit or a dropped connection into a failed turn; 3
-    /// keeps the engine's shipped budget.
     pub(crate) llm_max_retries: u32,
     /// Seconds one shell command may run before it is killed.
     pub(crate) shell_timeout_secs: u64,
@@ -176,14 +123,6 @@ pub(crate) struct AgentSection {
     pub(crate) memory_path: Option<String>,
     /// Whether a policy may shape this workspace's requests, and how far
     /// (issue #466).
-    ///
-    /// `off` (the default) costs nothing and records nothing. `observe` runs
-    /// the round and writes a decision without touching the request, so a
-    /// reader can see what a policy would do before letting it. `adaptive`
-    /// writes the validated values back. `on`/`enabled` mean `adaptive`,
-    /// `disabled`/`false` mean `off`; anything else is refused at build time
-    /// and stays off, because a typo must never enable a mode that rewrites a
-    /// request.
     #[serde(default = "default_generation_policy")]
     pub(crate) generation_policy: String,
     /// MCP servers this workspace adds, merged with the global list.
@@ -196,10 +135,6 @@ pub(crate) fn default_generation_policy() -> String {
 }
 
 /// The mode a workspace's `generation_policy` value names.
-///
-/// `None` means the value is not a mode at all. A build refuses it and stays
-/// off: the alternative - silently picking a mode - would let a typo turn on
-/// request rewriting.
 pub(crate) fn generation_policy_mode(value: &str) -> Option<agent::generation::Mode> {
     let value = value.trim().to_ascii_lowercase();
     // The ordinary-language spellings a switch can produce; the canonical
@@ -224,23 +159,11 @@ impl Default for AgentSection {
             bash_enabled: true,
             file_tools_enabled: true,
             web_tools_enabled: true,
-            // Concurrent dispatch is what the prompt already tells the model to
-            // ask for ("batch every independent call into one message"), and the
-            // reference runs a batch concurrently. Shipping the opposite made
-            // the batching rule buy nothing: measured, every call of a batch ran
-            // one after another.
             parallel_tool_calls: true,
             legacy_thinking_context: None,
             memory_enabled: true,
             memory_capture: false,
             max_tokens: None,
-            // The reply reserve is subtracted from this ceiling before the
-            // compaction trigger is computed, so a 32k budget with a 12.8k cap
-            // left only ~19k usable and compacted in the middle of a research
-            // turn (measured: 86 items folded, 85 s of summarizer). The shipped
-            // ceiling has to pay for the reply it reserves. 128k keeps a
-            // codebase-sized working set (call paths, types, tests and earlier
-            // evidence) alive instead of compacting at half the model window.
             context_budget: 131072,
             verify_command: None,
             max_steps: 0,
@@ -281,12 +204,6 @@ impl WorkspaceSettings {
     }
 
     /// A workspace's settings file, under the workspace it configures.
-    ///
-    /// Per workspace by construction: the file sits beside the checkout it
-    /// configures and carries no credentials (those stay in the global file).
-    /// `.bsh` is kept out of version control (`crate::untracked`), so sharing a
-    /// configuration with a teammate is the deliberate `git add -f`, never a
-    /// side effect of someone else's commit.
     pub(crate) fn path(root: &Path) -> PathBuf {
         root.join(".bsh").join("settings").join("settings.toml")
     }
@@ -301,9 +218,6 @@ impl WorkspaceSettings {
     }
 
     /// Write a workspace's settings file atomically, creating its directory.
-    ///
-    /// A sibling temp file is fsynced and renamed over the target, so a crash
-    /// mid-write leaves the previous document intact (issue #310).
     pub(crate) fn save(&self, path: &Path) -> Result<(), SettingsError> {
         let parent = path
             .parent()
@@ -329,10 +243,6 @@ impl WorkspaceSettings {
     }
 
     /// Render the workspace settings as TOML.
-    ///
-    /// A workspace may add MCP servers of its own, and the same rule holds
-    /// there: a server's `env` and `headers` are written inside its block, so
-    /// position cannot decide which child a proxy belongs to.
     pub(crate) fn to_toml(&self) -> Result<String, SettingsError> {
         toml::to_string_pretty(self)
             .map(|text| super::mcp::inline_server_objects(&text))
@@ -361,12 +271,6 @@ extensions = ["plan"]
 "#;
 
     /// The shipped agent defaults have to pay for the reply they reserve.
-    ///
-    /// The compaction trigger is `budget - output_reserve - headroom`, so the
-    /// reply reservation must leave the prompt a real share of the window. The
-    /// coding default (16,800 with no cap configured) leaves about 46% of the
-    /// shipped 32k ceiling; a cap that consumed the window would be a defect,
-    /// not a preference.
     #[test]
     fn the_shipped_agent_defaults_leave_room_for_the_reply() {
         let agent = AgentSection::default();
@@ -377,9 +281,6 @@ extensions = ["plan"]
         let reserve = agent
             .max_tokens
             .unwrap_or(crate::settings::CODING_MAX_TOKENS) as usize;
-        // The send-side ceiling is `budget - reserve - headroom`, the same
-        // arithmetic state.rs::compaction_retain applies; it must keep at least
-        // two fifths of the window for the prompt.
         let prompt_room = agent.context_budget.saturating_sub(reserve + 1_024);
         assert!(
             prompt_room * 5 >= agent.context_budget * 2,
@@ -390,11 +291,6 @@ extensions = ["plan"]
 
     /// The shipped LLM wait is generous, and a file that never named one
     /// inherits it.
-    ///
-    /// The framework's 60s default was a dead-model guard that a slow reasoning
-    /// model or a buffering gateway exceeds while it is working, and the cut
-    /// surfaced as `LLM error: Request timed out`. The wait is a workspace
-    /// fact now, so an older file has to get the generous one rather than zero.
     #[test]
     fn the_shipped_llm_wait_is_generous_and_inherited() {
         let shipped = AgentSection::default();
@@ -653,11 +549,6 @@ command = "zg"
     }
 
     /// Issue #466: the generation-policy switch is a setting like any other.
-    ///
-    /// A file written before the field existed installs it as `off`, so an
-    /// upgrade never starts shaping requests; once the reader names a mode it
-    /// survives the save/load round trip; and every spelling the resolver
-    /// accepts means the mode it names.
     #[test]
     fn the_generation_policy_setting_round_trips_and_defaults_to_off() {
         let older = WorkspaceSettings::from_toml("[agent]\ntemperature = 0.2\n")

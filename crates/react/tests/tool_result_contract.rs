@@ -1,10 +1,5 @@
 #![cfg(test)]
 //! Every tool result the engine records is one parseable envelope.
-//!
-//! The engine used to stringify whatever a tool returned and prefix a failure
-//! with "Error: ", so a host could only tell a failure from a success by the
-//! prose. These tests pin the contract at the seam where the model reads it:
-//! the ToolResult message, whatever the tool returned.
 
 use async_trait::async_trait;
 use serde_json::{Value, json};

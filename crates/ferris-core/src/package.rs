@@ -1,16 +1,4 @@
 //! Package discovery, integrity, the managed store and atomic installation.
-//!
-//! A package is a directory with an `extension.toml`. The store owns four
-//! separate roots so code, data, state and logs survive each other's upgrades:
-//!
-//! - `installed/<id>/<version>/` - immutable package code and assets;
-//! - `extension-data/<id>/` - the package's business data;
-//! - `extension-state/` - enabled flags, grants, registry and lockfile;
-//! - `logs/extensions/` - audit and runtime logs.
-//!
-//! Installation copies into `staging/`, hashes what was copied, then renames
-//! into place. A failed install leaves the staging directory for inspection and
-//! never half-populates an installed version.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -36,10 +24,6 @@ pub const MAX_PACKAGE_FILES: usize = 10_000;
 const IGNORED_DIRECTORIES: [&str; 5] = [".git", "target", "node_modules", ".jj", "__pycache__"];
 
 /// File suffixes that are never part of a package.
-///
-/// These are build artifacts a checkout can hold but a commit does not, so
-/// skipping them is what makes a working tree and the commit it came from
-/// hash the same.
 const IGNORED_SUFFIXES: [&str; 3] = [".tmp", ".pyc", ".pyo"];
 
 /// One loaded package and the facts the host established about it.
@@ -84,9 +68,6 @@ impl Package {
                 "a manifest read from disk may not claim the builtin runtime; the built-in registry owns those ids",
             );
         }
-        // §3: every declared contribution must have its file. Skills were the
-        // one kind no code path checked, so a declaration could list a skill
-        // the package never shipped.
         for skill in &manifest.contributes.skills {
             let path = root.join("skills").join(skill.as_str()).join("SKILL.md");
             if !path.is_file() {
@@ -170,15 +151,6 @@ impl Package {
 }
 
 /// Hash a package tree deterministically with SHA-256.
-///
-/// The digest covers each file's relative path, byte length and content
-/// digest, in sorted path order. Directory metadata, mtimes and modes are
-/// deliberately excluded: two copies of the same package with different
-/// timestamps must hash the same. Build artifacts a commit cannot carry
-/// (`.git`, `target`, `node_modules`, `.jj`, `__pycache__`, `*.tmp`,
-/// `*.pyc`, `*.pyo`, `.DS_Store`) are excluded too, so hashing a working
-/// tree and hashing the clone a publisher ships give one digest rather than
-/// two.
 pub fn package_hash(root: &Path) -> Result<String, ExtensionError> {
     let mut digest = PackageDigest::new();
     let mut files = 0usize;
@@ -275,11 +247,6 @@ impl PackageDigest {
 }
 
 /// Hash the package tree as one Git revision commits it.
-///
-/// This is the digest a market index must carry. The host installs from a
-/// clone, and a clone carries committed files only, so reading the revision
-/// instead of the disk is what keeps a build artifact, an editor swapfile or
-/// an uncommitted edit from publishing a digest no clone can reproduce.
 pub fn package_hash_at_rev(root: &Path, rev: &str) -> Result<String, ExtensionError> {
     if git_text(root, &["rev-parse", "--show-toplevel"])?.is_empty() {
         return Err(ExtensionError::Corrupt {
@@ -567,10 +534,6 @@ fn hex_digest(bytes: impl AsRef<[u8]>) -> String {
 }
 
 /// Whether a path is build junk rather than package content.
-///
-/// [`package_hash`] and [`copy_tree`] share this one rule, which is what
-/// guarantees an excluded path is both unhashed and uncopied. Archive
-/// builders outside this crate reuse it for the same reason.
 pub fn is_ignored(path: &Path) -> bool {
     let name = path
         .file_name()
@@ -591,11 +554,6 @@ fn relative_path(root: &Path, path: &Path) -> String {
 }
 
 /// Serializes store mutations inside this process.
-///
-/// Two installs of the same id/version race the destination check and share a
-/// staging directory; a state update interleaved with an install can lose one
-/// writer's fields. The guard is process-wide (a second host process is a
-/// separate concern), which is the granularity the manager has.
 static STORE_MUTATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn store_mutation_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -640,9 +598,6 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ExtensionError> {
     }
     #[cfg(windows)]
     {
-        // fs::rename cannot replace an existing file on Windows, and the old
-        // remove-then-rename destroyed the previous document when the second
-        // rename failed. Move it aside and restore it on failure instead.
         let backup = path.with_extension("bak");
         let had_existing = path.exists();
         if had_existing {
@@ -1097,11 +1052,6 @@ impl ExtensionStore {
     }
 
     /// The state record for one extension, with the default of enabled.
-    ///
-    /// A *missing* record means "never configured", which is enabled. A state
-    /// document that cannot be read is different: falling back to the default
-    /// would silently re-enable every package the reader had disabled, so an
-    /// unreadable document reports every package as disabled instead.
     pub fn state_of(&self, id: &ExtensionId) -> ExtensionState {
         match self.read_state() {
             Ok(state) => state
@@ -1207,10 +1157,6 @@ impl ExtensionStore {
     }
 
     /// Move every installed version of an extension into quarantine.
-    ///
-    /// This is the last-resort control: the code is no longer loadable, the
-    /// state record is removed and the data is retained for a later review or
-    /// deliberate purge.
     pub fn quarantine(&self, id: &ExtensionId, reason: &str) -> Result<PathBuf, ExtensionError> {
         let _guard = store_mutation_lock();
         let source = self.installed_root().join(id.as_str());
@@ -1320,9 +1266,6 @@ impl ExtensionStore {
                                 .verification
                                 .unwrap_or(SignatureVerification::Missing);
                             package.source_path = record.source_path.map(PathBuf::from);
-                            // Re-check integrity on every load, not only in
-                            // `doctor`: a file changed under installed/ must not
-                            // keep the trust level the install recorded.
                             if !record.hash.is_empty()
                                 && !package.hash.is_empty()
                                 && record.hash != package.hash
@@ -1347,9 +1290,6 @@ impl ExtensionStore {
                                         format!("installed signature is invalid: {reason}"),
                                     );
                                 }
-                                // A publisher removal or a key change must
-                                // demote an installed package, not be frozen at
-                                // the install-time verdict.
                                 let fallback = if matches!(
                                     package.verification,
                                     SignatureVerification::Verified { .. }
@@ -1375,11 +1315,6 @@ impl ExtensionStore {
     }
 
     /// Install a package from a local directory.
-    ///
-    /// The copy is staged, hashed, and only then renamed into
-    /// `installed/<id>/<version>`. A version already present is refused rather
-    /// than overwritten, so an upgrade is an explicit uninstall/install pair or
-    /// a new version directory.
     pub fn install(&self, source: &Path) -> Result<Package, ExtensionError> {
         self.install_with(source, ExtensionSource::Installed)
     }
@@ -1457,9 +1392,6 @@ impl ExtensionStore {
         }
         copy_tree(source, &staging)?;
         let hash = package_hash(&staging)?;
-        // The signature above covers the hash of the source tree that was read.
-        // If the staging copy does not hash to the same value, the bytes being
-        // installed are not the bytes that were verified.
         if !staged.hash.is_empty() && staged.hash != hash {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(ExtensionError::Denied {
@@ -1485,9 +1417,6 @@ impl ExtensionStore {
             path: destination.clone(),
             source: error,
         })?;
-        // From here on the package exists on disk. A failure while recording
-        // it must remove the directory again, or a retry reports AlreadyInstalled
-        // for a package the registry never learned about.
         let installed = (|| -> Result<Package, ExtensionError> {
             let mut package = Package::load(&destination, origin.clone(), trust_level)?;
             package.hash = hash.clone();
@@ -1518,9 +1447,6 @@ impl ExtensionStore {
             );
             self.write_registry(&registry)?;
             self.update_state_locked(&id, |state| {
-                // An upgrade must not switch a package the reader disabled back on:
-                // the enabled flag is the reader's decision and survives the install
-                // (§7). A fresh record already defaults to enabled.
                 state.installed_at = package.installed_at;
                 state.last_error = None;
                 state.active_version = Some(version.clone());
@@ -1537,20 +1463,12 @@ impl ExtensionStore {
     }
 
     /// Remove every installed version of `id`.
-    ///
-    /// Business data is retained unless `purge_data` is true. The state record
-    /// is always removed, because the flags describe an installed package and
-    /// a later install starts from the defaults.
     pub fn uninstall(&self, id: &ExtensionId, purge_data: bool) -> Result<(), ExtensionError> {
         let _guard = store_mutation_lock();
         let directory = self.installed_root().join(id.as_str());
         if !directory.exists() {
             return Err(ExtensionError::NotInstalled { id: id.to_string() });
         }
-        // Move the tree aside before touching metadata: removing it first
-        // left the registry naming files that no longer existed when a later
-        // write failed. The trash directory and both metadata documents are
-        // restored on that error.
         let previous_registry = self.read_registry()?;
         let previous_state = self.read_state()?;
         let trash_root = self.root.join("trash");
@@ -1580,9 +1498,6 @@ impl ExtensionStore {
             Ok(())
         })();
         if let Err(error) = metadata {
-            // Best effort: put the package and the documents back exactly as
-            // they were, so a retry sees an installed package rather than a
-            // half-removed one.
             let _ = self.write_registry(&previous_registry);
             let _ = self.write_state(&previous_state);
             let _ = std::fs::rename(&trash, &directory);

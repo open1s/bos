@@ -1,70 +1,25 @@
 //! The reader's `/command` gesture for an extension-contributed command.
-//!
-//! An extension command is a prompt TEMPLATE, not draft text. Choosing its row
-//! writes the annotation `/name ` into the composer - the reference's command
-//! "claim": the token stays visible, the caret parks after it, and the reader
-//! keeps typing the command's input - and the SEND composes the template with
-//! those words into the one message the model reads.
-//!
-//! That split is deliberate:
-//!
-//! - The composer holds what the READER wrote, so the line they see is the line
-//!   the transcript replays. Pasting a template there made a one-row choice
-//!   look like a paragraph the reader had typed, and left no room for the words
-//!   the command was meant to take.
-//! - The template is model-facing text: it heads the request in an
-//!   `<extension_command name="...">` block, the reader's own words follow the
-//!   divider, and the leading annotation leaves the request once its block is
-//!   attached - the model already has the instruction, and a literal `/name`
-//!   only invites it to narrate the invocation instead of doing the work. The
-//!   block's name is also the one fact [`visible_text`] needs to show a child's
-//!   row back as the annotation the reader typed.
-//!
-//! The gesture is the LEADING token only, and its name ends at whitespace or
-//! end of input, exactly the reference's command grammar. A command name is the
-//! qualified, sanitized contribution id (`namespace__contribution`), which is
-//! what the palette draws and what the annotation carries, so the draft and the
-//! resolver cannot disagree about the spelling.
-//!
-//! Resolution needs the commands the build currently offers: a package switched
-//! off after its annotation was written composes nothing, and the token travels
-//! as ordinary prose rather than inventing a body.
 
 use react::llm::{Content, ContentPart};
 
 use crate::extension::CommandSurface;
 
 /// The divider between a command's template and the reader's own words.
-///
-/// The same `---` the skill gesture uses ([crate::skill_invocation]): one
-/// shape for "the harness put this in front of your question".
 pub(crate) const COMMAND_DIVIDER: &str = "---";
 
 /// The opening of the model-facing block a command's template rides in.
-///
-/// The template is not the reader's prose, and the block says so - the same
-/// framing the skill gesture uses. It also carries the command's name, which is
-/// what lets a child's row be shown back as the `/name` annotation the reader
-/// typed ([`visible_text`]).
 pub(crate) const BLOCK_OPEN: &str = "<extension_command name=\"";
 
 /// The closing tag of the model-facing command block.
 pub(crate) const BLOCK_CLOSE: &str = "</extension_command>";
 
 /// The draft text one chosen extension command leaves in the composer.
-///
-/// The trailing space ends the token and leaves the caret after it, so the
-/// reader's next keystroke is the command's input rather than more of its name.
 pub(crate) fn draft(name: &str) -> String {
     format!("/{name} ")
 }
 
 /// The model request one submitted draft carries, when its leading token names
 /// a command this build still offers.
-///
-/// `None` means the draft is not an invocation - ordinary prose, an unknown
-/// name, or a name whose package is no longer loaded - and the caller sends the
-/// reader's text unchanged.
 pub(crate) fn compose(commands: &[CommandSurface], text: &str) -> Option<String> {
     let (name, body) = leading_name(text)?;
     let command = commands.iter().find(|command| command.name == name)?;
@@ -76,15 +31,6 @@ pub(crate) fn compose(commands: &[CommandSurface], text: &str) -> Option<String>
 
 /// The leading token when it has the extension-command SHAPE but no loaded
 /// command answers for it.
-///
-/// The `__` separator belongs to the qualified contribution id, and no skill
-/// name can contain it (`skill_invocation`'s grammar is hyphen-only), so a
-/// leading `/ns__local` that does not resolve is a command this build does not
-/// have - a typo, or a package that is not loaded. The caller tells the reader
-/// instead of letting the line travel as prose that looks like a command.
-///
-/// A token WITHOUT `__` is not reported: it is ordinary prose (`/usr/bin`) or a
-/// skill gesture, which has its own notice.
 pub(crate) fn unavailable<'a>(commands: &[CommandSurface], text: &'a str) -> Option<&'a str> {
     let (name, _) = leading_name(text)?;
     if !name.contains("__") {
@@ -94,10 +40,6 @@ pub(crate) fn unavailable<'a>(commands: &[CommandSurface], text: &'a str) -> Opt
 }
 
 /// The leading command token as its name and the body after it.
-///
-/// The name ends at whitespace or end of input: `/greet.json` and
-/// `/greet,next` name no command, exactly as `skill_name_end` refuses a path or
-/// a fraction.
 fn leading_name(text: &str) -> Option<(&str, &str)> {
     let base = text.len() - text.trim_start().len();
     let rest = text[base..].strip_prefix('/')?;
@@ -117,9 +59,6 @@ fn leading_name(text: &str) -> Option<(&str, &str)> {
 }
 
 /// Whether a byte can appear in a command name.
-///
-/// Qualified names are sanitized (ASCII alphanumeric, `-` and `_`, lowercased),
-/// so this is the whole alphabet: anything else ends the token.
 fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
 }
@@ -143,12 +82,6 @@ fn merge(name: &str, template: &str, body: &str) -> String {
 
 /// The annotation a composed request came from, for a view that shows what the
 /// reader wrote.
-///
-/// A child run's transcript is flattened from the child's own agent, where the
-/// user row is the model-facing request - the block included. This turns that
-/// row back into `/name words`, which is what the reader typed and what the
-/// parent's own row already says. `None` means the text is not a composed
-/// command request, so the caller keeps it as it is.
 pub(crate) fn visible_text(text: &str) -> Option<String> {
     let base = text.len() - text.trim_start().len();
     let rest = text[base..].strip_prefix(BLOCK_OPEN)?;
@@ -168,13 +101,6 @@ pub(crate) fn visible_text(text: &str) -> Option<String> {
 
 /// The model-facing content of one user row being REPLAYED into a later
 /// request.
-///
-/// The session stores the reader's annotation, because the transcript is what
-/// they wrote; a later turn must still carry the block the live send attached,
-/// or the model reads a `/name` with no instruction behind it. A row that is
-/// not an invocation comes back unchanged, and a parts row keeps its images
-/// while only its text part is rewritten. The operation is idempotent: a row
-/// that is already a composed block is left as it is.
 pub(crate) fn replay(commands: &[CommandSurface], content: Content) -> Content {
     let text = match &content {
         Content::Text(text) => text.as_str(),

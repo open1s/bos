@@ -1,19 +1,4 @@
 //! OpenAI Responses API (`/v1/responses`) support.
-//!
-//! The Responses API is OpenAI's successor to Chat Completions. Its wire
-//! format differs from Chat Completions:
-//! - requests carry an `input` array of typed *items* plus `instructions`,
-//! - responses carry an `output` array of typed items (messages, function
-//!   calls, hosted-tool calls such as `web_search_call`),
-//! - streaming emits typed SSE events (`response.output_text.delta`,
-//!   `response.function_call_arguments.done`, `response.completed`, ...).
-//!
-//! This module provides the request/response types, request building from the
-//! crate's own `LlmMessage` history, hosted-tool serialization, and an SSE
-//! extractor/accumulator that normalize the stream back into [`StreamToken`]s.
-//!
-//! It is protocol-agnostic about the endpoint host, so any vendor that speaks
-//! an OpenAI-compatible Responses API (OpenAI, OpenRouter, ...) can reuse it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,9 +16,7 @@ use crate::llm::{
 };
 use crate::utils::{JsonExtractor, StreamExtractor};
 
-// =============================================================================
 // Request
-// =============================================================================
 
 #[derive(Debug, Serialize)]
 /// A Responses API request.
@@ -98,12 +81,6 @@ pub enum ResponsesInputItem {
         content: Vec<ResponsesContentPart>,
     },
     /// A reasoning item returned by the model.
-    ///
-    /// Sent from the Responses provider state a prior response carried, or
-    /// synthesized from plain history text for a strict endpoint such as
-    /// DeepSeek that requires the chain of thought back and has no encrypted
-    /// state to return. A strict item carries no `id`; the server merges its
-    /// `reasoning_text` parts into the adjacent assistant message.
     #[serde(rename = "reasoning")]
     Reasoning {
         /// Provider reasoning item id, when the endpoint supplied one.
@@ -210,9 +187,7 @@ pub struct ResponsesInputAudio {
     pub format: String,
 }
 
-// =============================================================================
 // Response
-// =============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// A Responses API response.
@@ -358,9 +333,6 @@ pub struct ResponsesUsage {
 
 impl ResponsesResponse {
     /// Concatenate all `output_text` parts of `message` items in order.
-    ///
-    /// Wire markup a gateway leaves in a text part is dropped here too, so a
-    /// special-token span never becomes the turn's answer.
     pub fn output_text(&self) -> String {
         let joined: String = self
             .output
@@ -390,9 +362,7 @@ impl ResponsesResponse {
     }
 }
 
-// =============================================================================
 // Request building
-// =============================================================================
 
 fn serialize_args(args: &Value) -> String {
     if args.is_null() || !args.is_object() {
@@ -447,9 +417,6 @@ fn reasoning_state_from_item(item: &Value) -> Option<crate::llm::ReasoningState>
     }
     let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
     let encrypted = item.get("encrypted_content").and_then(Value::as_str);
-    // DeepSeek returns a plain `reasoning_text` part list and no encrypted
-    // state; the parts are the replayable payload, so an item without an id is
-    // still worth keeping for this turn's next step.
     let has_text = ["content", "summary"].iter().any(|field| {
         item.get(*field)
             .and_then(Value::as_array)
@@ -458,9 +425,6 @@ fn reasoning_state_from_item(item: &Value) -> Option<crate::llm::ReasoningState>
     if id.is_empty() && encrypted.is_none() && !has_text {
         return None;
     }
-    // Preserve the whole item: id, encrypted_content, content, summary and
-    // signature are all part of the state a later turn of this same tool loop
-    // may need to replay verbatim.
     Some(crate::llm::ReasoningState::new(
         "openai-responses",
         item.clone(),
@@ -508,16 +472,6 @@ fn no_reasoning_item() -> ResponsesInputItem {
 }
 
 /// Make every step that needs one lead with a reasoning item.
-///
-/// DeepSeek reads one step (a run of the model's reasoning, what it said and
-/// the calls it made, between the user's last message or a tool output and the
-/// next) as one assistant message whose thinking is the item the step starts
-/// with. It refuses the whole request when such a step starts with a call, or
-/// starts with anything after a tool output: `[message, reasoning, call]` and
-/// `[output, message]` are both rejected, `[reasoning, message, call]` and
-/// `[output, reasoning, message]` are accepted. The step's own first reasoning
-/// item moves ahead of the rest; a step with none gets a space, which is the
-/// one placeholder the service accepts.
 fn lead_steps_with_reasoning(items: Vec<ResponsesInputItem>) -> Vec<ResponsesInputItem> {
     let kinds: Vec<StepKind> = items.iter().map(step_kind).collect();
     let mut slots: Vec<Option<ResponsesInputItem>> = items.into_iter().map(Some).collect();
@@ -609,17 +563,9 @@ fn build_input(
                         .and_then(Value::as_str)
                         .filter(|id| !id.is_empty());
                     let mut content = payload.get("content").and_then(Value::as_array).cloned();
-                    // DeepSeek's item can arrive without an id while still
-                    // carrying the `reasoning_text` parts the next request must
-                    // echo; an OpenAI item always has one. When the item kept
-                    // the id but not the parts, the block's own text is the same
-                    // chain of thought and is the only thing left to replay.
                     if replay_text_reasoning
                         && !content.as_ref().is_some_and(|parts| !parts.is_empty())
                     {
-                        // An item that kept only its id or encrypted state still
-                        // needs a non-empty `reasoning_text`; the block's own
-                        // text is best, a space is the accepted placeholder.
                         content = Some(vec![serde_json::json!({
                             "type": "reasoning_text",
                             "text": if text.trim().is_empty() { " " } else { text.as_str() },
@@ -642,10 +588,6 @@ fn build_input(
                         });
                     }
                 }
-                // A DeepSeek host reseeds history from its transcript and has
-                // only the visible text, not the provider item. A request that
-                // carries tools is rejected when that text is omitted, so a
-                // strict endpoint gets it back as a `reasoning_text` item.
                 LlmMessage::AssistantReasoning {
                     content,
                     provider_state: None,
@@ -661,9 +603,6 @@ fn build_input(
                         signature: None,
                     });
                 }
-                // The visible reasoning text alone is not valid Responses
-                // input for a state-carrying provider; without the state this
-                // turn produced it stays history-only.
                 LlmMessage::AssistantReasoning { .. } => {}
                 LlmMessage::AssistantToolCall {
                     tool_call_id,
@@ -712,11 +651,6 @@ fn serialize_tools(tools: Option<&[LlmTool]>) -> Option<Vec<Value>> {
                         "parameters": tool.parameters,
                     }));
                 }
-                // Hosted tools (`web_search`, `file_search`, `computer_use`) are
-                // sent as `{"type": "<kind>", ...config}`. The Responses API
-                // expects config keys (e.g. `max_results`, `vector_store_ids`,
-                // `display_width`) at the TOP level of the tool object, not
-                // nested under a sub-key.
                 LlmToolKind::WebSearch | LlmToolKind::FileSearch | LlmToolKind::ComputerUse => {
                     let mut v = serde_json::json!({ "type": tool.kind.as_str() });
                     if let Some(cfg) = &tool.config
@@ -800,10 +734,6 @@ pub struct ResponsesReplay {
 }
 
 /// Build a [`ResponsesRequest`] from a generic request and history.
-///
-/// This is the public default: history reasoning is replayed only through the
-/// provider state the endpoint returned. A strict endpoint that needs plain
-/// text back uses [`build_request_with_replay`].
 pub fn build_request(
     persona: Option<String>,
     req: &LlmRequest,
@@ -848,10 +778,6 @@ pub fn build_request_with_replay(
     let parallel = tools.as_ref().map(|_| parallel_tool_calls);
     let (instructions, input) = match req.provider_request.as_ref() {
         Some(provider) => {
-            // Instructions carry the authored prompt, host guidance for this
-            // call, and every host context row from the snapshot. None of them
-            // is a conversation item: the request reads as one system section
-            // plus the reader's own turns (issue #434).
             let mut instructions = provider.wire_system_prompt().unwrap_or_default();
             for message in &provider.messages {
                 if let LlmMessage::System { content } = message {
@@ -894,17 +820,11 @@ pub fn build_request_with_replay(
         top_p: req.top_p,
         max_output_tokens: crate::llm::vendor::named_completion_cap(req.max_tokens),
         reasoning: req.reasoning_effort.and_then(|effort| {
-            // OpenAI's Responses effort has no portable "off" value; omit the
-            // block there. DeepSeek accepts `none` and uses it to disable
-            // thinking, so a strict endpoint still receives the explicit off.
             if effort == crate::llm::ReasoningEffort::None && allow_reasoning_state {
                 return None;
             }
             Some(ResponsesReasoning {
                 effort: Some(effort),
-                // Only providers that implement OpenAI's summary/encrypted-item
-                // extensions receive these fields; a strict compatible endpoint
-                // that does not is left with the effort alone.
                 summary: allow_reasoning_state.then(|| "auto".to_string()),
             })
         }),
@@ -914,9 +834,7 @@ pub fn build_request_with_replay(
     }
 }
 
-// =============================================================================
 // Streaming events
-// =============================================================================
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1089,12 +1007,6 @@ impl StreamExtractor for ResponsesExtractor {
 }
 
 /// Accumulates streamed Responses API function calls.
-///
-/// The Responses API identifies items by `item_id` and streams the arguments
-/// in `response.function_call_arguments.delta` events; the tool name and
-/// `call_id` arrive earlier inside `response.output_item.added`/`done` events.
-/// This accumulator joins them per `item_id` so a completed call can be
-/// emitted as a [`StreamToken::ToolCall`].
 #[derive(Debug, Default)]
 pub struct ResponsesFunctionCallAccumulator {
     pending: HashMap<String, PendingResponsesFunctionCall>,
@@ -1190,9 +1102,7 @@ impl ResponsesFunctionCallAccumulator {
     }
 }
 
-// =============================================================================
 // Transport
-// =============================================================================
 
 /// Minimal HTTP client for the Responses API. Vendors construct it from their
 /// own endpoint/api-key and delegate both complete and streaming calls.
@@ -1427,9 +1337,6 @@ impl ResponsesTransport {
                                 }
                             }
                             ResponsesStreamEvent::OutputItemAdded { item, .. } => {
-                                // The added event has the id but not the text
-                                // yet; emitting its state here would close an
-                                // empty block before the summary deltas arrive.
                                 func_calls.add_item(&item);
                             }
                             ResponsesStreamEvent::OutputItemDone { item, .. } => {
@@ -1687,9 +1594,6 @@ mod tests {
             "a strict endpoint gets the text back as a reasoning_text item: {replayed:?}"
         );
 
-        // A DeepSeek item may keep its id but lose the `reasoning_text` parts
-        // on a non-streaming decode; the block's text is the same chain of
-        // thought, so the strict endpoint gets it back.
         let id_only = vec![LlmMessage::AssistantReasoning {
             content: "kept text".to_string(),
             provider_state: Some(ReasoningState::new(

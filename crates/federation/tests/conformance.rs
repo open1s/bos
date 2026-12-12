@@ -1,8 +1,4 @@
 //! Wire-format conformance vectors.
-//!
-//! These pin the exact bytes and signature of one envelope so a change to the
-//! canonical form, the JSON field order, or the signature encoding is caught
-//! even when both ends of the suite still agree with each other.
 
 use capability::transport::FederationMessage;
 use federation::envelope::{EnvelopeError, PROTOCOL, accepts_protocol, accepts_schema};

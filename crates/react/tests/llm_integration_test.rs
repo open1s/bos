@@ -1,7 +1,4 @@
 //! Integration tests for real LLM provider connectivity using config loader.
-//!
-//! These tests use the actual config from ~/.bos/conf/config.toml to create
-//! LLM vendor clients and verify they can make real API requests.
 
 use config::ConfigLoader;
 use react::llm::vendor::{NvidiaVendor, OpenAiVendor, OpenRouterVendor};
@@ -113,9 +110,7 @@ fn verify_text_response(response: &LlmResponse) -> Result<String, String> {
     }
 }
 
-// ============================================================================
 // NVIDIA Integration Tests
-// ============================================================================
 
 #[tokio::test]
 #[ignore = "requires a live LLM endpoint; run with --ignored"]
@@ -263,9 +258,7 @@ async fn test_nvidia_vendor_stream_with_config() {
     }
 }
 
-// ============================================================================
 // Error Handling Tests
-// ============================================================================
 
 #[tokio::test]
 #[ignore = "requires a live LLM endpoint; run with --ignored"]
@@ -474,9 +467,6 @@ async fn test_nvidia_response_parsing() {
 #[tokio::test]
 #[ignore = "requires a live LLM endpoint; run with --ignored"]
 async fn test_nvidia_tool_calls_stream_with_config() {
-    // Integration test for delta.tool_calls streaming in NVIDIA vendor.
-    // Uses real config from ~/.bos/conf/config.toml and validates that
-    // StreamToken::ToolCall is emitted when the model returns tool calls.
     use futures::StreamExt;
 
     // Skip if no config available
@@ -623,15 +613,6 @@ async fn test_nvidia_tool_calls_stream_with_config() {
         }
     }
 }
-
-// ============================================================================
-// Responses API Integration Tests
-// ============================================================================
-//
-// These exercise the OpenAI Responses API (`/v1/responses`) path through the
-// `api_mode` flag. They run against whatever endpoint is configured under
-// `global_model`; if that endpoint does not support the Responses API (404) or
-// is unreachable/rate-limited the test prints a note and skips.
 
 fn is_skippable_error(err_str: &str) -> bool {
     err_str.contains("404")

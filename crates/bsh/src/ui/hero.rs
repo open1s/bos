@@ -1,10 +1,4 @@
 //! The reference's hero: the empty conversation's headline and workspace chip.
-//!
-//! Measured from `HeroShell.module.css` and the `HeroShell`/`WorkspaceChip`
-//! components in `dsh-client-ui-conversation`. The reference draws the hero in
-//! the composer stack, not in the transcript, so `Shell::render_main_column`
-//! centres the group while `AppState::hero_phase` holds, and the transcript
-//! renders nothing.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::DropdownMenu as _;
@@ -17,13 +11,6 @@ use crate::theme;
 
 impl Shell {
     /// The hero headline: the brand mark, the headline and the preview badge.
-    ///
-    /// Measured: a centred root padded 24 a side holds a stack at most one
-    /// composer card wide, whose headline is a wrapping centred row at a
-    /// 12/10 gap over a title group at 4/7. The mark is 34 wide in
-    /// label-primary; the badge is a mono 12/18 pill at radius 999 with a
-    /// 1px top pad and a `.5px` border, over state-business-tertiary in
-    /// label-primary-bluish.
     pub(crate) fn hero(&self) -> impl IntoElement {
         let lang = self.state.lang;
         let headline = txt(
@@ -45,9 +32,6 @@ impl Shell {
                     .max_w(px(self.composer_w()))
                     .flex()
                     .flex_col()
-                    // The reference's stack always holds its empty body as a
-                    // second row, so the measured 12px gap runs out below the
-                    // headline before the workspace row's own 4px top margin.
                     .pb(px(theme::HERO_STACK_GAP))
                     .child(
                         div()
@@ -57,10 +41,6 @@ impl Shell {
                             .items_center()
                             .justify_center()
                             .gap(px(theme::HERO_HEADLINE_GAP))
-                            // The measured box stays [`theme::HERO_MARK`] so the
-                            // headline keeps its line box; the emblem is drawn
-                            // larger inside it and centred, which costs no layout
-                            // height because a child does not push a fixed box.
                             .child(
                                 div()
                                     .relative()
@@ -134,12 +114,6 @@ impl Shell {
 
     /// The hero's workspace chip: the folder, the owning workspace and a
     /// chevron that opens the picker.
-    ///
-    /// Measured: the row is a 2px-gap flex line 20px in on the left and 16 on
-    /// the right, 4px under the headline; the chip is at minimum 28 tall at
-    /// radius-sm, 13/20 weight 500 in label-primary, 8px a side over a 4px
-    /// gap, with a 16px folder and a 12px chevron in label-caption. The chip
-    /// is absent while the active session owns no workspace.
     pub(crate) fn hero_workspace_row(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let lang = self.state.lang;
         let current = self
@@ -155,9 +129,6 @@ impl Shell {
             .iter()
             .find(|workspace| workspace.id == current)
             .map(|workspace| workspace.name.clone());
-        // Measured: the reference keeps the closed folder while the chip still
-        // shows its "Choose workspace" prompt and opens it once a workspace is
-        // named.
         let glyph = if named.is_some() {
             IconName::FolderOpen
         } else {
@@ -217,9 +188,6 @@ impl Shell {
                         },
                     ));
                 }
-                // The reference closes the list with a separator and the door to
-                // a new root; without it the only way to add one was the
-                // sidebar's small plus.
                 let add = shell.clone();
                 let add_label = lang.tr("side.addWorkspace");
                 menu = menu.item(PopupMenuItem::separator()).item(
@@ -262,11 +230,6 @@ impl Shell {
 
     /// The hero phase's composer stack: the headline, the workspace chip and
     /// the composer in one centred column.
-    ///
-    /// Measured: the reference centres the scroll body and lays the stack out
-    /// at `min(card + 2 * clearance, 100%)` over an 8px gap with 32px of
-    /// bottom padding; the composer card itself stays one clearance narrower
-    /// than that stack.
     pub(crate) fn hero_group(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .debug_selector(|| String::from("hero-group"))

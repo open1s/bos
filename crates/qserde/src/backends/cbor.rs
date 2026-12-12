@@ -1,13 +1,9 @@
 //! CBOR backend (direct, not via serde)
-//!
-//! This module is only available with the `cbor-backend` feature.
 
 use crate::error::QserdeError;
 use serde::{Serialize, de::DeserializeOwned};
 
 /// CBOR backend using ciborium
-///
-/// This provides direct CBOR serialization using ciborium.
 #[derive(Clone, Default)]
 pub struct CborBackend;
 

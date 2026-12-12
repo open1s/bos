@@ -1,34 +1,6 @@
-// The clone keeps upstream's text, including where upstream documents an item
-// and where it does not: codel's `missing_docs` bar is met by the crate's own
-// modules, not by re-documenting a verbatim copy.
 #![allow(missing_docs)]
-// Subset of `xerj`'s `engine/crates/xerj-common/src/normalizer.rs` at commit
-// 6dc137b1994c954ed7e3712e8838c576c01633c5, Copyright the xerj authors,
-// licensed under Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0).
-// Copied verbatim (the filter enum, the resolved normalizer, and the
-// unsupported-declaration check the analysis validator calls). codel has no
-// keyword fields, so the schema-walking `KeywordNormalizers` of the upstream
-// module is not part of this file. Local edits are marked `codel:`.
 
 //! Keyword normalizers (#3513).
-//!
-//! A normalizer is the keyword-field counterpart of an analyzer: it rewrites
-//! the whole value into one normalized term, and the same rewrite runs on the
-//! values a query compares against that field. ES applies it before a keyword
-//! is indexed (terms, doc values, aggregation keys) and to the value of every
-//! term-level and full-text query that targets the field. `_source` keeps the
-//! original value.
-//!
-//! This build supports the built-in `lowercase` normalizer and `custom`
-//! normalizers whose filters are any of `lowercase`, `uppercase`,
-//! `asciifolding` and `trim` (by built-in name, or declared under
-//! `analysis.filter` with no options this build would ignore). Anything else
-//! is refused at mapping time with the reason, never accepted and ignored.
-//!
-//! The resolved filter chain is derived from the field's `normalizer` option,
-//! so the engine never needs the index's analysis settings to apply it, and a
-//! schema written before this field existed has no normalizer (existing
-//! indices are unchanged).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -148,8 +120,6 @@ impl KeywordNormalizer {
     /// Resolve `name` against an index's `analysis` block (the object that
     /// holds `normalizer`, `filter` and `char_filter`), or against the
     /// built-ins when `analysis` is `None`.
-    ///
-    /// A declared normalizer wins over the built-in of the same name.
     pub fn resolve(name: &str, analysis: Option<&Value>) -> Result<Self, NormalizerError> {
         if let Some(def) = analysis
             .and_then(|a| a.get("normalizer"))

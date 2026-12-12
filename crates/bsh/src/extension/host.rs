@@ -1,11 +1,5 @@
 //! The extension host: discovery, resolution, authorization, lifecycle and the
 //! one seam the rest of BSH uses.
-//!
-//! The host is opened once per configuration and cached in a process global.
-//! A build calls install(); the host refreshes only when the store or the state
-//! files changed, so a render pass never re-reads every manifest. All extension
-//! execution is behind LazyRuntime: the build stays synchronous and a process
-//! or wasm runtime starts its work on the first call that needs it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -49,11 +43,6 @@ pub(crate) struct HostConfig {
     /// The preset's explicit allowlist, if it has one.
     pub(crate) preset_allowed: Option<BTreeSet<String>>,
     /// The workspace's memory storage binding, when memory is enabled.
-    ///
-    /// Resolved once per build from the settings; each activation narrows it
-    /// to its own session when the host memory service is provided. Excluded
-    /// from the identity comparison like the preset allowlist: it filters what
-    /// one build provides, not which host owns the store.
     pub(crate) memory: Option<crate::memory_scope::MemoryBinding>,
 }
 
@@ -105,11 +94,6 @@ impl HostConfig {
     }
 
     /// Whether a package is enabled by configuration alone.
-    ///
-    /// The preset allowlist is applied when a build *applies* contributions
-    /// (see `apply`), not when the host discovers packages: one host serves
-    /// every preset, and a status row describes the store rather than the
-    /// preset that happened to build last.
     pub(crate) fn allows(&self, id: &ExtensionId) -> bool {
         !self.disabled.contains(id.as_str())
     }
@@ -123,12 +107,6 @@ impl HostConfig {
 }
 
 /// The managed extension root for one settings tree.
-///
-/// A test build must never read or write the reader's real extension store:
-/// beside the settings, the legacy market and a future package manager also use
-/// that path. A test's save_root is its scratch store, so the platform root
-/// follows it. A test that has no save_root gets one process-wide scratch root
-/// instead of $HOME.
 pub(crate) fn extension_root(settings: &crate::settings::Settings) -> PathBuf {
     if let Some(save_root) = &settings.save_root {
         return save_root.join("extensions");
@@ -207,9 +185,6 @@ pub(crate) struct ExtensionStatus {
     /// Version.
     pub(crate) version: String,
     /// Every installed version of this id, ascending.
-    ///
-    /// The market row needs this to tell an installed-but-inactive version from
-    /// one that is not on disk: the first is a switch, the second an install.
     pub(crate) versions: Vec<String>,
     /// Runtime kind.
     pub(crate) runtime: String,
@@ -470,10 +445,6 @@ impl InterceptorPolicy for PolicyInterceptor {
             path: self.workspace.clone(),
             ..CallScope::default()
         };
-        // A host-wide policy has no activation-bound owner. In that case,
-        // authorize and audit the principal supplied by the registration path.
-        // An activation-bound policy continues to use its pinned owner after
-        // the equality check above.
         let principal = if self.owner.is_empty() {
             owner
         } else {
@@ -487,10 +458,6 @@ impl InterceptorPolicy for PolicyInterceptor {
 }
 
 /// Activation handles held for one build.
-///
-/// Popping on drop disposes dependents before their providers because the
-/// activation order is dependency-first. A caller that moves the set into a
-/// turn keeps the same order through into_vec and the state map.
 #[derive(Default)]
 pub(crate) struct ActivationList(Vec<AppliedExtension>);
 
@@ -524,10 +491,6 @@ impl Drop for ActivationList {
 }
 
 /// One extension's contributions installed into a single Agent build.
-///
-/// This is a build-scoped activation. The caller must invoke unload before
-/// reusing the Agent/PluginRegistry for another build; dropping the build
-/// naturally drops both registries and the Fiber's liveness guard.
 pub(crate) struct AppliedExtension {
     pub(crate) info: crate::plugins::PluginInfo,
     fiber: Fiber,
@@ -558,9 +521,6 @@ impl ferris_sdk::LeaseHost for BshLeaseHost<'_> {
     }
 
     fn remove_prompts(&mut self, owner: &str, sections: &[String]) -> usize {
-        // Extension prompts are task-scoped records now (issue #436), not live
-        // system-prompt sections; clear the owner's records and any legacy
-        // section the SDK still names.
         let legacy = sections
             .iter()
             .filter(|section| self.agent.remove_live_prompt_section(section))
@@ -659,10 +619,6 @@ impl AppliedExtension {
                 &mut self.fiber,
             ));
         }
-        // Host/Workspace/Session scopes live in the SHARED host registry, not
-        // this build's Fiber, so other builds can resolve them (issue #302).
-        // The activation keeps the revocation token and revokes it on unload,
-        // so the service still cannot outlive its provider.
         let token = self.services.provide_contract(
             scope,
             name.to_owned(),
@@ -675,11 +631,6 @@ impl AppliedExtension {
     }
 
     /// Publish a first-party runtime's provided service (issue #302).
-    ///
-    /// The manifest must declare the exact name/contract/version/scope, exactly
-    /// as for provide_service. The publication closure preserves the value's
-    /// concrete type so a consumer acquires it back typed. The activation keeps
-    /// the revocation token and revokes it on unload.
     pub(crate) fn publish_provided(
         &mut self,
         service: &ferris_sdk::host_runtime::contract::ProvidedService,
@@ -705,12 +656,6 @@ impl AppliedExtension {
 
     /// Provide the host memory service for this activation (ferris memory
     /// contract, docs/ferris-memory-records.md).
-    ///
-    /// Only when the manifest declares a matching requirement AND the consumer
-    /// holds at least one memory capability grant. The service is bound to this
-    /// build's workspace store and this activation's session viewer, attributed
-    /// to the extension, and revoked with the activation's other tokens - it
-    /// never outlives the build that provided it.
     pub(crate) fn provide_host_memory(
         &mut self,
         binding: Option<&crate::memory_scope::MemoryBinding>,
@@ -883,10 +828,6 @@ impl AppliedExtension {
     }
 
     /// Names of the async tools this activation registered on the build.
-    ///
-    /// The names are the qualified ones the tool registry holds, so a caller
-    /// can look the live tool up and prove the Fiber-owned liveness gate
-    /// without reaching into the lease.
     pub(crate) fn tool_names(&self) -> &[String] {
         self.lease.tool_names()
     }
@@ -1041,17 +982,6 @@ struct LoadedExtension {
 }
 
 /// The directory one package's skills actually come from.
-///
-/// Two forms coexist. A runtime can materialize skills when the extension
-/// activates - a Cordis package calls `ctx.skills.register(..)` and the runtime
-/// writes each registration to `<data>/skills/<name>/SKILL.md` - while a
-/// declarative package ships `skills/<id>/SKILL.md` files its manifest declares.
-///
-/// The runtime's directory is authoritative when it HOLDS a skill: it is the
-/// set the extension itself registered. An absent or empty directory must not
-/// hide the declared files, so it falls back rather than winning by being
-/// present. Loading both would register the same name twice, and the skill
-/// catalogue and the `/name` menu would then draw a duplicate row.
 fn contributed_skills_dir(entry: &LoadedExtension) -> Option<PathBuf> {
     if let Some(dir) = entry
         .runtime
@@ -1067,10 +997,6 @@ fn contributed_skills_dir(entry: &LoadedExtension) -> Option<PathBuf> {
 
 /// The skill names a directory holds, read from its `<name>/SKILL.md`
 /// children.
-///
-/// This is the shape `agent::skills::SkillLoader` reads, so the host can choose
-/// between a runtime's directory and the package's declared one, and describe
-/// the set on a status row, without registering a skill to find out.
 fn skill_names_in(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir)
         .map(|entries| {
@@ -1092,12 +1018,6 @@ fn holds_skills(dir: &Path) -> bool {
 }
 
 /// One host-owned on-startup activation batch.
-///
-/// The worker is not detached: rebuild and shutdown cancel it through the
-/// cancel flag and wait (bounded) for done, so a superseded activation cannot
-/// keep starting runtimes after the host moved on. Cancellation also races the
-/// in-flight activate() future; a call that completes after the cancel is
-/// rolled back with shutdown() instead of being treated as live.
 struct WarmStart {
     cancel: Arc<AtomicBool>,
     wake: Arc<tokio::sync::Notify>,
@@ -1107,12 +1027,6 @@ struct WarmStart {
 
 impl WarmStart {
     /// Cancel the batch and wait up to two seconds for the worker to observe it.
-    ///
-    /// A runtime that ignores cancellation is left detached rather than
-    /// blocking a rebuild forever; it still cannot activate another runtime
-    /// because the worker checks the token before every step.
-    /// Returns false when the worker could not be joined within the grace
-    /// period; the caller records that cleanup is still pending.
     fn stop(mut self) -> bool {
         self.cancel.store(true, Ordering::SeqCst);
         self.wake.notify_waiters();
@@ -1149,19 +1063,12 @@ fn start_warm(runtimes: Vec<(String, Arc<dyn Runtime>)>) -> WarmStart {
         };
         reactor.block_on(async move {
             for (id, runtime) in runtimes {
-                // Enable the waiter before checking the flag. notify_waiters()
-                // does not retain a permit, so a stop between the check and the
-                // first poll of notified() would otherwise be lost and leave
-                // this worker blocked in activate().
                 let notified = worker_wake.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 if worker_cancel.load(Ordering::SeqCst) {
                     return;
                 }
-                // Racing the activation future is what makes shutdown prompt:
-                // an activation blocked on a handshake is dropped here, then
-                // rolled back, rather than keeping the worker alive.
                 let activated = tokio::select! {
                     biased;
                     _ = &mut notified => None,
@@ -1358,11 +1265,6 @@ impl ExtensionHost {
     }
 
     /// Open the host-neutral manager against this host's root.
-    ///
-    /// Built-ins are linked into the binary, so the manager's store has no
-    /// registry entry and no installed version to read back for them: register
-    /// each one with its manifest, runtime and root so it can be planned and
-    /// activated like an installed package.
     pub(crate) fn framework_manager(
         &self,
     ) -> Result<ferris_sdk::manager::ExtensionManager, ferris_sdk::ExtError> {
@@ -1658,10 +1560,6 @@ impl ExtensionHost {
 
     /// The first-party memory tools extension: the reference consumer of the
     /// host memory service (docs/ferris-memory-records.md).
-    ///
-    /// It declares the memory capabilities and the service requirement like any
-    /// third-party package, and its tools acquire the typed service through the
-    /// registry at call time - the same path an external extension uses.
     fn register_memory_tools(&mut self) {
         let services = Arc::clone(&self.services);
         let extension = ClosureExtension::new_with_context(
@@ -1955,11 +1853,6 @@ impl ExtensionHost {
     }
 
     fn rebuild(&mut self) -> Result<(), ExtensionError> {
-        // The grant document is shared with `bsh ext grant`, which opens its
-        // own engine over the same file. Without this reload a grant (or a
-        // revoke) written from another process while this host runs never
-        // reaches the activation check below, so the pane kept reporting the
-        // denial after the reader had already granted it.
         self.policy.reload_grants()?;
         // A previous batch must not activate a runtime that this rebuild is
         // about to replace, disable or remove.
@@ -1971,9 +1864,6 @@ impl ExtensionHost {
             let id = builtin.package.id().clone();
             let configured = self.store.state_of(&id).enabled && self.config.allows(&id);
             manager.register(id.as_str(), configured);
-            // The linked-in packages take the same discovery path as an
-            // installed one, so activation is a legal transition rather than
-            // the old unconditional rewrite to Active.
             manager
                 .transition(id.as_str(), LifecycleState::Validating)
                 .ok();
@@ -1998,9 +1888,6 @@ impl ExtensionHost {
             issues.push(format!("{}: {}", failure.path.display(), failure.error));
         }
         let mut packages = select_active_versions(packages, &self.store);
-        // The neutral manager owns dependency-first ordering; fall back to id
-        // order when it cannot produce a plan (a broken manifest is reported
-        // separately below).
         let order: std::collections::BTreeMap<String, usize> = self
             .framework_manager()
             .and_then(|manager| manager.plan())
@@ -2074,15 +1961,8 @@ impl ExtensionHost {
             loaded.insert(id.as_str().to_string(), entry);
         }
 
-        // Resolve the enabled roots. A dependency error fails the roots it
-        // touches rather than loading a partial graph: a tool from a package
-        // whose dependency is missing may call into code that was never
-        // installed.
         let available: Vec<Package> = loaded
             .values()
-            // A disabled package is not a candidate, even as a dependency: the
-            // reader switched it off, and resolving it anyway would run code a
-            // dependent named but the reader did not enable.
             .filter(|entry| entry.configured && entry.error.is_none() && entry.runtime.is_some())
             .map(|entry| entry.package.clone())
             .collect();
@@ -2097,9 +1977,6 @@ impl ExtensionHost {
         let mut ordered: Vec<String> = Vec::new();
         match resolver::resolve(&available, &roots) {
             Ok(resolution) => {
-                // Package SemVer resolution chooses the concrete installed set;
-                // service-contract planning then adds provider -> consumer edges
-                // and validates interface versions before any package activates.
                 let manifests: Vec<_> = resolution
                     .packages
                     .iter()
@@ -2148,11 +2025,6 @@ impl ExtensionHost {
                 entry.package.manifest.runtime.kind,
                 RuntimeKind::Process | RuntimeKind::Mcp
             ) {
-                // A process/MCP grant is scoped to the declared executable and
-                // its arguments. The required-capability check must carry the
-                // same pair, or a program:python3:--version grant can never
-                // cover the load-time check even though the per-spawn check
-                // would pass.
                 scope.program = entry.package.manifest.runtime.entry.clone();
                 scope.args = Some(entry.package.manifest.runtime.args.clone());
             }
@@ -2175,9 +2047,6 @@ impl ExtensionHost {
                 .ok();
         }
 
-        // Packages that were applied before this scan and are not applied now
-        // are unloaded; §9 promises subscribers an extension.unloaded event and
-        // nothing used to publish one.
         let previous_applied: Vec<ExtensionId> = self
             .loaded
             .values()
@@ -2201,10 +2070,6 @@ impl ExtensionHost {
                 let _ = self.events.publish(&event);
             }
         }
-        // A rebuild replaces the package set, so the old entries are dropped.
-        // Dropping an Arc does not stop a process, guest or thread it owns;
-        // every runtime the new set no longer uses must be shut down or a
-        // disable/upgrade leaks a live child until the process exits.
         let current: Vec<Arc<dyn Runtime>> = self
             .loaded
             .values()
@@ -2301,12 +2166,6 @@ impl ExtensionHost {
     }
 
     /// Start the packages that declared `startup = "on-startup"`.
-    ///
-    /// Loading a package registers its descriptors; nothing has started it yet.
-    /// This is what gives the policy its meaning. The warm runs on a detached
-    /// thread with its own current-thread reactor, so a slow handshake never
-    /// blocks a build, and a failure is logged instead of failing the host. An
-    /// on-demand package is untouched: only an explicit call activates it.
     fn warm_startup_runtimes(&mut self) {
         self.stop_warm_startup();
         let mut runtimes: Vec<(String, Arc<dyn Runtime>)> = Vec::new();
@@ -2361,10 +2220,6 @@ impl ExtensionHost {
     }
 
     /// Deliver subscribed events on a small background runtime.
-    ///
-    /// The thread holds Weak handles, so dropping the host ends it. A new
-    /// rebuild increments the generation and the previous thread exits, which
-    /// keeps one delivery loop per host rather than one per scan.
     fn start_event_pump(&mut self) {
         self.stop_event_pump();
         let runtimes: Vec<(String, Weak<dyn Runtime>)> = self
@@ -2575,11 +2430,6 @@ impl ExtensionHost {
             } else {
                 (entry.tools.clone(), entry.contributions.clone())
             };
-            // A package may contribute only skills; skipping it here silently
-            // dropped every skill it declared. The directory is resolved once so
-            // the gate and the install cannot disagree about which form the
-            // package uses: a runtime-registered skill has no manifest
-            // declaration, only a materialized directory.
             let skills_dir = contributed_skills_dir(entry);
             let has_agent_contribution = !tools.is_empty()
                 || !contributions.commands.is_empty()
@@ -2624,12 +2474,6 @@ impl ExtensionHost {
     }
 
     /// Apply enabled extensions with explicit Fiber ownership.
-    ///
-    /// Unlike the compatibility apply() path, this returns a lease for each
-    /// activation. The caller retains these handles for the lifetime of the
-    /// Agent build and calls AppliedExtension::unload before reusing its
-    /// registries. The Fiber revokes tool liveness first; the lease then
-    /// physically removes tools, commands and panels from their registries.
     pub(crate) fn apply_with_fibers(
         &self,
         agent: &mut ::agent::Agent,
@@ -2791,10 +2635,6 @@ impl ExtensionHost {
                 service_requires: entry.package.manifest.services.requires.clone(),
                 service_tokens: Vec::new(),
             };
-            // Publish the runtime's typed services into the shared registry
-            // (issue #302). Only a first-party runtime supplies any; the
-            // manifest declaration is enforced per service, and each token is
-            // revoked when this activation unloads.
             if let Some(runtime) = &entry.runtime {
                 for service in runtime.provided_services() {
                     if activation_ext.publish_provided(&service).is_none() {
@@ -2805,9 +2645,6 @@ impl ExtensionHost {
                     }
                 }
             }
-            // The host memory service: provided per activation, declaration-
-            // and grant-gated, revoked with the activation (ferris memory
-            // contract).
             activation_ext.provide_host_memory(
                 self.config.memory.as_ref(),
                 &self.policy,
@@ -2830,9 +2667,6 @@ impl ExtensionHost {
         if let Ok(manager) = self.framework_manager()
             && let Ok(installed) = manager.installed()
         {
-            // One row per id, not one per version: an extension with two
-            // installed versions is still one row, and its active version
-            // names the one the host would load.
             let mut by_id: std::collections::BTreeMap<String, Vec<String>> =
                 std::collections::BTreeMap::new();
             for extension in installed {
@@ -3230,9 +3064,6 @@ impl ExtensionHost {
                 runtimes.push((id, runtime));
             }
         }
-        // Stop them together: sequential shutdown paid every process's
-        // one-second kill deadline in turn, so a machine with four process
-        // packages hung the closing window for four seconds.
         let report = Self::stop_runtimes_async(runtimes).await;
         if !report.is_clean() {
             log::warn!(
@@ -3247,10 +3078,6 @@ impl ExtensionHost {
     }
     /// Clear a persisted failure and reload the package set.
     /// Apply a Cordis/profile patch file to installed packages and reload them.
-    ///
-    /// Rows name a package with package:<id> (or their own id). A row config
-    /// is written to that package's extension config before the host rebuilds,
-    /// so lowering a patch row is an actual mount, not only a plan.
     pub(crate) fn mount_profile(&mut self, path: &Path) -> Result<Vec<String>, ExtensionError> {
         let entries =
             ferris_sdk::composable::plan::load_cordis_patch(path, "profile").map_err(|error| {
@@ -3317,13 +3144,6 @@ impl ExtensionHost {
     }
 
     /// Grant every required capability a currently denied package asks for.
-    ///
-    /// This is the explicit UI decision behind the Installed row's Grant
-    /// button. The button is only shown when a required capability is denied;
-    /// each grant is written with the narrowest default scope available here
-    /// (workspace for path capabilities, the declared program for a process or
-    /// MCP runtime, any for Cordis and the rest) and is audited with the pane
-    /// as its note.
     pub(crate) fn grant_required(&mut self, id: &str) -> Result<usize, ExtensionError> {
         let status = self
             .statuses()
@@ -3344,13 +3164,6 @@ impl ExtensionHost {
                     // A process or MCP runtime names the executable its
                     // manifest spawns, so the grant is scoped to it.
                     Some(program) => GrantScope::Program(program),
-                    // The Cordis runtime runs whatever command a tool asks
-                    // for through terminal.run, and its declared entry is
-                    // the JavaScript module it loads, not an executable:
-                    // there is no program to scope to, and the runtime's
-                    // per-call check still gates every command. Refusing
-                    // here left the Grant button unable to fix a Cordis
-                    // package at all.
                     None if status.runtime == RuntimeKind::Cordis.as_str() => GrantScope::Any,
                     None => {
                         return Err(ExtensionError::Denied {
@@ -3360,10 +3173,6 @@ impl ExtensionHost {
                         });
                     }
                 },
-                // A secret or a host cannot be named from this pane, and
-                // granting "any" would be wider than the standard's
-                // secret:NAME / domain: scope. Leave the denial; its reason
-                // already shows the exact grant command and scope to use.
                 Capability::SecretsRead | Capability::NetworkHttp => continue,
                 _ => GrantScope::Any,
             };
@@ -3493,10 +3302,6 @@ impl ExtensionHost {
     }
 
     /// One panel's surface in this generation, by qualified panel id.
-    ///
-    /// A panel view is created from a snapshot and outlives the generation that
-    /// made it: a rebuild shuts the old runtime down and builds a new one. This
-    /// is how the view asks for the replacement without reopening the host.
     pub(crate) fn live_panel(&mut self, panel_id: &str) -> Option<PanelSurface> {
         self.panel_surfaces()
             .into_iter()
@@ -3765,10 +3570,6 @@ impl ExtensionHost {
             .clone()
             .or_else(|| record.and_then(|record| record.last_error.clone()));
         let mut scope = self.host_scope();
-        // MCP spawns a child exactly like the process runtime, so the
-        // capability row must be decided under the same program scope the
-        // activation check carries; a Cordis entry is a module, not an
-        // executable, and stays scope-free.
         if matches!(
             entry.package.manifest.runtime.kind,
             RuntimeKind::Process | RuntimeKind::Mcp
@@ -3843,10 +3644,6 @@ impl ExtensionHost {
                 .iter()
                 .map(|panel| id.qualify(&panel.id))
                 .collect(),
-            // The declared file ids, plus the names a runtime materialized at
-            // activation. The runtime form is invisible to the manifest, so a
-            // row built from the declaration alone would tell the reader a
-            // Cordis package has no skills while the model can load them.
             skills: {
                 let mut names: BTreeSet<String> = entry
                     .package
@@ -3995,9 +3792,6 @@ impl ExtensionHost {
 }
 
 /// One declared theme for an extension, by id, or the first when none is named.
-///
-/// The panel file names its theme, so a package with a light and a dark theme
-/// (or several looks) can ship all of them and pick per panel.
 fn load_theme(entry: &LoadedExtension, id: Option<&str>) -> Option<ThemePalette> {
     let theme = match id {
         Some(id) => entry
@@ -4012,9 +3806,6 @@ fn load_theme(entry: &LoadedExtension, id: Option<&str>) -> Option<ThemePalette>
 }
 
 /// Pick one version per id: the pinned active version, else the highest.
-///
-/// Every version stays on disk for rollback; only the selected one is loaded,
-/// so two versions cannot register the same tool namespace.
 fn select_active_versions(packages: Vec<Package>, store: &ExtensionStore) -> Vec<Package> {
     let mut by_id: BTreeMap<String, Vec<Package>> = BTreeMap::new();
     for package in packages {
@@ -4062,10 +3853,6 @@ fn startup_allows(package: &Package, config: &HostConfig) -> bool {
 static HOST: OnceLock<Mutex<Option<ExtensionHost>>> = OnceLock::new();
 
 /// The live event bus, published outside the host lock.
-///
-/// `publish` is called from UI and agent threads while a build may hold the host
-/// lock during `apply`; contending on that lock stalled the publisher behind
-/// skills-dir reads and context globs.
 static BUS: OnceLock<std::sync::RwLock<Option<Arc<EventBus>>>> = OnceLock::new();
 
 fn bus_slot() -> &'static std::sync::RwLock<Option<Arc<EventBus>>> {
@@ -4083,10 +3870,6 @@ static CALLS: Mutex<CallMetrics> = Mutex::new(CallMetrics {
 });
 
 /// Install every enabled extension into one agent build.
-///
-/// This is the only function the rest of BSH needs. It never panics and never
-/// fails a build: a broken extension is logged and reported through the status
-/// and doctor surfaces, not by making the harness unusable.
 pub(crate) fn install_with_fibers(
     agent: &mut ::agent::Agent,
     registry: &mut ::agent::plugins::PluginRegistry,
@@ -4153,10 +3936,6 @@ pub(crate) fn hook_targets(point: &str) -> Vec<HookTarget> {
 }
 
 /// Publish a host event on the process-global bus.
-///
-/// The host never invents a subscriber: a package that did not subscribe
-/// receives nothing, and a full queue is counted rather than blocking the
-/// publisher.
 pub(crate) fn publish(topic: &str, payload: serde_json::Value) {
     let bus = bus_slot().read().ok().and_then(|slot| slot.clone());
     let Some(bus) = bus else {
@@ -4170,10 +3949,6 @@ pub(crate) fn publish(topic: &str, payload: serde_json::Value) {
 }
 
 /// Stop the process-global host and every runtime it owns.
-///
-/// Called when the window closes: the extension host is a process-global cache,
-/// so dropping the shell is not enough to release process children or WASM
-/// stores. The delivery thread also stops because the generation moved.
 pub(crate) fn shutdown() {
     let slot = HOST.get_or_init(|| Mutex::new(None));
     let Some(mut host) = slot.lock().ok().and_then(|mut guard| guard.take()) else {
@@ -4270,10 +4045,6 @@ pub(crate) fn panels(
 }
 
 /// One panel's live surface, from the already-open host.
-///
-/// A mounted view holds the surface it was built with; after a rebuild that
-/// runtime is shut down and this returns the current generation's. It never
-/// opens or refreshes the host, so a panel render never pays for a store scan.
 pub(crate) fn live_panel(panel_id: &str) -> Option<PanelSurface> {
     let slot = HOST.get_or_init(|| Mutex::new(None));
     let mut guard = slot.lock().ok()?;
@@ -4348,9 +4119,6 @@ pub(crate) fn surface_rows() -> Vec<super::surface::SurfaceRow> {
 }
 
 /// Publish one surface message on the local bus.
-///
-/// The payload carries the bounded, versioned bytes; a subscriber decodes them
-/// with the framework's wire limits rather than trusting the payload shape.
 pub(crate) fn surface_publish(message: &ferris_sdk::surface::SurfaceMessage) -> Result<(), String> {
     let bytes = ferris_sdk::surface::encode(message).map_err(|error| error.to_string())?;
     publish(
@@ -4361,10 +4129,6 @@ pub(crate) fn surface_publish(message: &ferris_sdk::surface::SurfaceMessage) -> 
 }
 
 /// Ingest one surface message from the local bus.
-///
-/// A frame is applied to the instance it names, and a close disposes it. An
-/// action is refused here on purpose: it must pass the host's authorization
-/// pipeline, not a transport shortcut.
 pub(crate) fn surface_ingest(bytes: &[u8]) -> Result<(), String> {
     let message = ferris_sdk::surface::decode(bytes).map_err(|error| error.to_string())?;
     match message {
@@ -4445,10 +4209,6 @@ pub(crate) fn uninstall(
 }
 
 /// Pin one installed version as the one the host loads.
-///
-/// The store keeps every version for rollback; switching is a state write, not
-/// a reinstall, so a version already on disk is selected rather than installed
-/// again (the installer refuses an existing version).
 pub(crate) fn activate(
     settings: &crate::settings::Settings,
     workspace: Option<&Path>,
@@ -4472,11 +4232,6 @@ pub(crate) fn statuses(
 }
 
 /// The status rows, keeping the reason a host could not answer.
-///
-/// [`statuses`] answers an empty roster for a host that failed to open, which a
-/// client cannot tell from "nothing is installed". A client that reports the
-/// roster to a reader - the terminal's `/extensions`, a protocol query - needs
-/// the refusal, so it shows the failure instead of an empty list.
 pub(crate) fn status_roster(
     settings: &crate::settings::Settings,
     workspace: Option<&Path>,
@@ -4487,13 +4242,6 @@ pub(crate) fn status_roster(
 }
 
 /// Open (or refresh) the host and read the launch surfaces in ONE lock hold.
-///
-/// `statuses` opens the process-global host, and `cached_model_providers` /
-/// `cached_presets` read that same slot. Called as separate steps, a
-/// concurrent `with_host` (a workspace switch, or another test in the same
-/// process) can swap the host in between, so the launch refresh caches the
-/// other host's - usually empty - surfaces. One call makes the open and the
-/// reads atomic.
 pub(crate) fn launch_surfaces(
     settings: &crate::settings::Settings,
     workspace: Option<&Path>,
@@ -4594,11 +4342,6 @@ pub(crate) struct NodeToolInfo {
 }
 
 /// The extension tools the loaded host can serve.
-///
-/// The list is empty until the host is open. It is deliberately built from
-/// configured entries, not applied ones: the federation node is not a
-/// preset-bound agent build, and the node's own expose list is the allowlist
-/// that decides what it serves.
 pub(crate) fn node_tool_catalogue() -> Vec<NodeToolInfo> {
     let slot = HOST.get_or_init(|| Mutex::new(None));
     let Ok(guard) = slot.lock() else {
@@ -4648,11 +4391,6 @@ const DECLARED_BUILTIN_TOOLS: [(&str, &str, &str); 3] = [
 
 /// The extension tools the installed manifests declare, without starting a
 /// runtime.
-///
-/// This is what the pane lists and what the node uses to decide whether an
-/// exposed id is an extension tool at all. Descriptions and schemas come from
-/// the manifest only, so the catalogue stays cheap; the host's own catalogue
-/// supplies the full descriptor once the node actually serves the tool.
 pub(crate) fn declared_tool_catalogue(settings: &crate::settings::Settings) -> Vec<NodeToolInfo> {
     let config = HostConfig::from_settings(settings, None, None);
     let mut tools: Vec<NodeToolInfo> = DECLARED_BUILTIN_TOOLS
@@ -4698,11 +4436,6 @@ pub(crate) fn declared_tool_catalogue(settings: &crate::settings::Settings) -> V
 }
 
 /// Open the extension host for a federation node when it is not open yet.
-///
-/// The node starts before any agent build, so it cannot borrow a session's
-/// host. Opening here makes the extension runtimes available to the node's
-/// proxy tools; a later UI build may reopen the host with a preset allowlist,
-/// and the node's proxy looks the tool up again on every call for that reason.
 pub(crate) fn ensure_host(settings: &crate::settings::Settings, workspace: Option<&Path>) -> bool {
     let config = HostConfig::from_settings(settings, workspace.map(Path::to_path_buf), None);
     let slot = HOST.get_or_init(|| Mutex::new(None));
@@ -4725,11 +4458,6 @@ pub(crate) fn ensure_host(settings: &crate::settings::Settings, workspace: Optio
 }
 
 /// Run one extension tool the host owns.
-///
-/// The host is looked up on every call: a UI build can reopen it with a
-/// different preset allowlist, so a handle captured at node assembly would go
-/// stale. The extension's own capability policy still authorizes the call; the
-/// federation grant is the separate gate in front of this function.
 pub(crate) async fn call_node_tool(
     qualified: &str,
     arguments: Value,
@@ -5144,9 +4872,6 @@ mod tests {
         assert_eq!(outcome.hits.len(), 1);
         drop(lease);
 
-        // The first-party tools reach the same service through the agent
-        // registry: remember then recall.
-        // Extension tools live in the agent's live overlay.
         let (remember, recall_tool) = {
             let live = agent
                 .live_tools()
@@ -5556,9 +5281,6 @@ tools = ["echo"]
         .expect("event");
         let mut log = serde_json::Value::Null;
         for _ in 0..40 {
-            // The builtin inspector subscribes before the process runtime does;
-            // republishing until the process log names the event proves the
-            // process's own subscription rather than any subscriber at all.
             host.events().publish(&event).expect("publish");
             log = host
                 .run_integration("com.example.hook-demo", "github", serde_json::json!({}))
@@ -5642,9 +5364,6 @@ tools = ["echo"]
             .into_iter()
             .flat_map(|status| status.tools)
             .collect();
-        // mcp-echo is on-demand: its tools are discovered when an agent build
-        // activates it, not when the host scans the store (covered by the
-        // factory test an_on_demand_mcp_package_is_not_discovered_by_the_factory).
         for qualified in [
             "hello__echo",
             "process-echo__echo",

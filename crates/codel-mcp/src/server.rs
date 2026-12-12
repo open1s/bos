@@ -1,9 +1,4 @@
 //! Minimal MCP stdio server over the codel candidate graph.
-//!
-//! The server speaks newline-delimited JSON-RPC, exposes six tools, and indexes
-//! one workspace lazily on the first tool call. Workspace identity comes from
-//! the host context; the root comes from host context or MCP roots and is always
-//! re-canonicalized by WorkspaceDescriptor.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -31,11 +26,6 @@ use crate::workspace::{
 };
 
 /// How long an explicit-root graph is served without re-walking the workspace.
-///
-/// A tool call that names its root is the common case, and rebuilding the graph
-/// behind it costs a walk plus a store load. Inside the window the graph is
-/// served as it stands so a burst of calls - search, inspect, analyze - reads
-/// one build; after it, one walk decides whether the graph is still current.
 const SCOPED_CACHE_TTL: Duration = Duration::from_secs(2);
 
 /// A graph held for an explicit root, with the fingerprint it was built from.
@@ -140,17 +130,12 @@ impl<W: Write> McpServer<W> {
     }
 
     /// Disable the server-to-client roots/list request.
-    ///
-    /// HTTP transport cannot push that request as a standalone response, so the
-    /// HTTP launcher requires a host context root instead.
     pub fn disable_roots(&mut self) {
         self.allow_roots = false;
         self.roots_capable = false;
     }
 
     /// Drain bytes written by the last handled message.
-    ///
-    /// Only available for the buffered writer used by the HTTP transport.
     pub fn take_output(&mut self) -> Vec<u8>
     where
         W: Default + Into<Vec<u8>>,
@@ -160,9 +145,6 @@ impl<W: Write> McpServer<W> {
     }
 
     /// Seed host context from the process environment.
-    ///
-    /// The MCP initialize host context overrides this. This is for standalone
-    /// launches where the client cannot send codel metadata.
     pub fn set_host(&mut self, host: HostContext) {
         self.host_explicit = true;
         self.identity_source = "host";
@@ -462,9 +444,6 @@ impl<W: Write> McpServer<W> {
                 let answers = self.answers.clone();
                 let workspace = self.workspace_arg(arguments)?;
                 let root = workspace.descriptor.canonical_root();
-                // The answer is a function of the generation it was computed
-                // against, so the manifest digest is in the key and a cache hit
-                // can only ever describe this exact tree.
                 let key = AnswerKey::new(
                     workspace.graph.workspace_id().to_string(),
                     workspace.manifest_digest.clone(),
@@ -830,10 +809,6 @@ impl<W: Write> McpServer<W> {
                     Some(selector) => canonical_root(selector)?,
                     None => self.resolve_root(&active)?,
                 };
-                // The cache is keyed on canonical paths, and a host root can
-                // arrive as a symlinked spelling. Inserting under the raw
-                // spelling would leave the entry the next lookup reads - built
-                // before this rebuild - serving the graph this call replaced.
                 let root = canonical_key(&root);
                 let host = self.host_for_root(&root)?;
                 let previous = self.scoped_graphs.get(&root).map(|entry| {
@@ -847,9 +822,6 @@ impl<W: Write> McpServer<W> {
                         entry.graph.graph.edges().len(),
                     )
                 });
-                // A refresh is a rebuild: the stored generation is dropped and
-                // the sources are parsed again, so the answer reports a real
-                // index pass instead of handing back the stored graph.
                 let graph = rebuild_workspace(&host, &root)?;
                 let digest = graph.manifest_digest.clone();
                 self.scoped_graphs.insert(
@@ -1091,10 +1063,6 @@ impl<W: Write> McpServer<W> {
     }
 
     /// Serve the graph for one explicit root, rebuilding only when the sources moved.
-    ///
-    /// The root in a tool call is explicit, so the caller cannot rely on the
-    /// active-workspace cache: without this, every call walked the tree,
-    /// Host context for a root this call named, or one derived from it.
     fn host_for_root(&mut self, root: &Path) -> Result<HostContext, String> {
         if let Some(host) = self.workspaces.get(root) {
             return Ok(host.clone());
@@ -1112,13 +1080,6 @@ impl<W: Write> McpServer<W> {
     }
 
     /// Serve one workspace root's graph, rebuilding only when its sources moved.
-    ///
-    /// The root in a tool call is explicit, so the caller cannot rely on the
-    /// active-workspace cache: without this, every call walked the tree,
-    /// fingerprinted it by reading every byte, and loaded the graph out of the
-    /// store before answering one question. A held graph is served while it is
-    /// fresh (inside [`SCOPED_CACHE_TTL`], or while its fingerprint still
-    /// matches the tree), and rebuilt otherwise.
     fn refresh_scoped_graph(&mut self, canonical: &Path, host: &HostContext) -> Result<(), String> {
         let dirty = self.dirty.load(Ordering::SeqCst);
         if let Some(entry) = self.scoped_graphs.get(canonical) {
@@ -1135,11 +1096,6 @@ impl<W: Write> McpServer<W> {
                 return Ok(());
             }
         }
-        // A graph already in hand answers an edited tree by patching the files
-        // that moved into it, so a reading call pays one walk, one parse of
-        // those files and a merge instead of loading the whole stored
-        // generation and writing it back. A SCIP index contributes edges a
-        // patch cannot regenerate, so a configured one keeps the rebuild.
         if self.scip_index.is_none()
             && let Some(previous) = self.scoped_graphs.get(canonical)
             && let Ok(Some(patched)) = patch_workspace(host, canonical, &previous.graph)
@@ -1283,10 +1239,6 @@ impl<W: Write> McpServer<W> {
         self.host = Some(host);
         self.host_explicit = true;
         self.identity_source = source;
-        // The graphs stay. Each is keyed by its canonical root and revalidated
-        // against the manifest digest before it answers, so switching workspaces
-        // keeps the one just left warm instead of rebuilding it on the way back;
-        // only the watch, which follows one root, has to move.
         if self.watch_enabled && previous != next {
             self.watcher = None;
             if let Some(root) = root {
@@ -1378,11 +1330,6 @@ impl<W: Write> McpServer<W> {
 }
 
 /// Build a host context when the client did not send one.
-///
-/// The workspace id lives inside the worktree at .codel/workspace-id. It is
-/// generated once, then reused across restarts. This keeps distinct worktrees
-/// isolated without deriving identity from a path alone. An explicit host
-/// context always wins.
 fn canonical_root(root: &str) -> Result<PathBuf, String> {
     let canonical = std::fs::canonicalize(root)
         .map_err(|error| format!("workspace root is not readable: {error}"))?;
@@ -1400,9 +1347,6 @@ fn canonical_key(path: &Path) -> PathBuf {
 }
 
 /// Report why a scoped graph was served or rebuilt under `CODEL_TRACE_CACHE`.
-///
-/// A warm call should say "reused"; a "loaded" after a workspace switch means
-/// the graph cache dropped the workspace that was just left.
 fn trace_graph(reason: &str, canonical: &Path) {
     if std::env::var_os("CODEL_TRACE_CACHE").is_some() {
         eprintln!("codel-trace: graph {reason} {}", canonical.display());
@@ -1410,11 +1354,6 @@ fn trace_graph(reason: &str, canonical: &Path) {
 }
 
 /// Whether a watched path is a change the graph could see.
-///
-/// The watcher covers the whole worktree, so it also reports codel's own store
-/// and every scratch directory a build writes. Counting those would drop the
-/// cached graph after the server's own index write and rebuild it on the next
-/// call, which is exactly the cost the cache exists to avoid.
 fn is_source_change(root: &Path, path: &Path) -> bool {
     path.strip_prefix(root)
         .unwrap_or(path)
@@ -1426,9 +1365,6 @@ fn is_source_change(root: &Path, path: &Path) -> bool {
 }
 
 /// Host context for a root named by a caller rather than by the host process.
-///
-/// Uses the worktree's own workspace marker and store, so every entry point -
-/// server, refresh, watch - reads and writes the same generation.
 pub fn implicit_host(root: &Path) -> Result<HostContext, String> {
     let workspace_id = implicit_workspace_id(root)?;
     let store_root = std::env::var_os("CODEL_STORE_ROOT")
@@ -1443,10 +1379,6 @@ pub fn implicit_host(root: &Path) -> Result<HostContext, String> {
 
 fn implicit_workspace_id(root: &Path) -> Result<WorkspaceId, String> {
     let marker = root.join(".codel").join("workspace-id");
-    // The marker and the store are codel's own state inside the worktree: the
-    // folder keeps its own ignore file so a reader's `git status` never lists
-    // them. This runs on every open, so a worktree indexed before the rule
-    // existed picks it up.
     if let Some(directory) = marker.parent() {
         let _ = codel::store::keep_untracked(directory);
     }

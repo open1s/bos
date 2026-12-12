@@ -3,11 +3,6 @@ use super::*;
 use crate::agent::context::CompactionOutcome;
 
 /// A React failure that keeps its LLM kind.
-///
-/// Flattening every failure into `AgentError::Session` put a second, wrong label
-/// on an LLM error ("Session error: LLM error: LLM error: Stream error: ...").
-/// The provider's own sentence is the whole message now, behind one
-/// "LLM error:"; only a non-LLM failure becomes a session sentence.
 fn react_failure(e: react::engine::ReactError) -> AgentError {
     match e {
         react::engine::ReactError::Llm(llm) => AgentError::Llm(llm),
@@ -19,13 +14,6 @@ fn react_failure(e: react::engine::ReactError) -> AgentError {
 }
 
 /// Owns the session history for one run and puts it back when the run ends.
-///
-/// Both [`Agent::react`] and [`Agent::stream`] take the message log out of the
-/// agent so the engine can drive it without holding the session lock. A
-/// caller can drop the future or the stream before the generator reaches its
-/// cleanup (a host that stops reading at `Done` does exactly that), so the
-/// history is restored from `Drop` as well: cancellation must not silently
-/// erase the transcript.
 struct SessionRestore<'a> {
     agent: &'a Agent,
     session: Option<AgentSession>,
@@ -68,31 +56,14 @@ impl Drop for SessionRestore<'_> {
 }
 
 /// Whether the hosted web-search tool is offered on this request.
-///
-/// Both halves are required. The switch says the reader wants it; the protocol
-/// says the endpoint can carry it, because a hosted tool is an object only the
-/// Responses API understands - an OpenAI-compatible chat endpoint rejects the
-/// request outright, and the anthropic wire has no such field. Offering it on
-/// those would break every turn rather than add a feature, so the protocol is
-/// part of the rule and not a caller's problem to remember.
 fn offers_web_search(enabled: bool, api_mode: &str) -> bool {
     enabled && api_mode == "responses"
 }
 
 /// The smallest foldable span, in estimated tokens, worth a summarizer call.
-///
-/// A checkpoint's framing alone prices about 75 tokens, and a model-written
-/// summary of a span this small routinely prices larger than the span (the
-/// `NotSmaller` refusal), so below this floor a model-written compaction can
-/// only cost time. The mechanical mid-turn compaction still holds the hard
-/// send-side ceiling without any model call.
 const COMPACT_MIN_SPAN_TOKENS: usize = 512;
 
 /// Append one prompt section, separated from what is already there.
-///
-/// The system prompt is joined by blank lines everywhere else in the corpus, so
-/// one helper owns the separator: a section that is empty adds nothing, and the
-/// first section never opens with a leading newline.
 fn push_paragraph(base: &mut String, text: &str) {
     if text.trim().is_empty() {
         return;
@@ -104,19 +75,9 @@ fn push_paragraph(base: &mut String, text: &str) {
 }
 
 /// The runtime task key for one agent turn.
-///
-/// One agent serves one session. Every run clears this task's activation, so
-/// the scope is a turn: a skill selected for one task does not leak into the
-/// next task on the same session.
 const SKILL_TASK: &str = "session";
 
 /// Resolve and compose a model-selected Skill through the task-scoped runtime.
-///
-/// The runtime plans dependencies, activates only the selected set under trust
-/// and budget checks, and returns the composed instruction block. A body the
-/// index cannot read (an extension overlay with no readable manifest) is taken
-/// from the in-memory registration, but a manifest whose digest changed is
-/// still refused.
 fn compose_skill_load(
     base: &[crate::skills::SkillContent],
     live: &[crate::skills::SkillContent],
@@ -131,9 +92,6 @@ fn compose_skill_load(
         .lock()
         .map_err(|_| "skill runtime lock is poisoned".to_string())?;
     runtime.replace_index(index);
-    // The plan covers every Skill already active for this task plus the new
-    // selection. Planning from the new name alone would leave an earlier
-    // activation outside the plan while composition still included it.
     let mut roots = runtime.active(SKILL_TASK);
     roots.push(name.to_string());
     roots.sort();
@@ -185,24 +143,10 @@ fn compose_skill_load(
 impl Agent {
     /// Prepare context with tools and skills populated from the agent's state.
     /// Shared by react() and stream() to avoid code duplication.
-    ///
-    /// The request's tool array and skill catalogue are the only place the
-    /// MODEL learns what it may call, so both are drawn from the agent's whole
-    /// surface: the build registry plus the live overlay that late
-    /// registrations - BSH extension packages among them - install into. The
-    /// engine executes a live tool either way, which is exactly why an overlay
-    /// entry missing here is silent: the tool exists, runs when called, and is
-    /// never called, because nothing told the model it exists.
     pub(super) fn prepare_context(&self) -> AgentReactContext {
         let mut context = AgentReactContext::new(self.config.name.clone());
         self.fill_model_tools(&mut context);
 
-        // Skills follow the tool rule: the request carries no catalogue, and
-        // the model asks for what it needs with find_skill. The catalogue
-        // stays available for a host that wants the model to see every skill up
-        // front (see Agent::with_skill_catalogue); a skill whose manifest says
-        // disable-model-invocation: true is out of both, because the reader's
-        // /name gesture still loads it.
         if !self.skill_search() {
             context.skills = self.model_skills();
         }
@@ -211,20 +155,9 @@ impl Agent {
     }
 
     /// Set the model-facing tool array for the CURRENT turn.
-    ///
-    /// One derivation of the array, so the request and every surface that
-    /// prices or lists it cannot drift (see Agent::model_tools). The cached
-    /// context is refreshed from here on every turn: an agent can serve a
-    /// conversation and then a work turn, and each carries its own intent scope
-    /// (issue #435). The array is name-sorted because it is part of the
-    /// provider's cached prefix.
     pub(super) fn fill_model_tools(&self, context: &mut AgentReactContext) {
         context.tools = self.model_tools();
 
-        // The hosted web-search tool is not in the registry, because nothing
-        // here runs it: the provider does, and returns the results in its own
-        // stream. It is still an execution tool, so a classified conversation
-        // does not carry it; the next work turn offers it again.
         let conversation = self.classified_action_intent() == Some(ActionIntent::Unknown);
         if !conversation && offers_web_search(self.config.web_search, &self.config.api_mode) {
             context.tools.push(react::llm::LlmTool::web_search(None));
@@ -239,14 +172,6 @@ impl Agent {
         }
 
         context.tools.sort_by(|a, b| a.name.cmp(&b.name));
-        // The hosted entries above were appended AFTER the array had been
-        // name-deduplicated (`admit` sorts and dedups its candidates), so a
-        // registry tool that already owns one of their names would ride the
-        // request twice under one name - two definitions of one tool, which is
-        // exactly the duplicate a request must not carry (issue #465). The sort
-        // is stable and the array was pushed first, so the first of a run is
-        // the array's own definition: the one the model was admitted and the
-        // one a call resolves to.
         context.tools.dedup_by(|a, b| a.name == b.name);
     }
 
@@ -260,17 +185,11 @@ impl Agent {
             Arc::new(self.plugins.clone()),
             self.config.name.clone(),
         )
-        // The same mailbox the host steers into: the app drains it at the top
-        // of every ReAct step, which is the only point a message can enter a
-        // request without corrupting the one already in flight.
         .with_steers(self.steers.clone())
         // Issue #466: the generation-policy round runs on the app's
         // `before_llm_call` seam, in the mode the agent currently holds.
         .with_generation_policy(Arc::clone(&self.generation_policy));
 
-        // Zero is "the shipped guard", the same spelling the vendor layer uses:
-        // a host that never chose a wait gets the generous default rather than
-        // an instant timeout at the engine.
         let llm_timeout = if self.config.timeout_secs == 0 {
             react::llm::vendor::DEFAULT_READ_TIMEOUT.as_secs()
         } else {
@@ -283,13 +202,7 @@ impl Agent {
             .max_retries(self.config.max_retries)
             .parallel_tool_calls(self.config.parallel_tool_calls)
             .context_budget(self.context_budget)
-            // ONE per-turn ceiling for the definitions a request carries: the
-            // array the host admitted and every later `find_tool` reveal are
-            // priced against this same number.
             .schema_budget(self.tool_schema_budget)
-            // The host's tool-output setting caps what one result may add to
-            // the MODEL's session, not only what the UI displays; zero keeps
-            // the engine default.
             .tool_result_cap(self.config.tool_output_cap)
             // A tool whose own paging bounds it keeps that bound; every other
             // tool keeps the generic cap.
@@ -302,10 +215,6 @@ impl Agent {
         if let Some(sink) = &self.tool_result_sink {
             builder = builder.tool_result_sink(sink.clone());
         }
-        // A zero budget is "no budget": the loop ends when the model stops
-        // asking for tools. The shell runs this way so a long, healthy turn is
-        // never cut off by a number; an embedder that wants a runaway guard
-        // sets one.
         if self.config.max_steps > 0 {
             builder = builder.max_steps(self.config.max_steps);
         }
@@ -337,17 +246,6 @@ impl Agent {
         }
 
         if let Ok(live) = self.live_tools.read() {
-            // A name the build registry owns stays its tool here too.
-            //
-            // The engine resolves a tool name to the LAST registration, so the
-            // overlay used to win a name both sets carry, while every surface
-            // that publishes a definition (`all_tools`, `model_tools`,
-            // `find_tool`, `capability_tool_names`) resolves it to the build
-            // registry. The model was shown the built-in's definition and a
-            // package's same-named tool ran instead: the request and the
-            // execution disagreed about what one name means (issue #465). The
-            // tie now falls in the same direction on every surface, instead of
-            // following the order two registries happen to be walked.
             let build_owns = |name: &str| {
                 self.registry.as_deref().is_some_and(|registry| {
                     registry.get(name).is_some() || registry.get_async(name).is_some()
@@ -376,22 +274,11 @@ impl Agent {
             }
         }
 
-        // A withheld tool is still callable; these two are how the model finds
-        // one and runs it. Registering them only when something is withheld
-        // keeps the search honest: with nothing to find it is a name that can
-        // only answer "nothing".
         if self.has_deferred_tools() {
-            // The host's own withheld names travel with the search, so a tool
-            // it listed can be found even though the tool itself carries no
-            // mark. A tool's own mark is read per call, which keeps a package
-            // registered after this build discoverable too.
             let withheld = super::discovery::Withheld::new(
                 self.deferred_tools.clone(),
                 self.deferred_prefixes.clone(),
             )
-            // The budget's own answer travels the same way: a definition
-            // withheld to fit the request must be offered by the search, or the
-            // way back to it would be a name the model can never reach.
             .with_budget(Arc::clone(&self.schema_withheld));
             let find = super::discovery::find_tool(
                 self.registry.clone(),
@@ -407,9 +294,6 @@ impl Agent {
             ))));
         }
 
-        // Skills are searched the same way when the catalogue is off: one tool
-        // that names the ones a request could use, with `load_skill` opening
-        // the one it picked.
         if self.skill_search() {
             let search =
                 super::discovery::find_skill(self.skills.clone(), Arc::clone(&self.live_skills));
@@ -421,24 +305,8 @@ impl Agent {
             ))));
         }
 
-        // The loader advertises the MODEL-INVOCABLE skills only: a skill whose
-        // manifest reserves it for the reader is still registered (the `/name`
-        // gesture loads it), but the tool must not open it. With none left, no
-        // loader is registered at all rather than one that can only refuse.
-        //
-        // The list is the catalogue's own projection, overlay included: a
-        // package's skills arrive after the build, and a base-only gate left a
-        // build whose only skills came from a package with a catalogue that
-        // named them and no tool that could open them.
         let model_skills = self.model_skills();
         if !model_skills.is_empty() {
-            // One tool for every skill is not an option: it puts a no-op entry
-            // in the request's tool array for each skill installed, which the
-            // model then has to read and choose between on every step. The
-            // catalog is already in the system prompt (the vendor appends the
-            // names and descriptions), so a single named loader is the whole
-            // surface: the model reads the list, calls load_skill for the one
-            // it needs, and the instructions arrive as the tool result.
             let load_skill_tool = Arc::new(FunctionTool::new(
                 "load_skill",
                 "Load a skill by name to get its instructions",
@@ -453,14 +321,11 @@ impl Agent {
                     "required": ["name"]
                 }),
                 {
-                    // The live half is read on every call, not captured here:
-                    // an extension can be activated or suspended while this
-                    // engine runs, and a loader built from a snapshot would
-                    // report a skill the agent has just gained as missing - or
-                    // keep opening one whose package was switched off.
                     let base = self.skills.clone();
                     let live = Arc::clone(&self.live_skills);
                     let runtime = Arc::clone(&self.skill_runtime);
+                    let tune_slot = Arc::clone(&self.loaded_skill_tune);
+                    let policy = Arc::clone(&self.generation_policy);
                     move |args: &serde_json::Value| {
                         let name = args
                             .get("name")
@@ -470,12 +335,6 @@ impl Agent {
                         let live = live.as_deref().map(Vec::as_slice).unwrap_or(&[]);
                         match crate::skills::lookup_for_model_in(&base, live, name) {
                             crate::skills::ModelSkillLookup::Found(skill) => {
-                                // The runtime plans dependencies, activates
-                                // only the selected set under trust and budget
-                                // checks, verifies any readable manifest's
-                                // digest and composes one instruction block.
-                                // The task scope is this turn, reset when the
-                                // run starts.
                                 let composed = match compose_skill_load(&base, live, name, &runtime)
                                 {
                                     Ok(composed) => composed,
@@ -483,6 +342,16 @@ impl Agent {
                                         return Ok(serde_json::json!({ "error": error }));
                                     }
                                 };
+                                let loaded: Vec<&crate::skills::SkillContent> = composed
+                                    .skills
+                                    .iter()
+                                    .filter_map(|name| {
+                                        base.iter()
+                                            .chain(live.iter())
+                                            .find(|skill| &skill.metadata.name == name)
+                                    })
+                                    .collect();
+                                super::record_loaded_tune(&tune_slot, &policy, &loaded);
                                 Ok(serde_json::json!({
                                     "name": skill.metadata.name,
                                     "description": skill.metadata.description,
@@ -534,24 +403,6 @@ impl Agent {
     }
 
     /// Compose the system prompt for a run, appending recalled memories.
-    ///
-    /// Discovery is written FIRST, ahead of the standing contract, because the
-    /// search is a step before acting rather than a fallback after a failure:
-    /// a paragraph appended after the whole prompt arrived once the model had
-    /// already picked its first action.
-    ///
-    /// The block is read from the REQUEST's own tool array, not from a second
-    /// derivation of the same policy. That is the whole guarantee: if the
-    /// request carries `find_tool` or `find_skill`, the prompt names it; if it
-    /// does not, the prompt is silent about it. A build that changes what it
-    /// advertises therefore cannot leave the prompt pointing at a search it
-    /// dropped, or hiding one it kept.
-    ///
-    /// Non-text input (images/audio only) has no query to match against, so
-    /// it uses the composed prompt unchanged.
-    /// The typed assembly behind [`Self::assemble_prompt`] (issue #346):
-    /// the prompt AND the recall account it was built from, so diagnostics
-    /// never re-derive inclusion from rendered strings.
     async fn assemble_for(&self, task: &Content, tools: &[react::llm::LlmTool]) -> PromptAssembly {
         // One assembly per task: the inject event and the request share it, so
         // the memory recall is not paid twice on the same turn.
@@ -562,11 +413,6 @@ impl Agent {
         {
             return assembly.clone();
         }
-        // Identity opens the prompt; the discovery block follows it and still
-        // precedes every operational rule, so "check what you were given" is
-        // read before the first action is chosen without burying who the agent
-        // is under tool mechanics. A `complete` persona carries no identity
-        // line and keeps its whole-prompt semantics.
         let discovery = super::discovery::prompt_block(tools);
         let standing = &self.config.system_prompt;
         let mut base = match standing.strip_prefix(crate::agent::prompts::HARNESS_IDENTITY) {
@@ -588,11 +434,6 @@ impl Agent {
                 push_paragraph(&mut base, prompt);
             }
         }
-        // Multimodal turns retrieve on their accompanying text, not on a
-        // pretend-text reading of the binary payload (issue #335). A turn with
-        // no usable query skips retrieval with an observable reason. The
-        // recall is the typed hybrid seam (issue #345); the rendered block is
-        // byte-compatible with the legacy format.
         let memory = match task.retrieval_text() {
             Some(query) => self.recall_report(&query).await,
             None => {
@@ -603,11 +444,6 @@ impl Agent {
                 }
             }
         };
-        // Recalled memory is untrusted data, not host policy. It does not ride
-        // the system prompt at all: the typed request carries it as a context
-        // block, and adapters serialize that as a framed user-role data turn
-        // (issues #439/#440). The system prompt still drops a `{{memory}}`
-        // placeholder so an authored template cannot leave a dangling slot.
         let result = react::template::with_memory(&base, None);
         let assembly = PromptAssembly {
             system_prompt: result,
@@ -644,10 +480,6 @@ impl Agent {
     /// Run the agent using ReAct engine. Uses the agent's existing session
     /// and writes results back after completion. Session is not locked during
     /// engine execution to avoid deadlocks with hooks.
-    ///
-    /// Supports multimodal input via `Content`:
-    /// - `Content::text("string")` for simple text
-    /// - `Content::parts([ContentPart::text(...), ContentPart::image(...)])` for multimodal
     pub async fn react(&self, task: impl Into<Content>) -> Result<String, AgentError> {
         self.reset_skill_runtime();
         let task_content = task.into();
@@ -681,9 +513,6 @@ impl Agent {
             }
         };
 
-        // The tool array is intent-scoped per turn (issue #435): a session that
-        // serves a conversation and then a work turn must not keep the first
-        // turn's array in the cached context.
         if let Some(context) = context.as_mut() {
             self.fill_model_tools(context);
         }
@@ -743,20 +572,22 @@ impl Agent {
                 context_blocks: typed.context_blocks.clone(),
                 ..Default::default()
             },
-            None => LlmRequest {
-                model: self.config.model.clone(),
-                input: task_content,
-                temperature: Some(self.config.temperature),
-                max_tokens: self.config.max_tokens,
-                reasoning_effort: self
-                    .config
-                    .reasoning_effort
-                    .as_deref()
-                    .map(react::llm::ReasoningEffort::from_name),
-                api_mode: react::llm::ApiMode::from_name(&self.config.api_mode),
-                intent: self.action_intent(),
-                ..Default::default()
-            },
+            None => {
+                let sampling = self.sampling();
+                LlmRequest {
+                    model: self.config.model.clone(),
+                    input: task_content,
+                    temperature: Some(sampling.temperature),
+                    max_tokens: sampling.max_tokens,
+                    reasoning_effort: sampling
+                        .reasoning_effort
+                        .as_deref()
+                        .map(react::llm::ReasoningEffort::from_name),
+                    api_mode: react::llm::ApiMode::from_name(&sampling.api_mode),
+                    intent: self.action_intent(),
+                    ..Default::default()
+                }
+            }
         };
 
         // The adapters must serialize the SAME tool definitions the typed
@@ -885,18 +716,17 @@ impl Agent {
 
     /// Drop the previous turn's Skill activations and composed context.
     fn reset_skill_runtime(&self) {
-        // A new turn re-takes the ageing decision: the array a turn starts with
-        // is the one it keeps, and the next turn may see a different history
-        // (issue #465).
         if let Ok(mut memo) = self.aged_tools.lock() {
             *memo = None;
         }
         if let Ok(mut runtime) = self.skill_runtime.lock() {
             runtime.finish(SKILL_TASK);
         }
-        // A cached context can carry the previous task's skill block (an
-        // aborted run never reached on_final_answer), so the reset clears it
-        // as well as the runtime.
+        // The skills the previous run opened tuned that run only: a fresh run
+        // starts from the build's sampling and whatever the send applied.
+        if let Ok(mut slot) = self.loaded_skill_tune.lock() {
+            *slot = crate::agent::tune::ModelTune::default();
+        }
         if let Ok(mut cache) = self.context_cache.lock()
             && let Some(context) = cache.as_mut()
         {
@@ -905,28 +735,6 @@ impl Agent {
     }
 
     /// Condense the session's older history into a model-written checkpoint.
-    ///
-    /// This is the seam the `/compact` command drives: it is **not** a turn.
-    /// The ReAct loop is never entered, no tool is offered or executed, and
-    /// nothing is appended to the session by the conversation path. One
-    /// auxiliary completion is made, and its text — and only its text — becomes
-    /// the checkpoint that replaces the older span.
-    ///
-    /// `retain_tokens` is the recent tail kept verbatim, priced the way the
-    /// compaction contract prices it. Zero — what the manual command asks for —
-    /// means "condense everything safe", so the boundary walks back to the head
-    /// and then forward to the nearest tool-pairing balanced cut. A system
-    /// prompt at the head is never folded.
-    ///
-    /// Returns `None` when the history holds nothing safe to fold, which is the
-    /// `No compactable history yet.` outcome rather than an error. An empty or
-    /// whitespace-only summary is refused the same way, so a model that answers
-    /// with nothing cannot silently erase history.
-    ///
-    /// `signal` is the caller's cancellation: dropping the future (a stopped
-    /// command) aborts the request, and an aborted call leaves the session
-    /// untouched because the checkpoint is installed only after the response
-    /// resolves.
     pub async fn compact_now(
         &self,
         retain_tokens: usize,
@@ -947,17 +755,6 @@ impl Agent {
                 .sum();
             (removed, priced)
         };
-        // A span this small cannot pay for its own summarizer call. The
-        // automatic trigger prices the whole request - system prompt, tool
-        // schemas and messages - while only the message span is foldable, so a
-        // shell with a large fixed overhead trips the trigger every turn while
-        // the foldable part stays in the hundreds of tokens. Each of those
-        // calls is a full completion on the turn's critical path, and a
-        // checkpoint framed from a tiny span routinely prices LARGER than the
-        // span it replaces (the NotSmaller refusal). Below this floor the
-        // honest outcome is "nothing worth folding": skip the call, keep the
-        // history, and let the mechanical mid-turn compaction hold the hard
-        // send-side ceiling.
         if before_tokens < COMPACT_MIN_SPAN_TOKENS {
             log::debug!(
                 "compaction skipped: foldable span {before_tokens} tokens is under the {COMPACT_MIN_SPAN_TOKENS} floor"
@@ -965,16 +762,6 @@ impl Agent {
             return Ok(None);
         }
 
-        // The summarizer reads the shadowed span as plain text and answers with
-        // the checkpoint. Tools are withheld: the instruction forbids acting,
-        // and a tool schema would only invite a call the backend must discard.
-        //
-        // The digest is BOUNDED. Sending the whole span was the defect behind
-        // "could not produce a useful summary": a history larger than the
-        // model window produced a provider 400 that the old string error then
-        // reported as a useless summary. The budget covers the system prompt,
-        // the instruction and the digest together, and the old/new slice rule
-        // keeps the original intent plus the work in progress.
         let instruction_tokens =
             crate::agent::context::estimate_tokens(crate::agent::context::COMPACTION_INSTRUCTION);
         let system_tokens = crate::agent::context::estimate_tokens(&self.config.system_prompt);
@@ -995,10 +782,6 @@ impl Agent {
             return Err(AgentError::Stopped);
         }
 
-        // A checkpoint is extraction, not writing: the summary should be as
-        // faithful as the reader can make it, and its output is capped well
-        // below the session's normal completion budget so a reasoning model
-        // cannot reserve the whole remaining window for this auxiliary call.
         let summary_cap = self
             .config
             .max_tokens
@@ -1051,30 +834,17 @@ impl Agent {
         }
 
         let summary = crate::agent::context::response_text(&response);
-        // The shipped backend distinguishes "nothing safe to fold" (null) from
-        // a summarizer that produced no usable text (a summary failure). Keep
-        // that split: an empty answer is an error, not a silent no-op.
         if summary.trim().is_empty() {
             log::warn!("compaction summarizer returned an empty summary");
             return Err(AgentError::Compaction(
                 crate::agent::context::CompactionFailure::EmptySummary,
             ));
         }
-        // Every user request in the span is carried verbatim ahead of the
-        // model's summary. A summary is a paraphrase and the semantic gate can
-        // only prove that the required sections exist; this block is built from
-        // the span itself, so a request the model omitted - or the span's own
-        // head falling outside the digest budget - cannot lose it.
         let installed = match crate::agent::context::render_carried_requests(&span) {
             Some(requests) => format!("{requests}\n\n{summary}"),
             None => summary.clone(),
         };
 
-        // The checkpoint must buy context back. The shipped backend rejects a
-        // framed summary whose priced replacement is not smaller than the span
-        // it shadows; without this gate a verbose summary grows the context it
-        // was supposed to shrink. The gate prices what would be INSTALLED, so
-        // the carried requests count too.
         let framed = crate::agent::context::render_checkpoint(&installed);
         let framed_tokens = crate::agent::context::estimate_message_tokens(&LlmMessage::User {
             content: Content::Text(framed),
@@ -1091,11 +861,6 @@ impl Agent {
             ));
         }
 
-        // Semantic gate (issue #420): a summary that misses required sections
-        // or drops an explicit constraint never replaces history. The original
-        // span is still intact at this point. It runs on the MODEL's text, not
-        // on the composed checkpoint, so the carried requests cannot satisfy a
-        // constraint the model forgot.
         if let Err(reason) = crate::agent::context::validate_checkpoint(&summary, &span) {
             log::warn!("compaction checkpoint rejected by the semantic gate: {reason}");
             let failure = if reason.starts_with("cannot prove semantic equivalence") {
@@ -1235,25 +1000,24 @@ impl Agent {
                     context_blocks: typed.context_blocks.clone(),
                     ..Default::default()
                 },
-                None => LlmRequest {
-                    model: self.config.model.clone(),
-                    input: task_content,
-                    temperature: Some(self.config.temperature),
-                    max_tokens: self.config.max_tokens,
-                    reasoning_effort: self
-                        .config
-                        .reasoning_effort
-                        .as_deref()
-                        .map(react::llm::ReasoningEffort::from_name),
-                    api_mode: react::llm::ApiMode::from_name(&self.config.api_mode),
-                    intent: self.action_intent(),
-                    ..Default::default()
-                },
+                None => {
+                    let sampling = self.sampling();
+                    LlmRequest {
+                        model: self.config.model.clone(),
+                        input: task_content,
+                        temperature: Some(sampling.temperature),
+                        max_tokens: sampling.max_tokens,
+                        reasoning_effort: sampling
+                            .reasoning_effort
+                            .as_deref()
+                            .map(react::llm::ReasoningEffort::from_name),
+                        api_mode: react::llm::ApiMode::from_name(&sampling.api_mode),
+                        intent: self.action_intent(),
+                        ..Default::default()
+                    }
+                }
             };
 
-            // The terminal token is held back until the run's bookkeeping has
-            // finished: a host that stops reading at `Done` must still get the
-            // remembered exchange, the metrics, the hooks, and a cached engine.
             let mut terminal_token: Option<StreamToken> = None;
             {
                 let react_stream =
@@ -1403,10 +1167,6 @@ mod web_tool_tests {
     }
 
     /// The hosted web tool needs the switch AND a protocol that can carry it.
-    ///
-    /// A hosted tool is an object only the Responses API understands; offering it to
-    /// a chat-completions or anthropic endpoint would make every request fail rather
-    /// than add a capability, so the protocol is half of the rule.
     #[test]
     fn the_hosted_web_tool_needs_the_switch_and_the_protocol() {
         assert!(
@@ -1435,11 +1195,6 @@ mod failure_tests {
     use crate::error::{AgentError, LlmError};
 
     /// An LLM stream failure is reported once, as an LLM error.
-    ///
-    /// The turn used to surface it as `Session error: LLM error: LLM error:
-    /// Stream error: error decoding response body` - two labels for one failure
-    /// and the outer one wrong. The provider's sentence is the whole message
-    /// now, behind the single label `AgentError::Llm` adds.
     #[test]
     fn an_llm_stream_failure_carries_one_label() {
         let error = react_failure(react::engine::ReactError::Llm(LlmError::Other(
@@ -1579,5 +1334,95 @@ mod failure_tests {
         let error = super::compose_skill_load(&[content], &[], "pkg", &runtime)
             .expect_err("trust policy refuses it");
         assert!(error.contains("publisher"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod loaded_tune_tests {
+    use super::{Agent, AgentConfig};
+
+    /// A skill the MODEL opens tunes the run it was opened in, and only that
+    /// run.
+    #[test]
+    fn a_loaded_skill_tunes_its_run_and_not_the_next() {
+        let root = tempfile::tempdir().expect("a workspace");
+        let dir = root.path().join("alpha");
+        std::fs::create_dir_all(&dir).expect("the skill directory");
+        std::fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: alpha\ndescription: a tuned skill\nmodel:\n  temperature: 0.0\n  max_tokens: 512\n---\n\nFollow the procedure.\n",
+        )
+        .expect("the manifest");
+        let mut agent = Agent::new(
+            AgentConfig {
+                temperature: 0.7,
+                model: "here/model".to_string(),
+                ..AgentConfig::default()
+            },
+            std::sync::Arc::new(crate::agent::agentic::LlmProvider::new()),
+        );
+        agent
+            .register_skills_from_dir(root.path().to_path_buf())
+            .expect("the skill registers");
+        let skill = agent.skill("alpha").expect("the skill is registered");
+        assert_eq!(agent.sampling().temperature, 0.7, "the build is the start");
+
+        super::record_loaded_tune(
+            &agent.loaded_skill_tune,
+            agent.generation_policy(),
+            &[&skill],
+        );
+        assert_eq!(agent.sampling().temperature, 0.0, "the loaded skill wins");
+        assert_eq!(agent.sampling().max_tokens, Some(512));
+        assert_eq!(
+            agent.config().model,
+            "here/model",
+            "a tune never moves the model or its lane"
+        );
+
+        agent.reset_skill_runtime();
+        assert_eq!(
+            agent.sampling().temperature,
+            0.7,
+            "the load tuned one run, not the session"
+        );
+    }
+
+    /// A skill with no `model:` block leaves the run's sampling alone, so
+    /// loading an untuned skill cannot reset a value the send applied.
+    #[test]
+    fn an_untuned_loaded_skill_leaves_sampling_alone() {
+        let root = tempfile::tempdir().expect("a workspace");
+        let dir = root.path().join("beta");
+        std::fs::create_dir_all(&dir).expect("the skill directory");
+        std::fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: beta\ndescription: a plain skill\n---\n\nBody.\n",
+        )
+        .expect("the manifest");
+        let mut agent = Agent::new(
+            AgentConfig {
+                temperature: 0.7,
+                ..AgentConfig::default()
+            },
+            std::sync::Arc::new(crate::agent::agentic::LlmProvider::new()),
+        );
+        agent
+            .register_skills_from_dir(root.path().to_path_buf())
+            .expect("the skill registers");
+        agent.apply_sampling_tune(
+            &crate::agent::tune::ModelTune::from_yaml("temperature: 0.3\n").expect("a tune"),
+        );
+        let skill = agent.skill("beta").expect("the skill is registered");
+        super::record_loaded_tune(
+            &agent.loaded_skill_tune,
+            agent.generation_policy(),
+            &[&skill],
+        );
+        assert_eq!(
+            agent.sampling().temperature,
+            0.3,
+            "the send's tune is still the last word"
+        );
     }
 }

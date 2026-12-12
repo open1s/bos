@@ -1,22 +1,4 @@
 //! An off-by-default per-frame trace for flicker and relayout reports.
-//!
-//! A report that says "the pane keeps re-rendering" is not diagnosable from a
-//! screenshot: the frame count, the geometry and the reason the frame was
-//! requested all live inside the view. This module writes exactly that, one
-//! bounded line per painted frame, when the reader asks for it:
-//!
-//! ~~~text
-//! BSH_FRAME_TRACE=/tmp/bsh-frames.log ./target/debug/bsh
-//! ~~~
-//!
-//! With the variable unset the shell keeps None and the render path only
-//! matches that option: no file, no buffer, no allocation. The environment is
-//! read ONCE, when the shell is assembled, never on a frame.
-//!
-//! The value 1 (or an empty value) writes to $TMPDIR/bsh-frames-PID.log and
-//! prints the path on stderr; any other value is the path. Output stops after
-//! DEFAULT_CAP lines with one final notice, so a trace left running cannot
-//! fill the disk.
 
 use std::io::Write as _;
 
@@ -65,9 +47,6 @@ pub(crate) struct FrameTrace {
 
 impl FrameTrace {
     /// Open a trace from the environment, or None when it is not requested.
-    ///
-    /// The environment is read here and only here. A failed open reports its
-    /// reason on stderr and disables the trace rather than failing the launch.
     pub(crate) fn from_env() -> Option<Self> {
         Self::from_value(std::env::var_os("BSH_FRAME_TRACE"))
     }
@@ -118,9 +97,6 @@ impl FrameTrace {
     }
 
     /// The cell the frame clock writes this frame's work into.
-    ///
-    /// Cloning the `Rc` is how the render path can hand the clock to the element
-    /// that paints last without borrowing the trace for the rest of the frame.
     pub(crate) fn frame_clock(&self) -> std::rc::Rc<std::cell::Cell<f32>> {
         self.frame_ms.clone()
     }
@@ -136,11 +112,6 @@ impl FrameTrace {
     }
 
     /// Write one line for this frame, or the bounded-cap notice once.
-    ///
-    /// A write error is ignored: the shell is not allowed to fail a frame
-    /// because a diagnostic file went away. The line is a single
-    /// space-separated record with fixed keys, so a report can be cut/pasted
-    /// and grepped.
     pub(crate) fn record(&mut self, facts: FrameFacts<'_>) {
         if self.lines >= self.cap {
             if self.lines == self.cap {

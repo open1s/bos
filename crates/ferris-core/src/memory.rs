@@ -1,17 +1,4 @@
 //! The memory records contract: extensions on the Durable Record Kernel.
-//!
-//! Host-neutral mirror of the kernel's schema-2 wire shape (see
-//! `docs/ferris-memory-records.md`). Ferris never depends on the agent crate,
-//! so the record DTOs live here and the host implements [`MemoryRecords`]
-//! over its own kernel; a host-side conformance test pins the JSON round-trip
-//! so the two shapes cannot drift.
-//!
-//! The contract is reachable two ways: typed in-process acquisition through
-//! the service registry (name [`MEMORY_SERVICE`], contract
-//! [`MEMORY_CONTRACT`]), and the JSON transport ([`dispatch_memory_json`])
-//! for out-of-process runtimes. Both enforce the same rule: a mutation is
-//! acknowledged only after its durable commit, and scope is checked before
-//! ranking or injection.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -188,9 +175,6 @@ pub struct RelationsDto {
 }
 
 /// One versioned, scoped, evidence-backed memory (schema 2).
-///
-/// The serde format is byte-compatible with the kernel's `MemoryRecord`;
-/// hosts convert through JSON, and a conformance test pins the equivalence.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryRecordDto {
     /// Schema version (2).
@@ -293,11 +277,6 @@ pub struct RecallOutcomeDto {
 }
 
 /// The typed memory service the host provides over its kernel.
-///
-/// Implementations must be commit-guaranteed: a mutation returns `Ok` only
-/// after the durable commit succeeded, and scope is enforced on reads AND
-/// writes before ranking or injection. Errors carry the stable `memory.*`
-/// codes so callers can tell refused from failed from missing.
 #[async_trait::async_trait]
 pub trait MemoryRecords: Send + Sync {
     /// Every stored record (including history), oldest first, viewer-scoped.
@@ -332,10 +311,6 @@ pub trait MemoryRecords: Send + Sync {
 }
 
 /// A sized handle for acquiring the memory service through the registry.
-///
-/// The service registry stores sized types, so the host provides the service
-/// wrapped in this handle and consumers acquire it back typed. Deref gives
-/// direct access to the contract: `lease.records()`, `lease.recall(..)`, ...
 #[derive(Clone)]
 pub struct MemoryServiceHandle(pub std::sync::Arc<dyn MemoryRecords>);
 
@@ -348,11 +323,6 @@ impl std::ops::Deref for MemoryServiceHandle {
 }
 
 /// The JSON transport seam for out-of-process runtimes.
-///
-/// The Node bridge's shim-to-host service frame (`service: "memory"`) and any
-/// other JSON transport dispatch through this one function, so every runtime
-/// speaks the same contract. Methods: records, recall, add, update, supersede,
-/// remove, clear.
 pub async fn dispatch_memory_json(
     service: &dyn MemoryRecords,
     method: &str,

@@ -1,24 +1,4 @@
 //! Process-tree ownership: spawn a process that cannot outlive its owner.
-//!
-//! One contract on every host:
-//!
-//! - [OwnedChild::spawn] puts the child inside an ownership boundary BEFORE
-//!   it can run: a fresh process group on Unix, a kill-on-close Job Object on
-//!   Windows (the child is created suspended, assigned, then resumed, so the
-//!   assignment window cannot leak a descendant).
-//! - [OwnedChild::terminate] / [TreeOwner::kill] signal the whole tree,
-//!   wait a bounded grace, force, and CONFIRM the boundary is empty. The
-//!   returned [Termination] says whether confirmation succeeded; a caller
-//!   that cannot confirm must not report the process as killed.
-//! - [TreeOwner::from_pid] adopts an already-spawned process. On Unix the
-//!   spawner must have used a fresh process group (the group id is the root
-//!   pid). On Windows, where a job cannot be attached after the fact without
-//!   a descendant race, adoption walks the live process tree instead; it is
-//!   the fallback for registries that only ever see a pid.
-//!
-//! Dropping an [OwnedChild] or [TreeOwner] on Windows closes the job
-//! handle, which kills every process still inside it (kill-on-close). On Unix
-//! dropping does NOT signal; call [TreeOwner::kill] explicitly.
 
 use std::io;
 use std::process::{Child, Command, ExitStatus};
@@ -66,9 +46,6 @@ impl Termination {
 }
 
 /// The ownership boundary of one process tree, without the child handle.
-///
-/// Keep this alive for as long as the tree may live: on Windows it holds the
-/// kill-on-close job handle.
 #[derive(Debug)]
 pub struct TreeOwner {
     inner: platform::Owner,
@@ -76,11 +53,6 @@ pub struct TreeOwner {
 
 impl TreeOwner {
     /// Adopt a process that was spawned with a fresh ownership boundary.
-    ///
-    /// Unix: the process must lead its own group (see [OwnedChild::spawn]);
-    /// the group id is the root pid. Windows: walks the live descendant tree
-    /// of the pid, because a job cannot be attached after spawn without a
-    /// race.
     pub fn from_pid(pid: u32) -> Self {
         Self {
             inner: platform::Owner::from_pid(pid),
@@ -98,13 +70,6 @@ impl TreeOwner {
     }
 
     /// Terminate the whole tree and confirm it is empty.
-    ///
-    /// Sends the platform's graceful stop (Unix SIGTERM to the group; Windows
-    /// has no graceful equivalent for arbitrary processes and terminates the
-    /// job at once), waits up to grace for the boundary to empty, then forces
-    /// and waits [FORCE_GRACE] more. Returns whether the boundary was
-    /// confirmed empty; the root child, if the caller holds one, still needs
-    /// its own wait to be reaped.
     pub fn kill(&self, grace: Duration) -> bool {
         self.inner.kill(grace)
     }
@@ -124,10 +89,6 @@ impl OwnedChild {
     }
 
     /// Spawn with a fresh ownership boundary and the given limits.
-    ///
-    /// Fails closed: if the boundary cannot be established (Windows job
-    /// creation or assignment fails), the child is killed and the error is
-    /// returned rather than running unowned.
     pub fn spawn_with(cmd: &mut Command, limits: Limits) -> io::Result<Self> {
         let (child, inner) = platform::spawn(cmd, limits)?;
         Ok(Self {
@@ -230,9 +191,6 @@ pub fn adopt_suspended(
 }
 
 /// Whether a pid is alive right now.
-///
-/// Unix: signal 0 (EPERM counts as alive). Windows: the exit code is
-/// STILL_ACTIVE; an inaccessible process is conservatively reported alive.
 pub fn pid_alive(pid: u32) -> bool {
     platform::pid_alive(pid)
 }
@@ -255,11 +213,6 @@ pub fn process_info(pid: u32) -> Option<ProcessInfo> {
 }
 
 /// The live descendants of a pid (children, grandchildren, ...), best effort.
-///
-/// Unix process-group termination does not need this (the group is the
-/// boundary); it exists for the Windows adopted-pid fallback and for
-/// diagnostics. A snapshot race may miss a process spawned mid-walk; callers
-/// that need a guarantee must use spawn-time ownership.
 pub fn descendants(pid: u32) -> Vec<u32> {
     platform::descendants(pid)
 }
@@ -339,10 +292,6 @@ mod tests {
     fn process_info_reads_the_command_line() {
         let mut child = OwnedChild::spawn(&mut sleeper_cmd("5")).expect("spawn");
         let pid = child.id();
-        // A freshly forked child can be caught mid-exec, when the kernel
-        // reports an empty /proc/<pid>/cmdline; the contract allows an
-        // unreadable line, so the test waits for the live one instead of
-        // failing a read that raced execve.
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         let info = loop {
             let info = process_info(pid).expect("live process is inspectable");

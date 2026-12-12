@@ -1,20 +1,4 @@
 //! The folders bsh owns in a workspace, kept out of the reader's git.
-//!
-//! A workspace carries three of them: `.bsh` (settings, sessions, policy
-//! templates), `.bsh-run` (the scratch directories `run_code` executes in) and
-//! `.bsh-spill` (tool output the model cap cut, kept for `read_file`). They are
-//! bsh's own state, none of it belongs in a commit, and each one appeared in
-//! `git status` as an untracked folder the moment bsh created it.
-//!
-//! Every folder now carries its own `.gitignore` from the moment bsh creates
-//! it, so the checkout stays clean without the reader maintaining a rule in the
-//! repository root - which also covers a workspace that sits below the top of
-//! its repository, where a root rule would have to spell out the nested path.
-//!
-//! The rule is `*`: it matches every name at every depth below the folder that
-//! carries it, so the ignore file ignores itself too and git reports nothing at
-//! all - not even the directory. A `.gitignore` that already exists is the
-//! reader's and is never rewritten.
 
 use std::path::Path;
 
@@ -28,11 +12,6 @@ pub(crate) const IGNORE_EVERYTHING: &str =
 
 /// Create `dir` and leave a `.gitignore` in it that hides the folder and its
 /// contents from git.
-///
-/// Idempotent and cheap: an existing ignore file is left untouched, so a reader
-/// who narrows or extends the rule keeps their version. A folder bsh cannot
-/// write is reported, and every caller treats that as the logging it is - the
-/// work the folder exists for must not fail over a version-control file.
 pub(crate) fn keep_untracked(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let file = dir.join(GITIGNORE);

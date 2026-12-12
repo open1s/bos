@@ -6,11 +6,6 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// How long one VCS command may take before it is killed.
-///
-/// `jj diff` snapshots the working copy on every call, so the first status of
-/// a large checkout can cost seconds; a 2s deadline turned that into a silent
-/// "no changes". The query runs on the background executor, so a slow call
-/// costs a stale badge, never a frame.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -171,9 +166,6 @@ pub(crate) fn diff(root: &Path, rel: &Path) -> Result<String, String> {
     if !output.trim().is_empty() {
         return Ok(output);
     }
-    // A clean tracked file has no parent-side diff either. Only an added or
-    // renamed path gets the all-addition synthesis; otherwise the diff pane
-    // would turn every clean file into a fake new file.
     let current = status(root);
     if !matches!(
         current.get(rel),
@@ -236,13 +228,6 @@ fn jj_status_of(value: &str) -> Option<FileStatus> {
 }
 
 /// The program to spawn for one tool name, resolved without a shell.
-///
-/// A packaged macOS app is launched by Finder and inherits launchd's minimal
-/// `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`), so a bare `Command::new("jj")`
-/// fails there even though the reader's shell finds the same binary in
-/// `/opt/homebrew/bin`. [`hostkit::programs::executable`] is the app's one
-/// resolution for a shellless launch; a name it cannot resolve is left as the
-/// bare name so the spawn still behaves like a plain `PATH` lookup.
 fn program_path(name: &str) -> PathBuf {
     hostkit::programs::executable(name).unwrap_or_else(|| PathBuf::from(name))
 }
@@ -296,11 +281,6 @@ fn run(program: &str, root: &Path, args: &[&str], allow_failure: bool) -> Result
 }
 
 /// [`run`] with the program resolution injected.
-///
-/// The seam exists because this bug is invisible from a shell: a resolved
-/// path and a bare name behave the same whenever the launching `PATH`
-/// happens to contain the tool. A test can hand in a name `PATH` does not
-/// contain and prove the spawn followed the resolver.
 fn run_with(
     program: &str,
     root: &Path,
@@ -314,9 +294,6 @@ fn run_with(
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // The child gets the same extended `PATH` the extension terminal hands a
-    // shell: jj and a Homebrew git are invisible to a Finder launch, and a
-    // tool that spawns its own helpers inherits this value.
     if let Some(path) = hostkit::programs::extended_path() {
         command.env("PATH", path);
     }
@@ -455,12 +432,6 @@ mod tests {
     }
 
     /// The whole status query in the packaged app's environment.
-    ///
-    /// A GUI app is launched by Finder with launchd's minimal `PATH`, and the
-    /// reader's jj lives in `/opt/homebrew/bin`, which that `PATH` does not
-    /// contain. The test re-execs this binary with exactly that `PATH` and asks
-    /// for a real status, so the query the Files pane runs is exercised in the
-    /// environment the panel actually launches from.
     #[cfg(unix)]
     #[test]
     fn status_answers_under_the_launch_path() {

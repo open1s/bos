@@ -1,9 +1,4 @@
 //! SCIP index consumption.
-//!
-//! SCIP is an external index protocol: language indexers do semantic analysis,
-//! and codel consumes their definitions/references without linking another
-//! tree-sitter build. This module converts SCIP occurrences into source-backed
-//! ranges.
 
 use std::path::{Path, PathBuf};
 
@@ -151,10 +146,6 @@ pub struct ScipExternalReference {
 }
 
 /// Collect references that resolve to `Index.external_symbols`.
-///
-/// # Errors
-///
-/// Returns a message when a referenced source file cannot be read.
 pub fn external_references(
     index: &Index,
     root: &Path,
@@ -209,11 +200,6 @@ pub fn external_references(
 }
 
 /// Load external references directly from an index file.
-///
-/// # Errors
-///
-/// Returns a message when the index cannot be read/parsed or a source cannot be
-/// read.
 pub fn load_external_references(
     index_path: &Path,
     root: &Path,
@@ -234,10 +220,6 @@ pub fn load_external_references(
 }
 
 /// Load external symbol display names from a SCIP index.
-///
-/// # Errors
-///
-/// Returns a message when the index cannot be read or parsed.
 pub fn load_external_symbols(index_path: &Path) -> Result<Vec<ScipExternalSymbol>, String> {
     let mut symbols = Vec::new();
     for path in index_paths(index_path)? {
@@ -249,11 +231,6 @@ pub fn load_external_symbols(index_path: &Path) -> Result<Vec<ScipExternalSymbol
 }
 
 /// Read a SCIP index and resolve occurrences to source byte ranges.
-///
-/// # Errors
-///
-/// Returns a message when the index cannot be read/parsed or a referenced source
-/// file cannot be read.
 pub fn load_index(index_path: &Path, root: &Path) -> Result<Vec<ScipReference>, String> {
     let mut references = Vec::new();
     for path in index_paths(index_path)? {
@@ -280,10 +257,6 @@ pub fn load_index(index_path: &Path, root: &Path) -> Result<Vec<ScipReference>, 
 }
 
 /// Resolve an already-parsed SCIP index.
-///
-/// # Errors
-///
-/// Returns a message when a referenced source file cannot be read.
 pub fn resolve_index(index: &Index, root: &Path) -> Result<Vec<ScipReference>, String> {
     let mut definitions: std::collections::BTreeMap<String, (PathBuf, SourceRange)> =
         std::collections::BTreeMap::new();

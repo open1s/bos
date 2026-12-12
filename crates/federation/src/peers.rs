@@ -1,9 +1,4 @@
 //! Peer trust and grants.
-//!
-//! Trust is explicit and revocable (ADR-006): discovery never implies trust, a
-//! signature never implies permission, and a peer holds exactly the grants it
-//! was given. Every question here is answered with the current time, so an
-//! expired enrollment or grant stops working without a restart.
 
 use std::collections::BTreeMap;
 
@@ -36,14 +31,9 @@ pub struct Grant {
     #[serde(default)]
     pub operations: Vec<String>,
     /// Resource selectors this grant permits; empty means every resource.
-    ///
-    /// A selector is an exact string or a prefix ending in '*'.
     #[serde(default)]
     pub resources: Vec<String>,
     /// Workspace selectors this grant permits; empty means every workspace.
-    ///
-    /// A call that carries no workspace fails closed under a workspace-scoped
-    /// grant: absence is not "any".
     #[serde(default)]
     pub workspaces: Vec<String>,
     /// When it was granted, in milliseconds since the Unix epoch.
@@ -73,9 +63,6 @@ pub struct PeerRecord {
     /// When the enrollment itself stops being valid.
     pub expires_at_ms: Option<u64>,
     /// The federation membership this peer was enrolled under, when known.
-    ///
-    /// Membership is metadata beside the per-peer trust decision; it never
-    /// grants a capability by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub federation: Option<FederationId>,
     /// Why the relationship exists, for an auditor.
@@ -91,10 +78,6 @@ impl PeerRecord {
 }
 
 /// One committed key rotation, recorded in the durable rotation log.
-///
-/// The log is what makes a rotation idempotent across restarts: a replayed
-/// record whose (old, new, at_ms) triple is already here is answered as a
-/// success without re-applying the transition (issue #338).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RotationEntry {
     /// The identity that was retired.
@@ -124,9 +107,6 @@ pub enum PeerError {
         source: std::io::Error,
     },
     /// The peer file could not be durably committed (issue #338).
-    ///
-    /// The previous file is intact and the live store was not changed; a
-    /// retryable failure may succeed once storage recovers.
     #[error("cannot commit the peer store at {path}: {detail}")]
     Storage {
         /// The file the commit targeted.
@@ -165,22 +145,12 @@ pub enum PeerError {
 pub struct PeerStore {
     peers: BTreeMap<NodeId, PeerRecord>,
     /// The durable log of committed key rotations (issue #338).
-    ///
-    /// An entry is appended only after the rotated store has been durably
-    /// committed, and it travels inside the committed snapshot, so a restart
-    /// still answers a replayed rotation record as an idempotent success.
-    /// The field is serde-defaulted: peer files written before the log
-    /// existed load unchanged, with an empty log.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rotations: Vec<RotationEntry>,
 }
 
 impl PeerStore {
     /// Forget one peer record entirely, grants included.
-    ///
-    /// Revocation keeps the record so an audit can still name the relationship;
-    /// removal forgets it. Removing a trusted peer therefore revokes it too, and
-    /// a later announcement can enroll it again as a new relationship.
     pub fn remove(&mut self, node: &NodeId) -> bool {
         self.peers.remove(node).is_some()
     }
@@ -234,10 +204,6 @@ impl PeerStore {
     }
 
     /// Apply a signed key rotation, moving the old identity's grants to the new.
-    ///
-    /// The old key must have signed the successor statement and must still be a
-    /// trusted peer here. The old record becomes Revoked; an already-trusted new
-    /// identity is refused rather than silently merged.
     pub fn rotate(&mut self, record: &RotationRecord, now_ms: u64) -> Result<(), PeerError> {
         if !record.verify() {
             return Err(PeerError::Rotation {
@@ -396,9 +362,6 @@ impl PeerStore {
     }
 
     /// Grant a capability with explicit operation and resource selectors.
-    ///
-    /// An empty selector list means "any"; a non-empty list narrows the grant,
-    /// and a call that supplies no operation/resource then fails closed.
     pub fn grant_scoped(
         &mut self,
         node: &NodeId,
@@ -450,9 +413,6 @@ impl PeerStore {
     }
 
     /// Grants that still rely on the legacy "no selector means any" rule.
-    ///
-    /// A report an operator can act on: migrate each with `grant_scoped_in`, or
-    /// accept that it admits every operation, resource and workspace.
     pub fn unscoped_grants(&self) -> Vec<(NodeId, CapabilityId)> {
         self.peers
             .values()
@@ -500,9 +460,6 @@ impl PeerStore {
     }
 
     /// Decide one remote invocation.
-    ///
-    /// A refusal is a Denied capability error carrying the reason, because the
-    /// caller (and the audit log) need to tell "not enrolled" from "no grant".
     pub fn authorize(
         &self,
         node: &NodeId,
@@ -562,9 +519,6 @@ fn denied(reason: String) -> CapabilityError {
 }
 
 /// Whether a grant selector admits a value.
-///
-/// A selector is exact, or a prefix ending in '*'. The bare "*" admits
-/// everything.
 fn selector_allows(pattern: &str, value: &str) -> bool {
     pattern == "*"
         || pattern == value
@@ -587,23 +541,12 @@ impl PeerStore {
     }
 
     /// Write the store atomically, creating the parent directory.
-    ///
-    /// The store carries who may invoke what; it is kept as private as the
-    /// key on every host (issue #299): Unix mode 0600, Windows a protected
-    /// owner-only DACL, applied on creation and on replacement. A failure to
-    /// establish the private policy fails the save.
     pub fn save(&self, path: &std::path::Path) -> Result<(), PeerError> {
         self.save_with_gate(path, &hostkit::durable::NoFaults)
     }
 
     /// Commit the store through the durable kernel with a fault-injection
     /// gate (issue #338).
-    ///
-    /// The commit walks create-dir, create-temp, write, sync, harden and
-    /// replace; a failure at any stage leaves the previous file intact and
-    /// is reported as a typed `PeerError::Storage` naming the stage and
-    /// whether a retry can succeed. Production callers pass
-    /// `hostkit::durable::NoFaults`; tests inject a stage failure.
     pub fn save_with_gate(
         &self,
         path: &std::path::Path,

@@ -1,17 +1,4 @@
 //! Headless stdio JSON-RPC 2.0 driver for BOS.
-//!
-//! Reads newline-delimited JSON-RPC 2.0 requests on stdin and writes exactly one
-//! JSON response per line on stdout. Supported methods:
-//!
-//! - `session.create` — create (or return) a named session.
-//! - `session.list` — list the sessions created so far.
-//! - `message.send` — record a message and return a deterministic offline echo.
-//!   No LLM or network is contacted.
-//! - `shutdown` — acknowledge, then exit cleanly.
-//!
-//! An unknown method produces a JSON-RPC error object; a malformed line produces
-//! a parse-error response. Neither ever panics, and the driver keeps reading
-//! after either.
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};

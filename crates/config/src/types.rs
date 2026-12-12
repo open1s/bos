@@ -41,10 +41,6 @@ impl ConfigFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConfigMergeStrategy {
     /// Later values overwrite earlier ones, recursing into nested objects.
-    ///
-    /// This is the default strategy. It currently merges nested objects
-    /// exactly like [`Self::DeepMerge`]; both variants are kept for API
-    /// compatibility.
     #[default]
     Override,
     /// Recurse into nested objects and merge key by key.

@@ -1,23 +1,4 @@
 //! Session persistence, one directory per workspace.
-//!
-//! One JSON file per session, written whole, at
-//! `<root>/.bsh/sessions/<id>.json` - beside the workspace it belongs to, so a
-//! checkout carries its own history and two machines do not share one session
-//! list. A session whose workspace is unknown is written to the harness
-//! directory instead, which is the only place left to put it.
-//!
-//! The directory is the database: a session that fails to parse is skipped
-//! rather than aborting the load, so one damaged file cannot take the sidebar
-//! down with it.
-//!
-//! A turn in flight is the exception to "written whole": its reply row changes
-//! token by token and the Parquet log is append-only, so the mutable tail is
-//! journaled to `inflight.json` beside the log and folded in on the next open.
-//! The journal is only valid while its `inflight.lock` is held; the OS drops
-//! that lock when the process dies, which is how a crashed turn is told from a
-//! turn another window is still running. Both the document and the journal are
-//! replaced by rename, and a log rewrite builds its replacement in a sibling
-//! directory before swapping it in, so no kill can leave a session unreadable.
 
 use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -37,19 +18,9 @@ use crate::model::{ChatMessage, Role, Session};
 pub(crate) const WINDOW: usize = 2 * crate::history::PAGE;
 
 /// The in-flight turn's journal, beside the log it belongs to.
-///
-/// The log is append-only, so a row already written cannot be updated in
-/// place. A turn streams into a row for minutes, and until this existed that
-/// row lived only in memory: a kill during the run lost the whole answer, and
-/// a kill during the save that finally wrote it could lose the log itself.
 const INFLIGHT: &str = "inflight.json";
 
 /// The lock that says a journal belongs to a LIVE turn.
-///
-/// A second launch - or a second window in another process - must not treat
-/// a running turn's journal as a crash to recover. The owner holds an OS lock
-/// for the turn's lifetime; the lock dies with the process, which is exactly
-/// the distinction a pid cannot make reliably.
 const INFLIGHT_LOCK: &str = "inflight.lock";
 
 /// The journal is written here and renamed into place, so a reader never sees
@@ -60,11 +31,6 @@ const INFLIGHT_TMP: &str = "inflight.json.tmp";
 const CORRUPT: &str = "corrupt";
 
 /// The journal format this writer emits.
-///
-/// A journal written before the format carried integrity has version 0 and no
-/// checksum. It still parses, and its checksum is not verified. A version above
-/// this one is "unsupported", which is NOT corruption: its bytes are preserved
-/// for the build that knows how to read them.
 const INFLIGHT_VERSION: u32 = 1;
 
 /// FNV-1a 64-bit offset basis.
@@ -74,9 +40,6 @@ const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// FNV-1a, 64-bit, over `bytes`.
-///
-/// The journal needs a checksum that notices a torn or edited file, not a
-/// cryptographic one, so it is computed inline instead of adding a dependency.
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash = FNV_OFFSET_BASIS;
     for byte in bytes {
@@ -149,9 +112,6 @@ impl Inflight {
     }
 
     /// Parse a journal, classifying every way its bytes can be untrustworthy.
-    ///
-    /// A version 0 journal is legacy: it parses and replays, and its checksum is
-    /// not verified because it never carried one.
     fn parse(bytes: &[u8]) -> Result<Self, JournalDefect> {
         if bytes.is_empty() {
             return Err(JournalDefect::Empty);
@@ -180,11 +140,6 @@ impl Inflight {
 }
 
 /// A chat window waiting to be read off the log.
-///
-/// The snapshot is built on the UI thread - it is only an index - and the
-/// blocking Parquet read happens when OlderRead::read runs on the background
-/// executor. Nothing here borrows the live history, so the reader never waits
-/// while another thread decodes pages.
 pub(crate) struct OlderRead {
     session: String,
     from: usize,
@@ -222,13 +177,6 @@ impl OlderRead {
     }
 
     /// Reopen the history ONCE and retry, the compaction-swap retry.
-    ///
-    /// A compaction renames the directory aside and back, so a read that finds
-    /// its segment gone can be answered by the installed manifest. That is the
-    /// only case this may recover: the reopened index has to still cover the
-    /// rows the page asks for. A reopen that finds fewer rows (a segment that is
-    /// gone or unreadable, not swapped) is the page's failure, never an empty
-    /// window reported as success.
     fn retry<E: std::fmt::Display>(&self, first: E) -> Result<Vec<ChatMessage>, PageFailure> {
         let reopened = History::open(self.dir.clone());
         let covered = reopened.len() >= self.from.saturating_add(self.len());
@@ -274,19 +222,12 @@ pub(crate) struct OlderPage {
 
 impl OlderPage {
     /// The failure this page carries, if the read did not succeed.
-    ///
-    /// A page that failed is not an empty page: the caller must surface this
-    /// instead of showing nothing.
     pub(crate) fn failure(&self) -> Option<&PageFailure> {
         self.failure.as_ref()
     }
 }
 
 /// A page read that failed, carried by the page result.
-///
-/// The detail is the reader's own error text, which names the segment and the
-/// row group it could not read (`opening <path>`, `row group N of <path>`),
-/// prefixed with the window or page the caller asked for.
 #[derive(Debug, Clone)]
 pub(crate) struct PageFailure {
     /// The session whose log could not be read.
@@ -311,11 +252,6 @@ impl std::fmt::Display for PageFailure {
 }
 
 /// Compose a page failure's detail from the reader's error.
-///
-/// The reader names the segment and the row group; the window is added here so
-/// the caller can see which page failed. The history directory is appended only
-/// when the error does not already name a path, so a bare footer or decode
-/// error still says where to look.
 fn failure_detail<F, S>(
     dir: &Path,
     at: usize,
@@ -373,9 +309,6 @@ impl TraceRead {
     }
 
     /// Reopen the history ONCE and retry, the compaction-swap retry.
-    ///
-    /// Same bound as the chat window: one reopen, the reopened index has to
-    /// still hold the page, and only then is a second read attempted.
     fn retry<E: std::fmt::Display>(&self, first: E) -> Result<Vec<ToolRow>, PageFailure> {
         let reopened = History::open(self.dir.clone());
         let covered = reopened.trajectory_pages() > self.page;
@@ -416,9 +349,6 @@ pub(crate) struct TracePage {
 
 impl TracePage {
     /// The failure this page carries, if the read did not succeed.
-    ///
-    /// A page that failed is not an empty page: the caller must surface this
-    /// instead of showing nothing.
     pub(crate) fn failure(&self) -> Option<&PageFailure> {
         self.failure.as_ref()
     }
@@ -438,9 +368,6 @@ enum Recovery {
 }
 
 /// Why a journal was quarantined.
-///
-/// Each label is also the last component of the incident directory's name, so a
-/// human can read the cause off the directory listing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuarantineReason {
     /// The file held no bytes.
@@ -487,9 +414,6 @@ impl From<JournalDefect> for QuarantineReason {
 }
 
 /// One journal's outcome, as the recovery report records it.
-///
-/// The record carries metadata only - never a message's contents. Its shape is
-/// also what the `report.json` beside a quarantined journal holds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct RecoveryRecord {
     /// The session the journal belonged to.
@@ -508,9 +432,6 @@ pub(crate) struct RecoveryRecord {
 
 /// What the last recovery pass found, so a caller can show it instead of
 /// claiming a clean start.
-///
-/// Filled by `recover_inflight` at open; read it through
-/// `Store::recovery_report`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RecoveryReport {
     /// Journals folded into their log.
@@ -522,11 +443,6 @@ pub(crate) struct RecoveryReport {
 }
 
 /// The one startup line a recovery report deserves, if any.
-///
-/// It names how many journals were untrustworthy, which sessions they belonged
-/// to and where their bytes were moved - never a message's contents. A clean
-/// start (nothing quarantined) stays silent, so the reader is told about a
-/// preserved journal instead of a recovery being reported as fully successful.
 pub(crate) fn recovery_notice(report: &RecoveryReport) -> Option<String> {
     if report.quarantined.is_empty() {
         return None;
@@ -574,9 +490,6 @@ fn unix_ms() -> u64 {
 }
 
 /// Create a fresh incident directory under `base`, never reusing a name.
-///
-/// A name another process already took is not an error: the next suffix is
-/// tried, so two processes quarantining in the same millisecond never contend.
 fn incident_dir(base: &Path, name: &str) -> std::io::Result<PathBuf> {
     fs::create_dir_all(base)?;
     let mut attempt = 0;
@@ -603,10 +516,6 @@ fn incident_dir(base: &Path, name: &str) -> std::io::Result<PathBuf> {
 }
 
 /// The version and row count a journal's bytes declare, best effort.
-///
-/// Used for a journal that cannot be trusted: a truncated or edited file still
-/// usually names its version and holds a `rows` array, and the report may only
-/// carry counts - never contents.
 fn partial_metadata(bytes: &[u8]) -> (u32, usize) {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return (0, 0);
@@ -629,10 +538,6 @@ fn read_document_at(path: &Path) -> Option<Session> {
 }
 
 /// The metadata a session row needs, without its full document.
-///
-/// Serde skips the transcript, plan, goal and archived table while parsing, so
-/// startup never materializes a document's full JSON; the document is read by
-/// `Store::ensure_document` when the session is selected or mutated.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct SessionMeta {
@@ -650,12 +555,6 @@ struct SessionMeta {
 }
 
 /// The metadata a document write may have to merge with a peer's edit.
-///
-/// A turn save carries the whole session, including the title and pin/archive
-/// flags. If another interface changed one of those while the turn ran, the
-/// turn's copy is stale for that field; comparing against the base captured
-/// when the row was read lets the external value win only when this writer did
-/// not change it itself.
 #[derive(Debug, Clone)]
 struct MetaBase {
     title: String,
@@ -735,15 +634,6 @@ pub(crate) struct Store {
     /// instead of scanning a directory on every page.
     histories: RefCell<HashMap<PathBuf, History>>,
     /// The credential strings that must never reach a session file.
-    ///
-    /// A transcript is a record of what was said, and what was said sometimes
-    /// QUOTES the configuration - a tool that printed the settings file puts the
-    /// key in the conversation. The session document must not store a
-    /// credential (the design keeps provider references only), so the live keys
-    /// are scrubbed out of the serialized text at the one place a session is
-    /// written. Only the exact configured values are replaced, never a pattern,
-    /// so an ordinary sentence is not mangled by a guess at what a secret looks
-    /// like.
     secrets: Vec<String>,
     /// The held lock of every journal this store owns, keyed by history
     /// directory. Dropping the handle releases the lock, which is how a crash
@@ -760,26 +650,16 @@ pub(crate) struct Store {
     /// The metadata this store last read or wrote per session.
     meta_base: RefCell<HashMap<String, MetaBase>>,
     /// Sessions whose document moved and whose owner has not reloaded them yet.
-    ///
-    /// A live local turn owns its row, so a tick may have to report the same
-    /// foreign write until that turn settles. Keeping it pending is what makes
-    /// the post-turn tick apply it.
     pending_refresh: RefCell<std::collections::HashSet<String>>,
 }
 
 impl Store {
     /// Open the store over every registered workspace.
-    ///
-    /// The pairs are `(workspace id, workspace root)`: the id is how a session
-    /// says where it lives, the root is where that turns into a path.
     pub(crate) fn open(workspaces: &[(String, String)]) -> Self {
         Self::open_over(workspaces, crate::settings::dir().join("sessions"))
     }
 
     /// Open a store over explicit workspace roots and an explicit quarantine.
-    ///
-    /// Tests point the quarantine at a scratch directory, so nothing under the
-    /// user home is read or written.
     pub(crate) fn open_over(workspaces: &[(String, String)], quarantine: PathBuf) -> Self {
         let roots: BTreeMap<String, PathBuf> = workspaces
             .iter()
@@ -801,9 +681,6 @@ impl Store {
         };
         let dirs: Vec<PathBuf> = store.roots.values().cloned().collect();
         store.read(&dirs);
-        // A lock file outlives the files it guarded, so the orphans a machine
-        // collected - one per chat that was deleted while another process held
-        // its lock - are swept here, once per launch.
         for dir in store.session_dirs() {
             crate::history::sweep_orphan_locks(&dir);
         }
@@ -813,16 +690,6 @@ impl Store {
     }
 
     /// Open a store rooted at one explicit session directory.
-    ///
-    /// Test-only: it is how a test points the store at a scratch directory, so
-    /// nothing under the user home is read or written. A real store is opened
-    /// with `open` or `open_over`, because its roots come from the registry.
-    /// The session directory a given session's files belong in.
-    ///
-    /// The workspace's own directory when the workspace is known, else the
-    /// quarantine. A parked log has to be addressed through this rather than
-    /// through a bare root, because the log sits BESIDE the document and the two
-    /// have to land in the same place when a chat is put back.
     pub(crate) fn dir_for_id(&self, id: &str) -> PathBuf {
         match self.sessions.iter().find(|session| session.id == id) {
             Some(session) => self.dir_for(session).to_path_buf(),
@@ -836,18 +703,12 @@ impl Store {
     }
 
     /// Whether this store was pointed away from the real sessions home.
-    ///
-    /// A test opens one, and the answer is what keeps a test's settings writes
-    /// beside its own sessions rather than in the user's configuration.
     pub(crate) fn is_scratch(&self) -> bool {
         self.quarantine != crate::settings::dir().join("sessions")
     }
 
     /// What the last recovery pass found: journals replayed, kept for the next
     /// launch, and quarantined with their original bytes.
-    ///
-    /// The report is filled when the store opens, so a caller can show a real
-    /// state instead of claiming a clean start.
     pub(crate) fn recovery_report(&self) -> &RecoveryReport {
         &self.recovery
     }
@@ -879,12 +740,6 @@ impl Store {
     }
 
     /// Read every session's metadata, from each directory in turn.
-    ///
-    /// One directory may be named twice - a workspace rooted at the harness
-    /// directory would collide with the quarantine - so a path is read once.
-    /// Each document is streamed into `SessionMeta`; the transcript, plan, goal
-    /// and archived table are skipped, and no history file is opened. A row is
-    /// fully read only by `ensure_document`/`rehydrate` when it is selected.
     fn read(&mut self, dirs: &[PathBuf]) {
         let quarantine = self.quarantine.clone();
         let mut seen: BTreeSet<&Path> = BTreeSet::new();
@@ -901,9 +756,6 @@ impl Store {
                 if path.extension().and_then(|x| x.to_str()) != Some("json") {
                     continue;
                 }
-                // Stream one document's metadata. Serde parses the fields the
-                // row needs and discards the rest, so the full JSON is never
-                // materialized in memory at startup.
                 let Ok(file) = fs::File::open(&path) else {
                     continue;
                 };
@@ -911,21 +763,12 @@ impl Store {
                 else {
                     continue;
                 };
-                // A document's own workspace tag may be an id this process did
-                // not register (the window minted it, or the terminal resolved a
-                // different root). The directory it was read from is the
-                // authority for where it lives, so alias that tag to this
-                // directory: a list by physical root then finds it, and a save
-                // writes it back beside itself instead of the quarantine.
                 if dir.as_path() != quarantine.as_path() {
                     self.roots
                         .entry(meta.workspace.clone())
                         .or_insert_with(|| dir.clone());
                 }
                 let session = session_from_meta(meta);
-                // No history file is opened at startup. The selected row is
-                // hydrated by `rehydrate`, which reads only its tail window; a
-                // list-only row carries no transcript at all.
                 self.doc_stamps
                     .borrow_mut()
                     .insert(session.id.clone(), document_stamp(&path));
@@ -994,10 +837,6 @@ impl Store {
                     .borrow()
                     .get(&meta.id)
                     .map_or(stamp.is_some(), |known| *known != stamp);
-                // A moved document stays "changed" until its owner reloads it.
-                // That is what keeps a chat a live local turn owns pending: the
-                // tick reports it, the caller skips the reload, and the first
-                // tick after the turn settles still has the move to apply.
                 if document_moved {
                     self.pending_refresh.borrow_mut().insert(meta.id.clone());
                 } else {
@@ -1025,9 +864,6 @@ impl Store {
                 }
             }
         }
-        // A known document that no directory holds was trashed or purged by
-        // another writer. Its owner decides which: the bin says whether the
-        // chat can come back.
         let missing: Vec<String> = known
             .keys()
             .filter(|id| !seen.contains(*id))
@@ -1127,19 +963,10 @@ impl Store {
     }
 
     /// Claim the right to run this session's turn.
-    ///
-    /// The lock is a file beside the session document, so it is visible to the
-    /// other process too: a window turn and a terminal turn cannot run one chat
-    /// at the same time and overwrite each other's transcript. The OS drops the
-    /// lock when the holder exits, so a crash never leaves a chat permanently
-    /// busy.
     pub(crate) fn try_turn_lock(&self, id: &str) -> Option<hostkit::coord::FileLock> {
         let dir = self.dir_for_id(id);
         fs::create_dir_all(&dir).ok()?;
         self.mark_untracked(&dir);
-        // One file per session: the quarantine is shared by every session the
-        // store cannot place, so a bare `turn.lock` would make two unrelated
-        // chats refuse each other.
         hostkit::coord::FileLock::try_acquire(&dir.join(format!("{id}.turn"))).ok()
     }
 
@@ -1170,11 +997,6 @@ impl Store {
     }
 
     /// A session's own directory, resolved from its workspace id.
-    ///
-    /// A trashed session is no longer in `sessions`, so `dir_for_id` would fall
-    /// back to the quarantine root - which is why purging one used to leave its
-    /// Parquet log behind. The workspace id outlives the session document, so
-    /// the directory can still be named after it is gone.
     pub(crate) fn dir_for_workspace(&self, workspace: &str) -> PathBuf {
         self.roots
             .get(workspace)
@@ -1204,11 +1026,6 @@ impl Store {
     }
 
     /// Keep one session per id.
-    ///
-    /// The same id can be on disk twice: a session written while its workspace
-    /// was unknown landed in the quarantine, and a later save lands beside its
-    /// workspace. Reading both would show the same conversation twice, so the
-    /// newer copy wins and the older one is dropped from the list.
     fn dedupe_by_id(&mut self) {
         let mut newest: BTreeMap<String, usize> = BTreeMap::new();
         for (index, session) in self.sessions.iter().enumerate() {
@@ -1225,13 +1042,6 @@ impl Store {
     }
 
     /// Rebuild the workspace-to-directory map from the registry.
-    ///
-    /// The store keeps its own copy of which roots exist because it needs one to
-    /// know where a session file lives. That copy is a CACHE of the settings
-    /// registry, never a second truth: after a workspace is added or removed the
-    /// registry is re-read through this, or a chat in a just-added workspace is
-    /// saved into the quarantine directory (no root to name it) and a deleted
-    /// workspace's chats keep reading as owned.
     pub(crate) fn set_roots(&mut self, workspaces: &[(String, String)]) {
         self.roots = workspaces
             .iter()
@@ -1241,13 +1051,6 @@ impl Store {
     }
 
     /// Attach the workspace-less sessions to the workspace in use.
-    ///
-    /// A session whose workspace id the registry no longer names belongs to no
-    /// row the sidebar draws, so it is loaded and then invisible - history the
-    /// reader cannot reach. Re-homing it is the only thing that can happen to
-    /// it: there is no other workspace to attribute it to. The old file is
-    /// removed, because the next save writes the session under its workspace and
-    /// leaving the quarantined copy behind would put the same id on disk twice.
     pub(crate) fn rehome_orphans(&mut self, active: &str) -> usize {
         if active.trim().is_empty() || !self.roots.contains_key(active) {
             return 0;
@@ -1306,10 +1109,6 @@ impl Store {
     }
 
     /// Fill the metadata-only fields a startup row leaves empty.
-    ///
-    /// Startup streams only `SessionMeta`, so plan, goal and archived are not in
-    /// memory until this runs. History fields and the in-memory transcript window
-    /// are kept; the document's `messages` are always empty on disk.
     pub(crate) fn ensure_document(&mut self, id: &str) {
         let Some(at) = self.sessions.iter().position(|session| session.id == id) else {
             return;
@@ -1360,10 +1159,6 @@ impl Store {
     }
 
     /// Delete a session's file and forget it.
-    ///
-    /// Removing the row without the file would leave a session that reappears on
-    /// the next launch, so the file goes in the same call; a file that cannot be
-    /// removed still drops the row, because the reader asked for it to be gone.
     pub(crate) fn remove(&mut self, id: &str) -> bool {
         let Some(index) = self.sessions.iter().position(|session| session.id == id) else {
             return false;
@@ -1372,11 +1167,6 @@ impl Store {
         self.meta_base.borrow_mut().remove(id);
         self.clear_goal_progress(id);
         self.clear_goal_progress(id);
-        // Every root is swept, not only the one this build resolved. A session
-        // id is unique, so the same document under a second root is a stray
-        // left by an earlier move between workspaces - and deleting only the
-        // resolved copy left that stray on disk, which the NEXT LAUNCH read
-        // back. That is why a removed chat came back after a restart.
         for dir in self.session_dirs() {
             let document = dir.join(format!("{id}.json"));
             let _ = fs::remove_file(dir.join(format!("{id}.json.tmp")));
@@ -1395,15 +1185,6 @@ impl Store {
     }
 
     /// Remove one session's files under `dir`: its history and both lock files.
-    ///
-    /// `hostkit` never deletes a lock file - removing one races with a process
-    /// already holding it - so the delete used to leave `<id>.lock` beside a
-    /// history directory that no longer existed, plus the turn and document
-    /// locks beside the document. One per archived, purged or deleted chat,
-    /// forever. A parked chat has already moved its directory into the bin, so
-    /// the lock is collected here even when nothing else is left; a lock another
-    /// process still holds is collected by `History::sweep_orphan_locks` at the
-    /// next open.
     fn drop_session_files(&self, dir: &Path, id: &str) {
         let history = History::dir_for(dir, id);
         // Release the journal lock before deleting its file: a held handle
@@ -1429,11 +1210,6 @@ impl Store {
     }
 
     /// Drop the same session's document from every root except `keep`.
-    ///
-    /// A save writes a session to the root of the workspace it belongs to, so a
-    /// copy anywhere else is stale by definition. Removing it here heals the
-    /// strays that already exist instead of waiting for the delete that would
-    /// otherwise resurrect the chat on the next launch.
     fn drop_strays(&self, id: &str, keep: &Path) {
         for dir in self.session_dirs() {
             if dir == keep {
@@ -1466,13 +1242,6 @@ impl Store {
     }
 
     /// Leave a `.gitignore` in the `.bsh` folder of a registered workspace.
-    ///
-    /// `dir` is `.bsh/sessions` for a workspace, and the quarantine directory
-    /// for a chat the store cannot place; only the first is inside a checkout,
-    /// so the quarantine is left alone. Sessions are the one part of `.bsh`
-    /// that a run writes before any template does, so the marker is kept here
-    /// (`untracked::keep_untracked`) as well as at the template write: a
-    /// workspace bsh uses is never an untracked folder in the reader's git.
     fn mark_untracked(&self, dir: &Path) {
         if !self.roots.values().any(|root| root == dir) {
             return;
@@ -1483,24 +1252,13 @@ impl Store {
     }
 
     /// Write a session: its transcript to the Parquet log, its document to JSON.
-    ///
-    /// The log is append-only, so a save costs the rows written since the last
-    /// one rather than the history - and the document no longer embeds the
-    /// transcript, which keeps a long conversation's metadata small and lets a
-    /// session be listed without touching its log.
     pub(crate) fn save(&self, session: &Session) -> anyhow::Result<()> {
         let dir = self.dir_for(session);
         fs::create_dir_all(dir)?;
         self.mark_untracked(dir);
         let normalized = self.normalized(session);
-        // The transcript lands first: a metadata conflict below refuses the
-        // document so neither writer silently overwrites the other, and a
-        // refused document must not also lose the turn's rows.
         self.save_history(&normalized, dir)?;
         self.write_document(&normalized, dir)?;
-        // A save has just committed the rows the journal was holding, so the
-        // journal can go only when the log really covers it; a refused or
-        // partial write must leave the journal for the next launch.
         self.release_inflight(&normalized, dir);
         // The document just written is the authority; the same id anywhere else
         // is a leftover that would resurrect this chat if it were deleted.
@@ -1509,11 +1267,6 @@ impl Store {
     }
 
     /// Write only the session document, without touching the log.
-    ///
-    /// A turn's first act is to save its prompt this way: the document gains
-    /// the title and the updated time, and the log gains the user row through
-    /// the ordinary save. The reply itself is not written until it exists, so
-    /// this path stays cheap and leaves the in-flight journal alone.
     pub(crate) fn save_document(&self, session: &Session) -> anyhow::Result<()> {
         let dir = self.dir_for(session);
         fs::create_dir_all(dir)?;
@@ -1522,31 +1275,12 @@ impl Store {
     }
 
     /// Write a running turn's rows to the log, without its document.
-    ///
-    /// The rows a turn has not committed yet - the answer it is still
-    /// streaming, the tool results that just landed - used to reach the disk
-    /// only when the turn settled, so a crash lost the whole turn and a long
-    /// one was never durable while it ran. A flush writes the changed rows
-    /// (the log's tail, not the history), which is cheap enough to run
-    /// between events, and it leaves the document alone: the turn's metadata
-    /// settles with the turn.
-    ///
-    /// Returns whether the log carries the window. A flush that cannot land is
-    /// journaled instead, exactly as a checkpoint would be, so the turn is
-    /// never LESS durable for having tried.
     pub(crate) fn flush_turn(&self, session: &Session, base: usize) -> bool {
         let dir = self.dir_for(session);
-        // The journal goes BEFORE the log write: the rows this flush writes
-        // are in memory, so a crash between the two must not leave a journal
-        // that recovery would replay over the newer log.
         self.drop_inflight(&History::dir_for(dir, &session.id));
         // The turn only writes from its first row on, so the flush compares
         // from there: what it reads back is the turn's own tail, not the chat.
         let hint = base.saturating_sub(session.loaded_from);
-        // A turn that has not produced anything yet owns an empty answer row.
-        // That row is not a fact to keep - a session killed before the first
-        // token should reopen with the prompt it had, not with a blank reply -
-        // so the flush ends before it.
         let write = match session.messages.last() {
             Some(last) if Self::nothing_yet(last) => session.messages.len() - 1,
             _ => session.messages.len(),
@@ -1573,10 +1307,6 @@ impl Store {
     fn normalized(&self, session: &Session) -> Session {
         let mut normalized = session.clone();
         if !session.loaded {
-            // A metadata-only row was never fully parsed. Merge the document's
-            // plan/goal/archived so a pin, rename or archive does not rewrite
-            // them as empty, and keep an inline pre-Parquet transcript so the
-            // first save migrates it into the log.
             if let Some(full) = self.read_document(session) {
                 normalized.plan = full.plan;
                 normalized.goal = full.goal;
@@ -1595,14 +1325,6 @@ impl Store {
     }
 
     /// Write the JSON document, which never embeds the transcript.
-    ///
-    /// The write is a durable commit, not a bare rename: the bytes are synced
-    /// and, on Unix, the parent directory is synced too, so a documented save
-    /// survives a power loss rather than only a process kill. (Windows cannot
-    /// sync a directory, so the stronger guarantee is Unix-only.) A kill between
-    /// the old file and the new one leaves the old document readable, because
-    /// the loader silently skips a file that does not parse and that would read
-    /// as the whole session disappearing.
     fn write_document(&self, session: &Session, dir: &Path) -> anyhow::Result<()> {
         let mut document = session.clone();
         document.messages.clear();
@@ -1613,16 +1335,9 @@ impl Store {
             hostkit::coord::FileLock::acquire(&dir.join(format!("{}.document", session.id)))
                 .map_err(|error| anyhow::anyhow!("session document lock: {error}"))?;
         let path = dir.join(format!("{}.json", session.id));
-        // A metadata field this writer did not change, but a peer did while
-        // this session was loaded, follows the peer. A field this writer did
-        // change keeps the local value (last writer for that field).
         if let Some(base) = self.meta_base.borrow().get(&session.id).cloned()
             && let Some(disk) = read_document_at(&path)
         {
-            // A field both writers changed cannot be resolved by silently
-            // picking one: the peer's edit would vanish. Refuse the document
-            // write and name the fields; the transcript is written first in
-            // `save`, so a refused metadata write never loses a turn.
             let mut conflicts = Vec::new();
             if document.title != base.title
                 && disk.title != base.title
@@ -1689,10 +1404,6 @@ impl Store {
         self.doc_stamps
             .borrow_mut()
             .insert(session.id.clone(), document_stamp(&path));
-        // The base stays the OUTGOING row, not the merged document: if the row
-        // was not reloaded yet, a second local edit must still see the peer's
-        // value as external (the row field equals the base) and merge it again
-        // instead of writing the stale row back over it.
         self.meta_base
             .borrow_mut()
             .insert(session.id.clone(), MetaBase::of(session));
@@ -1701,30 +1412,12 @@ impl Store {
     }
 
     /// Write what changed in the in-memory window to the session's log.
-    ///
-    /// The log is the transcript now, so it passes through the same redaction
-    /// the document did: a quoted credential must not reach either one.
-    ///
-    /// Only the rows the log does not already hold are written: the common
-    /// case appends, and a save that changed a row in place - the answer a
-    /// turn is still streaming, a tool result that just landed - replaces the
-    /// log's tail from the first row that differs. Both are O(the changed
-    /// rows), which is what lets a save run while a turn is still running
-    /// instead of only once it ends.
     fn save_history(&self, session: &Session, dir: &Path) -> anyhow::Result<()> {
         self.save_history_from(session, dir, 0, session.messages.len())
     }
 
     /// [`Self::save_history`], told which rows above the window cannot have
     /// changed and how many window rows there are to write.
-    ///
-    /// A flush knows the running turn owns everything from its first row on:
-    /// the conversation above it came from the log and is not rewritten while
-    /// the turn runs. Comparing from there turns the check into what the turn
-    /// actually wrote - a handful of rows - instead of the whole window, which
-    /// for a long chat is the difference between a flush that is free and one
-    /// that reads thousands of rows back on every write. `limit` is the window
-    /// the caller wants written; a flush ends before its empty answer row.
     fn save_history_from(
         &self,
         session: &Session,
@@ -1736,18 +1429,10 @@ impl Store {
         let rows = &session.messages[..limit.min(session.messages.len())];
         let start = session.loaded_from;
         let end = start + rows.len();
-        // A save never empties a log it did not write: a document that has not
-        // been hydrated yet (a restore, a list-only read) carries no rows, and
-        // treating that as a truncation would wipe the transcript.
         if rows.is_empty() && history.len() > 0 {
             return Ok(());
         }
         let count = history.len();
-        // A window that claims to start at row 0 but does not reach the log's
-        // end is not a truncation of THIS log - it is a list-only row that a
-        // turn wrote into without hydrating the window. Writing it would drop
-        // every row the window does not know about, which is how a whole
-        // conversation could disappear.
         if start == 0 && count > end {
             log::warn!(
                 "session {}: refusing to rewrite its log from {count} to {end} rows; the window was never hydrated",
@@ -1760,19 +1445,6 @@ impl Store {
             // the log's end. Only a whole-log rewrite can place them.
             return self.rewrite_history(&mut history, start, rows);
         }
-        // Where the log and the window first disagree. The overlap from the
-        // hint on is read once, and both the replacement and the trajectory cut
-        // come out of that one read.
-        //
-        // The row COUNT is not the row CONTENT. Streaming mutates the last row
-        // in place - text, reasoning, tool results, error - so a save that
-        // lands after a placeholder was already appended (a goal round, an
-        // automatic-compaction install, a stop after either) used to look like
-        // "nothing new" and the turn's output was never written. A halted turn
-        // showed it plainly: the log stopped at an empty assistant row.
-        // The hint cannot skip rows the log does not hold: everything above
-        // the overlap is new, and it has to be written even when the turn's
-        // first row is one of them.
         let overlap = end.min(count) - start;
         let skip = hint.min(overlap);
         let compared = overlap - skip;
@@ -1794,9 +1466,6 @@ impl Store {
             .map(|message| self.redact_message(message))
             .collect();
         if changed.is_empty() {
-            // The log already holds this window. A log that is LONGER than it -
-            // a compaction shrank the log, a window that starts part way in -
-            // still has to lose its tail.
             if count > end {
                 return self.rewrite_history(&mut history, end, &[]);
             }
@@ -1807,24 +1476,14 @@ impl Store {
         if count > end {
             return self.rewrite_history(&mut history, from, &rows[skip + first..]);
         }
-        // How many trajectory rows the replaced log rows produced: the
-        // trajectory is a pure function of the message log, so the replacement
-        // cuts exactly those rows from its tail.
         let dropped_tools: usize = saved[first..]
             .iter()
             .map(|message| message.tools.len())
             .sum();
-        // The common case: the log ends inside the in-memory window, so the
-        // rows after that point are new and go on as a segment of their own.
-        // That keeps a save O(new rows) even after a restored tail window has
-        // moved `start` forward.
         if from == count {
             history.append(&changed)?;
             return Ok(());
         }
-        // A row changed in place: replace the log's tail from it, one live
-        // segment wide. A change that reaches a sealed segment cannot be
-        // replaced in place, and the whole log is rewritten instead.
         if history.replace_from(from, &changed, dropped_tools)? {
             return Ok(());
         }
@@ -1832,10 +1491,6 @@ impl Store {
     }
 
     /// Rewrite the whole log as the rows above `from` plus `rows`.
-    ///
-    /// A truncation or a compaction changed the tail. The pages ABOVE the
-    /// window are untouched, so they are read back before the rewrite:
-    /// rebuilding from the window alone would drop them.
     fn rewrite_history(
         &self,
         history: &mut History,
@@ -1849,10 +1504,6 @@ impl Store {
     }
 
     /// Whether the row holds nothing a transcript should keep.
-    ///
-    /// A running turn opens an answer row before the model speaks, and every
-    /// field of that row is still empty. Writing it would put a blank reply on
-    /// disk for a turn that never produced one, so the flush stops before it.
     fn nothing_yet(row: &crate::model::ChatMessage) -> bool {
         row.role == crate::model::Role::Assistant
             && row.text.is_empty()
@@ -1868,10 +1519,6 @@ impl Store {
     }
 
     /// Whether two rows would write the same transcript content.
-    ///
-    /// Timing, parts and usage are display metadata that settles after a turn;
-    /// the content is what a lost save would drop, so that is what decides
-    /// whether the log has to be rewritten.
     fn same_transcript(a: &crate::model::ChatMessage, b: &crate::model::ChatMessage) -> bool {
         a.role == b.role
             && a.text == b.text
@@ -1882,9 +1529,6 @@ impl Store {
             && a.tools.iter().zip(&b.tools).all(|(left, right)| {
                 left.name == right.name && left.args == right.args && left.output == right.output
             })
-            // Display rows are part of the row too: a later save that only
-            // learned a skill block or an injected context block must rewrite
-            // the tail, or the window would open without it.
             && a.parts == b.parts
             && a.skills == b.skills
             && a.injections == b.injections
@@ -1893,10 +1537,6 @@ impl Store {
     /// One message with every string run through the secret scrubber.
     fn redact_message(&self, message: &crate::model::ChatMessage) -> crate::model::ChatMessage {
         let mut rows = message.clone();
-        // A row that reaches the log without an instant is stamped here, at the
-        // moment it is saved: the log is what a reader reloads, and a row
-        // written with no time can never be given a truthful one afterwards. A
-        // row that already carries an instant keeps it untouched.
         let now = crate::runtime::clock::now_ms();
         let dated = rows
             .meta
@@ -1938,10 +1578,6 @@ impl Store {
     }
 
     /// Journal the rows a running turn has not committed to the log yet.
-    ///
-    /// `base` is the global index the turn's mutable tail starts at. It is
-    /// clamped to the log's current length, because a save that failed between
-    /// the prompt and the first token leaves one more row to carry.
     pub(crate) fn checkpoint(&self, session: &Session, base: usize) -> anyhow::Result<()> {
         let len = match self.history_for(&session.id) {
             Some(history) => history.len(),
@@ -1980,11 +1616,6 @@ impl Store {
     }
 
     /// Drop the journal once the log covers it.
-    ///
-    /// A save that refuses or only partly writes (a metadata-only row, a full
-    /// disk) must leave the journal in place: it is the only copy of the turn.
-    /// The store calls this only AFTER `save_history` returned Ok, so the
-    /// journal is released only once the log really carries its rows.
     fn release_inflight(&self, session: &Session, dir: &Path) {
         let history_dir = History::dir_for(dir, &session.id);
         let bytes = match fs::read(history_dir.join(INFLIGHT)) {
@@ -2004,9 +1635,6 @@ impl Store {
             }
         };
         let Ok(journal) = Inflight::parse(&bytes) else {
-            // A journal that cannot be verified is not a journal we may delete:
-            // the save may not have covered the row it is the only copy of. It
-            // stays for the next launch, which quarantines it with its bytes.
             log::warn!(
                 "session {}: the in-flight journal could not be verified; keeping it",
                 session.id
@@ -2026,10 +1654,6 @@ impl Store {
     fn lock_inflight(&self, dir: &Path) -> anyhow::Result<()> {
         let path = dir.join(INFLIGHT_LOCK);
         let mut locks = self.inflight_locks.borrow_mut();
-        // A log rewrite swaps the whole history directory, which takes the
-        // lock file with it while this handle still points at the old inode.
-        // Re-lock the file that is on disk now instead of trusting the stale
-        // handle: otherwise a second process would see an unlocked journal.
         if locks.contains_key(dir) && path.is_file() {
             return Ok(());
         }
@@ -2061,15 +1685,6 @@ impl Store {
     }
 
     /// Recover every journal a killed process left behind.
-    ///
-    /// A journal whose lock is still held belongs to a live turn - a second
-    /// window must not append it early. The OS drops that lock when the owner
-    /// dies, which is the one signal a pid cannot give reliably.
-    ///
-    /// Nothing unreadable is deleted here. A journal this pass cannot trust is
-    /// moved into `corrupt/` with its original bytes; a valid journal whose
-    /// replay fails stays where it is for the next launch. Both outcomes are
-    /// recorded in `Store::recovery_report`.
     fn recover_inflight(&mut self) {
         let mut histories: Vec<PathBuf> = Vec::new();
         for dir in self.session_dirs() {
@@ -2116,9 +1731,6 @@ impl Store {
                 continue;
             }
             if has_journal && !self.sessions.iter().any(|session| session.id == id) {
-                // The document is gone: a delete that crashed before removing
-                // the log. Nothing can be recovered onto a session nobody can
-                // select.
                 let _ = fs::remove_file(&journal);
                 let _ = fs::remove_file(&temporary);
                 drop(lock);
@@ -2186,12 +1798,6 @@ impl Store {
     }
 
     /// Move one untrustworthy journal into a fresh incident directory.
-    ///
-    /// The order is the point: create the incident directory, move the journal
-    /// in with ONE rename (so its bytes are never copied or rewritten), then
-    /// write the report beside it through a temporary and a rename. A failure
-    /// to create the directory leaves the journal where it is and returns
-    /// `Kept`, because a journal that was not preserved must not be deleted.
     fn quarantine(
         &mut self,
         dir: &Path,
@@ -2250,10 +1856,6 @@ impl Store {
     }
 
     /// Fold one interrupted turn's journal into its log, or preserve it.
-    ///
-    /// A journal that cannot be trusted is quarantined; one whose replay fails
-    /// is kept where it is, because a journal still on disk gets another chance
-    /// at the next launch while a removed one is gone forever.
     fn recover_turn(&mut self, dir: &Path, id: &str) -> Recovery {
         let source = dir.join(INFLIGHT);
         let bytes = match fs::read(&source) {
@@ -2285,10 +1887,6 @@ impl Store {
             // place, and rewriting would truncate a log at `base`.
             return Recovery::AlreadyCovered;
         }
-        // The journal can never reach past the log it was written against. A
-        // base beyond the log is a journal from a directory that was replaced
-        // (a fork, a rehome, a compaction) - there is nothing to place it on,
-        // and it is evidence, so it is quarantined rather than dropped.
         if journal.base > len {
             let record = self.recovery_record(
                 id,
@@ -2309,10 +1907,6 @@ impl Store {
         if let Some(last) = rows.last_mut()
             && last.role == Role::Assistant
         {
-            // The process died mid-turn: an answer-less row is a cancelled
-            // turn, exactly as a stop records one, so the transcript says
-            // why it ends and the next request does not replay an empty
-            // assistant message.
             let empty = last.text.is_empty()
                 && last.reasoning.is_empty()
                 && last.tools.is_empty()
@@ -2357,12 +1951,6 @@ impl Store {
     }
 
     /// Drop the messages BEHIND the reader once the window grows past a ceiling.
-    ///
-    /// Paging older rows in would otherwise leave every page the reader has
-    /// passed through still resident, and a long chat would end up entirely in
-    /// memory - the thing the paged log exists to avoid. The tail is what a
-    /// reader returns to, so the oldest rows go first; they are still in the log
-    /// and come back by paging up again.
     pub(crate) fn trim_front(&mut self, id: &str, keep: usize) -> usize {
         let Some(at) = self.sessions.iter().position(|session| session.id == id) else {
             return 0;
@@ -2380,10 +1968,6 @@ impl Store {
     }
 
     /// A trajectory page waiting to be read off the log.
-    ///
-    /// The trace tab reads its tool rows through this, so a long run does not
-    /// have to be resident to be scrolled and the read can run on the
-    /// background executor.
     pub(crate) fn trace_read(&self, id: &str, page: usize) -> Option<TraceRead> {
         let session = self.sessions.iter().find(|session| session.id == id)?;
         let dir = History::dir_for(self.dir_for(session), id);
@@ -2400,16 +1984,8 @@ impl Store {
     }
 
     /// A window of older chat rows waiting to be read off the log.
-    ///
-    /// The floor is where paging has reached, which is NOT where the in-memory
-    /// window starts once old rows have been dropped: reading from the window's
-    /// start would re-fetch the tail the reader already passed.
     pub(crate) fn older_read(&self, id: &str, len: usize) -> Option<OlderRead> {
         let session = self.sessions.iter().find(|session| session.id == id)?;
-        // The floor is where paging has REACHED - the lowest row ever brought
-        // in - not the in-memory window's start: trim_front drops rows the
-        // reader already passed, and flooring at the window's start would
-        // re-fetch that passed region forever (the loop the paging test pins).
         let floor = session.paged_from.unwrap_or(session.loaded_from);
         if floor == 0 {
             return None;
@@ -2427,9 +2003,6 @@ impl Store {
     }
 
     /// Put one decoded window above the loaded chat.
-    ///
-    /// A page that arrives after a newer one has already been applied is stale
-    /// and dropped: applying it would duplicate rows the reader already sees.
     pub(crate) fn apply_older(&mut self, page: OlderPage) -> usize {
         let Some(at) = self.sessions.iter().position(|s| s.id == page.session) else {
             return 0;
@@ -2451,20 +2024,12 @@ impl Store {
     }
 
     /// How many unfolded rows sit above the loaded window.
-    ///
-    /// A restart loads only the tail window, so the rows between the compaction
-    /// boundary and the window's first row are in the log but not in memory.
-    /// Compaction may not fold them: the summarizer never saw them.
     pub(crate) fn unfolded_rows(&self, id: &str) -> usize {
         self.unfolded_bounds(id)
             .map_or(0, |(floor, boundary)| floor.saturating_sub(boundary))
     }
 
     /// One session's paging floor and compaction boundary.
-    ///
-    /// The floor is where paging has reached, which is the lowest row in memory
-    /// (or the loaded window's start when nothing was paged). Everything
-    /// between the two is on disk and outside every summary.
     fn unfolded_bounds(&self, id: &str) -> Option<(usize, usize)> {
         let session = self.sessions.iter().find(|session| session.id == id)?;
         Some((
@@ -2474,16 +2039,6 @@ impl Store {
     }
 
     /// Page in every unfolded row above the loaded window.
-    ///
-    /// Compaction may only fold rows the summarizer was handed. A boundary
-    /// computed from the tail window alone would claim rows nobody read - the
-    /// reader's request among them - so the window is walked down to the
-    /// compaction boundary one bounded read at a time before a fold is chosen.
-    ///
-    /// Returns how many rows were added. A read failure or a log that no longer
-    /// covers the asked rows stops the walk where it is, leaving
-    /// [`Self::unfolded_rows`] above zero so the caller can refuse to fold
-    /// instead of silently skipping them.
     pub(crate) fn load_unfolded(&mut self, id: &str) -> usize {
         let mut added = 0;
         while let Some((floor, boundary)) = self.unfolded_bounds(id) {
@@ -2536,9 +2091,6 @@ impl Store {
 
     /// One page of a session's stored trajectory log, and how many pages it
     /// holds.
-    ///
-    /// The window's Trajectory tab reads the same Parquet rows through
-    /// [`History`]: pages count from the newest end, so page zero is newest.
     pub(crate) fn trajectory_page(&self, id: &str, page: usize) -> (Vec<ToolRow>, usize) {
         let Some(history) = self.history_for(id) else {
             return (Vec::new(), 0);
@@ -2557,25 +2109,11 @@ impl Store {
     }
 
     /// Drop a cached history so the next read opens the current files.
-    ///
-    /// A compaction swaps the directory, so the cached index points at files
-    /// that no longer exist; forgetting it is what makes the next page read
-    /// see the sealed log.
     pub(crate) fn forget_history(&mut self, dir: &Path) {
         self.histories.borrow_mut().remove(dir);
     }
 
     /// Load the tail window of a session's log into memory.
-    ///
-    /// Startup reads no history. Selecting a row calls this once: it reads only
-    /// the last `WINDOW` rows, and a row that already carries a window is left
-    /// alone. A restore re-attaches a document to a log that never moved.
-    /// Release an inactive session's cached History - its segment handles and
-    /// decoded page cache - without touching the transcript window. The window
-    /// is already bounded (see `trim_front`); the page cache is what grows with
-    /// deep scrolling, and dropping it for a chat the reader left keeps that
-    /// memory from accumulating across every visited session. The log still
-    /// holds every row: paging that session again reopens the History cheaply.
     pub(crate) fn evict_history_cache(&mut self, id: &str) -> bool {
         let Some(at) = self.sessions.iter().position(|session| session.id == id) else {
             return false;
@@ -2609,10 +2147,6 @@ impl Store {
                 return false;
             }
             let from = rows.saturating_sub(WINDOW);
-            // The tail window could not be read. The row stays unhydrated, but
-            // the failure is recorded instead of reading as an empty
-            // conversation; the log's own error text names the segment and the
-            // row group.
             let window = match history.window(from, rows - from) {
                 Ok(window) => window,
                 Err(error) => {
@@ -2634,10 +2168,6 @@ impl Store {
     }
 
     /// Copy one session's log to another: a fork has to carry the pages.
-    ///
-    /// The in-memory window is only part of a transcript, so a fork that saved
-    /// the window would be a shortened copy of the chat it forked from. The
-    /// segments are copied whole, which is a file copy per save the source had.
     pub(crate) fn copy_history(&self, from_id: &str, to_id: &str) {
         let Some(source) = self.sessions.iter().find(|session| session.id == from_id) else {
             return;
@@ -2653,9 +2183,6 @@ impl Store {
         };
         let _ = fs::create_dir_all(&to);
         for entry in entries.flatten() {
-            // The journal describes a turn still running in the SOURCE
-            // session. Copying it would make the fork's first launch append that
-            // turn a second time.
             let name = entry.file_name();
             if name == INFLIGHT || name == INFLIGHT_LOCK || name == INFLIGHT_TMP {
                 continue;
@@ -2666,10 +2193,6 @@ impl Store {
     }
 
     /// Append a page of older messages above the loaded window, synchronously.
-    ///
-    /// The app reads through Store::older_read on the background executor; this
-    /// is the seam the paging tests drive, so the row placement and the floor
-    /// arithmetic are tested without a UI.
     pub(crate) fn load_older(&mut self, id: &str, len: usize) -> usize {
         let Some(read) = self.older_read(id, len) else {
             return 0;
@@ -3002,12 +2525,6 @@ mod raw_tests {
     }
 
     /// A save of a session that was NOT hydrated must never truncate its log.
-    ///
-    /// Startup reads metadata only, so the in-memory window is empty while the
-    /// log already holds the conversation. Writing a turn onto that row makes
-    /// the index arithmetic look like a truncation (the log is longer than the
-    /// window), and the "rewrite" arm then replaced every row with the two new
-    /// ones.
     #[test]
     fn a_save_of_an_unhydrated_session_keeps_the_log() {
         let base = std::env::temp_dir().join(format!("bsh-unhydrated-{}", std::process::id()));
@@ -3089,10 +2606,6 @@ mod raw_tests {
     }
 
     /// A session whose workspace nobody registers is re-homed, not hidden.
-    ///
-    /// It loads, then the sidebar filter drops it from every row, so the history
-    /// is on disk and unreachable. Re-homing is the only thing that can happen
-    /// to it: there is no other workspace to attribute it to.
     #[test]
     fn an_orphaned_session_is_rehomed_to_the_workspace_in_use() {
         let base = std::env::temp_dir().join(format!("bsh-rehome-{}", std::process::id()));
@@ -3135,11 +2648,6 @@ mod raw_tests {
     }
 
     /// A configured credential never reaches a session file.
-    ///
-    /// A transcript can quote the configuration - a tool that printed the
-    /// settings file puts the key in the conversation - and a session document
-    /// stores provider references, never a credential. Only the exact configured
-    /// value is replaced, so ordinary text is not mangled.
     #[test]
     fn a_configured_credential_is_redacted_from_the_session_file() {
         let base = std::env::temp_dir().join(format!("bsh-redact-{}", std::process::id()));
@@ -3921,9 +3429,6 @@ mod raw_tests {
             base.join("q"),
         );
         opened.rehydrate("trim");
-        // Page the whole chat up, trimming as the shell does. The floor falls
-        // every round, so the loop reaches the top of the CHAT rather than the
-        // top of the window in memory.
         let mut rounds = 0;
         while opened.load_older("trim", WINDOW) > 0 {
             opened.trim_front("trim", WINDOW * 4);
@@ -3995,10 +3500,6 @@ mod raw_tests {
     }
 
     /// Deleting a chat must not leave the lock files it used behind.
-    ///
-    /// `hostkit` never deletes a lock file, so a delete that removed only the
-    /// directory left `<id>.lock`, `<id>.turn.lock` and `<id>.document.lock` on
-    /// disk - one set for every chat the reader ever archived.
     #[test]
     fn deleting_a_session_takes_its_lock_files_with_it() {
         let base = std::env::temp_dir().join(format!("bsh-delete-locks-{}", std::process::id()));
@@ -4031,9 +3532,6 @@ mod raw_tests {
     }
 
     /// Opening a store collects the orphan locks an earlier delete left.
-    ///
-    /// This is the healing pass: a machine that accumulated them before the
-    /// delete learned to remove them is clean again on the next launch.
     #[test]
     fn opening_a_store_sweeps_the_orphan_locks_an_earlier_delete_left() {
         let base = std::env::temp_dir().join(format!("bsh-sweep-locks-{}", std::process::id()));
@@ -5079,11 +4577,6 @@ mod raw_tests {
             let (base, id, dir) = sealed_session("trace-failure", 600);
             let mut store = super::Store::open_at(base.clone());
             store.rehydrate(&id);
-            // Page 4 is the OLDEST page, so it starts at row 0 and reads row
-            // group 0 - the group every damaged file below still describes.
-            // (Page 0 is the newest, i.e. the last group, and a file whose
-            // manifest claims more groups than it holds trips a panic inside
-            // the Parquet reader; that belongs to history.rs, not this page.)
             let _ = store.trace_read(&id, 4).expect("a trajectory page");
             let segment = listed_segment(&dir, "trajectory");
             damage(&segment);

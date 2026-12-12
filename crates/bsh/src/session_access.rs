@@ -1,7 +1,4 @@
 //! Shared storage access for the window and the terminal's Host.
-//!
-//! Both interfaces read and write one Store; this is the one place that names
-//! the calls, so paging (the Store's own page) and saving cannot drift apart.
 
 use crate::history::ToolRow;
 use crate::store::Store;
@@ -30,9 +27,6 @@ impl<'a> SessionRead<'a> {
     }
 
     /// Write a running turn's rows into the transcript itself.
-    ///
-    /// The log's tail is replaced in place, so a turn of any length stays
-    /// cheap to flush; a flush that cannot land journals the same rows.
     pub(crate) fn flush_turn(&self, session: &crate::model::Session, base: usize) -> bool {
         self.store.flush_turn(session, base)
     }

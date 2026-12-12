@@ -1,6 +1,4 @@
 //! MCP (Model Context Protocol) Bridge Implementation
-//!
-//! This module provides STDIO and HTTP-based MCP server communication with JSON-RPC 2.0 protocol.
 
 /// Exposes MCP tools as local async tools.
 pub mod adapter;

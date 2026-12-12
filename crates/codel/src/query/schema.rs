@@ -1,15 +1,4 @@
 //! Field schema handed to the planner.
-//!
-//! Upstream `xerj-query::planner` threads a `xerj_common::types::Schema` through
-//! every recursive plan so a sub-plan can pick a scan strategy (BKD range scan
-//! for a numeric point field, FST prefix scan for a keyword field, …). The
-//! planner in this port keeps that parameter and that intent; the type here is
-//! the minimal field description it needs, so codel does not take a dependency
-//! on xerj's schema crate (mappings, dynamic templates, doc-value formats).
-//!
-//! A schema is a name → [`Field`] map. [`Schema::empty`] is what a caller passes
-//! when it has no mapping at all: planning then assumes every field is indexed
-//! and searchable, which is the permissive choice a schemaless index needs.
 
 use std::collections::BTreeMap;
 
@@ -69,9 +58,6 @@ pub struct Schema {
 
 impl Schema {
     /// A schema that knows no fields.
-    ///
-    /// Planning treats an unknown field as indexed and searchable, so an empty
-    /// schema is the right argument for a schemaless index.
     #[must_use]
     pub fn empty() -> Self {
         Self::default()

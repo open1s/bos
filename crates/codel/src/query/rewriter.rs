@@ -1,42 +1,10 @@
 //! Query rewriter / optimizer.
-//!
-//! Performs up to `MAX_PASSES` rewrites of the query tree, stopping early when
-//! a pass produces no changes (convergence).  This is the same strategy ES
-//! uses internally (also 16 passes), but here it is a plain recursive
-//! function rather than a visitor hierarchy.
-//!
-//! ## Rewrites applied (in order each pass)
-//!
-//! 1. **Bool flattening** — `Bool(must=[Bool(must=[A,B])])` → `Bool(must=[A,B])`
-//! 2. **MatchAll removal from `must`** — `Bool(must=[MatchAll, X])` → `Bool(must=[X])`
-//! 3. **MatchNone removal from `should`** — `Bool(should=[MatchNone, X])` → `Bool(should=[X])`
-//! 4. **Constant folding**:
-//!    - `Bool(must=[MatchNone, …])` → `MatchNone`
-//!    - `Bool(must=[X])` with empty should/must_not/filter → unwrap to `X`
-//!    - `Constant(score, MatchAll)` stays as-is (already minimal)
-//! 5. **Duplicate removal** in bool clause lists.
-//! 6. **Filter push-down** — scoring-free clauses in `must` that are also
-//!    present in `filter` are removed from `must`.
-//! 7. **Single-clause bool unwrapping** — `Bool(must=[X])` → `X` when no
-//!    other clauses exist and no `minimum_should_match`.
 
 use tracing::trace;
 
 use crate::query::ast::{BoolOperator, MultiMatchType, QueryNode, SearchRequest};
 
 /// Fill in `match` / `multi_match` operators the request left out (#1504).
-///
-/// A log dataset's index sets `index.query.default_match_operator` to `and`.
-/// The engine calls this with [`BoolOperator::And`] before hashing the query
-/// cache key, so an omitted operator requires every token and an explicit
-/// `"operator": "or"` does not change. Indices without the setting never call
-/// this: [`BoolOperator::Omitted`] is executed as OR, which is the ES default.
-///
-/// `minimum_should_match` without an operator is the OR form of that count
-/// (ES), so those clauses are left omitted. Phrase `multi_match` ignores
-/// `operator`; leaving it absent keeps that arm on the positional path.
-/// `query_string` is lowered at parse time with its own `default_operator`
-/// already applied, so this does not reach it.
 pub fn apply_default_match_operator(request: &mut SearchRequest, operator: BoolOperator) {
     walk_match_operator(&mut request.query, operator);
     for window in &mut request.rescore {
@@ -159,9 +127,6 @@ fn walk_match_operator(q: &mut QueryNode, operator: BoolOperator) {
 const MAX_PASSES: usize = 16;
 
 /// Rewrite a query tree to its canonical, optimal form.
-///
-/// The returned query is semantically equivalent to the input but may be
-/// structurally simpler, which leads to faster execution.
 pub fn rewrite(query: QueryNode) -> QueryNode {
     let mut current = query;
     for pass in 1..=MAX_PASSES {
@@ -253,9 +218,6 @@ fn rewrite_once(query: QueryNode) -> (QueryNode, bool) {
                 changed = true;
             }
 
-            // ── Push duplicate must clauses down to filter ──
-            // If a clause appears in both `must` and `filter`, keep it only
-            // in `filter` (scoring is already provided by other must clauses).
             let (must4, filter4, pushed) = push_to_filter(must, filter);
             must = must4;
             filter = filter4;
@@ -434,9 +396,7 @@ fn rewrite_once(query: QueryNode) -> (QueryNode, bool) {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Helpers
-// ─────────────────────────────────────────────────────────────────────────────
 
 fn rewrite_list(queries: Vec<QueryNode>) -> (Vec<QueryNode>, bool) {
     let mut changed = false;
@@ -494,11 +454,6 @@ fn flatten_filter(clauses: Vec<QueryNode>) -> Vec<QueryNode> {
 }
 
 /// Remove structurally duplicate query nodes from a clause list.
-///
-/// Equality is structural (via `PartialEq`), which is correct for term /
-/// range / phrase queries.  Match queries may differ only in analyser and
-/// still produce identical token sets — we do not deduplicate those (doing so
-/// would require invoking the analyser at plan time).
 fn dedup(mut clauses: Vec<QueryNode>) -> (Vec<QueryNode>, bool) {
     let before = clauses.len();
     let mut i = 0;
@@ -543,9 +498,7 @@ fn push_to_filter(
     (must_out, filter, changed)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -613,9 +566,6 @@ mod tests {
             filter: vec![],
             minimum_should_match: None,
         };
-        // After removing MatchNone from should, we have Bool(should=[term])
-        // which then gets unwrapped? No — should single-clause is not unwrapped
-        // (would change semantics — should doesn't require a match by default).
         let result = rewrite(q);
         if let QueryNode::Bool { should, .. } = &result {
             assert_eq!(should.len(), 1);

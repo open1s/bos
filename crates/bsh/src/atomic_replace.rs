@@ -1,28 +1,14 @@
 //! Atomic file replacement on every supported platform.
-//!
-//! On Unix a rename over an existing path is atomic. Windows has no equivalent
-//! in `std::fs::rename`: it fails when the destination exists, so a temp-and-
-//! rename write would turn every overwrite into an error. `MoveFileExW` with
-//! `MOVEFILE_REPLACE_EXISTING` is the platform's atomic replace; this module is
-//! the one place that knows the difference, so the file tools and sed share it.
 
 use std::path::Path;
 
 /// Replace `to` with `from` in one step.
-///
-/// The caller keeps both paths on the same volume (a temp beside the target),
-/// so the filesystem can make the replacement atomic. A failure leaves `to`
-/// untouched on Unix; Windows reports its own error.
 #[cfg(not(windows))]
 pub(crate) fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to)
 }
 
 /// Replace `to` with `from` in one step.
-///
-/// Windows needs `MoveFileExW`: `std::fs::rename` refuses an existing
-/// destination. The same-volume guarantee still holds because callers write
-/// the temp beside the target.
 #[cfg(windows)]
 pub(crate) fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;

@@ -1,8 +1,4 @@
 //! Shared harness for tests that need a real Host behind a real endpoint.
-//!
-//! The Host runs on its own thread with its own multi-thread runtime, exactly as
-//! `bsh host` runs it, so a test connects over the same local IPC path a
-//! terminal or a desktop client uses. Nothing here is reachable outside tests.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -99,9 +95,6 @@ impl ServedHost {
             !self.data_dir.join("runtime.json").exists(),
             "the discovery record outlived the Host"
         );
-        // The endpoint record is written inside the data directory the
-        // temporary directory owns; keeping `dir` until here is what makes the
-        // assertion above meaningful.
         drop(self.dir);
     }
 }

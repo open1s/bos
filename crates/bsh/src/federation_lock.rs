@@ -1,18 +1,4 @@
 //! One writer per federation data directory.
-//!
-//! The peer store is a read-modify-write file: two writers that both load,
-//! change, and save lose one of the changes. The runtime, the CLI, and the
-//! settings pane therefore take an advisory lock on the directory's own lock
-//! file around their mutation. A running federation node holds that lock for
-//! its lifetime, so no other writer can silently diverge from its in-memory
-//! store.
-//!
-//! A node's files are not necessarily in one directory: `identity_path` and
-//! `peers_path` are configured separately, so a reader can keep the key beside
-//! one workspace and the peer grants in another. `NodeLocks` therefore owns the
-//! set of directories a node's files live in and takes all of them, because an
-//! identity in one directory with a shared peer store is exactly the shape that
-//! two nodes would otherwise both own.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -64,12 +50,6 @@ impl Drop for DataDirLock {
 }
 
 /// Every directory one node's files live in, sorted and de-duplicated.
-///
-/// A bare file name has no parent; it lives beside the process's current
-/// directory, which is what `.` names here. Sorting is load-bearing: a node
-/// whose identity and peer store sit in different directories takes both, and
-/// two nodes that share one of them must take their locks in the same order or
-/// they can deadlock instead of one being refused.
 fn lock_dirs(identity_path: &Path, peers_path: &Path) -> Vec<PathBuf> {
     let parent = |path: &Path| {
         path.parent()
@@ -83,10 +63,6 @@ fn lock_dirs(identity_path: &Path, peers_path: &Path) -> Vec<PathBuf> {
 }
 
 /// The locks a process holds while it owns a node's files.
-///
-/// Holds one `DataDirLock` per distinct directory, in sorted order, and
-/// releases all of them together. A partial acquisition releases what it took,
-/// so a refused node leaves nothing behind.
 pub(crate) struct NodeLocks {
     /// Held only for its Drop: every directory is released together.
     #[allow(dead_code)]

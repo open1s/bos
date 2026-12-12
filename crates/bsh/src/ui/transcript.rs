@@ -5,13 +5,6 @@ use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::tooltip::Tooltip;
 
 /// What a click on a link in a message does.
-///
-/// The reference routes this through its `linkOpening` preference: `new-tab`
-/// hands the URL to the system browser and `sidebar` loads it in the in-app
-/// sidebar browser. This shell has no in-app browser host - `gpui-pre` ships no
-/// webview - so both values land on the external channel, which is the one link
-/// seam `App::open_url` actually offers. Before this the text views carried no
-/// handler at all, so a link was inert.
 fn open_link(url: &SharedString, _event: &ClickEvent, _window: &mut Window, cx: &mut App) {
     cx.open_url(url);
 }
@@ -58,10 +51,6 @@ pub(crate) struct CachedTranscriptImage {
 }
 
 /// Decoded images for the ACTIVE transcript, keyed by durable row slot.
-///
-/// A row's global slot is `loaded_from + local index`, which paging never
-/// changes; a session switch clears the map. A failed decode is cached as
-/// `None`, so a malformed legacy row does not retry on every repaint.
 #[derive(Default)]
 pub(crate) struct TranscriptImageCache {
     session: Option<String>,
@@ -108,9 +97,6 @@ impl TranscriptImageCache {
 }
 
 /// Decode one durable data URL into a GPUI image and its natural dimensions.
-///
-/// The base64 payload is the ORIGINAL file, so its MIME/formats are preserved.
-/// This runs once per visible row (the cache owns the result), never per frame.
 fn decode_stored_image(url: &str) -> Option<CachedTranscriptImage> {
     let (mime, payload) = crate::runtime::transcript::parse_data_url(url)?;
     let format = gpui_kit::ImageFormat::from_mime_type(mime)?;
@@ -149,28 +135,9 @@ fn single_fit(width: u32, height: u32) -> (f32, f32) {
 }
 
 /// How much of a STREAMING reasoning body the pane paints.
-///
-/// A reasoning body is one markdown document laid out in a single vertical
-/// flow, so a frame that paints a 200 KB thought re-shapes every one of its
-/// blocks: the frame's cost grows with the thought, and the tail stutters once
-/// the body is long. While a turn still runs only the newest text is on screen
-/// (the transcript follows the tail), so the live body paints its last
-/// [THINK_STREAM_WINDOW] bytes; the moment the turn settles the COMPLETE body is
-/// painted again, exactly as it was before.
-///
-/// The trade, stated: while a turn streams, reasoning older than the window is
-/// not laid out, so a reader who scrolls up mid-thought stops at the window's
-/// start instead of the beginning, and the full body is laid out once when the
-/// turn completes. In exchange a streaming frame costs the same at 2 KB and at
-/// 200 KB, which is what the flicker was about. The window is cut in half-window
-/// steps, so the painted text usually EXTENDS the previous paint (the kit then
-/// parses only the new tail) and slides once per step.
 const THINK_STREAM_WINDOW: usize = 4 * 1024;
 
 /// Steps an open process group draws before its first "show more" page.
-///
-/// A step is a laid-out row even when folded; a group can hold thousands of
-/// them, so the page bounds a frame's work regardless of the run's length.
 const PROCESS_STEP_PAGE: usize = 12;
 
 /// Rows one message timeline draws before its "show more" page. A thinking or
@@ -200,15 +167,6 @@ enum TimelineSlot {
 }
 
 /// The text a live reasoning body paints: the newest window of the thought.
-///
-/// Returns `None` when the body already fits, so a short thought paints its
-/// whole text and nothing is cut. The cut lands on a line boundary, so a list or
-/// a heading does not start in the middle of its own marker; when the cut lands
-/// INSIDE a fenced code block the window begins with a fence opener, because the
-/// tail is code and without the opener the rest of the thought would be parsed
-/// as one unterminated fence. The fence test counts backtick fences in the
-/// elided prefix; it is a byte scan, not a parse, and it cannot know about
-/// indented fences or fences of more than three backticks.
 pub(crate) fn think_stream_tail(text: &str) -> Option<std::borrow::Cow<'_, str>> {
     if text.len() <= THINK_STREAM_WINDOW {
         return None;
@@ -232,12 +190,6 @@ pub(crate) fn think_stream_tail(text: &str) -> Option<std::borrow::Cow<'_, str>>
 }
 
 /// Whether a message's timeline still describes its text.
-///
-/// Redaction can change a body's length after the segments were recorded, and a
-/// hand-edited session file can carry anything. A timeline whose byte lengths do
-/// not add up, or that names a tool call that is gone, is not used: the older
-/// reasoning-then-text-then-steps order is the honest fallback, and it cannot
-/// slice out of bounds.
 fn timeline_is_consistent(message: &ChatMessage) -> bool {
     if message.parts.is_empty() {
         return false;
@@ -258,10 +210,6 @@ fn timeline_is_consistent(message: &ChatMessage) -> bool {
     reasoning == message.reasoning.len() && text == message.text.len()
 }
 /// A debug selector for one Thinking segment.
-///
-/// The first segment keeps the unsuffixed name the disclosure tests already
-/// use; a later segment carries its part index so two rows of the same message
-/// stay distinguishable.
 fn think_selector(prefix: &str, index: usize, part: usize) -> String {
     if part == 0 {
         format!("{prefix}-{index}")
@@ -271,22 +219,12 @@ fn think_selector(prefix: &str, index: usize, part: usize) -> String {
 }
 /// A reasoning block's collapsed summary: the first line, with the emphasis
 /// markers stripped.
-///
-/// `ReasoningRow` uses `firstLine(text).replaceAll("**", "")` for a settled block
-/// and the last completed paragraph's first line while it streams; bsh has no
-/// per-paragraph streaming state, so the settled rule is the drawn one.
 pub(crate) fn think_summary(text: &str) -> String {
     text.lines().next().unwrap_or_default().replace("**", "")
 }
 
 /// The summary a LIVE reasoning row carries: the first line of the paragraph the
 /// thought has reached.
-///
-/// The reference shows the last completed paragraph's first line while a block
-/// streams, so the collapsed row keeps saying where the thought IS rather than
-/// where it started. bsh keeps no per-paragraph streaming state, so the current
-/// paragraph's first line is the closest stable reading: it moves when the
-/// thought opens a new paragraph, not on every token.
 pub(crate) fn think_summary_live(text: &str) -> String {
     let mut current: Option<&str> = None;
     for line in text.lines() {
@@ -306,9 +244,6 @@ pub(crate) fn think_summary_live(text: &str) -> String {
 /// space, collapse every whitespace run, then clip at `limit` with a trailing
 /// ellipsis (`turn-navigation.js::preview`, over `PROMPT_PREVIEW_LIMIT` and
 /// `RESPONSE_PREVIEW_LIMIT`).
-///
-/// The reference counts UTF-16 units; bsh counts characters, which differs only
-/// for astral text.
 pub(crate) fn rail_preview(parts: &[String], limit: usize) -> String {
     let mut text = String::new();
     let mut unread = false;
@@ -359,10 +294,6 @@ fn tool_icon(name: &str) -> IconName {
 }
 
 /// The kind word a tool row shows in place of its raw tool name.
-///
-/// The reference labels a step by what it DID - Code, Think, Bash, Read,
-/// Write, Edit - rather than by the registry name of the tool that did it, so
-/// two providers' differently-named file writers read as one kind.
 pub(crate) fn tool_kind_key(name: &str) -> &'static str {
     match name {
         "bash" | "run_command" | "terminal" => "tool.kind.bash",
@@ -380,12 +311,6 @@ pub(crate) fn tool_kind_key(name: &str) -> &'static str {
 
 /// The turn-level label one step kind contributes to the collapsed process
 /// group.
-///
-/// The reference's own `message.stepProcess.done.*` table names what a group
-/// DID, past tense, and its join grammar builds "Read files and Ran commands"
-/// from the kinds a turn used. These are those measured strings, mapped onto
-/// this crate's tool families; anything the table has no word for falls back to
-/// the tools label, because "called tools" is always true of a step.
 fn process_kind_key(name: &str) -> &'static str {
     match name {
         "bash" | "run_command" | "terminal" => "msg.process.commands",
@@ -401,11 +326,6 @@ fn process_kind_key(name: &str) -> &'static str {
 
 /// The present-progressive label the LIVE group header carries: what the turn
 /// is doing RIGHT NOW.
-///
-/// The first step that has not finished answers the question; its family maps
-/// to the reference's own `message.stepProcess.<activity>` table, measured
-/// beside the done-family one. None when every step has finished, which is
-/// when the done-sentence takes the header back.
 fn process_live_key(tools: &[crate::model::ToolEvent]) -> Option<&'static str> {
     let running = tools.iter().find(|tool| tool.output.is_none())?;
     Some(match running.name.as_str() {
@@ -421,12 +341,6 @@ fn process_live_key(tools: &[crate::model::ToolEvent]) -> Option<&'static str> {
 }
 
 /// The collapsed process group's title: what the turn's steps DID.
-///
-/// The reference's own grammar (`processTitle`): the first three DISTINCT
-/// kinds, two joined by the pair form, three by the comma, and a longer list
-/// ends with "etc.". The zh labels share a leading 已 that only the first
-/// keeps, and the English labels lowercase every continuation, so both
-/// languages read as one sentence rather than a stack of headings.
 pub(crate) fn process_summary(tools: &[crate::model::ToolEvent], lang: Lang) -> String {
     let mut kinds: Vec<&'static str> = Vec::new();
     for tool in tools {
@@ -442,10 +356,6 @@ pub(crate) fn process_summary(tools: &[crate::model::ToolEvent], lang: Lang) -> 
         Some(head) => head.to_lowercase().collect::<String>() + &text[head.len_utf8()..],
         None => text,
     };
-    // The shared-prefix strip is the JOIN-TWO form alone: "已读取文件并搜索代码"
-    // loses the second 已 (both halves carry one), while "执行了命令并已读取文件"
-    // keeps it, because the sentence's first half never carried one. The comma
-    // form keeps every prefix.
     let prefix = label("msg.process.prefix");
     let join = |second: String| {
         let shared = !prefix.is_empty()
@@ -494,15 +404,6 @@ fn meaningful(text: &str) -> bool {
         .any(|ch| ch.is_alphanumeric() || ch == '/' || ch == '_')
 }
 /// The one-line summary a tool row carries beside its kind.
-///
-/// The arguments arrive as the JSON the model sent, so the useful line is the
-/// first well-known field's value (a command, a path, a query) rather than the
-/// whole object; anything else falls back to the first string value, and then
-/// to the raw arguments. Newlines collapse and long values clip, because this
-/// line is a summary and the body holds the whole thing.
-/// Whether one step row starts open: the mode's default, XOR the reader's own
-/// toggle. The folded modes default closed, so only a click opens a step; the
-/// fully-expanded mode defaults open, and a click is its exception.
 fn step_is_open(default_open: bool, toggled: bool) -> bool {
     default_open != toggled
 }
@@ -529,10 +430,6 @@ pub(crate) fn tool_summary(args: &str) -> String {
 }
 
 /// The exact path a file tool was given.
-///
-/// The row's summary is CLIPPED for display (96 chars and a ellipsis), so using
-/// it to open a file breaks on any path longer than that - the panel then
-/// resolves a path that does not exist. This reads the argument itself.
 pub(crate) fn tool_path(args: &str) -> Option<String> {
     for key in ["file_path", "path", "file"] {
         if let Some(value) = json_field(args, key) {
@@ -583,9 +480,6 @@ fn quoted_exact(text: &str) -> Option<String> {
     None
 }
 /// The first quoted VALUE in the arguments, whatever its key.
-///
-/// A key is also a quoted string, so a span followed by `:` is skipped: the
-/// first span whose remainder is not a colon is a value.
 fn first_json_string(args: &str) -> Option<String> {
     let mut rest = args;
     while let Some((open, _)) = rest.char_indices().find(|(_, c)| *c == '"') {
@@ -624,11 +518,6 @@ fn quoted_span(text: &str) -> Option<(String, &str)> {
 }
 /// The language a step's body should be highlighted as, when the step carries
 /// code at all.
-///
-/// A shell step's body IS the command, so it is bash; a file step's body is the
-/// file it wrote or patched, so the language comes from that path's extension.
-/// Nothing else claims a language, and a body with none renders as plain text
-/// rather than pretending.
 pub(crate) fn code_lang(name: &str, args: &str) -> Option<&'static str> {
     match name {
         "bash" | "run_command" | "terminal" => Some("bash"),
@@ -650,12 +539,7 @@ pub(crate) fn code_lang(name: &str, args: &str) -> Option<&'static str> {
                 "css" => "css",
                 "html" => "html",
                 "sh" => "bash",
-                _ => {
-                    // A file step with no language still has a body worth
-                    // showing; markdown is the neutral fence that keeps it
-                    // readable without claiming syntax it does not have.
-                    "markdown"
-                }
+                _ => "markdown",
             })
         }
         _ => None,
@@ -664,11 +548,6 @@ pub(crate) fn code_lang(name: &str, args: &str) -> Option<&'static str> {
 
 /// The input a step's body shows: a command as the command itself, a
 /// run_code step as its Python source, anything else as its raw arguments.
-///
-/// Both surfaces that open a call read it here, so the chat's step body and the
-/// trajectory pane's card show the same input. The command decodes exactly,
-/// keeping the lines a script was written with: this is a body, and flattening
-/// belongs to the one-line summary above it.
 pub(crate) fn tool_input_text(name: &str, args: &str) -> String {
     match name {
         "bash" | "shell" | "exec" | "run" | "run_command" | "terminal" => {
@@ -680,11 +559,6 @@ pub(crate) fn tool_input_text(name: &str, args: &str) -> String {
 }
 
 /// The bytes a step moved, for the size badge the reference puts on its rows.
-///
-/// It is the size of the payload the step carried - its output when it has one,
-/// its arguments while it runs - not a disk size: bsh keeps no file handle, and
-/// a badge that read the disk would be a second source of truth for the same
-/// row.
 pub(crate) fn tool_bytes(tool: &ToolEvent) -> usize {
     tool.output
         .as_deref()
@@ -703,11 +577,6 @@ pub(crate) fn format_bytes(bytes: usize) -> String {
 
 /// A tool's output as the body should read it: the streams a command returned,
 /// not the JSON envelope around them.
-///
-/// The shell tool answers `{stdout, stderr, exit_code, success}`, and showing
-/// that object puts `\n` escapes in front of a reader who wants the text. A
-/// failing command keeps its stderr in the same body - the red tone is the
-/// row's own signal, and the body does not hide why it failed.
 pub(crate) fn output_body(lang: Lang, output: &str) -> String {
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(output) {
         let payload = value
@@ -759,22 +628,12 @@ pub(crate) fn output_body(lang: Lang, output: &str) -> String {
     } else {
         trimmed
     };
-    // The streams above are the command's OWN, byte for byte. The explanation
-    // is a separate paragraph the tool's result asked for (a direct socket or
-    // ICMP the sandbox does not proxy), never a rewrite of stderr and never a
-    // claim that the policy refused a command it allowed.
     if json_field_exact(output, "network_diagnostic").as_deref()
         == Some(agent::tools::bash::UNPROXIED_DIRECT_SOCKET)
     {
         body.push_str("\n\n");
         body.push_str(&tr(lang, "tool.bash.unproxiedNetwork"));
     }
-    // A policy that turned the sandbox off is a cost the result must state, not
-    // a detail a reader has to infer from `sandbox: "none"`. The sentence names
-    // both consequences: no filesystem confinement AND no egress allowlist for
-    // this command, and the tool-boundary policy still applied. WHICH policy did
-    // it is named too, because a preset is revoked by another preset while the
-    // settings switch is revoked in General.
     if json_field_exact(output, "sandbox").as_deref() == Some("none") {
         let note = match json_field_exact(output, "sandbox_reason").as_deref() {
             Some(agent::tools::bash::PRESET_SANDBOX_OFF_REASON) => Some("tool.bash.sandboxOff"),
@@ -792,12 +651,6 @@ pub(crate) fn output_body(lang: Lang, output: &str) -> String {
 }
 impl Shell {
     /// The text a step's path holds on disk now, when it can be read.
-    ///
-    /// A step records the path the model wrote, which may be absolute; the
-    /// workspace loader resolves relative paths only, so an absolute one inside
-    /// the workspace is trimmed to its relative form first. `None` is the honest
-    /// answer for a file that moved, was deleted, or sits outside the workspace -
-    /// the caller then falls back to the synthetic patch header.
     pub(crate) fn current_text_of(&self, path: &str) -> Option<String> {
         let root = self.state.workspace_root()?;
         let candidate = std::path::Path::new(path);
@@ -810,12 +663,6 @@ impl Shell {
     }
 }
 /// The patch a write or an edit asked for, as `-` / `+` lines.
-///
-/// This is the SHAPE of the change the model requested, not a disk diff: bsh
-/// keeps the arguments and no before-image, so a write shows its content as
-/// additions and an edit shows the string it replaced against the one it put
-/// there. It says what the step did; it does not pretend to know what the file
-/// held.
 pub(crate) fn tool_diff(name: &str, args: &str) -> Option<Vec<(char, String)>> {
     match name {
         "write_file" => {
@@ -841,11 +688,6 @@ pub(crate) fn tool_diff(name: &str, args: &str) -> Option<Vec<(char, String)>> {
     }
 }
 /// The change a tool reported in its own result, when its arguments cannot say.
-///
-/// `tool_diff` reads the request; a sed substitution only exists after the
-/// engine ran, so the tool reports a bounded line diff beside `changed`. The
-/// parse is total: a truncated or older result without the fields simply yields
-/// no preview, never an error.
 fn result_change(name: &str, output: Option<&str>) -> Option<StepChange> {
     if name != "sed" {
         return None;
@@ -935,13 +777,6 @@ fn step_change(name: &str, args: &str, output: Option<&str>) -> Option<StepChang
 }
 
 /// The file-writing tools a turn's steps can carry.
-///
-/// The reference does not read this off the tool registry either: it asks the
-/// host for the turn's changed files so a write through any pluggable file tool
-/// or a shell command that touched a file, is the same fact. bsh has no such
-/// host record, so the honest source is the step's own request or the result it
-/// reported, exactly like `step_change`. These are the names this crate's own
-/// tool switch already treats as a write.
 pub(crate) fn is_write_tool(name: &str) -> bool {
     matches!(
         name,
@@ -957,11 +792,6 @@ pub(crate) fn is_write_tool(name: &str) -> bool {
 }
 
 /// One file a turn wrote, as the changed-files card reports it.
-///
-/// `added` and `deleted` count changed lines, and `diff` is the same shape a
-/// step row shows. A request-shaped tool (write, edit, patch) contributes what
-/// it asked for; sed contributes the diff its engine reported, because its
-/// change exists only after the program ran.
 #[derive(Clone)]
 pub(crate) struct ChangedFile {
     /// The path exactly as the step named it.
@@ -978,11 +808,6 @@ pub(crate) struct ChangedFile {
 }
 
 /// The files one message's own steps wrote, in the order they were touched.
-///
-/// Two edits to one file are ONE file, the way the reference's turn summary
-/// groups them: the counts add up and the preview shows both changes in order.
-/// A step with no readable path or no readable change is skipped rather than
-/// shown as a nameless row.
 pub(crate) fn turn_changes(tools: &[ToolEvent]) -> Vec<ChangedFile> {
     let mut files: Vec<ChangedFile> = Vec::new();
     for tool in tools {
@@ -1015,10 +840,6 @@ pub(crate) fn turn_changes(tools: &[ToolEvent]) -> Vec<ChangedFile> {
 }
 
 /// The file name a single-file card titles itself with.
-///
-/// Measured: the reference's `changes.singleTitle` names the BASENAME, because
-/// the header's tile already carries the file's own kind icon and the full path
-/// would ellipsise the one word that identifies it.
 pub(crate) fn base_name(path: &str) -> String {
     path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
 }
@@ -1040,18 +861,9 @@ fn clip_summary(text: &str) -> String {
 }
 
 /// How much further a mouse-wheel notch travels than a trackpad's own delta.
-///
-/// A trackpad sends precise pixels and its hardware already carries momentum, so
-/// those go through 1:1. A mouse wheel sends whole LINES, one coarse step per
-/// detent - at 1:1 a long transcript takes dozens of notches to cross, which is
-/// what "the scroll needs to be fast" was about. Two is the smallest gain that
-/// makes one notch a comfortable step without landing somewhere unrelated.
 const MOUSE_GAIN: f32 = 2.0;
 
 /// One wheel event's vertical delta in pixels.
-///
-/// Both kinds are resolved against the window's line height - the same conversion
-/// the scroller itself would have done - and only the coarse one is gained.
 fn wheel_delta(event: &ScrollEvent, window: &mut Window) -> f32 {
     wheel_pixels(&event.delta, window.line_height())
 }
@@ -1073,10 +885,6 @@ fn chat_wheel(this: &mut Shell, event: &ScrollEvent, window: &mut Window, cx: &m
 }
 
 /// One wheel event over a chat body.
-///
-/// The body takes what fits and the transcript takes the rest in the same event
-/// (see `Shell::scroll_body`), so the wheel never dies at a body's edge and a
-/// body never moves the conversation it cannot.
 fn body_wheel(
     this: &mut Shell,
     slot: BodySlot,
@@ -1102,14 +910,6 @@ pub(crate) fn traj_wheel(
 }
 
 /// One transcript row's measured height, kept between frames.
-///
-/// The transcript is a flex column inside a `ScrollHandle` scroller, and a frame
-/// builds only the rows the viewport needs: every run of culled rows becomes ONE
-/// spacer of their summed height, so the child list costs the viewport plus the
-/// handful of runs around a compaction marker, not one element per message.
-/// Rows are addressed by their index in the layout - a jump computes the row's
-/// content-space top from these heights - because a child index no longer names
-/// a row once runs share a spacer.
 #[derive(Default)]
 pub(crate) struct TranscriptLayout {
     /// The session shape the cached heights belong to.
@@ -1131,11 +931,6 @@ pub(crate) struct TranscriptLayout {
     anchor: Option<Anchor>,
     /// Which scroller children were ROWS in the frame that last painted, as
     /// (row index, child index).
-    ///
-    /// The transcript no longer gives every row a child of its own - culled
-    /// rows share one spacer per run - so a row's painted height can only be
-    /// read back through this map. Only built rows can change height, which is
-    /// exactly what the map names.
     built: Vec<(usize, usize)>,
 }
 
@@ -1150,10 +945,6 @@ struct Anchor {
 
 /// What a cached height is keyed on: the facts that decide whether the cached
 /// row layout is still the one the height was measured for.
-///
-/// The session's `loaded_from` is deliberately NOT part of this: paging shifts
-/// the rows by a known amount, so the measured heights stay valid and only the
-/// prepended rows need measuring.
 #[derive(Clone, PartialEq)]
 struct TranscriptShape {
     session: String,
@@ -1166,11 +957,6 @@ struct TranscriptShape {
     policy: TranscriptPolicy,
     /// Extra children interleaved with the rows: compaction markers, the
     /// `/compact` card and pending steers.
-    ///
-    /// They are not rows of the plan, so adding one shifts the CHILD index of
-    /// every row after it. The built-row map is keyed by child, so a change here
-    /// must retire the cache and re-measure once rather than assign a
-    /// neighbour's height to a row.
     extras: usize,
     compact: bool,
 }
@@ -1215,12 +1001,6 @@ impl TranscriptLayout {
     }
 
     /// Reconcile the cache with the session about to be drawn.
-    ///
-    /// Three transitions are cheap and one is not. A plain append (a new turn)
-    /// extends the table. A paged window prepended at the front SHIFTS the
-    /// measured heights, so only the new page needs building. A session switch
-    /// restores that session's last layout when its geometry still matches.
-    /// Only a genuinely new session or geometry re-measures every row once.
     fn prepare(
         &mut self,
         shape: TranscriptShape,
@@ -1238,10 +1018,6 @@ impl TranscriptLayout {
             return Prepared::MeasureAll;
         }
         let mut stale = false;
-        // A resize drag changes the width every frame; the heights measured at
-        // the PREVIOUS width are kept for the duration, and the rows on screen
-        // re-measure themselves as they rebuild. The commit asks for the exact
-        // pass.
         let frozen = freeze_width
             && self.shape.as_ref().is_some_and(|current| {
                 current.session == shape.session && current.same_geometry_except_width(&shape)
@@ -1319,11 +1095,6 @@ impl TranscriptLayout {
     }
 
     /// Take the heights the last painted frame measured.
-    ///
-    /// Only rows the last frame BUILT can have changed height, and the built
-    /// map names their children; a culled row is inside a run spacer whose
-    /// height is the arithmetic, not a measurement. Reading back every row's
-    /// child - the old shape - walked the whole transcript on every frame.
     pub(crate) fn observe(&mut self, scroll: &ScrollHandle) {
         let built = std::mem::take(&mut self.built);
         for &(row, child) in &built {
@@ -1347,9 +1118,6 @@ impl TranscriptLayout {
     }
 
     /// The content-space top of one row, by the plan's own arithmetic.
-    ///
-    /// A jump asks for this instead of a child index: with culled rows sharing a
-    /// spacer, child indices no longer name rows.
     pub(crate) fn row_top(&self, rows: usize, row: usize) -> f32 {
         let estimate = self.estimate();
         let mut top = TRANSCRIPT_PAD_Y;
@@ -1364,12 +1132,6 @@ impl TranscriptLayout {
     }
 
     /// How far the layout moved the anchored row since the last plan.
-    ///
-    /// Positive means the content above the row grew, so every row below it sits
-    /// that much further down. The caller subtracts this from the scroller's
-    /// offset, which is what holds the reader's row still while a measured height
-    /// above it replaces an estimate. The walk is the plan's own arithmetic, so
-    /// the two agree row for row.
     pub(crate) fn anchor_delta(&mut self) -> Option<f32> {
         let anchor = self.anchor.take()?;
         if anchor.index == 0 || anchor.index > self.heights.len() {
@@ -1392,13 +1154,6 @@ impl TranscriptLayout {
     }
 
     /// Adopt one session's measured rows for another that renders the same.
-    ///
-    /// A branch holds the messages of the conversation it was cut from, at the
-    /// same width, content size and policy, so every height already measured for
-    /// the source is the height the branch's row will take. Without this the
-    /// branch is a genuinely NEW session: the first frame finds no cache, falls
-    /// back to `MeasureAll`, and builds every row of a long chat - the visible
-    /// stall right after the click.
     pub(crate) fn adopt(&mut self, from: &str, to: &str) {
         let source = if self
             .shape
@@ -1434,10 +1189,6 @@ impl TranscriptLayout {
     }
 
     /// A row height to use before a row has ever been painted.
-    ///
-    /// The average of what HAS been measured is a far better placeholder than a
-    /// constant for the scrollbar, and it is only ever used to place rows a
-    /// frame has chosen not to build.
     fn estimate(&self) -> f32 {
         let mut total = 0.0;
         let mut count = 0usize;
@@ -1476,9 +1227,6 @@ impl TranscriptLayout {
 }
 
 /// Whether a message row carries images.
-///
-/// An image gallery can change a row's height AFTER it was measured, when a
-/// data URL finishes decoding, so such a row is never culled.
 fn has_images(session: &Session, index: usize) -> bool {
     index > 0
         && session
@@ -1488,10 +1236,6 @@ fn has_images(session: &Session, index: usize) -> bool {
 }
 
 /// The marks a rail frame builds, as `(first, end)` over the turn ordinals.
-///
-/// The marks sit on a uniform pitch, so the window is arithmetic rather than a
-/// scan: three marks of overdraw on each side keep a small scroll from revealing
-/// a gap, and the two spacers around the band keep the track's full height.
 fn rail_marks_window(count: usize, top: f32, view: f32, overflow: bool) -> (usize, usize) {
     if !overflow || view <= 0.0 {
         return (0, count);
@@ -1506,12 +1250,6 @@ fn rail_marks_window(count: usize, top: f32, view: f32, overflow: bool) -> (usiz
 }
 
 /// Push the run of culled rows accumulated so far as one spacer.
-///
-/// A run always sits between two built rows (the timestamp row and the tail are
-/// always built), so the original layout spent `len + 1` flex gaps around it
-/// while the spacer spends two. The spacer therefore carries the rows' heights
-/// plus `len - 1` gaps; counting one gap per row overcounted the transcript by
-/// one gap per run.
 fn flush_run(children: &mut Vec<AnyElement>, height: &mut f32, rows: &mut usize) {
     if *rows > 0 {
         let run = *height + TRANSCRIPT_GAP * rows.saturating_sub(1) as f32;
@@ -1543,20 +1281,8 @@ const SAVED_LAYOUTS: usize = 8;
 /// fold state changes at the tail.
 const TRANSCRIPT_TAIL_BUILT: usize = 4;
 /// How many rows on each side of the row at the viewport's top edge are built.
-///
-/// A row's first paint is also its first measurement, and the height it lands at
-/// replaces the estimate the rows around it were placed by - which moves every
-/// row below it. Building by DISTANCE IN ROWS, not only by the pixel band, is
-/// what makes that first measurement land while the row is still far off screen:
-/// the band's arithmetic is over estimated heights, and in a stretch that was
-/// never painted the estimate is all there is, so a pixel band alone lets a row
-/// reach the viewport before it has ever been measured.
 const TRANSCRIPT_PREFETCH_ROWS: usize = 10;
 /// How far from the viewport a row the last paint built is kept built.
-///
-/// The painted set is the drift backstop for the estimated band: keeping all of
-/// it rebuilt a band the reader had already scrolled away from, so it is bounded
-/// to a few prefetch widths.
 const TRANSCRIPT_PAINTED_ROWS: usize = 40;
 
 // How many message rows the last frame actually built, for the performance
@@ -1603,11 +1329,6 @@ pub(crate) fn transcript_plan_builds() -> (usize, usize) {
 }
 
 /// The presentation facts every row of one frame shares.
-///
-/// A transcript resolves its settings once per frame: the policy, whether the
-/// usage figure is suppressed, the content font size and the markdown style all
-/// describe the same repaint, and asking per row turned a long conversation into
-/// hundreds of resolutions and style allocations per frame.
 struct RowChrome<'a> {
     /// How much of a completed turn the transcript view shows.
     policy: TranscriptPolicy,
@@ -1620,9 +1341,6 @@ struct RowChrome<'a> {
 }
 
 /// One step body to draw: what it says, and where it sits.
-///
-/// The slot is what keys its parsed markdown, so it has to travel with the text
-/// that fills it (see [super::shell::BodySlot]).
 struct StepBody<'a> {
     /// The message and tool this body belongs to, and whether it is the output.
     slot: BodySlot,
@@ -1635,11 +1353,6 @@ struct StepBody<'a> {
 }
 
 /// The state of the TURN one transcript row belongs to.
-///
-/// A turn can hold two assistant rows when a steer landed mid-turn, so "is this
-/// turn settled?" and "is this the row still being written?" are separate
-/// facts: the settled policy decides how much detail a finished turn keeps, and
-/// only the newest row of the live turn may claim the "Running…" line.
 #[derive(Clone, Copy, Default)]
 struct RowTurn {
     /// The fold policy treats this row's turn as settled.
@@ -1649,10 +1362,6 @@ struct RowTurn {
 }
 
 /// The durable identity of one transcript row.
-///
-/// The session and its loading floor are here beside the local index because
-/// image caching keys on the GLOBAL row slot: paging shifts local indices but
-/// never the global one.
 #[derive(Clone, Copy)]
 struct MessageSlot<'a> {
     session: &'a str,
@@ -1673,13 +1382,6 @@ struct StoredImage<'a> {
 
 impl Shell {
     /// The reference's own markdown scale, measured from its theme tokens.
-    ///
-    /// Headings are additive there - h1 21px, h2 19px, h3 18px and h4 the
-    /// body size, each plus `content - 14` - while table cells sit at the
-    /// secondary size and code blocks keep the fixed 11px/19px the reference
-    /// pins. Every other field keeps its default, which folds the active theme
-    /// in; only the highlight theme and the `is_dark` flag are named here so a
-    /// dark window does not get light code colours.
     pub(crate) fn markdown_style(&self) -> TextViewStyle {
         let content = self.state.draft().global.general.content_font_size;
         let dark = theme::is_dark();
@@ -1700,9 +1402,6 @@ impl Shell {
             table: table(None),
             table_head: table(Some(FontWeight::MEDIUM)),
             table_cell: table(None),
-            // The reference writes a code block in its code face
-            // (`--ds-font-family-code`), so the block asks for the same face the
-            // trajectory's tool rows use instead of inheriting the UI one.
             code_block: StyleRefinement::default()
                 .text_size(px(theme::CODE_BLOCK_SIZE))
                 .line_height(px(theme::CODE_LINE))
@@ -1718,13 +1417,6 @@ impl Shell {
     }
 
     /// Which message rows this frame must build.
-    ///
-    /// `Some(height)` culls the row to a same-sized spacer; `None` builds it.
-    /// Only the rows inside the PREFETCH BAND are built: the visible area plus
-    /// TRANSCRIPT_OVERDRAW above and below, plus row 0 and the newest few. A row
-    /// outside the band is a spacer at its measured height, or at the
-    /// transcript's estimate while it has never been measured - so no frame ever
-    /// has to lay out the whole history.
     fn transcript_plan(
         &self,
         session: &Session,
@@ -1750,32 +1442,17 @@ impl Shell {
             rows,
             self.chat_drag.is_some() || self.sidebar_drag.is_some(),
         );
-        // One prefetch band for every state. A row inside the band is built; a
-        // row outside it is a spacer at its MEASURED height when it has one and
-        // at the transcript's estimate when it does not. Unmeasured rows are no
-        // longer forced to build: doing that made the first frame of a long chat
-        // - and every frame after a paging shift - lay out the whole history.
         layout.observe(&self.transcript_scroll);
         let view = self.transcript_scroll.bounds();
         let view_h = f32::from(view.size.height);
         let view_top = -f32::from(self.transcript_scroll.offset().y);
         let estimate = layout.estimate();
-        // The rows the last paint BUILT are the only ones whose position was
-        // TRUE: `top` below is arithmetic over cached heights, and a row that
-        // was never measured is placed by the average. Those rows are built
-        // again whatever the arithmetic says, which is what stops a visible row
-        // from blinking into a blank spacer while the reader scrolls. A stale
-        // plan's map names rows that moved, so only the exact case uses it.
         let painted = matches!(prepared, Prepared::Exact);
         let painted_before = if painted {
             layout.built_rows()
         } else {
             std::collections::HashSet::new()
         };
-        // The rows the reader is at, and a fixed number of rows on each side of
-        // them, built whatever the estimates say: the first paint of a row is its
-        // first measurement, and measuring it while it is on screen moves every
-        // row below it under the reader's eyes.
         let nearest = layout.row_at(rows, view_top);
         let prefetch = |index: usize| index.abs_diff(nearest) <= TRANSCRIPT_PREFETCH_ROWS;
         let mut plans = Vec::with_capacity(rows);
@@ -1788,25 +1465,15 @@ impl Shell {
             let in_band = view_h > 0.0
                 && top + row_h > view_top - TRANSCRIPT_OVERDRAW
                 && top < view_top + view_h + TRANSCRIPT_OVERDRAW;
-            // A row the last paint BUILT is kept only while it is still near
-            // the viewport in row terms: keeping every previously built row
-            // rebuilt the band the tail jump left behind.
             let painted_near = painted_before.contains(&index)
                 && index.abs_diff(nearest) <= TRANSCRIPT_PAINTED_ROWS;
             // An image row keeps building: its gallery can grow when a data URL
             // finishes decoding, so a spacer would go stale.
             let build =
                 forced || has_images(session, index) || in_band || painted_near || prefetch(index);
-            // The row the reader is reading: the first one whose span reaches the
-            // viewport's top edge. Its painted position is what the next plan
-            // holds still (see `anchor_delta`).
             if anchor.is_none() && view_h > 0.0 && top + row_h > view_top {
                 anchor = Some(Anchor { index, top });
             }
-            // A row outside the band is a spacer at its MEASURED height, or at
-            // the estimate while it has never been measured: pushing `measured`
-            // here would push None, which the consumer reads as "build it", and
-            // the whole history came back.
             plans.push(if build { None } else { Some(row_h) });
             top += row_h + TRANSCRIPT_GAP;
         }
@@ -1844,9 +1511,6 @@ impl Shell {
                 .border_1()
                 .border_color(rgb(theme::border_soft()))
                 .bg(rgb(theme::new_session_fill()))
-                // The session's opening instant, when the record carries one.
-                // `stamp(0)` is an absent instant and reads as empty, so the
-                // chip draws the copy control alone rather than 1970.
                 .when(!opened_at.is_empty(), |chip| {
                     chip.child(icon(IconName::Clock, 11.0, theme::faint()))
                         .child(txt(opened_at, theme::CHIP_SIZE, theme::faint()))
@@ -1882,13 +1546,6 @@ impl Shell {
                 )
                 .into_any_element(),
         );
-        // `foldCompletedTurns` folds every closed turn but never the one still
-        // streaming, so the last turn stays open while it runs.
-        //
-        // One settings resolution and one markdown style serve the whole frame:
-        // `effective()` clones a resolved workspace, and the style allocates its
-        // heading closure, so asking once per row made a long conversation pay
-        // hundreds of clones on every repaint.
         let effective = self.state.settings.effective();
         let style = self.markdown_style();
         let chrome = RowChrome {
@@ -1903,9 +1560,6 @@ impl Shell {
             .active_id
             .as_deref()
             .is_some_and(|id| self.state.is_streaming(id));
-        // The frame's window: rows near the viewport and the newest ones are
-        // built; every other row paints as a spacer of its measured height, so
-        // the cost of a repaint follows the viewport, not the transcript.
         let rows_len = 1 + session.messages.len();
         let plans = self.transcript_plan(
             session,
@@ -1914,10 +1568,6 @@ impl Shell {
             chrome.compact_usage,
             chrome.policy,
         );
-        // The scroller's children are now the BUILT rows plus one spacer per
-        // run of culled rows, so a frame costs the viewport rather than the
-        // history. The timestamp row (child 0) is always painted; its row is
-        // recorded so its height is still measured.
         let mut children = rows;
         let mut built: Vec<(usize, usize)> = vec![(0, 0)];
         // A run's heights and row count are accumulated here; flush_run turns
@@ -1925,14 +1575,6 @@ impl Shell {
         let mut spacer = 0.0f32;
         let mut spacer_rows = 0usize;
         let last = session.messages.len().saturating_sub(1);
-        // Where the reference anchors a compaction marker: at the checkpoint
-        // EVENT's sequence, which is appended after the shadowed span and the
-        // retained tail, and BEFORE anything the reader adds later. bsh records
-        // the transcript length at commit (`record.after`), so the marker is
-        // drawn after that many messages. A legacy record (`after == 0`) draws
-        // at the end, which is still the slot the reader looks at right after
-        // the command; a boundary-based placement would hide it above a tail
-        // they are not looking at.
         let mut markers: Vec<(usize, usize, &crate::model::CompactionRecord)> = session
             .compactions
             .iter()
@@ -1951,10 +1593,6 @@ impl Shell {
             .collect();
         markers.sort_by_key(|(position, _, _)| *position);
         let mut pending = markers.into_iter().peekable();
-        // One scan for the newest PROMPT, so no row has to look ahead over the
-        // messages below it to decide whether its action row is revealed. A
-        // steering row is not a prompt: it does not push the prompt above it
-        // out of the newest slot.
         let last_user = session
             .messages
             .iter()
@@ -1980,9 +1618,6 @@ impl Shell {
             }
             flush_run(&mut children, &mut spacer, &mut spacer_rows);
             let settled = folded && !(live && index == last);
-            // ONE running indicator per turn: after a steer the turn holds two
-            // assistant rows, and both would otherwise report "Running…" while
-            // only the newest is still writing.
             let row = RowTurn {
                 settled,
                 writing: live && index == last,
@@ -2013,10 +1648,6 @@ impl Shell {
                     .into_any_element(),
             );
         }
-        // The `/compact` command card is the reference's own row while it runs
-        // and after any outcome that produced no checkpoint: title "compact",
-        // the running label, or the outcome text. A landed checkpoint clears
-        // it and the marker above takes its place.
         if let Some(command) = &session.compact_command {
             flush_run(&mut children, &mut spacer, &mut spacer_rows);
             children.push(
@@ -2024,11 +1655,6 @@ impl Shell {
                     .into_any_element(),
             );
         }
-        // A steered message shows in the conversation IMMEDIATELY, before the
-        // running step takes it: the reference keeps it in the next-step inbox
-        // and renders it as a pending steering bubble, which is how the reader
-        // sees their interjection land. The durable row replaces it when the
-        // `Steered` delivery arrives.
         for queued in self.state.pending_steers(&session.id) {
             flush_run(&mut children, &mut spacer, &mut spacer_rows);
             children.push(
@@ -2042,43 +1668,17 @@ impl Shell {
         // The next frame's measurements read back through this map: only built
         // rows have a child, and only built rows can change height.
         self.transcript_layout.borrow_mut().record_built(built);
-        // The reference puts a turn-jump rail down the transcript's right edge.
-        // The scroll handle records each child's painted bounds, so a tick can jump
-        // to a measured row without knowing any row's height up front.
         let turns = self.turn_indices();
-        // `if (items.length < 2) return null`, and `@container (width <= 900px)`
-        // hides the frame. The container is the conversation column, measured
-        // from the window; before the first frame it is not narrow.
         let narrow = self.conversation_w > px(0.0)
             && self.conversation_w <= px(theme::TURN_RAIL_MIN_CONTAINER);
 
-        // A clicked mark stays the long one until the reader takes the wheel:
-        // near the end the jump clamps, and the turn-at-top rule would light
-        // the last mark instead of the one the reader chose.
         let active = self.rail_pinned.or_else(|| self.visible_turn(&turns));
         let last_ordinal = turns.len().saturating_sub(1);
-        // Measured (TurnNavigator): a 28px frame parked 12px off the transcript's
-        // right edge, capped at `min(band - 64, 420)` and scrolled when the marks
-        // overflow. A mark is a 10px slot holding a 2px x 20px bar, right-aligned,
-        // drawn at 60% while idle (border-l4), 90% on hover (label-tertiary) and
-        // 100% in label-primary for the turn at the top.
-        // The frame is exactly this tall, and the track with it: a max_h did not
-        // cap the column (a flex child grew past it), so the marks were painted
-        // below the frame's own box - and a mark outside its box cannot be
-        // clicked. The height is computed here because the scroller needs it now.
         let marks_h = theme::TURN_RAIL_INSET * 2.0 + theme::TURN_PITCH * turns.len() as f32;
         let frame_h = marks_h.min(theme::TURN_RAIL_MAX_H);
-        // The marks are a uniform 10px pitch, so the visible band is arithmetic
-        // rather than a measurement. A mark outside it paints as a same-sized
-        // blank: a hundred-turn conversation used to build a hundred tick
-        // elements (hover groups, ids, click handlers) on every frame although
-        // the 420px frame could only ever show forty-two of them.
         let rail_overflow = marks_h > theme::TURN_RAIL_MAX_H;
         let rail_view_h = f32::from(self.rail_scroll.bounds().size.height);
         let rail_top = -f32::from(self.rail_scroll.offset().y);
-        // The marks are a uniform pitch, so the visible window is arithmetic:
-        // the frame used to build a same-sized blank for every mark outside it,
-        // which still cost one element per turn.
         let (rail_first, rail_end) =
             rail_marks_window(turns.len(), rail_top, rail_view_h, rail_overflow);
         let track = div()
@@ -2095,9 +1695,6 @@ impl Shell {
             .items_end()
             .children({
                 let mut marks: Vec<AnyElement> = Vec::new();
-                // A run of marks outside the window shares one spacer, which
-                // keeps the track's scroll height: the pitch is uniform, so the
-                // jump below addresses a mark by arithmetic, not by child index.
                 if rail_first > 0 {
                     marks.push(
                         div()
@@ -2109,9 +1706,6 @@ impl Shell {
                 }
                 for (turn, index) in turns.iter().enumerate().take(rail_end).skip(rail_first) {
                     let on = active == Some(turn);
-                    // The mark's ordinal is not a row: a turn's row is 1 + its
-                    // message index (row 0 is the timestamp). Passing the
-                    // ordinal landed every jump short by the rows above it.
                     let row = *index + 1;
                     let group = SharedString::from(format!("turn-{turn}"));
                     let bar_group = group.clone();
@@ -2121,9 +1715,6 @@ impl Shell {
                             .debug_selector(|| format!("turn-tick-{turn}"))
                             .id(SharedString::from(format!("turn-tick-{turn}")))
                             .group(group)
-                            // The reference positions its marks absolutely; in a flex
-                            // column with 1 as the default shrink they would squeeze to
-                            // fit the 420 cap instead of overflowing into the scroller.
                             .flex_shrink_0()
                             .w(px(theme::TURN_RAIL_W))
                             .h(px(theme::TURN_PITCH))
@@ -2132,9 +1723,6 @@ impl Shell {
                             .justify_end()
                             .cursor_pointer()
                             .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-                                // `TurnMark` previews on pointer move and the frame
-                                // clears it on leave; a mark's own leave is the same
-                                // observable here.
                                 if *hovered {
                                     this.rail_hover = Some(turn);
                                 } else if this.rail_hover == Some(turn) {
@@ -2174,16 +1762,7 @@ impl Shell {
                 }
                 marks
             });
-        // Measured: the navigator overlays the column at `right: 12px`, so the
-        // transcript keeps its full width underneath it. The frame is the
-        // positioned box the marks scroll in and the preview card hangs off;
-        // `TurnNavigator` renders both from the frame, so the card is never
-        // clipped by the scroller.
         let offset = f32::from(self.rail_scroll.offset().y);
-        // `rail_hover` holds the mark's ORDINAL in the rail (that is what the
-        // hook stores), while `turns` holds MESSAGE indices. Searching `turns`
-        // for an ordinal only ever matched even marks, so every odd mark - the
-        // newest one always among them - drew no card at all.
         let preview = self.rail_hover.and_then(|ordinal| {
             let turn = *turns.get(ordinal)?;
             // The card tracks the hovered mark's centre within the frame
@@ -2236,16 +1815,8 @@ impl Shell {
                     .min_w_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.transcript_scroll)
-                    // The wheel is taken here rather than by the scroller: the
-                    // delta becomes a target the frame loop eases towards, and
-                    // taking it also stops the tail-follow from pinning the
-                    // transcript back to the newest message.
                     .on_scroll(cx.listener(chat_wheel))
                     .on_scroll(cx.listener(|_this, _event, _window, cx| cx.notify()))
-                    // Copy on selection: the press records where it started, and
-                    // a release that travelled far enough takes the window's
-                    // selection to the clipboard. A click is not a selection, so
-                    // it writes nothing even when an older selection is on screen.
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, _window, _cx| {
@@ -2276,14 +1847,7 @@ impl Shell {
                     .children(children),
             )
             .children(rail)
-            // The hover preview lives in this relative frame, not inside the
-            // scroller: a scroller clips absolute children, so a card hanging off
-            // a row would be cut at the viewport edge.
             .children(self.changes_preview_overlay(cx))
-            // While a window of older rows is loading, the pane shows the
-            // shared busy mark rather than a frame that looks idle. It is an
-            // overlay, so it adds no child and the transcript's row arithmetic
-            // is unchanged while it shows.
             .when(self.older.is_busy(), |frame| {
                 frame.child(
                     div()
@@ -2324,9 +1888,6 @@ impl Shell {
         // `top: clamp(0px, calc(var(--turn-preview-center) - 50px), calc(100% - 100px))`
         let top = (centre - theme::TURN_PREVIEW_H / 2.0)
             .clamp(0.0, (frame_h - theme::TURN_PREVIEW_H).max(0.0));
-        // `width: min(300px, 100cqw - 120px)`. The frame only exists above a
-        // 900px container, where `100cqw - 120px` already exceeds 300, so the
-        // measured width is the 300px cap.
         let width = theme::TURN_PREVIEW_W;
         div()
             .debug_selector(|| "turn-preview".to_string())
@@ -2405,10 +1966,6 @@ impl Shell {
 
     /// The turn whose top is the last one at or above the transcript's top edge.
     pub(crate) fn visible_turn(&self, turns: &[usize]) -> Option<usize> {
-        // At the tail the turn in front of the reader is the NEWEST one, even
-        // though its top sits below the viewport's: the newest turn is the one
-        // the last mark names, and highlighting the turn above it left the last
-        // mark permanently dim beside a chat that had already ended.
         if !turns.is_empty() {
             let max = self.transcript_scroll.max_offset().y;
             let at_bottom = max > px(0.0) && self.transcript_scroll.offset().y <= -max + px(1.0);
@@ -2416,10 +1973,6 @@ impl Shell {
                 return Some(turns.len() - 1);
             }
         }
-        // The row at the viewport's top comes from the SAME cached heights the
-        // plan placed the rows with; a child lookup cannot answer it any more,
-        // because culled rows share a spacer. A turn's row is 1 + its message
-        // index, and the turns ascend, so the answer is a partition point.
         let Some(session) = self.state.active_session() else {
             return turns.first().map(|_| 0);
         };
@@ -2435,10 +1988,6 @@ impl Shell {
     }
 
     /// One transcript row's laid-out top and height, by the plan's arithmetic.
-    ///
-    /// The window builds only the rows the viewport shows, so a test (or a jump)
-    /// asks the layout where a row IS rather than looking for a child index that
-    /// no longer names it.
     #[cfg(test)]
     pub(crate) fn transcript_row_span(&self, row: usize) -> Option<(f32, f32)> {
         let session = self.state.active_session()?;
@@ -2504,9 +2053,6 @@ impl Shell {
                     .into_any_element(),
             );
         }
-        // Tool rows come from the Parquet trajectory log, paged: the trace of a
-        // long run is scrollable without being resident. The in-memory rows are
-        // only drawn while nothing is paged yet (a session older than the log).
         let style = self.markdown_style();
         let chrome = RowChrome {
             policy: self.state.settings.effective().transcript_view,
@@ -2573,9 +2119,6 @@ impl Shell {
     }
 
     /// The stored pictures of one user row, above its optional text bubble.
-    ///
-    /// The image value is the durable data URL, not a file name. A lone image
-    /// gets the reference `singleFit` box; two or more become 64px cover tiles.
     fn image_gallery(
         &self,
         session: &str,
@@ -2690,12 +2233,6 @@ impl Shell {
     }
 
     /// One steered message the running turn has not taken yet.
-    ///
-    /// The reference renders an inbox steering item with the same bubble it
-    /// uses for an admitted user row (its `data-pending-steering` bubble), so
-    /// the reader sees the interjection immediately; the bubble becomes the
-    /// durable row when the step claims it. No action row: there is nothing to
-    /// copy or retry until it is part of the conversation.
     fn pending_steer_row(
         &self,
         session: &str,
@@ -2770,9 +2307,6 @@ impl Shell {
         slot: MessageSlot<'_>,
         message: &ChatMessage,
         turn: RowTurn,
-        // The newest prompt in the transcript. A prompt that has a later one
-        // below it hides its action row until the pointer is on the turn, which
-        // is the reference's own reveal rule for user rows.
         last_user: Option<usize>,
         chrome: &RowChrome<'_>,
         cx: &mut Context<Self>,
@@ -2785,11 +2319,6 @@ impl Shell {
         if message.role == Role::User {
             let size = theme::body_size_at(chrome.content_size);
             let line = theme::bubble_line_at(chrome.content_size);
-            // Measured (MessageItem .userRow): a column aligned to the end, 6px
-            // between the bubble and its action row. The action row is the
-            // reference's clock="start" form - the time FIRST, then copy - and
-            // only its owner keeps it in view: a prompt with a later prompt
-            // below it hides the row until the pointer is on the turn.
             let group = SharedString::from(format!("user-turn-{index}"));
             let mut actions = self.user_actions(index, message, chrome, cx);
             if last_user != Some(index) {
@@ -2797,10 +2326,6 @@ impl Shell {
                     .opacity(0.0)
                     .group_hover(group.clone(), |style| style.opacity(1.0));
             }
-            // Measured (MessageItem): the user stack is capped at 82% of the
-            // row, its images sit ABOVE the optional bubble with 8px between
-            // them, and the action row follows the stack after 6px. An
-            // image-only message has no bubble at all.
             let steering = message.steering;
             let mut stack = div()
                 .max_w(px((self.chat_w() - 2.0 * theme::INSET) * 0.82))
@@ -2819,16 +2344,7 @@ impl Shell {
             }
             if !message.text.is_empty() {
                 stack = stack.child(
-                    // Measured (MessageItem): radius-xl 20 over `10px 16px`,
-                    // the bubble fill, `line-height: 22px + delta`, capped at
-                    // 100% of the user stack above.
                     div()
-                        // The reference draws an admitted steer with the SAME
-                        // user bubble it draws a prompt with (its
-                        // `data-chat-flow-kind=steering` shares the user
-                        // styles), so the only difference is the identity a
-                        // test can look up and the turn grouping the flag
-                        // drives.
                         .debug_selector(move || {
                             if steering {
                                 format!("steer-bubble-{index}")
@@ -2842,10 +2358,6 @@ impl Shell {
                         .rounded(px(20.0))
                         .bg(rgb(theme::user_bubble()))
                         .child(
-                            // The prompt is the reader's own words: in the
-                            // reference every glyph of it is selectable, so the
-                            // bubble's text is a registered run rather than a
-                            // painted leaf.
                             selectable_txt(
                                 ("user-bubble-text", index),
                                 message.text.clone(),
@@ -2857,23 +2369,12 @@ impl Shell {
                         ),
                 );
             }
-            // A skill the prompt invoked shows the block the request carried,
-            // not only the invocation's name: the reader asked for the skill,
-            // and this is the text the model was given.
             for (slot, skill) in message.skills.iter().enumerate() {
                 stack = stack.child(self.skill_block(index, slot, skill, chrome));
             }
-            // The context/persona the harness auto-injected shows as an inject
-            // event the reader can open: what the model was given this turn. The
-            // reference draws a full-width disclosure, so it sits above the
-            // right-aligned prompt rather than inside the bubble's shrink-to-fit
-            // stack (which would collapse its width).
             let mut injects = div().w_full().flex().flex_col().gap(px(6.0));
             let mut has_injects = false;
             for (slot, injection) in message.injections.iter().enumerate() {
-                // A persona block stored empty is a dedup reference: resolve it
-                // back to the last stored persona so the event still shows the
-                // full text the model received.
                 let resolved;
                 let injection = if injection.kind == "persona"
                     && injection.content.is_empty()
@@ -2922,18 +2423,12 @@ impl Shell {
 
         let mut column = div().w_full().flex().flex_col().gap(px(8.0));
 
-        // A turn whose timeline still adds up draws its parts in the order they
-        // arrived; a session from before the timeline, or one redaction
-        // re-lengthned, draws the older shape.
         if timeline_is_consistent(message) {
             column = self.timeline_column(column, index, message, turn, chrome, cx);
         } else {
             column = self.legacy_column(column, index, message, turn, chrome, cx);
         }
 
-        // The turn's changed files, as the reference's closing card. It sits after
-        // the steps because it SUMMARISES them, and it is the only place a reader
-        // can hover a file and see what changed in it.
         if let Some(files) = self.changed_files(index)
             && let Some(card) = self.changes_card(index, &files, cx)
         {
@@ -2958,9 +2453,6 @@ impl Shell {
             );
         }
 
-        // A stopped turn has no assistant text and no error; without this row
-        // it reads as an empty reply. The marker is also what keeps the row out
-        // of the next request (see Runner::seed_session).
         if message.meta.as_ref().is_some_and(|meta| meta.cancelled) {
             column = column.child(div().rounded(px(8.0)).px(px(10.0)).py(px(8.0)).child(
                 selectable_txt(
@@ -3383,13 +2875,6 @@ impl Shell {
     }
 
     /// The settled turn's process group: one disclosure over every step.
-    ///
-    /// Collapsed it is the shared `DisclosureRow` chrome - a 24px row whose
-    /// leading box carries the wrench and swaps it for a chevron on hover -
-    /// titled by [`process_summary`], the measured sentence of what the steps
-    /// did ("已读取文件并执行了命令"). Open, the step rows render exactly as
-    /// they did before the group existed, each keeping its own fold, so the
-    /// reader who wants one step's arguments still gets one step.
     fn process_group(
         &self,
         index: usize,
@@ -3404,10 +2889,6 @@ impl Shell {
         let quiet = theme::faint();
         let hover = theme::muted();
         let open = self.process_open.contains(&index);
-        // The live turn's header is the reference's present-progressive label
-        // for the step still running ("正在搜索网页"), with the turn's own
-        // elapsed time trailing it; once every step has finished the header is
-        // the sentence of what the steps DID.
         let running = process_live_key(&message.tools);
         let (title, live) = match (&running, self.state.turn_elapsed()) {
             (Some(key), Some(elapsed)) => {
@@ -3498,10 +2979,6 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(6.0));
-        // A process group can hold thousands of calls. Every step is a laid-out
-        // row even while folded, so an open group drew the whole run in one
-        // frame (measured: 280 ms for 3,715 steps). One page is drawn, and the
-        // bar jumps to the first or the last page in one click.
         let total = message.tools.len();
         let pages = total.div_ceil(PROCESS_STEP_PAGE).max(1);
         let stored = self.process_page.borrow().get(&index).copied();
@@ -3517,9 +2994,6 @@ impl Shell {
         let start = page * PROCESS_STEP_PAGE;
         let end = (start + PROCESS_STEP_PAGE).min(total);
         for (tool_index, tool) in message.tools.iter().enumerate().take(end).skip(start) {
-            // Every step starts folded: the group is the reader's first door,
-            // the step's own chevron the second. Nothing opens on the model's
-            // behalf, live or settled.
             body = body.child(self.tool_row(index, tool_index, tool, chrome, cx));
         }
         if pages > 1 {
@@ -3538,19 +3012,6 @@ impl Shell {
 
     /// The reasoning disclosure, measured from the shared `DisclosureRow` over
     /// `ReasoningRow`.
-    ///
-    /// Collapsed it is a `24px + delta` row: a `16px + delta` leading box holding a
-    /// `14px + delta` glyph with a 6px right margin (swapped for a chevron while the
-    /// row is hovered), the secondary-size title on the same 24px line, then a 2px
-    /// dot with 8px margins and a nowrap, ellipsised summary whose line is
-    /// `20px + secondary delta`. Open, the complete reasoning renders in a body
-    /// indented `22px + delta`. The row colour is label-tertiary, label-secondary
-    /// under the pointer.
-    /// The changed files of one message, from the per-frame cache.
-    ///
-    /// Parsing every write's arguments on every frame is the per-frame work the
-    /// crate's own rule forbids, so the summary is cached on the steps it was
-    /// built from.
     fn changed_files(&self, message: usize) -> Option<std::rc::Rc<Vec<ChangedFile>>> {
         let session = self.state.active_session()?;
         let tools = &session.messages.get(message)?.tools;
@@ -3562,9 +3023,6 @@ impl Shell {
     }
 
     /// Record the row the pointer is over and arm the 500ms preview clock.
-    ///
-    /// Moving WITHIN one row must not restart the clock on every pixel, so only a
-    /// different row arms a new timer; the same row just follows the pointer.
     fn arm_changes_hover(
         &mut self,
         message: usize,
@@ -3598,9 +3056,6 @@ impl Shell {
                 let files = this.changed_files(message)?;
                 let changed = files.get(file)?;
                 let root = this.state.workspace_root()?;
-                // The reference titles the preview with the file's resolved path;
-                // a step often records a short one ("x.md"), which names nothing
-                // outside the directory the reader has in mind.
                 let rel = crate::ui::diff_pane::workspace_relative(&root, &changed.path);
                 let absolute = root.join(&rel);
                 let display = if absolute.is_file() {
@@ -3621,9 +3076,6 @@ impl Shell {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                // Still the same row? The pointer may have moved while the
-                // subprocess ran, which is exactly what the delay exists to
-                // avoid showing.
                 let Some(hover) = this.changes_hover else {
                     return;
                 };
@@ -3650,12 +3102,6 @@ impl Shell {
     }
 
     /// The hover preview, positioned at the pointer.
-    ///
-    /// It is drawn in the transcript's own relative frame rather than inside the
-    /// scroller: a GPUI scroller clips absolute children, so a card hanging off a
-    /// row would be cut at the viewport edge. The pointer's window position is
-    /// therefore taken back to that frame through the scroller's bounds, which is
-    /// the box the frame wraps.
     fn changes_preview_overlay(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
         let (message, index, path, rows) = self.changes_preview.clone()?;
         let hover = self.changes_hover?;
@@ -3671,13 +3117,7 @@ impl Shell {
         let origin_y = f32::from(bounds.origin.y);
         let view_w = f32::from(bounds.size.width);
         let view_h = f32::from(bounds.size.height);
-        // The LEFT edge is the content's own edge, so the card lines up with the
-        // row it explains rather than floating wherever the pointer happened to
-        // sit.
         let x = theme::INSET.min((view_w - W - 8.0).max(8.0));
-        // The panel's height is not measured before it is placed, so it is
-        // estimated from the rows it will draw - enough to decide which side of
-        // the pointer has room for it.
         const HEAD_H: f32 = 28.0;
         const ROW_H: f32 = 18.0;
         let panel_h = (HEAD_H + rows.len() as f32 * ROW_H).min(MAX_H);
@@ -3685,9 +3125,6 @@ impl Shell {
         let lines: Vec<AnyElement> = rows
             .iter()
             .map(|row| {
-                // The wash carries the row, but the MARKER states it: a reader
-                // scanning a diff looks for the glyph, and a tint alone leaves
-                // them hunting for whether a line was added or removed.
                 let ink = match row.mark {
                     '-' | '+' => theme::text(),
                     _ => theme::muted(),
@@ -3798,9 +3235,6 @@ impl Shell {
                         .min_h_0()
                         .overflow_y_scroll()
                         .track_scroll(&self.changes_preview_scroll)
-                        // Full-bleed rows, the way the reference draws a patch: a
-                        // wash inset from the card edge reads as a highlighted
-                        // block rather than as the line itself.
                         .py(px(4.0))
                         .children(lines),
                 )
@@ -3809,15 +3243,6 @@ impl Shell {
     }
 
     /// The turn's changed files, as the reference's closing card.
-    ///
-    /// Measured (ChangedFiles.module.css): the card is a `.5px` border-l2 at
-    /// radius-lg over the page fill; the header is a fixed 60 over `8px 10px` at
-    /// gap 10 holding a 40x40 tile; the title is 13/20 at weight 500 and the stat
-    /// line 10/16; a row is `min-height:24px` over `7px 18px 7px 14px` at a
-    /// code-face 11/18; and the fold control is `10px 18px 10px 14px` at 12/18.
-    ///
-    /// A single changed file is only a header - the reference calls it a
-    /// single-file card - and a list appears once a turn touched more than one.
     fn changes_card(
         &self,
         message: usize,
@@ -3898,9 +3323,6 @@ impl Shell {
                     }
                 }))
                 .on_click(cx.listener(move |this, _event, _window, cx| {
-                    // The card summarises the WHOLE turn, so pressing it opens
-                    // the turn's file list in the Diff pane rather than one
-                    // file's comparison - the list is what the card is.
                     this.open_diff_turn(message, cx);
                 }))
                 .child(
@@ -3940,9 +3362,6 @@ impl Shell {
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                // The counts swap for the preview hint under the
-                                // pointer, which is the reference's own rule for
-                                // telling the reader the row does something.
                                 .child(if hovered {
                                     hint.into_any_element()
                                 } else {
@@ -4095,9 +3514,6 @@ impl Shell {
                     ),
             )
             .on_click(cx.listener(move |this, _event, _window, cx| {
-                // The row names ONE file, so the turn list opens with that
-                // file already expanded - the comparison the reader asked for,
-                // in the context of everything else the turn changed.
                 this.open_diff_turn_at(message, &path, cx);
             }))
             .into_any_element()
@@ -4105,14 +3521,6 @@ impl Shell {
 
     /// The compaction marker: one line that says a span was condensed, and the
     /// summary the model was given in its place when expanded.
-    ///
-    /// Measured (MessageItem.module.css): the row is `2px 0` around a
-    /// `24px + delta` button at radius-sm in label-tertiary, holding a
-    /// `16px + delta` leading box with a 14px glyph, the title at the secondary
-    /// size, a 2x2 caption-grey separator with 8px margins, and an ellipsised
-    /// summary that takes the rest. The leading box swaps the context glyph for
-    /// a chevron on hover, so the row reads as a control only when the pointer
-    /// is on it.
     fn compaction_row(
         &self,
         record: &crate::model::CompactionRecord,
@@ -4256,10 +3664,6 @@ impl Shell {
     }
 
     /// What the command card currently says, and whether it is an error.
-    ///
-    /// The row and this accessor share one source, so a test that asserts the
-    /// wording reads the same string the frame paints - and a provider error,
-    /// an empty summary and a shrink-gate refusal each keep their own line.
     #[cfg(test)]
     pub(crate) fn compact_command_summary(&self) -> Option<(String, bool)> {
         let command = self.state.active_session()?.compact_command.as_ref()?;
@@ -4275,15 +3679,6 @@ impl Shell {
     }
 
     /// The `/compact` command card: the reference's `GenericCommandCard`.
-    ///
-    /// Measured from `GenericCommandCard.module.css` over the shared
-    /// `DisclosureRow`: the same `24px + delta` row the checkpoint marker
-    /// draws, the command name in the secondary size, the 2x2 caption separator
-    /// with 8px margins, and a nowrap ellipsised summary. `data-error` paints
-    /// that summary in the failure colour, which is exactly what the reference
-    /// does for a `kind: "error"` result. The one difference the row carries is
-    /// its glyph: the reference's `IconApiOutlineRegular` has no bsh equivalent,
-    /// so the context mark the checkpoint row uses stands in.
     fn compact_command_row(
         &self,
         command: &crate::model::CompactCommand,
@@ -4355,11 +3750,6 @@ impl Shell {
     }
 
     /// The markdown body of one content segment.
-    ///
-    /// Selectable, so the reader can quote a reply and so the shell's
-    /// copy-on-selection can take it from the clipboard seam. The reference is a
-    /// web page where every glyph is selectable; a native text view has to say
-    /// so.
     fn body_view(
         &self,
         slot: BodySlot,
@@ -4378,10 +3768,6 @@ impl Shell {
     }
 
     /// The pre-timeline order: reasoning, then text, then the steps.
-    ///
-    /// A session written before turn segments existed has no order to replay, so
-    /// it keeps the shape every earlier round drew and every existing test pins:
-    /// one reasoning block above the reply, then the reply, then the process.
     fn legacy_column(
         &self,
         mut column: Div,
@@ -4403,9 +3789,6 @@ impl Shell {
         }
 
         if message.text.is_empty() && message.error.is_none() {
-            // An empty segment of a steered turn contributes no body: the turn
-            // holds one row before the steer and one after it, and only the
-            // newest is writing.
             if !turn.settled && turn.writing {
                 column = column.child(self.running_line());
             }
@@ -4414,14 +3797,6 @@ impl Shell {
                 column.child(self.body_view(BodySlot::Row(BODY, index), &message.text, chrome, cx));
         }
 
-        // The turn's process, at the granularity the General pane's 工作步骤展示
-        // names. The four modes are the reference's own table: the two
-        // collapsed groupings fold the steps under ONE disclosure while the
-        // turn works AND after it settles - a streaming turn is exactly where
-        // eight open step rows are the wall the folding exists to prevent -
-        // while `detailed` lays them out flat so every summary line is
-        // readable without a click, and `verbose` (完全展开) opens every step's
-        // body on top of that.
         if !message.tools.is_empty() {
             let grouped = chrome.policy.step_grouping == StepGrouping::Collapsed;
             if grouped {
@@ -4442,12 +3817,6 @@ impl Shell {
     }
 
     /// The turn's parts, in the order the stream produced them.
-    ///
-    /// DSH draws a running turn as a chronological list - a Think row, the text
-    /// it wrote, a Code row, the next Think row - so the transcript follows the
-    /// same order instead of hoisting all reasoning above all text and all
-    /// steps. A folded process policy still groups the step rows, but the group
-    /// takes the position of the FIRST step instead of the end of the turn.
     fn timeline_column(
         &self,
         mut column: Div,
@@ -4457,10 +3826,6 @@ impl Shell {
         chrome: &RowChrome<'_>,
         cx: &mut Context<Self>,
     ) -> Div {
-        // A running turn keeps its steps ungrouped while the live-process
-        // setting asks for that (the reference's own liveProcessDetail); a
-        // compact mode folds them even while it runs, and a settled turn always
-        // follows the step-grouping policy.
         let grouped = chrome.policy.step_grouping == StepGrouping::Collapsed
             && (!turn.writing || !chrome.policy.live_process_detail);
         let mut reasoning_at = 0usize;
@@ -4507,9 +3872,6 @@ impl Shell {
                 }
             }
         }
-        // A turn's timeline can hold one part per step. One page is drawn, and
-        // the bar reaches the first or the last page in one click: the frame's
-        // work follows the page, never the run.
         let total = slots.len();
         let pages = total.div_ceil(TIMELINE_ROW_PAGE).max(1);
         let stored = self.timeline_page.borrow().get(&index).copied();
@@ -4699,10 +4061,6 @@ impl Shell {
 
     /// The instructions one skill invocation carried, as the model received
     /// them.
-    ///
-    /// A prompt that invokes a skill shows the rendered block here, so the
-    /// pane answers "what was actually sent" instead of repeating the name
-    /// the reader typed.
     fn skill_block(
         &self,
         row: usize,
@@ -4766,9 +4124,6 @@ impl Shell {
         let open = self.inject_open.contains(&key);
         let group = SharedString::from(format!("inject-{index}-{slot}"));
         let title = self.state.lang.tr("inject.title");
-        // The reference names the producer the durable source identifies (the
-        // instruction file, runtime-context); legacy rows without a source fall
-        // back to the translated kind label.
         let producer = if injection.source.is_empty() {
             self.state.lang.tr(inject_kind_key(&injection.kind))
         } else {
@@ -4881,9 +4236,6 @@ impl Shell {
                             .max_h(px(141.0))
                             .overflow_y_scroll()
                             .track_scroll(&scroll)
-                            // Same rule as a step body: the box takes the wheel
-                            // while it can move, the transcript takes the surplus.
-                            // Without a listener both moved at once.
                             .on_scroll(cx.listener(move |this, event, window, cx| {
                                 body_wheel(
                                     this,
@@ -4920,11 +4272,6 @@ impl Shell {
     }
 
     /// One reasoning disclosure: one Thinking segment of a turn.
-    ///
-    /// A turn can think, call a tool and think again, so the row names the
-    /// segment it draws (`part`) as well as the message row. The segment's text
-    /// is sliced from the message by the timeline; `live` marks the one the
-    /// stream is still writing, which paints its newest window.
     fn think_row(
         &self,
         index: usize,
@@ -4939,12 +4286,6 @@ impl Shell {
         let small = theme::small_size_at(content);
         let quiet = theme::faint();
         let hover = theme::muted();
-        // The body opens on the reader's click and nothing else. The policy
-        // decides only whether the collapsed row carries its first-line
-        // preview; no policy may expand the body by itself, because reasoning
-        // is the part of a turn a reader opens on purpose - and a policy
-        // without the preview still keeps the one-line summary here rather
-        // than hiding it, so a collapsed row always says what it is about.
         let key = (index, part);
         let open = self.think_open.contains(&key);
         // A live row says where the thought IS; a settled one keeps the line it
@@ -5020,9 +4361,6 @@ impl Shell {
                     .line_height(px(row_h))
                     .group_hover(group.clone(), |style| style.text_color(rgb(hover))),
             );
-        // A settled summary is the first line with the emphasis markers stripped;
-        // the reference hides the pair entirely when the summary is empty, or while
-        // the block is open.
         let row = if open || summary.is_empty() {
             row
         } else {
@@ -5101,12 +4439,6 @@ impl Shell {
     }
 
     /// A prompt's own action row: the time it was sent, then copy.
-    ///
-    /// Measured from `MessageIconActions` in its `clock="start"` form, which is
-    /// the one the reference gives user rows: the clock LEADS (`.timeStart`, the
-    /// secondary size, `padding-right: 12px`) and the copy control follows it at
-    /// the 15px glyph a leading-clock row carries. There is no branch and no
-    /// verdict here - a prompt is not something to branch from or rate.
     fn user_actions(
         &self,
         index: usize,
@@ -5190,19 +4522,6 @@ impl Shell {
 
     /// The assistant tail's action row, measured from MessageIconActions over
     /// TurnTailNodeView.
-    ///
-    /// The row is `28px + delta` tall and 8px apart, 20px under the tail - its
-    /// own 16px column gap plus the measured 4px action margin - and pulled 6px
-    /// left so the first button's own 6px padding lines its glyph up with the
-    /// message text. Each action is a `28px + delta` square at radius-sm in
-    /// label-tertiary, hovering to the interactive fill. Reading left to right:
-    /// copy, good, bad, branch, rewind, then the turn's own figures - usage,
-    /// duration and the clock - in an end group 8px apart.
-    ///
-    /// The branch is offered only on the last message of a completed turn,
-    /// which is the reference's own rule (`branchUnavailable` when a later chat
-    /// node exists); a row that cannot branch says so in its tooltip rather than
-    /// hiding the control, so the reader learns the rule instead of missing it.
     fn message_footer(
         &self,
         index: usize,
@@ -5214,10 +4533,6 @@ impl Shell {
         let content = self.state.draft().global.general.content_font_size;
         let delta = theme::delta_at(content);
         let side = 28.0 + delta;
-        // This is the assistant row, which is the reference's `[data-clock=end]`
-        // variant: its glyphs are 17px, two above the 15px a clock-leading row
-        // carries. The thumbs are text glyphs, not svgs, so they take the 13px
-        // the emoji family needs to sit level with a 17px line icon.
         let mark = 17.0 + delta;
         let feedback = message
             .meta
@@ -5406,9 +4721,6 @@ impl Shell {
             .items_center()
             .h(px(side))
             .gap(px(8.0))
-            // The tail's own 16px column gap plus the measured 4px action margin
-            // is 20px; this row already sits inside an 8px column, so the extra
-            // 12 makes the whole space match.
             .mt(px(12.0))
             .ml(px(-6.0))
             .child(
@@ -5429,10 +4741,6 @@ impl Shell {
                     .child(cut),
             )
             .child(div().flex_1());
-        // Performance & usage: the reference's Compact mode keeps the per-turn
-        // usage reading to itself, so the footer's own token figure is the row
-        // the preference governs. The figures share one soft capsule so the
-        // cost, the time and the clock read as one status object.
         let mut bits: Vec<(String, f32)> = Vec::new();
         if usage > 0 && !compact_usage {
             bits.push((
@@ -5475,13 +4783,6 @@ impl Shell {
     }
 
     /// One collapsible step row, in the reference's trace shape.
-    ///
-    /// Collapsed it is one line: a chevron, the KIND the step is (Code, Bash,
-    /// Read, Write, ...), a `·`, then the step's own single-line summary. Open,
-    /// the arguments and the output follow in the same box, indented under the
-    /// row's own rail. The kind comes from the tool, but the row is labelled by
-    /// what the step DID, which is what two providers' different tool names
-    /// share.
     fn tool_row(
         &self,
         message_index: usize,
@@ -5490,12 +4791,6 @@ impl Shell {
         chrome: &RowChrome<'_>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        // A step starts closed and opens only on the reader's click: a running
-        // turn must not force every body open, because a stream of long
-        // arguments is a wall, not detail. 完全展开 (`stepGrouping: none`) is the
-        // one mode whose DEFAULT is open, so the toggle's stored state reads as
-        // the reader's EXCEPTION to the mode's default - which is why the
-        // default XORs in.
         let default_open = chrome.policy.step_grouping == StepGrouping::None;
         let open = step_is_open(
             default_open,
@@ -5546,10 +4841,6 @@ impl Shell {
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            // The disclosure lives on the chevron and the label, NOT on the whole
-            // row: a file step's path inside the row is its own control that opens
-            // the file, and a row-wide handler swallowed it (the live click
-            // unfolded the step instead of opening the file).
             .child(
                 div()
                     .id(SharedString::from(format!(
@@ -5585,9 +4876,6 @@ impl Shell {
                     ),
             )
             .when(!summary.is_empty(), |head| {
-                // A file step's summary IS a path, and the reference makes it a
-                // link: pressing it opens that file in the right panel's editor
-                // instead of leaving the reader to find it in the tree.
                 head.child(txt("·", size, theme::faint()).flex_none())
                     .child(
                         div()
@@ -5645,10 +4933,6 @@ impl Shell {
                 cx.notify();
             }));
         row = row.child(head);
-        // The reference's own link out of a step: pressing it opens the matching
-        // line in the Trajectory tab, so a reader who wants the whole call - the
-        // arguments, the full output, the timing - does not have to unfold the
-        // transcript and hunt for it there.
         row = row.child(
             div()
                 .debug_selector(move || format!("inspect-{message_index}-{tool_index}"))
@@ -5679,18 +4963,9 @@ impl Shell {
                     cx.notify();
                 })),
         );
-        // A step that wrote or edited a file can open its change in the Diff
-        // pane. The patch is the one the REQUEST carried - bsh keeps no
-        // before-image - so the pane shows what the step asked for, which is
-        // the same shape the row already previews inline.
         if let Some(change) = step_change(&name, &args, output.as_deref()) {
             let lines = change.lines;
             if let Some(path) = tool_path(&args) {
-                // The change has usually landed, so the hunk is LOCATED in the
-                // file as it is now: real line numbers and real context, not the
-                // synthetic `@@ -1,N` a request alone can justify. A file that
-                // cannot be read falls back to that synthetic header rather than
-                // refusing to open.
                 let current = self.current_text_of(&path);
                 let patch = match current {
                     Some(text) => crate::ui::diff_pane::patch_for_located(&path, &lines, &text)
@@ -5749,9 +5024,6 @@ impl Shell {
         }
         if open {
             let lang_key = code_lang(&name, &args);
-            // The patch wins over the raw arguments when the step wrote or
-            // edited: `-`/`+` lines say what changed, where the JSON would make
-            // the reader diff it in their head.
             if let Some(change) = step_change(&name, &args, output.as_deref()) {
                 let lines = change.lines;
                 let mut diff = div()
@@ -5801,10 +5073,6 @@ impl Shell {
                 ));
             }
             if let Some(output) = output.clone() {
-                // The stored result is the model's evidence, and the reader
-                // sees it whole: an expanded step is an inspection, and a cut
-                // here would hide the very text a resumed turn relied on. The
-                // engine no longer truncates a result either.
                 row = row.child(self.step_block(
                     StepBody {
                         slot: BodySlot::Step {
@@ -5841,11 +5109,6 @@ impl Shell {
         // The slot already says which body this is, so the tone follows it
         // rather than a second flag that could disagree.
         let is_input = matches!(slot, BodySlot::Step { out: false, .. });
-        // A plain body - a command, its output - is reading text, so it
-        // registers a selectable run; the code body below is a `TextView` and
-        // already does. Both the id and the order come from the slot, so a step
-        // keeps its run across frames and a copy of several steps joins them in
-        // transcript order.
         let (step_message, step_tool) = match slot {
             BodySlot::Step { message, tool, .. } => (message, tool),
             BodySlot::Row(..) | BodySlot::Segment(..) | BodySlot::Inject { .. } => (0, 0),
@@ -5915,9 +5178,6 @@ impl Shell {
             .line_height(px(theme::stat_line_at(chrome.content_size)))
             .into_any_element(),
         };
-        // The body itself is either a markdown `TextView` (a fenced payload) or
-        // a selectable plain run, so the frame a test locates it by is this
-        // wrapper rather than either implementation.
         block = block.child(
             div()
                 .w_full()
@@ -5935,10 +5195,6 @@ impl Shell {
                         .max_h(px(theme::TOOL_BODY_MAX))
                         .overflow_y_scroll()
                         .track_scroll(&scroll)
-                        // The wheel belongs to this box only while it can move.
-                        // At its end the surplus carries into the transcript in
-                        // the same event; stopping unconditionally here is what
-                        // made the wheel die at the box's edge.
                         .on_scroll(cx.listener(move |this, event, window, cx| {
                             body_wheel(this, slot, event, window, cx);
                         }))

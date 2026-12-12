@@ -10,12 +10,6 @@ use crate::llm::{
 use super::OpenAiVendor;
 
 /// NVIDIA NIM vendor.
-///
-/// NVIDIA's NIM endpoints speak the OpenAI Chat Completions protocol (including
-/// top_p / top_k sampling controls), so the HTTP and streaming work is delegated
-/// to OpenAiVendor. This type only supplies NVIDIA's identity and default
-/// endpoint/model; adding another compatible provider is a config change, not a
-/// copy of the transport.
 pub struct NvidiaVendor {
     inner: OpenAiVendor,
 }
@@ -32,20 +26,11 @@ impl NvidiaVendor {
     /// Create a NVIDIA vendor with an explicit endpoint, model, and key.
     pub fn new(endpoint: String, model: String, api_key: String) -> Self {
         Self {
-            // The shared OpenAI-compatible default replays the live turn's
-            // `reasoning_content`; a NIM reasoning model streams it and, once
-            // tools are in play, requires it back (the DeepSeek-R1 contract the
-            // endpoint hosts). The engine clears every earlier turn before a
-            // request, so this can only replay the live turn, and NIM has no
-            // portable off field, so an explicit Off just omits the effort.
             inner: OpenAiVendor::new(endpoint, model, api_key),
         }
     }
 
     /// Replace the delegate's idle-socket guard with `timeout`.
-    ///
-    /// The wire wait and the engine's per-request ceiling are one number: see
-    /// [`OpenAiVendor::with_read_timeout`].
     #[must_use]
     pub fn with_read_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.inner = self.inner.with_read_timeout(timeout);

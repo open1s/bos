@@ -39,9 +39,6 @@ pub struct GoalBlockedReason {
 }
 
 /// A durable working goal.
-///
-/// Every field is sanitized on construction, so a host can pass whatever a
-/// person typed and still get a value every other host can render.
 #[napi]
 pub struct Goal {
   inner: CoreGoal,
@@ -203,9 +200,6 @@ impl Goal {
 }
 
 /// The goal handle one running turn's tools write to.
-///
-/// A host seeds it with the session's current goal, hands it to
-/// `Agent.addGoalTools`, and applies `takeSettle` when the turn ends.
 #[napi]
 pub struct GoalStore {
   pub(crate) inner: agent::tools::GoalStore,

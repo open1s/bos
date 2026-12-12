@@ -1,10 +1,4 @@
 //! Leiden community detection over a weighted undirected graph.
-//!
-//! This is a deterministic implementation of the paper's main pipeline:
-//! queue-based local moving, well-connected refinement inside each community,
-//! aggregation of the refined partition, and repetition until no aggregation is
-//! possible. The best partition by modularity is retained. Node order is stable
-//! and ties are broken by the lower community id, so repeated runs agree.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -39,8 +33,6 @@ pub struct LeidenResult {
 }
 
 /// Run Leiden on a symmetric weighted graph.
-///
-/// Weights are indexed by node id; a self-loop is counted once.
 #[must_use]
 pub fn leiden(weights: &[BTreeMap<usize, f64>], options: LeidenOptions) -> LeidenResult {
     let count = weights.len();

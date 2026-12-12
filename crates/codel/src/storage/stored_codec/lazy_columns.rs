@@ -1,39 +1,5 @@
 //! Columnar stored encode without a parsed tree of the array and object
 //! fields (#2917).
-//!
-//! [`super::encode_stored_v2_at_level`] used to parse the whole stored JSON
-//! array into one `serde_json::Value` per document and hold that tree for
-//! the entire encode. A 1024-d `dense_vector` in `_source` is 1024 `Value`
-//! numbers per row, several times the row's JSON text, and the tree stayed
-//! live through the long-effort zstd pass of an explicit `_forcemerge`. A
-//! 730 MB vector index took a node from 3.0 to 10.4 GB (#2917).
-//!
-//! An array or object field never takes the dictionary, cross-dep or
-//! typed-int codec: its column is CONSTANT, COPY_OF, or the JSON fallback,
-//! and the fallback's input is the column serialised as `[row,row,…]`. So
-//! this reader parses each row only down to its `_source` keys, keeps every
-//! value as borrowed JSON text, and parses into `Value`s only the columns
-//! whose rows are all scalars. A column with at least one array/object row
-//! stays text, whether its other rows are containers, null/absent or
-//! scalars (a mixed `"tag"` / `["a","b"]` keyword field, #2427): one
-//! container row already rules out the dictionary (`dict_key` takes only
-//! scalars), cross-dep and typed-int codecs for the whole column. Each row
-//! is checked to be exactly what `serde_json` writes for its parsed value,
-//! so the encoded bytes match the tree build. A row that is not canonical
-//! uses the re-serialised form.
-//!
-//! Anything this reader does not model returns `None`, and the caller runs
-//! the tree build unchanged: a top-level element that is not an object, a
-//! duplicate top-level key, a duplicate `_source` key (the tree keeps the
-//! first position and the last value), or fewer than `V2_MIN_DOCS` rows.
-//! Rows that carry `semantic_text` passage metadata are parsed whole and go
-//! through [`derived_vectors::strip_source`] exactly like the tree build.
-//!
-//! The approach follows tantivy's doc-store merge, which moves stored
-//! documents as bytes and never rebuilds them as typed values
-//! (`tantivy/src/store/writer.rs:126` `StoreWriter::stack`); XERJ's stored
-//! section is one columnar blob per segment, so only the column values can
-//! stay as text here, not whole compressed blocks.
 
 use super::derived_vectors;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
@@ -319,9 +285,6 @@ pub(super) fn encode(
         .map(doc_fields)
         .collect::<Option<Vec<_>>>()?;
 
-    // Column discovery and routing in document order, as the tree build
-    // does it: `__id` / `__seq_no` are the synthetic first two columns, and
-    // a `_source` key with either name is skipped.
     let mut col_order: Vec<String> = vec!["__id".into(), "__seq_no".into()];
     let mut col_seen: rustc_hash::FxHashMap<&str, usize> = rustc_hash::FxHashMap::default();
     col_seen.insert("__id", 0);
@@ -365,9 +328,6 @@ pub(super) fn encode(
         column.resize(num_docs, Cell::Absent);
     }
 
-    // Every V2 builder emits the `_source` columns in key order (see
-    // `super::sorted_column_order`); this reader discovers them in the order
-    // the documents present them, so reorder the tail before encoding.
     super::sort_source_columns(&mut col_order, &mut cells, &mut present_nulls);
     if std::env::var_os("BSH_DIAG_COLUMNS").is_some() {
         println!("lazy cols: {col_order:?}");
@@ -499,9 +459,6 @@ mod tests {
         // A `_source` key named `__id` is not stored by either build (the
         // synthetic column owns that name) — pre-existing, not #2917.
         for doc in original.as_array_mut().unwrap() {
-            // codel does not enable `serde_json/preserve_order`, so the map is
-            // order-insensitive; `remove` is the portable form of upstream's
-            // `shift_remove`.
             doc["_source"].as_object_mut().unwrap().remove("__id");
         }
         assert_eq!(decoded, original);

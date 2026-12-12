@@ -1,9 +1,4 @@
 //! Host-neutral helpers shared by the Python and Node.js Ferris bindings.
-//!
-//! The language crates own only FFI: callback adapters, napi/pyo3 classes and
-//! their error mapping. The authoring helpers are always compiled; the host
-//! assembly is behind the `host` feature so a slim addon does not link the
-//! standard runtimes.
 
 #![warn(missing_docs)]
 

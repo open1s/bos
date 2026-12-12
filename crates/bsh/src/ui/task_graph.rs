@@ -1,8 +1,4 @@
 //! The Tasks graph: a main-agent node over its tasks and subagent children.
-//!
-//! Pure layout so the pane only paints. Two records feed it: the durable task
-//! store (what the model created) and the live subagent runs (what is executing
-//! right now). A subagent-tier task is represented by its run, not twice.
 
 use crate::extension::tasks::{Task, TaskStatus, Tier};
 use crate::subagent::{SubagentHeader, SubagentStatus};
@@ -123,9 +119,6 @@ pub(crate) const GAP_Y: f32 = 84.0;
 pub(crate) const MARGIN: f32 = 32.0;
 
 /// The zoom that fits a graph into the pane, never magnifying it.
-///
-/// A graph smaller than the pane keeps 1.0 so the cards stay at their measured
-/// size; a wider one scales down, but never below the readable floor.
 pub(crate) fn fit_zoom(graph_w: f32, graph_h: f32, available_w: f32, available_h: f32) -> f32 {
     if graph_w <= 0.0 || graph_h <= 0.0 || available_w <= 0.0 || available_h <= 0.0 {
         return 1.0;
@@ -253,9 +246,6 @@ pub(crate) fn layout_with_peers(
         graph.edges.push((parent, index));
     }
 
-    // Remote peers are not local subagent runs: they hang under the main agent
-    // with their own kind, so the tree never conflates a delegation with a
-    // child conversation.
     for peer in peers {
         let index = graph.nodes.len();
         graph.nodes.push(GraphNode {

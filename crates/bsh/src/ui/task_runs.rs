@@ -1,9 +1,4 @@
 //! The shell-backed host.runs service.
-//!
-//! The service is the handle extensions hold: it assigns run ids, records the
-//! snapshot an observer reads, and hands start/cancel commands to the shell's
-//! pump over a channel. The shell owns real work; this module owns the seam's
-//! bookkeeping, so the shell wiring is one receiver loop and nothing more.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};

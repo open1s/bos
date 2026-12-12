@@ -1,7 +1,4 @@
 //! Service-change driver for live extension overlays.
-//!
-//! When a provider appears, disappears or is replaced, every activation that
-//! declared that service is suspended or resumed without rebuilding the Agent.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,9 +82,6 @@ pub(crate) fn start(
     entries: Vec<LiveEntry>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let handle = tokio::runtime::Handle::try_current().ok()?;
-    // Subscribe before the first readiness check so a transition between
-    // LiveEntry::new() and this task start is either in the stream or in the
-    // reconciliation below; the two together leave no gap.
     let mut changes = services.subscribe_changes();
     Some(handle.spawn(async move {
         // Initial reconciliation: close the construction/subscription gap.

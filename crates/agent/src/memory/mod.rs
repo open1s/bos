@@ -1,11 +1,4 @@
 //! Long-term memory for agents.
-//!
-//! [`MemoryStore`] is the seam: an agent can remember text across turns and
-//! recall the most relevant items for a query. [`InMemoryMemory`] is the
-//! dependency-free implementation shipped with the framework; backends such
-//! as a vector database implement the same trait and can be substituted
-//! wherever the agent accepts a `MemoryStore`; [`FileMemory`] persists to
-//! a JSON-lines file so memories survive a restart.
 
 pub mod capture;
 pub mod error;
@@ -34,9 +27,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 /// One remembered item.
-///
-/// The store assigns [`MemoryItem::id`] and [`MemoryItem::created_at_ms`] when
-/// the item is added; callers supply the text and optional metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryItem {
     /// Stable identifier, unique within a store.
@@ -78,9 +68,6 @@ pub(crate) fn now_millis() -> u64 {
 }
 
 /// Restrict recall to items whose metadata holds `key: value`.
-///
-/// Comparison is exact JSON equality, so a number filter does not match
-/// a string of the same digits. Items without metadata never match.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MetadataFilter {
     /// Metadata key to look up.
@@ -109,11 +96,6 @@ impl MetadataFilter {
 }
 
 /// Pluggable storage for [`MemoryItem`]s.
-///
-/// Implementations must be safe to share across tasks (`Send + Sync`) because
-/// an agent may be driven concurrently. The trait is intentionally small:
-/// storing, listing, lexical recall, and removal. Semantic or vector backends
-/// implement [`MemoryStore::search`] with their own ranking.
 #[async_trait]
 pub trait MemoryStore: Send + Sync {
     /// Store `content` and return the item that was created.
@@ -123,17 +105,11 @@ pub trait MemoryStore: Send + Sync {
     async fn all(&self) -> Vec<MemoryItem>;
 
     /// Return up to `limit` items relevant to `query`, best first.
-    ///
-    /// Implementations may return fewer than `limit` items, and an empty query
-    /// means "most recent".
     async fn search(&self, query: &str, limit: usize) -> Vec<MemoryItem>;
 
     /// Like [`MemoryStore::search`], but only considers items whose
     /// metadata matches `filter`. `None` behaves like
     /// [`MemoryStore::search`].
-    ///
-    /// The default implementation filters [`MemoryStore::all`] and ranks
-    /// the survivors, so backends override it only to filter more cheaply.
     async fn search_filtered(
         &self,
         query: &str,
@@ -204,11 +180,6 @@ pub trait MemoryStore: Send + Sync {
 }
 
 /// A [`MemoryStore`] kept in process memory.
-///
-/// Items are scored by keyword overlap: the query is split into lowercase
-/// alphanumeric tokens and each item scores one point per distinct query token
-/// it contains. Ties break toward the more recently added item, so recall is
-/// deterministic for a given insertion order.
 #[derive(Debug, Default)]
 pub struct InMemoryMemory {
     items: RwLock<Vec<MemoryItem>>,
@@ -232,8 +203,6 @@ impl InMemoryMemory {
 
     /// Insert an existing [`MemoryItem`], preserving its id and
     /// timestamp. Used when replicating items from another store.
-    ///
-    /// Returns `false` when an item with the same id is already stored.
     pub fn insert(&self, item: MemoryItem) -> bool {
         let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
         if items.iter().any(|existing| existing.id == item.id) {
@@ -354,10 +323,6 @@ mod tests {
     use super::*;
 
     /// The documented score is one point per *distinct* query token.
-    ///
-    /// `rust rust go` must score `rust` and `go` equally (one point each), so
-    /// the newer item wins the tie; counting the repeated token twice would
-    /// rank the older `rust` first.
     #[tokio::test]
     async fn repeated_query_tokens_count_once() {
         let older = MemoryItem {

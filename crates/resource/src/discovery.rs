@@ -1,15 +1,4 @@
 //! Node discovery protocol for bus-based auto-clustering.
-//!
-//! Each `rex serve` node publishes a [`NodeAnnounce`] on startup to a
-//! well-known bus topic (`bos/discovery/{node_id}`) and subscribes to
-//! `bos/discovery/*` to learn about peers. After receiving an announcement,
-//! the node constructs a super vnode aggregating all known peers.
-//!
-//! # Security
-//!
-//! Announcements can be optionally signed with HMAC-SHA256 using a shared
-//! secret. When `shared_secret` is configured, peers verify the signature
-//! before accepting an announcement, preventing bus spoofing.
 
 use rkyv::{Archive, Deserialize, Serialize};
 

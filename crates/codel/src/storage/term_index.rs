@@ -75,10 +75,6 @@ pub struct FieldTerms {
 
 impl TermIndex {
     /// Build an index over `columns`, keeping only the columns worth one.
-    ///
-    /// Returns `None` when no column qualifies: an index over a column of
-    /// distinct values would cost a posting list per row and answer nothing no
-    /// other read cannot.
     #[must_use]
     pub fn build(
         columns: &std::collections::BTreeMap<String, super::doc_values::Column>,
@@ -140,12 +136,6 @@ impl TermIndex {
     }
 
     /// Decode a `TermIndex` section payload.
-    ///
-    /// # Errors
-    ///
-    /// A payload that does not start with the magic, declares a body longer
-    /// than its frame, or whose postings run past the body. A damaged index
-    /// fails the lookup rather than answering from a half-parsed one.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 8 || &bytes[..4] != MAGIC {
             return Err(StorageError::Other(anyhow::anyhow!(
@@ -288,10 +278,6 @@ impl FieldTerms {
 
     /// Ordinals of the rows whose value is `term`, or empty when no row holds
     /// it. `term` is the column's own encoding of the number.
-    ///
-    /// The answer is sorted by ordinal, which is the order the postings were
-    /// written in: a caller resolving rows wants them stable, and the sort cost
-    /// nothing at build time.
     #[must_use]
     pub fn doc_ids(&self, term: i64) -> Vec<u32> {
         let target = f64::from_bits(term as u64);
@@ -410,9 +396,6 @@ mod tests {
 
     #[test]
     fn round_trip_through_the_section_payload() {
-        // Terms arrive as the f64 bit pattern of the number, the encoding
-        // `shard.rs` hands to a term lookup, so negatives and wide values are
-        // exercised the way the store writes them.
         let neg = (-3.0f64).to_bits() as i64;
         let pos = (4.0f64).to_bits() as i64;
         let wide = (1e12f64).to_bits() as i64;

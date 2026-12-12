@@ -3,10 +3,6 @@
 //! seam that owns *identity* (`node_id` → transport); per-connection
 //! reconnect lives in the transport itself ([`crate::transport::QuicTransport`] re-establishes a
 //! closed connection on next use).
-//!
-//! Keepalive is a transport property: QUIC streams are configured with a
-//! `keep_alive_interval` so idle connections stay punched through NATs and
-//! the server-side idle timeout never fires on an otherwise-quiet link.
 
 pub mod router;
 
@@ -18,9 +14,6 @@ use tokio::sync::RwLock;
 use crate::transport::Transport;
 
 /// Pool of peer transports keyed by node id.
-///
-/// Clone is cheap (single `Arc`), but callers usually hold one `Arc<Net>`
-/// and share it across the node.
 pub struct Net {
     peers: RwLock<HashMap<String, Arc<dyn Transport>>>,
 }

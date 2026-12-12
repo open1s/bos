@@ -1,32 +1,4 @@
 //! Segment merging: size-tiered strategy, tombstone purge, rate-limited I/O.
-//!
-//! ## Design
-//!
-//! Merging consolidates several small segments into one larger segment.  This:
-//!
-//! - Reduces the number of files to scan per query.
-//! - Purges tombstones (deleted doc records) that would otherwise stay around.
-//! - Improves cache locality for frequently-accessed data.
-//!
-//! ### Size-tiered merge policy
-//!
-//! Segments are grouped into "tiers" by size.  When a tier accumulates more
-//! than `min_merge_count` segments, the smallest ones are merged.  The policy
-//! favours merging small segments first — expensive I/O is amortised because
-//! small segments have fewer bytes to rewrite.
-//!
-//! ### Rate limiting
-//!
-//! Background merges are rate-limited to avoid starving foreground indexing I/O.
-//! The rate limiter tracks bytes written and sleeps the merge thread when the
-//! instantaneous rate exceeds `io_rate_mb_per_sec`.  Setting the rate to `0`
-//! disables limiting (useful in tests).
-//!
-//! ### Tombstone purge
-//!
-//! During merge, documents whose `doc_id` is flagged as deleted in the version
-//! map are **omitted** from the output segment.  The tombstone sections of the
-//! input segments are discarded.
 
 use std::time::{Duration, Instant};
 
@@ -45,9 +17,6 @@ pub trait MergePolicy: Send + Sync + 'static {
 // ── SizeTieredMergePolicy ─────────────────────────────────────────────────────
 
 /// Merge segments within the same size tier when enough have accumulated.
-///
-/// Tiers are defined exponentially: tier 0 covers `[0, tier_size_mb)`, tier 1
-/// covers `[tier_size_mb, tier_size_mb^2)`, etc.
 #[derive(Debug, Clone)]
 pub struct SizeTieredMergePolicy {
     /// Minimum number of segments in a tier before a merge is triggered.
@@ -116,21 +85,6 @@ impl MergePolicy for SizeTieredMergePolicy {
             // Sort by size ascending — merge the smallest first.
             segs.sort_by_key(|s| s.size_bytes);
 
-            // Emit multiple batches per tier so a single `select_merges`
-            // call can schedule *all* the merges needed to collapse a
-            // tier, instead of only the first `max_merge_count` segments.
-            // Without this, a 700-segment tier-0 would need ~700 /
-            // max_merge_count passes to converge.  The caller runs
-            // batches sequentially and the spawn_blocking hand-off keeps
-            // the runtime responsive, so there's no reason to
-            // artificially hold batches back.
-            //
-            // #948 — batches are additionally cut on cumulative INPUT
-            // bytes (`max_batch_input_bytes`): the executor holds decoded
-            // + re-encoded copies of every input doc, so batch heap cost
-            // scales with bytes, not segment count.  A batch only
-            // overruns the cap when `min_merge_count` smallest segments
-            // of the tier already exceed it by themselves.
             let id_sizes: Vec<(SegmentId, u64)> = segs
                 .into_iter()
                 .map(|s| (s.id.clone(), s.size_bytes))
@@ -165,9 +119,6 @@ impl MergePolicy for SizeTieredMergePolicy {
 // ── RateLimiter ───────────────────────────────────────────────────────────────
 
 /// Token-bucket rate limiter for merge I/O.
-///
-/// A merge is a background rewrite of live documents; without a budget it
-/// competes with ingest for the same disk. `bytes_per_sec == 0` means unlimited.
 pub struct RateLimiter {
     /// Bytes per second budget.  0 = unlimited.
     bytes_per_sec: u64,

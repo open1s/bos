@@ -1,26 +1,4 @@
 //! Bounded, source-verified context assembly over retrieval candidates.
-//!
-//! Retrieval ranks units; it does not read source. This module turns a ranked
-//! candidate list into the exact excerpts an agent may quote, under one byte
-//! budget and one segment budget. Every excerpt is checked against the
-//! fingerprint recorded in its [`Provenance`], so a stale index can never yield
-//! context that claims to be current source.
-//!
-//! The engine performs no I/O itself: the host supplies a [`SourceReader`],
-//! normally over its retained workspace capability. A candidate without
-//! provenance, a source that no longer matches its fingerprint, a range outside
-//! the snapshot, and budget exhaustion are reported as explicit omissions
-//! rather than silently dropped.
-//!
-//! Candidates are assumed to be already access-filtered by retrieval. This
-//! module does not re-check ACLs; it verifies source identity and enforces the
-//! byte budget only.
-//!
-//! # Budget
-//!
-//! [`ContextBudget`] is a byte budget, not a token budget: bytes are stable
-//! across tokenizers and providers. A host that prices tokens projects the
-//! returned excerpts after assembly.
 
 use std::collections::BTreeMap;
 
@@ -82,9 +60,6 @@ impl Default for ContextBudget {
 }
 
 /// A host source read failed.
-///
-/// The message is host-supplied and must not carry source text or secrets; it
-/// is reported in an omission for diagnostics.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("source unavailable: {message}")]
 pub struct SourceError {
@@ -103,17 +78,8 @@ impl SourceError {
 }
 
 /// Host seam that reads one workspace document by identity.
-///
-/// Implementations must return the exact bytes of the document identified by
-/// `document`; the assembler verifies them against the candidate's fingerprint.
-/// A host implements this over its retained, confined workspace capability, so
-/// the engine never learns an absolute path.
 pub trait SourceReader {
     /// Read the current bytes of one document.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SourceError`] when the document is unavailable or unreadable.
     fn read(&self, document: &DocumentId) -> Result<Vec<u8>, SourceError>;
 }
 
@@ -209,14 +175,6 @@ impl ContextBundle {
 }
 
 /// Assemble a bounded context bundle from ranked candidates.
-///
-/// Candidates are processed in the order supplied. Each source document is
-/// read at most once per call. A candidate is included only when its provenance
-/// fingerprint matches the bytes the reader returns and its range lies inside
-/// them; otherwise it is recorded in [`ContextBundle::omitted`].
-///
-/// Once either budget is exhausted, every remaining candidate is omitted with
-/// [`OmissionReason::BudgetExhausted`]; the function never exceeds a bound.
 #[must_use]
 pub fn assemble_context(
     reader: &dyn SourceReader,

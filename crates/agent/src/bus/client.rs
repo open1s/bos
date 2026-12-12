@@ -10,12 +10,6 @@ use super::wire::*;
 use react::ToolError;
 
 /// Typed client for agent-to-agent RPC over bus.
-///
-/// This is the simplest user-facing API:
-/// - `list()`
-/// - `call(tool_name, args)`
-/// - `llm_run(task)`
-/// - `stream_run(task)`
 #[derive(Clone)]
 pub struct AgentRpcClient {
     endpoint: String,

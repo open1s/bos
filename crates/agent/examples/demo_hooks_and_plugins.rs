@@ -1,6 +1,4 @@
 //! Demo showing agent hooks and plugins
-//!
-//! Run with: cargo run -p agent --example demo_hooks_and_plugins
 
 use agent::agent::agentic::{Agent, AgentConfig, LlmProvider};
 use agent::agent::hooks::{AgentHook, HookContext, HookDecision, HookEvent};

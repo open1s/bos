@@ -1,10 +1,4 @@
 //! Tools that read and stop background jobs.
-//!
-//! Both tools are gated by the same policy principal as the shell that started
-//! the job: the session must match, and the recorded working directory is the
-//! target a policy re-checks. A job started in another session is not merely
-//! hidden from the caller, it is refused - the registry is shared process-wide,
-//! so ownership has to be checked rather than assumed.
 
 use std::sync::Arc;
 
@@ -15,9 +9,6 @@ use react::tool::{Tool, ToolError};
 use serde_json::Value;
 
 /// How long job_output may wait for a job to settle.
-///
-/// The cap keeps a turn from parking on a command that never ends; the caller
-/// gets the partial output and a running status instead.
 pub const MAX_WAIT_MS: u64 = 30_000;
 
 /// Characters of one command line the roster keeps.
@@ -51,11 +42,6 @@ impl JobTool {
     }
 
     /// The roster, which takes no arguments.
-    ///
-    /// A background job outlives the call that started it, and a turn may open
-    /// several; without a roster the only way back to one is the id in an
-    /// earlier tool result. The list is the session's own jobs, newest first,
-    /// with metadata rather than output - reading one stays `job_output`'s job.
     pub fn lister(name: &str) -> Self {
         Self::new(name, Kind::List)
     }
@@ -161,9 +147,6 @@ impl JobTool {
         let (job, registry) = self.owned(id)?;
         self.gate(Action::Spawn, &job)?;
         let killed = registry.kill(id);
-        // A job the roster no longer holds keeps the status it had when it was
-        // addressed: it settled, and the job cap pruned it. The fallback used
-        // to invent `killed` for a job this call never touched.
         let status = registry.job(id).map(|job| job.status).unwrap_or(job.status);
         Ok(serde_json::json!({
             "id": id,
@@ -174,11 +157,6 @@ impl JobTool {
     }
 
     /// The session's own jobs, newest first, as metadata rather than output.
-    ///
-    /// No per-call policy check: a job is addressed by its id and the roster is
-    /// confined to the calling session, which is the boundary `owned` enforces
-    /// for the other two tools. The registration gate already asked the policy
-    /// whether `job_list` exists for this turn.
     fn list(&self) -> Result<Value, ToolError> {
         let registry = self.registry()?;
         let jobs: Vec<Value> = registry
@@ -362,9 +340,6 @@ mod tests {
         let outside = root.path().parent().expect("parent").join("elsewhere");
         let registry = Arc::new(JobRegistry::new());
         let id = registry.begin_in("session-a", "bash", "sleep 5", &outside);
-        // The baseline permits controlling a job this session owns; this
-        // workspace module narrows that back out, and the refusal must happen
-        // before the kill.
         let deny_kill = PolicySource::new(
             "workspace",
             r#"package policy.workspace

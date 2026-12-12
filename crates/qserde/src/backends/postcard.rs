@@ -1,14 +1,9 @@
 //! Postcard backend - optimized for no_std/embedded
-//!
-//! This module is only available with the `postcard-backend` feature.
 
 use crate::error::QserdeError;
 use serde::{Serialize, de::DeserializeOwned};
 
 /// Postcard backend for no_std/embedded
-///
-/// This provides serialization using postcard, optimized for
-/// no_std and embedded systems.
 #[derive(Clone, Default)]
 pub struct PostcardBackend;
 

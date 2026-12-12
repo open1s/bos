@@ -337,9 +337,6 @@ impl PyFerrisHost {
     }
 
     /// Register an in-process Python extension as a linked package.
-    ///
-    /// It starts immediately and its contributions are recorded. It is not part
-    /// of the installed store or the dependency plan.
     #[pyo3(signature = (manifest, root, start, invoke, shutdown = None))]
     fn register_extension<'py>(
         &self,

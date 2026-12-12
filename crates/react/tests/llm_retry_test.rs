@@ -124,10 +124,6 @@ async fn call_llm_retries_exactly_max_retries_times() {
 }
 
 /// The engine's own budget bounds a host that configured no resilience layer.
-///
-/// BSH configures no rate limiter (it would also throttle healthy turns), so
-/// the retry count it exposes reaches the engine through the builder. One
-/// retry means two calls, never the shipped three.
 #[tokio::test]
 async fn a_host_without_resilience_still_bounds_its_retries() {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -183,10 +179,6 @@ async fn zero_retries_means_one_attempt() {
 }
 
 /// The streaming path carries the same retry contract.
-///
-/// The interactive turn streams, and the retry loop used to exist only on the
-/// non-streaming path: measured, a quota 429 failed the turn in 1.5 s, six
-/// times in a row, while `call_llm`'s backoff sat unused beside it.
 #[tokio::test]
 async fn call_llm_stream_retries_exactly_max_retries_times() {
     let calls = Arc::new(AtomicUsize::new(0));

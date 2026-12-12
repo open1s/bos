@@ -1,8 +1,4 @@
 //! Python syntax provider backed by the upstream Tree-sitter grammar.
-//!
-//! Parses once into [`ParsedDocument`], then one native query captures
-//! functions, classes, imports, calls, and simple type annotations. The output
-//! is the same flat [`SyntaxFact`] projection as Rust and TypeScript.
 
 use std::{
     ops::ControlFlow,
@@ -32,21 +28,11 @@ impl PythonProvider {
     pub const VERSION: &'static str = "tree-sitter-0.26.13/tree-sitter-python-0.23.6/facts-v1";
 
     /// Parse one bounded source snapshot into a native document.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProviderError`] for invalid input, parser setup failure, or
-    /// cancellation.
     pub fn parse_document(&self, input: ParseInput<'_>) -> Result<ParsedDocument, ProviderError> {
         self.parse_document_bounded(input, None)
     }
 
     /// Parse one bounded source snapshot while observing shared cancellation.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProviderError`] for invalid input, parser setup failure, or
-    /// cancellation.
     pub fn parse_document_with_control(
         &self,
         input: ParseInput<'_>,

@@ -1,21 +1,10 @@
 //! Product artwork.
-//!
-//! The files under `assets/` are compiled into the binary, so a built `bsh`
-//! carries its own logo and needs nothing on disk. The `.icns` and `.ico` next
-//! to them are bundle material: `make-dev-app.sh` gives the macOS build its
-//! Dock icon from the former, and Windows packaging reads the latter. The bare
-//! binary has no bundle to read, so [`install_dock_icon`] hands the same
-//! `.icns` to AppKit at startup.
 
 use std::sync::{Arc, OnceLock};
 
 use gpui_kit::{Image, ImageFormat};
 
 /// The headline mark: the mantis-shrimp logo the product is branded with.
-///
-/// Cut from the 2048px source sheet - its near-white background flood-filled to
-/// transparency, trimmed to the subject, squared, scaled to 128 - because a 3 MB
-/// sheet is not something a binary should carry for a 34px draw.
 pub(crate) fn mark() -> Arc<Image> {
     static MARK: OnceLock<Arc<Image>> = OnceLock::new();
     MARK.get_or_init(|| {
@@ -28,11 +17,6 @@ pub(crate) fn mark() -> Arc<Image> {
 }
 
 /// The sidebar's blue-white wave backdrop.
-///
-/// Raster rather than SVG: GPUI's SVG path goes through a line-icon renderer
-/// that drops a gradient-only document. The PNG is generated at 2x from the
-/// same two curves the prototype uses, so the wave stays smooth at the panel's
-/// 280px width and covers the full height.
 pub(crate) fn sidebar_wave(dark: bool) -> Arc<Image> {
     static LIGHT: OnceLock<Arc<Image>> = OnceLock::new();
     static DARK: OnceLock<Arc<Image>> = OnceLock::new();
@@ -57,24 +41,6 @@ pub(crate) fn sidebar_wave(dark: bool) -> Arc<Image> {
 }
 
 /// Give the process its Dock icon.
-///
-/// `make-dev-app.sh` sets `CFBundleIconFile` for `BSH.app`, but the bare
-/// `target/debug/bsh` the capture recipe launches has no bundle, so macOS
-/// draws a generic placeholder for it. This decodes the same `.icns` that the
-/// bundle would use — from bytes compiled into the binary — and sets it as
-/// `NSApplication.applicationIconImage`, so the app carries its logo either
-/// way. No-op on platforms whose desktop shell takes the icon from packaging
-/// (Windows reads the `.ico` next to this file).
-///
-/// Timing is part of the contract: call this only **after** the platform has
-/// created the shared application. GPUI builds its `NSApplication` singleton
-/// through its own `GPUIApplication` subclass (gpui-pre-macos `platform.rs`),
-/// and the first `+sharedApplication` message decides which class Cocoa
-/// instantiates — calling the plain binding first would create a bare
-/// `NSApplication` without the platform's `platform` ivar and panic when the
-/// run loop looks it up. Once the subclass instance exists, the plain binding
-/// safely returns it, which is why this runs inside the launch callback in
-/// `ui::run`.
 pub(crate) fn install_dock_icon() {
     #[cfg(target_os = "macos")]
     {

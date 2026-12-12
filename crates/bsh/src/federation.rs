@@ -1,9 +1,4 @@
 //! The federation management CLI and the files a node keeps.
-//!
-//! A node's identity and its peer grants are files under bsh's own directory,
-//! so the same commands work headless: status, enroll, revoke, grant, and
-//! revoke-grant. Nothing here starts a runtime; it manages the state a runtime
-//! loads.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -24,10 +19,6 @@ pub(crate) fn dir() -> PathBuf {
 pub(crate) const DEFAULT_PROFILE: &str = "default";
 
 /// The launch-time profile override (`--federation-profile`).
-///
-/// A process-global because a launch has one node: the flag is read before the
-/// window exists and the node's files are resolved from it later, on the
-/// federation thread.
 static PROFILE: OnceLock<String> = OnceLock::new();
 
 /// Set the profile this process runs; later calls are ignored.
@@ -36,11 +27,6 @@ pub(crate) fn set_profile(name: &str) {
 }
 
 /// Whether a name can be a profile.
-///
-/// A profile becomes a directory under bsh's federation directory, so the rule
-/// is a directory-name rule: no separators, no `.`/`..`, no hidden leading
-/// dot, and a bounded length. Everything else is refused where the reader can
-/// see it instead of being silently rewritten.
 pub(crate) fn valid_profile(name: &str) -> bool {
     let name = name.trim();
     !name.is_empty()
@@ -55,10 +41,6 @@ pub(crate) fn valid_profile(name: &str) -> bool {
 
 /// The profile this process runs: the launch flag, then the environment, then
 /// the saved setting, then `default`.
-///
-/// Two app instances on one machine share `settings.toml`, so the flag and the
-/// environment are what let the second instance run its own node without
-/// editing the document the first one also reads.
 pub(crate) fn resolve_profile(configured: Option<&str>) -> String {
     if let Some(name) = PROFILE.get() {
         return name.clone();
@@ -75,19 +57,11 @@ pub(crate) fn resolve_profile(configured: Option<&str>) -> String {
 }
 
 /// The directory one profile's files live in.
-///
-/// The default profile keeps today's paths, so an existing node is not moved by
-/// this feature; every other profile is a subdirectory of the same root and
-/// therefore a node of its own - its own key, peer store, delegations and audit
-/// log.
 pub(crate) fn node_dir_for(profile: &str) -> PathBuf {
     node_dir_in(&dir(), profile)
 }
 
 /// The directory one profile's files live in under an explicit root.
-///
-/// The tests and the pairing command need the same layout without touching the
-/// process's real data directory.
 pub(crate) fn node_dir_in(root: &Path, profile: &str) -> PathBuf {
     if profile == DEFAULT_PROFILE {
         root.to_path_buf()
@@ -108,15 +82,7 @@ pub(crate) fn display_name(configured: Option<&str>, profile: &str) -> String {
 }
 
 /// Run this profile's node headlessly until the process is interrupted.
-///
-/// This is what makes several nodes on one machine a one-liner: no window per
-/// node, no second settings file, and each node holds its own profile's locks.
-/// The node's tasks live on the shared runtime, so this thread only has to keep
-/// the process alive.
 pub(crate) fn serve(settings: &crate::settings::Settings, profiles: &[String]) -> i32 {
-    // A headless node must be diagnosable: the transport's own reasons (a taken
-    // port, a refused endpoint) are written to the log, and without this they
-    // go nowhere.
     let log_dir = crate::settings::dir().join("log");
     std::fs::create_dir_all(&log_dir).ok();
     logging::auto_init_tracing_in(log_dir, "bsh");
@@ -147,9 +113,6 @@ pub(crate) fn serve(settings: &crate::settings::Settings, profiles: &[String]) -
         last.insert(profile, runtime.status());
     }
     println!("stop with Ctrl-C");
-    // Watch every node rather than simply sleeping: a peer that appears is the
-    // one fact the reader came for, and it is otherwise invisible without a
-    // window.
     loop {
         std::thread::sleep(std::time::Duration::from_secs(5));
         let running = crate::federation_node::running_profiles();
@@ -168,10 +131,6 @@ pub(crate) fn serve(settings: &crate::settings::Settings, profiles: &[String]) -
 }
 
 /// List the node profiles on this machine: one row per profile that has a key.
-///
-/// This is the "what is running here" answer for a host that runs several
-/// nodes: the state column is the directory lock (running when another process
-/// owns it), so the list is live rather than a stored flag.
 pub(crate) fn profiles(root: &Path, name: Option<&str>, out: &mut dyn Write) -> i32 {
     let mut rows: Vec<(String, PathBuf)> = vec![(DEFAULT_PROFILE.to_string(), root.to_path_buf())];
     if let Ok(entries) = std::fs::read_dir(root) {
@@ -232,9 +191,6 @@ pub(crate) fn profiles(root: &Path, name: Option<&str>, out: &mut dyn Write) -> 
 }
 
 /// The name a node shows to peers: the configured one, or the machine's name.
-///
-/// The host name is the useful default — a reader recognises the machine a peer
-/// runs on far better than the first eight characters of a public key.
 pub(crate) fn resolve_node_name(configured: Option<&str>) -> String {
     if let Some(name) = configured.map(str::trim).filter(|name| !name.is_empty()) {
         return name.to_string();
@@ -252,13 +208,6 @@ pub(crate) fn resolve_node_name(configured: Option<&str>) -> String {
 }
 
 /// Enroll two local profiles with each other.
-///
-/// Linking is automatic (the transport finds the first node's port), but trust
-/// is explicit by design: this is the one command that writes both peer
-/// stores. `--grant CAP` records that the OTHER profile may invoke CAP on
-/// THIS one; repeat it for several capabilities. The reverse direction is a
-/// second run with the profiles swapped, because a grant is always something
-/// one side gives, never something both sides obtain at once.
 pub(crate) fn pair(
     root: &Path,
     profile: &str,
@@ -304,9 +253,6 @@ pub(crate) fn pair(
     let now = unix_ms();
     let mut this_store = PeerStore::load(&this_dir.join("peers.json")).unwrap_or_default();
     let mut other_store = PeerStore::load(&other_dir.join("peers.json")).unwrap_or_default();
-    // Enrolling REPLACES a peer record, grants included, so an already-trusted
-    // peer is left alone: pairing twice (once per direction) must not wipe the
-    // grant the first call recorded.
     let peer_id = peer.node_id();
     if !this_store
         .iter()
@@ -447,11 +393,6 @@ pub(crate) fn command(
                                 grants.join(",")
                             );
                         }
-                        // The last decisions this node made, from the log the
-                        // runtime writes. Read once per invocation, never per
-                        // render: this command is the only reader here.
-                        // A maintenance command is the right place to drop
-                        // files no live process can still be writing.
                         let _ = crate::federation_audit::prune_stale(
                             &root.join("audit.jsonl"),
                             std::time::SystemTime::now(),

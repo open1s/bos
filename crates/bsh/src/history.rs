@@ -1,82 +1,4 @@
 //! Append-only Parquet history: a session's messages and its trajectory.
-//!
-//! A transcript grows by one turn at a time and is read back in pages, so the
-//! store is shaped by those two facts rather than by convenience:
-//!
-//! * Append-only segments. Each save appends ONE segment file holding only the
-//!   rows written since the last one - msg-000.parquet, traj-000.parquet. A save
-//!   therefore costs O(new rows), never O(history), which is what makes a long
-//!   conversation cheap to keep.
-//! * Sealed segments. A small unsealed tail is merged once it reaches a row or
-//!   byte target, so the file count grows with history/(segment size), not with
-//!   the number of saves. The manifest is installed before old files are removed.
-//! * A manifest index. `manifest.json` holds every segment's start row, byte
-//!   size and row-group row counts, and a page locates its segment by binary
-//!   search instead of opening every file. Opening a history validates that
-//!   index against each listed segment's FOOTER - no payload is decoded, so the
-//!   cost is bounded by the segment count, not by the rows - and rebuilds it
-//!   from those footers when they disagree (issue #356).
-//! * Row groups are pages. A segment is written with at most PAGE rows and a
-//!   byte budget per row group, so one huge tool output does not make every
-//!   neighbouring page enormous. A page read decodes only the groups it needs.
-//! * A page cache with a fixed ceiling, in pages AND bytes. Decoded pages live
-//!   in an LRU capped at CACHE_PAGES and at CACHE_BYTES; the Store keeps one
-//!   History per session, so scrolling reuses it rather than reopening the
-//!   directory.
-//!
-//! The session document keeps what a session IS - title, workspace, flags, the
-//! plan - and this module keeps what was SAID.
-//!
-//! # Bounded memory (issue #354)
-//!
-//! Three bounds keep a long conversation from growing the process without end:
-//!
-//! * The page cache holds at most CACHE_PAGES decoded pages AND at most
-//!   CACHE_BYTES bytes of them. A page's weight is the decoded-row estimate, not
-//!   the encoded Parquet size, and a write evicts from the least-recently-used
-//!   end until BOTH bounds hold. A single page above the whole budget is served
-//!   to its caller but not cached, so the cache itself never exceeds its budget.
-//! * A row above MAX_INLINE_ROW_BYTES is refused at the append boundary with a
-//!   typed [`HistoryError::Oversized`] BEFORE anything is written. The policy is
-//!   a reference, not a truncation: a payload that large must be carried by the
-//!   caller as a file path or an attachment id, and the row is never silently
-//!   shortened or silently inlined.
-//! * A window materializes at most MAX_WINDOW_ROWS rows. A longer walk goes
-//!   through [`Reader::for_each_page`], which hands over one page at a time, and
-//!   `prefix` uses the same walk, so no internal read allocates the history
-//!   whole.
-//!
-//! [`History::cache_stats`] is the report a caller or a metric exposes for the
-//! first two bounds.
-//!
-//! # Schema evolution and total decoding (issue #355)
-//!
-//! Every segment records the column set it carries in its Parquet key/value
-//! metadata under SCHEMA_KEY. The reader accepts exactly the versions in
-//! SUPPORTED_SCHEMA_VERSIONS and rejects anything else with
-//! [`HistoryError::Schema`] rather than guessing. It also validates the file's
-//! columns against what the version promises, so a current file that is missing
-//! a column is a schema error and not a default.
-//!
-//! Within a supported file, an ABSENT column is a documented legacy default (a
-//! file written before images, steering or the turn timeline). A PRESENT column
-//! that is null where the write schema says non-nullable, or whose JSON does not
-//! parse, is a typed [`HistoryError::Decode`] naming the segment, the row and the
-//! column. Nothing decodes to a default silently.
-//!
-//! # Durability and coordination (issues #352, #353)
-//!
-//! Every segment and the manifest are committed at [`CommitLevel::Durable`]
-//! (docs/reliability-kernel.md section 2): the Parquet writer streams into the
-//! temp file the commit kernel created, and the kernel syncs it, renames it and
-//! syncs the parent directory. The in-flight journal and the session document
-//! are written elsewhere and document their own level there.
-//!
-//! Every mutation takes the directory's cross-process [`FileLock`] first and
-//! the in-process write guard second, which is the one order this module uses,
-//! so no two writers can deadlock. Segment names carry the pid and a
-//! per-process sequence beside the millisecond stamp, and every temp file is
-//! created with `create_new(true)`, so two processes never share a name.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -109,31 +31,10 @@ pub(crate) const PAGE: usize = 128;
 /// Decoded pages kept at once.
 pub(crate) const CACHE_PAGES: usize = 8;
 /// The decoded-heap budget the page cache keeps beside [`CACHE_PAGES`].
-///
-/// A page's weight is [`message_size`] over its rows: a conservative estimate of
-/// the strings the decoded rows own, NOT the page's encoded Parquet size. The
-/// cache weighs what the process actually holds, and evicts from its
-/// least-recently-used end until both the page ceiling and this budget hold.
-///
-/// One in-flight page is the documented allowance: a page whose weight alone
-/// exceeds the budget is handed to its caller and NOT cached, so the cache's own
-/// byte total never exceeds this budget and at most that one page is resident.
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// The largest decoded row an append may write inline (#354).
-///
-/// 32 MiB is large enough for a screenshot carried as a data URL and small
-/// enough that one row cannot dominate its page. A larger row is REFUSED at the
-/// append boundary with [`HistoryError::Oversized`]; it is never truncated, and
-/// the caller must carry the payload as a reference (a file, an attachment id, a
-/// path) instead of inline in the log.
 pub(crate) const MAX_INLINE_ROW_BYTES: usize = 32 * 1024 * 1024;
 /// The largest window one read materializes (#354).
-///
-/// `window` and `Reader::messages` clamp a longer request to this many rows
-/// (eight decoded pages, four times the store's own window), and a caller that
-/// must walk more of the log goes through [`Reader::for_each_page`], which
-/// streams one page at a time. `prefix` uses the same page walk, so no internal
-/// read allocates the history whole.
 pub(crate) const MAX_WINDOW_ROWS: usize = 8 * PAGE;
 
 /// Segments up to this size may be read for a list preview.
@@ -154,42 +55,18 @@ const SEGMENT_BYTES: u64 = 1024 * 1024;
 /// The metadata index written beside the Parquet segments.
 const MANIFEST: &str = "manifest.json";
 /// Bumped when the manifest shape changes.
-///
-/// Version 2 records the history schema version and validates every entry
-/// against its Parquet footer (#356). A version 1 manifest is still read (its
-/// missing fields default), so an older history needs no rewrite.
 const MANIFEST_VERSION: u32 = 2;
 
 /// The history schema version: it names the COLUMN SET a segment carries.
-///
-/// 2 is the current message schema (index, role, text, reasoning, error, meta,
-/// tools, images, steering, parts) and the five-column trajectory schema. Every
-/// segment records it in its Parquet key/value metadata under [`SCHEMA_KEY`],
-/// and the manifest records it beside the segment lists, so a reader can tell
-/// a file it understands from one it does not (#355 extends the check to
-/// individual columns).
 pub(crate) const SCHEMA_VERSION: u32 = 2;
 
 /// The Parquet key/value metadata key carrying [`SCHEMA_VERSION`].
 const SCHEMA_KEY: &str = "bsh.schema";
 
 /// The schema version of a file written before the metadata existed.
-///
-/// Those files have the original seven message columns at least; the reader
-/// decodes them with documented defaults, which is why the version is supported
-/// rather than unknown.
 const LEGACY_SCHEMA_VERSION: u32 = 1;
 
 /// The schema versions this build reads (#355).
-///
-/// Version 1 is the original message schema - index, role, text, reasoning,
-/// error, meta and tools - and a file written between the later additions
-/// carries a PREFIX of the current set (the intermediate eight- and nine-column
-/// shapes are the same history, read with the same defaults). Version 2 is the
-/// current ten-column message schema. The trajectory schema has never changed:
-/// its first four columns from the first version, with `ms` appended, and a
-/// legacy five-column file. A version outside this set is rejected with
-/// [`HistoryError::Schema`], never guessed at.
 pub(crate) const SUPPORTED_SCHEMA_VERSIONS: [u32; 2] = [LEGACY_SCHEMA_VERSION, SCHEMA_VERSION];
 
 /// How [`SUPPORTED_SCHEMA_VERSIONS`] reads in a schema error or a diagnosis.
@@ -260,14 +137,6 @@ impl SegmentKind {
     }
 
     /// Whether `columns` is a column set `version` promises for this kind.
-    ///
-    /// A legacy message file may carry any prefix of the current ten columns from
-    /// the original seven onwards (the eight- and nine-column shapes are the same
-    /// history); a current file must carry exactly the ten. The trajectory
-    /// accepts its first four columns as well as the full five, because `ms` was
-    /// appended to a file that already held the first four. No file may carry a
-    /// column the current set does not name, so a foreign schema is rejected even
-    /// when its first columns happen to match.
     fn accepts(self, version: u32, columns: &[String]) -> bool {
         let (expected, minimum, maximum) = match self {
             Self::Messages if version == LEGACY_SCHEMA_VERSION => (
@@ -296,10 +165,6 @@ impl SegmentKind {
 }
 
 /// The schema problem a file's version and column set have, if any (#355).
-///
-/// `found` is the `bsh.schema` value; `None` means a file written before the
-/// metadata existed, which is the legacy version by definition. The tuple names
-/// the version a report shows and the detail that names the columns.
 fn schema_problem(
     kind: SegmentKind,
     found: Option<u32>,
@@ -336,8 +201,6 @@ fn column_list<S: AsRef<str>>(columns: &[S]) -> String {
 }
 
 /// Validate one file's schema record and column set.
-///
-/// Returns the typed [`HistoryError::Schema`] a read reports, never a default.
 fn validate_schema(
     kind: SegmentKind,
     segment: &str,
@@ -356,10 +219,6 @@ fn validate_schema(
 }
 
 /// The `bsh.schema` value a segment's key/value metadata records.
-///
-/// A value that does not parse is treated as absent, so the file is validated
-/// against the legacy column set; the column check still rejects a foreign
-/// shape, so a corrupt version cannot make an unknown file readable.
 fn recorded_schema(metadata: &parquet::file::metadata::ParquetMetaData) -> Option<u32> {
     metadata
         .file_metadata()
@@ -372,17 +231,8 @@ fn recorded_schema(metadata: &parquet::file::metadata::ParquetMetaData) -> Optio
 }
 
 /// How long a mutation waits for the cross-process history lock (#353).
-///
-/// Long enough to let a peer finish a commit, short enough that a UI thread
-/// never hangs on a process that has stopped responding; the wait then becomes
-/// the typed lock error below.
 const LOCK_BUDGET: Duration = Duration::from_millis(250);
 /// Unsealed save segments allowed before a history is rewritten whole.
-///
-/// A legacy history - one save per segment, written before the manifest
-/// existed - can carry thousands of three-row files, and a page over that
-/// region opens one file per segment. Rewriting the log into sealed segments
-/// costs O(history) once and makes every later page a single open.
 #[cfg(not(test))]
 const COMPACT_AFTER_SEGMENTS: usize = 8;
 #[cfg(test)]
@@ -391,17 +241,9 @@ const COMPACT_AFTER_SEGMENTS: usize = 2;
 const COMPACTION_STALE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// A typed history failure a caller can act on instead of parsing a string.
-///
-/// The reliability kernel's Primitive 3 (#351/#355) adds the decode, schema and
-/// oversized variants; the lock variant lives here because the bounded
-/// cross-process acquire (#353) has to be distinguishable from a generic I/O
-/// error, and a caller may retry it while another process works.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum HistoryError {
     /// A present column carried a value this build cannot decode.
-    ///
-    /// The column is present, so its value is not a legacy default: it is
-    /// malformed and reported instead of silently decoded as empty (#355).
     #[error("{segment}: row {row}, column {column}: {detail}")]
     Decode {
         /// The segment file the row lives in.
@@ -414,9 +256,6 @@ pub(crate) enum HistoryError {
         detail: String,
     },
     /// A segment's schema version or column set is not one this build reads.
-    ///
-    /// An unsupported version is never guessed at, and a supported version with
-    /// the wrong columns is not decoded with defaults (#355).
     #[error("{segment}: schema {found} is not supported (supported: {supported}); {detail}")]
     Schema {
         /// The segment file.
@@ -430,10 +269,6 @@ pub(crate) enum HistoryError {
         detail: String,
     },
     /// A page or a row group could not be read.
-    ///
-    /// The group is named because a page read addresses one row group. A request
-    /// beyond the file's group count arrives here as a typed failure instead of a
-    /// panic inside the Parquet reader (#351).
     #[error("segment {segment}, row group {group}: {detail}")]
     Read {
         /// The segment file.
@@ -450,10 +285,6 @@ pub(crate) enum HistoryError {
         path: String,
     },
     /// One row is larger than the inline limit, so the append wrote nothing.
-    ///
-    /// The caller has to carry the payload as a reference (documented policy):
-    /// large text or binary belongs in a file or an attachment, not inline in
-    /// the log.
     #[error("row {row} is {bytes} bytes, above the {limit}-byte inline limit")]
     Oversized {
         /// The global row index the rejected row would have occupied.
@@ -466,9 +297,6 @@ pub(crate) enum HistoryError {
 }
 
 /// What validating a history's index against its Parquet files concluded (#356).
-///
-/// The state is part of the history, so a caller can show "the log was rebuilt"
-/// or "rows are unavailable" instead of silently serving a shorter transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum IndexState {
     /// The manifest agrees with every segment file on disk.
@@ -511,12 +339,6 @@ pub(crate) struct SegmentDiagnosis {
 }
 
 /// The offline validation report for one history directory (#356/#355).
-///
-/// Built from the manifest and the Parquet footers, plus one decoded row group
-/// at a time to validate field JSON. Memory is bounded by a row group, never the
-/// history; time is O(segments) for the metadata checks and O(rows) for the
-/// payload checks. `findings` carries both the schema verdicts and the
-/// malformed-field reports.
 #[allow(dead_code)] // the diagnostics surface a caller shows; tests prove the fields
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HistoryDiagnosis {
@@ -529,10 +351,6 @@ pub(crate) struct HistoryDiagnosis {
 }
 
 /// A [`CommitGate`] that forwards to the test gate registered for one directory.
-///
-/// Production registers nothing, so every stage passes. A test registers one
-/// gate for one history directory, which is what lets a specific stage fail for
-/// a specific history without racing the other tests in the process.
 struct DirectoryGate<'a> {
     dir: &'a Path,
 }
@@ -559,10 +377,6 @@ fn fault_gate(_dir: &Path) -> Option<Arc<dyn CommitGate>> {
 }
 
 /// The test-only fault-injection seam for history writes (#352).
-///
-/// It is keyed by the history directory, so one test can fail, say, the
-/// manifest replacement for its own scratch directory while every other test
-/// (and every other directory) commits normally.
 #[cfg(test)]
 mod fault {
     use std::collections::HashMap;
@@ -617,17 +431,8 @@ pub(crate) struct Segment {
     /// neighbours. Small tail segments stay unsealed until they reach a target.
     pub(crate) sealed: bool,
     /// Rows in each row group, in read order.
-    ///
-    /// A segment's last group is usually short, and a save appends a segment of
-    /// its own, so a global page can span a short segment and the next one. The
-    /// reader uses these counts to locate a global row across those boundaries
-    /// instead of assuming every group holds PAGE rows.
     pub(crate) group_rows: Vec<usize>,
     /// The `bsh.schema` version the file records.
-    ///
-    /// The segment list carries it so a republished manifest reports each file's
-    /// own version instead of claiming the current one for a legacy file (#355).
-    /// Zero means an older manifest did not record it.
     pub(crate) schema: u32,
 }
 
@@ -696,17 +501,10 @@ pub(crate) struct History {
     /// Rows refused by [`MAX_INLINE_ROW_BYTES`] since this handle opened (#354).
     rejected: u64,
     /// The inline limit an append enforces.
-    ///
-    /// [`MAX_INLINE_ROW_BYTES`] in production; a test injects a small one so it
-    /// can prove the boundary without allocating the real limit.
     inline_limit: usize,
 }
 
 /// An immutable snapshot of a history's segment index.
-///
-/// Reading a page from it touches only the Parquet files, so the snapshot is
-/// Send and can travel to the background executor while the UI thread keeps
-/// the live History. Cloning is O(1) because the index itself is shared.
 #[derive(Clone)]
 pub(crate) struct Reader {
     messages: Arc<Vec<Segment>>,
@@ -721,19 +519,11 @@ impl Reader {
     }
 
     /// A global row range of messages.
-    ///
-    /// A request longer than [`MAX_WINDOW_ROWS`] is clamped: one read
-    /// materializes at most that many rows, and a caller that must walk more of
-    /// the log uses [`Self::for_each_page`] (#354).
     pub(crate) fn messages(&self, from: usize, len: usize) -> Result<Vec<ChatMessage>> {
         read_range(&self.messages, from, len.min(MAX_WINDOW_ROWS))
     }
 
     /// Walk a range of messages one page at a time (#354).
-    ///
-    /// `f` receives the page's index and at most [`PAGE`] decoded rows, so a
-    /// caller can visit a history longer than [`MAX_WINDOW_ROWS`] without
-    /// materializing it. An error from `f` stops the walk and is returned.
     pub(crate) fn for_each_page<F>(&self, from: usize, len: usize, f: F) -> Result<()>
     where
         F: FnMut(usize, Vec<ChatMessage>) -> Result<()>,
@@ -775,10 +565,6 @@ pub(crate) enum Compaction {
 }
 
 /// The trajectory a [`History::replace_from`] leaves behind.
-///
-/// `segments` is the whole new index, `replaced` the files it no longer lists
-/// (the caller archives and removes them with the message segment), and
-/// `tool_rows` the row count the new segment list holds.
 struct TrajectoryTail {
     segments: Vec<Segment>,
     replaced: Vec<PathBuf>,
@@ -792,14 +578,6 @@ impl History {
     }
 
     /// Remove a session's history directory and every lock file beside it.
-    ///
-    /// `hostkit` never deletes a lock file - removing one races with a process
-    /// already holding it - so a directory that is removed leaves `<id>.lock`
-    /// beside itself with nothing left to guard. Every archived or purged chat
-    /// used to add one, and a machine that ran for a while accumulated a wall
-    /// of them beside the histories that still exist. A lock another process
-    /// still holds is not removed here (Windows refuses it); the next open
-    /// collects it with [`sweep_orphan_locks`].
     pub(crate) fn remove_dir(dir: &Path) {
         let _ = fs::remove_dir_all(dir);
         // A killed compaction can leave its half-built siblings behind, and each
@@ -811,18 +589,6 @@ impl History {
     }
 
     /// Open a history over its directory. Missing files are an empty history.
-    ///
-    /// The manifest answers the common case, but every entry is validated
-    /// against its Parquet footer (#356). A stale or missing manifest is
-    /// rebuilt from the footers without touching a data file; rows that cannot
-    /// be accounted for leave the manifest in place and the history in
-    /// [`IndexState::Unavailable`].
-    ///
-    /// Repair is a mutation, so it needs the directory's cross-process lock. A
-    /// lock that is busy means another live process owns the directory: this
-    /// call keeps reading (from a scan) and lets the owner publish the repair.
-    /// The crash-recovery rename of an interrupted swap is part of the repair,
-    /// so it too is left to the live owner when the lock is busy.
     pub(crate) fn open(dir: PathBuf) -> Self {
         let repair_lock = FileLock::try_acquire(&dir).ok();
         let lock_held = repair_lock.is_some();
@@ -848,11 +614,6 @@ impl History {
     }
 
     /// Build the index from a manifest verdict plus the unlisted tail files.
-    ///
-    /// Files the manifest does not list are the unsealed tail written since the
-    /// last commit. They are few (the seal target bounds them), so only their
-    /// footers are opened. An unreadable tail file is not skipped silently: the
-    /// history reports it as unavailable.
     fn with_tail(dir: PathBuf, mut index: Index) -> Self {
         let messages = scan_missing(&dir, "msg", &index.listed);
         let trajectory = scan_missing(&dir, "traj", &index.listed);
@@ -874,12 +635,6 @@ impl History {
     }
 
     /// Rebuild the index from Parquet footers after a repairable manifest.
-    ///
-    /// Footers are the only thing read and no data file is modified. When the
-    /// rebuild accounts for every row the manifest promised, a fresh manifest
-    /// is published atomically (when this call holds the cross-process lock).
-    /// When it cannot, the manifest is kept and the history reports
-    /// [`IndexState::Unavailable`] rather than silently shortening the log.
     fn rebuild(dir: PathBuf, repair: Repair, lock_held: bool) -> Self {
         let messages = scan_detailed(&dir, "msg", None, true);
         let trajectory = scan_detailed(&dir, "traj", None, true);
@@ -935,10 +690,6 @@ impl History {
     }
 
     /// The offline validation report for this history's directory (#356).
-    ///
-    /// The walk reads the manifest and each segment's Parquet footer, never a
-    /// payload, so its cost is bounded by the segment count. It runs under the
-    /// read guard, so it cannot observe a half-finished swap.
     #[allow(dead_code)] // the diagnostics surface a caller shows; tests prove it
     pub(crate) fn diagnosis(&self) -> HistoryDiagnosis {
         let _guard = self.read_guard();
@@ -952,11 +703,6 @@ impl History {
     }
 
     /// Take the directory's cross-process lock, waiting at most [`LOCK_BUDGET`].
-    ///
-    /// Every mutation calls this BEFORE it takes the in-process write guard.
-    /// That is the module's one lock order (file lock, then write guard), so two
-    /// writers can never deadlock; a thread that will not get the file lock
-    /// returns the typed [`HistoryError::Locked`] instead of holding the guard.
     fn lock_directory(&self) -> Result<FileLock> {
         FileLock::acquire_bounded(&self.dir, LOCK_BUDGET).map_err(|error| match error {
             DurableError::Locked { path } => anyhow::Error::new(HistoryError::Locked { path }),
@@ -980,10 +726,6 @@ impl History {
     }
 
     /// Whether this history should be rewritten into sealed segments once.
-    ///
-    /// A legacy history is one whose index had to be created by scanning: its
-    /// segments are the old one-save-one-file shape. A history that gained a
-    /// scattered tail later is caught by the segment threshold.
     pub(crate) fn needs_compaction(&self) -> bool {
         if self.rows == 0 && self.trajectory_rows == 0 {
             return false;
@@ -1059,10 +801,6 @@ impl History {
     }
 
     /// Write the manifest for a candidate list before it is committed.
-    ///
-    /// Level: Durable. Publishing is a mutation, so every caller already holds
-    /// the directory's cross-process lock (append/seal, compaction, rewrite) or
-    /// took it for the repair (open).
     fn write_manifest_with(&self, messages: &[Segment], trajectory: &[Segment]) -> Result<()> {
         write_manifest_at(&self.dir, messages, trajectory, self.legacy)
     }
@@ -1129,10 +867,6 @@ impl History {
     }
 
     /// What the page cache holds and what the append boundary refused (#354).
-    ///
-    /// The report a caller or a metric exposes, so cache bytes, evictions and
-    /// oversized-row behaviour are observable instead of inferred from a page
-    /// count.
     #[allow(dead_code)] // the diagnostics surface a caller shows; tests prove it
     pub(crate) fn cache_stats(&self) -> CacheStats {
         let cache = self.cache.borrow();
@@ -1146,10 +880,6 @@ impl History {
 
     /// A handle whose append boundary enforces `limit` instead of
     /// [`MAX_INLINE_ROW_BYTES`] (test-only).
-    ///
-    /// The production limit is 32 MiB, and a test must not allocate that much to
-    /// prove the boundary; this override keeps the test at a few kilobytes while
-    /// exercising the same check.
     #[cfg(test)]
     pub(crate) fn with_inline_limit(mut self, limit: usize) -> Self {
         self.inline_limit = limit;
@@ -1184,10 +914,6 @@ impl History {
     }
 
     /// A window read with the caller already holding the read guard.
-    ///
-    /// A request longer than [`MAX_WINDOW_ROWS`] is clamped, so one window never
-    /// materializes more than that many rows (#354); `prefix` and
-    /// [`Reader::for_each_page`] are the streaming paths.
     fn window_at(&self, from: usize, len: usize) -> Result<Vec<ChatMessage>> {
         let len = len.min(MAX_WINDOW_ROWS);
         let mut rows = Vec::with_capacity(len.min(PAGE));
@@ -1207,10 +933,6 @@ impl History {
     }
 
     /// One page of trajectory rows counted from the newest.
-    ///
-    /// The trace opens at the live end and pages upward, so its first page is
-    /// the last one. The older page it asks for next is prepended, which keeps
-    /// the rendered order oldest-to-newest.
     #[cfg(test)]
     pub(crate) fn trajectory_page_from_end(&self, page: usize) -> Result<Vec<ToolRow>> {
         let _guard = self.read_guard();
@@ -1223,15 +945,6 @@ impl History {
     }
 
     /// The rows written BEFORE the loaded window, read page by page.
-    ///
-    /// A rewrite has to keep them: the in-memory window starts part way into the
-    /// log, and rebuilding the log from the window alone would silently drop
-    /// every page above it.
-    ///
-    /// The read streams through the page walk (#354): every row is decoded once,
-    /// one page at a time, and the cache is not filled with pages the caller has
-    /// already passed. The returned Vec is the caller's own materialization, so
-    /// the walk never allocates a second copy of the log.
     pub(crate) fn prefix(&self, rows: usize) -> Result<Vec<ChatMessage>> {
         let _guard = self.read_guard();
         let rows = rows.min(self.rows);
@@ -1245,13 +958,6 @@ impl History {
 
     /// Replace the whole log with these rows: a truncation, a compaction, or a
     /// session migrated from a document that still embedded its transcript.
-    ///
-    /// The replacement is built in a sibling directory and swapped in by
-    /// renaming that directory over this one, exactly as [`Self::compact`]
-    /// does. Deleting the live directory first - what this used to do - left a
-    /// window in which a kill lost the ENTIRE conversation, not only the rows
-    /// being written. A crash now leaves either the original log or the
-    /// finished one, never neither.
     pub(crate) fn rewrite(&mut self, messages: &[ChatMessage]) -> Result<()> {
         let _file_lock = self.lock_directory()?;
         let lock = Arc::clone(&self.lock);
@@ -1268,13 +974,7 @@ impl History {
         fs::create_dir_all(&temporary)
             .with_context(|| format!("creating {}", temporary.display()))?;
         let wrote = (|| -> Result<()> {
-            // A fresh history over the sibling writes the replacement's
-            // segments and index; the live directory is untouched while it
-            // builds.
             let mut fresh = History::open(temporary.clone());
-            // The replacement re-appends rows the log already holds (or the
-            // caller's own replacement), so the inline limit is not re-applied:
-            // `append` checks it, `append_locked` is the write itself.
             fresh.append_locked(messages)?;
             // The replacement is private to this build, but publishing its
             // manifest is still a mutation and takes its own directory lock.
@@ -1315,24 +1015,6 @@ impl History {
     }
 
     /// Append the messages written since the last save, in one segment.
-    ///
-    /// Durability: the message segment and the trajectory segment are committed
-    /// at [`CommitLevel::Durable`] before this returns (see
-    /// docs/reliability-kernel.md section 2), so their contents and the
-    /// directory entries that name them survive a power loss. The manifest is
-    /// only rewritten when the unsealed tail reaches a seal target, and that
-    /// publication is durable too.
-    ///
-    /// Locking: the directory's cross-process file lock is taken first and the
-    /// in-process write guard second, which is the one order every mutation
-    /// uses (#353). Another process holding the lock yields the typed
-    /// [`HistoryError::Locked`] after a bounded wait instead of blocking.
-    ///
-    /// The inline limit is checked first (#354): a row above
-    /// [`MAX_INLINE_ROW_BYTES`] is refused with [`HistoryError::Oversized`]
-    /// before a lock is taken or a directory is created. A rewrite re-appends
-    /// rows the log already holds, so it deliberately skips this check: an older
-    /// history must stay rewritable even if it predates the limit.
     pub(crate) fn append(&mut self, messages: &[ChatMessage]) -> Result<()> {
         if messages.is_empty() {
             return Ok(());
@@ -1347,10 +1029,6 @@ impl History {
     }
 
     /// An append with the caller already holding the write guard.
-    ///
-    /// This is the WRITE; the inline limit is checked by [`Self::append`], the
-    /// public boundary. A rewrite calls this directly so a legacy row is carried
-    /// through unchanged instead of being refused by a limit it predates.
     fn append_locked(&mut self, messages: &[ChatMessage]) -> Result<()> {
         if messages.is_empty() {
             return Ok(());
@@ -1399,13 +1077,6 @@ impl History {
             self.unsealed_trajectory_rows += tools.len();
             self.unsealed_trajectory_bytes += bytes;
         }
-        // A save does not rewrite the whole manifest: the new segment is an
-        // unlisted tail file that the next open discovers. Sealing is the only
-        // operation that commits a manifest, so a save stays O(new rows).
-        //
-        // A history whose index is unavailable does not seal: publishing a
-        // manifest from the readable tail would replace the manifest that still
-        // names the missing rows (#356).
         if !matches!(self.state, IndexState::Unavailable { .. }) {
             let _ = self.seal_tail();
         }
@@ -1414,26 +1085,6 @@ impl History {
     }
 
     /// Replace the log from `start` with `messages`, writing one live segment.
-    ///
-    /// A turn mutates the row it is still streaming - the answer text, a tool
-    /// result that just landed - so the row the log ends on changes while the
-    /// conversation above it does not. Rewriting the whole log for that (what
-    /// [`Self::rewrite`] does) costs the log's size on every save; this costs
-    /// the changed rows, so a save can run WHILE the turn runs and a long turn
-    /// no longer waits for its end to reach the disk.
-    ///
-    /// `drop_tools` is how many trajectory rows the replaced message rows
-    /// produced. The trajectory is a pure function of the message log, so the
-    /// replacement cuts exactly those rows from its tail.
-    ///
-    /// The inline limit is not re-applied, exactly as [`Self::rewrite`] skips
-    /// it: the replacement re-writes rows the log already holds, and an older
-    /// or growing row must stay writable even past [`MAX_INLINE_ROW_BYTES`].
-    ///
-    /// Returns `false` - without touching anything - when the replacement is
-    /// not one live segment wide: `start` lands in a sealed segment, or the
-    /// trajectory cut reaches into one. The caller then rewrites the whole
-    /// log, which was the previous behaviour.
     pub(crate) fn replace_from(
         &mut self,
         start: usize,
@@ -1465,9 +1116,6 @@ impl History {
         if start == count && messages.is_empty() {
             return Ok(true);
         }
-        // The live segment the replacement starts in: the first whose range
-        // ends after `start`. `start == count` has none, and the new segment
-        // begins at the log's end, exactly as an append would.
         let keep = match self
             .messages
             .iter()
@@ -1479,9 +1127,6 @@ impl History {
         };
         fs::create_dir_all(&self.dir)
             .with_context(|| format!("creating {}", self.dir.display()))?;
-        // Rows between the kept segments and `start` are the log's own: they
-        // are read back from the segment being replaced and written once with
-        // the replacement, so a save never materializes the whole history.
         let from = self.messages[..keep]
             .last()
             .map_or(0, |segment| segment.start + segment.rows);
@@ -1533,9 +1178,6 @@ impl History {
             .chain(tail.replaced.iter().cloned())
             .collect();
         let archived = archive_files(&old)?;
-        // Install the candidate index before replacing the live lists: if the
-        // manifest cannot be written, the new files are removed and the old
-        // ones put back, so the previous manifest stays the truth.
         if let Err(error) = self.write_manifest_with(&next, &tail.segments) {
             restore_files(&old, &archived);
             let _ = fs::remove_file(&path);
@@ -1564,10 +1206,6 @@ impl History {
     }
 
     /// The trajectory with its last `drop_tools` rows replaced by `tools`.
-    ///
-    /// The replacement writes one unsealed segment, so the cut may reach back
-    /// over whole segments but not into a sealed one: `None` asks the caller
-    /// for a whole-log rewrite instead.
     fn replace_trajectory_tail(
         &self,
         drop_tools: usize,
@@ -1628,9 +1266,6 @@ impl History {
     }
 
     /// Rows and bytes the message tail holds beyond the last sealed segment.
-    ///
-    /// A replacement rewrites segments, so the tail tallies an append updates
-    /// incrementally are recomputed from the segment list it installed.
     fn unsealed_totals(&self) -> (usize, u64) {
         let first = self
             .messages
@@ -1658,12 +1293,6 @@ impl History {
     }
 
     /// Refuse an append whose rows exceed [`MAX_INLINE_ROW_BYTES`] (#354).
-    ///
-    /// The check runs BEFORE the directory's lock is taken, before its directory
-    /// is created and before a segment is named, so a refused append writes
-    /// nothing at all. The typed error's `row` is the
-    /// GLOBAL index the refused row would have taken, so a batch with one
-    /// oversized row points at that row rather than at the batch.
     fn check_inline_limit(&mut self, messages: &[ChatMessage]) -> Result<()> {
         let Some((offset, bytes)) = first_oversized(messages, self.inline_limit) else {
             return Ok(());
@@ -1677,12 +1306,6 @@ impl History {
     }
 
     /// Merge a small unsealed tail into one large sealed segment.
-    ///
-    /// Saves stay O(new rows), but a history does not accumulate one file per
-    /// turn forever: once the unsealed tail reaches a row or byte target it is
-    /// rewritten once as a sealed segment. The manifest is installed before the
-    /// old files are removed, so an interrupted seal leaves the previous
-    /// manifest pointing at files that still exist.
     fn seal_tail(&mut self) -> Result<()> {
         self.seal_messages()?;
         self.seal_trajectory()?;
@@ -1732,9 +1355,6 @@ impl History {
             schema: SCHEMA_VERSION,
         });
         let archived = archive_files(&old)?;
-        // Install the candidate index before replacing the live list. If the
-        // manifest cannot be written, the new file is removed and the old tail
-        // is put back, so the previous manifest stays the truth.
         if let Err(error) = self.write_manifest_with(&candidate, &self.trajectory) {
             restore_files(&old, &archived);
             let _ = fs::remove_file(&path);
@@ -1809,21 +1429,7 @@ impl History {
 
     /// Rewrite the whole log into sealed segments, once, for a history that
     /// predates the manifest or carries a scattered tail.
-    ///
-    /// The rewrite is built in a sibling directory and swapped in by renaming
-    /// that directory over this one, so a crash leaves either the original log
-    /// or the finished one - never a half-written mix. A marker file makes a
-    /// concurrent compaction from a second window stand down instead of racing.
-    ///
-    /// Row order, every message field (images included) and the trajectory are
-    /// preserved by reading both logs back page by page while the new segments
-    /// are written. A compacted history is therefore already sealed: calling
-    /// this again is a no-op.
     pub(crate) fn compact(&mut self) -> Result<Compaction> {
-        // The whole compaction - build, swap and marker - runs under the
-        // directory's cross-process lock. A peer that is already rewriting this
-        // history is not an error: compaction is an optimization, so this call
-        // stands down (Busy) instead of waiting on a possibly long rewrite.
         let _file_lock = match self.lock_directory() {
             Ok(lock) => lock,
             Err(error) if is_locked(&error) => return Ok(Compaction::Busy),
@@ -1834,11 +1440,6 @@ impl History {
         if matches!(self.state, IndexState::Unavailable { .. }) {
             return Ok(Compaction::Noop);
         }
-        // A seal that died between archiving and committing leaves .old files
-        // nothing lists; they are debris either way. The sweep removes temp and
-        // archive debris too, so it must run under both locks: every temp name
-        // carries a pid and a sequence, and a live writer holds the locks, so
-        // anything it finds here belongs to a process that is gone.
         {
             let lock = Arc::clone(&self.lock);
             let _guard = lock
@@ -1882,11 +1483,6 @@ impl History {
                 return Err(error);
             }
         };
-        // A save may have appended a turn while the rewrite ran. The swap would
-        // take the live directory away with that row still unread, so the final
-        // check, the swap and a save serialize on the directory's lock: a save
-        // that lands first is seen here and stands the compaction down, one
-        // that lands second waits for the new directory.
         let lock = Arc::clone(&self.lock);
         let swap_guard = lock
             .write()
@@ -1928,9 +1524,6 @@ pub(crate) fn compact_directory(dir: &Path) -> Result<Compaction> {
 }
 
 /// What the page cache holds now, and what an append refused (#354).
-///
-/// `bytes` is the decoded-heap ESTIMATE of the resident pages, not the size of
-/// their Parquet bytes, so it is comparable to the budget the cache enforces.
 #[allow(dead_code)] // the diagnostics surface a caller shows; tests prove it
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CacheStats {
@@ -1996,10 +1589,6 @@ impl PageCache {
     }
 
     /// Cache one decoded page, then evict until both bounds hold.
-    ///
-    /// A page whose own weight exceeds the budget is not cached at all: it is
-    /// served to its caller as the single in-flight page, so the cache's byte
-    /// total never exceeds [`CACHE_BYTES`] even for one enormous page.
     fn put(&mut self, page: usize, rows: Vec<ChatMessage>, decoded: usize) {
         self.decoded += decoded;
         let weight = rows.iter().map(message_size).sum::<usize>();
@@ -2045,15 +1634,9 @@ pub(crate) struct ToolRow {
 }
 
 /// One process-wide sequence for the names this module creates.
-///
-/// Segment ids, archive names and debris names carry it beside the pid, so two
-/// processes (and a clock that jumps backwards) cannot choose the same name.
 static NAME_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// A millisecond stamp that never repeats within this process.
-///
-/// Wall clock alone is not enough: two saves in one millisecond, or a clock
-/// that steps backwards, would otherwise pick the same segment id.
 fn next_stamp() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = SystemTime::now()
@@ -2071,11 +1654,6 @@ fn next_stamp() -> u64 {
 }
 
 /// A segment path no existing file occupies.
-///
-/// The name is `prefix-<stamp:013>-<pid:05>-<seq:03>.parquet`. The pid and the
-/// per-process sequence are what keep two processes apart; if the chosen path
-/// already exists (a copied directory, a clock anomaly) the sequence is bumped
-/// rather than letting the commit rename over an existing segment.
 fn segment_path(dir: &Path, prefix: &str) -> PathBuf {
     loop {
         let sequence = NAME_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2101,11 +1679,6 @@ fn unique_suffix() -> String {
 }
 
 /// The numeric first field of a segment name, legacy or current shape.
-///
-/// `msg-999.parquet` gives 999 and `msg-0000000000123-1234-000.parquet` gives
-/// 123, so a migrated history and the segments written after it still sort in
-/// write order. u64::MAX marks a name with no numeric first field, which sorts
-/// last and makes the manifest validator reject the entry instead of guessing.
 fn stamp_of(name: &str) -> u64 {
     let stem = name.strip_suffix(".parquet").unwrap_or(name);
     let rest = stem.split_once('-').map_or(stem, |(_, rest)| rest);
@@ -2124,10 +1697,6 @@ fn is_locked(error: &anyhow::Error) -> bool {
 }
 
 /// Move a seal's old files aside before its manifest is installed.
-///
-/// A crash between the manifest write and the delete would otherwise leave the
-/// old `.parquet` files as unlisted tail files, which the next open would read
-/// as duplicate rows. `.parquet.old` is ignored by the scanners.
 fn archive_files(old: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let archived: Vec<PathBuf> = old.iter().map(|path| archive_path(path)).collect();
     for (index, (from, to)) in old.iter().zip(archived.iter()).enumerate() {
@@ -2142,9 +1711,6 @@ fn archive_files(old: &[PathBuf]) -> Result<Vec<PathBuf>> {
 }
 
 /// The name one old segment is moved aside to.
-///
-/// `.msg-000001.parquet.old-<pid>-<seq>` is ignored by the scanners and unique
-/// per process, so a second process's debris never shares it.
 fn archive_path(path: &Path) -> PathBuf {
     let name = path
         .file_name()
@@ -2161,11 +1727,6 @@ fn restore_files(old: &[PathBuf], archived: &[PathBuf]) {
 }
 
 /// The write lock for one history directory.
-///
-/// Every History opened on the same path in this process gets the same lock,
-/// which is what lets a save and a compaction's check-and-swap serialize while
-/// the long rewrite still runs outside it. A weak registry keeps the map from
-/// holding a directory's lock after its last History is dropped.
 fn history_lock(dir: &Path) -> Arc<RwLock<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<RwLock<()>>>>> = OnceLock::new();
     let registry = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -2181,10 +1742,6 @@ fn history_lock(dir: &Path) -> Arc<RwLock<()>> {
 }
 
 /// Remove the lock file of a private build directory.
-///
-/// A build sibling is named with the pid, so only this process can have locked
-/// it; the lock file is not shared with a live writer and must not outlive the
-/// directory, or it becomes debris beside the live history directory.
 fn drop_build_lock(build: &Path) {
     let _ = fs::remove_file(sibling(build, "lock"));
 }
@@ -2239,9 +1796,6 @@ fn sweep_siblings(dir: &Path, suffix: &str) {
 }
 
 /// Sweep only rebuild siblings old enough to be a killed process's debris.
-///
-/// Unlike [`sweep_siblings`], a second window may be building its own
-/// replacement right now, so a young sibling is left alone.
 fn sweep_stale_siblings(dir: &Path, suffix: &str) {
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
         return;
@@ -2271,14 +1825,6 @@ fn sweep_stale_siblings(dir: &Path, suffix: &str) {
 }
 
 /// Remove the lock files a session that no longer exists left behind.
-///
-/// Called when a store opens: it collects the debris a machine accumulated
-/// before [`History::remove_dir`] existed, and the lock file a live process was
-/// still holding when its session was deleted.
-///
-/// Only an orphan older than [`COMPACTION_STALE`] goes: another process may be
-/// creating a session's files this second, and its lock file appears before the
-/// document, or the history directory, that names it.
 pub(crate) fn sweep_orphan_locks(session_dir: &Path) {
     sweep_orphan_locks_older_than(session_dir, COMPACTION_STALE);
 }
@@ -2339,11 +1885,6 @@ fn remove_if_stale(path: &Path, age: Duration) {
 }
 
 /// Put the original back if a compaction died between the two renames.
-///
-/// The swap renames the live directory aside, then renames the finished one
-/// into place. A crash in that window leaves the original as a backup sibling
-/// and no live directory; the next open restores it rather than reading an
-/// empty history.
 fn recover_swap(dir: &Path) {
     if dir.exists() {
         return;
@@ -2424,10 +1965,6 @@ impl Drop for CompactionGuard {
 }
 
 /// Write a history's messages as sealed segments into a fresh directory.
-///
-/// The source is walked one page at a time (#354), so the rewrite never reads
-/// the history whole: a pending segment bounded by SEGMENT_ROWS and
-/// SEGMENT_BYTES is the most it holds beside the page in hand.
 fn compact_messages(source: &History, dir: &Path) -> Result<Vec<Segment>> {
     let mut segments = Vec::new();
     let mut pending: Vec<ChatMessage> = Vec::new();
@@ -2535,12 +2072,6 @@ fn reindex(segments: &mut [Segment]) -> usize {
 }
 
 /// Write the metadata index for a directory atomically and durably.
-///
-/// Level: Durable (docs/reliability-kernel.md section 2). The bytes go through
-/// [durable::commit], so the manifest is synced, renamed over the previous one
-/// and its directory entry is synced; a failure at any stage leaves the
-/// previous manifest intact. Callers hold the directory's cross-process lock
-/// because publishing an index is a mutation (#353).
 fn write_manifest_at(
     dir: &Path,
     messages: &[Segment],
@@ -2646,9 +2177,6 @@ enum ListCheck {
 }
 
 /// Read the manifest and validate it against the segment files (#356).
-///
-/// Bounded cost: the manifest plus one Parquet footer per listed segment, never
-/// a payload decode. The manifest still saves decoding, not the footer reads.
 fn read_manifest(dir: &Path) -> ManifestRead {
     let Some(manifest) = load_manifest(dir) else {
         if !has_segments(dir) {
@@ -2779,9 +2307,6 @@ fn check_list(
             ));
         }
         if footer.rows == 0 {
-            // The file exists but holds no rows while the manifest promises
-            // some: those rows cannot be accounted for, so this is not a
-            // repairable stale count.
             return ListCheck::Lost(format!("segment {name} reports no rows"));
         }
         if footer.rows != entry.rows
@@ -2960,10 +2485,6 @@ fn scan_detailed(
 }
 
 /// The segment files of one kind in a directory, in write order.
-///
-/// The key is the numeric stamp with the name as the tie-break, so a legacy
-/// three-digit name and a millisecond name sort correctly: text order alone put
-/// migrated history after the pages that followed it.
 fn segment_files(dir: &Path, prefix: &str) -> Vec<(String, PathBuf)> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -2984,19 +2505,6 @@ fn segment_files(dir: &Path, prefix: &str) -> Vec<(String, PathBuf)> {
 }
 
 /// Walk a history directory and report per-segment validity (#356/#355).
-///
-/// This is the offline validation path, and its cost is stated honestly: the
-/// manifest, each segment's Parquet footer, and - for a supported file - every
-/// row group decoded once to validate its field JSON. Memory is bounded by one
-/// row group at a time, never the history, but the walk is O(rows) in time; the
-/// manifest check alone is O(segments). Every problem is a `findings` entry:
-///
-/// * a malformed field reads `<file>: row <n>, column <name>: <detail>`, the
-///   same text the typed [`HistoryError::Decode`] carries, and a later group
-///   still reports its own problem instead of being abandoned;
-/// * an unsupported schema version or column set is reported per segment;
-/// * a finding never stops the walk, so one bad row group does not hide the
-///   rest of the diagnosis.
 #[allow(dead_code)] // the diagnostics surface a caller shows; tests prove it
 pub(crate) fn diagnose(dir: &Path) -> HistoryDiagnosis {
     let mut findings = Vec::new();
@@ -3074,10 +2582,6 @@ pub(crate) fn diagnose(dir: &Path) -> HistoryDiagnosis {
                             .to_string(),
                         );
                     } else if footer.rows > 0 {
-                        // A supported file is decoded one row group at a time,
-                        // so a malformed field is a finding instead of a silent
-                        // default (#355). Memory stays bounded by one row group;
-                        // time is O(rows), unlike the footer-only checks.
                         for finding in payload_findings(&path, &name, &footer.group_rows, kind) {
                             unavailable = true;
                             findings.push(finding);
@@ -3130,9 +2634,6 @@ pub(crate) fn diagnose(dir: &Path) -> HistoryDiagnosis {
 }
 
 /// The first malformed field of each row group of one supported segment.
-///
-/// Each group is decoded on its own, so the walk's memory is bounded by a
-/// single row group and a bad group does not hide the next one (#355).
 fn payload_findings(
     path: &Path,
     segment: &str,
@@ -3155,11 +2656,6 @@ fn payload_findings(
 }
 
 /// Read a global row range across segments and short row groups.
-///
-/// A save appends a segment of its own, so most segments are shorter than PAGE
-/// and a page can begin in one segment and continue in the next. Locating by
-/// `first / PAGE` alone would read the wrong rows; this walks the actual group
-/// row counts instead.
 fn read_range(segments: &[Segment], first: usize, len: usize) -> Result<Vec<ChatMessage>> {
     let mut rows = Vec::with_capacity(len.min(PAGE));
     if len == 0 {
@@ -3238,11 +2734,6 @@ fn read_tools_range(segments: &[Segment], first: usize, len: usize) -> Result<Ve
 }
 
 /// Walk `len` rows of a message log one page at a time (#354).
-///
-/// The closure receives the page's index and the page's rows INSIDE the range,
-/// at most [`PAGE`] at once, so a caller visiting a long history never holds
-/// more than one decoded page beside what it chooses to keep. An error from `f`
-/// stops the walk and is returned unchanged. The range is clipped to `total`.
 fn walk_pages<F>(
     segments: &[Segment],
     total: usize,
@@ -3276,11 +2767,6 @@ fn file_name(path: &Path) -> String {
 }
 
 /// Decode one row group, validating the file's schema first.
-///
-/// The file's `bsh.schema` version and column set are checked BEFORE a payload
-/// is decoded (#355), so an unsupported file is the typed
-/// [`HistoryError::Schema`] rather than a column-index guess. The group's exact
-/// row count is the batch size.
 fn read_group_at(path: &Path, group: usize, rows: usize) -> Result<RecordBatch> {
     let segment = file_name(path);
     let file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -3295,9 +2781,6 @@ fn read_group_at(path: &Path, group: usize, rows: usize) -> Result<RecordBatch> 
         .map(|field| field.name().clone())
         .collect();
     validate_schema(kind, &segment, found, &columns)?;
-    // A page read addresses ONE row group; a stale or damaged index that claims
-    // more groups than the file holds must be a typed failure. Building the
-    // reader for a group past the end panics inside Parquet (#351).
     let groups = builder.metadata().num_row_groups();
     if group >= groups {
         return Err(anyhow::Error::new(HistoryError::Read {
@@ -3358,12 +2841,6 @@ fn tool_schema() -> Arc<Schema> {
 }
 
 /// The writer properties a segment (or a golden fixture) is written with.
-///
-/// Compression is one purpose; the row group boundaries come from flush(),
-/// because a row group is the page this store reads by. The key/value metadata
-/// names the column set, so a reader can reject a schema it does not know
-/// instead of guessing (#356/#355). `version` is `None` only for a golden
-/// fixture that imitates a file written before the key existed.
 fn writer_props_for(version: Option<u32>) -> WriterProperties {
     let metadata = version.map(|version| {
         vec![parquet::file::metadata::KeyValue::new(
@@ -3383,10 +2860,6 @@ fn writer_props() -> WriterProperties {
 }
 
 /// The fault-injection gate for the directory that holds `path` (#352).
-///
-/// Production registers no faults. Tests register one gate per history
-/// directory, so a specific stage fails for one history without racing the
-/// rest of the suite.
 fn directory_gate(path: &Path) -> DirectoryGate<'_> {
     DirectoryGate {
         dir: path.parent().unwrap_or_else(|| Path::new("")),
@@ -3394,16 +2867,6 @@ fn directory_gate(path: &Path) -> DirectoryGate<'_> {
 }
 
 /// Write one message segment, in row groups of at most PAGE rows.
-///
-/// Level: Durable (docs/reliability-kernel.md section 2). The Arrow writer
-/// streams straight into the temp file the commit kernel created with
-/// create_new(true), so a 64 MB segment is never buffered here; the kernel
-/// then syncs the file, hardens it, renames it into place and syncs the parent
-/// directory. A failure at any stage removes the temp and leaves the previous
-/// segments untouched.
-///
-/// Returns the rows in each group so the reader can locate a global row across
-/// short segments instead of assuming every group is PAGE rows.
 fn write_messages(path: &Path, base: usize, messages: &[ChatMessage]) -> Result<Vec<usize>> {
     let mut group_rows = Vec::new();
     durable::commit_stream(
@@ -3451,12 +2914,6 @@ fn message_chunks(messages: &[ChatMessage]) -> Vec<&[ChatMessage]> {
 }
 
 /// A cheap upper-bound estimate for one message's decoded size.
-///
-/// Three users share this one measure so they can never disagree about how big
-/// a row is: the page cache's byte budget (#354), the row-group splitter, and the
-/// append's inline limit. It counts the strings the decoded row owns plus a
-/// fixed per-row overhead, so it is an estimate of the decoded heap, not the
-/// encoded Parquet size.
 fn message_size(message: &ChatMessage) -> usize {
     128 + message.text.len()
         + message.reasoning.len()
@@ -3472,12 +2929,6 @@ fn message_size(message: &ChatMessage) -> usize {
 }
 
 /// The first row whose decoded-size estimate exceeds `limit`.
-///
-/// Returning the index and the size lets the append name the exact row in
-/// [`HistoryError::Oversized`]. The boundary is inclusive: a row of exactly
-/// `limit` bytes is allowed, and one byte more is refused. The helper takes the
-/// limit as an argument so a unit test can prove the boundary at a few
-/// kilobytes instead of allocating [`MAX_INLINE_ROW_BYTES`].
 fn first_oversized(messages: &[ChatMessage], limit: usize) -> Option<(usize, usize)> {
     messages
         .iter()
@@ -3557,10 +3008,6 @@ fn message_batch(messages: &[ChatMessage], base: usize) -> Result<RecordBatch> {
 }
 
 /// Write one trajectory segment at [CommitLevel::Durable].
-///
-/// Same pipeline and promise as [write_messages]: the Arrow writer streams into
-/// the kernel's temp file, and the kernel syncs, renames and syncs the parent
-/// directory before this returns (docs/reliability-kernel.md section 2).
 fn write_tools(path: &Path, tools: &[ToolRow]) -> Result<Vec<usize>> {
     let mut group_rows = Vec::new();
     durable::commit_stream(
@@ -3618,15 +3065,6 @@ fn tool_batch(tools: &[ToolRow], base: usize) -> Result<RecordBatch> {
 }
 
 /// Decode one message row group.
-///
-/// `segment` is the file's name and `group_start` the row index within that file
-/// the group begins at, so a malformed value can name both (#355).
-///
-/// Absence is a documented legacy default; presence is decoded strictly:
-/// `role`, `text`, `reasoning`, `tools`, `images`, `steering` and `parts` are
-/// non-nullable in the write schema, so a null there is malformed, while
-/// `error` and `meta` are nullable and a null is the legitimate absence. A
-/// present value whose JSON does not parse is a typed [`HistoryError::Decode`].
 fn decode_messages(
     batch: &RecordBatch,
     segment: &str,
@@ -3971,9 +3409,6 @@ mod tests {
             vec!["bash", "bash", "read"]
         );
 
-        // The same row gains a second call: the log replaced one row that now
-        // produced two trajectory rows, and both are cut before the three
-        // calls are written.
         let mut second = answer.clone();
         second.tools.push(ToolEvent {
             name: "write".to_string(),
@@ -4359,10 +3794,6 @@ mod tests {
 
     /// Write one message segment with an explicit column count, schema record
     /// and column set, the way an older writer left one (#355).
-    ///
-    /// `version: None` writes no `bsh.schema`, imitating a file from before the
-    /// metadata existed; `columns` lets a test build a current file that is
-    /// missing a column, which the reader must reject instead of defaulting.
     fn write_fixture(
         path: &Path,
         version: Option<u32>,
@@ -4640,10 +4071,6 @@ mod tests {
     }
 
     /// A rewrite builds its replacement beside the live log.
-    ///
-    /// The old implementation deleted the live directory first, so a kill
-    /// between the delete and the new write lost the whole conversation. A
-    /// build that cannot run must leave the original readable.
     #[test]
     fn a_failed_rewrite_keeps_the_live_log() {
         let dir = scratch("rewrite-failed");
@@ -4716,9 +4143,6 @@ mod tests {
     fn an_append_during_compaction_is_not_lost() {
         let dir = scratch("compact-race");
         let expected = legacy(&dir, 4);
-        // Open both handles on this thread: a history open writes a manifest
-        // with a process-wide temp name, so concurrent opens are not the seam
-        // this test is about.
         let append_history = History::open(dir.clone());
         let compact_history = History::open(dir.clone());
         let lock = history_lock(&dir);
@@ -5028,9 +4452,6 @@ mod tests {
     }
 
     /// A deleted history directory must not leave its lock file behind.
-    ///
-    /// `hostkit` never deletes a lock file, so removing the directory has to
-    /// take it: every archived chat used to leave one more orphan behind.
     #[test]
     fn removing_a_history_directory_takes_its_lock_file_with_it() {
         let dir = scratch("remove-lock");

@@ -1,9 +1,4 @@
 //! The signed, versioned JSON envelope every federation message travels in.
-//!
-//! The format is JSON on purpose (ADR-009): two BSH builds must be able to read
-//! each other's messages, and the bus codec (rkyv) is build-specific. The
-//! signature covers a canonical serialization with the signature field empty,
-//! so a relay cannot alter a field without invalidating the message.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -23,9 +18,6 @@ pub const PROTOCOL_MAJOR: u32 = 1;
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// Optional protocol features this build implements.
-///
-/// A feature is additive: a peer that does not know one ignores it, and a
-/// feature never widens authorization by itself.
 pub const FEATURES: &[&str] = &[
     "invoke",
     "delegate",
@@ -42,9 +34,6 @@ pub const SUPPORTED_SCHEMA_MIN: u32 = 1;
 pub const SUPPORTED_SCHEMA_MAX: u32 = 1;
 
 /// Whether a protocol string is compatible with this build.
-///
-/// The major is the compatibility unit: `bsh.fed/1` and `bsh.fed/1.x` are
-/// accepted, `bsh.fed/2` is a breaking change and is refused with a reason.
 pub fn accepts_protocol(protocol: &str) -> bool {
     protocol
         .strip_prefix("bsh.fed/")
@@ -161,9 +150,6 @@ impl Envelope {
     }
 
     /// Seal with an explicit issue time.
-    ///
-    /// Interoperability vectors call this: a signature is only reproducible
-    /// when the issue time is fixed.
     pub fn seal_at(
         message: &FederationMessage,
         sender: &NodeIdentity,
@@ -241,10 +227,6 @@ impl Envelope {
     }
 
     /// The exact bytes a signature covers.
-    ///
-    /// The signature field is empty while signing, and `serde_json` writes the
-    /// fields in declaration order (see `docs/federation-signing.md`), so two
-    /// implementations that agree on the struct agree on these bytes.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut unsigned = self.clone();
         unsigned.signature = String::new();

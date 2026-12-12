@@ -1,11 +1,4 @@
 //! Storage identity and cross-process coordination (issue #341).
-//!
-//! Two handles to "the same file" must mean one coordinator, even when the
-//! paths differ by a symlink, a relative prefix or a trailing alias.
-//! [`canonical_identity`] resolves any path to that one key. [`FileLock`]
-//! serializes commits across processes with an advisory lock on a sibling
-//! lock file; within one process the memory manager adds one async gate per
-//! identity on top.
 
 use std::fs;
 use std::io;
@@ -16,12 +9,6 @@ use fs2::FileExt;
 use crate::durable::{DurableError, IoStage};
 
 /// Resolve `path` to the one key that names its storage identity.
-///
-/// An existing path is canonicalized (symlinks resolved). A path that does not
-/// exist yet is resolved against its nearest existing ancestor, so a store and
-/// its not-yet-created sibling agree on the directory identity. The result is
-/// stable for aliases: `a/memory.jsonl` and `a/link/memory.jsonl` (where `link`
-/// points at `a`) produce the same key.
 #[must_use]
 pub fn canonical_identity(path: &Path) -> PathBuf {
     if let Ok(canonical) = fs::canonicalize(path) {
@@ -57,10 +44,6 @@ pub fn canonical_identity(path: &Path) -> PathBuf {
 }
 
 /// An advisory cross-process write lock on a sibling lock file.
-///
-/// The lock is released when the guard drops or the holding process exits, so
-/// a crash cannot strand it. The lock file itself is never deleted: removing
-/// it would race with other processes already locking the same inode.
 #[derive(Debug)]
 pub struct FileLock {
     file: fs::File,
@@ -68,12 +51,6 @@ pub struct FileLock {
 }
 
 /// Whether an OS lock call failed because another holder owns the lock.
-///
-/// Unix reports `WouldBlock` (EWOULDBLOCK) or `PermissionDenied` (EACCES).
-/// Windows reports `ERROR_LOCK_VIOLATION` (33), which std may surface as
-/// `Other`/`Uncategorized` depending on the version, so the raw code is
-/// checked too. Without this a Windows lock conflict would be a generic IO
-/// error and callers could not tell "someone else holds it" from "I/O broke".
 fn is_lock_conflict(error: &io::Error) -> bool {
     let conflict = matches!(
         error.kind(),
@@ -104,16 +81,6 @@ impl FileLock {
     }
 
     /// Acquire the lock, retrying for at most `budget` before giving up.
-    ///
-    /// This is the bounded form of a write-lock acquire: a caller that must not
-    /// block a UI thread (a history append) waits a short while for a peer to
-    /// finish and then gets the typed [`DurableError::Locked`] instead of
-    /// hanging. [`FileLock::acquire`] keeps its blocking semantics, so a
-    /// caller that wants to queue behind the holder still can.
-    ///
-    /// Only a lock conflict is retried; any other storage error (a directory
-    /// that cannot be created, a lock file that cannot be opened) is returned
-    /// immediately because waiting cannot fix it.
     pub fn acquire_bounded(
         store_path: &Path,
         budget: std::time::Duration,

@@ -1,40 +1,4 @@
 //! Local IPC transport for the Runtime Host (RFC-015).
-//!
-//! One Host serves one workspace over a private connection directory: each
-//! client creates a memory-mapped queue file in `<data-dir>/ipc/`, and the Host
-//! attaches to it. The adapter frames the Application Contract and proves the
-//! caller's identity; it adds no domain semantics of its own, so a second
-//! transport (HTTP/SSE, a future WebSocket) can carry the same requests without
-//! touching the Host.
-//!
-//! # What the transport guarantees
-//!
-//! - The connection directory lives inside the Host's private (0700) data
-//!   directory, is created 0700, and nothing is ever mapped from outside it.
-//! - Every connection's principal is the owner of the queue file it arrived on.
-//!   A client cannot claim an identity in a frame: `Hello` carries registration
-//!   data only. Only the Host user can create a file in a 0700 directory, and a
-//!   file this user does not own is refused rather than served as them.
-//! - One request frame is bounded; a frame larger than the configured cap is
-//!   refused instead of buffered.
-//! - A slow client loses its *subscription* (with `SlowConsumer`) and never
-//!   causes a committed event to be dropped: replay from the cursor is always
-//!   available.
-//! - A Host needs no descriptor per connection, so the connection count is a
-//!   configuration bound rather than a limit of the process's descriptor table.
-//! - Windows: the directory's ACL is the data directory's, which admits the
-//!   Host user, SYSTEM and Administrators. An administrator can read the data
-//!   directory anyway, so the queue is not a weaker path than the journal; the
-//!   peer principal is the Host's local user.
-//!
-//! # Lifetime
-//!
-//! A connection file is created by the client, so the Host learns of a
-//! connection by reading the directory - there is no `accept` to block in. The
-//! scan is short and the directory empty between clients, and a connection
-//! discovered there is served exactly as an accepted socket was: mapped, its
-//! owner proved, and a task per connection under the same `max_connections`
-//! semaphore.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -96,10 +60,6 @@ pub enum ServerError {
 const DRAIN_FLUSH_GRACE: Duration = Duration::from_millis(200);
 
 /// How often the Host looks for a client's connection file.
-///
-/// This is the connect latency a client sees: the file is created and
-/// published before the first frame is written, so a Host that scanned faster
-/// than this would only spend syscalls on an empty directory.
 const SCAN_INTERVAL: Duration = Duration::from_millis(5);
 
 /// The local IPC listener.
@@ -116,10 +76,6 @@ impl IpcServer {
 
     /// Create the connection directory, publish the discovery record and serve
     /// until the Host stops.
-    ///
-    /// Returns only after the discovery record is removed and every connection
-    /// task has finished, so a caller can treat the `Ok` as "no further client
-    /// can reach this Host".
     pub async fn serve(self) -> Result<(), ServerError> {
         let config = self.host.config().clone();
         self.ensure_private_paths(&config)?;
@@ -163,9 +119,6 @@ impl IpcServer {
                     Ok(Ok(queue)) => queue,
                     Ok(Err(error)) => {
                         log::warn!("runtime ipc refused {error}");
-                        // A file this build cannot attach is not a connection:
-                        // leaving it would make every later scan of the
-                        // directory carry it again, and nothing else owns it.
                         let _ = std::fs::remove_file(&path);
                         return;
                     }
@@ -174,9 +127,6 @@ impl IpcServer {
                         return;
                     }
                 };
-                // The file is the credential: its owner is the principal, and a
-                // file this user does not own is refused rather than served as
-                // them - the rule the socket's peer credentials applied.
                 let owner = queue.owner();
                 if owner != crate::runtime::authz::current_uid() {
                     log::warn!("runtime ipc refused a connection owned by another user ({owner})");
@@ -252,10 +202,6 @@ impl ConnectionDirectory {
     }
 
     /// The next connection file no scan has taken yet.
-    ///
-    /// `attached` keeps one client from being served twice between the attach
-    /// and the file's removal. It is pruned against each listing, so it tracks
-    /// the directory rather than the Host's lifetime.
     async fn next(&self, attached: &mut HashSet<PathBuf>) -> Result<PathBuf, ServerError> {
         loop {
             let files = queue::published(&self.path).map_err(|source| ServerError::Directory {
@@ -275,21 +221,12 @@ impl ConnectionDirectory {
     }
 
     /// Remove whatever a connection left behind, best effort.
-    ///
-    /// An end that can remove its own file has already done so (see
-    /// [`Queue`]); this is the Windows case, where a file stays until the last
-    /// mapping of it is gone, and it runs after every connection task ended.
     fn sweep(&self) {
         clear(&self.path);
     }
 }
 
 /// Remove every queue, and every half-made queue, in `dir` - best effort.
-///
-/// The directory is the Host's own private one, so while the Host holds the
-/// instance lock a file in it is either a connection whose client is gone or
-/// the scratch file of a create that was killed. Both are garbage, and neither
-/// is small: a queue is half a megabyte, a temp file as much again.
 fn clear(dir: &Path) {
     let queues = queue::published(dir).unwrap_or_default();
     let temps = queue::leftovers(dir).unwrap_or_default();
@@ -310,10 +247,6 @@ fn restrict(path: &Path) {
 }
 
 /// The Host's end of one connection queue.
-///
-/// Both directions are the one file, read and written in place: `Read`/`Write`
-/// syscalls are gone, so what is left is a poll of the ring, which yields to
-/// the runtime between looks rather than blocking a worker thread.
 struct HostLink {
     queue: Arc<Queue>,
     liveness: Liveness,
@@ -344,10 +277,6 @@ impl HostLink {
     }
 
     /// The next complete frame, or `None` once the client is gone.
-    ///
-    /// Nothing is consumed that does not belong to a whole frame, so a caller
-    /// that cancels this future - `select!` against a Host shutdown - resumes
-    /// on the next call with every byte it had already read.
     async fn next_frame(
         &mut self,
         frames: &mut Frames,
@@ -363,9 +292,6 @@ impl HostLink {
                 return Ok(Some(frame));
             }
             if self.queue.peer_closed() {
-                // The close and the last frame are two separate stores, so an
-                // end that closed may still have published a frame this round
-                // read. Only an empty ring for the grace window is the end.
                 if closed_for >= CLOSE_GRACE {
                     return if frames.unterminated() {
                         Err(FrameError::Unterminated)
@@ -486,9 +412,6 @@ async fn serve_connection(
         principal: ctx.principal.view.clone(),
         workspace_id: host.workspace_id(),
         capabilities: capabilities(),
-        // The bound this connection actually applies, so a client that wraps
-        // its own frames can measure against the Host's configured value
-        // rather than the compiled default.
         max_frame_bytes: max_frame,
     };
     link.write_frame(&ServerFrame::Response(ResponseFrame {
@@ -504,9 +427,6 @@ async fn serve_connection(
         client_kind(hello.client.kind)
     );
 
-    // --- request/response --------------------------------------------------
-    // The two directions are one queue, so the writer task gets its own end
-    // of it rather than a split socket half.
     let (outbound, mut outgoing) = mpsc::channel::<ServerFrame>(32);
     let mut writer_link = link.clone();
     let writer = tokio::spawn(async move {
@@ -639,11 +559,6 @@ async fn serve_connection(
 
 /// Forward one subscription's committed events and live activity to its
 /// connection writer.
-///
-/// The two streams have different failure stories. A committed event the
-/// journal dropped is recovered by replay from the client's cursor; a live
-/// activity frame that overflowed only costs the client its partial text, so it
-/// is told to reset instead of being handed a gap.
 async fn forward_subscription(
     host: RuntimeHost,
     outbound: mpsc::Sender<ServerFrame>,
@@ -651,9 +566,6 @@ async fn forward_subscription(
     mut receiver: mpsc::Receiver<EventEnvelope>,
     mut activity: broadcast::Receiver<ActivityEvent>,
 ) {
-    // Cleared when every sender is gone: the Host no longer runs turns, so a
-    // closed activity channel must not spin the select loop. Committed events
-    // still arrive until the journal closes its subscriber.
     let mut activity_open = true;
     let reason = loop {
         tokio::select! {

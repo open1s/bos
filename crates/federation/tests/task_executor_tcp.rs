@@ -1,8 +1,4 @@
 //! A TaskGraph executes through a real TCP federation session.
-//!
-//! This is the integration boundary the UI uses: a capability provider on one
-//! Node, a DelegationExecutor on another Node, real Zenoh sessions, and the
-//! task result returning through the authority graph.
 
 use std::net::TcpListener;
 use std::sync::Arc;

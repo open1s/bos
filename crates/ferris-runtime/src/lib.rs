@@ -1,8 +1,5 @@
 #![warn(missing_docs)]
 //! Standard runtimes provided by the BOS extension framework.
-//!
-//! Phase 0 defines the runtime catalog and the feature boundary. Individual
-//! runtime implementations are migrated from BSH in Phase 2.
 
 pub mod adapter;
 pub mod bridge;

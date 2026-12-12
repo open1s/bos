@@ -1,22 +1,6 @@
 #![warn(missing_docs)]
 //! The capability domain: identity, descriptors, the provider contract, and the
 //! two-level composition resolver.
-//!
-//! There are two kinds of composition, and they share one model:
-//!
-//! - **Local composition** assembles capabilities inside one Workspace. It has
-//!   one Security Kernel, one lifecycle, and one authoritative state.
-//! - **Federated composition** resolves a plan over autonomous Nodes. A remote
-//!   capability is a binding to another Node's kernel, never a local provider,
-//!   and no Workspace spans Nodes.
-//!
-//! What the two share is everything below the binding: capability ids,
-//! descriptors, the invocation contract, and the error taxonomy. What they do
-//! not share is authority, state, lifecycle, isolation, or transport.
-//!
-//! The crate is deliberately dependency-free of the agent stack: no react, no
-//! agent, no ferris, no UI. That is what lets the Composition Engine live above
-//! it without depending on a specific Agent implementation.
 
 pub mod assembly;
 pub mod catalogue;

@@ -1,11 +1,5 @@
 //! Metadata-only Skill catalogue: retrieval, dependency resolution and lazy
 //! instruction loading.
-//!
-//! Discovery operates on [SkillMetadata], never on instruction bodies. A
-//! selected Skill is resolved through [SkillIndex::load], which opens exactly
-//! one manifest, verifies its digest against the indexed entry and returns the
-//! body. This is the boundary issue #276 asks for: a catalogue can rank every
-//! Skill without retaining any of their instructions.
 
 use super::{
     MAX_SKILL_BYTES, SkillContent, SkillDependency, SkillLoader, SkillMetadata, SkillMetadataError,
@@ -141,10 +135,6 @@ impl SkillIndex {
     }
 
     /// Hybrid retrieval: lexical candidates plus an optional semantic stage.
-    ///
-    /// The semantic stage can only ADD candidates; lexical scoring remains the
-    /// baseline and the fallback. A provider error, a malformed vector or a
-    /// timeout returns the lexical ranking unchanged.
     pub fn hybrid_search(
         &self,
         query: &str,
@@ -206,9 +196,6 @@ impl SkillIndex {
         }
 
         let mut matches: Vec<SkillMatch> = by_name.into_values().collect();
-        // Documented weights: the lexical score is the primary signal, and a
-        // semantic similarity contributes at most 30 points, so an exact name
-        // match (120) is never displaced by a merely related embedding.
         matches.sort_by(|left, right| {
             let left_score = left.score as f64 + f64::from(left.semantic.unwrap_or(0.0)) * 30.0;
             let right_score = right.score as f64 + f64::from(right.semantic.unwrap_or(0.0)) * 30.0;
@@ -222,12 +209,6 @@ impl SkillIndex {
     }
 
     /// Resolve a dependency-first activation plan from the requested roots.
-    ///
-    /// The plan is deterministic: roots and dependencies are visited in name
-    /// order, duplicate edges are collapsed, and a missing required dependency,
-    /// an incompatible version or a declared conflict is an error before
-    /// anything is activated. An optional missing dependency is omitted with a
-    /// recorded reason.
     pub fn resolve(&self, roots: &[String]) -> Result<SkillPlan, SkillPlanError> {
         let mut selected: BTreeSet<String> = BTreeSet::new();
         let mut omitted: Vec<OmittedDependency> = Vec::new();
@@ -355,9 +336,6 @@ impl SkillIndex {
 }
 
 /// One Skill descriptor discovered from a federated peer or registry.
-///
-/// Discovery carries metadata only: a remote instruction body is never part of
-/// this value, and accepting the descriptor does not authorize a tool call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteSkill {
     /// Metadata advertised by the peer.
@@ -390,12 +368,6 @@ pub struct RemoteMergeReport {
 
 impl SkillIndex {
     /// Merge remote metadata deterministically.
-    ///
-    /// Local entries always win a name collision. Expired descriptors are not
-    /// presented as current. A duplicate (same name, digest and version) is
-    /// admitted once. A newer remote revision replaces an older remote one;
-    /// equal versions keep the lexicographically earlier peer, so the result
-    /// does not depend on arrival order.
     pub fn merge_remote(
         &mut self,
         remote: impl IntoIterator<Item = RemoteSkill>,
@@ -467,10 +439,6 @@ pub struct SkillMatch {
 }
 
 /// A provider-neutral embedding stage.
-///
-/// The Skill subsystem never depends on a vendor SDK or a vector database: a
-/// host may implement this over any model, and returning an error (or a
-/// malformed vector) makes retrieval fall back to lexical ranking.
 pub trait SemanticIndex {
     /// Embed each text, returning one vector per input in the same order.
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SemanticError>;
@@ -599,9 +567,6 @@ pub struct TrustPolicy {
 impl Default for TrustPolicy {
     fn default() -> Self {
         Self {
-            // Local and shipped Skills are trusted by default. Third-party and
-            // federated sources are opt-in, which is the conservative default
-            // for instruction supply chains.
             allowed_sources: BTreeSet::from([SkillSource::User, SkillSource::Builtin]),
             require_publisher: true,
         }
@@ -672,12 +637,6 @@ enum Visit {
 }
 
 /// Tokenize a query or document for lexical matching.
-///
-/// Tokens are lowercased, split on non-alphanumeric characters, and single
-/// ASCII characters are dropped as noise. A non-ASCII run (for example a
-/// Chinese phrase with no spaces) contributes its consecutive character
-/// bigrams, which is a deliberate, documented lexical approximation - not a
-/// substitute for the optional semantic stage.
 pub fn terms(text: &str) -> Vec<String> {
     let lowered = text.to_lowercase();
     let mut out: Vec<String> = Vec::new();
@@ -703,10 +662,6 @@ pub fn terms(text: &str) -> Vec<String> {
 }
 
 /// Lexical relevance of one Skill to a query.
-///
-/// The weights are part of the contract: exact name 120, name prefix 60, name
-/// term 25, tag 18, category 12, description 6. A name match therefore always
-/// outranks a weak metadata match.
 pub fn score_metadata(query: &str, metadata: &SkillMetadata) -> i64 {
     let normalized = query.trim().to_lowercase();
     if normalized.is_empty() {
@@ -742,8 +697,6 @@ pub fn score_metadata(query: &str, metadata: &SkillMetadata) -> i64 {
 }
 
 /// The metadata fields an embedding provider may see.
-///
-/// Instructions, paths, publishers and digests are deliberately excluded.
 fn embedding_text(metadata: &SkillMetadata) -> String {
     format!(
         "{} {} {} {}",

@@ -1,18 +1,4 @@
 //! Command-line surface of the runtime subcommands.
-//!
-//! `bsh host` is the detached authority: it owns execution until it is asked to
-//! stop, whether or not any client is watching. `bsh tui` is a client, and it
-//! starts a Host of its own only for a data directory that has none - see
-//! [`crate::runtime::embed::Authority`]. Both share the argument vocabulary
-//! (`--data-dir`, `--workspace`, `--echo`), so either process opens the same
-//! durable state whichever one happened to start first.
-//!
-//! A Host these subcommands start is configured the way `bsh` itself is: the
-//! model, endpoint, credential, persona and workspace come from `settings.toml`
-//! and the vault, so a turn typed in the terminal is the same request a turn
-//! typed in the window would send. `[agent]` in `host.toml` remains the fallback
-//! for a Host that runs with no shell configuration at all; `bsh config` writes
-//! that file as a commented template where these subcommands read it.
 
 use std::path::{Path, PathBuf};
 
@@ -150,10 +136,6 @@ options:
 struct HostOptions {
     data_dir: PathBuf,
     /// Directory `host.toml` is read from when it is not `data_dir`.
-    ///
-    /// A launch that serves one workspace keeps its durable state in that
-    /// workspace's own directory, while the configuration the reader edits stays
-    /// in the shared data root they put it in.
     config_dir: Option<PathBuf>,
     workspace: Option<PathBuf>,
     /// Directory connections are made in, when the reader named one.
@@ -197,20 +179,11 @@ impl HostOptions {
 }
 
 /// Take back the browser engines a hard-killed Host left behind.
-///
-/// Chromium is a real child process, and quitting the Host by signal skips the
-/// drop that stops it, so the next Host start is the first place a sweep can
-/// run. A live window's engine still has its parent, and the sweep leaves it
-/// alone; only a reparented one is reaped.
 fn reclaim_leftover_engines() {
     crate::browser::reap_orphans();
 }
 
 /// Stop the engines this process launched before its exit code is returned.
-///
-/// The Host is a long-running process whose browser tool can launch engines, so
-/// both runtime surfaces end the same way the window does: a sweep by this pid's
-/// markers, which cannot reach a second instance's browsers.
 fn stop_launched_engines() {
     crate::browser::stop_engines_at_exit();
 }
@@ -287,21 +260,6 @@ fn build_config(options: HostOptions) -> Result<RuntimeConfig, String> {
 }
 
 /// Tag the Host's sessions with the workspace the final root names.
-///
-/// A launch reads the registry, never writes it. The folder a shell happens to
-/// be started in - a build directory, a scratch checkout, whatever `cd` was
-/// left at - is a fact about the launch, not something the reader asked to keep
-/// in their workspace list, so the terminal (and the Host a subcommand starts)
-/// must not add a row for it. Every row a launch added that way is a workspace
-/// the window lists with a chat of its own under it, which is exactly the pile
-/// of temp workspaces and sessions a reader gets for starting a terminal.
-///
-/// A folder the window already registered keeps the id (and name) it gave it,
-/// so a chat made here is the window's chat under the window's row. A folder
-/// the registry does not know is served under the Host's derived identity
-/// instead: its chats stay in that folder's own store and out of the reader's
-/// list, the same as a scratch Host. Registering a folder is the window's
-/// gesture - opening it - and stays the reader's decision.
 fn resolve_session_workspace(config: &mut RuntimeConfig, settings: &Settings) {
     let root = config.canonical_workspace();
     let root_text = root.display().to_string();
@@ -312,9 +270,6 @@ fn resolve_session_workspace(config: &mut RuntimeConfig, settings: &Settings) {
         config.session_workspace_name = workspace.name.clone();
         return;
     }
-    // No row is minted here, so there is no id to tag the run with: the Host
-    // derives one from the root, and the chats it writes are that folder's
-    // alone.
     config.session_workspace = None;
     config.session_workspace_name = root
         .file_name()
@@ -327,10 +282,6 @@ async fn serve(config: RuntimeConfig) -> Result<(), String> {
     let host = RuntimeHost::open(config.clone())
         .await
         .map_err(|error| error.to_string())?;
-    // The model id is printed with the executor: the one thing a reader has to
-    // be able to check is which configuration the Host took. The Host decided
-    // it at open - from the echo flag, the shell's settings and `host.toml`, in
-    // that order - so the banner asks the Host rather than re-deriving it here.
     let executor = host.executor_label().to_string();
     println!(
         "bsh host: instance {} serving workspace {}",
@@ -448,15 +399,6 @@ pub(crate) fn tui_main(args: &[String]) -> i32 {
             return 2;
         }
     };
-    // The authority comes first: a client needs a Host to attach to, and when
-    // the data directory already has one this call starts nothing.
-    // The workspace to offer in the client's `@` list is the one the Host was
-    // handed - the same root the window would open - not the shell's cwd.
-    // The terminal keeps a log of its own - FILE ONLY. Its stdout is the frame
-    // it draws, so a console copy of a log line lands in the middle of the
-    // screen (measured: the mirrored debug trail made a terminal unreadable).
-    // Only the window initialised logging before, so a stalled Host or a panic
-    // in a turn task left nothing to read at all.
     let log_dir = crate::settings::dir().join("log");
     let _ = std::fs::create_dir_all(&log_dir);
     logging::init_tracing_file_only(&log_dir, "bsh");
@@ -466,9 +408,6 @@ pub(crate) fn tui_main(args: &[String]) -> i32 {
     let config = tui_config(&options);
     let workspace =
         (!config.workspace_root.as_os_str().is_empty()).then(|| config.workspace_root.clone());
-    // The runtime is built into the terminal: a Host in this process, or an
-    // attach when another process already owns the data directory. No separate
-    // child process and no endpoint for a dead Host to leave behind.
     let authority = match crate::runtime::embed::Authority::open(config.clone()) {
         Ok(authority) => authority,
         Err(error) => {
@@ -495,9 +434,6 @@ pub(crate) fn tui_main(args: &[String]) -> i32 {
 /// Parsed `bsh acp` arguments.
 struct AcpOptions {
     /// The data directory the reader named, if they named one.
-    ///
-    /// `None` is not "some other default": it is the launch that lets the
-    /// workspace choose, which is what gives each folder a Host of its own.
     data_dir: Option<PathBuf>,
     workspace: Option<PathBuf>,
     echo: bool,
@@ -537,13 +473,7 @@ impl AcpOptions {
 }
 
 /// Run `bsh acp`, the Agent Client Protocol agent an IDE drives.
-///
-/// The protocol runs over this process's own stdin and stdout, so the IDE owns
-/// our stdout: every diagnostic goes to a log file and only frames go out.
 pub(crate) fn acp_main(args: &[String]) -> i32 {
-    // The two halves share one command because they share one protocol: the
-    // IDE-facing agent is `bsh acp`, and `bsh acp connect` is the same client
-    // code BSH will use to drive an external Agent, pointed at one for real.
     if args.first().is_some_and(|arg| arg == "connect") {
         return crate::acp::client::connect_main(&args[1..]);
     }
@@ -565,21 +495,7 @@ pub(crate) fn acp_main(args: &[String]) -> i32 {
     let _ = std::fs::create_dir_all(&log_dir);
     logging::init_tracing_file_only(&log_dir, "bsh-acp");
     reclaim_leftover_engines();
-    // An editor starts this agent inside the folder it has open, and every
-    // `session/new` names that folder. Serving the desktop's last workspace
-    // instead refused each one with `unsupported_cwd`, so the editor could
-    // never start a turn: the agent serves the directory it was started in,
-    // and `--workspace` still names one outright. It is that directory itself,
-    // not a project root guessed above it: an editor opened on
-    // `<project>/target/debug` names that folder, so a Host serving `<project>`
-    // writes the agent's `a.txt` outside the folder the editor showed.
     let workspace = editor_workspace(options.workspace, std::env::current_dir().ok());
-    // One Host serves one workspace, so a data directory every folder shares
-    // hands the second editor the first editor's Host - and refuses its
-    // `session/new` for a cwd nothing serves. Keying the directory on the
-    // workspace gives each folder a Host of its own: two editors on two
-    // projects run side by side, and two editors on one project still attach to
-    // one Host and read one history.
     let base = default_data_dir();
     let data_dir = match options.data_dir {
         Some(named) => named,
@@ -604,18 +520,11 @@ pub(crate) fn acp_main(args: &[String]) -> i32 {
             return 2;
         }
     };
-    // The journal, the lock and the endpoint record name the directory this
-    // launch serves, so a second editor on another folder is visible as such
-    // instead of looking like a Host that went missing.
     log::info!(
         "acp: serving {} with data directory {}",
         config.workspace_root.display(),
         config.data_dir().display()
     );
-    // The agent is a client of the Host, so the IDE starts one command: this
-    // attaches to whatever Host already serves the data directory - another
-    // editor on the same folder, or `bsh host` pointed at it - and starts one
-    // only when there is none.
     let authority = match crate::runtime::embed::Authority::open(config.clone()) {
         Ok(authority) => authority,
         Err(error) => {
@@ -623,9 +532,6 @@ pub(crate) fn acp_main(args: &[String]) -> i32 {
             return 1;
         }
     };
-    // A session the editor loads may belong to the folder it was in before it
-    // switched projects; `base` is what names every folder this machine served,
-    // so the Host of that folder can be reached even from this one.
     let workspaces = crate::acp::hosts::WorkspaceHosts::new(base);
     let outcome = crate::acp::serve(
         config.data_dir(),
@@ -651,10 +557,6 @@ pub(crate) fn acp_main(args: &[String]) -> i32 {
 struct ConfigOptions {
     data_dir: PathBuf,
     /// Directory `settings.toml` is written to.
-    ///
-    /// The bsh home, where the window and every terminal surface read it from.
-    /// A scratch directory is how a test writes a template without touching the
-    /// reader's own configuration.
     settings_dir: PathBuf,
     force: bool,
     print_only: bool,
@@ -696,19 +598,6 @@ impl ConfigOptions {
 }
 
 /// Run `bsh config` and return its exit code.
-///
-/// A fresh machine has no configuration at all, and the first thing it does is
-/// refuse a turn: "no model configured". Guessing where that file goes is part
-/// of the problem, so the command that writes it resolves the paths the same way
-/// `bsh host`, `bsh tui` and the window read them, and says where it wrote.
-///
-/// Two files, because bsh reads two and they are not interchangeable:
-/// `settings.toml` in the bsh home is the configuration the window's panes edit
-/// and the one every surface resolves the model out of first, while the Host's
-/// `host.toml` is the fallback a machine with no model in `settings.toml` would
-/// otherwise not have. A reader who configures a machine from a terminal only is
-/// the one who never sees the panes, so leaving `settings.toml` out would hide
-/// the file that actually decides their turns.
 pub(crate) fn config_main(args: &[String]) -> i32 {
     let options = match ConfigOptions::parse(args) {
         Ok(Some(options)) => options,
@@ -725,9 +614,6 @@ pub(crate) fn config_main(args: &[String]) -> i32 {
     let host_path = RuntimeConfig::with_data_dir(&options.data_dir).config_path();
     let settings_path = options.settings_dir.join("settings.toml");
     if options.print_only {
-        // Labelled, because these are two different files for two different
-        // readers of the same model setting; a bare concatenation would let a
-        // reader pipe one over the other.
         println!("# {}", host_path.display());
         print!("{}", crate::runtime::config::TEMPLATE);
         println!("\n# {}", settings_path.display());
@@ -740,10 +626,6 @@ pub(crate) fn config_main(args: &[String]) -> i32 {
     match RuntimeConfig::with_data_dir(&options.data_dir).write_template(options.force) {
         Ok(path) => {
             println!("bsh config: wrote {}", path.display());
-            // The precedence, not just the location: a machine whose bsh already
-            // has a model ignores [agent] here, so promising that filling it in
-            // changes the next `bsh tui` would be wrong on the very machine that
-            // runs the app.
             println!("  [agent] is the fallback for a machine whose bsh has no model of its own");
             println!(
                 "  [runtime] applies either way; `bsh host` and `bsh tui` both read this file"
@@ -774,10 +656,6 @@ pub(crate) fn config_main(args: &[String]) -> i32 {
 }
 
 /// Configuration for a Host this process would start.
-///
-/// A broken `host.toml` is reported by the client that follows instead of here:
-/// when another process already owns the data directory its settings, not these,
-/// describe the Host that is serving.
 fn tui_config(options: &TuiOptions) -> RuntimeConfig {
     let mut config = match RuntimeConfig::with_data_dir(&options.data_dir).load() {
         Ok(config) => config,
@@ -786,34 +664,18 @@ fn tui_config(options: &TuiOptions) -> RuntimeConfig {
             RuntimeConfig::with_data_dir(&options.data_dir)
         }
     };
-    // The terminal runs where it was started: the folder `bsh tui` is invoked
-    // from is the project, so its sessions, its `@` list, its shell and its own
-    // `.bsh` document are that folder's - the way opening it in the window
-    // makes it the workspace. `--workspace` still names the folder outright, and
-    // only a shell with no readable cwd falls back to the one the desktop last
-    // had open.
     let root = launched_workspace(options.workspace.clone(), std::env::current_dir().ok());
     let settings = shell_settings(root.as_deref());
     apply_shell_settings(&mut config, &settings);
     if let Some(root) = root {
         config.workspace_root = root;
     }
-    // The terminal serves the folder it was started in, and tags its sessions
-    // with that folder's existing workspace row when there is one: a launch
-    // never registers a row of its own.
     resolve_session_workspace(&mut config, &settings);
     config.echo = options.echo;
     config
 }
 
 /// The folder the terminal's Host serves.
-///
-/// An explicit `--workspace` is the reader naming the folder, so it wins. A
-/// terminal started without one serves the project its directory belongs to: a
-/// shell in a checkout is the same statement the window's picker makes, and a
-/// Host that served some other folder would run every turn somewhere the reader
-/// is not looking. `None` leaves the decision to the shell's settings, which is
-/// the only remaining source when the cwd cannot be read.
 fn launched_workspace(explicit: Option<PathBuf>, cwd: Option<PathBuf>) -> Option<PathBuf> {
     if let Some(root) = explicit {
         // An empty flag is no flag; it must not become the process root or
@@ -825,11 +687,6 @@ fn launched_workspace(explicit: Option<PathBuf>, cwd: Option<PathBuf>) -> Option
     let canonical =
         |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let cwd = canonical(&cwd);
-    // The terminal usually starts somewhere inside the project, not at its
-    // root: `bsh tui` from `crates/bsh` must serve the repository's
-    // `<root>/.bsh`, the same store the window shows, not an empty nested one.
-    // The nearest ancestor that the window registered, or that already carries
-    // a `.bsh` store, is that root; a folder with neither is its own workspace.
     for ancestor in cwd.ancestors() {
         let registered = settings
             .global
@@ -844,21 +701,7 @@ fn launched_workspace(explicit: Option<PathBuf>, cwd: Option<PathBuf>) -> Option
 }
 
 /// The folder an editor's agent serves.
-///
-/// An editor starts the agent inside the folder it has open, and names that
-/// same folder in every `session/new`, so the directory it was started in *is*
-/// the workspace - no ancestor search. The walk [`launched_workspace`] does for
-/// the terminal is a guess about where a project root is, and taken here it
-/// overrules the one statement the editor made: opened on
-/// `<project>/target/debug`, it served `<project>`, and the agent's `a.txt`
-/// landed in `<project>` while the editor showed `<project>/target/debug`. The
-/// same guess also pointed the store at `<project>/.bsh` and the data directory
-/// at `<project>`'s Host, so the folder the editor named shared another
-/// project's history. `--workspace` still names a folder outright.
 fn editor_workspace(explicit: Option<PathBuf>, cwd: Option<PathBuf>) -> Option<PathBuf> {
-    // An empty flag is no flag: it must not become the process root, and it
-    // must not fall through to the launch directory as if `--workspace ""` had
-    // named it.
     if let Some(root) = explicit {
         return (!root.as_os_str().is_empty()).then_some(root);
     }
@@ -869,11 +712,6 @@ fn editor_workspace(explicit: Option<PathBuf>, cwd: Option<PathBuf>) -> Option<P
 }
 
 /// The shell's own configuration, read where `bsh` reads it.
-///
-/// `root` is the workspace an explicit `--workspace` names: opening that folder
-/// in the window would load its document, so that is the document which
-/// describes the agent here. A workspace with no settings file is a fresh one
-/// and resolves to the defaults, exactly as a first visit in the window would.
 fn shell_settings(root: Option<&Path>) -> Settings {
     with_workspace_document(Settings::load(), root)
 }
@@ -889,27 +727,11 @@ fn with_workspace_document(mut settings: Settings, root: Option<&Path>) -> Setti
 }
 
 /// Fold the shell's effective agent configuration into the Host's.
-///
-/// Every field comes from the one resolution the window's own build uses:
-/// [`Settings::effective`] for the model, endpoint, persona and root, and the
-/// vault for the credential. The model is written in the wire form
-/// `<provider>/<model>` because the engine registers one vendor per provider id
-/// and dispatches on that prefix, so a Host that dropped it would call a
-/// different endpoint than the window does.
-///
-/// Nothing resolves when the shell has no default model, and then `host.toml`
-/// keeps whatever it says - a Host started from a scratch data directory with no
-/// shell configuration still has one way to be configured.
 fn apply_shell_settings(config: &mut RuntimeConfig, settings: &Settings) {
     let root = settings.active_workspace_root();
     if !root.trim().is_empty() {
         config.workspace_root = PathBuf::from(root);
     }
-    // The session store is the desktop's, so the Host takes the desktop's
-    // workspace identity, its bin and the credentials a session document must
-    // never carry. These are read before the model check below: a Host with no
-    // model still owns sessions, and a session tagged with a derived id would
-    // be invisible to the window's workspace filter.
     if let Some(workspace) = settings.active_workspace() {
         config.session_workspace = Some(workspace.id.clone());
         config.session_workspace_name = workspace.name.clone();
@@ -948,9 +770,6 @@ fn apply_shell_settings(config: &mut RuntimeConfig, settings: &Settings) {
         model,
         base_url: effective.base_url.clone(),
         api_key,
-        // A persona the shell names is the configured system prompt; when it
-        // names none, a `host.toml` that names one keeps it rather than being
-        // replaced by an empty string.
         system_prompt: if effective.llm_system_prompt().trim().is_empty() {
             config.provider.system_prompt.clone()
         } else {
@@ -963,36 +782,11 @@ fn apply_shell_settings(config: &mut RuntimeConfig, settings: &Settings) {
 }
 
 /// The durable state directory the standalone surfaces share.
-///
-/// It sits in the shell's own data root - beside `settings.toml`, under the
-/// same `BSH_HOME` override - so the Host's journal, the configuration it runs
-/// and the configuration the window edits are one directory rather than a
-/// second home the reader has to find.
-///
-/// `bsh acp` keeps its state one level down, in [`workspace_data_dir`]: an
-/// editor is started once per folder, and a Host serves one folder.
 fn default_data_dir() -> PathBuf {
     crate::settings::dir().join("runtime")
 }
 
 /// The durable state directory of one workspace.
-///
-/// A Runtime Host serves one workspace, and the lock, the journal and the
-/// endpoint record under a data directory belong to that one Host. A directory
-/// every folder shares is therefore a directory whose Host belongs to whichever
-/// folder started first: the second editor attaches to it, adopts its
-/// workspace, and refuses every `session/new` with `unsupported_cwd` - the cwd
-/// the second editor sends names a folder nothing serves. Keying the directory
-/// on the workspace gives each folder a Host of its own, so two editors on two
-/// projects run side by side, and two editors on one project still share a Host
-/// (and with a `bsh tui` started there, one history).
-///
-/// The name is `<folder>-<digest>`. The digest - the first eight hex digits of
-/// SHA-256 over the canonical path - is what separates two folders that share a
-/// basename, `work/api` and `play/api`; the folder name is there so a reader
-/// can tell the directories apart in a listing. It is deliberately not a hash
-/// of a `std` hasher: this is a durable path, and it must not move when the
-/// toolchain's hasher changes.
 fn workspace_data_dir(base: &Path, root: &Path) -> PathBuf {
     let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     base.join("workspaces").join(format!(
@@ -1040,11 +834,6 @@ fn path_digest(path: &Path) -> String {
 
 /// The configuration this machine would serve `root` with, out of the default
 /// data root.
-///
-/// Exactly the shape `bsh acp` builds for the folder it was started in - the
-/// same per-workspace data directory, the same shared `host.toml`, the same
-/// workspace tag - so a second surface that reaches this folder later attaches
-/// to the very Host this opens: one folder, one store, one history.
 pub(crate) fn workspace_config(root: &Path) -> Result<RuntimeConfig, String> {
     workspace_config_under(&default_data_dir(), root)
 }
@@ -1062,13 +851,6 @@ pub(crate) fn workspace_config_under(base: &Path, root: &Path) -> Result<Runtime
 }
 
 /// Every folder this machine knows, as far as its durable records can say.
-///
-/// Two sources, because either one alone misses a real case: the workspace data
-/// directories name the folders a Host has served (see
-/// [`crate::runtime::workspace_record`]), which covers a folder an editor or a
-/// terminal opened and the window never registered; the settings registry names
-/// the folders the window registered, which covers one whose data directory the
-/// reader deleted.
 pub(crate) fn known_workspaces() -> Vec<PathBuf> {
     known_workspaces_under(&default_data_dir())
 }
@@ -1229,12 +1011,6 @@ mod tests {
 
     /// An editor's folder is the workspace the agent serves, whatever project
     /// root sits above it.
-    ///
-    /// The bug: Zed opened on `<project>/target/debug` launched the agent, the
-    /// ancestor walk found `<project>` (it carries a `.bsh` store), and the
-    /// agent's `touch a.txt` created `<project>/a.txt` - a file outside the only
-    /// folder the editor had shown. The terminal keeps that walk; the editor's
-    /// own statement wins here.
     #[test]
     fn the_editor_serves_the_folder_it_was_started_in() {
         let root = scratch("editor-root");
@@ -1393,11 +1169,6 @@ mod tests {
 
     /// The durable state moves into the workspace's directory, while `host.toml`
     /// is still read from the shared data root the reader put it in.
-    ///
-    /// This is the pair `build_config` runs for a per-workspace agent: read the
-    /// configuration where the reader keeps it, then put the journal, the audit
-    /// log, the lock and the endpoint record where this workspace's Host owns
-    /// them.
     #[test]
     fn a_relocated_host_reads_host_toml_from_the_shared_root() {
         let base = scratch("relocate-base");
@@ -1482,10 +1253,6 @@ mod tests {
 
     /// `bsh config` writes both templates, refuses to replace a file that is
     /// there, and `--force` is how a reader asks for them back.
-    ///
-    /// `--settings-dir` is what keeps this test off the reader's own
-    /// `~/.bos/bsh/settings.toml`: the home the command writes to is the same
-    /// one the window reads, which is exactly why it cannot be assumed in a test.
     #[test]
     fn the_config_command_writes_refuses_and_forces() {
         let base = scratch("config-data-dir");

@@ -1,7 +1,4 @@
 //! The opt-in knowledge surface the BSH federation node installs.
-//!
-//! Knowledge is off unless the settings enable it, and even then a peer needs an
-//! explicit grant for the matching capability. Membership alone never suffices.
 
 use std::sync::{Arc, RwLock};
 
@@ -47,9 +44,6 @@ impl KnowledgeAuthorizer for GrantKnowledgeAuthorizer {
         _purpose: KnowledgePurpose,
         scope: Option<&WorkspaceId>,
     ) -> bool {
-        // The class and the scope are authorization inputs, not decoration: a
-        // public grant never buys a workspace answer, and a workspace answer
-        // always names the workspace it is for.
         match class {
             KnowledgeClass::Public => {
                 if scope.is_some() {

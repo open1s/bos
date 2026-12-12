@@ -1,13 +1,4 @@
 //! The federation node: dual authorization, sealed invocation, and reply routing.
-//!
-//! One call crosses two independent kernels. The caller authorizes first
-//! against its own peer store; the provider authorizes again against its own.
-//! Neither decision substitutes for the other, and each Denied names which side
-//! refused.
-//!
-//! A reply that never arrives is an unknown outcome, not a failure: the request
-//! may have executed. Retrying is the caller's decision, and only an
-//! idempotency key makes it safe.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -50,10 +41,6 @@ use crate::task::{FederatedTask, TaskCreateRequest, TaskIdRequest, TaskQueue};
 pub const DEFAULT_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a discovery probe waits for a peer.
-///
-/// Discovery is a best-effort catalogue refresh every 30 seconds, so it must
-/// fail fast: using the generic 30-second reply timeout made one unreachable
-/// peer stall the whole pass and push the next pass a full interval behind.
 const DISCOVERY_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How many inbound stream messages buffer ahead of the consumer.
@@ -81,13 +68,6 @@ struct InboundStream {
 const REPLAY_CAPACITY: usize = 4096;
 
 /// What the persistent replay store was when this node started.
-///
-/// The state decides whether the node may run side-effectful requests at all:
-/// a store that exists but cannot be read is *not* replaced by an empty one
-/// (issue #349), because that would reopen a replay window after a startup
-/// failure. The node refuses such requests until an operator calls
-/// [`FederationNode::reset_replay_store`], which quarantines the unreadable
-/// file instead of overwriting it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReplayStoreState {
     /// No store file existed. The cache starts empty; a successful save makes
@@ -132,14 +112,6 @@ pub enum ReplayResetError {
 }
 
 /// Bounded, expiry-aware replay protection for inbound frames.
-///
-/// The key is scoped to the authenticated sender: a caller-supplied idempotency
-/// key is never trusted as globally unique. A message is remembered until the
-/// envelope that carried it expires, and the oldest entry is evicted when the
-/// bound is reached. Without persistence a restart forgets the cache, which is
-/// safe because envelopes carry a short validity window and cannot be replayed
-/// after it; with [`FederationNode::with_replay_persistence`] the admitted
-/// identities are also committed durably before side-effectful requests run.
 #[derive(Clone)]
 struct ReplayCache {
     inner: Arc<Mutex<ReplayInner>>,
@@ -176,10 +148,6 @@ impl ReplayCache {
     }
 
     /// Load a cache and report whether a store file existed.
-    ///
-    /// A missing file is an empty cache and `false`; anything else that cannot
-    /// be read or parsed is an error, which the node records as
-    /// [`ReplayStoreState::Unavailable`] instead of silently starting empty.
     fn load_reporting(path: &std::path::Path) -> std::io::Result<(Self, bool)> {
         let cache = Self::new();
         let text = match std::fs::read_to_string(path) {
@@ -225,12 +193,6 @@ impl ReplayCache {
     }
 
     /// Commit the admitted identities durably.
-    ///
-    /// The store records sender identities and message/idempotency keys, so it
-    /// is written owner-only on every host (issue #299). The write is atomic —
-    /// a private temp file, fsynced, then renamed over the target — so a crash
-    /// leaves either the previous complete store or the new one, never a torn
-    /// file. Concurrent commits are serialized by `save_gate` (issue #303).
     fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
         let _gate = self
             .save_gate
@@ -253,11 +215,6 @@ impl ReplayCache {
     }
 
     /// Undo one admission whose durable commit failed (issue #303).
-    ///
-    /// Only the exact keys of that admission are removed, so a refused request
-    /// leaves no trace: the sender may retry the same identity once storage
-    /// recovers. A duplicate that arrived while the commit was in flight was
-    /// already refused, which is the safe direction.
     fn forget(&self, keys: &[(NodeId, String)]) {
         let mut inner = self
             .inner
@@ -281,10 +238,6 @@ impl ReplayCache {
         if duplicate {
             return false;
         }
-        // Capacity pressure must never reopen a still-valid window: refuse the
-        // new identities instead of evicting an earlier one, so a flood cannot
-        // turn a previously accepted request into a fresh one. The caller sees
-        // a denial; the sender can retry once the window has moved on.
         if inner.seen.len().saturating_add(keys.len()) > REPLAY_CAPACITY {
             return false;
         }
@@ -297,11 +250,6 @@ impl ReplayCache {
 }
 
 /// Request kinds whose dispatch changes durable or external state.
-///
-/// With replay persistence configured, these are dispatched ONLY after the
-/// replay admission is durably committed (issue #303): a failed commit refuses
-/// the request instead of silently weakening replay protection to
-/// volatile-only.
 fn side_effectful_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -319,10 +267,6 @@ fn side_effectful_kind(kind: &str) -> bool {
 }
 
 /// Request kinds that only read state.
-///
-/// A persistence failure lets these proceed in a documented degraded mode:
-/// they cannot repeat a side effect, and their in-memory replay admission
-/// still holds for the lifetime of this process (issue #303).
 fn read_only_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -443,10 +387,6 @@ pub const MAX_IN_FLIGHT_CONTROL_PER_PEER: usize = 4;
 pub const MAX_RESOURCE_STREAMS: usize = 128;
 
 /// Independent admission budgets for the handler classes.
-///
-/// Invocations do expensive provider work, control messages are cheap but
-/// numerous, and resource streams have their own long-lived ceiling. One class
-/// saturating must not consume another class's capacity. Zero is treated as one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdmissionLimits {
     /// Global invocation handlers.
@@ -491,10 +431,6 @@ fn handler_class(kind: &str) -> HandlerClass {
 }
 
 /// The largest frame one message kind may carry.
-///
-/// The frame ceiling in the transport bounds every message; these are the
-/// tighter per-kind budgets, so a resource chunk may be large while an
-/// invoke or a control message stays small.
 pub fn kind_payload_limit(kind: &str) -> u64 {
     match kind {
         "invoke" | "result" => 256 * 1024,
@@ -594,11 +530,6 @@ impl ClassAdmission {
 }
 
 /// Admission control for spawned request handlers.
-///
-/// The inbox is bounded before dispatch; this bounds what happens after it, so
-/// a burst of valid frames cannot grow task count and retained payloads without
-/// a ceiling. A permit is held by the task and released on completion, panic,
-/// or abort. Invocation and control budgets are independent.
 #[derive(Clone)]
 struct Admission {
     invocation: ClassAdmission,
@@ -788,9 +719,6 @@ impl FederationNode {
     }
 
     /// Load and persistently bind the resource-lease store.
-    ///
-    /// Every later grant, revoke, and charge is written before it is
-    /// acknowledged; a startup load drops leases that already expired.
     pub fn with_lease_persistence(self, path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         match LeaseStore::open(&path) {
@@ -808,9 +736,6 @@ impl FederationNode {
     }
 
     /// Load and persist delegation records at `path`.
-    ///
-    /// A malformed file is reported and the node starts with an empty store
-    /// rather than refusing to run; the file is left untouched for inspection.
     pub fn with_delegation_persistence(mut self, path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         match DelegationStore::load(&path) {
@@ -830,9 +755,6 @@ impl FederationNode {
     }
 
     /// Load and persist the peer task queue at `path`.
-    ///
-    /// A malformed file is reported and the node starts with an empty queue
-    /// rather than refusing to run; the file is left untouched for inspection.
     pub fn with_task_persistence(mut self, path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         match TaskQueue::load(&path) {
@@ -966,33 +888,6 @@ impl FederationNode {
     }
 
     /// Load and persist the replay/idempotency cache across restarts.
-    ///
-    /// Expired entries are dropped at load. The persistence-failure policy is
-    /// explicit (issue #303):
-    ///
-    /// - Side-effectful request kinds (`invoke`, `delegate`,
-    ///   `delegation_cancel`, `invoke_cancel`, `knowledge_publication`,
-    ///   `artifact_cleanup`, `rotation`, `task_create`, `task_cancel`,
-    ///   `coordinator_register`) are dispatched ONLY after the admission is
-    ///   durably committed. A failed commit rolls the admission back and
-    ///   refuses the request with a typed `Unavailable` error, so the sender
-    ///   can retry the same identity once storage recovers; the protected
-    ///   operation never runs on volatile-only protection.
-    /// - Read-only kinds (`delegation_status`, `task_status`, `discover`,
-    ///   `knowledge_query`, `coordinator_topology`) proceed in a documented
-    ///   degraded mode: the in-memory admission still deduplicates within this
-    ///   process, and a read cannot repeat a side effect.
-    /// - Resource stream frames are sequenced and lease-bound; their replay
-    ///   protection is the stream sequence window plus the in-memory cache.
-    ///
-    /// Commits are atomic (private temp file + fsync + rename), owner-only on
-    /// every host, and serialized against each other.
-    ///
-    /// A store that exists but cannot be read is not replaced by an empty one
-    /// (issue #349). The node records the load error, refuses every
-    /// side-effectful request with the same typed `unavailable` refusal used for
-    /// a failed replay commit, and never writes the unreadable file. The only
-    /// recovery is the explicit [`FederationNode::reset_replay_store`].
     pub fn with_replay_persistence(mut self, path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         match ReplayCache::load_reporting(&path) {
@@ -1035,29 +930,6 @@ impl FederationNode {
     }
 
     /// Move an unreadable replay store aside and start a fresh one (issue #349).
-    ///
-    /// This is the explicit operator recovery; it refuses
-    /// ([`ReplayResetError::Healthy`]) unless the store is `Unavailable`,
-    /// because a healthy store carries the identities that keep already
-    /// admitted requests from running twice.
-    ///
-    /// The recipe:
-    ///
-    /// 1. Confirm the refusal: the node answers every side-effectful request
-    ///    with a typed `unavailable` error and never overwrites the file.
-    /// 2. Read the warning log (or the `ReplayStoreState` diagnostic through a
-    ///    host that has one) for the exact load error.
-    /// 3. Call this method. The unreadable bytes are renamed atomically to
-    ///    `<name>.corrupt-<unix-ms>` in the same directory — nothing is deleted
-    ///    — the in-memory cache is emptied, and the state becomes `Missing`.
-    /// 4. The node serves again; the first successful replay commit creates a
-    ///    new store and its state becomes `Loaded`.
-    ///
-    /// The trade is explicit: identities admitted by the moved-aside store are
-    /// no longer protected, so an envelope replayed across the reset may run
-    /// again. The reset is audited with operation `replay_store_reset`, the
-    /// quarantine path as its subject, and a reason that says prior history was
-    /// discarded.
     pub fn reset_replay_store(&mut self) -> Result<PathBuf, ReplayResetError> {
         let Some(path) = self.replay_path.clone() else {
             return Err(ReplayResetError::NotConfigured);
@@ -1158,20 +1030,12 @@ impl FederationNode {
     }
 
     /// Bound each produced resource stream at `duration` (issue #348).
-    ///
-    /// The default is [`MAX_STREAM_DURATION`]. The producer computes ONE
-    /// absolute deadline when a stream starts and selects every source read
-    /// against it, so a read that never returns cannot outlive the bound. A
-    /// test injects a short duration here instead of waiting out the default.
     pub fn with_max_stream_duration(mut self, duration: Duration) -> Self {
         self.max_stream_duration = duration;
         self
     }
 
     /// Declare what this Node publishes to authenticated peers.
-    ///
-    /// Only descriptors marked Public survive into a discovery record; passing
-    /// a Granted descriptor here is not a way to publish it.
     pub fn with_public_capabilities(mut self, capabilities: Vec<CapabilityDescriptor>) -> Self {
         self.public_capabilities = Arc::new(capabilities);
         self
@@ -1188,10 +1052,6 @@ impl FederationNode {
     }
 
     /// Revoke a peer and cancel the delegations it submitted.
-    ///
-    /// Revocation is immediate for new calls (every authorization re-reads the
-    /// shared store); this also stops the work the peer already started, and
-    /// persists the cancelled records for the audit trail.
     pub fn revoke_peer(&self, peer: &NodeId, now_ms: u64) -> usize {
         {
             let mut peers = self
@@ -1223,9 +1083,6 @@ impl FederationNode {
     }
 
     /// Ask the coordinator to register (or update) one member.
-    ///
-    /// Only the coordinator's configured administrator may do this; the
-    /// authenticated sender is the actor the coordinator checks.
     pub async fn coordinator_register(
         &self,
         coordinator: &NodeId,
@@ -1259,11 +1116,6 @@ impl FederationNode {
     }
 
     /// Claim accepted objective-only delegations for this node's shell to run.
-    ///
-    /// A delegation with a structured contract executes in the node itself; an
-    /// objective alone needs a model, so the peer's shell claims it here. The
-    /// claim moves the record to Running and persists it, so a crash after the
-    /// claim is visible rather than silently re-run.
     pub fn claim_objective_delegations(&self, now_ms: u64) -> Vec<DelegationRecord> {
         let mut store = self
             .delegations
@@ -1435,8 +1287,6 @@ impl FederationNode {
     }
 
     /// Start routing frames from this Node's inbox.
-    ///
-    /// The task owns the inbox; dropping it closes the inbox and stops routing.
     pub fn start(
         &self,
         mut inbox: tokio::sync::mpsc::Receiver<Vec<u8>>,
@@ -1555,13 +1405,6 @@ impl FederationNode {
                             .clone();
                         if let Some(load_error) = state.unavailable_reason() {
                             if side_effectful_kind(&envelope.kind) {
-                                // Fail closed (issue #349): the store that
-                                // would prove this identity was already
-                                // admitted cannot be read, so no durable
-                                // protection exists. Roll the admission back
-                                // and refuse with the same typed, retryable
-                                // error as a failed replay commit. The
-                                // unreadable file is never overwritten.
                                 replay.forget(&keys);
                                 let reason = format!(
                                     "the replay store is unavailable ({load_error}); message {} was not admitted",
@@ -1587,10 +1430,6 @@ impl FederationNode {
                                 let _ = transport.send(&envelope.sender, reply).await;
                                 continue;
                             }
-                            // Documented degraded mode: a read-only request
-                            // cannot repeat a side effect, and its in-memory
-                            // admission still deduplicates within this
-                            // process. It proceeds, and nothing is written.
                             tracing::warn!(
                                 "federation: replay store is unavailable ({load_error}); read-only {} proceeds in degraded mode",
                                 envelope.kind
@@ -1598,11 +1437,6 @@ impl FederationNode {
                         } else if let Some(path) = &replay_path {
                             if let Err(error) = replay.save(path) {
                                 if side_effectful_kind(&envelope.kind) {
-                                    // Fail closed (issue #303): the admission is
-                                    // not durable, so the protected operation
-                                    // must not run on volatile-only protection.
-                                    // Roll the admission back and refuse with a
-                                    // typed, retryable error.
                                     replay.forget(&keys);
                                     let reason = format!(
                                         "the replay admission for message {} was not durably committed: {error}",
@@ -1628,10 +1462,6 @@ impl FederationNode {
                                     let _ = transport.send(&envelope.sender, reply).await;
                                     continue;
                                 }
-                                // Documented degraded mode: a read-only request
-                                // cannot repeat a side effect, and its in-memory
-                                // admission still deduplicates within this
-                                // process, so it proceeds with a warning.
                                 tracing::warn!(
                                     "federation: replay cache {} was not written: {error}; read-only {} proceeds in degraded mode",
                                     path.display(),
@@ -1953,9 +1783,6 @@ impl FederationNode {
                         });
                     }
                     "resource" => {
-                        // Stream frames are routed inline: the stream queue is
-                        // already bounded, and dropping one for handler admission
-                        // would corrupt the stream.
                         route_resource(
                             identity.clone(),
                             Arc::clone(&transport),
@@ -1977,10 +1804,6 @@ impl FederationNode {
     }
 
     /// How many replies this Node is still waiting for.
-    ///
-    /// Every terminal path of a round trip removes its own entry, so this is
-    /// also the observable that a timeout, a failed send, or a cancelled caller
-    /// did not leave a waiter behind.
     pub fn pending_requests(&self) -> usize {
         self.pending
             .lock()
@@ -1997,10 +1820,6 @@ impl FederationNode {
     }
 
     /// How many resource streams this Node is producing right now (issue #347).
-    ///
-    /// A cancelled or timed-out stream must release its slot, so a caller can
-    /// compare this against its prior value to see that an abandoned stream
-    /// really stopped.
     pub fn active_resource_sessions(&self) -> usize {
         self.sessions
             .lock()
@@ -2021,9 +1840,6 @@ impl FederationNode {
     }
 
     /// Invoke with an explicit operation/resource scope.
-    ///
-    /// A scoped grant on either side narrows the call to these values; the
-    /// scope travels in the payload so the provider can enforce its own grant.
     pub async fn invoke_scoped(
         &self,
         peer: &NodeId,
@@ -2146,9 +1962,6 @@ impl FederationNode {
     }
 
     /// Query a peer's governed knowledge.
-    ///
-    /// The peer's authorizer decides; a refusal is a Denied, a stale query is a
-    /// Timeout, and the returned items keep their remote provenance.
     pub async fn query_knowledge(
         &self,
         peer: &NodeId,
@@ -2212,9 +2025,6 @@ impl FederationNode {
     }
 
     /// Send a signed key-rotation record to a peer.
-    ///
-    /// The envelope is signed by the successor key; the record itself is signed
-    /// by the old key, which is what the peer verifies before moving grants.
     pub async fn publish_rotation(
         &self,
         peer: &NodeId,
@@ -2246,10 +2056,6 @@ impl FederationNode {
     }
 
     /// Revoke one item this Node published, and persist the result.
-    ///
-    /// The revocation is acknowledged only after the snapshot is durably
-    /// committed (issue #339): a failed commit leaves the live store
-    /// unchanged and returns a typed storage error.
     pub fn revoke_knowledge(&self, id: &str) -> Result<bool, CapabilityError> {
         let Some(service) = &self.knowledge else {
             return Err(CapabilityError::Unavailable {
@@ -2488,9 +2294,6 @@ impl FederationNode {
     }
 
     /// Open a resource stream from a peer.
-    ///
-    /// The caller must hold the lease the peer granted; the peer enforces that
-    /// on the first chunk, so an unheld lease fails there rather than here.
     pub async fn open_resource(
         &self,
         peer: &NodeId,
@@ -2584,9 +2387,6 @@ impl FederationNode {
             }
         }
 
-        // Every open is its own generation: a lease may be reused by a later
-        // stream, and a cancel must name exactly the generation it abandons
-        // (issue #347).
         let attempt = crate::resource::next_stream_attempt();
         send_stream(
             &self.identity,
@@ -2676,9 +2476,6 @@ impl FederationNode {
     }
 
     /// The capabilities a peer publishes, as a catalogue.
-    ///
-    /// The record is verified by [Self::discover] before this builds anything,
-    /// so every descriptor here was signed by the peer that names it.
     pub async fn peer_catalogue(
         &self,
         peer: &NodeId,
@@ -2739,9 +2536,6 @@ impl FederationNode {
                     sender,
                 },
             );
-        // One guard owns cleanup for every exit: a failed send, a timeout, a
-        // dropped caller, and the success path (where routing already removed
-        // the entry, so the second removal is a no-op).
         let mut guard = PendingGuard {
             pending: Arc::clone(&self.pending),
             correlation: correlation.clone(),
@@ -2817,10 +2611,6 @@ async fn serve(
         );
     };
 
-    // Provider-side decision: the receiving kernel checks the caller, with its
-    // own grant state, regardless of what the caller already decided.
-    // A scoped grant narrows the capability to operations and resources; a
-    // scoped grant refuses a call that does not say what it touches.
     let operation = payload.get("operation").and_then(Value::as_str);
     let resource = payload.get("resource").and_then(Value::as_str);
     let workspace = payload.get("workspace").and_then(Value::as_str);
@@ -3113,12 +2903,6 @@ fn error_reason(error: &CapabilityError) -> Option<String> {
 }
 
 /// Commit one knowledge snapshot durably (issue #339).
-///
-/// Owner-only on every host (issue #299); the knowledge store can carry
-/// governed material, so it gets the same private policy as the other
-/// federation stores. A failure is returned to the caller, never logged
-/// away: a publication acknowledgement must correspond to a committed
-/// snapshot, and the caller keeps its pre-publication state on failure.
 fn persist_knowledge(
     service: &KnowledgeService,
     path: &std::path::Path,
@@ -3127,9 +2911,6 @@ fn persist_knowledge(
 }
 
 /// Attach the correlation a request payload carries to an audit event.
-///
-/// Delegation frames nest their fields under `request`; both shapes are read so
-/// a delegation row joins the same trace as the invoke that started it.
 fn correlate_payload(mut event: FederationEvent, payload: &Value) -> FederationEvent {
     let payload = if payload.get("trace").is_some() || payload.get("task").is_some() {
         payload
@@ -3358,22 +3139,6 @@ fn decode_knowledge_accepted(payload: &Value) -> Result<usize, CapabilityError> 
 
 /// Serve one signed key rotation as a single durable trust transition
 /// (issue #338).
-///
-/// The handler clones the peer store, applies the rotation to the clone,
-/// commits the clone to the peer file, and only on a successful commit
-/// publishes it as the live store. A failed commit changes nothing: the
-/// live store and the persisted file stay at the pre-rotation state, the
-/// audit row records `storage_failed`, and the sender receives a typed
-/// `Unavailable` error naming the path and the failed stage.
-///
-/// Retry / idempotency rule: a failed commit changes nothing, so the sender
-/// retries with a FRESH envelope (a new `message_id`, because the replay
-/// cache deduplicates by message identity) carrying the SAME signed
-/// `RotationRecord`. An already-committed rotation, whose
-/// (old, new, rotated_at_ms) triple is in the durable rotation log, answers
-/// `ok` without re-applying, so a duplicate delivery is a success. No
-/// failed attempt can strand the peer: the old identity stays trusted until
-/// the rotated store is durably committed.
 async fn serve_rotation(
     identity: &NodeIdentity,
     peers: &Arc<RwLock<PeerStore>>,
@@ -3406,9 +3171,6 @@ async fn serve_rotation(
         );
         return seal_reply(identity, envelope, error_payload(error));
     }
-    // A committed rotation replayed is a success. The durable log answers
-    // before validation, because the old identity is already revoked and a
-    // fresh apply would be refused.
     let already_committed = peers
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3430,11 +3192,6 @@ async fn serve_rotation(
         );
         return seal_reply(identity, envelope, json!({ "ok": true }));
     }
-    // Clone -> rotate -> commit -> publish under ONE write guard: the whole
-    // transition is serialized, so an authorization read sees either the whole
-    // pre-rotation or the whole post-rotation store, and two concurrent
-    // rotations cannot interleave their commits (the second clones the
-    // already-rotated state and is refused, never silently overwriting).
     let mut store = peers
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3759,12 +3516,6 @@ async fn serve_knowledge_publication(
             return seal_reply(identity, envelope, error_payload(error));
         }
     };
-    // Clone -> publish -> commit -> swap under ONE write guard (issue #339):
-    // the item is acknowledged only after the snapshot is durably committed,
-    // and the whole transition is serialized, so two concurrent publications
-    // cannot interleave their snapshots and lose an acknowledged item. A
-    // failed commit leaves the live store at its pre-publication state and
-    // answers with a typed storage error instead of an accepted count.
     let result = {
         let mut guard = service
             .write()
@@ -4324,9 +4075,6 @@ async fn serve_cancel_inner(
 }
 
 /// Write the delegation store when a handler changed it.
-///
-/// The loop is the only writer for inbound changes, so a revision compare is
-/// enough to keep a quiet node from touching the disk.
 fn persist_delegations(
     path: &Option<PathBuf>,
     delegations: &Arc<RwLock<DelegationStore>>,
@@ -4371,10 +4119,6 @@ impl DelegationJournal {
 }
 
 /// The capability a result contract asks the target to run, when it asks.
-///
-/// Only a structured contract executes: an objective alone is recorded and
-/// left `accepted`, because this Node has no language-model executor. A
-/// capability outside the delegated list is refused rather than escalated.
 fn execution_spec(
     contract: Option<&str>,
     capabilities: &[CapabilityId],
@@ -4685,10 +4429,6 @@ impl RemoteStream {
     }
 
     /// The generation (stream attempt) this stream opened with.
-    ///
-    /// Two streams on the same lease are different generations, so a cancel
-    /// names exactly the one it abandons. The provider refuses a cancel whose
-    /// attempt is not its live session's attempt.
     pub fn attempt(&self) -> u64 {
         self.attempt
     }
@@ -4752,11 +4492,6 @@ impl RemoteStream {
     }
 
     /// Release the local stream slot and keep or drop the checkpoint.
-    ///
-    /// Only a verified successful completion removes the checkpoint (issue
-    /// #347): an error, a cancellation, or a reader that dropped the stream
-    /// leaves the position at the last acknowledged byte, so a resume continues
-    /// there instead of restarting the artifact.
     fn release_local(&self, completed: bool) {
         self.streams
             .lock()
@@ -4775,12 +4510,6 @@ impl RemoteStream {
     }
 
     /// Send `Cancel` for this stream's exact generation, best effort.
-    ///
-    /// Drop cannot await, so the confirmation is the peer transport accepting
-    /// the whole frame on the first poll (an in-process or already-writable
-    /// transport does). A frame that is not accepted immediately is handed to
-    /// the runtime to finish delivering, and the caller is told the provider's
-    /// outcome is unknown — never that the producer stopped.
     fn cancel_best_effort(&self) -> CancelConfirmation {
         use std::future::Future;
 
@@ -4845,10 +4574,6 @@ impl Drop for RemoteStream {
         // The checkpoint stays at the last acknowledged byte: only a verified
         // close removes it.
         self.release_local(false);
-        // A reader that walks away before the stream ends leaves a record on
-        // both sides. The provider gets the explicit cancel for this exact
-        // attempt; the caller records whether that frame was accepted, so
-        // "cancelled" never overstates what the provider did.
         let confirmation = self.cancel_best_effort();
         let reason = format!(
             "attempt {}: the reader dropped the stream; {}",
@@ -5171,10 +4896,6 @@ async fn route_resource(
             }
         }
         ResourceStreamMessage::Cancel { attempt, .. } => {
-            // A cancel stops only the live generation it names (issue #347).
-            // An older attempt, a duplicate cancel, and a cancel after the
-            // producer already ended are no-ops for the stream; they are
-            // audited as ignored so the caller's record can be reconciled.
             let session = sessions
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -5285,9 +5006,6 @@ async fn produce(
     // The checksum is updated per chunk; memory stays bounded by the chunk,
     // not by the total resource length.
     let mut streamed = Sha256::new();
-    // ONE absolute deadline for the whole stream (issue #348). Every read and
-    // every wait for credit is selected against it, so a source that never
-    // returns cannot outlive the bound.
     let deadline = tokio::time::Instant::now() + max_duration;
     let mut outcome = "ok";
     let mut reason: Option<String> = None;
@@ -5331,9 +5049,6 @@ async fn produce(
                 }
             }
         }
-        // Read no further than both the credit and the lease allow, so a
-        // bounded lease streams its quota instead of failing the first chunk
-        // that happens to be larger.
         let remaining = leases
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -5348,9 +5063,6 @@ async fn produce(
             .map_or(credit, |remaining| remaining.min(credit))
             .min(STREAM_CHUNK as u64);
 
-        // The cancellation waiter is registered before the read starts, so a
-        // cancel that arrives while the read is pending wakes the select and
-        // drops the read future instead of waiting for it.
         let notified = session.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -5383,9 +5095,6 @@ async fn produce(
             }
             result = &mut read => result,
         };
-        // A cancel that closed the session after the select returned still
-        // wins: the read result is not accepted, so it is neither charged nor
-        // sent.
         if !session.open.load(Ordering::SeqCst) {
             continue 'stream;
         }
@@ -5466,9 +5175,6 @@ async fn produce(
         )
         .await;
     }
-    // One record when the stream ends, not one per chunk: the stream attempt,
-    // the byte count, and the stopping reason are the facts a reader needs, and
-    // no payload rides along.
     let mut event =
         FederationEvent::new(Direction::Inbound, peer.as_str(), "resource", None, outcome)
             .with_stream_subject(&lease, session.attempt)
@@ -5492,9 +5198,6 @@ async fn produce(
 }
 
 /// Send one stream message. Returns whether the transport accepted the frame.
-///
-/// The caller's drop path uses the answer as its only available confirmation
-/// that a cancel actually left this node; every other caller ignores it.
 async fn send_stream(
     identity: &NodeIdentity,
     transport: &Arc<dyn FederationTransport>,

@@ -1,11 +1,4 @@
 //! End-to-end ACP tests: a scripted client, the real adapter, a real Host.
-//!
-//! The adapter is exercised through the same entry point an editor uses -
-//! [`super::serve`] over a byte stream - with the Runtime Host running in the
-//! background exactly as `bsh host` runs it. The client here plays the IDE: it
-//! writes JSON-RPC frames to the agent and reads the frames that come back, so
-//! these tests cover framing, method dispatch, the command/event round trip and
-//! the JSON shapes one run instead of each in isolation.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -107,9 +100,6 @@ impl Agent {
             super::serve(
                 &serving_data_dir,
                 workspace,
-                // The fixture serves one folder: a session of another one is
-                // unknown to it, which is the adapter's behaviour without a
-                // launch behind it.
                 Box::new(crate::acp::hosts::Local),
                 ScriptedInput {
                     frames: input_rx,
@@ -202,10 +192,6 @@ impl Agent {
     }
 
     /// Read a frame the agent sends on its own, or `None` when it sends none.
-    ///
-    /// A notification caused by a command the client already has an answer to
-    /// arrives after that answer, so a test that counts such frames needs a
-    /// read that ends instead of waiting for a frame that may never come.
     fn idle_frame(&mut self) -> Option<Value> {
         let deadline = std::time::Instant::now() + Duration::from_millis(200);
         while std::time::Instant::now() < deadline {
@@ -286,10 +272,6 @@ fn initialize_params() -> Value {
 }
 
 /// Connect to this fixture's Host, waiting for its endpoint record to exist.
-///
-/// The record is written by the Host's own thread just after it starts
-/// serving, so a test that connects with no ACP round trip in between can
-/// arrive a moment early.
 fn host_client(
     fixture: &Fixture,
 ) -> (
@@ -335,9 +317,6 @@ fn a_prompt_runs_a_host_turn_and_ends_with_its_stop_reason() {
         "the ACP session id is the Host's own session id: {session}"
     );
 
-    // The IDE's session is the Host's session: a terminal client attached to
-    // the same Host lists the row the adapter just created, so an editor turn
-    // and a `bsh tui` turn are one history rather than two stores.
     let (terminal, _) = RuntimeClient::connect(&fixture.data_dir, tui_info()).expect("the Host");
     let visible = terminal.sessions().expect("the Host lists its sessions");
     assert!(
@@ -386,13 +365,6 @@ fn a_prompt_runs_a_host_turn_and_ends_with_its_stop_reason() {
 }
 
 /// An editor's thread is named by its first prompt, and the editor is told.
-///
-/// ACP carries no title in `session/new`, so the chat opens as the window's
-/// untitled label; naming it after the working directory gave every thread the
-/// same word, and the prompt's own words never reached the editor at all -
-/// the Host names only its document, and a title nobody journals is a title no
-/// event carries. The rename is therefore a Host command: the row a terminal
-/// lists carries it, and the editor receives it as `session_info_update`.
 #[test]
 fn the_first_prompt_names_the_thread_and_the_editor_hears_it() {
     let fixture = Fixture::start();
@@ -462,9 +434,6 @@ fn the_first_prompt_names_the_thread_and_the_editor_hears_it() {
         "a second prompt leaves the title alone: {later:?}"
     );
 
-    // An attachment is not words, but it is still a name: a first prompt that
-    // carries only a file the editor embedded names the chat after the file's
-    // own name, never after the fence and URI the turn's text opens with.
     let (attached, _) = agent.ok("session/new", json!({"cwd": cwd, "mcpServers": []}));
     let attachment_only = attached["sessionId"]
         .as_str()
@@ -722,9 +691,6 @@ fn an_approval_reaches_the_editor_and_its_answer_decides_the_action() {
     );
     let session = new["sessionId"].as_str().expect("session id").to_string();
 
-    // Both verdicts travel the same route: the Host's gate asks, the adapter
-    // turns that into a permission request, and the client's answer settles
-    // the very action the executor is waiting on.
     for (option, expected) in [
         ("allow", "the action was approved"),
         ("reject", "the action was refused"),
@@ -827,13 +793,6 @@ impl TurnExecutor for QuestionExecutor {
 }
 
 /// A question reaches the editor as a marked call, not as an anonymous one.
-///
-/// `ask_user` has no ACP counterpart: its result is `{"status":"presented"}`
-/// and the reader's reply is their next message, which over ACP is the next
-/// `session/prompt`. So the adapter marks the call under the protocol's `_meta`
-/// with the questions, their options and how the answer arrives - and leaves
-/// every standard member of the call exactly as it was, so a client that does
-/// not read `_meta` is unaffected.
 #[test]
 fn an_ask_user_call_reaches_the_editor_as_a_question() {
     let fixture = Fixture::start_with(Arc::new(QuestionExecutor));
@@ -894,10 +853,6 @@ fn an_ask_user_call_reaches_the_editor_as_a_question() {
 }
 
 /// An executor that carries a catalogue, the way a Host with settings does.
-///
-/// Its `configure` validates a model change the way the real executor does, so
-/// the test proves the adapter's command reaches that validation rather than a
-/// Host that accepts anything.
 struct ModelExecutor;
 
 #[async_trait::async_trait]
@@ -956,9 +911,6 @@ fn an_editor_lists_the_models_and_sets_one_through_the_host() {
     let mut agent = fixture.agent();
     agent.ok("initialize", initialize_params());
 
-    // The session's options are the Host's catalogue: the selector opens on the
-    // model the Host resolves for a session that names none, and every row an
-    // editor can pick is a pair the catalogue carries.
     let (new, _) = agent.ok(
         "session/new",
         json!({"cwd": fixture.workspace.display().to_string(), "mcpServers": []}),
@@ -1016,9 +968,6 @@ fn an_editor_lists_the_models_and_sets_one_through_the_host() {
         "the change streams as a config option update: {notifications:?}"
     );
 
-    // The record is the Host's: another client of the same workspace reads the
-    // model the editor chose, so an IDE turn and a terminal turn are one
-    // session with one configuration.
     let (terminal, _) = RuntimeClient::connect(&fixture.data_dir, tui_info()).expect("the Host");
     let recorded = terminal
         .session(
@@ -1034,9 +983,6 @@ fn an_editor_lists_the_models_and_sets_one_through_the_host() {
         Some(("openai".to_string(), "qwen3.8-flash".to_string()))
     );
 
-    // A value the selector never offered is refused by name, and nothing is
-    // journalled. A half pair names no provider, and the one option this
-    // adapter publishes is the model.
     let unknown = agent.refused(
         "session/set_config_option",
         json!({
@@ -1071,9 +1017,6 @@ fn an_editor_lists_the_models_and_sets_one_through_the_host() {
 
 #[test]
 fn a_host_with_no_models_publishes_no_selector() {
-    // The echo executor carries no catalogue, which is a Host whose build has
-    // no models configured: an editor is told nothing rather than shown an
-    // empty selector.
     let fixture = Fixture::start();
     let mut agent = fixture.agent();
     agent.ok("initialize", initialize_params());
@@ -1120,11 +1063,6 @@ impl TurnExecutor for RecordingExecutor {
 }
 
 /// A prompt's blocks arrive as the turn's words and its pictures.
-///
-/// A v1 client may send text, `resource_link` and `image` blocks; this adapter
-/// carries all three, so the model reads the address a link names and the model
-/// itself sees the picture, rather than the editor's reader seeing a turn that
-/// silently dropped both.
 #[test]
 fn a_prompt_carries_its_links_and_pictures_into_the_turn() {
     let seen: Arc<Mutex<Vec<RecordedTurn>>> = Arc::default();
@@ -1173,13 +1111,6 @@ fn a_prompt_carries_its_links_and_pictures_into_the_turn() {
 }
 
 /// The context an editor embeds arrives as the turn's own words.
-///
-/// `embeddedContext` is how an editor hands the agent what only it can see - a
-/// file, the selected lines of one, a terminal selection with no path at all -
-/// and Zed sends exactly this block for every `@`-mention once the agent says
-/// it takes one. The content rides the turn's words, fenced so a file that
-/// contains a fence cannot end its own block, and a picture's bytes take the
-/// same attachment channel a pasted picture does.
 #[test]
 fn an_embedded_resource_is_carried_into_the_turn() {
     let seen: Arc<Mutex<Vec<RecordedTurn>>> = Arc::default();
@@ -1257,12 +1188,6 @@ impl TurnExecutor for StalledExecutor {
 }
 
 /// `$/cancel_request` ends the turn its id names.
-///
-/// This is the protocol-wide cancellation: it names a request instead of a
-/// session, which is what a client that tracks its own outstanding requests
-/// sends. The turn ends the way `session/cancel` ends it - with the `cancelled`
-/// stop reason on the prompt it answered - and an id no turn answers is ignored
-/// rather than answered with an error.
 #[test]
 fn a_cancel_request_by_id_ends_the_turn() {
     let fixture = Fixture::start_with(Arc::new(StalledExecutor));
@@ -1336,10 +1261,6 @@ impl Write for SharedSink {
 }
 
 /// The adapter under test, serving one folder and no other.
-///
-/// [`super::hosts::Local`] is the answer for a connection whose sessions all
-/// belong to the folder its fixture Host serves; reaching another folder's Host
-/// is exercised in `crates/bsh/tests/acp_sessions.rs`, where real folders exist.
 fn local_server(
     client: crate::runtime::client::RuntimeClient,
     sink: SharedSink,
@@ -1381,12 +1302,6 @@ impl SharedSink {
 }
 
 /// A Host that stops answering ends the turn instead of wedging the session.
-///
-/// Silence is the one failure that sends nothing to wake the connection: the
-/// Host takes the turn and then emits no delta and no stop reason, so without a
-/// bound of its own the adapter never answers `session/prompt`. An open request
-/// blocks its session - the next prompt is a conflict and `session/close` is
-/// refused - so this drives the timer directly, since there is nothing to read.
 #[test]
 fn a_silent_host_ends_the_turn_instead_of_wedging_the_session() {
     const SILENCE: Duration = Duration::from_millis(200);
@@ -1432,9 +1347,6 @@ fn a_silent_host_ends_the_turn_instead_of_wedging_the_session() {
             "prompt": [{"type": "text", "text": "the host will go quiet"}],
         }),
     );
-    // The executor under this Host emits one delta and then says nothing for
-    // thirty seconds, so waiting past the bound leaves exactly the stall this
-    // test is about: a turn under way, its request still open.
     std::thread::sleep(SILENCE + Duration::from_millis(100));
     assert!(
         sink.answer(prompt_id).is_none(),
@@ -1457,12 +1369,6 @@ fn a_silent_host_ends_the_turn_instead_of_wedging_the_session() {
 }
 
 /// A permission the Host no longer honours is forgotten; a live one is kept.
-///
-/// The Host stamps every approval with a deadline and refuses a decision after
-/// it, so an entry past its deadline names a decision nobody can take - keeping
-/// it would grow this connection's memory for answers that can only be refused.
-/// An answer that arrives late but in time must still be forwarded, so only the
-/// expired entry goes.
 #[test]
 fn a_permission_past_its_deadline_is_forgotten_and_a_live_one_is_kept() {
     let fixture = Fixture::start();
@@ -1496,11 +1402,6 @@ fn a_permission_past_its_deadline_is_forgotten_and_a_live_one_is_kept() {
 }
 
 /// A mode or a title another client changed reaches the editor as an update.
-///
-/// The Host journals both, so a change made in the window or the terminal is a
-/// fact every client of the workspace reads; an editor that never heard would
-/// go on drawing the old mode and the old title. Neither is a turn, so this also
-/// pins that the adapter reports them between turns.
 #[test]
 fn a_mode_and_a_title_set_elsewhere_reach_the_editor() {
     let fixture = Fixture::start();
@@ -1540,9 +1441,6 @@ fn a_mode_and_a_title_set_elsewhere_reach_the_editor() {
     let update = wait_for_update(&mut agent, &session, "session_info_update");
     assert_eq!(update["title"], "renamed in the window");
 
-    // The client's own choice is reported once: the mode the editor asked for
-    // arrives as an update, and the event it caused is not reported again as
-    // though someone else had chosen it.
     let other = new["modes"]["availableModes"]
         .as_array()
         .expect("the modes")
@@ -1573,10 +1471,6 @@ fn a_mode_and_a_title_set_elsewhere_reach_the_editor() {
 }
 
 /// A delete is the Host's permanent removal, not this connection forgetting.
-///
-/// The Host bins a session before it drops it, and an editor cannot see the
-/// bin: `session/delete` has to leave the session gone for every client,
-/// because a second client listing the workspace is what would notice.
 #[test]
 fn an_editor_deletes_a_session_for_every_client() {
     let fixture = Fixture::start();
@@ -1617,12 +1511,6 @@ fn wait_for_update(agent: &mut Agent, session: &str, kind: &str) -> Value {
 }
 
 /// The adapter measures a prompt against the frame the Host reads in one piece.
-///
-/// A prompt past that bound would close the Host connection instead of failing
-/// the request, so the refusal happens before anything is sent, and names the
-/// size and the ceiling so an editor can say what to do about it. The ceiling
-/// is the Host's own announced bound, so a Host configured above this build's
-/// default still takes a picture the default would have refused.
 #[test]
 fn an_oversized_prompt_is_refused_before_the_host_sees_it() {
     let block = |bytes: usize| crate::acp::protocol::v1::PromptContentBlock {
@@ -1669,13 +1557,6 @@ fn an_oversized_prompt_is_refused_before_the_host_sees_it() {
 }
 
 /// Loading a session replays it; resuming one does not.
-///
-/// `session/load` is the method an editor uses on a conversation it has never
-/// drawn, so the transcript has to arrive as the updates a live turn would have
-/// sent - the user's words and the answer, in the Host's own order, before the
-/// answer to the request. `session/resume` is the same adoption for a client
-/// that already drew it, and sending the conversation again would duplicate
-/// everything it holds.
 #[test]
 fn a_load_replays_the_conversation_a_resume_leaves_to_the_client() {
     let fixture = Fixture::start();
@@ -1755,9 +1636,6 @@ fn a_load_replays_the_conversation_a_resume_leaves_to_the_client() {
 }
 
 /// The other folders a connection can reach, as a test arranges them.
-///
-/// One folder, holding one session, and the Host that serves it: the shape of an
-/// editor that created a conversation in one project and reopened in another.
 struct Elsewhere {
     root: PathBuf,
     client: RuntimeClient,
@@ -1784,12 +1662,6 @@ impl crate::acp::hosts::Workspaces for Elsewhere {
 
 /// A session belongs to the folder that created it, not to the folder the
 /// editor was reopened in.
-///
-/// The reported failure: an editor creates a session in folder `a`, is closed,
-/// and is opened again in folder `b`. `b`'s Host has never heard of the session,
-/// so loading it used to be refused - and the conversation could not be
-/// reopened at all. The load is answered by `a`'s Host instead, and every
-/// command for that session goes there from then on.
 #[test]
 fn a_session_of_another_folder_loads_through_that_folders_host() {
     let folder_a = Fixture::start();

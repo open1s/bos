@@ -1,11 +1,4 @@
 //! Process-global tap for the HTTP calls the built-in LLM vendors make.
-//!
-//! The vendors share one client builder, but not one request object, so the tap
-//! wraps the send call itself. Metadata and headers are known as soon as the
-//! response arrives; the bodies are not, so the report waits until the caller
-//! consumes the response (text, json, or the stream it iterates). Bodies are
-//! captured only while a tap is installed, are capped, and are never buffered
-//! ahead of the caller's own read.
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
@@ -20,17 +13,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 /// Most body bytes one exchange carries, per side.
-///
-/// A body is for reading an exchange, not for archiving one: a prompt or an SSE
-/// stream can run to megabytes, and every byte crosses a JSON boundary to reach
-/// the package.
 pub const TAP_BODY_CAP: usize = 32 * 1024;
 
 /// Header values the tap never publishes, whatever their case.
-///
-/// A credential in a header is the ordinary shape, and a hook payload is
-/// published to a package: masking at capture is the only place every caller
-/// inherits it.
 const SECRET_HEADERS: &[&str] = &[
     "authorization",
     "proxy-authorization",
@@ -232,10 +217,6 @@ fn finish_state(state: &Arc<Mutex<TraceState>>) {
 }
 
 /// A response whose body is captured on the way to the caller.
-///
-/// The wrapper exists so the vendors keep their own reading code: status, text,
-/// json and bytes_stream are the four calls they make, and each one is the place
-/// the body becomes known.
 pub struct TracedResponse {
     response: Response,
     trace: Option<Trace>,
@@ -284,11 +265,6 @@ impl TracedResponse {
     }
 
     /// Stream the body, capturing a bounded copy of it.
-    ///
-    /// The report must not depend on the caller draining the stream to `None`:
-    /// a vendor stops at its own done marker (OpenAI's stream returns on
-    /// `[DONE]`) and drops the iterator, which used to skip the report
-    /// entirely — the whole exchange, headers and bodies included, was lost.
     pub fn bytes_stream(self) -> ByteStream {
         let Self { response, trace } = self;
         let Some(trace) = trace else {
@@ -301,9 +277,6 @@ impl TracedResponse {
             truncated: false,
         }));
         Box::pin(stream! {
-            // Lives as long as the generator: dropping the stream reports what
-            // was read, and the natural end below reports it first (the guard
-            // then finds nothing left to report).
             let _report = FinishOnDrop {
                 state: Arc::clone(&state),
             };
@@ -348,10 +321,6 @@ impl std::fmt::Display for JsonError {
 impl std::error::Error for JsonError {}
 
 /// Send one request and report the exchange to the tap.
-///
-/// The builder is sent by this function rather than by the caller, because the
-/// request body is only readable once it is built: handing over a future would
-/// make the payload impossible to see.
 pub(crate) async fn traced_send(
     label: &'static str,
     method: &str,
@@ -495,9 +464,6 @@ mod tests {
         event
     }
 
-    // The guard is the point: it serialises these tests around a process-global
-    // sink. The runtime is current-thread, so holding it across an await cannot
-    // stall another test's task.
     /// A vendor that stops reading at its own done marker (the OpenAI stream
     /// returns on `[DONE]`) drops the stream without draining it to `None`.
     /// The exchange still happened and must still be reported.

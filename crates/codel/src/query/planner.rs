@@ -1,30 +1,4 @@
 //! Query planner — converts a [`QueryNode`] into an [`ExecutionPlan`].
-//!
-//! The planner answers: *given this query and the index schema, what is the
-//! most efficient way to execute it?*
-//!
-//! ## Cost model (rough, unitless)
-//!
-//! | Operation | Estimated cost |
-//! |---|---|
-//! | `MatchAll` / doc scan | 1000 |
-//! | `Term` / `Terms` | 1 |
-//! | `Ids` | 0.5 |
-//! | `Exists` | 2 |
-//! | `Prefix` / `Wildcard` | 5 |
-//! | `Range` | 3 |
-//! | `Match` (FTS) | 5 × tokens |
-//! | `MatchPhrase` | 8 |
-//! | `MultiMatch` | 5 × fields × tokens |
-//! | `QueryString` | 15 |
-//! | `Knn` / `SemanticSearch` | 50 × k |
-//! | `Bool` | sum of clause costs |
-//! | `Constant` / `Boosted` | inner cost |
-//! | `Hybrid` | sum of sub-query costs |
-//!
-//! These are intentionally approximate.  The real optimisation budget is in
-//! the rewriter (constant folding, filter push-down) which runs before the
-//! planner.
 
 use crate::query::schema::Schema;
 use tracing::trace;
@@ -32,14 +6,9 @@ use tracing::trace;
 use crate::query::ast::{MultiMatchType, QueryNode};
 use crate::query::error::Result;
 
-// ─────────────────────────────────────────────────────────────────────────────
 // ExecutionPlan
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// A physical execution plan node.
-///
-/// The planner maps each `QueryNode` variant to an appropriate plan node.
-/// The executor then walks the plan tree to produce hits.
 #[derive(Debug, Clone)]
 pub enum ExecutionPlan {
     /// Return all documents in segment order (full scan).
@@ -166,14 +135,9 @@ impl ExecutionPlan {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Planner entry point
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Plan a (already-rewritten) query against the given schema.
-///
-/// The schema is used to pick the right scan strategy (e.g. use the BKD tree
-/// for numeric ranges, use the vector index for `knn` fields).
 pub fn plan_query(query: QueryNode, schema: &Schema) -> Result<ExecutionPlan> {
     let plan = plan_node(query, schema);
     trace!(cost = plan.cost(), "query plan created");
@@ -315,14 +279,6 @@ fn plan_node(query: QueryNode, schema: &Schema) -> ExecutionPlan {
         }
 
         QueryNode::QueryString { query, .. } => {
-            // Fallback only: the common case is lowered into a Bool tree by
-            // try_lower_query_string (parser.rs), so this branch is reached
-            // only for inputs that could not be translated. Split the raw
-            // query on whitespace and OR the tokens across `_all` rather than
-            // searching for the entire raw string as one opaque token (which
-            // would never match). This is an approximation — operators
-            // (AND/OR/NOT, +/-, parens, phrases, field:value) are not honored
-            // on this path — but it yields sensible hits instead of none.
             let tokens: Vec<String> = query.split_whitespace().map(str::to_string).collect();
             let cost = 15.0 * tokens.len().max(1) as f64;
             ExecutionPlan::FtsSearch {
@@ -502,9 +458,6 @@ fn plan_node(query: QueryNode, schema: &Schema) -> ExecutionPlan {
             cost: 20.0,
         },
 
-        // Intervals: position-aware text match. Plan as an exists-scan
-        // on the field — the doc-scan executor evaluates the rule
-        // directly against tokens (see engine::doc_matches_query).
         QueryNode::Intervals { field, .. } => ExecutionPlan::ExistsScan { field },
 
         // MatchPhrasePrefix: treat as a phrase search on the given field.
@@ -653,9 +606,6 @@ fn plan_node(query: QueryNode, schema: &Schema) -> ExecutionPlan {
 
         QueryNode::SpanFirst { match_query, .. } => plan_node(*match_query, schema),
 
-        // span_containing / span_within are pure doc-scans (enclosure test);
-        // the plan is ignored by the doc-scan path. Plan the `big` clause so
-        // any field annotation is preserved for cost estimation.
         QueryNode::SpanContaining { big, .. } | QueryNode::SpanWithin { big, .. } => {
             plan_node(*big, schema)
         }
@@ -666,9 +616,7 @@ fn plan_node(query: QueryNode, schema: &Schema) -> ExecutionPlan {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

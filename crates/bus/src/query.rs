@@ -152,9 +152,6 @@ impl Query {
     }
 
     /// Send a query and return the payload of the first successful reply.
-    ///
-    /// The reply stream is dropped as soon as the first reply arrives, so a
-    /// broadcast query does not accumulate every reply in memory.
     async fn query_first_payload(
         &self,
         payload: &[u8],

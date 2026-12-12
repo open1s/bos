@@ -1,10 +1,5 @@
 //! Reactive coeffects: dependency declarations, epochs, and the index that
 //! turns a service change into the fibers that must re-evaluate.
-//!
-//! The primitive is deliberately pure. A fiber computes an epoch from its
-//! declared services and the registry's current generations; the caller acts on
-//! the returned RefreshAction. Host wiring (reload, suspend, coalescing) lives
-//! in the composition runtime and can be tested against this seam.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
@@ -194,10 +189,6 @@ impl Fiber {
     }
 
     /// Recompute the epoch and classify the change.
-    ///
-    /// A missing hard dependency suspends. A changed hard dependency, a changed
-    /// soft dependency with Reaction::Reload, or a revision bump reloads. A
-    /// changed soft dependency with Reaction::Notify only notifies.
     pub fn refresh(&mut self, registry: &ServiceRegistry) -> RefreshAction {
         let previous = self.epoch.clone();
         let next = self.compute_epoch(registry);
@@ -323,11 +314,6 @@ impl DependencyIndex {
 }
 
 /// Coalesces service changes into the set of fibers that need a refresh.
-///
-/// The reconciler owns no fibers and performs no I/O. A host drains it, calls
-/// Fiber::refresh for each returned id, and acts on the RefreshAction. Coalescing
-/// by fiber id is what prevents a burst of service updates from becoming a
-/// reload storm.
 #[derive(Default)]
 pub struct Reconciler {
     index: DependencyIndex,

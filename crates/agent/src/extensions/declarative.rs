@@ -1,23 +1,4 @@
 //! The declarative package surface both shims read.
-//!
-//! Neither standard declares tools as JSON Schema in its manifest. A package
-//! may therefore ship the following files, which this module reads without
-//! executing anything:
-//!
-//! - `tools/*.json`: one tool per file, with a JSON Schema and a pure body
-//!   (`echo_arguments`, `constant`, or `template`);
-//! - `commands/*.md`: a prompt command, with a `description` frontmatter and
-//!   `$ARGUMENTS` interpolation. Each command yields a host command, a prompt,
-//!   and a callable prompt tool;
-//! - `skills/<name>/SKILL.md`: a skill, read through the agent crate's own
-//!   frontmatter reader;
-//! - `agents/*.md`: a prompt (a system-prompt fragment), not a tool.
-//!
-//! These files are explicitly BOS-owned: the DeepSeek Harness reference
-//! registers tools, commands, and skills imperatively from JavaScript, and the
-//! Codex reference has no `tools` field at all. A package that only carries
-//! the imperative forms is refused by its shim; a package that also ships these
-//! declarative files gets those contributions.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -54,9 +35,6 @@ fn sanitize_name(raw: &str) -> String {
 }
 
 /// The prefix a package gives the tools it derives from prompt commands.
-///
-/// ``local/dsh-echo` becomes `dsh_echo` and `vercel` stays `vercel`, so two
-/// packages can both ship a `deploy.md` command without colliding.
 pub(crate) fn tool_prefix(extension: &str) -> String {
     let base = extension.rsplit('/').next().unwrap_or(extension);
     sanitize_name(base)
@@ -87,16 +65,6 @@ fn json_files(dir: &Path) -> Result<Vec<PathBuf>, ExtensionError> {
 }
 
 /// Every Markdown file directly under `dir`, `*.md` and `*.md.tmpl`.
-///
-/// Both shapes are shipped: the Codex plugin `commands/` and `agents/`
-/// directories on this machine carry 12 plain `.md` files and an equal number
-/// of `.md.tmpl` twins (Vercel, Zoom and Figma all ship the pair), where the
-/// template is the same document with its placeholders unsubstituted. Reading
-/// only `.md` would drop half of a package's commands silently.
-///
-/// A `_`-prefixed file is a shared fragment, not a command: `vercel` and `zoom`
-/// both ship `_conventions.md` for other command files to reference, and
-/// registering it would put a private helper in the reader's command list.
 fn markdown_files(dir: &Path) -> Result<Vec<PathBuf>, ExtensionError> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(|source| ExtensionError::Io {
@@ -112,10 +80,6 @@ fn markdown_files(dir: &Path) -> Result<Vec<PathBuf>, ExtensionError> {
             files.push(path);
         }
     }
-    // A resolved `.md` is ordered before its `.md.tmpl` twin, so the pair's
-    // deduplication keeps the document a reader would actually run. Lexical order
-    // happens to give this (`.md` is a prefix of `.md.tmpl`), but the rule is
-    // stated explicitly because it is a contract, not a coincidence.
     files.sort_by(|left, right| {
         let key = |path: &PathBuf| (document_name(path), is_template(path));
         key(left).cmp(&key(right))
@@ -148,9 +112,6 @@ fn is_fragment(path: &Path) -> bool {
 }
 
 /// The contribution name a Markdown file yields.
-///
-/// `deploy.md` and `deploy.md.tmpl` are the same command, so both reduce to
-/// `deploy`; a `.tmpl` suffix is the packer's marker, never part of the name.
 fn document_name(path: &Path) -> String {
     let stem = path
         .file_name()
@@ -372,13 +333,6 @@ pub(crate) fn read_tools(
 }
 
 /// Read `commands/*.md` under `root`.
-///
-/// A packer ships `deploy.md` and `deploy.md.tmpl` as a PAIR - the second is the
-/// same document with its placeholders unsubstituted - so both reduce to one
-/// command. The plain `.md` wins when both exist (it is the resolved document),
-/// and the `.tmpl` twin is skipped rather than registered twice: a duplicate is
-/// a hard error in the registry, so without this rule a perfectly ordinary
-/// packed plugin would fail to install at all.
 pub(crate) fn read_commands(
     root: &Path,
     standard: ExtensionStandard,
@@ -480,10 +434,6 @@ pub(crate) fn read_skills(
 }
 
 /// What a `providers/*.json` descriptor may declare.
-///
-/// Every field is optional but the identity ones, so a package can ship a bare
-/// endpoint and let the host fill the rest, the same way a tool descriptor's
-/// optional fields work.
 #[derive(Debug, Deserialize)]
 struct ProviderDescriptor {
     /// The provider id: registry key, router prefix, credential lookup key.
@@ -535,14 +485,6 @@ struct ProviderModelDescriptor {
 }
 
 /// Read `providers/*.json` under `root`.
-///
-/// This is the declarative carrier for a package that contributes an LLM
-/// endpoint. The DeepSeek Harness reference registers one imperatively with
-/// `ctx.llm.registerAdapter([id], adapter)`; a package that ALSO ships this
-/// file gets a real provider here, and the imperative entry stays refused.
-///
-/// The base URL must be HTTP(S). A package cannot point the host's turns at a
-/// `file:` or `javascript:` endpoint through this surface.
 pub(crate) fn read_providers(
     root: &Path,
     standard: ExtensionStandard,

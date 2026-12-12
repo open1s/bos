@@ -1,19 +1,4 @@
 //! Memory scope resolution (issue #340).
-//!
-//! One resolver decides BOTH the storage identity (which file) and the access
-//! scope (which records a session may read and write). Workspace memory is
-//! isolated by the stable workspace registry id - a rename or move keeps the
-//! memory - and the legacy machine-level `memory.jsonl` stays the User store,
-//! read and upgraded in place, never destroyed or merged into a workspace file.
-//!
-//! Layout:
-//! - workspace store: `<save_root>/memory/<workspace-id>.jsonl`, or the
-//!   configured `memory_path` (relative paths resolve against the canonical
-//!   workspace root; absolute paths are honored with workspace scope semantics);
-//! - user store: `<save_root>/memory.jsonl` (the legacy default location).
-//!
-//! Recall and write both enforce the resolved scope BEFORE ranking or
-//! injection; diagnostics expose the resolution, never memory contents.
 
 use std::path::PathBuf;
 
@@ -54,9 +39,6 @@ impl ResolvedMemory {
 }
 
 /// The storage half of a resolution, carried by the extension host.
-///
-/// The host binds one of these per build; each activation narrows the viewer
-/// to its own session when the memory service is provided.
 #[derive(Debug, Clone)]
 pub(crate) struct MemoryBinding {
     /// The workspace-scoped store file.
@@ -68,10 +50,6 @@ pub(crate) struct MemoryBinding {
 }
 
 /// Resolve the storage binding for a workspace path (no session yet).
-///
-/// The workspace registry id is matched by root path; a path no registry
-/// entry names resolves as the default workspace, the same fallback the
-/// session resolver uses.
 pub(crate) fn binding_for(
     settings: &Settings,
     workspace: Option<&std::path::Path>,
@@ -106,9 +84,6 @@ impl MemoryScopeResolver {
         choice: &SessionChoice,
         session: &str,
     ) -> ResolvedMemory {
-        // The session's own workspace id wins; the first registered workspace
-        // is the fallback for a session that names none. The id is the stable
-        // identity: a workspace rename/move changes the root, not the memory.
         let entry = choice
             .workspace
             .as_ref()

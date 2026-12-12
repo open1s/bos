@@ -15,10 +15,6 @@ use super::{DivExt, IconName, hairline_all, icon, txt};
 use crate::theme;
 
 /// The glyph colour on the filled primary control.
-///
-/// The reference's send/stop button is the one place its CSS hardcodes a
-/// colour (`.primary{color:#fff}`), so this is a literal and not a palette
-/// lookup: `theme::page()` is white in light and near-black in dark.
 const ON_ACCENT: u32 = 0xffffff;
 
 /// The reference's select-slot chip, measured from `PermissionSelect.module.css`
@@ -74,11 +70,6 @@ pub(crate) const EFFORT_LEVELS: [Option<&str>; 5] =
     [None, Some("off"), Some("low"), Some("medium"), Some("high")];
 
 /// The permission modes the chip's menu offers, in the reference's own order.
-///
-/// The reference's `PRESET_LABEL_KEYS` map is read-only, then
-/// workspace-write, then full access, so the menu draws that order and every
-/// other surface reads the same three modes. The chip and the pane both write
-/// `Settings.permission`, which is the one field `caps::build_agent` obeys.
 pub(crate) fn permission_modes() -> [(&'static str, &'static str); 3] {
     super::permission::MODES.map(|mode| (mode.value(), mode.label_key()))
 }
@@ -87,30 +78,16 @@ pub(crate) fn permission_modes() -> [(&'static str, &'static str); 3] {
 /// AND the draft is empty (`primaryStops = running && subagent === null &&
 /// (empty || blocked)`). With text in the draft the reference sends - which for
 /// bsh is the queue path the dock already shows.
-///
-/// The `subagent === null` term is real: a selected child owns the composer, so
-/// the control must never stop the PARENT turn the reader is not looking at. In
-/// a child view an empty draft shows the disabled send control instead.
 pub(crate) fn primary_stops(streaming: bool, can_send: bool, subagent: bool) -> bool {
     !subagent && streaming && !can_send
 }
 
 /// The measured rule for the primary control's enabled look.
-///
-/// The reference's `empty = draft.trim() === "" && attachments.length === 0`,
-/// so an image with no words is still sendable and the arrow stays live.
 pub(crate) fn can_send(draft: &str, attachments: usize) -> bool {
     !draft.trim().is_empty() || attachments > 0
 }
 
 /// The composer's placeholder, fitted to the field's own content width.
-///
-/// The reference paints its placeholder as a nowrap span with
-/// `text-overflow:ellipsis` inset into the card, so a narrow field shortens the
-/// text instead of letting the card cut it. The kit's field paints its
-/// placeholder with no ellipsis hook, so the string handed to the state is
-/// fitted here: the full text while it fits, otherwise the longest prefix that
-/// leaves room for the reference's ellipsis.
 pub(crate) fn fit_placeholder(window: &Window, size: f32, text: &str, width: f32) -> String {
     if width <= 0.0 || text.is_empty() {
         return text.to_string();
@@ -130,9 +107,6 @@ pub(crate) fn fit_placeholder(window: &Window, size: f32, text: &str, width: f32
     if measure(text) <= width {
         return text.to_string();
     }
-    // Binary search the character count: shaping is the measurement, and a
-    // placeholder is a few dozen characters, so this is at most seven shapes -
-    // and only when the field's width or the language changes, never a frame.
     let chars: Vec<char> = text.chars().collect();
     let (mut lo, mut hi) = (0usize, chars.len());
     while lo < hi {
@@ -220,10 +194,6 @@ fn menu_row(label: impl Into<SharedString>, active: bool, disabled: bool) -> Any
 }
 
 /// The chip's text: the mode in force, in plain words.
-///
-/// The effective value is the one the tools obey. A preset ceiling is a
-/// consequence the notice line reports when it acts, not a permanent second
-/// label the reader has to decode; the collapsed preset card carries it too.
 pub(crate) fn permission_chip_text(
     lang: crate::i18n::Lang,
     permission: &crate::settings::resolve::PermissionResolution,
@@ -232,10 +202,6 @@ pub(crate) fn permission_chip_text(
 }
 
 /// Whether one menu row carries the checkmark: the mode the tools obey.
-///
-/// It used to follow the reader's REQUEST, which put the check on Full access
-/// while the chip and the build were confined. Two controls answering "what may
-/// this session do" must not disagree.
 #[cfg(test)]
 pub(crate) fn permission_choice_checked(
     permission: &crate::settings::resolve::PermissionResolution,
@@ -246,23 +212,11 @@ pub(crate) fn permission_choice_checked(
 
 impl Shell {
     /// Write the permission mode the composer chip offers, and persist it now.
-    ///
-    /// The turn build reads the COMMITTED settings, so writing only the draft
-    /// made the chip look inert: the label changed and the next request did
-    /// not. This commits exactly `workspace.agent.permission` (never any other
-    /// unsaved draft field), saves it, and rebakes the cached policy so the
-    /// next turn - and the policy pane - see the new mode without a Save.
-    ///
-    /// A failed write is reported in the notice line and the in-memory value is
-    /// put back: the UI must not claim a mode the file does not hold.
     pub(crate) fn set_permission(&mut self, permission: &str, cx: &mut Context<Self>) {
         let lang = self.state.lang;
         match self.state.commit_permission(permission) {
             Ok(()) => {
                 self.rebake_after_permission(cx);
-                // The ceiling is a refusal the reader has to see: annotate the
-                // chip (it reads the same resolution) and say it in the notice
-                // line, instead of silently landing on the lower mode.
                 let resolution = self.state.effective().permission;
                 let mut message = None;
                 if let Some(ceiling) = resolution.reduced_by.as_deref() {
@@ -279,10 +233,6 @@ impl Shell {
                         ],
                     ));
                 }
-                // A turn that is ALREADY streaming was built with the old
-                // permission (the sandbox spec and the tool set are baked at
-                // spawn). Say so where the chip was pressed, instead of
-                // letting the new label imply the running turn changed.
                 if let Some(id) = self.state.active_id.clone()
                     && self.state.is_streaming(&id)
                 {
@@ -307,16 +257,6 @@ impl Shell {
     }
 
     /// Select a permission mode, opening the risk gate when the mode needs one.
-    ///
-    /// The gate is kept for Full access only, and only when Full access will
-    /// actually take effect: a preset ceiling that ranks below it caps the
-    /// result, so there is no widening to confirm. In that case the request is
-    /// applied directly and the ceiling notice explains why the session stayed
-    /// lower - the same notice, and the same wording, as the composer chip.
-    ///
-    /// The no-op guard compares BOTH trees: a draft that already holds the
-    /// value while the committed tree does not is the old bug's state, where an
-    /// early return would skip the very write that makes the mode real.
     pub(crate) fn request_permission(&mut self, permission: &str, cx: &mut Context<Self>) {
         let committed = self.state.settings.workspace.agent.permission == permission;
         let drafted = self.state.draft().workspace.agent.permission == permission;
@@ -324,12 +264,6 @@ impl Shell {
             return;
         }
         if permission == crate::caps::FULL_ACCESS && !committed {
-            // The gate is the only route that widens a session to Full access,
-            // and it cannot be skipped by picking the mode from another control.
-            // It is also pointless when the preset ceiling already caps the
-            // result: nothing widens, so confirming a widening that cannot
-            // happen would be a lie. Read the ceiling from the same resolution
-            // the chip shows, then let the applied value and its notice speak.
             let ceiling = self.state.effective().permission.preset_ceiling;
             let widened = crate::settings::resolve::PermissionResolution::resolve(
                 permission,
@@ -339,9 +273,6 @@ impl Shell {
                 self.set_permission(permission, cx);
                 return;
             }
-            // ONE confirmation, one sentence, two buttons: the gate names the
-            // consequence and Cancel leaves the current mode untouched. There is
-            // no second dialog and no separate acknowledgement step.
             self.permission_confirm = Some(permission.to_string());
             cx.notify();
             return;
@@ -393,12 +324,6 @@ pub(crate) fn effort_suffix(effort: Option<&str>) -> Option<String> {
 }
 
 /// The preset chip's label.
-///
-/// The master switch wins over everything: with presets off, NO preset is what
-/// every chat runs, so "No preset" is the honest report even while a selection
-/// is retained for the switch to restore. With presets on the effective id is
-/// shown - annotated with the sandbox refusal where the guard would reject it -
-/// and an empty id is the reference's "Default (no preset)".
 pub(crate) fn preset_chip_label(
     lang: crate::i18n::Lang,
     effective: &str,
@@ -461,12 +386,6 @@ pub(crate) fn model_choices(
 }
 
 /// The locale key for the permission mode the tools actually obey.
-///
-/// The same value the General pane's choice row writes, and the reference's own
-/// `PRESET_LABEL_KEYS` fallback for a value it does not know: an unrecognised
-/// mode names READ ONLY, because that is the tier
-/// `PermissionResolution::resolve` normalises it to and the chip must not
-/// claim more access than the tools have.
 pub(crate) fn permission_label_key(permission: &str) -> &'static str {
     super::permission::Mode::from_permission(permission).label_key()
 }
@@ -478,19 +397,7 @@ impl Shell {
         let streaming = self.state.active_streaming();
         let sendable = can_send(&self.composer_value, self.state.attachments.len());
         let hero = self.state.hero_phase();
-        // One resolution per frame: `effective()` clones a whole resolved
-        // workspace, and the chip asks three separate facts of it. The
-        // resolution is the ACTIVE SESSION's choice, which is what the menu
-        // checks and what the next turn builds; a chat that chose nothing shows
-        // the reference's own "Select model" fallback.
         let effective = self.state.effective();
-        // The chip names the mode the tools OBEY: the session's request capped
-        // by the preset ceiling, resolved once above and annotated when the
-        // ceiling lowered it.
-        // The chip's rows are built once, from this resolution and the live
-        // egress facts: the label, the rows and the policy cannot describe
-        // different turns. The workspace file's state is the one AppState cached
-        // (never read from disk per frame).
         let permission_rows = super::permission::permission_rows(lang, &effective);
         let permission = effective.permission.clone();
         let label = effective.model_name;
@@ -498,14 +405,7 @@ impl Shell {
         // the same nickname under two providers must mark only the chosen one.
         let current = effective.model_ref.clone();
         let effort = effort_suffix(effective.reasoning_effort.as_deref());
-        // The menu offers the same list the Models pane draws, grouped by
-        // provider, with the provider the choice in effect names leading. The
-        // draft is the tree the pane edits, so a provider added but not yet
-        // saved is still offered.
         let groups = self.state.draft().catalogs_by_provider(&effective.provider);
-        // The reference's composer row carries a container query: at 560 or
-        // less of card width its gaps tighten from 12 to 8, which is what lets
-        // the chips stay on one line a little longer before the row wraps.
         let chip_gap = if self.composer_w() < 560.0 { 8.0 } else { 12.0 };
         // The inline note editor sits ABOVE the card, so the composer keeps its
         // shape while a goal or a feedback note is being written.
@@ -515,18 +415,11 @@ impl Shell {
             .flex_col()
             .children(self.note_row(cx))
             .child({
-                // Measured: radius-panel 28 over the input-major fill (white in light,
-                // the same as the page) lifted by `elevation-soft` - a stroke plus two
-                // very soft blurs - with a 12px column gap and an 8px top pad. GPUI's
-                // shadow carries no ring, so the stroke is drawn as a `.5px` hairline.
                 let card = div()
                     .debug_selector(|| "composer-card".to_string())
                     .relative()
                     .w_full()
                     .rounded(px(28.0))
-                    // macOS dark raises the composer off the page with a
-                    // graphite fill and a deep, soft shadow. Light keeps the
-                    // white card and the kit's shadcn elevation.
                     .bg(if theme::is_dark() {
                         rgb(theme::new_session_fill())
                     } else {
@@ -551,12 +444,6 @@ impl Shell {
                     .gap(px(12.0))
                     .children(self.attachment_row(cx))
                     .child(
-                        // Measured: the input sits in a `.scroll` wrapper that gives
-                        // up 4px on the right and clips at
-                        // `--dsh-composer-text-max-height`, over the input's own
-                        // 4/8/0/14 padding and its 36px floor. The kit's field draws
-                        // 8px a side of that padding itself, so the wrapper carries
-                        // the difference and the floor.
                         div()
                             .debug_selector(|| "composer-editor".to_string())
                             .id("composer-editor")
@@ -571,11 +458,6 @@ impl Shell {
                             .max_h(px(theme::COMPOSER_INPUT_MAX_H))
                             .overflow_y_scroll()
                             .child(
-                                // The reference draws an `@path` as a chip, not as
-                                // plain text: the token stays one run for editing and
-                                // undo, and only its paint is ours. A press opens the
-                                // file in the right pane, the way the reference's
-                                // `FileReference` opens it.
                                 Textarea::new(&self.composer)
                                     .appearance(false)
                                     .token(|context, _window, _cx| {
@@ -584,12 +466,6 @@ impl Shell {
                                     .on_token_click(cx.listener(|this, event, window, cx| {
                                         this.open_reference_chip(event, window, cx);
                                     }))
-                                    // Measured: the reference's editor takes files
-                                    // and images from the clipboard before the
-                                    // field sees text. The kit hands the payload
-                                    // here for exactly that; a paste the shell does
-                                    // not take falls through to the kit's own text
-                                    // insertion.
                                     .on_paste({
                                         let shell = cx.entity().downgrade();
                                         move |item, window, cx| {
@@ -603,12 +479,6 @@ impl Shell {
                             ),
                     )
                     .child(
-                        // The reference's row is flex-wrap: wrap with a
-                        // container query that tightens its gaps below 560, and
-                        // its trailing pair is pushed right by margin-left: auto.
-                        // A flat no-wrap row pushed the send control past the
-                        // card once the column got narrow; wrapping keeps every
-                        // control reachable instead of drawing it over the edge.
                         div()
                             .debug_selector(|| "composer-row".to_string())
                             .px(px(8.0))
@@ -663,9 +533,6 @@ impl Shell {
                                             effort: effort.clone(),
                                             effort_level: effort,
                                             current,
-                                            // Moved, not cloned: the menu owns the
-                                            // list, and the chip does not read it
-                                            // again.
                                             groups,
                                             streaming,
                                         },
@@ -675,11 +542,6 @@ impl Shell {
                                     .child(self.send_button(streaming, sendable, lang, cx)),
                             ),
                     )
-                    // Measured `.card{position:absolute;bottom:calc(100% + 4px);
-                    // left:0;right:0}`: the overlay is out of the card's flow and
-                    // spans the input it belongs to. One overlay at a time: the
-                    // slash palette while a leading slash is being typed, otherwise
-                    // the plus card.
                     .when_some(self.composer_overlay(cx), |card, menu| card.child(menu));
                 let card = hairline_all(card).border_color(if theme::is_dark() {
                     rgba(0xFFFFFF1A)
@@ -713,22 +575,12 @@ impl Shell {
                     .child(card)
                     .into_any_element()
             });
-        // The context meter moved into the status row, at its left end, so the
-        // reading sits with the other figures about the same turn instead of on
-        // a line of its own under the card.
         column
     }
 
     /// The reference's `.add`: a fully round 28x28 `+` on the specific
     /// selector fill, its 14px glyph in label-primary, hovering to the
     /// interactive fill, tooltipped with the same measured label after 500ms.
-    ///
-    /// `.add{background:var(--dsw-specific-selector);width:28px;height:28px;
-    /// border-radius:999px;display:grid;place-items:center}` with a 14px
-    /// `IconPlusOutlineMedium` child and `aria-label: input.commands`. The
-    /// reference's own `+` is `onToggleCommandMenu`: its press opens the
-    /// measured command card over the composer, whose first row is the file
-    /// picker this control used to open directly.
     fn add_button(
         &self,
         label: impl Into<SharedString>,
@@ -758,12 +610,6 @@ impl Shell {
     }
 
     /// The complete-persona badge.
-    ///
-    /// A complete persona replaces the harness identity, the workflow contract
-    /// and every per-tool section, so the composer names the state where the
-    /// mode chips live: the plan chip's 28px metrics, the warning tint, and the
-    /// measured 500ms tooltip. It is a diagnostic, not a control - the persona
-    /// is edited in Settings or the settings file.
     fn persona_complete_chip(
         &self,
         lang: crate::i18n::Lang,
@@ -799,11 +645,6 @@ impl Shell {
     }
 
     /// Turn the complete-persona mode on or off for the persona in force.
-    ///
-    /// The flag belongs to whoever owns the persona: with a preset persona it
-    /// edits that preset's declaration (creating one for a shipped preset),
-    /// otherwise the workspace's own agent section. The settings are saved and
-    /// the session's agent is rebuilt, so the next turn carries the change.
     pub(crate) fn set_persona_complete(&mut self, on: bool, cx: &mut Context<Self>) {
         let eff = self.state.effective();
         if eff.llm_system_prompt().trim().is_empty() {
@@ -823,9 +664,6 @@ impl Shell {
                 self.state.settings.workspace.agent.complete = on;
             }
         } else {
-            // No preset owns the persona (or it names none): the workspace flag
-            // is the authority. This also covers a preset prompt with no id, so
-            // the switch always lands on a writable flag instead of doing nothing.
             self.state.settings.workspace.agent.complete = on;
         }
         if let Err(error) = self.state.settings.save() {
@@ -851,17 +689,6 @@ impl Shell {
         self.set_persona_complete(false, cx);
     }
     /// The reference's model trigger and the menu it opens.
-    ///
-    /// Its JSX is \`[triggerIcon?] [triggerLabel] [triggerEffort?] [dot|chevron]\`,
-    /// and the icon sits behind \`display:var(--dsh-composer-model-icon-display,
-    /// none)\` - hidden unless the host turns it on - so bsh draws none. The menu
-    /// is the reference's \`menu.model\` cell, whose list is the active provider's
-    /// catalog (the same list the Models pane draws) and whose rows check the
-    /// active model. Owed: the provider grouping and the search row, because bsh's
-    /// directory is a local per-provider catalog rather than an async fetch; the
-    /// \`menu.effort\` cell, because \`reasoning_effort\` is a free string with no
-    /// level list to open - the trigger does show its suffix; and the root cells'
-    /// trailing value, because a kit submenu item carries only its label.
     fn model_chip(
         &self,
         data: ModelChipData,
@@ -906,9 +733,6 @@ impl Shell {
             );
         }
         let chip = chip.child(if streaming {
-            // The reference's mark is `busy ? StateDot{state:"ongoing"} :
-            // IconChevronDownOutlineRegular`, and its trigger stays enabled while
-            // a turn runs - only the option rows carry `disabled: busy`.
             div()
                 .debug_selector(|| "composer-model-busy".to_string())
                 .child(spinner())
@@ -986,9 +810,6 @@ impl Shell {
                             submenu
                         },
                     )
-                    // The reference's second root cell: the reasoning level, with
-                    // the current one named on the row itself because a kit submenu
-                    // item carries only its label.
                     .submenu(
                         effort_row_label(lang, effort_level.as_deref()),
                         window,
@@ -1023,29 +844,12 @@ impl Shell {
 
     /// The reference's permission trigger: the same select chrome plus the
     /// `.chevron` in `label-caption` that opens the mode menu.
-    ///
-    /// Its JSX renders `[triggerIcon?] [triggerLabel] [badge?] [chevron]` and
-    /// disables the chip while `busy || !writable || options.length === 0` with
-    /// `color:label-dimmed;cursor:default` - the measured reason the mode cannot
-    /// be switched mid-turn. Owed: the 14px `triggerIcon` per-preset glyph and
-    /// the Auto badge (`sup`, 8px/600, `EXP`), because bsh's two modes are not
-    /// the reference's presets, and `label-dimmed` (the kit's own disabled tint
-    /// stands in).
-    /// DSH enables an agent preset for one conversation, not only globally.
-    ///
-    /// The chip shows the session's own preset - or "Default" when it inherits
-    /// the global one - and its menu writes Session::agent_preset, which the
-    /// next turn's build reads through Session::choice. A running turn stays
-    /// enabled: the pick applies to the next turn, like the model chip.
     pub(crate) fn agent_preset_chip(
         &self,
         lang: crate::i18n::Lang,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let explicit = self.state.active_session_preset();
-        // Show the preset the turn ACTUALLY runs, not only the one this chat
-        // named: a chat that inherits the global default displays that preset,
-        // and the menu's "Default" row still records the inheritance.
         let resolved = self
             .state
             .active_id
@@ -1084,9 +888,6 @@ impl Shell {
                 .border_color(rgb(theme::border())),
             CHIP_CAP,
         )
-        // The agent's mark: a neural brain-circuit reads as a live AI persona,
-        // far cooler than the stock bot face; the accent matches the Start
-        // rocket so the AI surfaces share one vivid launch colour.
         .child(icon(IconName::BrainCircuit, 14.0, theme::accent()))
         .child(chip_label(label, FontWeight::MEDIUM))
         .child(
@@ -1101,10 +902,6 @@ impl Shell {
                     let pick_default = shell.clone();
                     let session_default = session.clone();
                     let current = explicit.clone();
-                    // With presets off the menu states WHY it cannot record a
-                    // choice instead of offering rows that would change nothing
-                    // visible: the selection is kept, and the switch that turns
-                    // it back on lives in the Agent presets pane.
                     if presets_disabled {
                         let off = lang.tr("input.presetsOff");
                         menu = menu.item(
@@ -1142,9 +939,6 @@ impl Shell {
                                 .disabled(true),
                             );
                         } else if *widens {
-                            // Disabled AND labelled: a click cannot record a
-                            // preset the send gate would refuse, and the reason
-                            // is visible where the choice is made.
                             let label = format!("{name} · {refused_label}");
                             menu = menu.item(
                                 PopupMenuItem::element(move |_window, _cx| {
@@ -1175,18 +969,6 @@ impl Shell {
     }
 
     /// The permission trigger and the three-row menu it opens.
-    ///
-    /// The trigger takes the press in EVERY session state. The reference's
-    /// `PermissionSelect` disables it on `locked || busy` only - another client
-    /// holding the session, or its own submit or confirmation still in flight -
-    /// never on a running turn: the busy mark belongs to the model chip
-    /// (`busy ? StateDot : chevron`), while this trigger keeps its chevron. bsh
-    /// passed `any_streaming()` in here, so the chip went inert for the length
-    /// of every turn - the one state the `permission.nextTurn` notice exists
-    /// for, since a running turn's tool set and sandbox are baked at spawn and a
-    /// mode chosen now lands on the next turn. The chip also refused the press
-    /// without changing its look, which is what a reader reports as "cannot
-    /// change the permission".
     fn permission_chip(
         &self,
         permission: crate::settings::resolve::PermissionResolution,
@@ -1199,19 +981,9 @@ impl Shell {
         // builder is `Fn`, so every capture is cloned into it anyway.
         let text = permission_chip_text(lang, &permission);
         let effective = permission.effective.clone();
-        // The persona mode rides in this menu because it changes what the next
-        // turn carries, like the permission does. It is a switch, not a fourth
-        // permission: the check shows the mode in force for the persona owner.
         let persona_on = self.state.effective().persona_complete;
         let persona_ready = !self.state.effective().llm_system_prompt().trim().is_empty();
         let persona_label = lang.tr("input.completePersona").to_string();
-        // Three rows, each one line: the label and a short qualifier, so the
-        // modes can be compared at a glance. The check follows the mode in
-        // force, and a row a preset ceiling cannot grant is disabled and states
-        // which mode the preset keeps. The sandbox state is not drawn here: it
-        // is already in the Settings switch row, the terminal status line and
-        // each call's audit, and a note in this menu was the wordy copy the
-        // owner asked to remove.
         let chip = trigger_chrome(
             Button::new("composer-permission")
                 .ghost()
@@ -1232,10 +1004,6 @@ impl Shell {
             .debug_selector(|| "composer-permission".to_string())
             .child(
                 chip.dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
-                    // Short rows fit the kit's own 500px ceiling on one line;
-                    // the 330 minimum is the reference's. No warning line sits
-                    // above them: the menu says what a mode permits and nothing
-                    // else, and the sandbox state has its own surfaces.
                     let mut menu = menu.min_w(px(330.0));
                     for choice in choices.clone() {
                         let item = PopupMenuItem::new(choice.text).checked(choice.checked);
@@ -1269,9 +1037,6 @@ impl Shell {
                         .disabled(true),
                     );
                     menu = menu.item(
-                        // A modern toggle row, not a fourth checkmark: label and
-                        // rule on the left, the switch on the right. The rule
-                        // explains the mode; the state is the switch.
                         PopupMenuItem::element(move |_window, _cx| {
                             div()
                                 .debug_selector(|| "menu-persona-complete".to_string())
@@ -1331,9 +1096,6 @@ impl Shell {
                                         ),
                                 )
                         })
-                        // Not `.disabled`: a press must reach the handler so it
-                        // can answer "write a persona first" instead of doing
-                        // nothing. The row keeps its dimmed look above.
                         .on_click(move |_, _window, cx| {
                             pick.update(cx, |this, cx| {
                                 this.set_persona_complete(!persona_on, cx);
@@ -1348,15 +1110,6 @@ impl Shell {
     /// The reference's draft-attachment rail: one 64px tile per image, under
     /// the card's own 2px top pad and a 10px side inset, pulled 6px into the
     /// editor's gap.
-    ///
-    /// Measured (`ComposerAttachments.module.css` / `AttachmentRail.module.css`):
-    /// `.rail{margin-bottom:-6px;padding:2px 10px 0}`, `.item{height:64px}`,
-    /// `.thumbnail{width:64px;height:64px;border:.5px solid
-    /// border-l2-darkmode-thin;border-radius:radius-xl;background:
-    /// interactive-bg-hover}` with an `object-fit:cover` picture inside, and
-    /// `.remove{width:18px;height:18px;border-radius:50%;background:
-    /// button-contrast-fill;color:label-primary-inverted;top:4px;right:4px;
-    /// opacity:0}` revealed by `.item:hover .remove`.
     fn attachment_row(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if self.state.attachments.is_empty() {
             return None;
@@ -1424,12 +1177,6 @@ impl Shell {
     /// The reference's `.primary`: a 34x34 round control on the info fill with
     /// a white 16px glyph, lifted the measured 2px and dimmed to 40% when there
     /// is nothing to send.
-    ///
-    /// `.primary{corner-shape:round;background:var(--dsw-alias-button-info-fill);
-    /// color:#fff;border-radius:999px;width:34px;height:34px;
-    /// transform:translateY(-2px)}` with `.primary:disabled{opacity:.4}`, and
-    /// the glyphs are inline 16px svgs: the stop mark is
-    /// `rect x=3 y=3 width=10 height=10 rx=3`, the send mark a filled arrow.
     fn send_button(
         &self,
         streaming: bool,
@@ -1501,10 +1248,6 @@ impl Shell {
 
 /// One attachment's 64px picture, or its file name when the payload did not
 /// decode as an image.
-///
-/// The preview is already square and at 2x, so the element only asks GPUI for
-/// a cover fit; GPUI caches the decoded draw by the image's content id, so a
-/// re-created `Image` each frame reuses the atlas tile instead of adding one.
 fn tile_image(attachment: &crate::state::Attachment) -> AnyElement {
     let Some(preview) = attachment.preview.clone() else {
         return div()

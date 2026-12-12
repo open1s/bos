@@ -1,8 +1,4 @@
 //! Frames and base-relative patches.
-//!
-//! A frame is either a full document or a patch against the revision the
-//! producer last observed. Patch application is atomic: a patch that fails
-//! validation changes nothing, so a host never renders a half-applied tree.
 
 use std::collections::BTreeMap;
 
@@ -136,9 +132,6 @@ impl PatchOp {
 }
 
 /// Apply a patch to a document, then validate the result.
-///
-/// The input is not modified: a rejected patch leaves the caller with its
-/// previous document, byte for byte.
 pub fn apply_patch(
     document: &SurfaceDocument,
     patch: &[PatchOp],

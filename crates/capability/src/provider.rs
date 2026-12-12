@@ -1,8 +1,4 @@
 //! The provider contract.
-//!
-//! Every implementation surface — a native tool, a Ferris runtime, an MCP
-//! server, a remote Node, a resource — is lowered into these two operations:
-//! describe what is offered, and invoke one of them.
 
 use crate::context::{InvocationContext, InvocationId};
 use crate::descriptor::CapabilityDescriptor;

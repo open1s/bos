@@ -1,10 +1,4 @@
 //! Peer-owned tasks: the durable queue a peer's node records and its shell drains.
-//!
-//! A federation node cannot run a model. What it can do is own the record of
-//! work another node asked it to keep: validate the request, store it, answer
-//! status queries, and mark a task due so the peer's shell can start the turn.
-//! The node never starts a turn itself; the shell claims a due task, runs it,
-//! and settles it through the same queue.
 
 use std::collections::BTreeMap;
 use std::io;

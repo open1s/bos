@@ -1,18 +1,4 @@
 //! The LLM-oriented result contract shared by BSH's built-in file tools.
-//!
-//! A file tool is called by a model, not read by a person, so every result says
-//! what it is and whether it is complete. The shared vocabulary is deliberately
-//! small so it costs few tokens on every call:
-//!
-//! - `tool`: the tool that produced the result;
-//! - `status`: `ok`, `empty`, `partial` or `error`;
-//! - `next`: the exact arguments for the continuation call, absent when none;
-//! - `hint`: a one-sentence recovery note, absent when the result speaks for
-//!   itself.
-//!
-//! The tool-specific payload (`content`, `matches`, `entries`, `files`, ...)
-//! keeps its existing shape. The contract adds semantics; it does not move the
-//! data the tools already return.
 
 use serde_json::Value;
 
@@ -40,10 +26,6 @@ pub(crate) fn status(empty: bool, truncated: bool) -> &'static str {
 }
 
 /// Add the shared contract fields to one tool result in place.
-///
-/// `next` is omitted when it is `None`, which is the common case: a result
-/// that is complete should not spend tokens saying "no continuation". A tool
-/// keeps its own `hint` when it has one; this function does not touch it.
 pub(crate) fn finish(value: &mut Value, tool: &str, status: &str, next: Option<Value>) {
     let Some(object) = value.as_object_mut() else {
         return;

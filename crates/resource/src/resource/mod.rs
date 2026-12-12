@@ -1,8 +1,4 @@
 //! Concrete resource implementations for each of the six classes.
-//!
-//! `file` (storage), `folder` (storage), `sock` (network), `proc` (compute),
-//! `mem` (abstract), and `combine` (combine/super virtual) are implemented
-//! as `ResourceHandler`s.
 
 pub mod combine;
 pub mod file;

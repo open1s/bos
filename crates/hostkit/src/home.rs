@@ -1,14 +1,4 @@
 //! Deterministic, OS-native home and root resolution (issues #306, #307).
-//!
-//! The default data directory comes from the platform's home-directory API,
-//! never from shell-style tilde expansion of a literal. An override
-//! (BSH_HOME, BSH_EXTENSION_ROOT) must be absolute; a relative override is
-//! refused with a diagnostic instead of silently depending on the launch
-//! working directory. Native OsString values are preserved end to end.
-//!
-//! Backward compatibility: a leading ~ in an override is expanded against
-//! the platform home once, explicitly, and documented; the DEFAULT path no
-//! longer contains a tilde at all.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -43,11 +33,6 @@ pub fn home_dir() -> Option<PathBuf> {
 
 /// Resolve an application root from an optional override and a default
 /// relative location under the home directory.
-///
-/// Precedence: a non-empty override wins; an empty or absent override uses
-/// home/default_relative. A ~ prefix in the override is expanded once
-/// against the platform home (documented compatibility); any other relative
-/// override is refused.
 pub fn resolve_root(
     override_value: Option<&OsStr>,
     default_relative: &str,

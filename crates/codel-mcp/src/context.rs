@@ -9,10 +9,6 @@ use crate::documents::Documents;
 
 /// Enrich one node with a source snippet, preceding documentation, and simple
 /// size/complexity metrics.
-///
-/// The source comes from the document cache: a search reads one file per hit,
-/// and a `view=tree` reads a file for every level it prints, so the bytes are
-/// memoized by the file's identity instead of being read again for each node.
 #[must_use]
 pub fn enrich(documents: &Documents, node: &GraphNode, root: &Path) -> Option<Value> {
     let bytes = documents.source(root, &node.path).ok()?;

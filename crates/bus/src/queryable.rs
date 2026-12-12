@@ -16,9 +16,6 @@ use tokio::task::JoinHandle;
 use zenoh::query::Query;
 
 /// Capacity of the per-request channel that carries streamed reply items.
-///
-/// Handlers may produce more items than this; production and draining run
-/// concurrently so the handler is never blocked by an undrained channel.
 const STREAM_CHANNEL_CAPACITY: usize = 32;
 
 /// Serves queries on one topic with either a single-shot or a streaming handler.
@@ -209,9 +206,6 @@ where
 
         let (tx, mut rx) =
             tokio::sync::mpsc::channel::<Result<R, ZenohError>>(STREAM_CHANNEL_CAPACITY);
-        // Run the handler alongside the drain loop. Awaiting the handler before
-        // draining would deadlock as soon as it produces more items than the
-        // channel capacity (or before the client starts reading replies).
         let handler_task = tokio::spawn(handler(request, tx));
 
         while let Some(result) = rx.recv().await {

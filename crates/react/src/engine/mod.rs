@@ -18,11 +18,6 @@ use dashmap::DashMap;
 use futures::{Stream, StreamExt};
 
 /// How many calls of one batch run at once.
-///
-/// An unbounded join_all let a fifty-call response spawn fifty shells at
-/// once; a bounded window overlaps the waits that dominate a batch without
-/// stampeding the machine or the provider's rate limits. Results keep the
-/// model's order (`buffered`, not `buffer_unordered`).
 pub const TOOL_BATCH_CONCURRENCY: usize = 8;
 use log::info;
 use serde_json::Value;
@@ -51,44 +46,18 @@ pub use skill_cache::{CachedSkill, SkillCache};
 pub use tool_run::{ToolCallEvent, ToolRunManager};
 
 /// What the model is told when a turn reaches its step guard.
-///
-/// The guard exists so a runaway tool loop cannot spend the machine's time
-/// forever. It must never end a turn mid-thought: the turn that reaches it gets
-/// one closing request carrying this note, so the reader always receives what
-/// the run established and what is left, instead of a `Done` with no answer.
 pub const STEP_GUARD_NOTE: &str = "You have reached this turn's step budget, so no further tool calls will run. Reply in plain text now: what you established, what is still incomplete, and the next concrete step. Do not call any tools.";
 
 /// What the model is told when a step came back empty.
-///
-/// A reasoning model can spend a whole step thinking and emit neither text nor
-/// a tool call; without this the turn would close on a blank answer and the
-/// reader would receive nothing. The retry is bounded to one per turn, and it
-/// asks for the two things a harness can act on: a tool call, or an answer.
 pub const EMPTY_ANSWER_NOTE: &str = "Your last reply contained no text and no tool call. Do not think further: call a tool now, or answer the reader in plain text.";
 
 /// What the model is told when the output cap cut its reply short.
-///
-/// A provider caps the reply at the request's `max_tokens`; a reasoning model
-/// spends that budget thinking and returns `finish_reason: "length"` with little
-/// or no answer. Treating that as the answer is what turned one measured turn
-/// into fifteen minutes and one sentence, so the turn continues instead: the
-/// partial work is already in the session, and this note asks for the next part
-/// without repeating it.
 pub const TRUNCATED_NOTE: &str = "Your last reply was cut off by the output limit. Continue from exactly where you stopped: do not repeat what you already wrote, do not re-plan, and if you were still thinking, act now - call a tool or answer the reader in plain text.";
 
 /// How many continuations one turn may spend on a cut-off reply.
-///
-/// A model that only ever thinks would otherwise reach the cap forever; two
-/// continuations is enough for an answer split across the limit and keeps the
-/// turn bounded.
 const TRUNCATION_LIMIT: usize = 2;
 
 /// Whether a reply stopped at the output cap rather than finishing.
-///
-/// The streaming path never sees `finish_reason`, so it compares the reported
-/// completion count with the cap the request asked for: a provider that enforced
-/// the cap reports exactly that count. A provider that reports no usage leaves
-/// this false, which keeps the pre-existing behaviour instead of guessing.
 fn cut_short(max_tokens: Option<u32>, completion_tokens: Option<u32>) -> bool {
     match (max_tokens, completion_tokens) {
         (Some(cap), Some(used)) if cap > 0 => used >= cap,
@@ -97,31 +66,15 @@ fn cut_short(max_tokens: Option<u32>, completion_tokens: Option<u32>) -> bool {
 }
 
 /// What the model is told when it answers an ACTION turn with prose only.
-///
-/// A concrete coding request has one deliverable: the work. A reply that
-/// describes what should be done instead of doing it is not a smaller answer,
-/// it is a different one, and the reader has to ask again. The engine spends
-/// one directed retry to turn that reply into a first tool call; the note names
-/// what a first step looks like and keeps the honest escape for a genuine
-/// blocker.
 pub const ACTION_FIRST_NOTE: &str = "This is an ACTION turn. Your first output must be a tool call, not analysis, a plan, a promise or a question. Inspect the relevant code, run the failing command, or make the edit now; then refine from the tool result.";
 
 /// What the model is told when an ACTION turn closes without a tool call.
 pub const ACTION_NOTE: &str = "This request asks for work in the workspace, and no tool has run this turn. Do not answer with instructions, a plan or a promise. Call the tools now - inspect the relevant files, run the failing command, make the change - then report what you did and what you verified. If you genuinely cannot act, say what blocks you; never claim work you did not do.";
 
 /// What the model is told when every tool call of an ACTION turn failed.
-///
-/// The retry can force an attempt; it cannot make the environment succeed. What
-/// it can do is refuse a completion claim built on no successful evidence: the
-/// model is asked for the exact failure instead of a report of work it did not
-/// finish.
 pub const ACTION_FAILED_NOTE: &str = "Every tool call this turn failed, so nothing was done or verified. Do not report the work as complete. Report the exact failure, what you tried and what must change in the environment; fix the cause and retry only if you can.";
 
 /// What the model is told when the same tool failure repeats three times.
-///
-/// A harness cannot fix an environment that keeps refusing the same call, and
-/// letting the model retry it burns a full LLM round per attempt. The third
-/// identical failure closes the tool loop and asks for a report instead.
 pub const REPEAT_FAILURE_NOTE: &str = "The same tool failure has repeated three times. Stop retrying it. Report the exact error, what you tried, and what must change in the environment; do not call that tool again this turn.";
 
 /// The number of identical failures that closes the tool loop.
@@ -146,43 +99,21 @@ impl RepeatedFailure {
 }
 
 /// The most text one tool result may add to the model context.
-///
-/// The engine default for [`Self::tool_result_cap`]; a host may pass its own.
-///
-/// A tool that prints a megabyte (a build log, a base64 dump) must not become
-/// the next request. The head and tail are kept because the failure and the
-/// summary usually sit at opposite ends; the middle is the part a model can
-/// ask for again with a narrower call.
 const TOOL_RESULT_CAP: usize = crate::tool::result::DEFAULT_RESULT_CAP;
 
 /// Host hook that preserves a tool result the model cap cut.
-///
-/// The engine passes the FULL, uncapped envelope; the host writes it somewhere
-/// the model can read later and returns the path. Returning `None` leaves the
-/// capped envelope unchanged.
 pub trait ToolSpill: Send + Sync {
     /// Persist one full tool result and return a model-readable path.
     fn spill(&self, tool: &str, full: &str) -> Option<String>;
 }
 
 /// Host hook that keeps the full result the model was not sent.
-///
-/// The model reads a projection (see [`crate::tool::registry::Tool::model_view`]);
-/// audit and the UI read the whole envelope. The engine passes the uncapped
-/// envelope under the provider's call id, so a host can store it once and stop
-/// reconstructing payload facts by parsing model text.
 pub trait ToolResultSink: Send + Sync {
     /// Keep the full envelope for one call.
     fn record(&self, tool: &str, call_id: &str, full: &str);
 }
 
 /// Render one tool result as the shared envelope, capped for the model.
-///
-/// Every result the engine hands the model goes through here: a success keeps
-/// its payload under `data`, a failure becomes a classified `error`, and a
-/// result the tool itself called partial or pending keeps its continuation.
-/// The envelope is what makes the next iteration's verdict independent of
-/// whether a message happens to contain the words "Error:".
 fn render_tool_result(
     tool: &str,
     result: &Result<Value, ReactError>,
@@ -221,17 +152,6 @@ fn render_tool_result(
 }
 
 /// A normalized signature for a failed tool result, or none for a success.
-///
-/// The verdict comes from the result envelope, so a payload that merely
-/// mentions a failure is not mistaken for one and a failure whose message
-/// contains no digits is still recognized.
-///
-/// The call's arguments are hashed into the prefix: two different commands that
-/// fail with the same generic message are not one repeated failure. Digits are
-/// dropped from the message (they carry PIDs, timings and line numbers, which
-/// differ between two attempts at the same broken command) and the rest is
-/// lowercased and collapsed to one line. The prefix is bounded so two megabyte
-/// failures still compare cheaply.
 fn failure_signature(tool: &str, args: &Value, result: &str) -> Option<String> {
     if !ToolResult::text_is_error(result) {
         return None;
@@ -241,9 +161,6 @@ fn failure_signature(tool: &str, args: &Value, result: &str) -> Option<String> {
     signature.push(':');
     signature.push_str(&call_fingerprint(args));
     signature.push(':');
-    // Two different commands that both fail with the same generic envelope are
-    // not one repeated failure; the call's own arguments are part of its
-    // identity. Without them, three no-match greps closed the tool loop.
     let prefix = signature.len();
     let limit = prefix + 160;
     for ch in result.chars() {
@@ -263,9 +180,6 @@ fn failure_signature(tool: &str, args: &Value, result: &str) -> Option<String> {
 }
 
 /// A stable fingerprint of one call's arguments.
-///
-/// The repeat guard counts a failure by the tool, the arguments it ran with and
-/// the normalized error, so only an unchanged retry accumulates strikes.
 fn call_fingerprint(args: &Value) -> String {
     use std::hash::{Hash, Hasher};
     let encoded = serde_json::to_string(args).unwrap_or_default();
@@ -275,11 +189,6 @@ fn call_fingerprint(args: &Value) -> String {
 }
 
 /// The prompt overhead a mid-turn budget must leave room for.
-///
-/// The session history is only one bucket of a request: the persona and the
-/// tool schemas ride outside it. Six thousand tokens covers the shipped BSH
-/// system prompt and its core tool array, so a history at this ceiling still
-/// fits the provider window.
 const MID_TURN_FIXED_RESERVE: usize = 6_000;
 /// The newest messages a mid-turn compaction keeps verbatim.
 const MID_TURN_KEEP_RECENT: usize = 8;
@@ -288,11 +197,6 @@ const MID_TURN_SUMMARY_CHARS: usize = 4_000;
 
 /// The history ceiling for mid-turn compaction, or none when the budget is off
 /// or too small to leave a usable history window.
-///
-/// This is the one definition of "this request is over its send-side ceiling":
-/// the engine's mid-turn check and the agent's tool-schema ageing both ask it,
-/// so a definition the request sheds and a history it condenses are shed for
-/// the same reason at the same moment (issue #465).
 pub fn mid_turn_ceiling(budget: usize) -> Option<usize> {
     (budget > MID_TURN_FIXED_RESERVE).then(|| budget - MID_TURN_FIXED_RESERVE)
 }
@@ -308,10 +212,6 @@ pub struct ReActEngine<A: ReActApp> {
     /// that limit so the session the model reads obeys the cap its UI does.
     tool_result_cap: usize,
     /// Per-tool overrides of [`Self::tool_result_cap`], by registered name.
-    ///
-    /// A tool that pages its own payload is bounded already; the generic cap
-    /// must not cut that page AGAIN, because the page's continuation would then
-    /// skip the text the second cut removed.
     tool_result_caps: std::collections::HashMap<String, usize>,
     /// Optional host hook for preserving results the cap cut.
     tool_spill: Option<Arc<dyn ToolSpill>>,
@@ -326,9 +226,6 @@ pub struct ReActEngine<A: ReActApp> {
     telemetry: Telemetry,
     llm_timeout_secs: u64,
     /// Retries after the first attempt when a provider failure is transient.
-    ///
-    /// A configured resilience layer's own budget takes precedence; this is
-    /// the budget a host gets when it set none.
     max_retries: u32,
     model: String,
     token_counter: TokenCounter,
@@ -370,12 +267,6 @@ pub struct ReActEngineBuilder<A: ReActApp> {
     _phantom: std::marker::PhantomData<A>,
 }
 /// Price every tool definition the request already carries.
-///
-/// The host admits the initial array under the same per-turn limit
-/// ([`crate::tool::admission`]); pricing it here is what makes the two halves
-/// one budget. A definition that overdraws the limit saturates the spend, so
-/// every later reveal is refused with the ordinary report instead of pretending
-/// there is room.
 fn price_initial_tools<C: ReactContext>(budget: &mut SchemaBudget, context: &C) {
     for tool in context.tools().unwrap_or_default() {
         budget.account_initial(&tool.name, tool.schema_bytes());
@@ -384,22 +275,6 @@ fn price_initial_tools<C: ReactContext>(budget: &mut SchemaBudget, context: &C) 
 
 /// Take the definitions the model asked for and never called out of the
 /// request before the next step (issue #465).
-///
-/// The turn-based ageing rule counts idle USER TURNS from a call, so a
-/// definition discovery added and then ignored can never age there: it has
-/// no call. Here the reveal is the record instead, and the schema leaves
-/// the array once it has sat uncalled for
-/// [`crate::tool::admission::AGED_DISCOVERY_IDLE`].
-///
-/// What this deliberately does NOT touch is the array the host admitted: an
-/// advertised tool - `read_file`, `bash`, whatever the turn was given - has
-/// no reveal on the record and stays, because the model was handed it
-/// without asking and may reach for it at any point.
-///
-/// Nothing is lost by dropping it: the tool stays registered and callable,
-/// the search still reports it, and a later `find_tool` puts the definition
-/// back - priced again, which is the point, since the bytes went back to the
-/// budget when it left.
 fn age_discovered_tools<C: ReactContext>(
     budget: &mut SchemaBudget,
     context: &mut C,
@@ -420,10 +295,6 @@ fn age_discovered_tools<C: ReactContext>(
 }
 
 /// Report what one request is made of, before it is dispatched.
-///
-/// A provider bills and caches the whole request, so a total alone cannot say
-/// whether the prompt, the tool array or the history is the cost. Counts only:
-/// no message text, tool argument or credential leaves this function.
 fn emit_request_composition<S: ReactSession, C: ReactContext>(
     telemetry: &Telemetry,
     budget: &SchemaBudget,
@@ -450,17 +321,6 @@ fn emit_request_composition<S: ReactSession, C: ReactContext>(
 }
 
 /// Whether a reply should be sent back to work.
-///
-/// One signal: a classified ACTION turn answered with prose and no tool call.
-/// An UNCLASSIFIED turn is ordinary conversation or a question the classifier
-/// could not route, and an EXPLANATION turn's prose is the deliverable, so
-/// neither is nudged. Guessing that an unrouted turn wanted work is what let a
-/// greeting inherit a workspace directive (issue #434).
-///
-/// The escapes are deliberate: a turn with no acting tools cannot act, a turn
-/// that already attempted a tool is handled by the failure path instead, and a
-/// reply that ends in a question is the contract's own "ask once when the
-/// request is too vague" arm.
 fn action_nudge_due<C: ReactContext>(
     intent: ActionIntent,
     context: &C,
@@ -543,11 +403,6 @@ fn failed_action_nudge_due(intent: ActionIntent, closing: bool, trace: &TurnTrac
 }
 
 /// Pick the one corrective note a reply earns, and mark it spent.
-///
-/// The order is the diagnosis order: a reply with no attempt gets "act", and
-/// only an attempt whose every call failed gets "report the failure instead of
-/// claiming success". Each note is host guidance for the next request, not a
-/// conversation message (issue #434).
 fn action_retry_note<C: ReactContext>(
     intent: ActionIntent,
     context: &C,
@@ -616,9 +471,6 @@ struct SchemaReveal {
 
 impl<A: ReActApp> ReActEngine<A> {
     /// The result cap one tool's envelope is rendered under.
-    ///
-    /// A host names a tool whose own paging already bounds it; every other tool
-    /// keeps the turn's generic cap.
     fn result_cap_for(&self, tool: &str) -> usize {
         self.tool_result_caps
             .get(tool)
@@ -627,9 +479,6 @@ impl<A: ReActApp> ReActEngine<A> {
     }
 
     /// The projection of one result the model may read.
-    ///
-    /// A failure has no payload to project; a success goes through the tool's
-    /// declared \`model_view\`, which defaults to the payload itself.
     fn model_payload(&self, tool: &str, result: &Result<Value, ReactError>) -> Option<Value> {
         result
             .as_ref()
@@ -781,18 +630,11 @@ impl<A: ReActApp> ReActEngine<A> {
         self.set_stop_flag(false);
         let mut thought = String::new();
 
-        //build request
-        // Reasoning is turn-local unless the provider says otherwise: a tool
-        // loop replays it to the provider that produced it, and DeepSeek also
-        // expects earlier turns' blocks back once tools are in play.
         if !self.llm.replays_reasoning_across_turns(&request.model) {
             session.clear_reasoning();
         }
         session.push(LlmMessage::user(request.input.clone()));
 
-        // A turn ends when the MODEL stops asking for tools. The step bound is
-        // a guard, not the exit rule: when it trips, the model gets one closing
-        // turn, so a guarded turn still ends with an answer.
         let mut steps = 0usize;
         let mut closing = false;
         // One directed retry when a step comes back empty (see
@@ -802,9 +644,6 @@ impl<A: ReActApp> ReActEngine<A> {
         // TRUNCATED_NOTE); a turn that only ever thinks stays bounded.
         let mut truncations = 0usize;
         let mut repeated = RepeatedFailure::default();
-        // What the host said this turn asks for, and what the turn actually
-        // did: reported when it closes and used to notice a talk-only action
-        // turn before it is accepted as an answer.
         let mut trace = TurnTrace::new(request.intent, &*context);
         'turn: loop {
             if steps == 0 && request.intent == ActionIntent::Action {
@@ -842,9 +681,6 @@ impl<A: ReActApp> ReActEngine<A> {
                 HookDecision::Error(msg) => return Err(ReactError::HookAbort(msg)),
             }
 
-            // A definition discovery the model was handed and never called
-            // leaves this request; the array the turn started with is untouched
-            // (issue #465).
             age_discovered_tools(&mut self.schema_budget, context, Instant::now());
             self.fold_duplicate_bodies(session, persona.as_deref());
             self.ensure_context_fits(session, persona.as_deref());
@@ -868,10 +704,6 @@ impl<A: ReActApp> ReActEngine<A> {
                 Ok(Err(e)) => return Err(e),
                 Err(_) => return Err(ReactError::Timeout("LLM prediction timed out".to_string())),
             };
-            // Guidance is scoped to the call that just ran: the next step starts
-            // from the authored prompt unless it earns a note of its own (#434).
-            // Guidance is scoped to the call that just ran: the next step starts
-            // from the authored prompt unless it earns a note of its own (#434).
             request.host_guidance.clear();
 
             self.react_app
@@ -890,16 +722,6 @@ impl<A: ReActApp> ReActEngine<A> {
                     for choice in rsp.choices {
                         let message = &choice.message;
 
-                        // Reasoning is turn-local: keep it as its own message so
-                        // a tool loop can replay it to the same provider, never
-                        // as assistant text. The session was cleared of earlier
-                        // turns before this request, so nothing crosses a turn.
-                        //
-                        // A decoder that saw several signed or redacted blocks
-                        // attaches them separately, each with its own state; one
-                        // message per block is what keeps two signatures from
-                        // sharing one text. A single-block response keeps the
-                        // original reasoning_content / attached-state path.
                         if let Some(blocks) = message.attached_reasoning_blocks() {
                             for (content, provider_state) in blocks {
                                 if !content.trim().is_empty() || provider_state.is_some() {
@@ -927,12 +749,6 @@ impl<A: ReActApp> ReActEngine<A> {
                             }
                         }
 
-                        // The model's own words belong in the transcript even
-                        // when the same message also carries tool calls: a
-                        // dropped preamble is context the next step has to
-                        // rebuild, and it is what the reader was told. Recorded
-                        // BEFORE the calls so the session keeps the model's own
-                        // order.
                         let mut recorded = false;
                         if let Some(content) = &message.content
                             && !content.trim().is_empty()
@@ -941,18 +757,8 @@ impl<A: ReActApp> ReActEngine<A> {
                             recorded = true;
                         }
 
-                        // On the closing turn the model is asked for prose: a
-                        // call it still emits is not run, so the guard costs an
-                        // answer rather than one more truncated step.
                         if let Some(tool_calls) = message.tool_calls.as_ref().filter(|_| !closing) {
-                            // Phase A: every call of this response is parsed and
-                            // passes its before-hook first. The hooks take the
-                            // session, so they stay in the model own order.
                             let mut batch: Vec<(String, String, serde_json::Value)> = Vec::new();
-                            // The identity each call reports to hooks, telemetry
-                            // and the failure guard. A proxy (see
-                            // `Tool::proxy_target`) resolves to the tool it
-                            // forwards to; the session keeps the advertised name.
                             let mut hook_names: std::collections::HashMap<String, String> =
                                 std::collections::HashMap::new();
                             for tc in tool_calls {
@@ -987,10 +793,6 @@ impl<A: ReActApp> ReActEngine<A> {
                                         return Err(ReactError::HookAbort(msg));
                                     }
                                 }
-                                // A hook may rewrite the arguments it was shown.
-                                // For a proxy those are the inner arguments, so
-                                // they go back where the dispatcher will read
-                                // them; otherwise the call's own arguments stand.
                                 if hook_name == name {
                                     args = hook_args;
                                 } else {
@@ -1004,21 +806,10 @@ impl<A: ReActApp> ReActEngine<A> {
                                 trace.note_tool_call(steps);
                             }
 
-                            // The calls of one response do not depend on each
-                            // other, so a batch of more than one runs concurrently
-                            // when the caller asked for it (see AgentConfig). Each
-                            // call keeps its own mutable args, so a tool that
-                            // rewrites its input is read back the way it left it.
                             let results: Vec<Result<serde_json::Value, ReactError>> =
                                 if self.parallel_tool_calls && batch.len() > 1 {
                                     let batch_started = Instant::now();
                                     let this: &Self = &*self;
-                                    // A semaphore bounds the window instead of a
-                                    // stream combinator: join_all keeps the
-                                    // model's order and a plain async-block
-                                    // future type, which nests inside hosts'
-                                    // own spawns without tripping rustc's
-                                    // higher-ranked lifetime limitation.
                                     let window = std::sync::Arc::new(tokio::sync::Semaphore::new(
                                         TOOL_BATCH_CONCURRENCY,
                                     ));
@@ -1060,15 +851,9 @@ impl<A: ReActApp> ReActEngine<A> {
                                     out
                                 };
 
-                            // Hooks and the session keep the model's order, so what
-                            // the transcript records does not depend on which call
-                            // finished first.
                             for ((name, call_id, args), mut result) in
                                 batch.into_iter().zip(results)
                             {
-                                // A discovery adds the reported schemas to the
-                                // live context, so the next model step can call
-                                // those tools directly by name.
                                 if name == "find_tool"
                                     && let Ok(reported) = &mut result
                                 {
@@ -1094,9 +879,6 @@ impl<A: ReActApp> ReActEngine<A> {
                                 // ran was a dispatcher for another one.
                                 let observed =
                                     hook_names.remove(&call_id).unwrap_or_else(|| name.clone());
-                                // A discovered definition the model actually
-                                // used is settled for the rest of the turn
-                                // (issue #465); only an uncalled one ages.
                                 if result.is_ok() {
                                     self.schema_budget.mark_called(&observed);
                                 }
@@ -1122,9 +904,6 @@ impl<A: ReActApp> ReActEngine<A> {
                                     }
                                 }
 
-                                // One envelope for the whole result, capped
-                                // with the same ceiling the streaming loop
-                                // applies, before anything reaches the session.
                                 let projected = self.model_payload(&observed, &result);
                                 let result_text = render_tool_result(
                                     &observed,
@@ -1209,10 +988,6 @@ impl<A: ReActApp> ReActEngine<A> {
                         }
 
                         let finish = choice.finish_reason.as_deref();
-                        // A reply the output cap cut off is not an answer:
-                        // continue it, bounded, instead of reporting a
-                        // fragment. The partial text is already in the
-                        // session, so the note asks for the next part only.
                         if finish == Some("length") && !closing && truncations < TRUNCATION_LIMIT {
                             truncations += 1;
                             request
@@ -1220,9 +995,6 @@ impl<A: ReActApp> ReActEngine<A> {
                                 .push(HostGuidance::new("truncated", TRUNCATED_NOTE));
                             continue 'turn;
                         }
-                        // An ACTION turn answered with prose only has not done
-                        // the work yet: spend one directed retry before the
-                        // reply is accepted as the answer.
                         if !found_tool_call
                             && let Some(note) = action_retry_note(
                                 request.intent,
@@ -1291,13 +1063,6 @@ impl<A: ReActApp> ReActEngine<A> {
                                 {
                                     continue;
                                 }
-                                // Keep every field the item carried: content,
-                                // summary and signature are what a provider such
-                                // as OpenRouter requires to be replayed
-                                // unmodified inside this turn's tool loop. The
-                                // part tags are rebuilt because the decoded
-                                // struct keeps only the text, and DeepSeek
-                                // requires `reasoning_text` parts verbatim.
                                 let content_parts = parts
                                     .iter()
                                     .map(|part| {
@@ -1383,9 +1148,6 @@ impl<A: ReActApp> ReActEngine<A> {
                                 let tool_started = Instant::now();
                                 let mut result =
                                     self.run_tool_resilient(&name, &mut args, &call_id).await;
-                                // A discovered definition the model actually
-                                // used is settled for the rest of the turn
-                                // (issue #465); only an uncalled one ages.
                                 if result.is_ok() {
                                     self.schema_budget.mark_called(&observed);
                                 }
@@ -1395,9 +1157,6 @@ impl<A: ReActApp> ReActEngine<A> {
                                     Ordering::Relaxed,
                                 );
 
-                                // A discovery reveals the reported schemas to
-                                // the next request so the model can call them
-                                // directly.
                                 if name == "find_tool"
                                     && let Ok(reported) = &mut result
                                 {
@@ -1442,9 +1201,6 @@ impl<A: ReActApp> ReActEngine<A> {
                                     }
                                 }
 
-                                // One envelope for the whole result, capped
-                                // with the same ceiling the streaming loop
-                                // applies, before anything reaches the session.
                                 let projected = self.model_payload(&observed, &result);
                                 let result_text = render_tool_result(
                                     &observed,
@@ -1523,9 +1279,6 @@ impl<A: ReActApp> ReActEngine<A> {
                             self.react_app.on_thought(&thought, session, context).await;
                             session.push(LlmMessage::assistant(thought.clone()));
                         }
-                        // The same action contract the OpenAI arm applies:
-                        // one directed retry when an actionable turn came back
-                        // as prose only.
                         if !found_tool_call
                             && let Some(note) = action_retry_note(
                                 request.intent,
@@ -1608,9 +1361,6 @@ impl<A: ReActApp> ReActEngine<A> {
         self.schema_budget.reset();
         let turn = self.turn.fetch_add(1, Ordering::Relaxed) + 1;
 
-        // Reasoning belongs to the turn that produced it: clear any prior-turn
-        // block before this turn's first request, then add the reader input. A
-        // provider that expects pass-back (DeepSeek with tools) keeps them.
         if !self.llm.replays_reasoning_across_turns(&request.model) {
             session.clear_reasoning();
         }
@@ -1634,12 +1384,6 @@ impl<A: ReActApp> ReActEngine<A> {
             context.add_tool(load_skill_tool());
             price_initial_tools(&mut self.schema_budget, &*context);
             let mut trace = TurnTrace::new(request.intent, &*context);
-            // Reasoning blocks of the CURRENT turn. Text accumulates until a
-            // provider state closes the block (Anthropic's signature, a
-            // Responses item) or the step ends; a state with no text is its own
-            // block (redacted thinking). Each block becomes one
-            // `AssistantReasoning` message so the provider can replay it
-            // verbatim on the next step of this turn.
             let mut step_reasoning_blocks: Vec<(String, Option<ReasoningState>)> = Vec::new();
             let mut step_reasoning_text = String::new();
 
@@ -1649,11 +1393,6 @@ impl<A: ReActApp> ReActEngine<A> {
                     break;
                 }
 
-                // The streaming loop drives the same ReAct steps as
-                // `react_loop`, so it honours the same guard. The bound stops a
-                // runaway loop; it does not end a turn, which is why reaching it
-                // pushes one closing request instead of yielding `Done` with no
-                // answer.
                 if self.max_steps.is_some_and(|bound| steps >= bound) {
                     if closing {
                         yield Ok(StreamToken::Done);
@@ -1681,9 +1420,6 @@ impl<A: ReActApp> ReActEngine<A> {
                     }
                 }
 
-                // A definition discovery the model was handed and never called
-                // leaves this request; the array the turn started with is
-                // untouched (issue #465).
                 age_discovered_tools(&mut self.schema_budget, context, Instant::now());
                 self.fold_duplicate_bodies(session, persona.as_deref());
                 self.ensure_context_fits(session, persona.as_deref());
@@ -1704,9 +1440,6 @@ impl<A: ReActApp> ReActEngine<A> {
                         break;
                     }
                 };
-                // Guidance is scoped to the call that just ran: the next step
-                // starts from the authored prompt unless it earns a note of its
-                // own (issue #434).
                 request.host_guidance.clear();
 
                 futures::pin_mut!(llm_stream);
@@ -1714,9 +1447,6 @@ impl<A: ReActApp> ReActEngine<A> {
                 let mut saw_tool_call = false;
                 // Whether the words collected so far already reached the session.
                 let mut recorded = false;
-                // The completion count the provider reported for THIS step: a
-                // stream carries no finish_reason, so this is what tells a
-                // capped reply from a finished one.
                 let mut step_completion: Option<u32> = None;
 
                 while let Some(item) = llm_stream.next().await {
@@ -1730,10 +1460,6 @@ impl<A: ReActApp> ReActEngine<A> {
                             yield Ok(StreamToken::ReasoningContent(text));
                         }
                         Ok(StreamToken::ReasoningState(state)) => {
-                            // The state closes the block whose text arrived
-                            // before it. No text means the block is state-only
-                            // (for example Anthropic redacted thinking), which
-                            // still needs its own message to survive replay.
                             let content = std::mem::take(&mut step_reasoning_text);
                             step_reasoning_blocks.push((content, Some(state.clone())));
                             yield Ok(StreamToken::ReasoningState(state));
@@ -1744,9 +1470,6 @@ impl<A: ReActApp> ReActEngine<A> {
                             yield Ok(StreamToken::ToolResult { name, output, ms });
                         }
                         Ok(StreamToken::Usage(usage)) => {
-                            // The provider's cache breakdown, when it sends one: the
-                            // only source for a cache-hit figure, and a provider that
-                            // omits it has to read as unknown rather than as 0%.
                             let cached = usage
                                 .prompt_tokens_details
                                 .as_ref()
@@ -1765,15 +1488,9 @@ impl<A: ReActApp> ReActEngine<A> {
                             break;// End of LLM response stream
                         }
                         Ok(StreamToken::ToolCall { name, mut args, id }) => {
-                            // The closing turn asks for prose, not work: a call
-                            // here is not run, so the turn ends with an answer
-                            // instead of one more step.
                             if closing {
                                 continue;
                             }
-                            // The reasoning that introduced this call belongs to
-                            // this step; record it before the call runs so the
-                            // next step can replay it.
                             Self::flush_step_reasoning(
                                 session,
                                 &mut step_reasoning_blocks,
@@ -1781,10 +1498,6 @@ impl<A: ReActApp> ReActEngine<A> {
                             );
                             saw_tool_call = true;
                             trace.note_tool_call(steps);
-                            // Keep the words that introduced the call: the
-                            // transcript is the model's own context, so a dropped
-                            // preamble is context it has to rebuild on the next
-                            // step. Pushed before the call, in the model's order.
                             if !recorded && !full_response.trim().is_empty() {
                                 session.push(LlmMessage::assistant(full_response.clone()));
                                 recorded = true;
@@ -1835,9 +1548,6 @@ impl<A: ReActApp> ReActEngine<A> {
                             } else {
                                 self.run_tool_resilient(&name, &mut args, &call_id).await
                             };
-                            // A discovered definition the model actually used
-                            // is settled for the rest of the turn (issue #465);
-                            // only an uncalled one ages.
                             if result.is_ok() {
                                 self.schema_budget.mark_called(&observed);
                             }
@@ -1924,9 +1634,6 @@ impl<A: ReActApp> ReActEngine<A> {
                             );
                             trace.note_tool_result(result.is_ok());
 
-                            // A failed call is the one line the log was
-                            // missing: policy refusals, broken environments and
-                            // timeouts used to be visible only to the model.
                             if ToolResult::text_is_error(&result_text) {
                                 let head: String = result_text.chars().take(240).collect();
                                 log::warn!("tool {name} failed: {head}");
@@ -1942,9 +1649,6 @@ impl<A: ReActApp> ReActEngine<A> {
 
                             session.push(LlmMessage::assistant_tool_call(call_id.clone(), name.clone(), Self::strip_call_id(&args)));
                             session.push(LlmMessage::tool_result(call_id.clone(), result_text.clone()));
-                            // A failing command that is retried unchanged is
-                            // the environment refusing, not the model learning:
-                            // three strikes and the turn closes with a report.
                             if repeated.note(&observed, &Self::strip_call_id(&args), &result_text) {
                                 closing = true;
                                 request
@@ -1953,9 +1657,6 @@ impl<A: ReActApp> ReActEngine<A> {
                             }
                         }
                         Err(e) => {
-                            // The provider failed after some reasoning arrived:
-                            // keep the bounded summary before handing the error
-                            // to the consumer.
                             Self::flush_step_reasoning(
                                 session,
                                 &mut step_reasoning_blocks,
@@ -1978,9 +1679,6 @@ impl<A: ReActApp> ReActEngine<A> {
                     }
                 }
 
-                // A step that reasoned but issued no call still leaves its
-                // block in the session, so a retried or continued step of this
-                // same turn can replay it.
                 Self::flush_step_reasoning(
                     session,
                     &mut step_reasoning_blocks,
@@ -2004,10 +1702,6 @@ impl<A: ReActApp> ReActEngine<A> {
                     }
                 }
 
-                // A step that stopped at the output cap is continued rather
-                // than reported as the answer. The cap is the one the request
-                // actually carried, which is not always the engine's own field:
-                // the vendor supplies the default.
                 let cap = crate::llm::vendor::effective_completion_cap(request.max_tokens);
                 if cut_short(Some(cap), step_completion)
                     && !closing
@@ -2022,9 +1716,6 @@ impl<A: ReActApp> ReActEngine<A> {
                 }
 
                 if !saw_tool_call {
-                    // A step that produced neither words nor a call would end
-                    // the turn on silence. Ask once for the two things a harness
-                    // can act on - a tool call or an answer - then close.
                     if full_response.trim().is_empty() && !nudged {
                         nudged = true;
                         request
@@ -2032,14 +1723,6 @@ impl<A: ReActApp> ReActEngine<A> {
                                 .push(HostGuidance::new("empty-answer", EMPTY_ANSWER_NOTE));
                         continue;
                     }
-                    // A turn ends only when nothing waits for its next step.
-                    // This is the reference's next-step inbox rule (the agent
-                    // loop checks the inbox length before closing a turn): a
-                    // steer that arrived while this response streamed keeps the
-                    // turn open, and the next iteration's before_llm_call
-                    // appends it as a user turn. Without this, a steer could
-                    // only be taken when a tool call happened to force another
-                    // step.
                     if self.react_app.has_pending_step_input() {
                         continue;
                     }
@@ -2071,28 +1754,17 @@ impl<A: ReActApp> ReActEngine<A> {
     }
 
     /// Usage reported by the most recent LLM call (the current request).
-    ///
-    /// For lifetime sums across every call, see
-    /// [`ReActEngine::cumulative_token_usage`].
     pub fn token_usage(&self) -> TokenUsage {
         self.token_counter.usage()
     }
 
     /// Lifetime count of prompt tokens the provider served from its cache.
-    ///
-    /// Zero for a provider that never reports the cache breakdown. Take a
-    /// difference between snapshots for a per-run value, the way
-    /// [`ReActEngine::cumulative_token_usage`] is used.
     pub fn cumulative_cached_tokens(&self) -> u64 {
         self.token_counter.lifetime_cached_tokens()
     }
 
     /// Lifetime prompt and completion totals across every LLM call this engine
     /// has made.
-    ///
-    /// Unlike [ReActEngine::token_usage], these accumulate across runs that
-    /// share a cached engine; take a difference between snapshots for a
-    /// per-run value.
     pub fn cumulative_token_usage(&self) -> (u64, u64) {
         self.token_counter.lifetime_totals()
     }
@@ -2108,33 +1780,12 @@ impl<A: ReActApp> ReActEngine<A> {
     }
 
     /// Total wall time spent executing tools during this engine's lifetime.
-    ///
-    /// Like [`ReActEngine::tool_call_count`], this accumulates across runs
-    /// that share a cached engine; take a difference between snapshots for
-    /// a per-run value.
     pub fn tool_time(&self) -> std::time::Duration {
         std::time::Duration::from_nanos(self.tool_time_nanos.load(Ordering::Relaxed))
     }
 
     /// Fold every repeated body out of the history and retire a skill the
     /// conversation stopped using, on every step.
-    ///
-    /// A request that reads the same file twice, re-runs the same command or
-    /// lists the same directory again carries the identical body once per
-    /// copy on every later step. The copy is not information: the newest one
-    /// says exactly what the older ones said, so the older bodies are replaced
-    /// by a one-line reference to it and every message keeps its place, its
-    /// call id and its pairing. This runs unconditionally - not only when a
-    /// request is already over its ceiling - because a duplicate costs bytes
-    /// whether or not the request happens to be long, and the pass is
-    /// idempotent and never grows a request.
-    ///
-    /// A skill body the conversation stopped using is the one part of this that
-    /// DOES cost information, so it is armed only when the request is over its
-    /// send-side ceiling: there, the choice is between a one-line reference that
-    /// `load_skill` can undo and a compaction that drops whole turns. The array
-    /// of tool definitions is aged the same way, on the other side of the
-    /// request (issue #465).
     fn fold_duplicate_bodies(&self, session: &mut A::Session, persona: Option<&str>) {
         let mut policy = crate::llm::AgeingPolicy::default();
         if let Some(ceiling) = mid_turn_ceiling(self.context_budget) {
@@ -2161,12 +1812,6 @@ impl<A: ReActApp> ReActEngine<A> {
 
     /// Mechanically condense the history when the next request would exceed
     /// the send-side budget.
-    ///
-    /// This is the mid-turn counterpart of the host's pre-turn compaction: a
-    /// long tool loop can add tens of kilobytes after the turn opened, and
-    /// without this check the next request pays for a window nobody priced.
-    /// The mechanical summary costs no second model call, which is what makes
-    /// it safe to run at a step boundary.
     fn ensure_context_fits(&self, session: &mut A::Session, persona: Option<&str>) {
         let Some(ceiling) = mid_turn_ceiling(self.context_budget) else {
             return;
@@ -2174,9 +1819,6 @@ impl<A: ReActApp> ReActEngine<A> {
         let persona_tokens = persona
             .map(|text| text.chars().count().div_ceil(4))
             .unwrap_or(0);
-        // Compact only while the request is still over its ceiling, and only
-        // after the duplicate bodies are gone: compaction replaces a span the
-        // model may still need, while a fold replaces a body it already has.
         for _ in 0..5 {
             let Some(tokens) = session.estimate_tokens() else {
                 return;
@@ -2191,11 +1833,6 @@ impl<A: ReActApp> ReActEngine<A> {
     }
 
     /// Push the reasoning blocks collected in this step into the session.
-    ///
-    /// One `AssistantReasoning` message per provider block keeps the text and
-    /// its opaque state together, so a tool loop can replay several signed or
-    /// encrypted blocks without merging them. The session is cleared at the
-    /// start of a turn, so these messages never cross into a later turn.
     fn flush_step_reasoning<S: ReactSession>(
         session: &mut S,
         blocks: &mut Vec<(String, Option<ReasoningState>)>,

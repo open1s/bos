@@ -21,9 +21,6 @@ mod tests {
     use super::*;
 
     /// Two callers racing to create the same session must not both win.
-    ///
-    /// The existence check runs under the same write lock as the insert, so
-    /// the loser sees the winner's entry instead of silently replacing it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_creates_yield_exactly_one_session() {
         let manager = SessionManager::new(SessionConfig::default());
@@ -62,9 +59,6 @@ impl SessionManager {
     }
 
     /// Register a new session, failing if it already exists.
-    ///
-    /// The existence check and the insert happen under one write lock, so two
-    /// concurrent creates cannot both succeed and lose one caller's session.
     pub async fn create(&self, agent_id: String) -> Result<SessionSummary, SessionError> {
         let now = current_timestamp();
         let state = SessionState {

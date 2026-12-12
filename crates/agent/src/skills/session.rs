@@ -1,9 +1,4 @@
 //! Per-session skill activation and skill authoring validation.
-//!
-//! [`SkillActivation`] records which skills are switched on in which session, so
-//! activation in one session never leaks into another. [`SkillAuthoringRecord`]
-//! validates a skill definition (name, description, JSON schema) and reports
-//! every problem with the name of the offending field.
 
 use std::collections::{HashMap, HashSet};
 

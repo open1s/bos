@@ -1,13 +1,5 @@
 //! The installed-extension view: the inventory record joined with the package
 //! metadata read from its own directory.
-//!
-//! The settings record is a cache of what the market row knew at install time;
-//! the package directory is the truth. This module resolves the two into one
-//! `InstalledPlugin` for the list, and keeps the parse behind a
-//! `(path, mtime)` cache so a render pass never re-reads a manifest it has
-//! already read. The cache is cleared on a settings save and on every
-//! install/uninstall, which is exactly when a record or its directory can
-//! change.
 
 use std::collections::HashMap;
 use std::fs;
@@ -29,9 +21,6 @@ impl From<ExtensionStandard> for InstalledStandard {
 }
 
 /// One part the shim refused inside an installed package.
-///
-/// The reason is the loader's own sentence and never carries configuration
-/// values, environment maps or package file contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InstalledRefusal {
     /// The refused feature, in the shim's own words ("external app connector").
@@ -76,17 +65,9 @@ pub(crate) struct InstalledPlugin {
     /// package that declares none.
     pub(crate) mcp_launches: Vec<crate::mcp::McpLaunch>,
     /// The capabilities the package DECLARED, whether or not they loaded.
-    ///
-    /// A package whose script was refused still declares what it would have
-    /// done, and the refusal line next to it says why it did not happen. This
-    /// list is the package's own claim.
     pub(crate) capabilities: Vec<String>,
     /// The capabilities that actually LOADED, which is what the row's chip
     /// line draws.
-    ///
-    /// The two lists differ whenever a package's payload was refused, and
-    /// drawing the declaration alone would tell the reader a package can
-    /// select a model it cannot.
     pub(crate) loaded_capabilities: Vec<String>,
     /// The parts the shim refused.
     pub(crate) refusals: Vec<InstalledRefusal>,
@@ -114,21 +95,11 @@ impl InstalledPlugin {
     }
 
     /// Whether the row carries the support pill.
-    ///
-    /// A refused part is `Partial`; a package that cannot be read at all is
-    /// `Problem`. Both are states the reader can act on by opening the row.
-    /// MCP servers are filtered out at resolve time, because this crate starts
-    /// them itself and the shim's refusal of them is not a user-visible gap -
-    /// an MCP package that is not trusted gets its own Needs trust state.
     pub(crate) fn problem(&self) -> bool {
         self.load_error.is_some() || self.refusal_count() > 0
     }
 
     /// The pill's locale key: `Problem` only when the package cannot be read.
-    ///
-    /// A readable package that declares one unsupported part is `Partial`: the
-    /// rest of it loads, and a Canva-style app connector does not make its MCP
-    /// server a broken plugin.
     pub(crate) fn problem_label_key(&self) -> &'static str {
         if self.load_error.is_some() {
             "settings.pluginsProblem"
@@ -138,10 +109,6 @@ impl InstalledPlugin {
     }
 
     /// Whether the package declares MCP servers the reader has not approved.
-    ///
-    /// This is the untrusted-but-MCP-bearing state the gate deliberately does
-    /// not hide: the row shows a Needs trust pill and the disclosure names the
-    /// commands, but nothing runs until the reader approves them.
     pub(crate) fn needs_trust(&self) -> bool {
         !self.trusted && !self.mcp_launches.is_empty()
     }
@@ -184,18 +151,6 @@ struct PackageMeta {
 
 impl PackageMeta {
     /// Read one package through the shared extension loader.
-    ///
-    /// The MCP refusal is dropped here for the same reason the market drops it:
-    /// `mcp::extension_servers` starts the declared servers itself, so calling
-    /// it a problem would be a false alarm.
-    ///
-    /// `trust` is the reader's own decision, read from the inventory record. It
-    /// is the ONLY thing that decides whether a DSH package's JavaScript host
-    /// entry runs: an untrusted package is parsed declaratively (and its entry
-    /// refused by name), a trusted one is executed in the bridge. The path is
-    /// part of the decision upstream - a record whose directory moved is
-    /// untrusted again - so this function takes the resolved verdict rather than
-    /// re-deriving it from a flag.
     fn read(root: &Path, trust: agent::extensions::Trust) -> (Option<Self>, Option<String>) {
         match agent::extensions::ExtensionRegistry::load_with_trust(root, trust) {
             Ok(package) => {
@@ -216,10 +171,6 @@ impl PackageMeta {
                         .iter()
                         .map(crate::mcp::ExtensionMcp::launch)
                         .collect();
-                // Read before the struct literal takes the fields by move.
-                // What this shell can put in front of the reader: the
-                // contributions that loaded, minus the kinds bsh has no
-                // surface for.
                 let loaded_capabilities: Vec<String> =
                     crate::caps::surfaced_capabilities(&extension.loaded_capabilities())
                         .into_iter()
@@ -237,9 +188,6 @@ impl PackageMeta {
                             .iter()
                             .map(|capability| capability.as_str().to_string())
                             .collect(),
-                        // What the host actually loaded, which is the claim the
-                        // row's chip line makes. The declared list above stays
-                        // for the refusal disclosure beside it.
                         loaded_capabilities,
                         refusals,
                         mcp_launches,
@@ -265,11 +213,6 @@ struct CachedPackage {
 }
 
 /// The list's resolved view, with its `(path, mtime)` cache.
-///
-/// A render pass resolves every record it draws; the first pass for a package
-/// reads its manifest, and later passes only compare mtimes. The cache is small
-/// (one entry per installed package) and is cleared wholesale on save and on
-/// install/uninstall, so there is no per-record invalidation to forget.
 #[derive(Debug, Default)]
 pub(crate) struct InstalledCache {
     packages: HashMap<PathBuf, CachedPackage>,
@@ -363,10 +306,6 @@ impl InstalledCache {
         root: &Path,
         trust: agent::extensions::Trust,
     ) -> (Option<PackageMeta>, Option<String>) {
-        // The cache key carries trust as well as the file stamp: a package that
-        // was JUST trusted must be re-read, because its parse now includes an
-        // execution. Without this the row would keep showing the untrusted parse
-        // - and the tools it refused - until some unrelated file changed.
         let stamp = package_stamp(root).map(|stamp| (stamp, trust.permits_execution()));
         let stale = match self.packages.get(root) {
             Some(cached) => cached.stamp != stamp,
@@ -386,11 +325,6 @@ impl InstalledCache {
 }
 
 /// The newest mtime of the files a package's metadata comes from.
-///
-/// A directory's own mtime can stay still while its manifest is rewritten, so
-/// the manifest (and the DSH locale file, which carries the display title and
-/// description) are stamped individually. All absent means the directory is
-/// gone, which is cached the same way and retried only when it reappears.
 fn package_stamp(root: &Path) -> Option<SystemTime> {
     [
         "",
@@ -540,9 +474,6 @@ mod tests {
             launch.command
         );
         assert_eq!(launch.env_keys, ["FIXTURE_TOKEN"], "env KEYS only");
-        // The disclosure draws exactly these three fields; joining them is the
-        // text the reader sees, so a value can only appear here by appearing
-        // in one of them.
         let shown = plugin
             .mcp_launches
             .iter()
@@ -580,13 +511,6 @@ mod tests {
     /// The trust verdict is what decides whether a DSH package's host entry is
     /// EXECUTED, and the parse cache must not serve an untrusted parse to a
     /// package that has just been trusted.
-    ///
-    /// The fixture writes a marker file the moment it is imported, so the marker
-    /// is direct evidence of execution rather than of a successful `apply`. Two
-    /// facts are asserted: an untrusted record leaves no marker, and trusting the
-    /// SAME record - through the same cache - runs it. Without the trust half of
-    /// the cache key the second resolve would return the cached untrusted parse
-    /// and the marker would still be absent.
     #[test]
     fn trusting_a_package_runs_its_entry_and_the_cache_follows() {
         if agent::extensions::bridge::find_interpreter().is_none() {

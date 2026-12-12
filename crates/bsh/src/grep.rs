@@ -1,24 +1,4 @@
 //! The grep tool's search: which lines match a regular expression.
-//!
-//! Every stage is ripgrep's. The pattern is compiled by grep-regex, the
-//! line-oriented scan and its binary detection are grep-searcher, the walk is
-//! the ignore crate (the engine behind `rg --files`), and the results are
-//! produced by grep-printer's JSON printer - the per-file extraction `rg
-//! --json` writes, with the searcher's line numbers and its base64 branch for
-//! a line that is not UTF-8 - into one buffer per file that this module decodes
-//! into the rows an agent reads. The sink in front of the printer only enforces
-//! the row budget; it does not decide what a row is.
-//!
-//! A binary file is answered the way rg answers one: the lines matched before
-//! the first NUL byte are real rows, and a binary row carries the offset of
-//! that byte, which is what `binary file matches (found "\0" byte around
-//! offset N)` says. What is deliberately not mirrored is rg's multi-file
-//! `WARNING:` wording, because a row already names its own path.
-//!
-//! This module owns only what a tool adds to rg: the row shape, a bound on
-//! every axis a caller controls (pattern and include-glob size, context lines,
-//! hits, the file size the searcher opens, the width of one reported line), and
-//! the sentences for a refusal or an empty answer.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -42,19 +22,9 @@ pub(crate) const DEFAULT_RESULTS: usize = 500;
 pub(crate) const MAX_RESULTS: usize = 2000;
 
 /// The most context lines one call may ask for on each side of a match.
-///
-/// The cap is deliberately wide enough to return a whole function or a markup
-/// block around one match. A model that must open a file, count lines and read
-/// three windows to see a function reaches for an interpreter instead; one
-/// grep with context reaches the same text in one call. The row budget still
-/// bounds the payload, so the context is a capability, not a blank cheque.
 pub(crate) const MAX_CONTEXT: usize = 2000;
 
 /// The largest file the searcher opens, in bytes.
-///
-/// Grep is line oriented and usually pointed at source; a multi-megabyte file
-/// is more likely to be a log or generated data than the line wanted, and the
-/// bound keeps one file from dominating a call.
 const MAX_FILE_BYTES: u64 = 40 * 1024 * 1024;
 
 /// The widest line one row reports, in characters.
@@ -137,8 +107,6 @@ pub(crate) struct Binary {
 
 impl Binary {
     /// The sentence rg prints for such a file.
-    ///
-    /// The path is the row's own field, so the sentence does not repeat it.
     pub(crate) fn message(&self) -> String {
         format!(
             "binary file matches (found \"\\0\" byte around offset {})",
@@ -161,21 +129,6 @@ pub(crate) struct Found {
 }
 
 /// Find the lines under root that match query.
-///
-/// Root is a directory to walk or one file to read: an agent that greps a path
-/// it just listed should not have to name the parent and filter the rest out
-/// itself. A named file is read whatever the gitignore, hidden and include
-/// rules say, because naming it is the whole point; the one exception is the
-/// workspace's own .bsh/.ignore, which is a reader decision and is honored even
-/// for a named path. A file past the size ceiling or
-/// one the searcher finds binary with no match before the NUL is refused by
-/// name rather than reported as no match, since there is no other file in the
-/// call that could answer.
-///
-/// The base is what a hit path is relative to: the workspace root for a
-/// confined build, or the search root itself when no workspace is installed. The
-/// walk never leaves the root and never follows a symlink, so a link inside the
-/// workspace cannot turn a content search into a read of the outside.
 pub(crate) fn search(root: &Path, base: &Path, query: &Query) -> Result<Found, String> {
     if query.pattern.trim().is_empty() {
         return Err("pattern must not be empty".to_string());
@@ -308,11 +261,6 @@ pub(crate) fn search(root: &Path, base: &Path, query: &Query) -> Result<Found, S
 }
 
 /// The override matcher behind the include glob.
-///
-/// The semantics are `rg -g`'s: a pattern with no separator matches the file
-/// name at any depth, one with a separator is anchored to the search base, and
-/// `**` crosses directories. A leading `!` is ripgrep's exclusion syntax, and a
-/// lone exclusion would search nothing, so it is refused by name.
 fn include_filter(base: &Path, pattern: &str) -> Result<Override, String> {
     if pattern.trim().is_empty() {
         return Err("include must not be empty".to_string());
@@ -393,10 +341,6 @@ fn search_file(
         return FileResult::Skip(Skip::TooLarge);
     }
     let relative = relative_to(base, path);
-    // The sink stops this file's search once its budget is spent, so one file
-    // with thousands of matches cannot build a JSON buffer nobody reads. When
-    // the answer is a file list, one row already answers it, and the budget is
-    // the list's.
     let budget = if query.files_without_match {
         1
     } else {
@@ -449,11 +393,6 @@ fn search_file(
 }
 
 /// The JSON printer with the tool's row budget in front of it.
-///
-/// The printer decides what a row is; this wrapper only refuses to hand it more
-/// rows than the call may return, which is also what tells the searcher to stop
-/// reading the file. `finish` is forwarded so the printer still writes its end
-/// message, and the searcher's binary verdict is read back from it.
 struct Emit<'p, 's, M: Matcher, W> {
     /// ripgrep's own per-file writer.
     json: JSONSink<'p, 's, M, W>,
@@ -479,12 +418,6 @@ impl<M: Matcher, W: io::Write> Sink for Emit<'_, '_, M, W> {
     }
 
     fn context(&mut self, searcher: &Searcher, ctx: &SinkContext<'_>) -> io::Result<bool> {
-        // Only a BEFORE-context row must leave room for the match it precedes:
-        // a wide before-window must not spend the budget and stop the search
-        // before the match that asked for it is printed. After-context owes no
-        // future match, so it may use the last row. Reserving unconditionally
-        // dropped the trailing context of a complete block and reported a
-        // complete result as truncated.
         let full = match ctx.kind() {
             SinkContextKind::Before => self.rows.saturating_add(1) >= self.budget,
             _ => self.rows >= self.budget,
@@ -555,10 +488,6 @@ impl Text {
 }
 
 /// Decode one file's JSON messages into rows.
-///
-/// `begin`, `end` and anything a future printer version adds are skipped: a row
-/// is a `match` or a `context`, which is the whole vocabulary rg prints for
-/// lines.
 fn rows_from_json(buffer: &[u8], path: &Path) -> Vec<Hit> {
     let mut rows = Vec::new();
     for line in buffer.split(|byte| *byte == b'\n') {
@@ -600,11 +529,6 @@ fn bounded_line(line: &str) -> String {
 }
 
 /// The sentence an empty grep result carries.
-///
-/// It names the switches that most often explain an empty answer: a pattern
-/// that is case-sensitive by default, a walk that skipped files, an include
-/// glob that narrowed it, `invert` and `files_without_match`, whose empty
-/// results mean the opposite of "not found".
 pub(crate) fn hint(query: &Query<'_>, root: &Path) -> String {
     let pattern = query.pattern;
     let mut hint = format!(
@@ -792,10 +716,6 @@ mod tests {
     /// A match before the file turns binary keeps its row, and a binary row
     /// names the offset: that is rg's answer, which reports the lines it read
     /// and then says the file is binary.
-    ///
-    /// The NUL sits beyond the searcher's 64 KiB line buffer on purpose. Inside
-    /// it the buffer is scanned before any line is matched, so the file would be
-    /// skipped without a row and this test would pass for the wrong reason.
     #[test]
     fn a_match_before_a_nul_keeps_its_row_beside_a_binary_row() {
         let dir = scratch("binary-late");
@@ -1162,9 +1082,6 @@ mod tests {
     }
 
     /// The rows `rg --json` reports for the same pattern and switches.
-    ///
-    /// A path rg prints is relative to the directory it ran in (`./one.txt`),
-    /// so the `./` is stripped to match a hit path.
     fn rg_rows(dir: &Path, flags: &[&str], pattern: &str, path: &str) -> Vec<Row> {
         let output = std::process::Command::new("rg")
             .arg("--json")
@@ -1214,18 +1131,6 @@ mod tests {
     }
 
     /// The rows this tool reports are the rows the installed rg reports.
-    ///
-    /// Ignored by default because it shells out to `rg`, which the machine
-    /// running the suite may not have:
-    /// `cargo test -p bsh --lib grep -- --ignored`.
-    ///
-    /// The rows are compared against `rg --json`, the printer this module
-    /// decodes, so a difference names this module's decode or its row budget
-    /// rather than a second grep implementation. A binary file is compared
-    /// through rg's own sentence and its standard output instead, because
-    /// `--json` and the standard printer answer a NUL byte differently: the
-    /// JSON printer CONVERTS it (reporting the lines past it), the standard
-    /// printer QUITS, and the tool takes the standard printer's answer.
     #[test]
     #[ignore = "shells out to rg"]
     fn the_rows_match_the_installed_ripgrep() {
@@ -1348,9 +1253,6 @@ mod tests {
             ours.binary[0].message()
         );
 
-        // Text mode is the other half of rg's binary answer: the same file
-        // searched as text reports every matching line, including the one past
-        // the NUL, because -a turns binary detection off rather than converting.
         let text = search(
             &blob,
             &dir,

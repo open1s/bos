@@ -1,9 +1,4 @@
 //! End-to-end: parse → rewrite → plan → execute against a real shard.
-//!
-//! These tests take the query DSL out of the type system and onto a segment
-//! the storage engine wrote, which is the only way to know the two halves of
-//! the clone actually meet: a plan that compiles but scores the wrong documents
-//! is invisible to unit tests on either side alone.
 
 use std::sync::Arc;
 

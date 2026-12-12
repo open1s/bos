@@ -1,9 +1,4 @@
 //! The recycle bin: what was deleted, and the way back.
-//!
-//! One overlay, reached from the account row's bin control. It lists the parked
-//! chats and workspaces newest-first with the workspace they came from, and every
-//! row carries Restore and Delete permanently - the two decisions a bin exists to
-//! offer.
 
 use gpui_kit::*;
 

@@ -1,10 +1,4 @@
 //! Scope-composed memory over several coordinated stores (issue #340).
-//!
-//! BSH resolves a session's memory into a workspace store plus the user store;
-//! [`ScopedMemory`] presents them as ONE [`MemoryStore`]: writes land in the
-//! primary store at the writer's scope, reads merge every store's viewer-visible
-//! records and rank them together under one budget. Each constituent store
-//! enforces its own scope on both paths, so composition cannot widen access.
 
 use std::sync::Arc;
 
@@ -33,9 +27,6 @@ impl std::fmt::Debug for ScopedMemory {
 
 impl ScopedMemory {
     /// Compose `stores`, writing to the first one by default.
-    ///
-    /// Returns [`MemoryError::Unavailable`] for an empty list: a composition
-    /// with nowhere to write is a configuration error, not a silent no-op.
     pub fn new(stores: Vec<Arc<FileMemory>>) -> Result<Self, MemoryError> {
         if stores.is_empty() {
             return Err(MemoryError::Unavailable(

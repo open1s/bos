@@ -39,20 +39,13 @@ mod llm;
 use adapters::{AsyncExtensibleToolAdapter, ExtensibleToolAdapter};
 pub use llm::{LlmProvider, build_vendor};
 
-// ============================================================================
 // Simplified Agent API - Builder Pattern
-// ============================================================================
 
 /// Default number of memories a single run recalls when a [`MemoryStore`]
 /// is attached with [`Agent::with_memory`].
 pub const DEFAULT_MEMORY_RECALL_LIMIT: usize = 5;
 
 /// The typed account of one turn's memory recall (issue #346).
-///
-/// Diagnostics read THIS, never a rendered prompt: the hits carry provenance
-/// and score explanations, the block is the exact text injected, and the skip
-/// reason says why nothing was recalled. Trust is a property of the source
-/// (retrieved memory is untrusted data) and survives to the assembly snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct MemoryRecallReport {
     /// The recalled hits, best first, with provenance and explanations.
@@ -69,10 +62,6 @@ pub struct MemoryRecallReport {
 
 /// One immutable prompt assembly: the serialized prompt plus the typed recall
 /// account it was built from (issue #346).
-///
-/// `system_prompt` is the stable policy only; retrieved memory is NOT appended
-/// to it (issues #439/#440). The memory text rides `memory.block` and is
-/// serialized as a framed untrusted context turn in front of the input.
 #[derive(Debug, Clone)]
 pub struct PromptAssembly {
     /// The stable system prompt the request carries, without retrieved memory.
@@ -84,11 +73,6 @@ pub struct PromptAssembly {
 }
 
 /// Process-wide answers from the model-assisted intent classifier.
-///
-/// The shell builds an agent per turn, so a per-agent cache would pay a
-/// classification completion again on every repeated message. The map is keyed
-/// by a hash of (model, message) - no message text is stored - is bounded, and
-/// is cleared wholesale when full rather than growing with a conversation.
 static INTENT_CACHE: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<u64, ActionIntent>>,
 > = std::sync::OnceLock::new();
@@ -98,10 +82,6 @@ fn intent_cache() -> &'static std::sync::Mutex<std::collections::HashMap<u64, Ac
 }
 
 /// One alternate LLM endpoint tried when the primary provider fails.
-///
-/// A fallback carries its own endpoint, key and model, so one session can
-/// span providers (cloud → local, vendor A → vendor B) without touching the
-/// primary config. Fallbacks run in the order they were added.
 #[derive(Debug, Clone)]
 #[qserde::Archive]
 pub struct FallbackProvider {
@@ -128,61 +108,24 @@ pub struct AgentConfig {
     /// System prompt prepended to every conversation.
     pub system_prompt: String,
     /// Whether [`Self::system_prompt`] is the WHOLE prompt.
-    ///
-    /// The reference's persona row can carry `complete: true`, which restores
-    /// the persona as the sole prompt section after assembly. When this is set,
-    /// the host must not append tool guidance or any other section: the prompt
-    /// it configured is what the model receives.
     pub persona_complete: bool,
     /// Sampling temperature.
     pub temperature: f32,
     /// Optional completion token cap.
     pub max_tokens: Option<u32>,
     /// Per-request timeout in seconds.
-    ///
-    /// One number bounds one LLM request at both layers: the engine's own
-    /// ceiling around the call, and the idle-socket guard the built-in vendors
-    /// put on the wire (see `build_vendor`). A value shorter than a slow
-    /// provider's think time reports "Request timed out" for work that was
-    /// still running, so a host serving a reasoning model sets this generously;
-    /// the reader's Stop is what ends a slow turn. Zero means the shipped
-    /// guard, one hour.
     pub timeout_secs: u64,
     /// Retries after the first attempt when a provider failure is transient.
-    ///
-    /// The engine's own budget, used when the host configures no resilience
-    /// layer: 3 means at most four calls for one request. Zero disables
-    /// retries, which turns a rate limit into a failed turn.
     pub max_retries: u32,
     /// Maximum ReAct steps before the run is stopped.
     pub max_steps: usize,
     /// Token ceiling for ONE compaction (summarizer) request's input.
-    ///
-    /// The summarizer receives the oldest and newest slices of the shadowed span
-    /// rather than the whole span blindly, so a history larger than the model
-    /// window cannot turn into a provider error. The ceiling covers the
-    /// system prompt, the instruction and the bounded digest together; the
-    /// summary's own output is capped separately. Zero disables the bound and
-    /// keeps the legacy whole-span request.
     pub compaction_input_tokens: usize,
     /// The most text one tool result may add to the model context.
-    ///
-    /// Zero keeps the engine default. A shell with a workspace-level
-    /// tool-output setting passes that limit so the session the model reads
-    /// obeys the same cap its UI does.
     pub tool_output_cap: usize,
     /// Offer the model a hosted web-search tool.
-    ///
-    /// A HOSTED tool, not a local one: the provider runs the search and returns
-    /// the results in its own stream, so nothing here can execute it. Only the
-    /// Responses protocol carries hosted tools, which is why
-    /// \`prepare_context\` decides on this flag AND the protocol together - an
-    /// OpenAI-compatible chat endpoint would reject the object outright.
     pub web_search: bool,
     /// Run one response's tool calls concurrently instead of one at a time.
-    ///
-    /// Off by default: a sequential batch keeps the hook and session order a
-    /// caller may depend on.
     pub parallel_tool_calls: bool,
     /// API protocol selection: `"chat"` (default, `/chat/completions`) or
     /// `"responses"` (`/v1/responses`). Kept as a string so it archives cleanly
@@ -201,9 +144,6 @@ pub struct AgentConfig {
 }
 
 /// The persona every agent runs with until a host names a better one.
-///
-/// The corpus lives in [`crate::agent::prompts`], where every piece is pinned
-/// by a test; this re-export keeps the historical path working.
 pub use crate::agent::prompts::DEFAULT_SYSTEM_PROMPT;
 
 impl Default for AgentConfig {
@@ -327,12 +267,6 @@ impl AgentConfig {
 
 /// One host-supplied prompt contribution that is active only when a turn
 /// makes it relevant (issue #436).
-///
-/// An installed extension is not a request for its workflow instructions. The
-/// host stores contributions here with their provenance and activation terms,
-/// and its request assembly injects only the ones the current task, an explicit
-/// command or an admitted capability selects. Extension text is always data,
-/// never host policy: it cannot grant a capability or weaken a permission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConditionalPrompt {
     /// Owning extension id.
@@ -378,36 +312,21 @@ pub struct ConditionalPrompt {
 pub struct Agent {
     config: AgentConfig,
     /// Send-side history ceiling for mid-turn compaction; 0 disables it.
-    ///
-    /// A runtime policy rather than part of the agent's identity, so it is not
-    /// archived: a host sets it from its own context resolution.
     #[rkyv(with = qserde::rkyv::with::Skip)]
     context_budget: usize,
     /// Per-tool overrides of the generic tool-result cap, by tool name.
-    ///
-    /// A file reader that pages by lines and bytes is bounded already; cutting
-    /// its page again with the shell-sized cap would drop the middle of the
-    /// page while its continuation pointed past the end, so the model would
-    /// silently skip text. The host names the tools whose own bound is the
-    /// real one.
     #[rkyv(with = qserde::rkyv::with::Skip)]
     tool_output_caps: std::collections::HashMap<String, usize>,
     /// What the host classified the current turn as asking for.
-    ///
-    /// Interior mutability because the runner holds the built agent as an
-    /// `Arc` and classifies the reader's message at send time, after the
-    /// build. The engine reads it through `LlmRequest::intent` and applies the
-    /// action contract; `Unknown` leaves the behaviour unchanged.
-    ///
-    /// None means no turn has been classified yet (a build-time read), so the
-    /// initial tool array stays on the broad, safe fallback; Some(Unknown)
-    /// means the host classified THIS turn as ordinary conversation.
     #[rkyv(with = qserde::rkyv::with::Skip)]
     action_intent: std::sync::Mutex<Option<ActionIntent>>,
+    /// The sampling this turn's invoked skill wrote over the build.
+    #[rkyv(with = qserde::rkyv::with::Skip)]
+    skill_tune: std::sync::Mutex<crate::agent::tune::ModelTune>,
+    /// The sampling the skills THIS RUN's `load_skill` opened wrote over it.
+    #[rkyv(with = qserde::rkyv::with::Skip)]
+    loaded_skill_tune: Arc<std::sync::Mutex<crate::agent::tune::ModelTune>>,
     /// Turn/task/policy correlation the host changes at turn boundaries.
-    ///
-    /// Capability shims read a snapshot per call, so the tool set built once
-    /// for this agent does not freeze the first turn's identity.
     #[rkyv(with = qserde::rkyv::with::Skip)]
     capability_correlation: Arc<std::sync::Mutex<CapabilityCorrelation>>,
     /// The definitions a work turn carries initially. A host that never sets
@@ -420,11 +339,6 @@ pub struct Agent {
     provider_request: std::sync::Mutex<Option<react::llm::ProviderRequest>>,
     /// Token usage from auxiliary requests this agent made on the host's
     /// behalf (the model-assisted intent classifier).
-    ///
-    /// The turn's usage report is assembled from provider streams the engine
-    /// sees; an auxiliary request made before the stream would otherwise be
-    /// billed but missing from the meter. The runner drains this into the
-    /// turn's first usage event.
     #[rkyv(with = qserde::rkyv::with::Skip)]
     auxiliary_usage: std::sync::Mutex<react::telemetry::TokenUsage>,
     #[rkyv(with = qserde::rkyv::with::Skip)]
@@ -455,16 +369,9 @@ pub struct Agent {
     #[rkyv(with = qserde::rkyv::with::Skip)]
     live_skills: Arc<std::sync::RwLock<Vec<crate::skills::SkillContent>>>,
     /// Whether skills are advertised as a catalogue rather than searched.
-    ///
-    /// Off by default: the catalogue is a block in every step's prompt, and
-    /// `find_skill` answers the same question on demand.
     #[rkyv(with = qserde::rkyv::with::Skip)]
     skill_catalogue: bool,
     /// Tools kept out of the advertised array by exact name.
-    ///
-    /// A deferred tool stays registered and callable; the model reaches it
-    /// through `find_tool`. The point is prompt bytes: the
-    /// advertised array is part of every step's cached prefix.
     #[rkyv(with = qserde::rkyv::with::Skip)]
     deferred_tools: Vec<String>,
     /// Tools kept out of the advertised array by name prefix.
@@ -472,38 +379,16 @@ pub struct Agent {
     deferred_prefixes: Vec<String>,
     /// Byte ceiling for the tool definitions one request's initial array
     /// carries. Zero selects the framework default.
-    ///
-    /// Every initial definition and every `find_tool` reveal spends this ONE
-    /// per-turn budget, so a wide registry cannot make each request pay for all
-    /// of it. A definition over budget is withheld, not dropped: it stays
-    /// registered and callable, and the search that reaches it joins the
-    /// request.
     #[rkyv(with = qserde::rkyv::with::Skip)]
     tool_schema_budget: usize,
     /// Names the byte budget must never withhold.
-    ///
-    /// This is the host's statement that a definition is load-bearing - a tool
-    /// the prompt names, a safety tool, the search itself - so it stays in the
-    /// array whatever it costs. See [`Agent::require_tool`].
     #[rkyv(with = qserde::rkyv::with::Skip)]
     required_tools: Vec<String>,
     /// Names the byte budget withheld from the current advertisement.
-    ///
-    /// Written where the array is computed and read by `find_tool`'s
-    /// catalogue, so a definition withheld to fit the budget is offered by the
-    /// search exactly like one that withheld itself.
     #[rkyv(with = qserde::rkyv::with::Skip)]
     schema_withheld: Arc<std::sync::RwLock<BTreeSet<String>>>,
     /// The ageing decision for the current turn, if one has been taken (issue
     /// #465).
-    ///
-    /// Memoized rather than recomputed per derivation because the tool array is
-    /// the provider's cached prompt prefix: a decision that followed the live
-    /// token estimate step by step would flap between two array shapes whenever
-    /// a mid-turn fold moved the history back under the ceiling, paying a full
-    /// prefix miss each time to save a few kilobytes. One decision per turn
-    /// keeps the array - and the cache - stable within the turn; each turn
-    /// starts empty, so the next one re-takes it.
     #[rkyv(with = qserde::rkyv::with::Skip)]
     aged_tools: Arc<std::sync::Mutex<Option<BTreeSet<String>>>>,
     #[rkyv(with = qserde::rkyv::with::Map<qserde::rkyv::with::AsString>)]
@@ -569,11 +454,6 @@ pub struct Agent {
     tool_result_sink: Option<Arc<dyn react::engine::ToolResultSink>>,
     /// The generation-policy pipeline (issue #466): mode, the immutable policy
     /// snapshot and the record of what it decided.
-    ///
-    /// Off by default, and off costs nothing: the pipeline is not entered at
-    /// all, so a build that never turns it on behaves exactly as before. In
-    /// `Observe` it records the advice it *would* have acted on and leaves the
-    /// request untouched.
     #[rkyv(with = qserde::rkyv::with::Skip)]
     generation_policy: Arc<crate::agent::generation::GenerationPipeline>,
 }
@@ -595,6 +475,10 @@ impl Agent {
             context_budget: 0,
             tool_output_caps: std::collections::HashMap::new(),
             action_intent: std::sync::Mutex::new(None),
+            skill_tune: std::sync::Mutex::new(crate::agent::tune::ModelTune::default()),
+            loaded_skill_tune: Arc::new(std::sync::Mutex::new(
+                crate::agent::tune::ModelTune::default(),
+            )),
             capability_correlation: Arc::new(std::sync::Mutex::new(
                 CapabilityCorrelation::default(),
             )),
@@ -673,10 +557,6 @@ impl Agent {
         let mut llm = LlmProvider::new();
         let (vendor_name, vendor) = build_vendor(&config);
         llm.register_vendor(vendor_name, vendor);
-        // Each fallback is built with the same vendor-selection rules as the
-        // primary, so `vendor/model` prefixes resolve identically per
-        // endpoint. Incomplete entries are skipped rather than registered
-        // as unreachable chain links.
         for provider in &config.fallbacks {
             if provider.model.trim().is_empty() || provider.base_url.trim().is_empty() {
                 continue;
@@ -691,13 +571,38 @@ impl Agent {
         Self::new(config, Arc::new(llm))
     }
 
+    /// Write a skill's `model:` tune over the build's own sampling.
+    pub fn apply_sampling_tune(&self, tune: &crate::agent::tune::ModelTune) {
+        write_sampling_tune(&self.skill_tune, &self.generation_policy, tune);
+    }
+
+    /// The sampling this turn's requests carry, every field resolved.
+    pub fn sampling(&self) -> crate::agent::tune::Sampling {
+        let mut resolved = crate::agent::tune::ModelTune {
+            temperature: Some(self.config.temperature),
+            max_tokens: self.config.max_tokens,
+            reasoning_effort: self.config.reasoning_effort.clone(),
+            api_mode: Some(self.config.api_mode.clone()),
+        };
+        if let Ok(slot) = self.skill_tune.lock() {
+            resolved.overlay(&slot);
+        }
+        // The skills this run opened are more specific still: the model picked
+        // one for the task in front of it, after the send decided the others.
+        if let Ok(slot) = self.loaded_skill_tune.lock() {
+            resolved.overlay(&slot);
+        }
+        crate::agent::tune::Sampling {
+            temperature: resolved.temperature.unwrap_or(self.config.temperature),
+            max_tokens: resolved.max_tokens,
+            reasoning_effort: resolved.reasoning_effort,
+            api_mode: resolved
+                .api_mode
+                .unwrap_or_else(|| self.config.api_mode.clone()),
+        }
+    }
+
     /// Classify the current turn for the engine's action contract.
-    ///
-    /// The host calls this at send time, after the build, so the same agent
-    /// can serve an explanation turn and an implementation turn. `Action`
-    /// lets the engine spend one directed retry when a reply answers with
-    /// prose and no tool ran; `Explanation` and `Unknown` apply no policy.
-    /// The classification is never serialized to the provider.
     pub fn set_action_intent(&self, intent: ActionIntent) {
         if let Ok(mut slot) = self.action_intent.lock() {
             *slot = Some(intent);
@@ -705,9 +610,6 @@ impl Agent {
     }
 
     /// The shared turn/task/policy state capability shims read per call.
-    ///
-    /// The host holds the same handle when it builds shims, so changing the
-    /// turn here reaches tools that were composed for an earlier turn.
     pub fn capability_correlation(&self) -> Arc<std::sync::Mutex<CapabilityCorrelation>> {
         Arc::clone(&self.capability_correlation)
     }
@@ -744,11 +646,6 @@ impl Agent {
 
     /// Restrict the initial tool array to a host-declared core scope for work
     /// turns (issue #435).
-    ///
-    /// A conversation then advertises only the discovery surface, and a work
-    /// turn advertises the core definitions; every other registered tool stays
-    /// callable through find_tool. Call this once, when the tool set is built.
-    /// An agent that never sets a scope keeps the historical broad array.
     pub fn set_initial_tool_scope(&mut self, scope: react::tool::admission::InitialToolScope) {
         self.initial_tool_scope = Some(scope);
         self.engine_cache.lock().unwrap().take();
@@ -766,28 +663,16 @@ impl Agent {
     }
 
     /// The generation-policy pipeline mounted on this agent (issue #466).
-    ///
-    /// A host turns it on with [`Self::set_generation_policy_mode`] and reads
-    /// the result from [`Self::generation_policy_decision`]. The pipeline is
-    /// shared by clones of the agent, so a diagnostic reads the same record the
-    /// turn wrote.
     pub fn generation_policy(&self) -> &Arc<crate::agent::generation::GenerationPipeline> {
         &self.generation_policy
     }
 
     /// Enable or disable generation-policy decisions for subsequent requests.
-    ///
-    /// `Off` is the default and costs nothing at all; `Observe` runs the
-    /// pipeline and records what it would have changed without modifying any
-    /// request. No mode that edits a request ships in this phase.
     pub fn set_generation_policy_mode(&self, mode: crate::agent::generation::Mode) {
         self.generation_policy.set_mode(mode);
     }
 
     /// Set the mode by configuration name (`"off"` or `"observe"`).
-    ///
-    /// Returns false and changes nothing for any other name, so a typo in a
-    /// setting cannot silently enable a policy.
     pub fn set_generation_policy_mode_name(&self, name: &str) -> bool {
         match crate::agent::generation::Mode::from_name(name) {
             Some(mode) => {
@@ -804,9 +689,6 @@ impl Agent {
     }
 
     /// Attach the immutable typed request for this turn (issue #421).
-    ///
-    /// One snapshot feeds diagnostics and every request's `provider_request`
-    /// field, so the recorded request cannot drift from the assembly report.
     pub fn set_provider_request(&self, request: Option<react::llm::ProviderRequest>) {
         if let Ok(mut slot) = self.provider_request.lock() {
             *slot = request;
@@ -860,9 +742,6 @@ impl Agent {
         input: &react::llm::Content,
         memory: Option<&MemoryRecallReport>,
     ) -> Option<react::llm::ProviderRequest> {
-        // Every model call has a typed snapshot, even when the host did not
-        // pre-populate identities: adapters never need to fall back to reading
-        // the session (issue #427).
         let mut request = self.provider_request().unwrap_or_default();
         request.model = self.config.model.clone();
         request.system_prompt = Some(system_prompt.to_string());
@@ -889,26 +768,20 @@ impl Agent {
                     .with_provenance(provenance),
             );
         }
-        request.temperature = Some(self.config.temperature);
-        request.max_tokens = self.config.max_tokens;
-        request.reasoning_effort = self
-            .config
+        // The build's sampling with this turn's skill tune written over it: the
+        // descriptor and the request the engine sends must agree.
+        let sampling = self.sampling();
+        request.temperature = Some(sampling.temperature);
+        request.max_tokens = sampling.max_tokens;
+        request.reasoning_effort = sampling
             .reasoning_effort
             .as_deref()
             .map(react::llm::ReasoningEffort::from_name);
-        request.api_mode = react::llm::ApiMode::from_name(&self.config.api_mode);
+        request.api_mode = react::llm::ApiMode::from_name(&sampling.api_mode);
         Some(request)
     }
 
     /// Ask the configured model to classify one reader message.
-    ///
-    /// The host's lexical classifier runs first; this is the fallback that
-    /// gives an UNKNOWN turn a semantic second opinion. Errors, a timeout and a
-    /// reply that names none of the labels return None, so the caller keeps the
-    /// lexical answer instead of losing the turn. The request is bounded to
-    /// two thousand characters and eight output tokens - the classifier is a
-    /// label, not a turn - and the answer is cached by message so a repeated
-    /// message pays one completion, not one per turn.
     pub async fn classify_intent_with_model(&self, text: &str) -> Option<ActionIntent> {
         let text = text.trim();
         if text.is_empty() {
@@ -943,9 +816,6 @@ impl Agent {
             provider_request: Some(provider_request),
             ..Default::default()
         };
-        // One retry for a transient provider failure, so a brief outage does
-        // not immediately drop the semantic opinion; a persistent failure
-        // keeps the lexical answer instead of failing the turn.
         let mut transient_attempts = 0u32;
         let response = loop {
             let mut session = AgentSession::new();
@@ -1008,9 +878,6 @@ impl Agent {
 
     /// Drain the usage of auxiliary requests this agent made on the host's
     /// behalf (the model-assisted intent classifier).
-    ///
-    /// The runner adds it to the turn's usage report, so a classification
-    /// completion is billed and metered like the rest of the turn.
     pub fn take_auxiliary_usage(&self) -> Option<react::telemetry::TokenUsage> {
         let mut slot = self.auxiliary_usage.lock().ok()?;
         if slot.total_tokens == 0 && slot.prompt_tokens == 0 && slot.completion_tokens == 0 {
@@ -1035,10 +902,6 @@ impl Agent {
     }
 
     /// Set the send-side history ceiling for mid-turn compaction.
-    ///
-    /// Zero disables it. The host passes the same resolved window it prices a
-    /// turn against; the engine keeps a fixed reserve for the persona and tool
-    /// schemas.
     #[must_use]
     pub fn with_context_budget(mut self, tokens: usize) -> Self {
         self.context_budget = tokens;
@@ -1051,11 +914,6 @@ impl Agent {
     }
 
     /// Give one tool its own result cap, in bytes, instead of the generic one.
-    ///
-    /// For a tool that already bounds its own payload by lines and bytes (the
-    /// paged file readers), the generic cap would cut that page a second time
-    /// and the page's continuation would skip the cut text. A host names such
-    /// tools here so their own window is the whole bound.
     pub fn set_tool_output_cap(&mut self, tool: impl Into<String>, bytes: usize) {
         if bytes > 0 {
             self.tool_output_caps.insert(tool.into(), bytes);
@@ -1067,9 +925,6 @@ impl Agent {
     }
 
     /// Every per-tool result cap this agent carries, by tool name.
-    ///
-    /// A child build copies the parent's map, so a paged reader keeps its own
-    /// bound one level down instead of falling back to the shell-sized cap.
     pub fn tool_output_caps(&self) -> Vec<(String, usize)> {
         self.tool_output_caps
             .iter()
@@ -1087,22 +942,9 @@ impl Agent {
     }
 
     /// Cap the tool definitions one request's initial array carries.
-    ///
-    /// Zero selects [`react::engine::DEFAULT_SCHEMA_BUDGET`], which is the same
-    /// limit discovery already spends. The initial array and every later
-    /// `find_tool` reveal are priced against that one number, so a wide
-    /// registry - MCP servers, extension packages, a preset with every bundle
-    /// on - cannot make each step re-send every definition.
-    ///
-    /// A definition over the budget is withheld, never dropped: it stays
-    /// registered and callable, and the search that reaches it is admitted in
-    /// its place.
     #[must_use]
     pub fn with_tool_schema_budget(mut self, bytes: usize) -> Self {
         self.tool_schema_budget = bytes;
-        // The engine registers the search from the same decision, so both
-        // caches derive from the new bound; a stale engine would advertise an
-        // array the request can no longer reach through `find_tool`.
         self.engine_cache.lock().unwrap().take();
         self.context_cache.lock().unwrap().take();
         self
@@ -1115,11 +957,6 @@ impl Agent {
     }
 
     /// Never withhold `name` to fit the schema budget.
-    ///
-    /// The host names the definitions the standing prompt refers to and the
-    /// ones a turn cannot safely lose. A required definition is admitted even
-    /// when it overdraws the ceiling; the overdraft is reported by
-    /// [`Agent::tool_admission`], not paid for by dropping it.
     pub fn require_tool(&mut self, name: impl Into<String>) {
         let name = name.into();
         if self.required_tools.iter().any(|required| required == &name) {
@@ -1142,9 +979,6 @@ impl Agent {
     }
 
     /// Attach a [`MemoryStore`] the agent recalls from on every run.
-    ///
-    /// Matching items are appended to the system prompt before the model
-    /// is called; see [`Agent::recalled_context`].
     #[must_use]
     pub fn with_memory(mut self, memory: Arc<dyn MemoryStore>) -> Self {
         self.memory = Some(memory);
@@ -1164,9 +998,6 @@ impl Agent {
     }
 
     /// Restrict recall to items whose metadata matches `filter`.
-    ///
-    /// Build one with [`MetadataFilter::new`] to scope memory to a user,
-    /// project, or source; pass `None` to clear the restriction.
     pub fn set_memory_filter(&mut self, filter: Option<MetadataFilter>) {
         self.memory_filter = filter;
     }
@@ -1178,11 +1009,6 @@ impl Agent {
     }
 
     /// Enable or disable automatic remembering of completed exchanges.
-    ///
-    /// When on, every run that finishes through [`Agent::react`] or
-    /// [`Agent::stream`] stores one `User: … / Assistant: …` note in the
-    /// attached memory (a no-op when none is attached), so later runs recall
-    /// it through the system prompt. Off by default.
     pub fn set_auto_remember(&mut self, enabled: bool) {
         self.auto_remember = enabled;
     }
@@ -1195,9 +1021,6 @@ impl Agent {
 
     /// The shared working-plan store; tool calls and host reads observe the
     /// same plan.
-    ///
-    /// Hand a clone to [`crate::tools::PlanTool::new`] when registering the
-    /// `update_plan` tool, and read results back with [`Agent::plan_items`].
     #[must_use]
     pub fn plan(&self) -> PlanStore {
         self.plan.clone()
@@ -1217,20 +1040,6 @@ impl Agent {
 
     /// Queue one message for the RUNNING turn's next step, tagged with a host
     /// ticket.
-    ///
-    /// The engine appends it to the session as a user turn at the top of the
-    /// next step - before that step derives its request - so a message pushed
-    /// while a request is in flight is carried by the FOLLOWING request, never
-    /// by the one already streaming. The session records it at the point it is
-    /// taken, which is what makes the transcript show where the reader
-    /// interjected.
-    ///
-    /// Returns false when the mailbox already holds
-    /// [`MAX_STEER_DEPTH`](crate::agent::context::MAX_STEER_DEPTH)
-    /// messages; nothing is queued in that case. The host decides whether a
-    /// turn is running before calling this: the mailbox exists for the agent's
-    /// lifetime, but a turn that never reaches another step cannot take from it
-    /// (use [`Agent::take_undelivered_steers`] then).
     pub fn steer(&self, content: impl Into<Content>, ticket: u64) -> bool {
         self.steers.push(SteerMessage {
             content: content.into(),
@@ -1239,27 +1048,17 @@ impl Agent {
     }
 
     /// The mailbox this agent's running turn drains.
-    ///
-    /// A host shares it with its own state so a control can steer the turn it
-    /// belongs to without holding the agent.
     #[must_use]
     pub fn steers(&self) -> &Arc<SteerMailbox> {
         &self.steers
     }
 
     /// Take back every message no step ever took, oldest first.
-    ///
-    /// A turn that ends before reaching another step leaves its mailbox
-    /// unread; the host restores those messages rather than losing them.
     pub fn take_undelivered_steers(&self) -> Vec<u64> {
         self.steers.withdraw()
     }
 
     /// Install the callback told each ticket as the running turn takes it.
-    ///
-    /// The callback runs on the turn's own task, outside the mailbox lock; a
-    /// host that needs to record the message at the point it was taken hooks
-    /// here. Installing a second sink replaces the first.
     pub fn on_steered<F>(&self, sink: F)
     where
         F: Fn(u64) + Send + Sync + 'static,
@@ -1268,10 +1067,6 @@ impl Agent {
     }
 
     /// Store one completed exchange when auto-remember is on.
-    ///
-    /// Blank prompts or replies are skipped and the reply is truncated to
-    /// keep a single note from dominating the store. Failures stay silent:
-    /// a run must succeed even when its memory cannot be written.
     async fn remember_exchange(&self, prompt: &str, reply: &str) {
         if !self.auto_remember || prompt.trim().is_empty() || reply.trim().is_empty() {
             return;
@@ -1285,17 +1080,11 @@ impl Agent {
     }
 
     /// Store `content` in the attached memory and return the new item.
-    ///
-    /// Returns `None` when no memory is attached.
     pub async fn remember(&self, content: impl Into<String>) -> Option<MemoryItem> {
         self.remember_with(content, None).await
     }
 
     /// Store `content` with `metadata` in the attached memory.
-    ///
-    /// Legacy best-effort surface: a commit failure is logged and `None` is
-    /// returned. Use [`Agent::try_remember`] for the typed commit guarantee
-    /// (issue #342).
     pub async fn remember_with(
         &self,
         content: impl Into<String>,
@@ -1311,10 +1100,6 @@ impl Agent {
     }
 
     /// Store `content` with the durable-commit guarantee (issue #342).
-    ///
-    /// Returns `Ok(None)` when no memory is attached; `Err` when the store
-    /// refused or failed the commit. The caller can distinguish persisted from
-    /// rejected from failed without reading logs.
     pub async fn try_remember(
         &self,
         content: impl Into<String>,
@@ -1378,10 +1163,6 @@ impl Agent {
 
     /// Recall memories relevant to `query`, formatted as a block to
     /// append to the system prompt.
-    ///
-    /// Returns `None` when no memory is attached, the query is blank, the
-    /// recall limit is zero, or nothing matches. The returned text is
-    /// deterministic for a given store order so prompt assembly is stable.
     pub async fn recalled_context(&self, query: &str) -> Option<String> {
         let memory = self.memory.as_ref()?;
         if self.memory_recall_limit == 0 || query.trim().is_empty() {
@@ -1402,11 +1183,6 @@ impl Agent {
     }
 
     /// The typed hybrid recall account for `query` (issues #345, #346).
-    ///
-    /// This is the seam the prompt assembly uses: hybrid multilingual ranking,
-    /// scope/metadata filtering before ranking, per-hit provenance and score
-    /// explanations, and an observable skip reason. The rendered block keeps
-    /// the legacy "Relevant memory:" format byte-for-byte.
     pub async fn recall_report(&self, query: &str) -> MemoryRecallReport {
         let Some(memory) = self.memory.as_ref() else {
             return MemoryRecallReport {
@@ -1465,10 +1241,6 @@ impl Agent {
     }
 
     /// Append a section to the system prompt sent on every turn.
-    ///
-    /// The shell uses this to add capability guidance (for example, when the
-    /// subagent tool is installed) without rebuilding the agent or dropping the
-    /// persona and skill instructions already in the prompt.
     pub fn append_system_prompt(&mut self, section: &str) {
         let section = section.trim();
         if section.is_empty() {
@@ -1524,12 +1296,6 @@ impl Agent {
     }
 
     /// Advertise skills as a catalogue instead of searching them.
-    ///
-    /// The default is `find_skill`: no catalogue block in the prompt, and the
-    /// model asks for the skill a request needs. Turning this on restores the
-    /// ranked catalogue and stops advertising `find_skill`; the two are
-    /// alternatives, not layers, because an agent that carries both pays for
-    /// the catalogue and the search.
     #[must_use]
     pub fn with_skill_catalogue(mut self, catalogue: bool) -> Self {
         self.skill_catalogue = catalogue;
@@ -1550,11 +1316,6 @@ impl Agent {
     }
 
     /// Keep a registered tool out of the advertised array.
-    ///
-    /// The tool stays registered and callable. What changes is that its schema
-    /// is no longer sent on every step: `find_tool` is
-    /// advertised instead, and the model reaches it on demand. Use this for the
-    /// long tail, not for a tool the prompt itself names.
     #[must_use]
     pub fn defer_tool(mut self, name: impl Into<String>) -> Self {
         self.deferred_tools.push(name.into());
@@ -1564,8 +1325,6 @@ impl Agent {
     }
 
     /// Keep every tool whose name starts with `prefix` out of the array.
-    ///
-    /// Prefixes fit MCP namespaces, which register as `{namespace}_{tool}`.
     #[must_use]
     pub fn defer_tool_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.deferred_prefixes.push(prefix.into());
@@ -1576,9 +1335,6 @@ impl Agent {
 
     /// Whether this name is withheld from the advertised array by name or
     /// prefix.
-    ///
-    /// An MCP tool is withheld by default; see [`Agent::defer_tool`] for the
-    /// rest.
     pub fn is_deferred_tool(&self, name: &str) -> bool {
         self.deferred_tools.iter().any(|exact| exact == name)
             || self
@@ -1589,13 +1345,7 @@ impl Agent {
 
     /// Whether the POLICY withholds any registered tool: a tool that marks
     /// itself deferred, an MCP tool, or a name this agent was told to defer.
-    ///
-    /// This is the part of what the request omits that does not depend on the
-    /// byte budget; [`Agent::has_deferred_tools`] adds the budget's own answer.
     fn has_policy_withheld_tools(&self) -> bool {
-        // A host that deferred a name before the tool existed still gets the
-        // way back to it: the policy is what it asked for, not what happened to
-        // be registered at the instant the engine was built.
         if !self.deferred_tools.is_empty() || !self.deferred_prefixes.is_empty() {
             return true;
         }
@@ -1632,11 +1382,6 @@ impl Agent {
     }
 
     /// The names the policy withholds from the advertised array.
-    ///
-    /// Read from the registries rather than from a stored list, so a package's
-    /// late tool is classified by the same rule as a built-in. A host that
-    /// deferred a name before the tool existed contributes no name here: there
-    /// is nothing to filter yet, and the engine still registers the search.
     fn policy_withheld_names(&self) -> HashSet<String> {
         let mut names: HashSet<String> = HashSet::new();
         {
@@ -1670,14 +1415,7 @@ impl Agent {
 
     /// Whether anything is withheld from the advertised array, by policy or by
     /// the byte budget.
-    ///
-    /// False means `find_tool` has nothing to find, so it is not advertised
-    /// either: two tools that can only answer "none" are prompt bytes for no
-    /// capability.
     pub fn has_deferred_tools(&self) -> bool {
-        // A host-declared scope can withhold tools on any future turn, so the
-        // search must be registered even when THIS turn needs none: the engine
-        // outlives a single turn (issue #435).
         self.initial_tool_scope.is_some()
             || self.has_policy_withheld_tools()
             || self.tool_admission().has_withheld()
@@ -1704,18 +1442,6 @@ impl Agent {
     }
 
     /// The definitions this turn could carry before the byte budget.
-    ///
-    /// Policy-withheld names (deferred, MCP, host-deferred) are removed first.
-    /// The remaining set is then scoped by the classified intent (issue #435):
-    /// a work turn keeps the host's core; a conversation keeps only
-    /// provider-owned definitions, and every local execution tool becomes
-    /// discoverable. An UNCLASSIFIED agent keeps the broad array, which is the
-    /// safe fallback for a host that has not classified the turn.
-    ///
-    /// A definition the conversation has stopped using leaves here too, when the
-    /// request is over its send-side ceiling (see `Agent::aged_tool_names`). It
-    /// is reported with [`react::tool::admission::WithheldReason::Aged`], so
-    /// `find_tool` still lists it and the model still has a way back to it.
     fn scope_candidates(
         &self,
     ) -> (
@@ -1762,44 +1488,6 @@ impl Agent {
 
     /// Names whose definitions left the request because the conversation
     /// stopped using them (issue #465).
-    ///
-    /// The motivating cost is a long conversation's tool array: a request that
-    /// is already over its send-side ceiling still pays every definition on
-    /// every step, including the ones the model has not touched for many turns.
-    /// A definition that was called once and then idle for
-    /// [`AGED_TOOL_IDLE_TURNS`] user turns is withheld from the array and stays
-    /// one `find_tool` call away, which is the trade the intent scope and the
-    /// byte budget already make.
-    ///
-    /// Three rules keep it safe:
-    ///
-    /// - **Discovered only.** Ageing is about what the conversation ASKED for:
-    ///   the eligible set is read from the `find_tool` results in the history
-    ///   (`react::tool::admission::discovered_tool_names`). A core tool the host
-    ///   advertises from the start is never withheld, however long it goes
-    ///   unused - that would be a change to what the agent offers, not
-    ///   housekeeping of what it accumulated.
-    /// - **Pressure only.** Nothing is aged while the request fits: the array a
-    ///   healthy conversation carries is the array it always carried.
-    /// - **Called at least once.** A tool the conversation never used is one it
-    ///   may use next; only a tool that left the working set after being in it
-    ///   is stale. A discovery handed over and never called has its own clock
-    ///   (the engine's `AGED_DISCOVERY_IDLE`).
-    /// - **Required tools stay.** A name the host promised is never aged out.
-    ///
-    /// The history is read with `try_lock`: a caller that already holds the
-    /// session (a host rendering its own transcript) gets the unaged array
-    /// rather than a deadlock, and the next turn, whose lock is free, ages it.
-    ///
-    /// The decision is taken ONCE per user turn and then reused (see
-    /// `Agent::aged_tools`). A conversation's history moves every step, and the
-    /// mid-turn fold moves it back under the ceiling, so a decision that
-    /// followed it step by step would restore and re-withhold the same
-    /// definitions several times inside one turn - each time invalidating the
-    /// provider's cached prefix, which costs more than the definitions save. The
-    /// array a turn starts with is the array it keeps; a definition that comes
-    /// back mid-turn does so through `find_tool`'s reveal, which is per step by
-    /// design.
     fn aged_tool_names(&self) -> BTreeSet<String> {
         if let Ok(memo) = self.aged_tools.lock()
             && let Some(aged) = memo.as_ref()
@@ -1828,16 +1516,6 @@ impl Agent {
     }
 
     /// Admit the initial array under this agent's schema budget.
-    ///
-    /// Two passes in the one case that needs them: when the budget withholds a
-    /// definition and neither policy nor intent scoped anything, the search
-    /// joins the array and is priced WITH the definitions it makes reachable.
-    /// The second pass can withhold one more definition behind the search's own
-    /// bytes, which is the same trade the first pass made.
-    ///
-    /// Definitions withheld by intent are appended to the same admission
-    /// report, so one decision still names every definition the request omits
-    /// and find_tool can reach it.
     fn admit_model_tools(&self) -> react::tool::admission::Admission {
         let (mut candidates, mut intent_withheld) = self.scope_candidates();
         let search = self.has_policy_withheld_tools() || !intent_withheld.is_empty();
@@ -1860,12 +1538,6 @@ impl Agent {
     }
 
     /// The current admission decision for the initial tool array.
-    ///
-    /// A host prices and logs the array from this one decision, so a definition
-    /// it reports as withheld is exactly one `find_tool` can offer. The
-    /// decision is also published where the search's catalogue reads it. The
-    /// result depends on the current intent and scope: the three withhold paths
-    /// (policy, intent, byte budget) are one report, one catalogue.
     pub fn tool_admission(&self) -> react::tool::admission::Admission {
         let admission = self.admit_model_tools();
         if let Ok(mut set) = self.schema_withheld.write() {
@@ -1875,22 +1547,6 @@ impl Agent {
     }
 
     /// Every registered tool, whether or not the request advertises it.
-    ///
-    /// The build registry and the live overlay are one list here because they
-    /// are one list to the model: an extension package applies after the build,
-    /// so its tools never pass through the registry, and a surface that read
-    /// only the registry hid every one of them.
-    ///
-    /// The overlay has its own namespace, so the same name can exist on both
-    /// sides; the registry is pushed first and the sort is stable, so the
-    /// built-in definition wins the de-duplication. Names are sorted because
-    /// the array is part of the provider's cached prompt prefix and must be a
-    /// function of the set, not of registration order. The hosted tools the
-    /// provider runs itself are not included: nothing here executes them.
-    ///
-    /// A deferred tool IS in this list: it exists and it can be called, it is
-    /// simply not sent. [`Agent::model_tools`] is the projection a request
-    /// carries; this one is what a capability pane lists.
     pub fn all_tools(&self) -> Vec<react::llm::LlmTool> {
         let mut tools: Vec<react::llm::LlmTool> = Vec::new();
         if let Some(ref registry) = self.registry {
@@ -1935,37 +1591,12 @@ impl Agent {
     }
 
     /// The tool array this agent offers the model.
-    ///
-    /// This is [`Agent::all_tools`] minus everything withheld: a tool marked
-    /// [`react::tool::Tool::deferred`], an MCP tool (withheld by default), any
-    /// name this agent was told to defer, a definition the turn's intent scope
-    /// leaves out (issue #435), and every definition the byte budget could not
-    /// admit. The model reaches a withheld tool through `find_tool`; the tools
-    /// that search reports join the next request, so the provider sees only the
-    /// definitions the model asked for.
-    ///
-    /// The array is the ONE derivation a request, a capability pane and the
-    /// host's own metering read ([`Agent::tool_admission`] carries the
-    /// decision, sizes included). It is name-sorted because it is part of the
-    /// provider's cached prompt prefix.
     pub fn model_tools(&self) -> Vec<react::llm::LlmTool> {
         self.tool_admission().tools
     }
 
     /// Every tool the current Runtime/Workspace Capability View admits,
     /// including definitions the initial array withholds.
-    ///
-    /// Extension prompt activation reads THIS, never the model-visible array:
-    /// an admitted deferred capability is absent from the request by design, and
-    /// its absence must not make its extension invisible to activation (issue
-    /// #436). Invocation authorization is still a separate decision.
-    ///
-    /// The names are collected from the registrations, not projected from
-    /// [`Agent::all_tools`]: activation compares a set of names, so materializing
-    /// every definition (and pricing its schema) to answer with the name it
-    /// already holds was work no caller can observe. The set is
-    /// [`Agent::all_tools`]' own - registry first, live overlay second, sorted,
-    /// de-duplicated - so the two accessors cannot list different tools.
     pub fn capability_tool_names(&self) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         if let Some(ref registry) = self.registry {
@@ -2040,9 +1671,6 @@ impl Agent {
     }
 
     /// Register one task-scoped extension prompt contribution.
-    ///
-    /// A repeated owner+id+kind replaces the earlier record, so an upgraded
-    /// package cannot leave a stale instruction body behind (issue #436).
     pub fn add_conditional_prompt(&self, prompt: ConditionalPrompt) {
         let mut prompts = self
             .conditional_prompts
@@ -2116,13 +1744,6 @@ impl Agent {
 
     /// Remove skills by name from the whole set: the build's own list and the
     /// live overlay.
-    ///
-    /// The workspace's skill switches are keyed by name. The settings scan
-    /// already honors them for the skills it finds, but a package's skills are
-    /// registered after that scan - the extension platform through the live
-    /// overlay, the legacy shim through the build's own list - so the switch has
-    /// to be applied to the finished set or the menu and the model would
-    /// disagree about which skills are on.
     pub fn remove_skills_by_names(&mut self, names: &[String]) -> usize {
         if names.is_empty() {
             return 0;
@@ -2171,12 +1792,6 @@ impl Agent {
     }
 
     /// Every skill in the live overlay, in registration order.
-    ///
-    /// A host that suspends and resumes a package owns its contributions: the
-    /// content it installed is what it must be able to put back, and re-reading
-    /// the package directory would race a package that was uninstalled in
-    /// between. The returned values are owned because the overlay lives behind a
-    /// lock.
     pub fn live_skills(&self) -> Vec<crate::skills::SkillContent> {
         self.live_skills
             .read()
@@ -2185,13 +1800,6 @@ impl Agent {
     }
 
     /// Base skills plus the live extension overlay.
-    ///
-    /// The overlay is where a package's `SKILL.md` files land: the extension
-    /// platform loads them after the build, so `skills` alone is the
-    /// pre-extension set. Anything that answers "which skills does this agent
-    /// have" - the model catalogue, the `load_skill` tool, the reader's own
-    /// `/name` gesture, subagent inheritance - reads this method, so a skill
-    /// cannot be loadable and unlisted at the same time.
     pub fn all_skills(&self) -> Vec<crate::skills::SkillContent> {
         let mut skills = self.skills.clone();
         if let Ok(live) = self.live_skills.read() {
@@ -2201,16 +1809,6 @@ impl Agent {
     }
 
     /// The skill catalogue this agent offers the model.
-    ///
-    /// A projection of [`Agent::all_skills`] with the model-invocable half
-    /// only: a skill whose manifest reserves it for the reader stays out, and
-    /// the overlay's own entries are included because a package's skills are
-    /// exactly as model-visible as a built-in one.
-    ///
-    /// Sorted by name because the catalogue is rendered into the system prompt
-    /// and is therefore part of the provider's cached prefix; de-duplicated
-    /// because the overlay and the base set have separate namespaces, with the
-    /// base entry winning a collision.
     pub fn model_skills(&self) -> Vec<react::llm::Skill> {
         let mut skills: Vec<react::llm::Skill> = self
             .all_skills()
@@ -2260,10 +1858,6 @@ impl Agent {
     }
 
     /// Whether the configured vendor needs earlier turns' reasoning replayed.
-    ///
-    /// A host that rebuilds the model session from its own transcript (BSH)
-    /// uses this to decide whether to seed the chain of thought it stored for
-    /// display. DeepSeek answers `true` once tools are offered.
     pub fn replays_reasoning_across_turns(&self) -> bool {
         self.llm.replays_reasoning_across_turns(&self.config.model)
     }
@@ -2405,11 +1999,6 @@ impl Agent {
     }
 
     /// Install every contribution a loaded extension registry declares.
-    ///
-    /// Tools go to the agent's own tool registry, hooks to the existing
-    /// [`AgentPlugin`] registry, and skills through the agent's `SKILL.md`
-    /// reader. This is the seam a host uses so an extension's tools and hooks
-    /// are actually in the next turn rather than only in a side table.
     pub fn apply_extensions(
         &mut self,
         extensions: &crate::extensions::ExtensionRegistry,
@@ -2433,11 +2022,6 @@ impl Agent {
     }
 
     /// Discard the cached ReAct engine, signalling it to stop.
-    ///
-    /// A run in progress holds the engine out of the cache, so this does not
-    /// interrupt one: it drops the idle engine, and the next run rebuilds it.
-    /// Drop the stream returned by [`Agent::stream`] to cancel a streaming
-    /// run; [`Agent::react`] has no cancellation handle.
     pub fn stop(&self) {
         let cached_engine = {
             let mut cache = self.engine_cache.lock().unwrap();
@@ -2471,10 +2055,6 @@ impl Agent {
     }
 
     /// Replace the tool registry in one step.
-    ///
-    /// A host that composes its tools through the capability model builds the
-    /// registry itself; this swaps it in and drops the cached engine and
-    /// context snapshots, so the next turn sees exactly the composed set.
     pub fn set_registry(&mut self, registry: ToolRegistry) {
         let registry = Arc::new(registry);
         if let Ok(mut view) = self.registry_view.write() {
@@ -2503,10 +2083,6 @@ impl Agent {
     }
 
     /// Remove asynchronous tools by their registered names.
-    ///
-    /// This is the revocation seam used by extension Fiber cleanup. It also
-    /// invalidates the cached engine/context so subsequent turns cannot retain
-    /// the old tool snapshot.
     pub fn remove_async_tools(&mut self, names: &[String]) -> usize {
         let Some(registry) = self.registry.as_mut() else {
             return 0;
@@ -2524,10 +2100,6 @@ impl Agent {
     }
 
     /// Get skills schemas for LLM.
-    ///
-    /// Read from [`Agent::all_skills`]: a package's skills are exactly as
-    /// model-visible as a built-in one, and a schema list that skipped the live
-    /// overlay would describe a catalogue the request does not carry.
     pub fn get_skills_schemas(&self) -> Vec<serde_json::Value> {
         self.all_skills()
             .iter()
@@ -2551,10 +2123,6 @@ impl Agent {
     }
 
     /// Take this agent's structured Skill runtime events.
-    ///
-    /// Events carry names, counts and outcomes only; instruction bodies and
-    /// prompts never enter them. A host that evaluates Skill effectiveness
-    /// drains these after a turn.
     pub fn drain_skill_events(&self) -> Vec<crate::skills::SkillEvent> {
         self.skill_runtime
             .lock()
@@ -2571,19 +2139,6 @@ impl Agent {
     }
 
     /// The registered skill with this name, if one is registered.
-    ///
-    /// The agent has already parsed every manifest it registered, so a host
-    /// that must answer a skill the READER invoked by name - the slash-name
-    /// gesture a palette inserts - can read the instructions and their skill
-    /// directory from here instead of re-reading the file on the request
-    /// path. A skill switched off in the host's settings was never registered,
-    /// so it is absent here too, which is what keeps this eager path and the
-    /// load_skill tool answering from one set.
-    ///
-    /// The set includes the live overlay, so a package's skill answers the
-    /// `/name` gesture exactly as the catalogue and the loader do. The result
-    /// is owned because the overlay lives behind a lock, and the content is a
-    /// parse the caller is about to render anyway.
     pub fn skill(&self, name: &str) -> Option<crate::skills::SkillContent> {
         if let Some(skill) = self.skills.iter().find(|skill| skill.metadata.name == name) {
             return Some(skill.clone());
@@ -2596,12 +2151,6 @@ impl Agent {
     }
 
     /// Every skill registered at build time, in registration order.
-    ///
-    /// This is the pre-extension set: a package's `SKILL.md` files are loaded
-    /// into the live overlay after the build and are not here. A host that
-    /// mirrors, inherits or displays the agent's skills wants
-    /// [`Agent::all_skills`] instead; this accessor stays for callers that
-    /// really mean "what the directory scan produced".
     pub fn skills(&self) -> &[crate::skills::SkillContent] {
         &self.skills
     }
@@ -2623,11 +2172,6 @@ impl Agent {
     }
 
     /// Register one skill that is already loaded.
-    ///
-    /// This is the inheritance path: a child agent receives its parent's
-    /// parsed skills rather than a directory to re-scan, so registering N
-    /// skills costs N pushes and no file I/O. The policy travels with the
-    /// content: a user-only skill stays user-only for the child.
     pub fn register_skill_content(&mut self, skill: crate::skills::SkillContent) {
         self.skills.push(skill);
         self.engine_cache.lock().unwrap().take();
@@ -2651,26 +2195,11 @@ impl Agent {
     }
 
     /// Register the one skill whose manifest is `manifest`.
-    ///
-    /// This is the seam a caller uses when it has ALREADY decided which skills
-    /// belong in the agent: a settings pane that discovered and deduplicated
-    /// them across several roots knows more than a walk of one directory does,
-    /// so it hands over each survivor rather than re-deriving the set here. The
-    /// manifest is the skill's own `<skill-dir>/SKILL.md`; the parsing is the
-    /// same reader every other registration path uses, so the frontmatter format
-    /// stays defined in exactly one place.
-    ///
-    /// A manifest that has vanished since the scan is a no-op, not an error: the
-    /// caller's list was authoritative at the moment it was taken, and a skill
-    /// deleted in between should thin the set rather than fail the turn.
     pub fn register_skill_manifest(
         &mut self,
         manifest: std::path::PathBuf,
     ) -> Result<(), crate::skills::SkillError> {
         use crate::skills::SkillLoader;
-        // The loader discovers skills as CHILD directories of the root it is
-        // given, so the root is the skill directory's PARENT - the source
-        // directory itself - and the manifest is re-checked under that name.
         let Some(root) = manifest
             .parent()
             .and_then(std::path::Path::parent)
@@ -2698,11 +2227,6 @@ impl Agent {
 
     /// Register skills from a directory, skipping every skill whose name appears
     /// in `deny`.
-    ///
-    /// The caller passes what it does **not** want rather than a list of what it
-    /// does, so a skill added to the directory later is picked up without anyone
-    /// having to opt in — the same reading of "who owns this choice" that MCP
-    /// servers invert, because those are configured by hand one at a time.
     pub fn register_skills_from_dir_denying(
         &mut self,
         dir: std::path::PathBuf,
@@ -2798,18 +2322,6 @@ impl Agent {
     }
 
     /// Attach one already-listed MCP tool under `{namespace}_{tool_name}`.
-    ///
-    /// [`Agent::register_mcp_tools_with_namespace`] performs the handshake and
-    /// tool listing itself, which needs the network while the agent is mutably
-    /// borrowed. Callers that must list tools outside that borrow (the GUI
-    /// holds its agent behind a `std::sync::Mutex`) can `initialize`/`list_tools`
-    /// first and then attach each tool with this synchronous method.
-    ///
-    /// `tool` is usually an [`crate::mcp::McpToolAdapter`], optionally wrapped
-    /// by the caller (for example in an approval gate that delegates `name()`).
-    /// Its [`react::tool::registry::AsyncTool::name`] must return exactly
-    /// `{namespace}_{tool_name}`; the name is what the registry keys on and
-    /// what gets marked as MCP-originated.
     pub fn add_mcp_tool(
         &mut self,
         namespace: &str,
@@ -2851,10 +2363,6 @@ impl Agent {
 }
 
 /// Validate an MCP namespace: trimmed, non-empty, `[A-Za-z0-9._-]` only.
-///
-/// Returns the trimmed namespace on success. Shared by the one-shot
-/// registration path and [`Agent::add_mcp_tool`] so both reject the same
-/// shapes.
 fn check_mcp_namespace(namespace: &str) -> Result<&str, crate::mcp::McpError> {
     let namespace = namespace.trim();
     if namespace.is_empty() {
@@ -2878,6 +2386,49 @@ fn check_mcp_namespace(namespace: &str) -> Result<&str, crate::mcp::McpError> {
     Ok(namespace)
 }
 
+/// Write `tune` onto a sampling slot and mark the fields it names explicit.
+pub(super) fn write_sampling_tune(
+    slot: &std::sync::Mutex<crate::agent::tune::ModelTune>,
+    policy: &crate::agent::generation::GenerationPipeline,
+    tune: &crate::agent::tune::ModelTune,
+) {
+    if let Ok(mut slot) = slot.lock() {
+        slot.overlay(tune);
+    }
+    let mut facts = policy.facts();
+    if tune.temperature.is_some() {
+        facts.temperature_source = Some(crate::agent::generation::ParamSource::UserExplicit);
+    }
+    if tune.reasoning_effort.is_some() {
+        facts.reasoning_effort_source = Some(crate::agent::generation::ParamSource::UserExplicit);
+    }
+    policy.set_facts(facts);
+}
+
+/// Record the tunes of the skills one `load_skill` call opened.
+pub(super) fn record_loaded_tune(
+    slot: &std::sync::Mutex<crate::agent::tune::ModelTune>,
+    policy: &crate::agent::generation::GenerationPipeline,
+    loaded: &[&crate::skills::SkillContent],
+) {
+    let mut tune = crate::agent::tune::ModelTune::default();
+    for skill in loaded {
+        tune.overlay(&skill.metadata.model);
+    }
+    if tune.is_empty() {
+        return;
+    }
+    log::info!(
+        "skill model tune applied for this run: {}",
+        loaded
+            .iter()
+            .map(|skill| skill.metadata.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    write_sampling_tune(slot, policy, &tune);
+}
+
 /// Clone implementation for stateless agent.
 impl Clone for Agent {
     fn clone(&self) -> Self {
@@ -2886,6 +2437,20 @@ impl Clone for Agent {
             context_budget: self.context_budget,
             tool_output_caps: self.tool_output_caps.clone(),
             action_intent: std::sync::Mutex::new(self.classified_action_intent()),
+            skill_tune: std::sync::Mutex::new(
+                self.skill_tune
+                    .lock()
+                    .map(|tune| tune.clone())
+                    .unwrap_or_default(),
+            ),
+            // A clone starts a run of its own, but it is a copy of this agent's
+            // turn: the value the loader wrote travels, the slot does not.
+            loaded_skill_tune: Arc::new(std::sync::Mutex::new(
+                self.loaded_skill_tune
+                    .lock()
+                    .map(|tune| tune.clone())
+                    .unwrap_or_default(),
+            )),
             capability_correlation: Arc::clone(&self.capability_correlation),
             initial_tool_scope: self.initial_tool_scope.clone(),
             provider_request: std::sync::Mutex::new(self.provider_request()),
@@ -2903,10 +2468,6 @@ impl Clone for Agent {
             deferred_prefixes: self.deferred_prefixes.clone(),
             tool_schema_budget: self.tool_schema_budget,
             required_tools: self.required_tools.clone(),
-            // A clone gets its own record: the array it advertises is its own
-            // decision, and a shared set would let one agent's budget withhold
-            // a definition for the other. The ageing memo travels with the
-            // session copy the clone took, so it starts at the same turn index.
             schema_withheld: Arc::new(std::sync::RwLock::new(
                 self.schema_withheld
                     .read()
@@ -2937,23 +2498,15 @@ impl Clone for Agent {
             last_stream_cache_tokens: std::sync::Mutex::new(None),
             last_stream_tool_calls: std::sync::Mutex::new(0),
             last_stream_tool_time: std::sync::Mutex::new(std::time::Duration::ZERO),
-            // A clone is a separate stateless agent, so it gets its own
-            // mailbox: sharing one would let a clone take (or withdraw) the
-            // other's mid-turn messages.
             steers: Arc::new(SteerMailbox::new()),
             tool_spill: self.tool_spill.clone(),
             tool_result_sink: self.tool_result_sink.clone(),
-            // Shared, like the policy snapshot itself: a clone of the agent
-            // observes the same mode and appends to the same record, so a
-            // diagnostic cannot read a different pipeline than the turn ran.
             generation_policy: Arc::clone(&self.generation_policy),
         }
     }
 }
 
-// ============================================================================
 // Unit Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests;

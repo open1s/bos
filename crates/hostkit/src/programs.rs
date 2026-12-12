@@ -1,27 +1,4 @@
 //! Where an app finds user-installed programs without a shell `PATH`.
-//!
-//! A GUI application does not inherit the shell environment: a Finder-launched
-//! macOS app gets launchd's minimal path, and a process started from Explorer
-//! on Windows gets only the machine variables. The version managers (mise,
-//! nvm, asdf, pyenv, fnm, uv, Volta, conda) keep their programs in per-user
-//! directories a shellless launch never sees, so every runtime that resolves
-//! an external program would otherwise repeat - and drift on - the same
-//! platform list.
-//!
-//! [`executable`] is that one resolution, for any program name:
-//!
-//! 1. `$BOS_<PROGRAM>` (for example `BOS_PYTHON3`, `BOS_NODE`), when it names
-//!    an existing file.
-//! 2. An activated virtual environment (`VIRTUAL_ENV`).
-//! 3. The manager's own selection: `mise`, `asdf`, `pyenv` and `volta` answer
-//!    `which <program>` (bounded, and only when they hold a shim for it).
-//! 4. The managers' installed versions, shims, `PATH` and the system prefixes.
-//!
-//! Asking the manager is what keeps its configuration - global, project or
-//! environment - in charge instead of guessing the newest installed version.
-//! The query is bounded and its output must name an existing file; a manager
-//! that is absent, fails, or does not answer in time falls through to the
-//! directory scan.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -37,20 +14,11 @@ const MANAGER_TIMEOUT: Duration = Duration::from_millis(1500);
 const MANAGERS: &[&str] = &["mise", "asdf", "pyenv", "volta"];
 
 /// Resolve one program name to an executable, cross-platform.
-///
-/// The search is a filesystem probe except for one bounded question to an
-/// installed version manager, which is the only party that knows which version
-/// its own configuration selects. A missing program returns `None`; the caller
-/// then refuses the spawn with a clear reason instead of guessing.
 pub fn executable(name: &str) -> Option<PathBuf> {
     executable_with(name, &environment)
 }
 
 /// The environment override variable for one program name.
-///
-/// `python3` becomes `BOS_PYTHON3`; every non-alphanumeric character becomes
-/// an underscore, so `bunx` is `BOS_BUNX`, and a dotted name never reaches an
-/// unrepresentable variable.
 fn override_variable(name: &str) -> String {
     let mut variable = String::from("BOS_");
     for character in name.chars() {
@@ -85,9 +53,6 @@ fn executable_with(name: &str, env: &dyn Fn(&str) -> Option<PathBuf>) -> Option<
 }
 
 /// Ask each manager that holds a shim for `program` which one it selects.
-///
-/// The shim is the cheap gate: a manager without one has nothing to say about
-/// this program, so the process is never spawned for it.
 fn manager_selection(program: &str, env: &dyn Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
     for manager in MANAGERS {
         if !manager_offers(manager, program, env) {
@@ -182,13 +147,6 @@ fn run_bounded(mut command: Command, timeout: Duration) -> Option<Output> {
 }
 
 /// The `PATH` a child process should see.
-///
-/// The launching process's `PATH` keeps its order - a shell launch is the
-/// reader's choice - and the per-platform program directories follow, so a
-/// shell command an extension runs (`sh -c "jj status"`) finds a tool
-/// installed outside the launching application's own environment. Entries are
-/// deduplicated, and a value that cannot be encoded as a `PATH` returns
-/// `None` so the caller leaves the inherited value alone.
 pub fn extended_path() -> Option<OsString> {
     let mut entries: Vec<PathBuf> = Vec::new();
     if let Some(path) = std::env::var_os("PATH") {
@@ -208,10 +166,6 @@ pub fn extended_path() -> Option<OsString> {
 
 /// The per-platform directories a shellless launch does not inherit, most
 /// specific first.
-///
-/// A caller that ships its own runtime prepends that runtime's `bin`
-/// directory before this list; everything here is the user's environment and
-/// `PATH`.
 pub fn program_directories() -> Vec<PathBuf> {
     program_directories_with(&environment)
 }
@@ -227,9 +181,6 @@ fn program_directories_with(env: &dyn Fn(&str) -> Option<PathBuf>) -> Vec<PathBu
 }
 
 /// The file names one program may carry on this platform.
-///
-/// Windows appends the extension to the executable, so a bare `node` join
-/// never found `node.exe`.
 pub fn executable_names(name: &str) -> Vec<String> {
     #[cfg(windows)]
     {
@@ -242,10 +193,6 @@ pub fn executable_names(name: &str) -> Vec<String> {
 }
 
 /// The first existing file named by `names` in `directories`, in order.
-///
-/// Only a regular file matches: a directory that happens to carry the
-/// program's name is not spawnable, and reporting it would turn a clear
-/// "not found" into a failed spawn.
 pub fn find_in(directories: &[PathBuf], names: &[String]) -> Option<PathBuf> {
     for directory in directories {
         for name in names {
@@ -279,9 +226,6 @@ fn managed_directories(env: &dyn Fn(&str) -> Option<PathBuf>) -> Vec<PathBuf> {
         return Vec::new();
     };
     let mut directories = Vec::new();
-    // Installed versions first: no shim stands between the host and the
-    // interpreter, so a version the manager only activates through the shell
-    // environment still runs.
     directories.extend(tool_bins(&roots.mise.join("installs")));
     directories.extend(tool_bins(&roots.asdf.join("installs")));
     directories.extend(version_bins(&roots.pyenv.join("versions")));
@@ -505,9 +449,6 @@ fn nested_bins(root: &Path, suffix: &[&str]) -> Vec<PathBuf> {
 }
 
 /// A Windows version directory and its `bin`, newest first.
-///
-/// A Windows tool distribution keeps its executable at the version root,
-/// while some package managers add a `bin` directory; both are probed.
 #[cfg(windows)]
 fn version_directories_with_bin(root: &Path) -> Vec<PathBuf> {
     let mut directories = Vec::new();
@@ -533,9 +474,6 @@ fn directories(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Installed version directories under `root`, newest first.
-///
-/// Names that are not semantic versions (`lts`, `latest`, `lts-krypton`) sort
-/// after parsed ones; they are still probed.
 fn version_directories(root: &Path) -> Vec<PathBuf> {
     let mut versions = directories(root);
     versions.sort_by_key(|version| std::cmp::Reverse(version_key(version)));
@@ -543,11 +481,6 @@ fn version_directories(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Sort key for one installed version.
-///
-/// Accepts `vX.Y.Z`, a bare `X.Y.Z`, and a distribution directory that
-/// prefixes the number (`cpython-3.12.11-macos-aarch64-none`). A name with no
-/// number (`lts`, `latest`, `lts-krypton`) sorts after parsed ones and is
-/// still probed.
 fn version_key(path: &Path) -> Option<semver::Version> {
     let name = path.file_name()?.to_str()?.trim_start_matches('v');
     if let Ok(version) = semver::Version::parse(name) {
@@ -571,11 +504,6 @@ fn version_key(path: &Path) -> Option<semver::Version> {
 
 /// The `bin` directory nvm's own default alias selects, when the installed
 /// versions alone can resolve it.
-///
-/// nvm is a shell function, so it cannot be asked like mise; its
-/// `alias/default` file is the next best source of the version it would pick
-/// for a launch with no shell. Remote aliases (`lts/*`, `node`) cannot be
-/// resolved offline and fall through to newest-first scanning.
 #[cfg(not(windows))]
 fn nvm_selected_bin(nvm: &Path) -> Option<PathBuf> {
     let selector = std::fs::read_to_string(nvm.join("alias").join("default")).ok()?;
@@ -588,9 +516,6 @@ fn nvm_selected_bin(nvm: &Path) -> Option<PathBuf> {
 }
 
 /// The installed version directory matching `selector`, newest first.
-///
-/// `20` and `20.11` match by prefix; anything that is not a version number
-/// (`lts/*`, `node`, `default`) has no local answer.
 #[cfg(not(windows))]
 fn selected_version(root: &Path, selector: &str) -> Option<PathBuf> {
     let wanted = selector.trim().trim_start_matches('v');

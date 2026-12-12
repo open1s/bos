@@ -1,29 +1,4 @@
 //! The engine process and the CDP client that drives it.
-//!
-//! # The shape
-//!
-//! Chromium is an EXTERNAL binary. This module starts it, learns its port, opens
-//! one websocket and then hands the socket to a single dedicated thread: that
-//! thread is the only reader and the only writer, so every request is written
-//! in the order it was queued and every answer is correlated by its `id`
-//! before it reaches the caller. Callers never touch the socket, so the GPUI
-//! thread can never block on it.
-//!
-//! # Discovery, in the order it is tried
-//!
-//! 1. `BSH_CHROMIUM_BIN` - an explicit path, and a missing one is an ERROR that
-//!    names the variable rather than silently falling through.
-//! 2. Chrome/Chromium on `PATH` or in the standard application locations.
-//!
-//! # How the port is learned
-//!
-//! Chromium is launched with `--remote-debugging-port=0`; it atomically writes
-//! the chosen port to `DevToolsActivePort` in its private profile.
-//!
-//! # What the endpoint can actually do
-//!
-//! The client uses the browser websocket and flattened target sessions so page
-//! commands and Fetch events work with Chromium's standard CDP implementation.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -37,13 +12,6 @@ use std::time::{Duration, Instant};
 
 /// How long the request seam must be quiet before a navigation counts as
 /// network-idle.
-///
-/// MEASURED: the repo's own late-subresource proof starts its image 300 ms
-/// after the load event, so the window has to outlast that start for the
-/// completion stamp to reset it. 400 ms keeps a 100 ms margin there while
-/// taking 100 ms off every settled navigation against the standard 500 ms
-/// window, and the load event itself is stamped (see `handle_event`), so the
-/// window can never elapse before the load it follows.
 pub(crate) const NETWORK_IDLE: Duration = Duration::from_millis(400);
 /// Requests that may still be in flight and count as idle.
 pub(crate) const IDLE_IN_FLIGHT: u64 = 2;
@@ -55,28 +23,17 @@ use super::EngineError;
 use super::wire::{self, Incoming, Request, Socket};
 
 /// How long a launch may take before it is reported as a failed handshake.
-///
-/// V8 initialization plus the system font scan is measured at ~2-3 s on this
-/// machine, so this is generous rather than tight: the cost of being wrong is a
-/// pane that says "still starting" when the process is merely slow.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the read loop waits for one frame before doing its other work.
 const READ_SLICE: Duration = Duration::from_millis(20);
 /// The most a single `call` waits for its answer.
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// The most the graceful `Browser.close` may hold a shutdown.
-///
-/// A browser that answers does so in milliseconds; one that is wedged must not
-/// keep a pane's drop waiting for the full call timeout before the tree is
-/// terminated (issue #462).
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// The most stderr/stdout text kept for a failure message.
 const LOG_CAP: usize = 8 * 1024;
 
 /// A counter that makes every launch's scratch paths unique within one process.
-///
-/// The pid and nanosecond clock identify independent launches; the sequence
-/// number covers parallel starts within the same clock tick.
 static LAUNCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// State the socket thread publishes and the callers read.
@@ -101,13 +58,6 @@ pub(crate) struct Shared {
     closed: Mutex<Option<String>>,
     /// Count of DELIBERATE input - a key, a press or release, a wheel, a
     /// navigation, a resize - which is what wakes the frame pump immediately.
-    ///
-    /// Pointer MOTION is deliberately not counted. A hover repaints `:hover`,
-    /// and the pump still sees that (a changed capture resets its quiet count),
-    /// but a mouse crossing a pane arrives at ~60 Hz, and letting each move pull
-    /// a fresh capture pinned the browser process at its capture ceiling and made
-    /// every click and hover arrive late. The pane's pointer path forwards the
-    /// move to the page; it does not spend a screenshot on it.
     intent: AtomicU64,
     /// Count of COALESCED hover wakes: a pointer that keeps moving gets at most
     /// one capture per [`HOVER_WAKE`], so `:hover` still lands quickly without
@@ -165,9 +115,6 @@ impl Shared {
 
     /// Mark one paused request as answered.
     fn settled(&self) {
-        // A compare-exchange loop rather than fetch_update/try_update: the
-        // method was renamed in newer Rust, and this form is stable across the
-        // declared MSRV and current stable.
         let mut inflight = self.inflight.load(Ordering::Relaxed);
         while inflight > 0 {
             match self.inflight.compare_exchange_weak(
@@ -184,10 +131,6 @@ impl Shared {
     }
 
     /// Note that the request seam just saw something.
-    ///
-    /// This is the NAVIGATION idle clock only; it is not input, so it does not
-    /// wake the frame pump. A page that finishes a subresource is picked up by
-    /// the pump's next probe.
     pub(crate) fn touch(&self) {
         if let Ok(mut slot) = self.last_activity.lock() {
             slot.replace(Instant::now());
@@ -195,10 +138,6 @@ impl Shared {
     }
 
     /// Record deliberate input and wake the frame pump.
-    ///
-    /// The counter and the wake travel together under [`Shared::wake_gate`], so
-    /// an input that lands while the pump is deciding what to do cannot be
-    /// missed: either the pump reads the new count or the wait sees the notify.
     fn note_intent(&self) {
         let _gate = self
             .wake_gate
@@ -209,12 +148,6 @@ impl Shared {
     }
 
     /// Wake the frame pump for a hover, at most once per [`HOVER_WAKE`].
-    ///
-    /// ``:hover`` is the one thing a pointer move buys, and it must not cost a
-    /// capture per event: MEASURED, a pointer crossing the pane sends a move
-    /// every ~16 ms, and one screenshot each pinned the browser process at its
-    /// capture ceiling. Coalescing keeps the highlight responsive (one probe per
-    /// window) and leaves the page's own repaint to carry the rest.
     fn note_hover(&self) {
         if let Ok(mut at) = self.hover_wake_at.lock() {
             if at.is_some_and(|last| last.elapsed() < HOVER_WAKE) {
@@ -250,10 +183,6 @@ impl Shared {
     }
 
     /// Wait until no request has been seen for `idle`, capped at `cap`.
-    ///
-    /// Returns false when the counter is unavailable (the Fetch domain was
-    /// refused) or the cap expired, so the caller can fall back to load +
-    /// settle instead of pretending the page went quiet.
     pub(crate) fn wait_network_idle(&self, idle: Duration, cap: Duration) -> bool {
         if !self.fetch_ready() {
             return false;
@@ -284,10 +213,6 @@ impl Shared {
 }
 
 /// How often a moving pointer may wake the pump.
-///
-/// Faster than the idle probe, slower than the input cadence: `:hover` reads as
-/// "caught up" within a capture, and a sweep costs bounded probes instead of one
-/// per motion event.
 const HOVER_WAKE: Duration = Duration::from_millis(200);
 
 /// Whether a command is pointer MOTION, which is coalesced rather than
@@ -307,13 +232,6 @@ struct Job {
 
 /// Request admission: the transition a shutdown makes BEFORE it sends the
 /// close (issue #462).
-///
-/// The old shutdown set the transport latch down and then sent
-/// `Browser.close`, whose own dispatch guard rejected it, so the graceful close
-/// never reached the browser. Admission and transport are therefore two
-/// separate latches: closing shuts admission, while the close itself travels
-/// through [`Client::send_and_wait`], which consults neither - so the close
-/// cannot be refused by the rule the close just set.
 #[derive(Debug, Default)]
 struct Admission {
     /// Set by the first `shutdown`, and never cleared: a closing engine stays
@@ -335,10 +253,6 @@ impl Admission {
     }
 
     /// The refusal a CALLER's request gets once closing begins.
-    ///
-    /// Every caller path (`dispatch`, `dispatch_async`, `notify`) asks this;
-    /// [`Client::send_and_wait`] deliberately does not, which is what lets the
-    /// one close a shutdown sends travel after admission shuts (issue #462).
     fn refusal(&self) -> Option<EngineError> {
         if self.admits() {
             return None;
@@ -377,22 +291,11 @@ pub(crate) struct Client {
     /// The ready file, removed on drop.
     ready_file: PathBuf,
     /// The engine's own profile directory, removed on drop.
-    ///
-    /// Private per launch: a browser with no profile of its own would keep the
-    /// reader's cookies, and two tests would share one cache. Its NAME is the
-    /// child's marker: it carries the argv tag the orphan reaper verifies.
     storage_dir: PathBuf,
     /// The pidfile that lets a later start reap this child if we die hard.
-    ///
-    /// Best effort: a data directory that cannot be written must not stop the
-    /// browser from working, so a missing pidfile is a warning and this is
-    /// None. The engine still runs; only crash reaping is lost.
     pidfile: Option<PathBuf>,
     /// The watcher that stops this launch's engine when THIS process dies, even
     /// when it dies in a way that never runs a destructor (issue #462).
-    ///
-    /// A launch with none is still stopped by its own shutdown and by the next
-    /// start's sweep; the guardian is what covers the window in between.
     guardian: Option<guardian::Guardian>,
     /// The tail of the child's own output, for a failure message.
     log: Arc<Mutex<String>>,
@@ -410,11 +313,6 @@ impl std::fmt::Debug for Client {
 
 impl Client {
     /// Launch with an explicit data directory.
-    ///
-    /// Tests point this at a scratch directory so the pidfile bookkeeping never
-    /// touches the reader's `~/.bos`. The reaping pass runs here, before the
-    /// spawn, because this is the moment a crashed session's orphan can be told
-    /// apart from the child about to exist.
     pub(crate) fn launch_at(
         viewport: (u32, u32),
         state_dir: &std::path::Path,
@@ -434,10 +332,6 @@ impl Client {
                 reaped.cleared
             );
         }
-        // A pidfile only helps a directory someone scans again, and a caller's
-        // scratch directory never is. The profile directory in the OS temp
-        // directory is the record every launch leaves behind: sweeping it takes
-        // back any engine whose launcher died, whatever bookkeeping it kept.
         let swept = reap::sweep_profiles(
             &std::env::temp_dir(),
             reap::PROFILE_STALE,
@@ -451,17 +345,9 @@ impl Client {
             );
         }
         let binary = discover_binary()?;
-        // The sandboxed launch is the only automatic one (issue #325). The
-        // browser is a DIRECT child of bsh, not wrapped by the turn sandbox,
-        // so there is no verified outer isolation boundary here: a relaxed
-        // (--no-sandbox) launch is never inferred from a generic failure.
         match Self::launch_once(&binary, viewport, state_dir, SandboxMode::Default) {
             Ok(engine) => Ok(engine),
             Err(first) => {
-                // Only a CLASSIFIED Chromium sandbox-initialization failure
-                // may even consider a downgrade, and only with the reader's
-                // explicit, recorded opt-in. A missing dependency, a profile
-                // error or a handshake failure is returned as itself.
                 if is_sandbox_failure(&first) && no_sandbox_opt_in() {
                     eprintln!(
                         "bsh: Chromium's sandbox cannot initialize here ({}); launching without it under BSH_BROWSER_NO_SANDBOX=1 (no outer isolation boundary applies)",
@@ -491,16 +377,6 @@ impl Client {
         let storage_dir = std::env::temp_dir().join(&marker);
         let ready_file = storage_dir.join("DevToolsActivePort");
         let log = Arc::new(Mutex::new(String::new()));
-        // The watcher starts BEFORE the engine, not merely before the handshake
-        // (issue #462): it needs the marker, not the process, so the launch can
-        // be watched from before it exists. A crash during startup - including
-        // a crash between this launch's fork and its exec, when the child still
-        // carries the OWNER's argv - is exactly the case its owner cannot clean
-        // up after, so no engine may be alive without a watcher that was
-        // already watching it. When no watcher can be started at all, the
-        // launch proceeds on its recorded fallback (the pidfile and the next
-        // start's sweep) and says so, rather than denying the reader a browser
-        // a host that cannot spawn a watcher could start anyway.
         let watcher = guardian::Guardian::start(&storage_dir);
         if watcher.is_none() && guardian::enabled() {
             eprintln!(
@@ -644,9 +520,6 @@ impl Client {
     /// Find a page target, bind a session and enable the domains.
     fn bootstrap(&mut self, viewport: (u32, u32)) -> Result<(), EngineError> {
         let target = discover_target(self.port)?;
-        // Chromium starts one blank page with the headless process. Reuse it
-        // so this process stays a single-page renderer and page state remains
-        // isolated to the browser context owned by this pane.
         let attached = self.call_browser(
             "Target.attachToTarget",
             json!({ "targetId": target, "flatten": true }),
@@ -667,9 +540,6 @@ impl Client {
         if let Ok(mut slot) = self.session.lock() {
             *slot = session.clone();
         }
-        // Watch for page targets this pane did not create. A search result is
-        // usually a `target="_blank"` link, and without this the page it opens
-        // renders in a window nobody can see, so the click looks dead.
         let _ = self.call_browser("Target.setDiscoverTargets", json!({ "discover": true }));
         self.call("Page.enable", json!({}))?;
         self.call("Runtime.enable", json!({}))?;
@@ -683,9 +553,6 @@ impl Client {
         // refuses it keeps load + settle as its "navigated".
         self.shared.fetch_ready.store(true, Ordering::Relaxed);
         self.shared.touch();
-        // The launch starts at 1x: the pane's geometry tick applies the
-        // window's own scale within its first resize window, and the launch
-        // path has no window to read it from.
         self.resize(viewport, 1.0)?;
         Ok(())
     }
@@ -763,22 +630,6 @@ impl Client {
     }
 
     /// Queue one request and return the channel its answer will arrive on.
-    ///
-    /// The PUMP uses this instead of [`Client::dispatch`], because a capture
-    /// round trip is a queue wait inside the engine and not work: MEASURED at
-    /// the pane's real size, one capture at a time costs ~50 ms and does not
-    /// shrink with the format, the scale or the region, while two in flight
-    /// cost ~25 ms each and eight cost ~10 ms each. The pump therefore keeps
-    /// more than one capture outstanding and is never idle across the wait.
-    ///
-    /// The caller owns the receiver, so a request it no longer wants can be
-    /// dropped without disturbing the ones it kept.
-    ///
-    /// Unlike [`Client::dispatch`], this never notes intent or hover: the
-    /// pump's captures are the EFFECT of input, not input themselves, and
-    /// counting them would wake the pump for its own probe. Any future caller
-    /// that sends deliberate input through here must call
-    /// [`Shared::note_intent`] itself.
     pub(crate) fn dispatch_async(
         &self,
         method: &str,
@@ -820,9 +671,6 @@ impl Client {
         params: Value,
         session: Option<String>,
     ) -> Result<Value, EngineError> {
-        // Deliberate input may repaint the page: a navigate, a key, a press, a
-        // resize. The pump's own probe is excepted; pointer MOTION is coalesced
-        // instead - see [`Shared::intent`] and [`Shared::hover`].
         if method != "Page.captureScreenshot" {
             if is_hover(method, &params) {
                 self.shared.note_hover();
@@ -837,12 +685,6 @@ impl Client {
     }
 
     /// Write one request and wait, bounded, for its answer.
-    ///
-    /// The transport only: ADMISSION IS THE CALLER'S BUSINESS. `dispatch`
-    /// checks it, and the close a shutdown sends deliberately does not, because
-    /// it is the one request that must still travel after admission shuts
-    /// (issue #462: the old order closed the transport first, so the client's
-    /// own guard refused its own `Browser.close`).
     fn send_and_wait(
         &self,
         method: &str,
@@ -896,11 +738,6 @@ impl Client {
     }
 
     /// Queue a request whose answer is not needed.
-    ///
-    /// Pointer MOVES are the hot path: waiting for a reply would block the GPUI
-    /// thread on every hover, and a move has no value to return. The socket
-    /// thread still writes jobs in queue order, so a move that precedes a press
-    /// cannot overtake it, and a closed engine is reported as a named error.
     pub(crate) fn notify(&self, method: &str, params: Value) -> Result<(), EngineError> {
         if let Some(refusal) = self.admission.refusal() {
             return Err(refusal);
@@ -912,9 +749,6 @@ impl Client {
                     .unwrap_or_else(|| String::from("the engine's socket stopped")),
             ));
         }
-        // A fire-and-forget event is input exactly like a call: a keystroke, a
-        // wheel or a press repaints, so the pump wakes for it without this path
-        // paying for a reply. Hover motion is coalesced.
         if is_hover(method, &params) {
             self.shared.note_hover();
         } else {
@@ -937,12 +771,6 @@ impl Client {
     }
 
     /// Resize the page viewport, which is also the capture size.
-    ///
-    /// `scale` is the WINDOW's device scale factor, and the capture must match
-    /// it: a 1x capture drawn into a 2x display's pixels is upsampled and the
-    /// page reads blurry (MEASURED: dsf 1 captures 800x600 for a 800x600 point
-    /// viewport, which the GPU stretches over 1600x1200 device pixels; dsf 2
-    /// captures 1600x1200 and draws one texture pixel per screen pixel).
     pub(crate) fn resize(&self, viewport: (u32, u32), scale: f32) -> Result<(), EngineError> {
         let (width, height) = (viewport.0.clamp(320, 4096), viewport.1.clamp(240, 4096));
         let scale = if (0.5..=4.0).contains(&scale) {
@@ -993,36 +821,19 @@ impl Client {
     }
 
     /// Close the browser, then stop everything.
-    ///
-    /// The order is the fix (issue #462): admission shuts FIRST, so no caller's
-    /// request can enter once closing begins, and the close then travels while
-    /// the transport can still write it. The old order lowered the transport
-    /// latch and only then called `Browser.close`, whose own guard refused it,
-    /// so the graceful close never reached the browser and every shutdown fell
-    /// through to a signal.
     pub(crate) fn shutdown(&mut self) {
         if self.admission.begin_close() && self.alive.load(Ordering::SeqCst) {
-            // Ask the BROWSER to close (issue #327), not merely the current
-            // target: Browser.close shuts down every renderer/GPU/utility
-            // process gracefully. Bounded: a wedged browser is the tree
-            // termination's problem below, never a pane that cannot drop.
             let _ = self.send_and_wait("Browser.close", json!({}), None, CLOSE_TIMEOUT);
         }
         self.alive.store(false, Ordering::SeqCst);
         if let Some(thread) = self.thread.lock().ok().and_then(|mut slot| slot.take()) {
             let _ = thread.join();
         }
-        // Give the graceful close a bounded grace, then terminate the whole
-        // owned tree and reap the root. A hung Chromium cannot make this
-        // unbounded.
         let mut root_reaped = false;
         if let Some(mut child) = self.child.lock().ok().and_then(|mut slot| slot.take()) {
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
                 match child.try_wait() {
-                    // The ROOT exiting is not the TREE exiting: this is only
-                    // the root's own reaping, and it decides nothing about
-                    // Chromium's helpers (issue #462).
                     Ok(Some(_)) => {
                         root_reaped = true;
                         break;
@@ -1037,19 +848,10 @@ impl Client {
                 }
             }
             if let Some(owner) = &self.tree_owner {
-                // The group is the first boundary to clear. Its report is the
-                // GROUP's: a crashpad handler that detached into a group of its
-                // own lives outside it, which is why this is never combined
-                // with the profile's verdict below.
                 let _ = owner.kill(Duration::from_millis(300));
             }
             root_reaped = kill_and_wait(&mut child) || root_reaped;
         }
-        // A root-only kill misses the group Chromium's crashpad handler
-        // detaches into, so the shutdown sweeps by PROFILE: every process
-        // naming this launch's private directory is this launch's engine, and
-        // each is signalled through its own group. This is the ONE boundary
-        // that covers the whole tree, so it is also what confirms it is gone.
         let leftovers = reap::kill_profile_holders(
             &self.storage_dir,
             &reap::SystemProcesses,
@@ -1063,15 +865,9 @@ impl Client {
                 leftovers.left
             );
         }
-        // The watcher goes last: closing its pipe makes it run the same sweep
-        // once more by itself, which is the only cover a shutdown that could
-        // not confirm the tree leaves behind.
         if let Some(mut watcher) = self.guardian.take() {
             watcher.stop();
         }
-        // Crash-recovery metadata is removed only once the whole tree is
-        // confirmed gone (issues #327, #462): both records are what a later
-        // pass finds a survivor by, so an uncertain outcome keeps BOTH.
         drop_records(
             tree_confirmed,
             &self.ready_file,
@@ -1217,10 +1013,6 @@ fn handle_event(
         }
         "Page.loadEventFired" => {
             shared.loads.fetch_add(1, Ordering::Relaxed);
-            // The load event is network activity too: stamping it means the
-            // idle window can never elapse BEFORE the load it follows, so a
-            // quiet window that started with the document's own fetch cannot
-            // race past a subresource whose stamp lands just after load.
             shared.touch();
         }
         "Fetch.requestPaused" => {
@@ -1231,10 +1023,6 @@ fn handle_event(
             };
             shared.continued.fetch_add(1, Ordering::Relaxed);
             shared.settled();
-            // Observation, NOT a gate: the browser is direct, so every paused
-            // request is continued. The seam is kept because its pause is the
-            // navigation idle clock (`shared.touch`), which is what makes
-            // `wait_network_idle` real.
             let mut text = json!({
                 "id": 0,
                 "method": "Fetch.continueRequest",
@@ -1276,8 +1064,6 @@ fn discover_target(port: u16) -> Result<String, EngineError> {
 }
 
 /// One tiny HTTP GET, for the two discovery endpoints.
-///
-/// Include the port in Host for compatibility with Chromium's DevTools server.
 fn http_get(port: u16, path: &str) -> Result<Value, String> {
     let addr: SocketAddr = format!("127.0.0.1:{port}")
         .to_socket_addrs()
@@ -1400,10 +1186,6 @@ pub(crate) fn discover_binary() -> Result<PathBuf, EngineError> {
 }
 
 /// Windows Chrome/Chromium install locations (issue #326).
-///
-/// Per-machine and per-user roots from the native environment, with the .exe
-/// names a Windows install actually uses; PATH is searched for the same .exe
-/// names. No lossy conversion: the candidates are native PathBufs.
 #[cfg(target_os = "windows")]
 fn windows_browser_candidates(searched: &mut Vec<String>) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
@@ -1437,15 +1219,6 @@ fn windows_browser_candidates(searched: &mut Vec<String>) -> Vec<PathBuf> {
 
 /// Start the process with the measured argument set.
 /// The engine never runs under the turn's heel sandbox.
-///
-/// It is a DIRECT child of bsh, not a consumer of a
-/// [`agent::sandbox::SandboxSpec`], and its tool results say
-/// `sandbox: "none"`. What this scrub closes is the one way heel could still
-/// reach it: a bsh started from a sandboxed shell inherits heel's environment,
-/// and the proxy variables heel sets would route the engine's traffic through
-/// it, while its private TMPDIR points at a scratch the engine was never
-/// granted. Removing the SAME reserved list the sandbox sets - one list, two
-/// readers - is what makes "no heel for the browser" true there too.
 fn scrub_sandbox_env(command: &mut Command) {
     for key in agent::sandbox::RESERVED_ENV {
         command.env_remove(key);
@@ -1453,10 +1226,6 @@ fn scrub_sandbox_env(command: &mut Command) {
 }
 
 /// Whether a launch failure is Chromium's OWN sandbox refusing to initialize.
-///
-/// Only these signatures may even consider a downgrade (issue #325). A missing
-/// binary, a profile/permission error, an incompatible flag or a handshake
-/// failure is NOT a sandbox failure and never relaxes the launch.
 fn is_sandbox_failure(error: &EngineError) -> bool {
     let text = match error {
         EngineError::Startup { log, status } => format!("{status} {log}"),
@@ -1478,10 +1247,6 @@ fn is_sandbox_failure(error: &EngineError) -> bool {
 }
 
 /// The reader's explicit, recorded opt-in to an unsandboxed browser.
-///
-/// There is no verified outer isolation boundary around the engine (it is a
-/// direct child of bsh), so a relaxed launch is only ever this deliberate
-/// choice, never an inference from a failure (issue #325).
 fn no_sandbox_opt_in() -> bool {
     std::env::var_os("BSH_BROWSER_NO_SANDBOX")
         .map(|value| value == "1")
@@ -1489,13 +1254,6 @@ fn no_sandbox_opt_in() -> bool {
 }
 
 /// How much of Chromium's own process sandbox to keep.
-///
-/// [`SandboxMode::Default`] is the normal launch and the one that should
-/// guard a process rendering untrusted web content. [`SandboxMode::Relaxed`]
-/// exists for the environments that cannot give Chromium what its sandbox
-/// needs - a container, a CI runner, a sandboxed harness - where the
-/// alternative is a pane that cannot start at all. It is only ever a RETRY,
-/// never the first attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SandboxMode {
     /// Chromium keeps its own sandbox.
@@ -1509,9 +1267,6 @@ impl SandboxMode {
     fn args(self) -> &'static [&'static str] {
         match self {
             SandboxMode::Default => &[],
-            // `--disable-dev-shm-usage` rides along because the container case
-            // that breaks the sandbox usually has a tiny `/dev/shm` too, and
-            // Chromium crashes on a full one.
             SandboxMode::Relaxed => &[
                 "--no-sandbox",
                 "--disable-gpu-sandbox",
@@ -1555,9 +1310,6 @@ fn spawn_engine(
         .stderr(Stdio::piped());
     // No heel: not wrapped, and none of its environment either.
     scrub_sandbox_env(&mut command);
-    // Own the whole Chromium tree from launch (issue #327): a fresh process
-    // group on Unix, a suspended-create/assign/resume Job Object on Windows,
-    // established before the browser can spawn a renderer.
     let owned = hostkit::proc::OwnedChild::spawn(&mut command).map_err(|error| {
         let _ = std::fs::remove_dir_all(storage_dir);
         EngineError::Spawn(format!(
@@ -1629,16 +1381,6 @@ fn drain(mut stream: impl Read + Send + 'static, log: Arc<Mutex<String>>) -> Joi
 }
 
 /// Kill and reap, so neither an orphan nor a zombie is left.
-///
-/// `Child::kill` signals ONE pid. The engine is spawned leading its own
-/// process group, and Chromium's helpers are not guaranteed to follow a root
-/// SIGKILL, so the last thing the pane does is `killpg` the group - while the
-/// root is still unreaped, which is what keeps its pid from naming anyone
-/// else's group by the time the signal is sent.
-///
-/// Returns whether the root was really reaped. That is the ROOT's state only:
-/// it says nothing about descendants (issue #462), so a caller that needs the
-/// whole tree confirmed must ask the profile, not this flag.
 fn kill_and_wait(child: &mut Child) -> bool {
     #[cfg(unix)]
     {
@@ -1658,15 +1400,6 @@ fn kill_and_wait(child: &mut Child) -> bool {
 
 /// Remove a launch's recovery records, but only once its whole tree is
 /// confirmed gone (issue #462).
-///
-/// The profile directory and the pidfile are the ONLY evidence a later pass
-/// finds a leftover engine by: the profile's name travels in every one of the
-/// launch's command lines, and the pidfile is what the crash reaper adopts a
-/// survivor from. Removing either while a descendant still names the profile
-/// destroys that evidence and makes the survivor permanent residue, so an
-/// uncertain cleanup keeps BOTH and lets the next pass sweep them.
-///
-/// Returns whether the records were removed.
 fn drop_records(
     tree_confirmed: bool,
     ready_file: &Path,
@@ -1685,10 +1418,6 @@ fn drop_records(
 }
 
 /// Remove all per-launch state after startup failed before Client owned it.
-///
-/// Same rule as [`Client::shutdown`]: the records go only once the whole tree
-/// is confirmed gone (issue #462), so a descendant that outlived the failed
-/// launch is still findable by the profile it names.
 fn cleanup_failed_launch(
     child: &mut Child,
     tree_owner: Option<&hostkit::proc::TreeOwner>,
@@ -1701,9 +1430,6 @@ fn cleanup_failed_launch(
         let _ = owner.kill(Duration::from_millis(300));
     }
     let root_reaped = kill_and_wait(child);
-    // The profile names every process of this launch, including the group the
-    // crashpad handler detached into - the same boundary `shutdown` uses, and
-    // the same boundary that confirms the tree.
     let leftovers = reap::kill_profile_holders(storage_dir, table, Duration::from_millis(200));
     let tree_confirmed = root_reaped && leftovers.clean;
     if !drop_records(tree_confirmed, ready_file, storage_dir, pidfile) {
@@ -1721,10 +1447,6 @@ fn remove_file(path: &Path) {
 }
 
 /// Where this build keeps its engine pidfiles.
-///
-/// The harness data directory, not a temp directory: a pidfile is crash
-/// bookkeeping that has to survive a reboot's /tmp cleanup as long as the bsh
-/// installation does.
 pub(crate) fn default_state_dir() -> PathBuf {
     crate::settings::dir().join("browser")
 }
@@ -1791,13 +1513,7 @@ mod tests {
 
     #[test]
     fn the_default_launch_is_sandboxed_and_only_the_retry_relaxes() {
-        // The first attempt must keep Chromium's own sandbox: it renders
-        // untrusted web content. A regression that relaxes the DEFAULT would
-        // silently drop that guard on every desktop.
         assert!(SandboxMode::Default.args().is_empty());
-        // The retry relaxes precisely what a constrained host needs, and
-        // includes the /dev/shm flag because the environments that break the
-        // sandbox usually have a tiny one.
         let relaxed = SandboxMode::Relaxed.args();
         assert!(relaxed.contains(&"--no-sandbox"));
         assert!(relaxed.contains(&"--disable-gpu-sandbox"));
@@ -1865,11 +1581,6 @@ mod tests {
 
     /// The close must not be refused by the rule the close itself sets
     /// (issue #462).
-    ///
-    /// Admission shuts atomically BEFORE the close is sent, so no caller's
-    /// request can enter once closing begins - and the transition that made
-    /// that shutdown owns the one close, which travels through a path that
-    /// never asks [`Admission::refusal`].
     #[test]
     fn closing_refuses_a_callers_request_and_owns_the_close() {
         let admission = Admission::default();

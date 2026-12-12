@@ -1,15 +1,4 @@
 //! Unified Document / Chunk / Symbol / Memory data model.
-//!
-//! Retrieval in this crate addresses four unit kinds through one identity
-//! scheme. Source-derived units (document, chunk, symbol) are keyed by
-//! workspace-relative path plus a monotonic per-document revision and the
-//! fingerprint of the exact source bytes they were derived from. Memory units
-//! are keyed by an opaque UUID and carry their own provenance edge back to a
-//! source range when they were written from code.
-//!
-//! Nothing here stores source text. Chunks and symbols retain byte ranges
-//! against the fingerprinted snapshot, so a consumer resolves text through the
-//! workspace capability and can verify it against the fingerprint.
 
 use crate::analysis::{StandardTokenizer, Tokenizer, word_delimiter_subwords};
 use std::{
@@ -57,10 +46,6 @@ impl fmt::Display for DocumentId {
 }
 
 /// Monotonic per-document content revision.
-///
-/// A new revision is assigned every time the document's bytes change, so
-/// evidence produced under an older revision can be told apart from current
-/// evidence without re-reading the source.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Revision(pub u64);
 
@@ -73,9 +58,6 @@ impl Revision {
 }
 
 /// Source-backed location of a unit.
-///
-/// This is the provenance edge every retrieved result carries: which document,
-/// which exact byte snapshot, and where inside it.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Provenance {
     /// Document the unit was derived from.
@@ -296,10 +278,6 @@ impl fmt::Display for MemoryId {
 }
 
 /// One retrievable memory unit.
-///
-/// The body is the only place in this model that holds user-written text: it
-/// is not derived from a workspace file, so there is no snapshot to fetch it
-/// from. Source-derived memories still carry [`MemoryRecord::provenance`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemoryRecord {
     /// Memory identity.
@@ -357,9 +335,6 @@ impl MemoryRecord {
 }
 
 /// Kind discriminator for a retrievable unit.
-///
-/// The kind is derived from [`UnitRef`] and is the value used in filters, the
-/// Elasticsearch surface, and context segment roles.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum UnitKind {
     /// Whole source document.
@@ -457,46 +432,18 @@ impl UnitRef {
 }
 
 /// Lowercase word tokens used by the lexical index.
-///
-/// The analysis is xerj's `code` analyzer — [`StandardTokenizer`], then
-/// `WordDelimiterFilter`, then `LowercaseFilter` — run through the same cloned
-/// code the registry's `code` pipeline is built from. Each word is split into
-/// sub-words by
-/// [`word_delimiter_subwords`], the
-/// splitter behind that filter:
-///
-/// - lower-to-upper: `hybridRetriever` → `hybrid`, `retriever`
-/// - upper-run acronym: `HTTPResponse` → `http`, `response`
-/// - letter-to-digit and digit-to-letter: `utf8` → `utf`, `8`
-///
-/// The split runs on both sides of a query, so `http_response`,
-/// `HTTPResponse` and `httpResponse` reach the same terms.
-///
-/// Two choices are codel's own index policy, not the upstream analyser: the
-/// whole word xerj also emits last (`build_index` itself) is dropped once the
-/// word has sub-words, because every spelling reaches those sub-words anyway —
-/// the runs it is made of (`build`, `index`) stay; and tokens shorter than two
-/// bytes are dropped, except a lone digit, which is meaningful inside
-/// identifiers (`chunk_id_2`).
 #[must_use]
 pub fn tokenize(text: &str) -> Vec<String> {
     tokenize_runs(text).into_iter().flatten().collect()
 }
 
 /// [`tokenize`] with the sub-words of one source word kept together.
-///
-/// A caller that ranks text needs this grouping: the sub-words of a single
-/// identifier are alternatives for one query word, not independent query words
-/// — `bm25` is `bm` *and* `25`, while `bm25 index` is two words.
 #[must_use]
 pub fn tokenize_runs(text: &str) -> Vec<Vec<String>> {
     StandardTokenizer
         .tokenize(text)
         .into_iter()
         .filter_map(|token| {
-            // `WordDelimiterFilter` emits the sub-words and then the whole
-            // token at the same position, so "has sub-words" is what decides
-            // between them; a word that splits no further keeps itself.
             let mut words = word_delimiter_subwords(&token.text);
             if words.is_empty() {
                 words.push(token.text);
@@ -580,10 +527,6 @@ mod tests {
 
     #[test]
     fn tokenizer_is_the_cloned_xerj_code_analyzer_minus_the_whole_word() {
-        // xerj's `code` analyzer is `StandardTokenizer` + `WordDelimiterFilter`
-        // + `LowercaseFilter`, and the filter emits the sub-words of one word
-        // and then the whole word at the same position. codel's policy is that
-        // last token dropped, so this pins the two to the same split.
         let analyzer = crate::analysis::AnalyzerRegistry::with_defaults()
             .get_analyzer("code")
             .expect("the clone registers `code`");

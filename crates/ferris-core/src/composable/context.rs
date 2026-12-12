@@ -1,12 +1,4 @@
 //! The composition context.
-//!
-//! A context is the only surface a component uses. It carries the scope path,
-//! the service registry it resolves against, and the effect scope that owns
-//! everything the component registers.
-//!
-//! This is the Phase A primitive: it does not yet enforce manifest declarations
-//! or capability policy at acquisition. Those checks stay at the host boundary
-//! and will be added when the composition plan is wired to the agent build.
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -38,10 +30,6 @@ pub enum ContextKind {
 }
 
 /// The cleanup an effect body returns.
-///
-/// The body runs immediately when the effect is registered. Returning
-/// EffectCleanup::None means the body registered its own effects through the
-/// context; returning Sync or Async hands the runtime one explicit inverse.
 pub enum EffectCleanup {
     /// Nothing to undo.
     None,
@@ -82,14 +70,6 @@ impl std::error::Error for EffectError {}
 
 /// Checks whether a consumer may acquire a service. The host supplies this so
 /// service discovery never becomes authorization.
-///
-/// The authorization decision is made on `(consumer, scope, name)` alone.
-/// The isolation realm, the manifest contract id and the version requirement
-/// are NOT part of it: they are selection constraints enforced by the registry
-/// lookup itself. A realm-isolated context resolves only its own realm, and a
-/// mismatched contract or incompatible version is refused even when the
-/// authorizer allows the name. A denial is treated as absence, so the caller
-/// may still try the next scope on its path.
 pub trait ServiceAuthorizer: Send + Sync {
     /// Allow or deny one acquisition. The error is a human-readable reason.
     fn authorize(&self, consumer: &str, scope: &Scope, name: &str) -> Result<(), String>;
@@ -243,9 +223,6 @@ impl Context {
 
     /// Resolve a typed service along this context's scope path, most specific
     /// first. Extension scope is never inherited by another context.
-    ///
-    /// An authorizer, when installed, is consulted before each lookup; a denial
-    /// is treated as absence, so the parent scope is still tried.
     pub fn acquire<T>(&self, name: &str) -> Option<ServiceLease<T>>
     where
         T: Any + Send + Sync,
@@ -294,10 +271,6 @@ impl Context {
     }
 
     /// Resolve one exact contract at one exact scope, passing the authorizer.
-    ///
-    /// The context's isolation realm for `name` is part of the lookup
-    /// (issue #301): a realm-isolated context resolves only the provider
-    /// published in its realm and never falls back to the default realm.
     pub fn acquire_contract_at<T>(
         &self,
         scope: &Scope,
@@ -631,9 +604,6 @@ mod tests {
         );
     }
 
-    // A Tokio test, not a plain one: dropping the Context runs async cleanup
-    // through tokio::time::timeout, which panics with "there is no reactor
-    // running" when the benchmark is run outside a runtime.
     #[tokio::test]
     #[ignore = "release benchmark; run with --release --ignored"]
     async fn gold_standard_release_inherited_lookup_budget() {

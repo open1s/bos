@@ -1,11 +1,4 @@
 //! Offline Skill-activation benchmark.
-//!
-//! The harness answers the effectiveness question without a model or network:
-//! each case says which Skill should be selected and which directive terms a
-//! correct answer needs. A deterministic baseline answers with no Skill
-//! instructions; the activated path runs the real plan/activate/compose
-//! contract. The difference is the measured value of activation, and the byte
-//! count is its context cost.
 
 use super::index::SkillIndex;
 use super::runtime::{RetrievalMetrics, SkillLimits, SkillRuntime, retrieval_metrics};

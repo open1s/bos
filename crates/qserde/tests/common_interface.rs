@@ -1,12 +1,8 @@
 //! Test common serialization interface that works with any Rust type
-//!
-//! RED PHASE: These tests define the desired interface and MUST FAIL initially
 
 use qserde::{Deserialize, Serialize};
 
-// ============================================================================
 // Test 1: Primitive types should be serializable
-// ============================================================================
 
 #[test]
 fn test_serialize_primitives() {
@@ -29,9 +25,7 @@ fn test_serialize_primitives() {
     assert_eq!(restored, value);
 }
 
-// ============================================================================
 // Test 2: Custom structs with derive should work
-// ============================================================================
 
 #[qserde::Archive]
 #[derive(Debug, PartialEq)]
@@ -55,9 +49,7 @@ fn test_serialize_custom_struct() {
     assert_eq!(restored, user);
 }
 
-// ============================================================================
 // Test 3: Collections should be serializable
-// ============================================================================
 
 #[test]
 fn test_serialize_vec() {
@@ -83,9 +75,7 @@ fn test_serialize_hashmap() {
     assert_eq!(restored.get("key2"), Some(&200));
 }
 
-// ============================================================================
 // Test 4: Nested types should work
-// ============================================================================
 
 #[qserde::Archive]
 #[derive(Debug, PartialEq)]
@@ -119,9 +109,7 @@ fn test_serialize_nested_types() {
     assert_eq!(restored, config);
 }
 
-// ============================================================================
 // Test 5: Enums should be serializable
-// ============================================================================
 
 #[qserde::Archive]
 #[derive(Debug, PartialEq)]
@@ -141,9 +129,7 @@ fn test_serialize_enum() {
     assert_eq!(restored, status);
 }
 
-// ============================================================================
 // Test 6: Option and Result types
-// ============================================================================
 
 #[test]
 fn test_serialize_option() {
@@ -165,9 +151,7 @@ fn test_serialize_option() {
     assert_eq!(restored_none, none_value);
 }
 
-// ============================================================================
 // Test 7: Generic container - Archived<T> should work for any type
-// ============================================================================
 
 #[test]
 fn test_archived_generic() {
@@ -185,9 +169,7 @@ fn test_archived_generic() {
     assert_eq!(restored, user);
 }
 
-// ============================================================================
 // Test 8: Error handling for invalid data
-// ============================================================================
 
 #[test]
 fn test_deserialize_invalid_data() {
@@ -204,9 +186,7 @@ fn test_deserialize_empty_bytes() {
     assert!(User::deserialize(&empty_bytes).is_err());
 }
 
-// ============================================================================
 // Test 9: Large data structures
-// ============================================================================
 
 #[test]
 fn test_large_vec() {
@@ -219,9 +199,7 @@ fn test_large_vec() {
     assert_eq!(restored, large_vec);
 }
 
-// ============================================================================
 // Test 10: Zero-sized types
-// ============================================================================
 
 #[qserde::Archive]
 #[derive(Debug, PartialEq)]
@@ -237,9 +215,7 @@ fn test_zero_sized_type() {
     assert_eq!(restored, value);
 }
 
-// ============================================================================
 // Test 11: Bytes extension trait for ergonomic API
-// ============================================================================
 
 #[test]
 fn test_bytes_ext_trait() {

@@ -17,14 +17,6 @@ pub enum ParsedDocumentStatus {
 }
 
 /// An owned source snapshot and its native Tree-sitter tree.
-///
-/// This is intentionally not a codel AST. The tree is the upstream
-/// Tree-sitter representation and is exposed directly through the tree and
-/// root_node accessors. Nodes are borrowed from the owned tree and must not
-/// outlive this document.
-///
-/// The source bytes are retained alongside the tree so node byte ranges can
-/// always be interpreted against the exact snapshot that was parsed.
 pub struct ParsedDocument {
     workspace_id: WorkspaceId,
     relative_path: PathBuf,
@@ -125,10 +117,6 @@ impl ParsedDocument {
     }
 
     /// Resolve a node's byte range against this document's source snapshot.
-    ///
-    /// Returns None when the range is invalid or the selected bytes are not
-    /// valid UTF-8 boundaries. Callers should pass nodes borrowed from this
-    /// document's tree.
     #[must_use]
     pub fn text_for_node<'a>(&'a self, node: &tree_sitter::Node<'_>) -> Option<&'a str> {
         self.source

@@ -49,9 +49,6 @@ pub enum TelemetryEvent {
         answer: String,
     },
     /// One on-demand discovery changed the live tool array.
-    ///
-    /// Counts only: the query text, tool arguments and results are not
-    /// recorded here, which is the privacy default for this evaluation loop.
     ToolDiscovery {
         /// The turn this discovery belongs to.
         turn: u64,
@@ -65,11 +62,6 @@ pub enum TelemetryEvent {
         spent_bytes: usize,
     },
     /// One request priced before it is sent.
-    ///
-    /// The parts are the ones a provider caches and bills: system prompt, tool
-    /// definitions, skill catalogue, history and input. Only counts are
-    /// recorded - no message text, tool argument or credential - so the event
-    /// can be logged as it stands.
     RequestComposition {
         /// The turn this request belongs to.
         turn: u64,
@@ -81,10 +73,6 @@ pub enum TelemetryEvent {
         schema_limit_bytes: usize,
     },
     /// One turn closed, with the action-versus-talk facts.
-    ///
-    /// The counts answer the question a prompt review cannot: did an ACTION
-    /// turn act before it talked, and did an EXPLANATION turn pay for tools it
-    /// did not need? No text, arguments or prompts are recorded.
     TurnOutcome {
         /// The turn that closed.
         turn: u64,
@@ -110,10 +98,6 @@ pub enum TelemetryEvent {
         answer_bytes: usize,
     },
     /// One tool call selected from the model's live array.
-    ///
-    /// `discovered` distinguishes a tool that entered through find_tool from
-    /// one that was advertised from the start, which is the selection signal
-    /// the effectiveness loop correlates with the turn's discovery events.
     ToolSelection {
         /// The turn this selection belongs to.
         turn: u64,
@@ -310,9 +294,6 @@ impl ToolEffectivenessReport {
 }
 
 /// Accumulates correlated tool events for one host.
-///
-/// The accumulator is fed the same `TelemetryEvent` stream the engine emits, so
-/// a host can build an offline report without parsing logs.
 #[derive(Debug, Clone, Default)]
 pub struct ToolEffectiveness {
     turns: std::collections::BTreeSet<u64>,
@@ -470,9 +451,6 @@ pub struct TokenUsage {
 
 impl TokenUsage {
     /// State how many prompt tokens came from the provider's cache.
-    ///
-    /// Kept off TokenUsage::new so every existing caller keeps building the
-    /// value it built before a cache was ever reported.
     pub fn with_cached(mut self, cached: u32) -> Self {
         self.cached_tokens = cached;
         self
@@ -645,17 +623,11 @@ impl TokenCounter {
     }
 
     /// Lifetime count of prompt tokens the provider served from its cache.
-    ///
-    /// Zero for a provider that never reports the breakdown, which is why the
-    /// caller states a cache hit as a dash rather than as 0%.
     pub fn lifetime_cached_tokens(&self) -> u64 {
         self.total_cached_tokens.load(Ordering::Relaxed)
     }
 
     /// Lifetime prompt and completion totals across every recorded request.
-    ///
-    /// Unlike [TokenCounter::usage], which reports only the current request,
-    /// these sums accumulate for as long as the counter exists.
     pub fn lifetime_totals(&self) -> (u64, u64) {
         (
             self.total_prompt_tokens.load(Ordering::Relaxed),
@@ -725,9 +697,6 @@ mod cache_tests {
         assert_eq!(counter.lifetime_cached_tokens(), 0, "nothing reported yet");
         counter.update_from_response(TokenUsage::new(120, 45).with_cached(96));
         assert_eq!(counter.lifetime_cached_tokens(), 96);
-        // A provider that reports no breakdown leaves the count where it was: the
-        // caller has to be able to tell "nothing was cached" from "not reported",
-        // and the foot states the second as a dash rather than as 0%.
         counter.update_from_response(TokenUsage::new(10, 2));
         assert_eq!(counter.lifetime_cached_tokens(), 96);
         assert_eq!(counter.lifetime_totals(), (130, 47));

@@ -1,6 +1,4 @@
 //! Skills module - simplified skill loading and injection
-//!
-//! Provides basic skill loading from filesystem with minimal features.
 
 /// Metadata-only Skill catalogue: retrieval and dependency resolution.
 pub mod index;
@@ -109,10 +107,6 @@ impl SkillVersion {
     }
 
     /// Parse exactly `major.minor.patch`.
-    ///
-    /// A malformed declaration is an error, never a silently substituted
-    /// version: a consumer that checks compatibility must see the author's
-    /// value or a refusal.
     pub fn parse(text: &str) -> Result<Self, SkillMetadataError> {
         let parts: Vec<&str> = text.trim().split('.').collect();
         if parts.len() != 3 {
@@ -231,6 +225,9 @@ pub enum SkillMetadataError {
     /// Conflicts were not a string list.
     #[error("invalid skill conflicts: {0}")]
     BadConflicts(String),
+    /// The `model:` block was malformed, or named a value no request may carry.
+    #[error("invalid skill model tune: {0}")]
+    BadModel(String),
 }
 
 /// The largest manifest a loader will read.
@@ -254,12 +251,6 @@ pub struct SkillMetadata {
     /// Free-form tags.
     pub tags: Vec<String>,
     /// Whether the manifest restricts this skill to user invocation.
-    ///
-    /// The key is `disable-model-invocation: true` in the `SKILL.md`
-    /// frontmatter - the same field Claude Code and Codex skills use to keep a
-    /// skill out of model-driven selection. A host that offers a skill list
-    /// reads this flag to label the entry; the reader is the only one who may
-    /// choose it.
     #[serde(default)]
     pub user_only: bool,
     /// Skills this one requires (or may optionally use), with version
@@ -275,11 +266,11 @@ pub struct SkillMetadata {
     /// The publisher or owner identity, when one is declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publisher: Option<String>,
+    /// The `model:` block this manifest declares, when it declares one.
+    #[serde(default)]
+    #[rkyv(with = qserde::rkyv::with::Skip)]
+    pub model: crate::agent::tune::ModelTune,
     /// SHA-256 of the manifest bytes this metadata was parsed from.
-    ///
-    /// Lazy loading re-computes it, so a file changed between discovery and
-    /// activation is refused rather than serving a definition that no longer
-    /// matches its index entry.
     #[serde(default)]
     pub digest: String,
 }
@@ -299,6 +290,7 @@ impl SkillMetadata {
             conflicts: Vec::new(),
             source: SkillSource::User,
             publisher: None,
+            model: crate::agent::tune::ModelTune::default(),
             digest: String::new(),
         }
     }
@@ -333,13 +325,6 @@ impl SkillLoader {
     }
 
     /// Discover skills in the skills directory.
-    ///
-    /// The catalogue is NAME-ORDERED, not hash-ordered. `discovered` is a map
-    /// keyed by skill name, so iterating it directly returns whatever order the
-    /// map's hash seed happens to produce - a different order for every loader,
-    /// and therefore for every call. A caller that draws these rows or registers
-    /// them per frame would reorder its list under the pointer on each redraw, so
-    /// the order is pinned here once rather than left to the map.
     pub fn discover(&mut self) -> std::io::Result<Vec<SkillMetadata>> {
         if !self.skills_dir.exists() {
             return Ok(Vec::new());
@@ -359,9 +344,6 @@ impl SkillLoader {
                         self.discovered.insert(meta.name.clone(), meta);
                     }
                     Err(error) => {
-                        // A malformed manifest is skipped as a catalogue
-                        // entry, but the reason is reported rather than
-                        // silently inventing metadata for it.
                         log::warn!("skipping skill {}: {error}", skill_file.display());
                     }
                 }
@@ -394,11 +376,6 @@ impl SkillLoader {
     }
 
     /// Parse and validate one manifest's metadata.
-    ///
-    /// Discovery uses this (not the infallible wrapper) so a malformed version,
-    /// tag list or dependency is reported. Optional fields keep their
-    /// documented defaults: version 1.0.0, no tags, no dependencies, no
-    /// conflicts, source user, and model-invocable.
     pub fn parse_metadata_checked(path: &Path) -> Result<SkillMetadata, SkillMetadataError> {
         let bytes = std::fs::read(path)?;
         if bytes.len() > MAX_SKILL_BYTES {
@@ -470,10 +447,6 @@ impl SkillLoader {
         let dependencies = parse_dependencies(frontmatter.get("dependencies"))?;
         let conflicts = parse_conflicts(frontmatter.get("conflicts"))?;
 
-        // `disable-model-invocation` is the frontmatter key the skill
-        // standards use to keep a skill out of model-driven selection. Only a
-        // literal true counts: a missing, false or unparsable value leaves the
-        // skill model-invocable, which is the convention's own default.
         let user_only = frontmatter
             .get("disable-model-invocation")
             .and_then(|v| v.as_bool())
@@ -490,6 +463,16 @@ impl SkillLoader {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
+        let model = match frontmatter.get("model") {
+            None | Some(serde_json::Value::Null) => crate::agent::tune::ModelTune::default(),
+            Some(value) if value.is_object() => crate::agent::tune::ModelTune::from_value(value)
+                .map_err(SkillMetadataError::BadModel)?,
+            Some(other) => {
+                return Err(SkillMetadataError::BadModel(format!(
+                    "model must be a mapping of tuning fields, found {other}"
+                )));
+            }
+        };
 
         Ok(SkillMetadata {
             name: name.to_string(),
@@ -503,6 +486,7 @@ impl SkillLoader {
             conflicts,
             source,
             publisher,
+            model,
             digest,
         })
     }
@@ -568,10 +552,6 @@ fn parse_tags(value: Option<&serde_json::Value>) -> Result<Vec<String>, SkillMet
 }
 
 /// Parse required/optional dependencies.
-///
-/// A bare string is a required dependency with no version constraint; an
-/// object may add `version` and `optional`. Entries are deduplicated by name
-/// and name-sorted so resolution is deterministic.
 fn parse_dependencies(
     value: Option<&serde_json::Value>,
 ) -> Result<Vec<SkillDependency>, SkillMetadataError> {
@@ -693,25 +673,12 @@ pub enum ModelSkillLookup<'a> {
 }
 
 /// Resolve one skill name the MODEL asked to load.
-///
-/// The policy is the manifest's own `disable-model-invocation` flag, read into
-/// [`SkillMetadata::user_only`] by the loader. A user-only skill stays
-/// registered - the reader's `/name` gesture loads it - but it must not be
-/// advertised to the model nor opened by its `load_skill` tool. Keeping the
-/// decision here means the catalogue and the tool answer from one rule.
 pub fn lookup_for_model<'a>(skills: &'a [SkillContent], name: &str) -> ModelSkillLookup<'a> {
     lookup_for_model_in(skills, &[], name)
 }
 
 /// Resolve one model-requested skill name across the build's own set and the
 /// live extension overlay.
-///
-/// The two sets are separate because they move at different times: a package
-/// can be activated or suspended while an agent is already running, and the
-/// loader must read the overlay as it is when the model asks, not as it was
-/// when the engine was built. The base entry wins a collision, which is the
-/// same precedence the catalogue uses. The policy is unchanged: a skill whose
-/// manifest reserves it for the reader is refused, never reported missing.
 pub fn lookup_for_model_in<'a>(
     base: &'a [SkillContent],
     live: &'a [SkillContent],

@@ -1,13 +1,4 @@
 //! The workspace-level composition log.
-//!
-//! Every build records what it composed: which capabilities, at which versions,
-//! from which provider, and whether a binding ran here or on a peer. The log is
-//! diagnostic, so a write failure is logged and never fails the turn.
-//!
-//! It is append-only with a size bound: once the file passes the cap it is
-//! rewritten with the newest records, so a long-lived workspace cannot grow it
-//! without limit. Records carry identifiers and versions only; a snapshot has
-//! no arguments, no results, and no secrets to leak.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -51,8 +42,6 @@ pub(crate) fn record_bounded(
 
 /// The newest records, up to `limit`. A malformed line is skipped rather than
 /// failing the read: a torn append must not hide the records around it.
-///
-/// The audit export is the reader this exists for.
 pub(crate) fn load(path: &Path, limit: usize) -> Vec<CompositionSnapshot> {
     let Ok(text) = fs::read_to_string(path) else {
         return Vec::new();

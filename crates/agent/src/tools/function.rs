@@ -11,8 +11,6 @@ type BoxedToolFuture<'a> =
     Pin<Box<dyn Future<Output = Result<serde_json::Value, ToolError>> + Send + 'a>>;
 
 /// A wrapper that converts a synchronous function into a [`Tool`].
-///
-/// The function must accept `&serde_json::Value` as input and return `Result<serde_json::Value, ToolError>`.
 #[allow(clippy::type_complexity)]
 pub struct FunctionTool {
     name: String,
@@ -27,10 +25,6 @@ pub struct FunctionTool {
 
 impl FunctionTool {
     /// Create a new `FunctionTool` from a synchronous function.
-    ///
-    /// The function receives arguments as JSON and must return a
-    /// JSON-serializable result without awaiting. Use
-    /// [`AsyncFunctionTool`] when the body needs to await I/O.
     pub fn new<F>(name: &str, description: &str, schema: serde_json::Value, func: F) -> Self
     where
         F: Fn(&serde_json::Value) -> Result<serde_json::Value, ToolError> + Send + Sync + 'static,
@@ -71,9 +65,6 @@ impl FunctionTool {
     }
 
     /// Keep this tool out of the advertised array.
-    ///
-    /// The tool stays callable; the model reaches it through `find_tool` and
-    /// the discovered definition. See [`Tool::deferred`].
     pub fn with_deferred(mut self, deferred: bool) -> Self {
         self.deferred = deferred;
         self
@@ -86,8 +77,6 @@ impl FunctionTool {
     }
 
     /// Create a FunctionTool with automatic schema generation for simple numeric functions.
-    ///
-    /// This helper creates a schema for functions expecting up to 5 numeric parameters (a, b, c, d, e).
     pub fn numeric<F>(name: &str, description: &str, num_params: usize, func: F) -> Self
     where
         F: Fn(&serde_json::Value) -> Result<serde_json::Value, ToolError> + Send + Sync + 'static,
@@ -268,9 +257,6 @@ impl AsyncFunctionTool {
     }
 
     /// Keep this tool out of the advertised array.
-    ///
-    /// The tool stays callable; the model reaches it through `find_tool` and
-    /// the discovered definition. See [`AsyncTool::deferred`].
     pub fn with_deferred(mut self, deferred: bool) -> Self {
         self.deferred = deferred;
         self

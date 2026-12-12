@@ -17,11 +17,6 @@ pub enum Action {
     /// Start a process.
     Spawn,
     /// Ask whether a tool may be offered at all.
-    ///
-    /// This is the registration-time question: the tool name is the subject and
-    /// the target is informational. A capability decision narrows what a turn is
-    /// built with; the actions above are the call-time questions a tool asks
-    /// before it touches anything.
     Capability,
 }
 
@@ -56,10 +51,6 @@ impl std::fmt::Display for Action {
 }
 
 /// The concrete thing an action touches.
-///
-/// A path is resolved and absolute by the time it reaches a policy. A host
-/// carries the resolved IP as the enforcing unit and the hostname only as a
-/// hint for a reader; that is what makes a DNS rebind visible to the policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     /// An absolute path.
@@ -77,29 +68,17 @@ pub enum Target {
         port: Option<u16>,
         /// The URL path, when the caller can see it (a plain-HTTP request
         /// through a proxy sees the absolute URI; a TLS tunnel does not).
-        ///
-        /// None is "the transport cannot see the path": a path rule then has no
-        /// subject and cannot match, which is what keeps an https tunnel from
-        /// riding a path rule it never satisfied. The path carries its query
-        /// string when the caller has one.
         path: Option<String>,
     },
 }
 
 impl Target {
     /// A path target, made absolute and lexically normalised.
-    ///
-    /// Lexical normalisation removes `.` and `..` so a policy that compares
-    /// prefixes cannot be walked around. Symbolic links are the enforcer's job:
-    /// a caller that touches the filesystem must pass its canonical path.
     pub fn path(path: impl Into<PathBuf>) -> Self {
         Target::Path(normalize_path(path.into()))
     }
 
     /// A host target. `ip` is the address the policy decides on.
-    ///
-    /// The port is left unknown, which a policy that names ports refuses. Use
-    /// [Target::host_on] whenever the port is known.
     pub fn host(host: impl Into<String>, ip: impl Into<String>) -> Self {
         Target::Host {
             host: normalize_host(&host.into()),
@@ -120,12 +99,6 @@ impl Target {
     }
 
     /// A host target for a request whose URL PATH is visible too.
-    ///
-    /// Only a transport that sees the request line can build this: a plain
-    /// HTTP forward-proxy request carries the absolute URI, while a CONNECT
-    /// tunnel carries a host and a port and nothing inside TLS. Passing a path
-    /// the transport did not actually see would let the policy believe it
-    /// enforced a rule it never read.
     pub fn host_path_on(
         host: impl Into<String>,
         ip: impl Into<String>,
@@ -251,11 +224,6 @@ impl Target {
 }
 
 /// One policy question: who is asking, what it wants, and against what.
-///
-/// The principal is the session id, the active agent preset id and the tool
-/// name. The target is the fourth identifying fact. All four travel to Rego as
-/// `input.session`, `input.preset`, `input.tool`, `input.action` and
-/// `input.target`.
 #[derive(Debug, Clone)]
 pub struct PolicyInput {
     /// The turn's session id. Empty when the caller has none.
@@ -348,10 +316,6 @@ impl Decision {
 
     /// The refusal text a tool returns: structured, names the rule, and gives
     /// no advice about how to get around it.
-    ///
-    /// English and Chinese are built in because tool errors are back-end text
-    /// that both locales must be able to read; `lang` follows the app's own
-    /// locale tag (`zh…` selects Chinese).
     pub fn refusal(&self, lang: &str) -> String {
         let zh = lang.to_ascii_lowercase().starts_with("zh");
         let rule = self.rule.as_deref();
@@ -375,9 +339,6 @@ impl Decision {
 }
 
 /// A translated reason for the rule ids this workspace ships.
-///
-/// A policy the user writes may use any id; an unknown id falls back to the
-/// reason the policy itself wrote, so a custom rule never loses its voice.
 fn reason_for(rule: &str, zh: bool) -> Option<String> {
     let (en, cn) = match rule {
         "read-inside-workspace" => ("the path is inside the workspace", "路径在工作区内"),
@@ -423,9 +384,6 @@ fn reason_for(rule: &str, zh: bool) -> Option<String> {
 }
 
 /// Lower-case a host and drop the root label's trailing dot.
-///
-/// DNS names are case-insensitive and `example.com.` is the same name, so a
-/// policy that matched the raw text would be trivially walked around.
 fn normalize_host(host: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }

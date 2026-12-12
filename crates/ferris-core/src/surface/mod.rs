@@ -1,25 +1,4 @@
 //! Dynamic UI surface contract.
-//!
-//! A surface is a renderable capability: a provider-qualified, versioned,
-//! generation-owned region with declared actions, slots and guarantees. This
-//! module is host neutral. It carries no GPUI, BSH or renderer type, so the
-//! same contract can be answered by a native panel, a declarative package
-//! view, a Cordis-compatible runtime, a process or WASM guest, a remote BOS
-//! node, or an agent turn.
-//!
-//! The layers are deliberately separate:
-//!
-//! - [node] is the renderable tree: the schema 1.1 node vocabulary, stable
-//!   node ids, and the slot node that composes another surface.
-//! - [document] is a validated tree plus its action binding table.
-//! - [contract] describes what a provider offers and promises.
-//! - [frame] carries a full document or a base-relative patch.
-//! - [compose] resolves slots against a catalogue of providers.
-//! - [engine] owns instance identity, generations, revisions, refusal rules
-//!   and disposal.
-//!
-//! Rendering, focus, layout and authorization stay with the host. Authoring
-//! is the provider's job. No document may grant a capability.
 
 use std::fmt;
 use std::str::FromStr;
@@ -194,10 +173,6 @@ impl<'de> Deserialize<'de> for InstanceId {
 }
 
 /// The provider generation of one instance.
-///
-/// A replacement increments it. Every frame, patch and action names the
-/// generation it was produced for, so a stale producer cannot write into the
-/// generation that replaced it.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
 )]

@@ -1,9 +1,5 @@
 #![warn(missing_docs)]
 //! Host-neutral core types for the BOS extension framework.
-//!
-//! This crate deliberately knows nothing about BSH, agents, GPUI or settings.
-//! A host registers its vocabulary and the manager drives the same lifecycle
-//! for every host.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -84,10 +80,6 @@ pub trait ContributionLease: Send + Sync {
 #[async_trait::async_trait]
 pub trait ContributionSink: Send + Sync {
     /// Apply the contributions a runtime started for one extension.
-    ///
-    /// The agent and registry are passed as type-erased host contexts so the
-    /// sink can install host-native contributions without core knowing the
-    /// host's types.
     async fn apply(
         &self,
         extension: &str,

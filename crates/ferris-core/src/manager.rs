@@ -1,7 +1,4 @@
 //! Host-neutral extension manager.
-//!
-//! Phase 3 starts with the canonical store boundary. Installation, plan/apply
-//! and reload are layered on top of this manager in later commits.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -56,9 +53,6 @@ pub struct ExtensionManager {
 }
 
 /// One package compiled into the host rather than installed on disk.
-///
-/// It carries its manifest and its runtime, so it plans and activates by id
-/// without a registry entry, an installed version or a store directory.
 #[derive(Clone)]
 struct LinkedPackage {
     /// The manifest the plan reads (identity, dependencies, services).
@@ -85,12 +79,6 @@ impl ExtensionManager {
     }
 
     /// Register a package linked into the host binary.
-    ///
-    /// A linked package is not read from the store: the manifest and runtime
-    /// are supplied here, so it plans and activates without an installed
-    /// version on disk. Registering the same id twice replaces the earlier
-    /// entry. The store's enabled flag still applies, so a reader can switch a
-    /// linked package off like any other.
     pub fn register_linked(&mut self, manifest: crate::manifest::Manifest, root: PathBuf) {
         self.linked.insert(
             manifest.id().as_str().to_string(),
@@ -383,9 +371,6 @@ impl ExtensionManager {
             message: "no runtime resolver is attached".to_string(),
             details: serde_json::Value::Null,
         })?;
-        // A linked package supplies its manifest and root; an installed one
-        // reads both back from the store. The runtime comes from the host's
-        // resolver either way, which is where a builtin's adapter is registered.
         let (version, root, manifest) = if let Some(linked) = self.linked.get(id) {
             (
                 linked.manifest.extension.version.to_string(),
@@ -409,9 +394,6 @@ impl ExtensionManager {
         {
             Ok(listed) => listed,
             Err(primary) => {
-                // start() may have created a child or background task before
-                // failing; the runtime is not yet owned by an Activation, so
-                // shut it down here and keep the original error primary.
                 let cleanup = runtime.shutdown().await.err();
                 return Err(match cleanup {
                     Some(error) => cleanup_error(primary, vec![(id.to_string(), error)]),
@@ -503,9 +485,6 @@ impl ExtensionManager {
             versions.insert(id.as_str().to_string(), parsed);
             manifests.push(manifest);
         }
-        // Linked packages have no registry entry and no version on disk, so
-        // they contribute both here. A package the reader disabled stays out
-        // of the plan like an installed one.
         for (id, linked) in &self.linked {
             let extension_id = ExtensionId::parse(id.clone()).map_err(|error| ExtError {
                 code: ErrorCode::Manifest,
@@ -612,8 +591,6 @@ async fn shutdown_all(activations: Vec<Activation>, host: &mut dyn LeaseHost) {
 impl Activation {
     /// Revoke this activation outside the owning set.
     /// Revoke this activation's leases without shutting down the runtime.
-    ///
-    /// Used when the host owns a shared runtime across several agent builds.
     pub async fn unload_leases(self, host: &mut dyn LeaseHost) -> Result<(), ExtError> {
         let mut first = None;
         for lease in self.leases.into_iter().rev() {

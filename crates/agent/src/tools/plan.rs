@@ -36,9 +36,6 @@ pub struct PlanItem {
 }
 
 /// Shared, cheaply cloneable store for the working plan.
-///
-/// The agent owns one instance, [`PlanTool`] and the host share clones of
-/// it, so a tool call is immediately visible through [`crate::Agent::plan_items`].
 #[derive(Debug, Clone, Default)]
 pub struct PlanStore {
     items: Arc<Mutex<Vec<PlanItem>>>,
@@ -59,11 +56,6 @@ impl PlanStore {
     }
 
     /// Replace the whole plan.
-    ///
-    /// Blank items are dropped, item text is trimmed and truncated, and the
-    /// list is capped at 100 entries. A lock that cannot be taken
-    /// (poisoned by a panicking writer) leaves the store untouched, so a
-    /// failed write never panics the caller.
     pub fn replace(&self, items: Vec<PlanItem>) {
         let cleaned: Vec<PlanItem> = items
             .into_iter()
@@ -174,9 +166,6 @@ impl Tool for PlanTool {
         let parsed: UpdatePlanInput = serde_json::from_value(input.clone())
             .map_err(|e| ToolError::Failed(format!("invalid update_plan input: {e}")))?;
 
-        // The cap applies to the steps that will be STORED: blank entries are
-        // dropped by PlanStore::replace, so counting them here refused a plan
-        // of 100 real steps plus one blank line.
         let stored = parsed
             .items
             .iter()
@@ -197,11 +186,6 @@ impl Tool for PlanTool {
                 )));
             }
         }
-        // At most one step is the one being worked on. Zero is valid: a plan
-        // recorded before the first step starts ("add one item per concrete
-        // step before you start") has nothing in progress yet, and refusing
-        // that call cost the model a round trip to learn a rule the schema
-        // could not state.
         let active = parsed
             .items
             .iter()
@@ -380,11 +364,6 @@ mod tests {
     /// Text is trimmed before it is stored, and the length bound is measured
     /// after trimming: surrounding whitespace neither survives nor counts
     /// against the 500-character budget.
-    ///
-    /// This test used to pin truncation of an oversized step. The tool now
-    /// refuses one instead (see `oversized_step_text_is_rejected_without_truncation`),
-    /// because silently shortening the model's own step text made the stored
-    /// plan disagree with what the model believed it had recorded.
     #[test]
     fn item_text_is_trimmed_before_it_is_stored() {
         let tool = tool();

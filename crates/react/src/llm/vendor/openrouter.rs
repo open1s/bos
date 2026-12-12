@@ -11,10 +11,6 @@ use super::OpenAiVendor;
 use super::openai::ReasoningReplay;
 
 /// OpenRouter vendor.
-///
-/// OpenRouter exposes an OpenAI-compatible Chat Completions endpoint, so the HTTP
-/// and streaming work is delegated to OpenAiVendor. This type only supplies
-/// OpenRouter's identity and default endpoint/model.
 pub struct OpenRouterVendor {
     inner: OpenAiVendor,
 }
@@ -39,9 +35,6 @@ impl OpenRouterVendor {
     }
 
     /// Replace the delegate's idle-socket guard with `timeout`.
-    ///
-    /// The wire wait and the engine's per-request ceiling are one number: see
-    /// [`OpenAiVendor::with_read_timeout`].
     #[must_use]
     pub fn with_read_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.inner = self.inner.with_read_timeout(timeout);

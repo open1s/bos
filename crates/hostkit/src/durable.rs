@@ -1,31 +1,4 @@
 //! The staged durable-commit kernel (issues #338, #339, #341, #342).
-//!
-//! One implementation of "write bytes so a crash or a failure cannot lie".
-//! Every durable state transition in the workspace - memory snapshots, peer
-//! rotations, knowledge publications - commits through [`commit`], which walks
-//! a fixed stage pipeline and reports a typed [`DurableError`] naming the exact
-//! stage that failed. A failure at any stage leaves the previous file intact.
-//!
-//! [`CommitGate`] is the interception seam: one hook per stage boundary.
-//! Production passes [`NoFaults`]; tests inject failures at temp creation,
-//! write, sync or replacement without changing the filesystem's own semantics.
-//!
-//! # Commit levels (issue #352)
-//!
-//! A caller states the durability it needs with [`CommitLevel`]. The stage
-//! pipeline is always the same seven boundaries - `CreateDir`, `CreateTemp`,
-//! `Write`, `Sync`, `Harden`, `Replace`, `SyncDir` - and the level decides
-//! how far it runs. [`commit`] keeps its signature and promises
-//! [`CommitLevel::Durable`], so every existing consumer (memory, rotation,
-//! knowledge, private files) gains the parent-directory sync for free.
-//!
-//! [`commit_stream`] takes the payload as a writer callback instead of a byte
-//! slice, so a Parquet writer can stream a large segment straight into the temp
-//! file the kernel created instead of buffering it in memory.
-//!
-//! [`load`] is the fail-closed read: a missing file is [`Loaded::Missing`],
-//! every other read failure is an error, never an empty fallback. Callers that
-//! need to distinguish "genuinely empty" from "unreadable" finally can.
 
 use std::fmt;
 use std::fs;
@@ -34,9 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The boundary a durable operation failed at.
-///
-/// The stage is part of the error, so a caller can tell a retryable storage
-/// failure from a permanent one and diagnostics can name the exact boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IoStage {
     /// Reading the existing state.
@@ -77,9 +47,6 @@ impl fmt::Display for IoStage {
 }
 
 /// A typed durable-storage failure.
-///
-/// Every variant is actionable: the I/O variants name the stage and path, the
-/// semantic variants say what the caller must do (repair, retry, back off).
 #[derive(Debug, thiserror::Error)]
 pub enum DurableError {
     /// An OS operation failed at a named stage.
@@ -132,9 +99,6 @@ pub enum DurableError {
 
 impl DurableError {
     /// Whether retrying the same operation later can succeed.
-    ///
-    /// I/O, lock and unavailable failures are transient; corruption,
-    /// serialization and conflict failures need caller action first.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         matches!(
@@ -156,47 +120,17 @@ pub enum Privacy {
 }
 
 /// The durability a commit promises when it returns successfully.
-///
-/// The levels are ordered: [`CommitLevel::Durable`] implies everything the
-/// weaker levels promise. A caller that does not say otherwise gets
-/// [`CommitLevel::Durable`] from [`commit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CommitLevel {
     /// The storage layer accepted the bytes into the staged temp file.
-    ///
-    /// Nothing is renamed: the target path still names the previous state, and
-    /// the temp file is left beside it for a later commit or a sweep to
-    /// reclaim. The failure rule is unchanged - an error removes the temp and
-    /// leaves the previous target intact - but a success at this level does
-    /// not make the bytes visible at the target path. It is the level for data
-    /// whose loss is tolerable (a cache, a scratch artifact).
     Accepted,
     /// The bytes are in the target file and the rename completed.
-    ///
-    /// The temp file was written and synced (so its contents reached the OS),
-    /// then renamed over the target. The new state survives a process crash.
-    /// The directory entry the rename created is not explicitly flushed, so a
-    /// power loss may still lose the rename and resurrect the previous name.
     Written,
     /// The file contents and the parent directory entry are both on stable storage.
-    ///
-    /// The temp file is synced, renamed over the target, and the parent
-    /// directory is then synced, so the new name survives a power loss.
-    ///
-    /// On Unix that means opening the parent directory and calling
-    /// `sync_all` on it. Windows cannot open a directory to sync it, so there
-    /// the rename is visible but the directory metadata is not explicitly
-    /// flushed and the promise is the weaker one [`CommitLevel::Written`]
-    /// makes. The `SyncDir` stage runs on both hosts, so fault injection sees
-    /// the same pipeline everywhere.
     Durable,
 }
 
 /// One interception hook per commit stage.
-///
-/// The default passes every stage. A test gate returns an error at the stage
-/// it wants to fail; the commit then behaves exactly as a real OS failure at
-/// that boundary would: temp removed, previous file intact, typed error out.
 pub trait CommitGate: Send + Sync {
     /// Called before the named stage runs against `path`.
     fn pass(&self, stage: IoStage, path: &Path) -> io::Result<()> {
@@ -227,10 +161,6 @@ fn io_error(stage: IoStage, path: &Path, source: io::Error) -> DurableError {
 }
 
 /// Create the unique sibling temp file with `create_new(true)`.
-///
-/// A name that already exists is never opened: the sequence is bumped and the
-/// next name is tried, so a pre-existing file (a copied directory, a killed
-/// process's debris) cannot be overwritten or silently reused.
 fn create_temp(
     parent: &Path,
     name: &str,
@@ -271,11 +201,6 @@ fn create_temp(
 }
 
 /// Sync the parent directory so the rename survives a power loss.
-///
-/// The gate stage runs before the host-specific part on every platform, so a
-/// test can fail the directory sync and see the same typed stage everywhere.
-/// Windows cannot open a directory to sync it; there the rename is visible but
-/// the directory metadata is not explicitly flushed (see CommitLevel::Durable).
 fn sync_directory(parent: &Path, gate: &dyn CommitGate) -> Result<(), DurableError> {
     gate.pass(IoStage::SyncDir, parent)
         .map_err(|error| io_error(IoStage::SyncDir, parent, error))?;
@@ -291,17 +216,6 @@ fn sync_directory(parent: &Path, gate: &dyn CommitGate) -> Result<(), DurableErr
 }
 
 /// Commit `bytes` to `path` at CommitLevel::Durable.
-///
-/// Stages: create the parent directory, create a unique sibling temp file,
-/// write the bytes, sync them, harden the temp, rename it over the target and
-/// sync the parent directory. Each stage passes through `gate` first. On any
-/// failure the temp file is removed and the previous target (if any) is
-/// untouched; the error names the stage.
-///
-/// This is the historical signature. It now means the durable level, so every
-/// existing consumer (memory snapshots, federation rotation, knowledge
-/// publication, private files) gains the directory sync without a call-site
-/// change.
 pub fn commit(
     path: &Path,
     bytes: &[u8],
@@ -314,20 +228,6 @@ pub fn commit(
 }
 
 /// Stream bytes into `path` at an explicit commit level.
-///
-/// The caller's `write` closure receives the temp file the kernel just created
-/// with `create_new(true)`, so a large payload (a Parquet segment) can be
-/// written through it without an intermediate buffer. The remaining stages are
-/// the same ones commit walks, and the level decides how far the pipeline runs:
-///
-/// Accepted stops after the write and the privacy step, leaving the temp.
-/// Written adds the file sync and the rename.
-/// Durable adds the parent-directory sync.
-///
-/// A failure at any stage removes the temp file and leaves the previous target
-/// intact, with one exception that is inherent to the order: a failure at
-/// SyncDir happens after the rename, so the new file is already installed and
-/// the error means only that the directory entry is not confirmed durable.
 pub fn commit_stream(
     path: &Path,
     privacy: Privacy,
@@ -384,9 +284,6 @@ fn run_stages(
     // The handle has to be closed before the rename on Windows, where an open
     // file blocks the replacement.
     drop(file);
-    // Harden BEFORE the replacement: the rename swaps in the already private
-    // temp, so a failure at any stage - hardening included - leaves the
-    // previous target untouched.
     gate.pass(IoStage::Harden, temporary)
         .map_err(|error| io_error(IoStage::Harden, temporary, error))?;
     if privacy == Privacy::OwnerOnly {
@@ -415,10 +312,6 @@ pub enum Loaded {
 }
 
 /// Read durable state, distinguishing missing from unreadable.
-///
-/// `NotFound` is [`Loaded::Missing`]; every other I/O failure is a typed error.
-/// A caller must never substitute an empty store for an error: that is how a
-/// malformed-but-writable file gets silently overwritten (issue #339).
 pub fn load(path: &Path) -> Result<Loaded, DurableError> {
     match fs::read(path) {
         Ok(bytes) => Ok(Loaded::Present(bytes)),
@@ -432,10 +325,6 @@ pub fn load(path: &Path) -> Result<Loaded, DurableError> {
 }
 
 /// The lock file that coordinates commits to `store_path`.
-///
-/// The lock lives BESIDE the store and is never deleted: removing a lock file
-/// races with processes already locking it. The OS releases the lock when a
-/// holder exits, so a crash cannot strand it.
 #[must_use]
 pub fn lock_path_for(store_path: &Path) -> PathBuf {
     let mut name = store_path.as_os_str().to_os_string();
@@ -805,11 +694,6 @@ mod tests {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         let base = TEMP_SEQ.load(Ordering::Relaxed);
         let mut sentinels = Vec::new();
-        // Fewer sentinels than TEMP_ATTEMPTS: the commit must skip the taken
-        // names and still find a free one. Creating exactly TEMP_ATTEMPTS
-        // sentinels (the old 0..64) made the test fail whenever it ran alone -
-        // serially in the release gate - because the commit consumed its whole
-        // 64-name budget on the sentinels and reported AlreadyExists.
         for offset in 0..8 {
             let candidate = dir.path().join(format!(
                 ".{name}.tmp-{}-{}",

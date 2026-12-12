@@ -1,10 +1,4 @@
 //! Deterministic validation of model-authored compositions.
-//!
-//! A host that lets a model propose a composition must not let the proposal
-//! become authority. This module is the gate: a proposal is checked against the
-//! host's approved capability set, a risk ceiling, and the remote policy BEFORE
-//! the ordinary resolver runs. The checks are data-in, verdict-out: no model,
-//! no clock, and no I/O participate.
 
 use std::collections::BTreeSet;
 
@@ -201,9 +195,6 @@ pub fn approve<'a>(
 }
 
 /// Resolve an approved proposal.
-///
-/// This is the only resolver a model-authored spec may take: it cannot be
-/// called without a token, and a token cannot be built without [`approve`].
 pub fn resolve_approved(
     approved: ApprovedComposition<'_>,
     local: &Catalogue,

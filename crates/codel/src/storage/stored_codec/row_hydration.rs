@@ -4,12 +4,6 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 /// `CODEL_TIMING=1` accumulators: where the column decode spent its time.
-///
-/// A load that reads whole columns pays an inflate and a `serde_json` parse per
-/// column, and only the split says whether the codec or the JSON parse is the
-/// cost worth attacking. The counters are summed over one hydration and printed
-/// (then reset) by [`hydrate_v2_rows`]; they only move when the probe is on.
-/// One timed step of a probed column decode; a no-op unless the probe is on.
 struct Probe(Option<std::time::Instant>);
 
 impl Probe {
@@ -50,10 +44,6 @@ impl ColumnCost {
 }
 
 /// Logical work performed by row-selective hydration.
-///
-/// These fields are not allocator or RSS measurements. In particular,
-/// decompressed buffers are counted by byte length while JSON values are
-/// counted as objects, so the fields must never be summed into "memory used".
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct StoredV2RowHydrationStats {
     pub encoded_rows_visited: usize,
@@ -313,18 +303,10 @@ fn select_json_rows_slice(
 }
 
 /// Row count from which a column's selected rows are parsed on the pool.
-///
-/// The rows of one column are independent JSON values, so the parse cost of a
-/// large read is its row count divided by the pool rather than the sum of every
-/// row on one thread. A graph of half a million stored documents spent most of
-/// its load time in exactly this loop before it was pooled.
 const PARALLEL_JSON_ROWS_MIN: usize = 2048;
 
 /// Row slices of an in-memory JSON array, or `None` when the buffer is not an
 /// array of exactly `expected_rows` values.
-///
-/// The slices borrow the buffer, so one scan of a column answers every selected
-/// row of it.
 fn scan_json_row_slices(
     bytes: &[u8],
     expected_rows: usize,
@@ -335,13 +317,6 @@ fn scan_json_row_slices(
 }
 
 /// Parse the selected rows of an in-memory JSON array on the rayon pool.
-///
-/// The array is scanned once into borrowed row slices, so only the selected
-/// rows are parsed into values. `None` means the buffer is not the array of
-/// `expected_rows` values the serial visitor accepts, or that a row did not
-/// parse: the caller then runs the serial visitor, which reports the same
-/// defect with the column's own diagnostics. This path can only make a correct
-/// read cheaper, never change what a caller sees.
 fn select_json_rows_pooled(
     bytes: &[u8],
     selected: &[usize],
@@ -398,19 +373,6 @@ fn select_json_rows_pooled(
 }
 
 /// Decode the selected rows of one JSON column straight into typed values.
-///
-/// A reader that knows the type of its rows does not need the intermediate
-/// `serde_json::Value` tree: this parses the column's JSON once and lands it in
-/// `T`, so a body that is only ever read as one typed row is never built into a
-/// value tree and taken apart again. `decode` is handed the position of the row
-/// within `ordinals` together with the row's raw JSON, so a caller whose row
-/// type depends on the document identity resolves it from what it has already
-/// decoded.
-///
-/// `ordinals` must be sorted and deduplicated, and the values come back in that
-/// order. `Ok(None)` means the section is not a columnar frame, holds no such
-/// column, or holds it in a codec that is not read row by row: the caller then
-/// hydrates generically and converts the values itself.
 pub fn decode_stored_v2_column_typed<T, F>(
     bytes: &[u8],
     ordinals: &[usize],
@@ -907,9 +869,6 @@ fn select_column_rows(
             decoded.values
         }
         ColCodec::TypedInt => {
-            // Full materialisation is the honest shape here: the RawJson arm
-            // decompresses the entire column anyway, and TYPED_INT columns
-            // decode in ~value-count time with no zstd at all.
             stats.encoded_rows_visited += directory.num_docs;
             let all = decode_typed_int(column.payload, directory.num_docs)?;
             selected.iter().map(|&row| all[row].clone()).collect()
@@ -922,15 +881,8 @@ fn select_column_rows(
                 )));
             };
             if source.codec == ColCodec::CopyOf {
-                // The writer never chains references. A chained segment is
-                // still decodable via the full fixpoint decoder, so decline
-                // selective hydration rather than erroring — the caller uses
-                // the compatibility path.
                 return Ok(Err(Some(column.name.to_string())));
             }
-            // The selected rows of the source column ARE this column's
-            // rows — tail-call into its own decode (checkpoints and stats
-            // included) and propagate the result shape unchanged.
             return select_column_rows(
                 source_index,
                 directory,
@@ -952,9 +904,6 @@ fn select_column_rows(
             // Current encoder guarantees CROSS_DEP sources remain DICT. Valid
             // historical/handcrafted chains use the compatibility decoder.
             if source.codec != ColCodec::DictBitpack {
-                // Unsupported is not an escape hatch for malformed storage:
-                // validate this column's complete body and exception stream
-                // before asking the caller to use the compatibility path.
                 let placeholder_source_ids = vec![0; selected.len()];
                 match decode_cross_dep_rows(
                     column,
@@ -1018,9 +967,6 @@ pub fn decode_stored_v2_rows(
 
 /// Reconstruct selected ZBS2 rows and only the requested top-level `_source`
 /// fields. Identity and sequence metadata are always returned.
-///
-/// Missing requested fields remain absent, matching `_source` object
-/// semantics. An empty projection returns identity-only rows.
 pub fn decode_stored_v2_rows_projected(
     bytes: &[u8],
     ordinals: &[usize],
@@ -1087,10 +1033,6 @@ where
     F: FnMut(StoredDecodeCheckpoint) -> std::ops::ControlFlow<()>,
 {
     let setup = std::env::var_os("CODEL_TIMING").map(|_| std::time::Instant::now());
-    // #415: a ZBS3 wrapper carries a sparse present-null sidecar around an
-    // inner ZBS2 blob. Strip it so the hydration below runs on the ZBS2 body,
-    // and re-insert the present explicit nulls for hydrated rows (see the
-    // assembly loop). A plain ZBS2 segment yields an empty sidecar.
     let (present_nulls, bytes) = if bytes.len() >= 4 && &bytes[..4] == STORED_V3_MAGIC {
         split_stored_v3(bytes)?
     } else {
@@ -1099,11 +1041,6 @@ where
     if !is_columnar_stored_magic(bytes) {
         return Ok(StoredDecodeRun::Complete(StoredV2RowHydrationResult::NotV2));
     }
-    // Only a hydration that reads a column can meet a present explicit null: an
-    // identity-only read (no fields) never consults the sidecar, so it must not
-    // pay to hash every entry of one - a big segment carries hundreds of
-    // thousands, and that hash is a whole-column cost paid for a handful of
-    // rows.
     let present_null_set: HashSet<(u32, u32)> =
         if source_fields.is_none_or(|fields| !fields.is_empty()) {
             present_nulls.iter().copied().collect()
@@ -1150,9 +1087,6 @@ where
     let mut stats = StoredV2RowHydrationStats::default();
     let requested: Option<HashSet<&str>> =
         source_fields.map(|fields| fields.iter().copied().collect());
-    // #1122/#2433: a row whose derived semantic vectors were stripped gets
-    // them rebuilt from its text when the projection wants them, so decode
-    // every column for it and trim back to the projection afterwards.
     let wants_derived = {
         let mut targets = directory
             .columns
@@ -1193,9 +1127,6 @@ where
     let mut column_costs: HashMap<usize, ColumnCost> = HashMap::new();
     if parallel && wanted_columns.len() > 1 {
         use rayon::prelude::*;
-        // Each task gets its own stats and dictionary-id scratch: a CROSS_DEP
-        // column re-derives its DICT source ids locally, which is the same
-        // work the serial path does once and shares.
         let decoded: Vec<_> = wanted_columns
             .par_iter()
             .map(|&index| {
@@ -1271,9 +1202,6 @@ where
         }
     }
     if let Some(start) = probe {
-        // Per column first, then the total: a load of one segment decodes
-        // fourteen columns of forty thousand documents each, so the split only
-        // leads anywhere once the dominant column has a name.
         let mut ordered: Vec<(usize, ColumnCost)> = column_costs.into_iter().collect();
         ordered.sort_unstable_by_key(|(index, _)| *index);
         for (index, cost) in &ordered {
@@ -1311,9 +1239,6 @@ where
             if column_index == id_index || column_index == seq_index {
                 continue;
             }
-            // Move the value out of its column instead of cloning it: the
-            // decoded columns belong to this loop, and a cloned node body
-            // costs a deep copy of every field it holds.
             let Some(values) = columns[column_index].as_mut() else {
                 continue;
             };

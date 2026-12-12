@@ -1,37 +1,4 @@
 //! The composer's completion popup: the `/` command list and the `@` file list.
-//!
-//! Both are the terminal's form of the desktop composer's two cards
-//! (`ui::slash_palette` and `ui::command_menu`). The RULES are the desktop's
-//! own, shared rather than re-derived: the same triggers, the same fuzzy
-//! ranking ([`crate::fuzzy`]), the same mention grammar
-//! ([`crate::reference::format_mention`]) and the same workspace index
-//! ([`crate::workspace_index`]). Only the drawing differs, because a terminal
-//! draws rows of text and a window draws a card.
-//!
-//! The list is a client-side affordance: it ranks names and inserts text, and
-//! never sends a Command. Accepting a row leaves either completed text in the
-//! composer or - for a command that runs with no arguments - the same line the
-//! user would have typed, which [`super::app::App`] then submits.
-//!
-//! The `@` list is the desktop reference card's two blocks: the workspace's
-//! files, then the sessions a reader can open. A file row inserts its mention;
-//! a session row opens the conversation and takes the typed `@query` out of
-//! the draft, exactly as the window's card does.
-//!
-//! A `/` list also carries the skills the Host advertises
-//! ([`crate::runtime::contract::CatalogueView::skills`]), because the desktop
-//! palette lists them beside its commands. The row inserts `/name ` and never
-//! runs: the gesture is resolved by the Host at send, so a terminal turn loads
-//! the same skill instructions a window's turn loads.
-//!
-//! The word a command's argument can be is the fourth list: `/plan ` offers `on`
-//! and `off` before the reader has to remember them from `/help`, and `/goal p`
-//! offers `pause` before anything else. Only a command that fixes its words gets
-//! rows - a title, a path or a note is free text no catalogue can guess - and
-//! the row replaces the word, not the line, so the argument is completed the
-//! way a shell completes one word of a command line. The list closes once the
-//! word is exactly one of the candidates: there is nothing left to choose, and
-//! the next Enter belongs to the composer.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -49,9 +16,6 @@ const MAX_ROWS: usize = 50;
 pub(crate) const VISIBLE_ROWS: usize = 6;
 
 /// The cap on one index build.
-///
-/// A terminal picker answers a typed prefix, so it never needs a whole
-/// monorepo; the cap bounds the one blocking walk that opening the list costs.
 const INDEX_CAP: usize = 50_000;
 
 /// Which trigger opened the list.
@@ -83,13 +47,6 @@ struct Token {
 }
 
 /// Which block a drawn row belongs to.
-///
-/// The desktop's card is grouped, and the terminal keeps the same blocks in the
-/// same order so a reader who knows one client recognizes the other: a slash
-/// list offers the commands and then the skills, and an at list offers folders
-/// and files and then the sessions. The heading is drawn only when a list holds
-/// more than one block, because a single-block list already says what it is in
-/// its own title.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Group {
     /// A command this build backs.
@@ -127,11 +84,6 @@ pub(crate) struct Row {
     /// The block this row belongs to.
     pub(crate) group: Group,
     /// The CHARACTER indices of `label` the query matched, in order.
-    ///
-    /// A row that matched is a row the reader asked for, and the frame shows
-    /// the characters that matched so the list answers "why is this here?"
-    /// instead of leaving them to guess at the ranking. Indices are characters,
-    /// not bytes, because a query and a name can both be CJK.
     pub(crate) marks: Vec<usize>,
     /// What accepting the row replaces the token with.
     pub(crate) insert: String,
@@ -146,9 +98,6 @@ pub(crate) struct Row {
 }
 
 /// One session the `@` list offers, as a row a reader can open.
-///
-/// The terminal keeps the same fields the desktop card draws: the title it
-/// ranks, the workspace it names, and the id the switch sends.
 pub(crate) struct SessionChoice {
     /// Session identity, as the Host names it.
     pub(crate) id: String,
@@ -169,10 +118,6 @@ pub(crate) enum Accepted {
 }
 
 /// One word a command's argument can be, with what picking it does.
-///
-/// The gloss is drawn beside the word, the way the desktop's dialog explains a
-/// permission beside its row: `danger-full-access` names nothing a reader can
-/// weigh without it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Word {
     /// The word as the parser accepts it, exactly.
@@ -206,11 +151,6 @@ struct Command {
 }
 
 /// The commands this build backs, in name order so a blank query is stable.
-///
-/// It is the TUI's own catalogue rather than a copy of the desktop's: every
-/// row here is a line `SlashCommand::parse` accepts, so the list never offers
-/// a command the terminal cannot run. A typed query is ranked by
-/// [`crate::fuzzy`]'s score.
 const COMMANDS: &[Command] = &[
     Command {
         name: "/approve",
@@ -335,10 +275,6 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "/goal",
         detail: "show or change the session goal; `run` keeps working it",
-        // The grammar gives the bare line a verb: `/goal` shows the goal. A
-        // row that opened its argument list instead would make the reader's
-        // first Enter put the highlight on a verb they never asked for - and
-        // the first word of that list is `clear`.
         bare: true,
         arguments: Arguments::Words(&[
             Word {
@@ -369,9 +305,6 @@ const COMMANDS: &[Command] = &[
         name: "/jobs",
         detail: "the background jobs this Host runs; a number opens one's output, `all` every job, `kill <n>` stops one",
         bare: true,
-        // `kill` needs the row it stops, so it is not a word a pick can
-        // complete on its own: the detail names the form, and the parser takes
-        // the row with it.
         arguments: Arguments::Words(&[Word {
             text: "all",
             detail: "every job the Host holds, not only this conversation's",
@@ -504,9 +437,6 @@ const COMMANDS: &[Command] = &[
         name: "/sessions",
         detail: "open the session list, filter a chat by name, or pin/archive one by number",
         bare: true,
-        // Only the word that stands alone: `pin`, `archive` and their inverses
-        // take the number the listing printed, so a completed line would still
-        // be half a command.
         arguments: Arguments::Words(&[Word {
             text: "archived",
             detail: "the chats archived here",
@@ -630,12 +560,6 @@ const COMMANDS: &[Command] = &[
 /// The rows this catalogue offers, so a test can prove the terminal runs every
 /// row the list draws: the name as typed, and whether accepting it runs the
 /// line outright.
-///
-/// Only tests read this: the list itself is drawn from [`COMMANDS`], and a row
-/// the parser does not accept would be a promise the list cannot keep. The
-/// `bare` half is what makes that check honest - a row that runs on accept has
-/// to run when the same line is typed, while a row that leaves the composer
-/// open for an argument is allowed to answer with its usage line.
 #[cfg(test)]
 pub(crate) fn command_rows_for_test() -> Vec<(&'static str, bool)> {
     COMMANDS
@@ -682,10 +606,6 @@ pub(crate) struct Menu {
 
 impl Menu {
     /// Follow the composer: open onto the token under the cursor, or close.
-    ///
-    /// The rows are computed here, once per edit, never in `render`: a frame
-    /// must not walk a filesystem or rank a catalogue, the way the desktop's
-    /// card also keeps its rows out of its draw call.
     pub(crate) fn sync(
         &mut self,
         input: &str,
@@ -762,9 +682,6 @@ impl Menu {
 
     /// Where the highlight stands in the list, counted from one: `(active,
     /// total)`.
-    ///
-    /// A reader who narrowed fifty commands to three needs to know it - the
-    /// window alone says which rows are on screen, not how many matched.
     pub(crate) fn position(&self) -> (usize, usize) {
         (self.active + 1, self.rows.len())
     }
@@ -778,11 +695,6 @@ impl Menu {
     }
 
     /// The slice of rows a frame draws, as `(start, visible)`.
-    ///
-    /// The window follows the highlight, keeping it on the last row while there
-    /// are more candidates below, the way a scrolling menu does. A frame and a
-    /// click both ask here, so the row a pointer names is the row that pointer
-    /// saw.
     pub(crate) fn window(&self) -> (usize, usize) {
         let visible = self.rows.len().min(VISIBLE_ROWS);
         let start = self.active.saturating_sub(visible.saturating_sub(1));
@@ -790,10 +702,6 @@ impl Menu {
     }
 
     /// Put the highlight on a row, and report whether the list has that row.
-    ///
-    /// A pointer can name any drawn row, so this is the walk's own clamp with
-    /// the target chosen outright: a click on the last row lands where holding
-    /// Down would have.
     pub(crate) fn select(&mut self, index: usize) -> bool {
         if index >= self.rows.len() {
             return false;
@@ -818,10 +726,6 @@ impl Menu {
     }
 
     /// Accept the highlighted row: replace the token with its text.
-    ///
-    /// Returns whether the completed line should run now, or `None` when there
-    /// is no row to accept. The composer is edited in place, so the reader's
-    /// cursor lands after the inserted text and the rest of the line survives.
     pub(crate) fn accept(&mut self, input: &mut String, cursor: &mut usize) -> Option<Accepted> {
         let token = self.open.clone()?;
         let row = self.rows.get(self.active)?.clone();
@@ -829,18 +733,8 @@ impl Menu {
         if token.start > caret {
             return None;
         }
-        // The token covers the word it belongs to, not the caret's column alone:
-        // a reader who steps back into a half-typed word asks to replace that
-        // word, so a completion never lands in its middle. A word ends where
-        // whitespace begins, which is the rule that opened the token.
         let tail = &input[token.start..];
         let end = token.start + tail.find(char::is_whitespace).unwrap_or(tail.len());
-        // A session is not a mention: the picker's query is a filter the
-        // reader never meant to write, so it comes back out of the draft and
-        // the conversation opens. The desktop's `consume_reference_token` cuts
-        // everything from the `@` on - a tail typed after the picker belongs
-        // to the picker too - and trims the whitespace it left behind, so the
-        // draft keeps only the prose before it.
         if let Some(id) = row.session.clone() {
             let kept = input[..token.start].trim_end().len();
             input.truncate(kept);
@@ -856,10 +750,6 @@ impl Menu {
 }
 
 /// The token under the cursor, if one is open.
-///
-/// The triggers are the desktop's: `/` only as the whole composer's first
-/// character (a mid-draft slash is not a command), and `@` only where a word
-/// starts, so an email address is not a mention. Whitespace ends both tokens.
 fn token(input: &str, cursor: usize) -> Option<Token> {
     let head = &input[..cursor.min(input.len())];
     if let Some(query) = head.strip_prefix('/')
@@ -894,11 +784,6 @@ fn token(input: &str, cursor: usize) -> Option<Token> {
 }
 
 /// The word after a command whose argument comes from a fixed vocabulary.
-///
-/// Only the first argument word is completed: a second word is another decision
-/// (`/goal edit <objective>`), and a command whose vocabulary has run out has
-/// nothing left to offer. The `@` and `"` triggers belong to the file list and
-/// to quoting, so a word starting with either is left to them.
 fn argument_token(head: &str) -> Option<Token> {
     let (name, rest) = head.split_once(char::is_whitespace)?;
     let command = COMMANDS.iter().find(|command| command.name == name)?;
@@ -922,10 +807,6 @@ fn argument_token(head: &str) -> Option<Token> {
 }
 
 /// The rows a command's argument vocabulary offers, narrowed by what is typed.
-///
-/// A word the reader has already typed in full is not a candidate: ranking it
-/// would offer the line they just wrote, and Enter would pick it a second time
-/// instead of sending the command.
 fn argument_rows(query: &str, name: &'static str, words: &'static [Word]) -> Vec<Row> {
     if words.iter().any(|word| word.text == query) {
         return Vec::new();
@@ -955,12 +836,6 @@ fn argument_rows(query: &str, name: &'static str, words: &'static [Word]) -> Vec
 
 /// The command rows one query ranks: the build's own commands, then the
 /// skills this workspace registered.
-///
-/// A skill's row is the desktop palette's: the name as typed (a leading slash),
-/// its one-line description, and the user-only marker when its manifest carries
-/// it. Accepting one inserts `/name ` and never runs the line, because a skill
-/// gesture is the reader's words plus the skill's instructions - the send
-/// resolves it, exactly as it does in a window.
 fn command_rows(query: &str, skills: &[SkillView]) -> Vec<Row> {
     let choices: Vec<&str> = COMMANDS.iter().map(|command| command.name).collect();
     let mut rows: Vec<Row> = fuzzy::rank(query, choices)
@@ -985,9 +860,6 @@ fn command_rows(query: &str, skills: &[SkillView]) -> Vec<Row> {
             })
         })
         .collect();
-    // Skills come after the commands, the order the desktop's card keeps:
-    // Add, Commands, then Skills. The rank is over the `name` a reader types,
-    // so a query matches the gesture rather than the slash that precedes it.
     let labels: Vec<String> = skills.iter().map(|skill| slash_name(&skill.name)).collect();
     let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
     rows.extend(
@@ -1024,12 +896,6 @@ fn slash_name(name: &str) -> String {
 
 /// The `@` rows one query ranks: the workspace's files, then the sessions a
 /// reader can open.
-///
-/// The file block walks the workspace at most once per [`STALE_AFTER`] window.
-/// The session block is the desktop card's own filter, applied to what the
-/// client holds: a session is found by a partial title exactly as a path is
-/// found by a partial path. Files come first so a blank `@` browses the
-/// workspace, and a title only wins when its score is higher.
 fn file_rows(
     query: &str,
     root: Option<&Path>,
@@ -1056,9 +922,6 @@ fn file_rows(
                     // The rank ran over the path the row draws, so the marks
                     // need no shift.
                     marks: hit.chars,
-                    // The mention grammar is the SEND's, not this list's: the
-                    // text inserted here is the same `@path` the desktop
-                    // inserts.
                     insert: format_mention(&entry.rel, entry.dir, None, false)?,
                     submit: false,
                     session: None,
@@ -1109,9 +972,6 @@ fn entries<'a>(slot: &'a mut Option<Files>, root: &Path) -> &'a [Entry] {
                 truncated: scan.truncated,
                 built: Instant::now(),
             },
-            // A failed walk leaves no candidates, and the popup then stays
-            // closed - the same silence the desktop card has when its index is
-            // unavailable. The reason is logged so a bug has somewhere to show.
             Err(error) => {
                 log::warn!(
                     "workspace index unavailable for {}: {error}",
@@ -1166,9 +1026,6 @@ mod tests {
         let mut menu = Menu::default();
         menu.sync("review @src", 10, Some(root), &[], &[]);
         assert!(menu.open(), "an @ after whitespace opens the file list");
-        // The desktop card ranks by score first, so the exact path "src" beats
-        // the longer "src/app.rs"; a folder only wins a tie. The list therefore
-        // offers the folder it is named after and the file beneath it.
         assert_eq!(menu.rows()[menu.active()].label, "src");
         assert!(
             menu.rows().iter().any(|row| row.label == "src/app.rs"),
@@ -1259,9 +1116,6 @@ mod tests {
         menu.sync("/goal p", 7, None, &[], &[]);
         assert_eq!(menu.rows()[menu.active()].label, "/goal pause");
 
-        // A word typed in full closes the list: there is nothing left to pick,
-        // and the next Enter belongs to the composer rather than to a row that
-        // would insert what is already there.
         let mut menu = Menu::default();
         menu.sync("/plan off", 9, None, &[], &[]);
         assert!(!menu.open());
@@ -1282,9 +1136,6 @@ mod tests {
 
     #[test]
     fn a_command_row_runs_and_an_argument_row_leaves_a_space() {
-        // The three picker commands run bare: the list they open is the
-        // argument, so Enter on the row is one keystroke instead of a space
-        // and a name retyped from memory.
         let mut menu = Menu::default();
         menu.sync("/mo", 3, None, &[], &[]);
         let (mut input, mut cursor) = ("/mo".to_string(), 3);
@@ -1459,10 +1310,6 @@ mod tests {
 
     #[test]
     fn a_click_names_the_row_the_window_drew() {
-        // The row a pointer names is the slot it stands in under the card's
-        // top row - and the window is what put a candidate in that slot. A
-        // frame and a pointer must read the same arithmetic, or a click would
-        // commit a row the reader never saw.
         let mut menu = Menu::default();
         menu.sync("/", 1, None, &[], &[]);
         let rows = menu.rows().len();
@@ -1485,9 +1332,6 @@ mod tests {
         assert_eq!(start + visible, rows, "the window ends on the last row");
         assert_eq!(start + visible - 1, menu.active());
 
-        // Selecting the row a slot names is what a click does, and the accept
-        // that follows reads the highlight rather than the pointer. The label
-        // is taken before the accept, which closes the list.
         menu.select(start);
         assert_eq!(menu.active(), start);
         let named = menu.rows()[start].label.clone();

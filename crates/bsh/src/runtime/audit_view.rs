@@ -1,30 +1,4 @@
 //! The deterministic AUDIT view model.
-//!
-//! The page answers "what did this conversation actually do, and what was
-//! refused?" from data that already exists: the persisted [crate::model::ToolEvent]
-//! rows on each ChatMessage, merged with the policy denial ring. No new
-//! storage, no model call, no I/O. Every figure here is counted from those two
-//! sources, so the same session always produces the same page.
-//!
-//! What it sees, and what it does not, is stated on the page in two layered
-//! notes. For a shell call the audit records the command and its output plus the
-//! confinement the tool itself reported per call - the sandbox backend and the
-//! network reach - but the files the command creates are not individually
-//! attributed. Network REACHABILITY is gated and recorded in two tiers: the
-//! command tier, a lexical scan of the endpoints a command line names, and the
-//! connection tier, the sandbox proxy asking the policy per connection. What is
-//! not audited is the PAYLOAD: TLS is tunnelled, so "controlled" means
-//! reachability and never content.
-//!
-//! Rows are windowed like the transcript: Session::messages holds the loaded
-//! window, and a tool call's FULL text is never held here - only a bounded,
-//! redacted preview. The full record is read from the session on demand, when a
-//! reader opens a call.
-//!
-//! Compaction never removes transcript rows (it moves the request boundary), so
-//! building this view walks every loaded message regardless of
-//! [crate::model::Session::compacted]: a fold cannot make an audited call
-//! disappear.
 
 use std::collections::BTreeMap;
 
@@ -57,10 +31,6 @@ pub(crate) enum AuditCategory {
     Network,
     /// A call that drove the built-in browser's own document: open, snapshot,
     /// click, type, press, back, forward, reload or close.
-    ///
-    /// Its own family rather than Network, because these calls share one pane
-    /// and one ref namespace: "which turn navigated the page the reader is
-    /// looking at" is a question the Network tag would bury.
     Browser,
     /// A tool served by a connected MCP namespace.
     Mcp,
@@ -86,11 +56,6 @@ impl AuditCategory {
     }
 
     /// Classify a tool by its name alone.
-    ///
-    /// This is the pure half of the rule: the names are the ones this shell
-    /// registers. An MCP tool is namespaced {server}_{tool}, so it can only be
-    /// recognised once the live namespaces are known - see
-    /// [AuditCategory::classify_in].
     pub(crate) fn classify(tool: &str) -> Self {
         let name = tool.trim().to_ascii_lowercase();
         match name.as_str() {
@@ -120,10 +85,6 @@ impl AuditCategory {
     }
 
     /// Classify a tool, treating any connected MCP namespace as its own family.
-    ///
-    /// An MCP tool registers as {namespace}_{name}, and the namespaces are
-    /// known while the pool is connected. Without that knowledge the same name
-    /// would read as Other, so the caller passes the live list.
     pub(crate) fn classify_in(tool: &str, namespaces: &[String]) -> Self {
         let name = tool.trim().to_ascii_lowercase();
         for namespace in namespaces {
@@ -167,10 +128,6 @@ impl AuditOutcome {
 }
 
 /// One audited tool call.
-///
-/// The preview is bounded and redacted. The full record is NOT stored here: the
-/// reader opens the call and [full_text] reads it from the session, so a
-/// megabyte of output never becomes a megabyte of view model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AuditCall {
     /// The tool name the model called.
@@ -194,48 +151,21 @@ pub(crate) struct AuditCall {
     /// The sandbox backend the call's own result reported, when it reported
     /// one: "heel" or "none". A stored result from an older build may say
     /// "seatbelt"; the page prints whatever the record says.
-    ///
-    /// This is read from the STORED RESULT, never assumed from the effective
-    /// permission: a record written before the field existed, or a call the
-    /// engine refused before any result was produced, carries none - and the
-    /// page then says "no sandbox" rather than inventing a tier.
     pub(crate) sandbox: Option<String>,
     /// Why the call ran unconfined, when its result carried a reason.
-    ///
-    /// Two values are known and localized: a preset's `sandbox = "none"`
-    /// ([`agent::tools::bash::PRESET_SANDBOX_OFF_REASON`]) and the permission's
-    /// own release ([`agent::tools::bash::SANDBOX_RELEASED_REASON`]). A stored
-    /// result from before this field existed, or a non-shell tool that reported
-    /// only `sandbox: "none"`, carries none and the detail prints the backend
-    /// alone.
     pub(crate) sandbox_reason: Option<String>,
     /// The network confinement the call's own result reported, when it did:
     /// "deny-all", "allowlist", "unrestricted" or "unconfined".
-    ///
-    /// Read from the stored result beside [AuditCall::sandbox], so a tool/MCP
-    /// egress call and a shell call each show what their own record says rather
-    /// than one global assumption for the session. `unconfined` is NOT
-    /// `unrestricted`: no sandbox proxy existed, so the workspace allowlist was
-    /// never consulted.
     pub(crate) network: Option<String>,
     /// The tool's own stable id for a failure the sandbox's networking explains
     /// rather than the policy: a direct socket or ICMP refused by the kernel
     /// while egress was UNRESTRICTED.
-    ///
-    /// Read from the stored result like the confinement facts. The id is
-    /// language-neutral, so the page resolves it through its locale table at
-    /// render time and switching languages re-reads the same record correctly.
     pub(crate) diagnostic: Option<String>,
 }
 
 impl AuditCall {
     /// The locale key that explains this call's diagnostic, when it carried one
     /// this shell knows.
-    ///
-    /// The record stores a stable id, not prose, so the page localizes at render
-    /// time. An id from a newer build is deliberately NOT guessed at: the row
-    /// then explains nothing rather than inventing copy for a condition it does
-    /// not know.
     pub(crate) fn diagnostic_key(&self) -> Option<&'static str> {
         match self.diagnostic.as_deref()? {
             agent::tools::bash::UNPROXIED_DIRECT_SOCKET => Some("tool.bash.unproxiedNetwork"),
@@ -245,12 +175,6 @@ impl AuditCall {
 
     /// The locale key that explains why this call ran unconfined, when its
     /// result carried a reason this shell knows.
-    ///
-    /// The three arms are deliberately distinguishable, because each is revoked
-    /// by a different control: the settings master switch (one switch, every
-    /// preset), a preset own widening (another preset), and the full-access
-    /// permission release (the session permission). A reason from a newer build
-    /// is printed verbatim rather than guessed at.
     pub(crate) fn sandbox_reason_key(&self) -> Option<&'static str> {
         let reason = self.sandbox_reason.as_deref()?;
         if reason == agent::tools::bash::PRESET_SANDBOX_OFF_REASON {
@@ -267,11 +191,6 @@ impl AuditCall {
 
     /// The locale key for a network value this shell renders as prose, when it
     /// knows one.
-    ///
-    /// `unconfined` is the value that used to read as `unrestricted`: it means
-    /// there was no sandbox proxy at all, so the workspace egress allowlist was
-    /// never consulted. The page and the Markdown export resolve it through
-    /// this one mapping; the stored record stays language-neutral.
     pub(crate) fn network_key(&self) -> Option<&'static str> {
         match self.network.as_deref()? {
             agent::tools::bash::NETWORK_UNCONFINED => Some("audit.call.networkUnconfined"),
@@ -281,12 +200,6 @@ impl AuditCall {
 
     /// The confinement fact as one Markdown-table cell: the backend, why it was
     /// released, and the network reach its own result reported.
-    ///
-    /// The three release reasons stay distinguishable because each renders its
-    /// own localized sentence, and a call that reported no confinement keeps
-    /// saying so instead of borrowing the session's tier. The non-Markdown page
-    /// builds the same facts through the same helpers, so the two readings
-    /// cannot disagree.
     pub(crate) fn confinement_text(&self, lang: crate::i18n::Lang) -> String {
         let mut text = match self.sandbox.as_deref() {
             Some(sandbox) => sandbox.to_string(),
@@ -311,9 +224,6 @@ impl AuditCall {
 }
 
 /// One refused operation, from the policy denial ring.
-///
-/// A refusal is a decision, not a call: the tool never ran, which is why the
-/// row says so instead of styling it as a failed invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AuditRefusal {
     /// When the policy decided, epoch milliseconds.
@@ -407,10 +317,6 @@ fn cheap_totals(turns: &[AuditTurn], session: &Session, mcp_namespaces: &[String
 }
 
 /// Allowed policy decisions, counted per action.
-///
-/// The policy ring counts allows instead of storing them: a turn makes
-/// thousands, and only the denials are individually interesting. The page says
-/// so rather than pretending it lists them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AuditAllows {
     /// Every allowed decision.
@@ -428,11 +334,6 @@ pub(crate) struct AuditAllows {
 }
 
 /// The policy that was applied, and the results it produced.
-///
-/// This is the second half of the audit: a refusal row says WHICH rule refused
-/// WHICH action against WHICH target under WHICH permission, and this block says
-/// which evaluator produced those decisions, how many were allowed and denied,
-/// and whether the set is in its failure mode.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AuditPolicy {
     /// The effective permission the policy applies right now.
@@ -444,11 +345,6 @@ pub(crate) struct AuditPolicy {
     /// The preset whose policy data was applied (empty takes the default).
     pub(crate) preset: String,
     /// Whether every preset was switched off when this policy was compiled.
-    ///
-    /// `preset` is empty in that case as well, so this is what distinguishes
-    /// "no preset applied because none was chosen" from "no preset applied
-    /// because the master switch is off" - the second is the reason a
-    /// restriction the preset usually adds is absent.
     pub(crate) presets_disabled: bool,
     /// Paths the preset restricts reads to (0 = unrestricted).
     pub(crate) read_scope: usize,
@@ -475,11 +371,6 @@ impl AuditPolicy {
     }
 
     /// The applied-preset cell every audit surface prints.
-    ///
-    /// One rule for the page, the call details and the exported markdown: the
-    /// applied id, or the REASON none applied - a switched-off master preset
-    /// switch is a different fact from an unchosen preset, and a later reader
-    /// comparing two audits has to be able to see which one it was.
     pub(crate) fn preset_cell(&self, lang: crate::i18n::Lang) -> String {
         if self.presets_disabled {
             lang.tr("audit.policy.presetsOff").to_string()
@@ -517,10 +408,6 @@ pub(crate) fn audit_builds() -> usize {
 
 impl AuditView {
     /// Build the view from a session's loaded window and the denial ring.
-    ///
-    /// The denials are scoped to the session here: the ring is process-wide,
-    /// and an audit of THIS conversation must not borrow a sibling
-    /// conversation's refusal.
     pub(crate) fn build(
         session: &Session,
         denials: &[PolicyAuditEntry],
@@ -561,9 +448,6 @@ impl AuditView {
                 continue;
             }
             for (tool_index, tool) in message.tools.iter().enumerate() {
-                // A page answers with what the list draws; the confinement and
-                // the preview text are the detail pane's business and are the
-                // expensive part of this build.
                 let (sandbox, sandbox_reason, network, diagnostic) = if light {
                     (None, None, None, None)
                 } else {
@@ -595,9 +479,6 @@ impl AuditView {
                 });
             }
         }
-        // The turn's own clock: the earliest recorded start among its messages,
-        // and the latest end. A call with no measured duration contributes its
-        // start only, so a streaming turn still has a position.
         let mut starts: Vec<Option<u64>> = vec![None; turns.len()];
         let mut ends: Vec<Option<u64>> = vec![None; turns.len()];
         for (index, message) in session.messages.iter().enumerate() {
@@ -613,9 +494,6 @@ impl AuditView {
             }
         }
         for (index, turn) in turns.iter_mut().enumerate() {
-            // The user message's own submission instant is the canonical start
-            // when the record carries one; every later timestamp is activity
-            // inside it, not a new opening.
             let user_start =
                 session
                     .messages
@@ -630,10 +508,6 @@ impl AuditView {
                 _ => 0,
             };
         }
-        // Merge each refusal into the turn it happened in. The ring is ordered,
-        // so a last-turn-at-or-before rule is deterministic; a record with no
-        // clocks at all can only be placed at the end, which the page says by
-        // keeping the ring's own order.
         let mut scoped: Vec<&PolicyAuditEntry> = denials
             .iter()
             .filter(|entry| entry.session == session.id)
@@ -670,9 +544,6 @@ impl AuditView {
             policy: AuditPolicy::default(),
             turns,
         };
-        // A page build is given the session's totals once they are known: the
-        // call scan behind cheap_totals is the page's remaining cost, and the
-        // Host keeps one per (session, version).
         view.totals = match totals {
             Some(totals) => totals,
             None if full => view.count(),
@@ -682,10 +553,6 @@ impl AuditView {
     }
 
     /// Attach the policy results the page and its export print.
-    ///
-    /// The view model stays framework-free: the caller resolves the policy
-    /// snapshot (evaluator, effective permission, counted allows, total denials)
-    /// and this method records it beside the refusals those decisions produced.
     pub(crate) fn with_policy(mut self, policy: AuditPolicy) -> Self {
         self.policy = policy;
         self
@@ -720,9 +587,6 @@ impl AuditView {
     }
 
     /// The refusal rules and how often each was used, alphabetical.
-    ///
-    /// Deterministic order is the point: the summary line cannot reshuffle
-    /// between frames because the ring happened to iterate differently.
     pub(crate) fn rule_counts(&self) -> Vec<(Option<String>, usize)> {
         let mut counts: BTreeMap<Option<String>, usize> = BTreeMap::new();
         for turn in &self.turns {
@@ -983,10 +847,6 @@ pub(crate) fn matches_refusal(refusal: &AuditRefusal, query: &str) -> bool {
 }
 
 /// The full stored record for a call, read from the session on demand.
-///
-/// This is deliberately not part of the view model: a caller reaches it only
-/// after a reader opens the call, so the frame that draws the audit never
-/// clones an output it is not showing.
 pub(crate) fn full_text(session: &Session, call: &AuditCall) -> String {
     let Some(message) = session.messages.get(call.message) else {
         return String::new();
@@ -1021,18 +881,6 @@ fn span_of(message: &ChatMessage) -> (Option<u64>, Option<u64>) {
 
 /// One string field of a stored tool result, read from the JSON the tool
 /// itself returned.
-///
-/// The confinement facts (the sandbox backend and the network reach) are
-/// per-call, so they are read here rather than assumed from the session's
-/// effective permission. An output that is not JSON, that carries no such key,
-/// or that is absent (a call still running, or a record written before the
-/// field existed) yields None - the page then states that absence instead of
-/// fabricating a tier.
-/// The four confinement facts one stored result carries, from ONE parse.
-///
-/// `result_field` parses its input, so asking it four times parsed the same
-/// output four times per call - 55 ms per 1 000 calls on a 2 KB result, on every
-/// view build.
 fn confinement_of(
     output: Option<&str>,
 ) -> (
@@ -1041,11 +889,6 @@ fn confinement_of(
     Option<String>,
     Option<String>,
 ) {
-    // The four fields this page reads are quoted members of the stored row.
-    // Building the audit page once parsed the whole envelope per call, which
-    // dominated a long session's open; a key scan answers the same question
-    // without a JSON tree. The guard is the same one that made the parse rare:
-    // a row without either key cannot answer.
     let Some(text) =
         output.filter(|text| text.contains("\"sandbox\"") || text.contains("\"network\""))
     else {
@@ -1104,14 +947,7 @@ const TARGET_KEYS: [&str; 10] = [
 ];
 
 /// The path, host or command a call named.
-///
-/// Shared with the terminal's AUDIT pane, so the desktop page and the TUI name
-/// a call's target by the same rule rather than by two similar ones.
 pub(crate) fn target_of(args: &str) -> String {
-    // The audit page builds one target per call, and a full JSON parse of the
-    // arguments was the bulk of that work on a long session. The keys are
-    // known, so the member is read in place; a value that is not a plain
-    // string falls back to the parse below.
     for key in TARGET_KEYS {
         if let Some(text) = member_string(args, key) {
             return preview_bounded(&text, TARGET_LIMIT);
@@ -1132,9 +968,6 @@ pub(crate) fn target_of(args: &str) -> String {
 }
 
 /// The string member `key` of a JSON object, read without parsing the rest.
-///
-/// Returns None when the member is absent or is not a quoted string, so the
-/// caller can fall back to a real parse for the unusual shapes.
 fn member_string(args: &str, key: &str) -> Option<String> {
     let quoted = format!("\"{key}\"");
     let mut from = 0;
@@ -1179,10 +1012,6 @@ pub(crate) fn preview(text: &str) -> String {
 }
 
 /// A redacted, flattened preview bounded to max characters.
-///
-/// Redaction runs BEFORE the cut, so a secret cannot survive as a fragment. The
-/// scan is bounded first, so the work follows the preview rather than the
-/// payload.
 pub(crate) fn preview_bounded(text: &str, max: usize) -> String {
     let scan: String = text.chars().take(PREVIEW_SCAN).collect();
     let redacted = redact_secrets(&scan);
@@ -1229,11 +1058,6 @@ fn ends_segment(chars: &[char], at: usize) -> bool {
 
 /// Redact secret-looking values: KEY=value, key: value, JSON string fields,
 /// and Bearer tokens.
-///
-/// The rule is deliberately about SHAPE, not about knowing a credential: an
-/// audit preview is read long after the fact, and a value that looks like a
-/// credential must not be reproduced even if this process never saw the real
-/// one.
 pub(crate) fn redact_secrets(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let lower: Vec<char> = chars.iter().map(|ch| ch.to_ascii_lowercase()).collect();
@@ -1349,10 +1173,6 @@ fn key_at(lower: &[char], at: usize) -> Option<(usize, bool)> {
     }
     let mut best: Option<(usize, bool)> = None;
     for key in SECRET_KEYS {
-        // A byte comparison, not a `Vec<char>` per key: this runs at EVERY
-        // character of every preview, and collecting the key for each position
-        // was 4x the scan's remaining cost. The keys are ASCII, so a non-ASCII
-        // character can never equal one of their bytes.
         let bytes = key.as_bytes();
         let length = bytes.len();
         if at + length > lower.len() {
@@ -2048,12 +1868,6 @@ mod tests {
 
     /// The THREE unconfined reasons stay distinguishable in the record, the row
     /// and the export.
-    ///
-    /// The settings switch, a preset's own arm and the full-access release all
-    /// render `sandbox: "none"`; a reader who could not tell them apart would not
-    /// know which control to reverse. Each case asserts the exact constant in the
-    /// exported JSON and its own localized sentence, and that no case picks up
-    /// another arm's wording.
     #[test]
     fn the_three_unconfined_reasons_are_told_apart() {
         let cases = [
@@ -2143,10 +1957,6 @@ mod tests {
             );
         }
 
-        // The MARKDOWN export has its own confinement column, and the three
-        // cases produce three DIFFERENT cells: the backend, the localized
-        // reason, and the unconfined network fact. Without the column the
-        // Markdown reader could not separate them at all.
         let markdown = view.to_markdown(crate::i18n::Lang::En);
         assert!(
             markdown.contains("| Confinement |"),

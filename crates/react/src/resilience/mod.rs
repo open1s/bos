@@ -112,10 +112,6 @@ impl<E: std::fmt::Debug> From<ResilienceError<E>> for String {
 }
 
 /// Receives resilience events so callers can instrument retries and trips.
-///
-/// Every method defaults to doing nothing, so an implementation only
-/// overrides the events it cares about. Attach one with
-/// [`ReActResilience::with_observer`].
 pub trait ResilienceObserver: Send + Sync + std::fmt::Debug {
     /// A rate-limit wait of `wait` occurred.
     fn on_rate_limit_wait(&self, wait: Duration) {
@@ -231,10 +227,6 @@ impl CircuitBreaker {
     }
 
     /// Record a failed call. Increments failure count and may open the circuit.
-    ///
-    /// Returns `true` exactly when this failure transitioned the breaker into
-    /// `[CircuitState::Open]`, so callers can report a trip once without a
-    /// separate state read racing concurrent failures.
     pub fn record_failure(&self) -> bool {
         let mut state = self.lock_state();
         let now = Instant::now();
@@ -310,11 +302,6 @@ impl RateLimiter {
     }
 
     /// Try to acquire a slot.
-    ///
-    /// Returns `Err(RateLimited)` when the limiter is exhausted and either
-    /// `auto_wait` is disabled or `max_retries` attempts are used up. When
-    /// `auto_wait` is enabled each attempt sleeps until the window is due to
-    /// slide, using `retry_backoff` as the fallback wait.
     pub async fn acquire(&self) -> Result<(), ResilienceError<()>> {
         let attempts = self.config.max_retries.max(1);
 
@@ -418,12 +405,6 @@ pub struct ReActResilience {
 }
 
 /// Classify an error as transient by matching its debug text.
-///
-/// This is the default classifier for [`ReActResilience::execute`]. It
-/// only looks for a status code or a known phrase in the formatted error,
-/// so it can miss or misclassify errors; prefer
-/// [`ReActResilience::execute_with`] with a classifier over your own
-/// error type.
 #[must_use]
 pub fn is_transient_debug<E: std::fmt::Debug>(error: &E) -> bool {
     let text = format!("{error:?}").to_ascii_lowercase();
@@ -466,11 +447,6 @@ impl ReActResilience {
     }
 
     /// Execute an async function with resilience checks.
-    ///
-    /// Checks the rate limiter first (with auto-wait), then the circuit
-    /// breaker, then runs the operation. Transient errors are retried up
-    /// to `max_retries` times, classified by [`is_transient_debug`]; prefer
-    /// [`ReActResilience::execute_with`] to classify precisely.
     pub async fn execute<F, Fut, T, E>(&self, op: F) -> Result<T, ResilienceError<E>>
     where
         F: FnMut() -> Fut,
@@ -481,11 +457,6 @@ impl ReActResilience {
     }
 
     /// Execute an async function, classifying retryable errors with `classify`.
-    ///
-    /// `classify` returns `true` when an error is transient and the
-    /// operation should be retried. Passing an explicit classifier avoids
-    /// the text matching in [`is_transient_debug`], which can retry a
-    /// permanent failure whose message merely mentioned a transient word.
     pub async fn execute_with<F, Fut, T, E, C>(
         &self,
         classify: C,
@@ -672,11 +643,6 @@ impl ReActResilience {
     }
 
     /// Acquire a rate limit slot with automatic waiting.
-    ///
-    /// The wall time spent blocked in the limiter is reported to the
-    /// observer, whether the slot was eventually granted or the wait ended
-    /// in a rejection: the sleep happened either way and belongs in
-    /// `total_rate_limit_wait`.
     pub async fn acquire(&self) -> Result<(), ResilienceError<()>> {
         let Some(limiter) = &self.rate_limiter else {
             return Ok(());
@@ -691,9 +657,6 @@ impl ReActResilience {
     }
 
     /// Sleep for `delay`, reporting the wait to the observer first.
-    ///
-    /// The engine's retry loop calls this instead of sleeping directly so
-    /// retry backoffs reach the metrics collector.
     pub async fn backoff(&self, delay: Duration) {
         self.notify_retry_wait(delay);
         tokio::time::sleep(delay).await;

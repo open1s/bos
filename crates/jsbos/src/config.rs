@@ -95,11 +95,6 @@ impl ConfigLoader {
       .inner
       .lock()
       .map_err(|_| napi::Error::new(napi::Status::GenericFailure, "lock poisoned"))?;
-    // `ConfigLoader::reload` is async only for API symmetry: it clears the
-    // cache and then runs the same blocking loaders `load_sync` uses. Call
-    // those directly instead of reaching for a Tokio runtime, which does not
-    // exist on the JavaScript thread (`Handle::current()` panics there) and
-    // cannot be blocked on from inside one.
     guard.reset();
     let value = guard
       .load_sync()

@@ -1,13 +1,4 @@
 //! Blocking client for the Runtime Host over local IPC.
-//!
-//! One client is one connection: a queue file this process creates in the
-//! Host's directory, whose read side a thread owns, routing responses to the
-//! request that asked for them and forwarding committed events to the caller's
-//! frame channel. A client is a *view*: it never owns execution, so dropping it
-//! (or crashing) cannot stop a turn.
-//!
-//! The TUI is the first consumer. The same client is the shape the GUI
-//! migration (RFC-028) will use once it stops owning execution itself.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -31,10 +22,6 @@ use crate::runtime::queue::{CLOSE_GRACE, Liveness, PEER_SILENCE, POLL_MAX, POLL_
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The largest response this client accepts.
-///
-/// Request frames stay at the protocol's 1 MiB bound, but a `Session` response
-/// carries a transcript; one long chat can exceed a megabyte. The limit is a
-/// memory guard for one connection, not a statement that a chat is small.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Client failures.
@@ -71,10 +58,6 @@ pub enum ClientError {
     #[error("the Runtime Host closed the connection")]
     Closed,
     /// A mutation may have committed, but its acknowledgement did not arrive.
-    ///
-    /// The command id is safe to retry with the identical envelope: the Host's
-    /// durable command ledger deduplicates it. A caller must never generate a
-    /// new id and blindly repeat an operation with external side effects.
     #[error("outcome unknown for command {command_id}; reconcile with the Host before retrying")]
     OutcomeUnknown {
         command_id: crate::runtime::ids::CommandId,
@@ -122,9 +105,6 @@ pub struct RuntimeClient {
 
 impl RuntimeClient {
     /// Discover the Host that serves `data_dir`, connect and register.
-    ///
-    /// Returns the client and the frame channel. `frames` carries only the
-    /// asynchronous side (committed events and subscription closures).
     pub fn connect(
         data_dir: &Path,
         info: ClientInfo,
@@ -145,9 +125,6 @@ impl RuntimeClient {
         // response can be consumed while a request is being written.
         let (mut write_half, mut read_half) = (link.clone(), link);
         write_request(&mut write_half, 1, &hello)?;
-        // One reader for the whole connection: a read can carry the welcome and
-        // the head of the next frame, so the handshake and the thread below must
-        // share the buffer that keeps the tail.
         let mut frames = FrameReader::default();
         let welcome = read_welcome(&mut frames, &mut read_half)?;
         if welcome.instance_id != endpoint.instance_id {
@@ -216,9 +193,6 @@ impl RuntimeClient {
             client_instance_id: welcome.client_instance_id,
             principal: welcome.principal,
             endpoint,
-            // A Host that named no bound is the compiled default, which is what
-            // the deserializer already substituted; the floor keeps a nonsense
-            // value (zero) from refusing every frame this client sends.
             max_frame_bytes: welcome.max_frame_bytes.max(1024),
         });
         Ok((Self { inner }, frame_rx))
@@ -243,11 +217,6 @@ impl RuntimeClient {
     }
 
     /// The largest frame this Host reads from this connection, in bytes.
-    ///
-    /// A caller that wraps values in a command frame - the ACP adapter, whose
-    /// prompt becomes one - measures against this rather than
-    /// [`crate::runtime::contract::DEFAULT_MAX_FRAME_BYTES`], so an operator who
-    /// raised `runtime.max_frame_bytes` is not held to the compiled default.
     #[must_use]
     pub fn max_frame_bytes(&self) -> usize {
         self.inner.max_frame_bytes
@@ -355,11 +324,6 @@ impl RuntimeClient {
     }
 
     /// Fork one session into a new chat that opens with its transcript.
-    ///
-    /// The branch is a durable fact of the Host's, so a second client opens the
-    /// same fork and a reconnect folds it back. The answer is the fork's own
-    /// session id, published as the operation id the way a creation publishes
-    /// one, which is what lets the caller open the chat it just made.
     pub fn fork_session(&self, session_id: SessionId) -> Result<SessionId, ClientError> {
         let command_id = CommandId::new();
         let outcome = self.command(
@@ -376,10 +340,6 @@ impl RuntimeClient {
     }
 
     /// Rename one session.
-    ///
-    /// The title is a durable fact the Host journals, so a second client sees
-    /// the new name without being told: the answer is the same accepted
-    /// outcome every other command returns.
     pub fn rename_session(
         &self,
         session_id: SessionId,
@@ -397,11 +357,6 @@ impl RuntimeClient {
     }
 
     /// Park one session in the workspace's bin.
-    ///
-    /// Parking is a durable visibility fact, so the answer is only an accepted
-    /// outcome: the chat leaves every list and the snapshot a reconnecting
-    /// client reconciles against, and every client reads the same
-    /// `SessionTrashChanged` fact.
     pub fn trash_session(&self, session_id: SessionId) -> Result<CommandOutcome, ClientError> {
         self.command(
             Some(session_id),
@@ -412,9 +367,6 @@ impl RuntimeClient {
     }
 
     /// Take one parked session back out of the bin.
-    ///
-    /// The fold kept every row while the chat was parked, so a restore returns
-    /// it with the transcript, calls, plan and goal it had.
     pub fn restore_session(&self, session_id: SessionId) -> Result<CommandOutcome, ClientError> {
         self.command(
             Some(session_id),
@@ -425,9 +377,6 @@ impl RuntimeClient {
     }
 
     /// Drop one parked session for good.
-    ///
-    /// The bin's only irreversible decision, so the Host refuses it for a
-    /// session that is not parked and a client only offers it from `/trash`.
     pub fn purge_session(&self, session_id: SessionId) -> Result<CommandOutcome, ClientError> {
         self.command(
             Some(session_id),
@@ -438,10 +387,6 @@ impl RuntimeClient {
     }
 
     /// Pin one session ahead of the unpinned rows, or unpin it.
-    ///
-    /// The flag only decides where the row sorts, so the answer is an accepted
-    /// outcome: `ListSessions` answers with the new order, and every client
-    /// reads the same `SessionPinChanged` fact.
     pub fn pin_session(
         &self,
         session_id: SessionId,
@@ -456,10 +401,6 @@ impl RuntimeClient {
     }
 
     /// Archive one session out of the list, or return it to it.
-    ///
-    /// Archiving hides the chat from `ListSessions` without dropping a row,
-    /// which is the one thing that separates it from parking in the bin: the
-    /// transcript, calls, plan and goal all stay folded for the unarchive.
     pub fn archive_session(
         &self,
         session_id: SessionId,
@@ -477,10 +418,6 @@ impl RuntimeClient {
     }
 
     /// Send a user turn to a session.
-    ///
-    /// `images` are the pictures the reader attached, in the order they
-    /// attached them; empty for a text-only turn. A turn may be pictures
-    /// alone, in which case `text` is empty.
     pub fn send_message(
         &self,
         session_id: SessionId,
@@ -491,10 +428,6 @@ impl RuntimeClient {
     }
 
     /// Retry a user turn with the original idempotency key after an unknown outcome.
-    ///
-    /// The same text, pictures and command id return the Host's original
-    /// outcome if it already accepted the turn, and submit it once if the first
-    /// request never reached the Host.
     pub fn send_message_with_id(
         &self,
         session_id: SessionId,
@@ -515,11 +448,6 @@ impl RuntimeClient {
     }
 
     /// Write settings fields the Settings query marked editable.
-    ///
-    /// The edit is a patch keyed by the rows the Host reported, and the answer
-    /// carries the resolution the next turn will use - the caller does not have
-    /// to guess what the Host stored. A refused value comes back as a rejection
-    /// and neither document is touched.
     pub fn update_settings(
         &self,
         edits: Vec<crate::runtime::contract::SettingEdit>,
@@ -539,10 +467,6 @@ impl RuntimeClient {
     }
 
     /// Replace fields of one session's configuration.
-    ///
-    /// The Host validates the patch against the executor that will run the
-    /// turn, so a refused value comes back as a rejection and nothing is
-    /// journalled.
     pub fn configure_session(
         &self,
         session_id: SessionId,
@@ -557,9 +481,6 @@ impl RuntimeClient {
     }
 
     /// Fold one session's older history into a checkpoint.
-    ///
-    /// The summary is produced by the Host's executor, so the outcome arrives
-    /// as an event rather than in this answer: the command only asks for it.
     pub fn compact_session(&self, session_id: SessionId) -> Result<CommandOutcome, ClientError> {
         self.command(
             Some(session_id),
@@ -570,10 +491,6 @@ impl RuntimeClient {
     }
 
     /// Replace one session's goal with a single statement.
-    ///
-    /// A goal is durable Host state, so the answer is only an accepted outcome:
-    /// the whole goal comes back as a `GoalChanged` event, and a client renders
-    /// what the Host journalled rather than what it sent.
     pub fn set_goal(
         &self,
         session_id: SessionId,
@@ -601,9 +518,6 @@ impl RuntimeClient {
     }
 
     /// Rewrite one session's goal without restarting it.
-    ///
-    /// The state and round count stay, so a corrected objective is not charged
-    /// for the rounds already worked.
     pub fn edit_goal(
         &self,
         session_id: SessionId,
@@ -621,9 +535,6 @@ impl RuntimeClient {
     }
 
     /// Record the reader's note about one session; blank text clears it.
-    ///
-    /// The note is durable Host state, so the answer is only an accepted
-    /// outcome: the stored note comes back as a `FeedbackChanged` event.
     pub fn set_feedback(
         &self,
         session_id: SessionId,
@@ -661,11 +572,6 @@ impl RuntimeClient {
     }
 
     /// Start one goal round: the agent continues the open goal by itself.
-    ///
-    /// A goal round is an ordinary turn with no reader prompt - its answer
-    /// streams into the chat the same way, and the round ends when the turn
-    /// ends. The caller keeps pursuing by asking again while the goal stays
-    /// active, which is what a client's own goal loop does.
     pub fn advance_goal(&self, session_id: SessionId) -> Result<CommandOutcome, ClientError> {
         self.command(
             Some(session_id),
@@ -726,12 +632,6 @@ impl RuntimeClient {
     }
 
     /// Stop one background job the Host's turns started.
-    ///
-    /// A kill is a control, not a query, because it ends a process: the
-    /// Host's audit record and its authorization both apply, and a client
-    /// that could only read the roster could never free a machine the model
-    /// left busy. The outcome is a conflict when the job already settled or
-    /// the roster never held it, which the pane reports rather than retries.
     pub fn kill_job(
         &self,
         session_id: Option<SessionId>,
@@ -873,15 +773,6 @@ impl RuntimeClient {
     }
 
     /// One session's projection sized for a timeline.
-    ///
-    /// Same projection as [`Self::session`] with each tool call's arguments and
-    /// output cut to a preview. A client that paints one compact row per call -
-    /// the terminal transcript - never reads a long run's tool text, and
-    /// shipping it is what made a cold open of a big chat take tens of
-    /// seconds. The full record is one [`Self::call_detail`] away.
-    ///
-    /// A Host that predates the timeline form answers the full projection
-    /// instead: slower on a huge session, never wrong.
     pub fn session_timeline(
         &self,
         session_id: SessionId,
@@ -938,11 +829,6 @@ impl RuntimeClient {
     }
 
     /// One tool call's complete record, previews and all.
-    ///
-    /// The timeline projection carries a preview; a reader who opens the call's
-    /// detail pane asks for the record itself. `None` when the call is gone or
-    /// the Host predates the query, in which case the preview is what the pane
-    /// shows.
     pub fn call_detail(
         &self,
         session_id: SessionId,
@@ -962,11 +848,6 @@ impl RuntimeClient {
     }
 
     /// One stored picture: the bytes a timeline row only labels.
-    ///
-    /// The timeline ships a name and a size per picture; a reader who opens one
-    /// row asks for that picture alone, and the answer is the store's own data
-    /// URL. `None` when the Host predates the query, which leaves the row's
-    /// label as the whole of what this client can draw.
     pub fn image(
         &self,
         session_id: SessionId,
@@ -991,10 +872,6 @@ impl RuntimeClient {
     }
 
     /// One page of a session's stored trajectory log, newest page first.
-    ///
-    /// The window's Trajectory tab pages the same Parquet rows; a terminal
-    /// reads them here so it can show the log beyond the message window it
-    /// holds.
     pub fn trajectory_page(
         &self,
         session_id: SessionId,
@@ -1029,8 +906,6 @@ impl RuntimeClient {
     }
 
     /// Load one older page in the timeline form: previews, not whole calls.
-    ///
-    /// A Host that predates the form answers the full page instead.
     pub fn load_older_timeline(
         &self,
         session_id: SessionId,
@@ -1060,10 +935,6 @@ impl RuntimeClient {
     }
 
     /// The workspace's durable memories, listed or recalled.
-    ///
-    /// `None` lists the records newest first, the way the desktop Memory pane
-    /// opens; text runs the kernel's hybrid recall, which is the same ranking a
-    /// turn's context assembly asks for.
     pub fn memories(
         &self,
         query: Option<&str>,
@@ -1080,10 +951,6 @@ impl RuntimeClient {
     }
 
     /// One directory of the workspace the Host serves, or one file in it.
-    ///
-    /// The path is relative to the Host's root and resolved there, so a client
-    /// never joins a path itself and the Host classifies a file before it reads
-    /// it: the terminal refuses exactly what the desktop editor refuses.
     pub fn files(
         &self,
         path: &str,
@@ -1100,12 +967,6 @@ impl RuntimeClient {
     }
 
     /// The workspace's changed files, or one path's comparison.
-    ///
-    /// This is the desktop Diff tab's two answers in one query: no path asks
-    /// what the working copy changed, and a path asks for that file's unified
-    /// comparison. Both are read by the Host's own VCS call, against the same
-    /// baseline its Files tree badges, so a terminal never computes a diff of
-    /// its own.
     pub fn diff(
         &self,
         path: &str,
@@ -1123,10 +984,6 @@ impl RuntimeClient {
 
     /// The delegated child runs one conversation started, or every run this
     /// Host holds when no conversation is named.
-    ///
-    /// The desktop reads the same registry directly, through its task graph
-    /// and header; a client that attached to this Host has no way to see it, so
-    /// the answer travels.
     pub fn subagents(
         &self,
         session_id: Option<SessionId>,
@@ -1140,10 +997,6 @@ impl RuntimeClient {
     }
 
     /// The workspace's durable task board: the desktop Tasks card's data.
-    ///
-    /// The board is workspace-wide, not session-wide, exactly as it is on the
-    /// desktop: a scheduled task outlives the session that created it, so
-    /// scoping the rows to the open session would hide the work still to come.
     pub fn tasks(&self) -> Result<crate::runtime::contract::TaskBoardReport, ClientError> {
         match self.query(None, QueryPayload::Tasks)? {
             QueryResult::Tasks { report } => Ok(report),
@@ -1154,12 +1007,6 @@ impl RuntimeClient {
     }
 
     /// One task's full record: the desktop Tasks card's expanded row.
-    ///
-    /// The board row is the summary; this asks for the record behind it - the
-    /// objective, the dependencies, the caps and the attempt history - so a
-    /// terminal opens the task the desktop opens instead of re-reading a
-    /// one-line row. The Host answers `unknown` for an id no record carries,
-    /// which is a fact the pane shows rather than an error this client raises.
     pub fn task_detail(
         &self,
         id: &str,
@@ -1174,11 +1021,6 @@ impl RuntimeClient {
 
     /// The settings the Host's turns resolve from, as a settings pane reads
     /// them.
-    ///
-    /// `section` names one rail cell; `None` lists every section. The report is
-    /// the Host's own resolution of its settings documents, so a terminal and
-    /// the desktop settings dialog read the same value for the same row instead
-    /// of two reads that could drift.
     pub fn settings(
         &self,
         section: Option<&str>,
@@ -1195,10 +1037,6 @@ impl RuntimeClient {
     }
 
     /// The extensions this build installed, and whether each is in force.
-    ///
-    /// The roster is the extension host's own status rows, so a terminal and
-    /// the desktop settings list cannot disagree about which package is active
-    /// or which tool each one added.
     pub fn extensions(&self) -> Result<crate::runtime::contract::ExtensionsReport, ClientError> {
         match self.query(None, QueryPayload::Extensions)? {
             QueryResult::Extensions { report } => Ok(report),
@@ -1209,9 +1047,6 @@ impl RuntimeClient {
     }
 
     /// The federation node this build runs, its peers and their grants.
-    ///
-    /// The report is the desktop Federation tab's data: the same identity file
-    /// and the same peer store, read through the executor that serves this Host.
     pub fn federation(&self) -> Result<FederationReport, ClientError> {
         match self.query(None, QueryPayload::Federation)? {
             QueryResult::Federation { report } => Ok(report),
@@ -1222,10 +1057,6 @@ impl RuntimeClient {
     }
 
     /// One session's latest sealed review: the desktop Review tab's data.
-    ///
-    /// `change` names the change whose prepared diff the report should carry -
-    /// the id the list printed, or the path a reader typed. Passing `None`
-    /// lists the changeset without building any diff.
     pub fn review(
         &self,
         session_id: SessionId,
@@ -1244,10 +1075,6 @@ impl RuntimeClient {
     }
 
     /// The browser's page: what the agent's browser tools last read.
-    ///
-    /// The browser belongs to the Host process, not to a session, so the query
-    /// names no session and a client shows the same page whichever chat is
-    /// open - the way one desktop window's Browser tab serves every chat.
     pub fn browser(&self) -> Result<crate::runtime::contract::BrowserView, ClientError> {
         match self.query(None, QueryPayload::Browser)? {
             QueryResult::Browser { view } => Ok(*view),
@@ -1258,20 +1085,10 @@ impl RuntimeClient {
     }
 
     /// The Host's live background-job roster.
-    ///
-    /// `session_id` filters to one conversation's jobs, which is the desktop
-    /// header chip's own scope; `None` reads every job the Host holds. The
-    /// roster lives in the executor's memory and is not journalled, so an
-    /// `unsupported` state means this build carries no job registry - not an
-    /// empty roster.
     pub fn jobs(
         &self,
         session_id: Option<SessionId>,
     ) -> Result<crate::runtime::contract::JobReport, ClientError> {
-        // The envelope carries no session, the way the child-run roster's
-        // does not: the filter is the payload's, and a query that named a
-        // conversation in the target would also pull this client into the
-        // Host's discovery sweep for a chat it is not displaying.
         match self.query(None, QueryPayload::Jobs { session_id })? {
             QueryResult::Jobs { report } => Ok(report),
             other => Err(ClientError::Contract(format!(
@@ -1281,10 +1098,6 @@ impl RuntimeClient {
     }
 
     /// One background job's captured output tail.
-    ///
-    /// `max_bytes` bounds the answer: `None` reads the whole ring, which is
-    /// already bounded by the registry. An id the roster no longer holds
-    /// answers `unknown`, a fact the pane shows instead of an error.
     pub fn job_output(
         &self,
         job_id: &str,
@@ -1328,9 +1141,6 @@ impl RuntimeClient {
     }
 
     /// Subscribe to committed events from `cursor` (or from the head).
-    ///
-    /// A `CursorExpired` answer carries the reconciliation snapshot; the caller
-    /// replaces its state with it and resubscribes from `head`.
     pub fn subscribe(&self, cursor: Option<Cursor>) -> Result<Response, ClientError> {
         self.request(Request::Subscribe(Subscribe { cursor }))
     }
@@ -1358,11 +1168,6 @@ fn command_id(request: &Request) -> Option<crate::runtime::ids::CommandId> {
 impl Drop for Inner {
     fn drop(&mut self) {
         self.pending.closed.store(true, Ordering::SeqCst);
-        // The reader thread holds its own clone of the queue, so dropping this
-        // half would not end the connection: the Host would keep serving a
-        // client that is gone until the heartbeat stopped. Closing this end is
-        // what tells it, and the reader thread then reads end of stream and
-        // releases the last mapping.
         if let Ok(writer) = self.writer.lock() {
             writer.close();
         }
@@ -1408,11 +1213,6 @@ fn accepted_operation(outcome: &CommandOutcome) -> Result<String, ClientError> {
 }
 
 /// The outcome of a mutation, read as the success path its caller needs.
-///
-/// A refusal travels back as an `Ok` outcome that carries a rejection, because
-/// nothing was mutated and the answer is still an answer. A terminal that
-/// renders a command's effect therefore has to ask this question first:
-/// `Ok(_)` alone says the Host replied, not that it accepted.
 pub(crate) fn accepted(outcome: &CommandOutcome) -> Result<(), ClientError> {
     match outcome {
         CommandOutcome::Accepted { .. } => Ok(()),
@@ -1470,14 +1270,6 @@ fn read_welcome(frames: &mut FrameReader, reader: &mut Conn) -> Result<Welcome, 
 }
 
 /// The client's end of the connection queue (RFC-015).
-///
-/// `Read` and `Write` are the blocking shape the rest of this file already
-/// speaks, and they keep the two facts a socket gave: a read returns 0 only
-/// after the Host closed its end and the ring is drained, and a write either
-/// lands or fails with a broken pipe. What changed is the cost - a frame is a
-/// copy into shared memory rather than a write syscall - and the failure the
-/// first one carries: a Host that died without closing is noticed by its
-/// heartbeat stopping, not by a signal.
 pub(crate) struct Link {
     queue: Arc<Queue>,
     liveness: Liveness,
@@ -1548,10 +1340,6 @@ impl std::io::Read for Link {
                 return Ok(read);
             }
             if self.queue.peer_closed() {
-                // The close and the last frame are two separate stores, so an
-                // end that already closed may still have published a frame
-                // this round read. Only an empty ring for the whole grace
-                // window is the end of stream.
                 if closed_for >= CLOSE_GRACE {
                     return Ok(0);
                 }
@@ -1622,16 +1410,8 @@ impl FrameReader {
         reader: &mut R,
         limit: usize,
     ) -> Result<Option<Vec<u8>>, std::io::Error> {
-        // self.buf owns every byte read past the previous newline: one read can
-        // carry the tail of this frame and the head of the next, and a buffer
-        // rebuilt per call would throw that tail away.
         let mut chunk = [0u8; 8 * 1024];
         loop {
-            // Only the bytes appended since the last pass can hold the newline.
-            // Searching the whole buffer on every read made one frame quadratic
-            // in its own size: a 3.7 MB timeline frame arrives in ~460 socket
-            // reads, and re-scanning what was already searched cost seconds
-            // before the reader ever got to decode it.
             let newline = self.buf[self.scanned..]
                 .iter()
                 .position(|byte| *byte == b'\n')
@@ -1669,10 +1449,6 @@ impl FrameReader {
 }
 
 /// Whether an error is a Host that does not speak a newer query.
-///
-/// An older Host answers a query it never knew with a protocol rejection;
-/// anything else - a closed socket, a refused access - is a real failure and is
-/// not retried through a second call.
 fn older_host(error: &ClientError) -> bool {
     matches!(error, ClientError::Protocol(_) | ClientError::Rejected(_))
 }

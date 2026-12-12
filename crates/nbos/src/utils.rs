@@ -93,9 +93,6 @@ pub fn parse_merge_strategy(
 }
 
 /// Deepest Python nesting accepted when converting to JSON.
-///
-/// A cyclic Python container would otherwise recurse until the Rust stack
-/// overflows, which aborts the interpreter.
 const MAX_JSON_DEPTH: usize = 64;
 
 pub fn py_to_json(value: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {

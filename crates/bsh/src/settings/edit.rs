@@ -1,25 +1,8 @@
 //! The settings a client may write through the Host.
-//!
-//! A window's Settings dialog edits these fields directly; a terminal has no
-//! form, so the Host offers the same fields as named keys and applies, in one
-//! place, exactly the rules the dialog applies when it reads a field back:
-//! a capacity may carry `K` or `M`, a temperature outside 0 to 2 is refused
-//! rather than clamped, an emptied sampling field means "the model's default"
-//! rather than zero. Keeping the rules here - beside the documents they write -
-//! is what stops the two surfaces from drifting: there is one parser for both.
-//!
-//! Secrets are deliberately absent. A vault entry is written through the vault,
-//! not through a settings key, because a value that travels as a settings row
-//! would also travel back out as one, and a settings report never carries a key.
 
 use super::Settings;
 
 /// The keys this Host accepts, in the order a client lists them.
-///
-/// The report's editable rows carry these ids, so a client never needs a second
-/// vocabulary: the row it draws is the key it sends. [`apply`] refuses a key
-/// outside this list and names the ones it has, so an old client asking for a
-/// removed field is told what replaced it.
 pub(crate) const EDITABLE_KEYS: [&str; 14] = [
     "temperature",
     "max-tokens",
@@ -38,21 +21,10 @@ pub(crate) const EDITABLE_KEYS: [&str; 14] = [
 ];
 
 /// Write one key from its text form, the way the Settings dialog writes a field.
-///
-/// The value arrives as text because that is what a form holds: the reader types
-/// `0.4`, `8K` or a command. Parsing happens here, once, so a client that sends
-/// the text the pane showed writes the value the pane promised. An empty value
-/// is not a special case invented for the terminal: it is the same "clear this
-/// field" the dialog offers, and each key decides whether clearing it means
-/// something.
 pub(crate) fn apply(settings: &mut Settings, key: &str, value: &str) -> Result<(), String> {
     let value = value.trim();
     let agent = &mut settings.workspace.agent;
     match key {
-        // A sampling temperature of NaN parses as a float but cannot be
-        // serialized onto the wire, and a number outside 0 to 2 is not a
-        // sampling value the engine honours, so neither is stored and neither
-        // is silently clamped: the write says what the field needs.
         "temperature" => {
             if value.is_empty() {
                 agent.temperature = None;
@@ -68,11 +40,6 @@ pub(crate) fn apply(settings: &mut Settings, key: &str, value: &str) -> Result<(
                 )),
             }
         }
-        // Zero is not an output cap. Storing "none" is the same fact the
-        // request will carry; storing 0 would reach an endpoint as
-        // `max_tokens: 0`, which every provider rejects. A count too large for
-        // the wire is as unreadable as a word: clamping it would send a value
-        // the reader never typed.
         "max-tokens" => {
             if value.is_empty() {
                 agent.max_tokens = None;
@@ -103,9 +70,6 @@ pub(crate) fn apply(settings: &mut Settings, key: &str, value: &str) -> Result<(
                 "context-budget must be a count such as 131072 or 128K (0 turns the budget off), not '{value}'"
             )),
         },
-        // An emptied verify field is "no command": the desktop stores `None`
-        // for exactly this, and a stored empty string would be run as a blank
-        // shell line.
         "verify-command" => {
             agent.verify_command = (!value.is_empty()).then(|| value.to_string());
             Ok(())
@@ -141,9 +105,6 @@ pub(crate) fn apply(settings: &mut Settings, key: &str, value: &str) -> Result<(
                 "shell-timeout must be a whole number of seconds, not '{value}'"
             )),
         },
-        // The four tool switches the desktop's Tools pane writes. A switch has
-        // no empty form: "off" is a decision, not an absence, so a blank value is
-        // refused instead of guessed at.
         "shell" => {
             agent.bash_enabled = switch(value)?;
             Ok(())
@@ -160,13 +121,6 @@ pub(crate) fn apply(settings: &mut Settings, key: &str, value: &str) -> Result<(
             agent.parallel_tool_calls = switch(value)?;
             Ok(())
         }
-        // Issue #466: the generation-policy round is opt-in. `off`, the shipped
-        // value, records nothing and costs nothing; `observe` writes a decision
-        // without touching the request; `adaptive` lets a validated policy value
-        // through. The switch words are accepted because that is how a reader
-        // enables a feature, and the canonical spelling is what gets stored - but
-        // an invented word is refused rather than resolved to a mode nobody
-        // asked for, because the wrong answer here rewrites the request.
         "generation-policy" => {
             if value.is_empty() {
                 return Err(
@@ -184,9 +138,6 @@ pub(crate) fn apply(settings: &mut Settings, key: &str, value: &str) -> Result<(
                 )),
             }
         }
-        // A cleared base URL is the shipped default, not an empty endpoint: an
-        // empty one makes every search fail with a setup error, and a reader
-        // who empties the field means "put back what it was".
         "web-search-base-url" => {
             settings.global.web_search.base_url = if value.is_empty() {
                 crate::web::DEFAULT_BASE_URL.to_string()
@@ -195,11 +146,6 @@ pub(crate) fn apply(settings: &mut Settings, key: &str, value: &str) -> Result<(
             };
             Ok(())
         }
-        // The tool asks for a count in 1..=MAX_RESULTS and clamps it there
-        // anyway; storing the clamped value keeps the row honest about what the
-        // next search will ask for. Unlike a dialog field, a key that was typed
-        // on purpose cannot silently keep the old value: an unreadable count is
-        // refused so the reader learns the row did not change.
         "web-search-results" => match value.parse::<usize>() {
             Ok(parsed) => {
                 settings.global.web_search.results_per_search =
@@ -219,10 +165,6 @@ pub(crate) fn apply(settings: &mut Settings, key: &str, value: &str) -> Result<(
 }
 
 /// Read a switch the way the Tools pane's toggle writes one.
-///
-/// Both spellings the dialog can produce are accepted - the toggle stores a
-/// bool, and a reader typing a value may use any of these words - but a blank or
-/// invented word is refused: "shell" is either registered or not.
 fn switch(value: &str) -> Result<bool, String> {
     match value.to_ascii_lowercase().as_str() {
         "on" | "true" | "1" | "yes" | "enabled" => Ok(true),
@@ -234,10 +176,6 @@ fn switch(value: &str) -> Result<bool, String> {
 }
 
 /// Whether a key accepts an empty value at all, in the words a client shows.
-///
-/// A terminal types `/set <key>` to clear a field, so a client has to know
-/// which fields clearing means something for before it sends a write that
-/// would only come back refused.
 pub(crate) fn accepts_empty(key: &str) -> bool {
     matches!(
         key,

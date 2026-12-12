@@ -1,8 +1,4 @@
 //! Typed identifiers for the runtime domain.
-//!
-//! Every entity that appears in the Application Contract gets its own type so
-//! a session id cannot be passed where an execution id is expected, and so a
-//! wire representation stays a single documented string.
 
 use std::fmt;
 use std::str::FromStr;
@@ -71,11 +67,6 @@ uuid_id!(MessageId, "Identity of one projected chat message.");
 
 impl MessageId {
     /// Derive an identity from the row a stored transcript carries.
-    ///
-    /// A stored session keeps no message ids: the row is the identity. A
-    /// projection re-read from the same document must mint the same value, or a
-    /// reconnecting client would read every row as a new message, so the mint is
-    /// a name-based UUID over the seed rather than a random one.
     #[must_use]
     pub fn derived(seed: &str) -> Self {
         use sha2::{Digest, Sha256};
@@ -101,10 +92,6 @@ uuid_id!(
 );
 
 /// An operation reference returned when the Host durably accepts a command.
-///
-/// It is opaque to clients: use it to query completion. For a turn it is the
-/// execution id; for a created session it is the session id; for a control it
-/// is the decided approval id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct OperationId(String);
@@ -125,10 +112,6 @@ impl OperationId {
 
 impl WorkspaceId {
     /// Derive the stable workspace identity from a canonical path.
-    ///
-    /// A Host that restarts against the same workspace must serve the same
-    /// workspace identity, otherwise every client's stored ids would address
-    /// a different namespace after the restart.
     #[must_use]
     pub fn derived(seed: &str) -> Self {
         use sha2::{Digest, Sha256};
@@ -166,9 +149,6 @@ impl ActionDigest {
     #[must_use]
     pub fn of<T: Serialize>(action: &T) -> Self {
         use sha2::{Digest, Sha256};
-        // Canonical means "the bytes this crate serializes", not RFC 8785.
-        // Both sides of an approval digest this same structure, so the exact
-        // byte order only has to be stable across versions.
         let bytes = serde_json::to_vec(action).unwrap_or_default();
         let digest = Sha256::digest(bytes);
         let mut text = String::with_capacity(64);

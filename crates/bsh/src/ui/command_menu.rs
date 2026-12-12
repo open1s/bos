@@ -1,23 +1,5 @@
 //! The composer's menu card: the reference's `+` command list and its `@`
 //! reference (`@file` / `@session`) source, in one card.
-//!
-//! The card itself is measured from the reference's `PopupSelectView`
-//! (`docs/ui-mirror/reference/pkgs/dsh-client-ui-commands-client.js`): a card
-//! that spans the input's width, rows carrying a label and an 11px detail, a
-//! search text that filters them locally, and `status.empty` when nothing
-//! matches. The `+` control (`.add`, tooltipped `input.commands` - "Add files or
-//! run commands") opens it on the command source; typing `/` opens the same card
-//! and typing `@` swaps it to the reference source, which the reference
-//! registers as an `inputTriggers` source in
-//! `docs/ui-mirror/reference/pkgs/dsh-client-ui-reference-client.js`
-//! (`trigger: "@"`, `name: "reference"`, `showGroupTitle: false`, candidates
-//! from `fileReferences.list` beside `sessionReferenceResolver.candidates`, and
-//! an `onPick` that either inserts a mention or drills into a directory with
-//! `continue: true`).
-//!
-//! bsh draws the card in the composer itself - not in a kit popup layer - so the
-//! rows are real controls in the element tree, and it lists only what this
-//! harness backs: local rows, workspace files and retained sessions.
 
 use std::path::PathBuf;
 
@@ -56,10 +38,6 @@ pub(crate) const STATUS_PAD_Y: f32 = 7.0;
 pub(crate) const STATUS_FONT: f32 = 12.0;
 
 /// The most rows one card draws.
-///
-/// The index ranks every candidate; the card draws this many, so a query that
-/// matches thousands of paths still costs one bounded list. The status line
-/// reports the full match count, which is what makes the cut honest.
 const MAX_ROWS: usize = 200;
 
 /// One menu row: the reference's own `{ id, label, detail }` option, with what
@@ -150,14 +128,6 @@ pub(crate) fn slash_query(text: &str) -> Option<&str> {
 }
 
 /// The rows one query keeps, best first.
-///
-/// The reference's `filterOptions` was a trimmed, lowercased substring test;
-/// this build splits the two fields by their nature: a NAME is matched as a
-/// subsequence (the needle `ab` matches *a*b*, and the score orders the rows),
-/// while a one-line DESCRIPTION is prose and matches only as a substring, so a
-/// short query cannot drag in every row whose sentence happens to contain its
-/// letters. A name match always outranks a description match, and a blank query
-/// keeps every row in catalog order.
 pub(crate) fn filter_indices(
     entries: &[CommandEntry],
     query: &str,
@@ -173,9 +143,6 @@ pub(crate) fn filter_indices(
         match fuzzy::score(&lang.tr(entry.label), needle) {
             Some(score) => label_hits.push((index, score)),
             None => {
-                // A description is prose: it matches as a substring, not as a
-                // scattered subsequence, so a short query cannot drag in every
-                // row whose one-liner happens to contain its letters.
                 if !fuzzy::substring_runs(&lang.tr(entry.detail), needle).is_empty() {
                     detail_hits.push(index);
                 }
@@ -192,10 +159,6 @@ pub(crate) fn filter_indices(
 
 /// One scored row, or none when the needle matches neither the label nor the
 /// detail.
-///
-/// The label wins the score, so a row whose NAME matches is never described as
-/// a description match; the detail is only tried when the label does not
-/// match at all.
 fn scored_row(
     id: String,
     label: String,
@@ -246,10 +209,6 @@ fn scored_row(
 }
 
 /// Whether a watcher event names a path the index never lists.
-///
-/// Checked per path COMPONENT, not by substring: an event for the `.bsh`
-/// directory itself (created when the ignore rules are first loaded) must not
-/// trigger a rescan, and on Windows a path may spell the separator either way.
 fn unindexed_path(path: &std::path::Path) -> bool {
     path.components().any(|component| {
         matches!(
@@ -269,11 +228,6 @@ fn unindexed_path(path: &std::path::Path) -> bool {
 }
 
 /// Split a reference query into the directory scope and the needle.
-///
-/// `src/u` searches under `src` for `u`; `src/` browses `src`; a bare
-/// `supal` searches the whole workspace. The scope is a PREFIX OF THE TEXT the
-/// reader sees, which is what makes a drill something to backspace out of
-/// instead of a hidden mode.
 pub(crate) fn split_scope(query: &str) -> (&str, &str) {
     match query.rfind('/') {
         Some(index) => (&query[..index], &query[index + 1..]),
@@ -336,16 +290,8 @@ pub(crate) enum CardAction {
     /// Replace the trigger token with this mention and close the card.
     Insert(String),
     /// Switch to the session this row names.
-    ///
-    /// A session is a CONVERSATION, not a path: picking one in the reference
-    /// card opens it. The picker's `@query` is not a message reference, so it
-    /// is consumed with the card (the same rule as Escape).
     OpenSession(String),
     /// Write one extension command's `/name ` annotation and close the card.
-    ///
-    /// The command's template is not inserted: the send composes it with the
-    /// words the reader types after the annotation
-    /// ([`crate::command_invocation`]).
     Extension(String),
     /// Replace the trigger token with this directory mention and keep the card
     /// open, so the next query lists inside that directory (the reference's
@@ -406,10 +352,6 @@ pub(crate) struct CommandMenu {
     pub(crate) trigger: Option<Trigger>,
     pub(crate) active: usize,
     /// The rows the last draft change (or index install) computed.
-    ///
-    /// A frame and a key press read THIS list. Neither may walk the
-    /// filesystem: the reference source used to call the walk from `render`,
-    /// from every arrow press and again from `run_row`.
     pub(crate) rows: Vec<CardRow>,
     /// How many candidates matched before [`MAX_ROWS`] cut the list.
     pub(crate) matched: usize,
@@ -453,10 +395,6 @@ impl CommandMenu {
     /// active token carries, and closes when there is none. The reference's
     /// trigger component opens on the character and closes with the token, so a
     /// `+`-opened card also closes once ordinary text is typed.
-    ///
-    /// A slash as the FIRST character belongs to the slash palette instead, so
-    /// the plus card stands down there rather than stacking underneath it. A
-    /// mid-draft slash token (`hello /set`) is still this card's trigger.
     pub(crate) fn sync(&mut self, text: &str) {
         if super::slash_palette::slash_palette_query(text).is_some() {
             self.close();
@@ -501,11 +439,6 @@ pub(crate) fn toggle_action(shell: &mut Shell, window: &mut Window, cx: &mut Con
     // closes it, so the two cards can never be on screen together.
     shell.slash.close();
     shell.command_menu.toggle();
-    // The card's keys are intercepted only while the composer holds them, so the
-    // press has to put them there. A click on the + control focuses the BUTTON,
-    // which left the arrows doing nothing at all on this path - the card opened
-    // by the + could only be driven by pointer, while the one opened by `@` was
-    // already keyboard-driven because that path focuses the field itself.
     if shell.command_menu.open {
         let handle = shell.composer.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
@@ -614,9 +547,6 @@ impl Shell {
         let mut card = div()
             .debug_selector(|| "composer-command-menu".to_string())
             .absolute()
-            // Measured `.card{bottom:calc(100% + 4px)}`: ABOVE the composer
-            // card, not 4px off its own bottom, which put the list over the
-            // field it belongs to.
             .bottom(relative(1.0))
             .mb(px(CARD_GAP))
             .left(px(0.0))
@@ -646,11 +576,6 @@ impl Shell {
     }
 
     /// What the card's status line says, when it has something true to say.
-    ///
-    /// The line exists for the two states a list cannot show by itself: a first
-    /// build that has not finished ("Indexing…"), and a scan that failed. The
-    /// match count appears only while a query is present, so a clean browse is
-    /// not decorated with a number nobody asked for.
     fn command_status(&self) -> Option<SharedString> {
         if self.command_menu.trigger != Some(Trigger::Reference) {
             return None;
@@ -713,9 +638,6 @@ impl Shell {
             }
             CardAction::OpenSession(id) => {
                 self.command_menu.close();
-                // The `@query` was a picker filter, not a message reference:
-                // switching sessions must not leave it in the composer. Text
-                // before the token is the reader's own and stays.
                 self.consume_reference_token(window, cx);
                 self.sync_file_index(cx);
                 self.open_session(&id, window, cx);
@@ -738,12 +660,6 @@ impl Shell {
     }
 
     /// The File row's action: link a workspace file (or a line range of one).
-    ///
-    /// It opens the SAME `@` reference card the reader gets by typing `@`,
-    /// with a bare `@` token in the draft, so one picker and one grammar own
-    /// every file reference. The card's pick then replaces the `@` with the
-    /// canonical mention; a range typed after the path (`#L12-L20`) travels
-    /// with it.
     pub(crate) fn begin_file_reference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_composer_text("@", window, cx);
         self.command_menu.open = true;
@@ -757,16 +673,6 @@ impl Shell {
     }
 
     /// Write one extension command's `/name ` annotation into the draft.
-    ///
-    /// The annotation is the COMMAND, not its template: the template is the
-    /// prompt body and belongs to the request the send composes. Three draft
-    /// shapes are handled, so a picked row is never a silent no-op:
-    ///
-    /// - the `/query` the row was picked under is replaced by the annotation;
-    /// - an empty draft becomes the annotation plus the caret;
-    /// - words the reader already typed - the `+` card can open over a draft -
-    ///   are kept AFTER the annotation, because a command token resolves only
-    ///   at the start of a message.
     pub(crate) fn insert_extension_command(
         &mut self,
         name: &str,
@@ -788,9 +694,6 @@ impl Shell {
         } else {
             format!("{annotation}{remainder}")
         };
-        // The reader continues typing the command's input, so the composer owns
-        // the keys again and the caret parks after the annotation (a multi-line
-        // editor resets its selection to 0..0 on a write while unfocused).
         let handle = self.composer.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         self.set_composer_text(&next, window, cx);
@@ -869,18 +772,12 @@ impl Shell {
         let query = at_query(&self.composer_value).unwrap_or("");
         let quoted = query.starts_with('"');
         let raw = query.trim_start_matches('"');
-        // A line-range suffix is part of the reference, not part of the path it
-        // matches: the query lists files by their path and the pick inserts the
-        // range back.
         let (path_query, range) = crate::reference::split_range(raw);
         let (scope, needle) = split_scope(path_query);
         let mut rows: Vec<CardRow> = Vec::new();
         let mut matched: usize;
         let mut truncated = false;
 
-        // The file block. A blank needle BROWSES the scope's own children;
-        // anything else searches the whole subtree, so a nested file is found
-        // by its own name without the reader typing the folders above it.
         if needle.is_empty() {
             let children = self.file_index.children(scope);
             matched = children.len();
@@ -895,9 +792,6 @@ impl Shell {
             let candidates: Vec<&Entry> = self.file_index.under(scope).collect();
             let mut hits = fuzzy::rank(needle, candidates.iter().map(|entry| entry.rel.as_str()));
             matched = hits.len();
-            // Score first; on an equal score a folder wins, then the filtered
-            // list's own order (the index is sorted by path, so this is
-            // deterministic without a second sort key).
             hits.sort_by(|left, right| {
                 right
                     .score
@@ -922,12 +816,6 @@ impl Shell {
             };
         }
 
-        // The session block: the same matcher over the titles, so a session is
-        // found by a partial title exactly as a path is found by a partial path.
-        //
-        // The filter is the sidebar's own: archived chats, subagent runs and
-        // chats whose workspace is no longer registered are not rows a reader
-        // can open, so offering them in a picker would be a dead action.
         let workspaces = &self.state.settings.global.workspaces;
         let sessions: Vec<&crate::model::Session> = self
             .state
@@ -995,9 +883,6 @@ impl Shell {
             Some((start, end)) if !entry.dir => format!("L{start}-{end}"),
             _ => parent.to_string(),
         };
-        // The match is against the full relative path; split its character
-        // indices across the label (the basename) and the detail (the parent
-        // path) so each drawn piece highlights only the characters it shows.
         let name_start = entry.rel.len() - name.len();
         let label_runs = fuzzy::runs_in(&entry.rel, chars, name_start..entry.rel.len());
         let detail_end = parent.len();
@@ -1050,12 +935,6 @@ impl Shell {
 
     /// Escape on the reference card: close it and take its trigger token out of
     /// the draft.
-    ///
-    /// The picker owns the `@query` it was opened with, so dismissing it must
-    /// leave no picker text in the composer: `hello @alp` becomes `hello`, and
-    /// a lone `@alp` becomes empty. A `+`-opened card has no token to remove,
-    /// and a `/` token belongs to the slash palette's own Escape, so only an
-    /// `@` token is consumed.
     pub(crate) fn dismiss_command_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.command_menu.close();
         self.consume_reference_token(window, cx);
@@ -1064,10 +943,6 @@ impl Shell {
     }
 
     /// Remove the active `@query` from the draft, keeping the text before it.
-    ///
-    /// Both dismissal and a session switch call this: the picker's query is a
-    /// filter, not a reference the reader wrote, so it must never survive the
-    /// card. Prose before the token is untouched.
     fn consume_reference_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer_value.clone();
         let start = trigger_start(&text);
@@ -1078,10 +953,6 @@ impl Shell {
     }
 
     /// Recompute the open card's rows from the current draft and index.
-    ///
-    /// This is the ONE place rows are built outside a test. The composer's
-    /// change listener calls it, an installed index calls it, and a drill calls
-    /// it; a frame and a key press never do.
     pub(crate) fn refresh_command_rows(&mut self, cx: &mut Context<Self>) {
         let Some(trigger) = self.command_menu.trigger else {
             self.command_menu.rows.clear();
@@ -1096,10 +967,6 @@ impl Shell {
 
     /// Keep the reference card's workspace index and watcher in step with the
     /// draft.
-    ///
-    /// Starting the index is a SIDE EFFECT of the card opening, not of a
-    /// frame: this runs from the composer's change listener, from the File
-    /// row, from a drill, and from the index's own completion.
     pub(crate) fn sync_file_index(&mut self, cx: &mut Context<Self>) {
         let wanted =
             self.command_menu.open && self.command_menu.trigger == Some(Trigger::Reference);
@@ -1114,25 +981,12 @@ impl Shell {
     }
 
     /// Scan the workspace off the UI thread and install the result.
-    ///
-    /// The walk is blocking filesystem work, so it never runs on the UI thread:
-    /// GPUI's background executor owns it, which also keeps the completion on
-    /// the executor that scheduled it (a plain thread with a channel would wake
-    /// this foreground task from a foreign thread). The generation is checked
-    /// on install, so a result for an older root or an older build cannot
-    /// replace a newer one.
     fn start_index_build(&mut self, root: PathBuf, generation: u64, cx: &mut Context<Self>) {
         #[cfg(test)]
         {
             self.index_builds += 1;
         }
         let task = cx.spawn(async move |this, cx| {
-            // The walk is blocking filesystem work, so it belongs on the
-            // background executor (never on the UI thread). A plain thread and
-            // an async channel would also work in production, but the send
-            // would wake this foreground task from a foreign thread, which
-            // gpui's test scheduler rejects as nondeterministic; the executor's
-            // own spawn keeps the wake on the executor that owns it.
             let result = cx
                 .background_executor()
                 .spawn(async move { crate::workspace_index::scan(&root) })
@@ -1149,10 +1003,6 @@ impl Shell {
     }
 
     /// Watch the workspace while the reference card is open.
-    ///
-    /// The Files pane's watcher is the pattern: notify's own thread sends, a
-    /// foreground task debounces and rescans. Only the card's lifetime pays for
-    /// it, so a workspace the reader is not picking from is not watched.
     fn start_index_watch(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         if self.index_watch.is_some() && self.index_watch_root.as_deref() == Some(root.as_path()) {
             return;
@@ -1191,11 +1041,6 @@ impl Shell {
         let close_rx = rx.clone();
         let task = cx.spawn(async move |this, cx| {
             loop {
-                // notify calls back on its own thread. Receiving here on the
-                // foreground executor would wake this task from that thread,
-                // which gpui's test scheduler rejects as nondeterministic; a
-                // background receive keeps the wake on the executor that owns
-                // it, and the debounce below still runs on the foreground.
                 let receiver = rx.clone();
                 let received = cx
                     .background_executor()

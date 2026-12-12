@@ -1,7 +1,4 @@
 //! One model, two composition levels, over tools that really exist.
-//!
-//! The catalogue is built from the engine's own registry, so these cases pin
-//! the connection between a registered tool and a resolved composition.
 
 use std::sync::Arc;
 

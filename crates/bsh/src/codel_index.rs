@@ -66,19 +66,12 @@ pub(crate) fn store_root(root: &Path) -> PathBuf {
 }
 
 /// This workspace's codel identity, created once and reused after that.
-///
-/// The id lives inside the worktree, so two worktrees of one repository keep
-/// separate graphs. It is also what the `codel` tool reads, which is why the
-/// manual build and the tool's own build land on the same store.
 pub(crate) fn workspace_id(root: &Path) -> WorkspaceId {
     let directory = root.join(CODEL_DIR);
     let path = directory.join(ID_FILE);
     if let Ok(text) = std::fs::read_to_string(&path)
         && let Ok(id) = text.trim().parse()
     {
-        // Read-only here on purpose: an existing marker is not rewritten, but
-        // the folder still gets its ignore file, which is what makes an
-        // already-indexed worktree clean in `git status`.
         let _ = codel_mcp::codel::store::keep_untracked(&directory);
         return id;
     }
@@ -90,16 +83,6 @@ pub(crate) fn workspace_id(root: &Path) -> WorkspaceId {
 
 /// Rebuild `root`'s index from source, ignoring any stored generation, and hand
 /// back the graph the build produced.
-///
-/// The graph is the caller's to keep: the `codel` tool's `index` action installs
-/// it as its cached workspace, so the search that follows the rebuild answers
-/// from the sources it just parsed instead of the generation it held before.
-///
-/// # Errors
-///
-/// Returns the reader-facing reason when the workspace cannot be opened, the
-/// stored generation cannot be dropped, or the build fails. The index is left
-/// as it was unless the new generation was published.
 pub(crate) fn rebuild_graph(root: &Path) -> Result<codel_mcp::workspace::WorkspaceGraph, String> {
     let id = workspace_id(root);
     let host = HostContext {
@@ -111,10 +94,6 @@ pub(crate) fn rebuild_graph(root: &Path) -> Result<codel_mcp::workspace::Workspa
 }
 
 /// Rebuild `root`'s index from source and report what the build found.
-///
-/// # Errors
-///
-/// The same failures [rebuild_graph] reports.
 pub(crate) fn rebuild(root: &Path) -> Result<IndexReport, String> {
     let graph = rebuild_graph(root)?;
     Ok(IndexReport::of(root, &graph))

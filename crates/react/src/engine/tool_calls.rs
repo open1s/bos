@@ -22,20 +22,10 @@ impl<A: ReActApp> ReActEngine<A> {
     ];
 
     /// Whether a failed call may be retried without risking a side effect.
-    ///
-    /// Two conditions, both conservative: the failure names a transient cause,
-    /// and the tool DECLARES read-only side effects. An undeclared tool, or one
-    /// declaring write/process/network/spend/auth, keeps the single attempt it
-    /// has always had: a retried edit is a second edit.
     fn retryable_tool_failure(&self, name: &str, error: &ReactError) -> bool {
         if Self::TRANSIENT_TOOL_RETRIES == 0 {
             return false;
         }
-        // A classified failure answers directly; a message-only failure keeps
-        // the older text rule. A timeout is not retryable in general (the
-        // operation may have started), but this path only runs for tools whose
-        // declared side effects are all "read", so repeating one cannot
-        // duplicate a change.
         let transient = match error {
             ReactError::ToolFailure(failure) => {
                 failure.retryable()
@@ -63,11 +53,6 @@ impl<A: ReActApp> ReActEngine<A> {
 
     /// Run a tool, retrying a declared read-only tool once after a transient
     /// failure.
-    ///
-    /// A broken environment cannot be made to allow the work, but a timeout or
-    /// a reset connection is often gone on the next attempt. The retry is
-    /// deliberately narrow so it can never duplicate a side effect, and the
-    /// attempt is logged so a host can see it.
     pub async fn run_tool_resilient(
         &self,
         name: &str,
@@ -106,9 +91,6 @@ impl<A: ReActApp> ReActEngine<A> {
             // If cancel was requested between register and tool execution,
             // skip running the tool entirely.
             if !self.run_manager.is_running(&cid) {
-                // The tool name makes this payload a result-contract record,
-                // so the envelope reads the cancellation instead of treating a
-                // skipped call as a success.
                 return Ok(serde_json::json!({
                     "tool": name,
                     "status": "cancelled",
@@ -133,13 +115,6 @@ impl<A: ReActApp> ReActEngine<A> {
 
     /// The identity hooks, bus events and the failure guard observe for one
     /// call.
-    ///
-    /// A proxy tool (see [`crate::tool::registry::Tool::proxy_target`])
-    /// forwards a call to another registered tool, and the outside world must
-    /// see the tool that actually did the work: policy rules, hook payloads,
-    /// telemetry and the repeated-failure guard are all keyed by name. A call
-    /// that is not proxied keeps its own name and a copy of its arguments, so a
-    /// hook can rewrite them uniformly either way.
     pub(crate) fn call_identity(&self, name: &str, args: &Value) -> (String, Value) {
         match self
             .tools
@@ -152,10 +127,6 @@ impl<A: ReActApp> ReActEngine<A> {
     }
 
     /// Put the arguments a hook was shown back where a proxy reads them.
-    ///
-    /// A dispatcher carries its target's arguments under `args`; a hook that
-    /// rewrote them must have that change reach the tool, not only the payload
-    /// the hook saw.
     pub(crate) fn write_proxy_args(args: &mut Value, hooked: Value) {
         if let Some(object) = args.as_object_mut() {
             object.insert("args".to_string(), hooked);

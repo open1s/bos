@@ -1,8 +1,5 @@
 //! A tiny HTTP/1.1 mock server that emulates both the OpenAI Chat Completions
 //! and Responses APIs for hermetic end-to-end tests.
-//!
-//! It records every request (path + JSON body) and lets the test supply a
-//! handler that returns either a complete JSON reply or an SSE stream.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};

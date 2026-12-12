@@ -1,10 +1,4 @@
 //! Cross-platform tool execution conformance (issue #313).
-//!
-//! Every platform-sensitive tool runs through the shared hostkit process
-//! runtime and the resolved shell backend. This suite exercises that contract
-//! through the REAL production paths (shell_backend + JobRegistry) on whichever
-//! host CI runs on, so a no-op or Unix-only regression fails on that host. It is
-//! deliberately not cfg-gated to Unix.
 
 use std::time::Duration;
 

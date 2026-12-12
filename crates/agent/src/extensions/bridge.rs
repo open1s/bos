@@ -1,48 +1,4 @@
 //! The DeepSeek Harness host-entry bridge.
-//!
-//! This module is the one adapter seam for an IMPERATIVE package entry. Both
-//! standards reach it: a DSH package host entry and any future imperative
-//! Codex surface run through the same [`BridgeManifest`] ->
-//! [`BridgeSession`] -> [`Contribution`] path. There is deliberately no
-//! second imperative path.
-//!
-//! # What runs
-//!
-//! A trusted package entry file is executed by Node in a subprocess that
-//! speaks a line-delimited JSON protocol over stdio. The subprocess source is
-//! the sibling asset `bridge/dsh-host-shim.js`, embedded with
-//! [`include_str!`] and written to a scratch directory at each load, so the
-//! host carries no runtime file dependency. Nothing runs at import time: the
-//! child is started by [`BridgeSession::start`], and a package that is not
-//! trusted never reaches this module at all (the caller applies the trust
-//! gate).
-//!
-//! # The honest security story
-//!
-//! **A Node subprocess is not a security boundary.** The child runs with the
-//! calling user privileges: it can read and write their files, open sockets,
-//! and spawn its own children. The shim refuses the DSH *host services* a
-//! plugin would use to reach the host own state (`ctx.fs`, `ctx.credentials`,
-//! `ctx.settings`, `ctx.llm`, `ctx.subprocess`), but a plugin that imports
-//! `node:fs` directly ignores those seams entirely.
-//!
-//! What actually protects the user:
-//!
-//! 1. **The trust gate.** Only a package the reader has explicitly trusted is
-//!    executed. An untrusted package is parsed declaratively and its entry is
-//!    refused with a named [`Refusal`]; no process is started.
-//! 2. **Path confinement.** The entry must resolve inside the package root, so
-//!    a manifest cannot point the loader at `/bin/sh`.
-//! 3. **Bounded resources.** The child output is capped ([`MAX_FRAME_BYTES`],
-//!    [`MAX_OUTPUT_BYTES`]), every request has a deadline, and the child is
-//!    killed when the session drops.
-//! 4. **No host secret on the wire.** The protocol carries contribution
-//!    metadata and tool arguments only; the host never sends a credential down
-//!    it.
-//!
-//! A reader who wants a real boundary needs an OS sandbox (a container, a
-//! `sandbox-exec` profile, a separate uid), which this crate does not build.
-//! The limit is stated here rather than implied away.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -71,11 +27,6 @@ pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 4096;
 
 /// Longest a host entry may run inside a load before it is killed.
-///
-/// Measured against the shipped packages: the DeepSeek Harness reference
-/// gives a plugin fiber no explicit budget, but every shipped entry apply is
-/// registration work. Twenty seconds is generous for that and still short
-/// enough that a plugin which blocks on a network call does not hang a turn.
 pub const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Longest one bridged tool call may take.
@@ -84,8 +35,6 @@ pub const INVOKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Environment variable naming the interpreter the bridge runs the shim with.
 pub const NODE_ENV_VAR: &str = "BOS_BRIDGE_NODE";
 /// Why the bridge could not run a package entry, or refused to.
-///
-/// Every variant is a named refusal: a caller renders it, never swallows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeRefusal {
     /// No Node interpreter was found, so an imperative entry cannot be run.
@@ -309,20 +258,6 @@ impl BridgeOptions {
 }
 
 /// Find a Node interpreter.
-///
-/// 1. `$BOS_BRIDGE_NODE`, when it names an existing file.
-/// 2. [`hostkit::programs::executable`]: the one cross-platform program
-///    search (`$BOS_NODE`, manager selection, installed versions, shims,
-///    `PATH`, system prefixes).
-///
-/// The search is a filesystem probe: a host that finds nothing records
-/// [`BridgeRefusal::NoInterpreter`] and starts no process.
-///
-/// No other application's bundle is probed. The DeepSeek Harness
-/// `runtime/bin/node` is a launcher that execs
-/// `$DSH_DESKTOP_NODE_EXECUTABLE`, a variable only that application sets, so
-/// borrowing it made a Cordis package exit with status 127 wherever BSH or a
-/// test ran without that environment.
 pub fn find_interpreter() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var(NODE_ENV_VAR) {
         let path = PathBuf::from(explicit);
@@ -462,9 +397,6 @@ impl BridgeSession {
             let frame = match self.read_frame(self.options.load_timeout, "load") {
                 Ok(frame) => frame,
                 Err(error) => {
-                    // A failed load is terminal. Nothing the plugin announced
-                    // before it is kept: a partial load is the silent
-                    // half-capability this substrate exists to prevent.
                     self.kill();
                     return Err(error);
                 }
@@ -656,11 +588,6 @@ impl BridgeSession {
             })
     }
     /// Read one frame, honouring a deadline.
-    ///
-    /// The read runs on a helper thread because a blocking pipe read has no
-    /// timeout of its own. When the deadline expires the child is killed, which
-    /// closes the pipe and releases the reader; the thread is then joined, so a
-    /// timeout leaks no thread and no process.
     fn read_frame(
         &mut self,
         timeout: Duration,
@@ -769,10 +696,6 @@ pub fn bounded(text: &str, max: usize) -> String {
 }
 /// Check that the entry stays inside the package root and exists.
 pub fn resolve_entry(root: &Path, entry: &Path) -> Result<PathBuf, BridgeRefusal> {
-    // BOTH sides are canonicalised before the comparison. On macOS `/var` is a
-    // symlink to `/private/var`, so a canonical entry under a non-canonical root
-    // compares as OUTSIDE the package and every scratch-directory load fails this
-    // check. The containment test must compare like with like.
     let canonical_root = root
         .canonicalize()
         .map_err(|error| BridgeRefusal::BadEntry {
@@ -869,24 +792,6 @@ fn refused_feature_for(kind: &str) -> RefusedFeature {
     }
 }
 /// A process-wide pool of live plugin bridge sessions, keyed by package id.
-///
-/// A bridged tool is only CALLABLE while the plugin's process is alive, so the
-/// session cannot be owned by the manifest parse that produced it: a build reads
-/// the package on every turn, and a fresh child per turn would multiply
-/// processes and lose any state the plugin accumulated. The pool is therefore
-/// keyed by `(id, root)` and REUSED: a second build for the same package finds
-/// the running session instead of spawning another.
-///
-/// What invalidates an entry:
-///
-/// - the package is disabled or uninstalled (it is not asked for, so
-///   [`BridgePool::retain`] drops it and the child exits);
-/// - its path changes (a reinstall elsewhere is a different key);
-/// - its trust is withdrawn (the build no longer asks for it);
-/// - the process dies on its own, which the next call discovers.
-///
-/// An UNTRUSTED package never reaches this pool, because the loader refuses its
-/// entry before a session is ever created.
 #[derive(Default)]
 pub struct BridgePool {
     entries: HashMap<String, PooledSession>,
@@ -951,10 +856,6 @@ impl BridgePool {
     }
 
     /// Drop every session whose id the predicate rejects, stopping its child.
-    ///
-    /// The caller passes the packages this build actually asked for, so a
-    /// disabled, uninstalled, untrusted or moved package loses its process
-    /// rather than lingering as an invisible child.
     pub fn retain(&mut self, keep: impl Fn(&str, &Path) -> bool) {
         let stale: Vec<String> = self
             .entries
@@ -987,12 +888,6 @@ impl BridgePool {
 }
 
 /// Shut a shared session down when this is the last handle to it.
-///
-/// A `BridgedTool` holds its own `Arc`, so a pool that has been dropped but
-/// whose tools are still on an agent cannot force the child closed from here;
-/// it drops the handle and lets `Drop` do it when the last user goes. That is
-/// the correct ordering: a tool whose session was torn down under it would
-/// fail on the next call, and an agent built this turn may still be running.
 fn shutdown_shared(session: Arc<Mutex<BridgeSession>>) {
     if let Ok(session) = Arc::try_unwrap(session) {
         match session.into_inner() {
@@ -1002,11 +897,6 @@ fn shutdown_shared(session: Arc<Mutex<BridgeSession>>) {
     }
 }
 /// A [`react::tool::Tool`] backed by a live bridge registration.
-///
-/// The tool is CALLABLE: its `run` sends one invocation frame and returns what
-/// the plugin `execute` returned. The session is shared behind a mutex because
-/// one plugin registrations all speak on one stdio pipe, so two concurrent
-/// calls serialise rather than interleaving frames.
 pub struct BridgedTool {
     name: String,
     description: String,
@@ -1058,10 +948,6 @@ impl react::tool::Tool for BridgedTool {
 }
 
 /// Turn a bridge manifest into substrate contributions.
-///
-/// This is the mapping table in code: a bridged registration and a declarative
-/// file land in the SAME [`Contribution`] variants, so the registry, the agent
-/// install, and the refusal list have one implementation.
 pub fn contributions_from(
     manifest: &BridgeManifest,
     session: Arc<Mutex<BridgeSession>>,
@@ -1206,10 +1092,6 @@ pub struct BridgedExtension {
 }
 
 /// Load a package entry and lower it onto contributions.
-///
-/// The single entry point both standards use. `root` is the package directory,
-/// `entry` the manifest-declared path, and `standard` the standard being read
-/// (kept so a future Codex imperative surface reuses this function unchanged).
 pub fn load_entry(
     root: &Path,
     entry: &Path,

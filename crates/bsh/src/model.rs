@@ -1,7 +1,4 @@
 //! The chat data model, persisted as JSON under ~/.bos/bsh/sessions/.
-//!
-//! Framework-free: the runner reads these records, the shell renders them, and
-//! nothing here depends on GPUI or on the agent runtime.
 
 use serde::{Deserialize, Serialize};
 
@@ -9,9 +6,6 @@ pub(crate) use agent::goal::Goal;
 pub(crate) use agent::tools::{PlanItem, PlanStatus, PlanStore};
 
 /// The change-then-verify evidence one goal round has accumulated.
-///
-/// Stored beside the session document so the window and a terminal share one
-/// answer, and a restart does not forget that a change still needs a check.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct GoalProgress {
     /// The goal identity the evidence belongs to.
@@ -56,9 +50,6 @@ pub(crate) struct ToolEvent {
 }
 
 /// What one compaction did, as the command reports it.
-///
-/// The counts are the commit figures the shipped contract reports: how many
-/// history items the checkpoint replaced and how many tokens it freed.
 #[derive(Debug, Clone)]
 pub(crate) struct CompactionReport {
     /// Transcript rows the checkpoint replaced.
@@ -73,12 +64,6 @@ pub(crate) struct CompactionReport {
 }
 
 /// One compaction the session has been through, as a dated record.
-///
-/// The transcript keeps every row it folded - the checkpoint only replaces the
-/// MODEL's view - so this is what lets the reader see that a compaction
-/// happened, how much history it condensed, and what the model was told in its
-/// place. The reference draws exactly this marker at the checkpoint event -
-/// after the retained tail - and expands to the same summary text.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CompactionRecord {
     /// Unix seconds when the compaction finished.
@@ -94,23 +79,11 @@ pub(crate) struct CompactionRecord {
     #[serde(default)]
     pub(crate) manual: bool,
     /// The GLOBAL transcript slot the checkpoint event occupied at commit.
-    ///
-    /// The reference anchors the marker at the checkpoint event's sequence, so
-    /// it sits AFTER the retained tail and before any message added later. bsh
-    /// persists `loaded_from + messages.len()`-style global slot at commit so a
-    /// restart that loads only the tail can still place it; a record written
-    /// before this field existed defaults to zero, which draws it at the end
-    /// rather than hiding it above a boundary the reader may not be looking at.
     #[serde(default)]
     pub(crate) after: usize,
 }
 
 /// One `/compact` command as the transcript draws it.
-///
-/// The reference logs `command/run` and `command/done`, so its command card is
-/// rebuilt after a reload; this is the one command row bsh keeps, with the same
-/// lifecycle. A landed compaction clears it, because the checkpoint marker
-/// takes its place - exactly the reference's `CompactionCommandCard` rule.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CompactCommand {
     /// Unix seconds when the command started.
@@ -121,10 +94,6 @@ pub(crate) struct CompactCommand {
 }
 
 /// The text one `/compact` command ended with.
-///
-/// The wording is the command package's own, resolved through the locale at the
-/// moment the result lands. `error` is the reference's command state: a
-/// `kind: "error"` result draws its summary in the error colour.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CompactOutcome {
     /// The outcome line the transcript shows.
@@ -150,14 +119,9 @@ pub(crate) struct MessageUsage {
     /// Completion tokens billed for this turn.
     pub(crate) completion_tokens: u64,
     /// Prompt tokens the provider served from its cache.
-    ///
-    /// Older session files predate this field, so it defaults to unknown.
     #[serde(default)]
     pub(crate) cached_tokens: u64,
     /// The model this turn ran against.
-    ///
-    /// Recorded when the usage lands, so a session that switched models keeps
-    /// the figure per turn; older session files load it as empty.
     #[serde(default)]
     pub(crate) model: String,
 }
@@ -171,12 +135,6 @@ impl MessageUsage {
 
 /// What a whole session cost, in the reference's own prompt-side buckets plus
 /// the output side.
-///
-/// The usage pill and its dialog read these. The reference sums its durable
-/// `tokenUsage` projection over the whole log, so its cache hit is
-/// session-wide rather than the last turn's. Providers bsh talks to report no
-/// separate cache-write bucket, which is why that field has no twin here - the
-/// reference hides its own row when the count is zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct UsageSummary {
     /// Prompt tokens the provider did not serve from cache.
@@ -205,30 +163,15 @@ impl UsageSummary {
 }
 
 /// The reference's fixed-density token heuristic.
-///
-/// `dsh-token-meter`'s `estimate.js` prices every model-visible node it cannot
-/// bill for exactly: four characters to a token, four tokens of JSON framing per
-/// content block, and four more for a message's role field. Its
-/// `contextBreakdown` is documented as the context's *composition*, not its
-/// provider-billed size, which is why the meter prints these figures with a `~`.
 pub(crate) const CHARS_PER_TOKEN: usize = 4;
 /// Per-block structural overhead for JSON framing.
 pub(crate) const BLOCK_OVERHEAD: u64 = 4;
 /// Role-field framing overhead added to every priced message.
 pub(crate) const ROLE_OVERHEAD: u64 = 4;
 /// The heuristic price of one attached image.
-///
-/// A provider bills an image by its decoded pixels, not by the length of its
-/// data URL, so pricing the base64 here would overstate a screenshot by an
-/// order of magnitude. A fixed mid-size image price keeps the meter and the
-/// compaction trigger from treating an attachment as free.
 pub(crate) const IMAGE_TOKENS: u64 = 1_500;
 
 /// The heuristic price of one present content block.
-///
-/// The reference measures its string lengths in UTF-16 units; a scalar count is
-/// the same number for everything below the astral planes, and unlike a byte
-/// count it does not double CJK text.
 pub(crate) fn price_block(chars: usize) -> u64 {
     chars.div_ceil(CHARS_PER_TOKEN) as u64 + BLOCK_OVERHEAD
 }
@@ -254,11 +197,6 @@ pub(crate) fn price_tools(json_chars: usize) -> u64 {
 }
 
 /// The heuristic composition of the retained context.
-///
-/// The reference's `contextBreakdown` projection splits the surface it would
-/// send into the system prompt, the tool schemas of the latest request header,
-/// and every other visible node. These are the same three buckets under the same
-/// heuristic, so the meter's bar and legend have the reference's shape.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ContextBreakdown {
     /// The rendered system prompt.
@@ -304,12 +242,6 @@ impl ContextBreakdown {
 }
 
 /// When one turn ran, in wall-clock milliseconds since the epoch.
-///
-/// The trajectory places every record on a real time axis, so a message needs
-/// its own clock: when the turn opened, when the model's first visible output
-/// arrived, and how long the turn took once it settled. All three are absent on
-/// records written before this existed, which is why the view reports an
-/// unavailable duration rather than a fabricated zero.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MessageTiming {
     /// When the turn opened, i.e. when its user message was submitted.
@@ -326,12 +258,6 @@ pub(crate) struct MessageTiming {
 
 impl MessageTiming {
     /// The turn's opening instant, in milliseconds.
-    ///
-    /// The field is milliseconds, and every reader divides by a thousand to
-    /// print a clock. A row the earlier runtime wrote carries seconds in the
-    /// same field, and both share one store, so the magnitude picks the unit:
-    /// a millisecond epoch is past a trillion for any instant this app can
-    /// record, while a second epoch is not.
     pub(crate) fn start_ms(&self) -> Option<u64> {
         self.start.map(as_millis)
     }
@@ -345,9 +271,6 @@ impl MessageTiming {
 }
 
 /// One stored clock in milliseconds.
-///
-/// A row the earlier runtime stamped in seconds is upgraded by magnitude; see
-/// [`MessageTiming::start_ms`] for why a trillion is the dividing line.
 pub(crate) fn as_millis(at: u64) -> u64 {
     if at >= 1_000_000_000_000 {
         at
@@ -372,10 +295,6 @@ pub(crate) struct MessageMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) timing: Option<MessageTiming>,
     /// The reader stopped this turn before it produced an answer.
-    ///
-    /// A stopped turn is recorded so the transcript can say so; it is not
-    /// replayed into the next request, because an empty assistant row is not a
-    /// thing the model said.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) cancelled: bool,
 }
@@ -390,10 +309,6 @@ pub(crate) struct SkillInvocation {
 }
 
 /// One context/persona block the harness auto-injected into a turn.
-///
-/// Display only, like SkillInvocation: the model received the text once, and
-/// the transcript draws it so what the model saw is what the bubble shows. The
-/// runner records these at the moment of injection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ContextInjection {
     /// What was injected: persona, context or instructions.
@@ -408,12 +323,6 @@ pub(crate) struct ContextInjection {
 }
 
 /// One segment of a turn, in the order the stream produced it.
-///
-/// A turn interleaves reasoning, visible text and tool calls - the model thinks,
-/// writes, calls a tool, then thinks again - and the transcript draws them in
-/// that order. Segments are recorded as they land; a session written before
-/// this timeline existed carries none and draws in the older
-/// reasoning-then-text-then-steps order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum TurnPart {
     /// This many bytes of `reasoning`, consumed in order by Thinking parts.
@@ -452,11 +361,6 @@ pub(crate) struct QuestionBlock {
 
 impl QuestionBlock {
     /// The card one `ask_user` call asked, from the tool's own arguments.
-    ///
-    /// The tool refuses a question with fewer than two options, so a malformed
-    /// item is dropped rather than drawn as a row a reader could not answer.
-    /// Both the window's runner and the Host parse through here, so a
-    /// terminal turn leaves the same card on the row.
     pub(crate) fn from_tool_args(args: &str) -> Option<Self> {
         let value: serde_json::Value = serde_json::from_str(args.trim()).ok()?;
         let questions = value.get("questions")?.as_array()?;
@@ -514,10 +418,6 @@ pub(crate) struct ChatMessage {
     #[serde(default)]
     pub(crate) tools: Vec<ToolEvent>,
     /// The order this turn's thinking, text and tool calls arrived in.
-    ///
-    /// Empty for a session written before the timeline existed, and for user
-    /// messages: the transcript then draws reasoning, text and steps in the
-    /// order the older pane did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) parts: Vec<TurnPart>,
     /// Attached images, each a data URL.
@@ -530,30 +430,12 @@ pub(crate) struct ChatMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) meta: Option<MessageMeta>,
     /// Skills this prompt invoked, with the rendered block the request carried.
-    ///
-    /// Display only: the model received each block once, and a later turn
-    /// replays the reader's own words (the skill is loaded again when it is
-    /// invoked again). The transcript draws the block here so what the model
-    /// saw is what the bubble shows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) skills: Vec<SkillInvocation>,
     /// Context/persona blocks the harness auto-injected into this turn.
-    ///
-    /// Display only: the runtime snapshot, the workspace instructions and the
-    /// persona the request carried, recorded at injection so the transcript can
-    /// show an inject event. Empty for turns written before the event existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) injections: Vec<ContextInjection>,
     /// Whether this is a mid-turn STEER rather than the turn's own prompt.
-    ///
-    /// A steered message is a real user turn in the model history - it sits
-    /// between the assistant text before it and the continuation after it,
-    /// because that is the order the running turn took them. But it does not
-    /// OPEN a turn: the rail, the trajectory's turn numbers, the audit's turn
-    /// grouping, the usage count and the diff's turn ordinal all belong to the
-    /// prompt that started the turn. The flag is what tells those readers
-    /// "inside this turn", and it is persisted so a relaunch groups the
-    /// transcript the same way.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) steering: bool,
 }
@@ -651,14 +533,6 @@ impl ChatMessage {
     }
 
     /// Heuristic tokens this message contributes to the context.
-    ///
-    /// One price per present content block under the reference's heuristic: the
-    /// visible text is a text block, each tool call is a `tool-call` block, and
-    /// each finished call's output stands for the tool result the next request
-    /// would carry. Reasoning is NOT priced: the engine keeps it for the
-    /// transcript but does not send it back, so charging it here would make
-    /// every turn look larger than the request it sends. An image is priced at
-    /// the fixed [`IMAGE_TOKENS`] estimate. The role field is priced once.
     pub(crate) fn priced_tokens(&self) -> u64 {
         #[cfg(test)]
         PRICED_MESSAGES.with(|priced| priced.set(priced.get() + 1));
@@ -721,20 +595,12 @@ pub(crate) struct SubagentMeta {
     pub(crate) error: Option<String>,
     /// Who runs this child: the built-in backend, or an external one with the
     /// binding it is reachable by.
-    ///
-    /// Absent in files written before external delegation existed; the default
-    /// reads as the built-in backend, which is the only one that ran then.
     #[serde(default)]
     pub(crate) backend: crate::subagent::SubagentBinding,
 }
 
 /// Audit counters over the WHOLE log, including rows the loaded window has
 /// paged out.
-///
-/// The Audit tab used to derive its summary by walking the loaded messages;
-/// after paging, that walk sees only the window and disagrees with the log.
-/// These counters are updated at each settled turn over the rows added since
-/// `upto`, so opening the tab reads a number instead of recomputing it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct SessionAudit {
     /// Global row index (loaded_from + local) the counters have reached.
@@ -767,25 +633,12 @@ pub(crate) struct Session {
     /// provider tree. `None` means this chat names no model - there is no
     /// workspace default to take - and the composer refuses to send until one
     /// is chosen here.
-    ///
-    /// A reference, never a base URL or a key: the credential belongs to the
-    /// provider node, so rotating it must not have to rewrite every session.
     #[serde(default)]
     pub(crate) provider: Option<String>,
     /// The model nickname inside that provider.
-    ///
-    /// The pair is the session's explicit choice, written only when the
-    /// composer picks a model in THIS chat. It is deliberately not copied into
-    /// a new session: a fresh chat starts with no model and follows the
-    /// machine-wide default (Settings > Models > Default model) until the
-    /// reader picks one here.
     #[serde(default)]
     pub(crate) model: Option<String>,
     /// The preset this session runs, recorded when it is selected.
-    ///
-    /// A creation fact, and it outlives the blank window: the first turn and
-    /// every turn after it run under this composition, so it has to be
-    /// reconstructible from the session alone. `None` takes the user's default.
     #[serde(default)]
     pub(crate) agent_preset: Option<String>,
     /// Child-run metadata; absent on a normal conversation.
@@ -795,11 +648,6 @@ pub(crate) struct Session {
     #[serde(default)]
     pub(crate) messages: Vec<ChatMessage>,
     /// The last persona (assembled system prompt) recorded on a prompt row.
-    ///
-    /// The persona is injected every turn but rarely changes; storing its full
-    /// text on every row would bloat the session. Rows whose persona matches
-    /// this carry an empty persona block that the transcript resolves back to
-    /// the stored text, so the inject event still shows it on every turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_injected_persona: Option<String>,
     /// The agent's working plan.
@@ -813,20 +661,9 @@ pub(crate) struct Session {
     pub(crate) audit: SessionAudit,
 
     /// Whether this conversation is in plan mode.
-    ///
-    /// A SESSION fact, not a global preference: it changes what the next turn
-    /// asks the model to do - inspect and plan first, act only after approval -
-    /// and it travels with the session the way the model choice does.
     #[serde(default)]
     pub(crate) plan_mode: bool,
     /// The GLOBAL transcript index where the last compaction cut the context.
-    ///
-    /// Counted from the start of the session's log, not from the loaded window:
-    /// a restart loads only the tail (`loaded_from`) and paging moves the
-    /// window, so a local index would point at a different message after
-    /// either. `request_transcript` maps this into the window. Zero means
-    /// nothing has been elided. The rows stay on screen; only the request
-    /// leaves them out and carries the checkpoint summary in their place.
     #[serde(default)]
     pub(crate) compacted: usize,
     /// The reader's note about this session, recorded by the Feedback command.
@@ -842,44 +679,20 @@ pub(crate) struct Session {
     #[serde(default)]
     pub(crate) archived: Vec<serde_json::Value>,
     /// Every compaction this session has been through, oldest first.
-    ///
-    /// The transcript keeps the folded rows, so this is the record of what
-    /// replaced them: the marker row the reader expands, and the trail the
-    /// Trajectory tab lists. Empty means the session has never been compacted.
     #[serde(default)]
     pub(crate) compactions: Vec<CompactionRecord>,
     /// The `/compact` command whose progress or outcome the transcript still
     /// shows.
-    ///
-    /// The reference persists `command/run` and `command/done` in the session
-    /// log and replays the command card after a reload; bsh keeps the one card
-    /// this crate draws. A landed compaction clears it, because the checkpoint
-    /// marker replaces it. Absent on sessions that never ran the command.
     #[serde(default)]
     pub(crate) compact_command: Option<CompactCommand>,
     /// The global index of messages[0] in the session's Parquet history.
-    ///
-    /// A paged session holds a WINDOW of its transcript in memory, so the
-    /// document and the log disagree about where the first row is until this
-    /// says where the window starts. Runtime state, never written: the log on
-    /// disk is the transcript, the document is metadata.
     #[serde(skip)]
     pub(crate) loaded_from: usize,
     /// How far back the log has been read: the index ABOVE the oldest row this
     /// session has already paged in.
-    ///
-    /// It is not the same fact as loaded_from. That one says where the window in
-    /// MEMORY starts, and it moves forward when old rows are dropped to bound
-    /// memory. This one only moves DOWN toward zero, so it is what answers "is
-    /// there more history above" - using the window's start for that would stop
-    /// the reader at the top of the loaded window instead of the top of the chat.
     #[serde(skip)]
     pub(crate) paged_from: Option<usize>,
     /// Whether the full document has been read.
-    ///
-    /// Startup reads only metadata into each row; the plan, goal and archived
-    /// values are filled by `Store::ensure_document` when a session is selected
-    /// or mutated. A metadata-only row never rewrites those fields from empty.
     #[serde(skip)]
     pub(crate) loaded: bool,
 }
@@ -918,14 +731,6 @@ impl Session {
     }
 
     /// What this session contributes to resolution.
-    ///
-    /// A half-made model reference is no reference: a provider with no model
-    /// would resolve to nothing anyway, so it is reported as unchosen rather
-    /// than sent on to fail as an unknown name.
-    ///
-    /// This is the session's explicit choice, not a record of what a turn ran
-    /// against: the per-turn record lives on `MessageUsage::model`, because a
-    /// session may switch models between turns.
     pub(crate) fn choice(&self) -> crate::settings::resolve::SessionChoice {
         let named = match (self.provider.as_deref(), self.model.as_deref()) {
             (Some(provider), Some(model))
@@ -949,10 +754,6 @@ impl Session {
 
     /// The title derived from the first prompt, else the localized default.
     /// Whether one session title is the placeholder a composer generated.
-    ///
-    /// A chat the reader explicitly named keeps its name; only the clock name
-    /// the terminal writes and the untitled-chat label the window writes are
-    /// replaced by the first prompt.
     pub(crate) fn title_is_placeholder(title: &str) -> bool {
         let trimmed = title.trim();
         trimmed.starts_with("Session ")
@@ -975,8 +776,6 @@ impl Session {
     }
 
     /// Number of user-and-assistant turns.
-    ///
-    /// A steering row is part of the turn around it, not a turn of its own.
     pub(crate) fn turn_count(&self) -> usize {
         self.messages
             .iter()
@@ -1106,9 +905,6 @@ mod tests {
         assert_eq!(price_block(4), 5);
         // 5 characters is two tokens, not one: the reference takes the ceiling.
         assert_eq!(price_block(5), 6);
-        // An absent prompt or tool array prices at zero rather than at its
-        // framing, which is what `estimateSystemMessage` and
-        // `estimateToolsTokens` return for empty input.
         assert_eq!(price_system_prompt(0), 0);
         assert_eq!(price_system_prompt(4), 5);
         assert_eq!(price_tools(0), 0);
@@ -1179,9 +975,6 @@ mod tests {
         assert_eq!(session.provider, None);
         assert_eq!(session.model, None);
         assert_eq!(session.agent_preset, None);
-        // The provider/model/preset are what an older file may lack; the
-        // workspace is a fact the file still names, and the choice carries it
-        // so a chat opened from another workspace keeps running in its own.
         let choice = session.choice();
         assert_eq!(choice.model, None);
         assert_eq!(choice.preset, None);

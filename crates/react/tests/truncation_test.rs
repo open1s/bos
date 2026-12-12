@@ -1,8 +1,4 @@
 //! A reply the output cap cut short is continued, not reported as the answer.
-//!
-//! Measured: a reasoning model spent 12,800 tokens thinking, the provider
-//! stopped it at the cap (`finish_reason: "length"`), and the turn closed on a
-//! fragment. Eight such turns cost 48 minutes and produced one sentence each.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

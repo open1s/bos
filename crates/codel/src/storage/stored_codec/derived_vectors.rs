@@ -1,35 +1,5 @@
 //! Derived `semantic_text` vectors are not persisted in stored `_source`
 //! (#1122, #2433).
-//!
-//! With the built-in lexical embedder, ingest writes three companions next to
-//! each `semantic_text` field: the pooled vector (`<target>`), the passage
-//! metadata (`__xerj_passage_meta__<target>`) and, for multi-passage text,
-//! the per-passage vectors (`<target>_chunks`). The vectors are a pure
-//! function of the text ([`crate::storage::lexical_embed`]), and the HNSW index
-//! holds the pooled vector again, so persisting them in every stored row made
-//! a semantic index ~2.2x its source.
-//!
-//! Like Elasticsearch, which keeps inference results out of the stored
-//! `_source` by default, the columnar encoder drops them and the decoders
-//! rebuild them:
-//!
-//! * **Encode** ([`strip_source`]): a target is dropped only after the vectors
-//!   re-derived from the text compare bit-equal to the stored ones. Vectors
-//!   from an external/neural/ONNX backend, or supplied by the caller, never
-//!   match and are kept verbatim. The passage metadata gains a marker
-//!   (`"derived":"lexical-v1"`, `"dims":N`) so readers know to rebuild them.
-//! * **Decode** ([`rehydrate_source_map`]): every reader that can return the
-//!   vectors puts them back from the text, so `_source`, kNN, reindex and
-//!   snapshot readers see exactly the documents that were ingested.
-//! * Merges read with the marker preserved and stay stripped; old segments
-//!   (no marker) still carry their vectors and decode unchanged, and are
-//!   stripped when a merge rewrites them.
-//!
-//! `XERJ_STORE_SEMANTIC_VECTORS=true` keeps the vectors in newly written
-//! segments, and merges then rebuild the vectors of already-stripped rows
-//! ([`super::decode_stored_for_rewrite`]), so a `force_merge` under the
-//! opt-out leaves every segment with full vectors before a downgrade to a
-//! binary without this code.
 
 use serde_json::{Map, Value};
 

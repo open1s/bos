@@ -1,14 +1,4 @@
 //! Subagent runs: the child tasks a turn delegates and the header lists.
-//!
-//! The registry is shared between the tool that runs a child agent and the
-//! state the conversation reads, so a run is visible while it is still
-//! streaming. It holds only the small public facts the header needs - title,
-//! prompt, status, timing and token usage - never the child's context.
-//!
-//! A run is bound to a [`SubagentBackend`]. The built-in one - a local BSH
-//! child agent - is the default and the only one that runs today; the seam is
-//! what lets an external backend own a child later without the registry
-//! learning a second life cycle (RFC ACP-12, `docs/rfc/acp-shared-runtime.md`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -114,13 +104,6 @@ impl SubagentStatus {
 }
 
 /// Which backend runs one delegated child.
-///
-/// The built-in backend is a local BSH Agent that inherits the parent's model,
-/// policy and tools, and it is the default everywhere. Any other backend runs
-/// the child outside this process and reports only facts the delegation domain
-/// already models - status, transcript rows, tokens and a final result. The ACP
-/// Client is the first such backend (RFC ACP-12/ACP-13); this type is the
-/// spelling it is recorded under, not a plugin framework.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum SubagentBackendKind {
     /// A local BSH child agent: the default, and the only backend that runs
@@ -141,10 +124,6 @@ impl SubagentBackendKind {
     }
 
     /// Read the persisted spelling.
-    ///
-    /// An unknown value is the built-in backend: a file written by a build that
-    /// knew a backend this one cannot drive still opens as a local child it can
-    /// run, rather than inventing a backend BSH has no client for.
     pub(crate) fn from_name(name: &str) -> Self {
         match name {
             "acp" => Self::Acp,
@@ -167,23 +146,8 @@ impl<'de> Deserialize<'de> for SubagentBackendKind {
 }
 
 /// What the delegation domain needs of whoever runs a child.
-///
-/// Deliberately this small: the registry owns the run row, the slot, the
-/// transcript and the status, and asks a backend only the questions whose
-/// answers differ between a local child and an external one. Every run today is
-/// hosted by [`SubagentBackendKind::Builtin`]; the ACP Client is the second
-/// implementation the seam exists for (RFC ACP-12), and it adds the verbs it
-/// needs - start, send, cancel, observe - rather than this type guessing their
-/// shape now.
 pub(crate) trait SubagentBackend {
     /// Whether BSH hosts this child's turn in this process.
-    ///
-    /// True for a built-in child: the registry holds its Agent, aborts the task
-    /// to stop it, and can rebuild it from the rows it produced so a follow-up
-    /// continues the same conversation. False for an external child, whose turn
-    /// belongs to another process: a stop is a request over its connection
-    /// whose outcome is not assumed, and a follow-up must travel the same way
-    /// instead of being answered locally over rows BSH only mirrors.
     fn hosted_locally(&self) -> bool;
 }
 
@@ -194,11 +158,6 @@ impl SubagentBackend for SubagentBackendKind {
 }
 
 /// Who runs one delegated child, and the identifiers it is reachable by.
-///
-/// Persisted with the run's metadata instead of in an index of its own, so a
-/// restored run knows its backend with no extra store, and an external run
-/// keeps what BSH needs to reach it again. The remote values are opaque: BSH
-/// identifiers stay canonical (ADR-ACP-005).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SubagentBinding {
     /// The backend that runs the child.
@@ -239,10 +198,6 @@ impl SubagentRun {
     }
 
     /// The child transcript as the main chat rows expect it.
-    ///
-    /// Tool calls become ToolEvent entries on the preceding assistant row and a
-    /// following result fills that event's output, so the child can be rendered
-    /// by the same transcript component as a normal session.
     pub(crate) fn chat_messages(&self) -> Vec<crate::model::ChatMessage> {
         use crate::model::{ChatMessage, Role, ToolEvent};
         let mut out: Vec<ChatMessage> = Vec::new();
@@ -310,10 +265,6 @@ impl SubagentRun {
 
     /// The transcript the main chat draws for this run: the settled rows plus
     /// the prompts still waiting behind the current turn.
-    ///
-    /// The pending rows are view-only. A child that is saved keeps
-    /// [`Self::chat_messages`] as its transcript, so a prompt the child never
-    /// answered cannot reappear as history after a restart.
     pub(crate) fn preview_messages(&self) -> Vec<crate::model::ChatMessage> {
         let mut out = self.chat_messages();
         for prompt in &self.pending {
@@ -342,18 +293,11 @@ impl SubagentRun {
     }
 
     /// Whether BSH hosts this child's turn in this process.
-    ///
-    /// A local child is stopped, resumed and read from this side; an external
-    /// one is none of those, so every path that used to assume a local child
-    /// asks this first.
     pub(crate) fn hosted_locally(&self) -> bool {
         self.backend.kind.hosted_locally()
     }
 
     /// Total tokens the child reported.
-    ///
-    /// Test-only now: every reader takes it from the header, which never
-    /// clones the transcript this row carries.
     #[cfg(test)]
     pub(crate) fn total_tokens(&self) -> u64 {
         self.prompt_tokens.saturating_add(self.completion_tokens)
@@ -367,13 +311,6 @@ impl SubagentRun {
 }
 
 /// One run as the selector, the task graph and the persistence check need it.
-///
-/// Deliberately EXCLUDES the transcript. These rows are read on every frame
-/// (the header chip and its menu) and again on each clock tick (the child
-/// clock, the one-second jobs clock), and a transcript can hold every tool
-/// output a child produced. Cloning that per frame and per tick was the cost
-/// this type removes: a header is a fixed handful of small fields, so a reader
-/// pays for what it displays, not for history it never looks at.
 #[derive(Clone, Debug)]
 pub(crate) struct SubagentHeader {
     /// Stable run id.
@@ -387,10 +324,6 @@ pub(crate) struct SubagentHeader {
     /// The short description the model supplied.
     pub(crate) title: String,
     /// The task text handed to the child, clipped to a menu hint.
-    ///
-    /// The full prompt is on the run, and on the child's first row in its
-    /// view; a header is cloned several times per frame, so it carries only
-    /// what the selector shows.
     pub(crate) prompt: String,
     /// Lifecycle state.
     pub(crate) status: SubagentStatus,
@@ -469,12 +402,24 @@ pub(crate) struct SubagentRegistry {
     /// follow-up into the same conversation.
     agents: Mutex<HashMap<String, Arc<tokio::sync::Mutex<agent::Agent>>>>,
     /// The abort handle of each running turn, so it can be stopped.
-    ///
-    /// A detached child is a Tokio task; without its handle the only way to
-    /// stop one is to stop the whole runner. The handle is registered when the
-    /// turn is spawned and dropped when it settles or is interrupted.
     handles: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    /// Fires whenever one run reaches a terminal state.
+    settled: tokio::sync::Notify,
+    /// The addresses these runs answer as, and the mail waiting for each.
+    mailbox: crate::mailbox::Mailbox,
     next: AtomicU64,
+}
+
+impl SubagentRegistry {
+    /// The address table and inboxes this registry's agents share.
+    pub(crate) fn mailbox(&self) -> &crate::mailbox::Mailbox {
+        &self.mailbox
+    }
+
+    /// The signal that fires when any run settles.
+    pub(crate) fn settled(&self) -> &tokio::sync::Notify {
+        &self.settled
+    }
 }
 
 /// How many child runs may occupy the machine at once.
@@ -482,9 +427,6 @@ pub(crate) const SUBAGENT_SLOTS: usize = 3;
 
 impl SubagentRegistry {
     /// Start one run and return its id.
-    ///
-    /// Test-only now that the tool reserves a slot atomically through
-    /// [`Self::try_begin`]; the tests still want the unconditional form.
     #[cfg(test)]
     pub(crate) fn begin(
         &self,
@@ -502,9 +444,6 @@ impl SubagentRegistry {
             session: session.to_string(),
             parent: parent.to_string(),
             depth,
-            // A child started through the registry's own entry point is the
-            // built-in one: an external backend attaches its binding when it
-            // owns the child (RFC ACP-12).
             backend: SubagentBinding::builtin(),
             title: title.to_string(),
             prompt: prompt.to_string(),
@@ -523,13 +462,11 @@ impl SubagentRegistry {
         if let Ok(mut runs) = self.runs.lock() {
             runs.push(run);
         }
+        self.open_party(&id, session, parent, title);
         id
     }
 
     /// Start one run only when a concurrency slot is free.
-    ///
-    /// The check and the insert share one lock: a batch of parallel subagent
-    /// calls cannot all observe the same free slot and overrun the cap.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_begin(
         &self,
@@ -548,9 +485,6 @@ impl SubagentRegistry {
             session: session.to_string(),
             parent: parent.to_string(),
             depth,
-            // A child started through the registry's own entry point is the
-            // built-in one: an external backend attaches its binding when it
-            // owns the child (RFC ACP-12).
             backend: SubagentBinding::builtin(),
             title: title.to_string(),
             prompt: prompt.to_string(),
@@ -571,7 +505,20 @@ impl SubagentRegistry {
             return None;
         }
         runs.push(run);
+        drop(runs);
+        self.open_party(&id, session, parent, title);
         Some(id)
+    }
+
+    /// Make one run addressable and readable, so a sibling can write to it.
+    fn open_party(&self, id: &str, session: &str, parent: &str, title: &str) {
+        self.mailbox.open(crate::mailbox::Party {
+            address: id.to_string(),
+            session: session.to_string(),
+            kind: crate::mailbox::PartyKind::Run,
+            title: title.to_string(),
+            parent: parent.to_string(),
+        });
     }
 
     /// One run's lifecycle state, cheap enough to poll while it runs.
@@ -603,9 +550,6 @@ impl SubagentRegistry {
     }
 
     /// The cheap view of every run belonging to one conversation.
-    ///
-    /// The filter runs under the lock, before any clone, so a session switch
-    /// pays for its own lineage and not for every child the app ever ran.
     pub(crate) fn headers_for(&self, session: &str) -> Vec<SubagentHeader> {
         self.runs
             .lock()
@@ -658,6 +602,7 @@ impl SubagentRegistry {
             run.result = Some(result);
             run.transcript = transcript;
         }
+        self.settled.notify_waiters();
     }
 
     /// Mark one run failed with the error text.
@@ -682,6 +627,7 @@ impl SubagentRegistry {
             run.error = Some(error);
             run.transcript = transcript;
         }
+        self.settled.notify_waiters();
     }
 
     /// Drop a run's abort handle once its task has settled.
@@ -699,18 +645,6 @@ impl SubagentRegistry {
     }
 
     /// Stop one running child turn.
-    ///
-    /// The run is marked failed with the reason rather than left running: the
-    /// abort drops the turn's future, so nothing else will ever settle it, and
-    /// a run that still reads "running" would hold its slot forever. Prompts
-    /// queued behind the turn are dropped for the same reason.
-    ///
-    /// False when no task is registered: a run restored after a restart has a
-    /// status but no process, and a settled run has nothing to stop. False too
-    /// for a child BSH does not host: an external child is stopped with a
-    /// request over its own connection, and whether that request took effect is
-    /// only known when the peer answers (RFC ACP-15), so this reports the same
-    /// "not stopped here" rather than claiming a stop it did not make.
     pub(crate) fn interrupt(&self, id: &str) -> bool {
         if let Some(binding) = self.binding(id)
             && !binding.kind.hosted_locally()
@@ -735,6 +669,7 @@ impl SubagentRegistry {
             run.pending.clear();
             run.revision += 1;
         }
+        self.settled.notify_waiters();
         true
     }
 
@@ -769,15 +704,6 @@ impl SubagentRegistry {
     }
 
     /// Accept a prompt behind a child's CURRENT turn.
-    ///
-    /// A running child is not a dead end: a normal session queues a submission
-    /// made while its turn streams, and a child that behaves like one queues it
-    /// too. The prompt is shown after the transcript and starts a child turn of
-    /// its own when the current one settles.
-    ///
-    /// An external child queues nothing: its turn belongs to another process,
-    /// so a prompt held here could not be delivered when that turn settles and
-    /// would be drawn as if it had been.
     pub(crate) fn queue_followup(&self, id: &str, prompt: &str) -> bool {
         let Ok(mut runs) = self.runs.lock() else {
             return false;
@@ -802,10 +728,6 @@ impl SubagentRegistry {
     }
 
     /// Take the oldest queued prompt and reopen the run for its turn.
-    ///
-    /// The run must be settled: a prompt that is taken while the child still
-    /// works would open a second stream over the same transcript. The caller
-    /// starts the turn that answers it.
     pub(crate) fn take_pending(&self, id: &str) -> Option<String> {
         let mut runs = self.runs.lock().ok()?;
         let run = runs.iter_mut().find(|run| run.id == id)?;
@@ -818,10 +740,6 @@ impl SubagentRegistry {
     }
 
     /// Drop the prompts waiting behind one run.
-    ///
-    /// Used when the shell can never start them - the spawn policy or the
-    /// credential refuses - so a refusal is reported once instead of being
-    /// retried on every clock tick.
     pub(crate) fn drop_pending(&self, id: &str) {
         if let Ok(mut runs) = self.runs.lock()
             && let Some(run) = runs.iter_mut().find(|run| run.id == id)
@@ -898,6 +816,9 @@ impl SubagentRegistry {
 
     /// Put a persisted run back into the menu.
     pub(crate) fn restore(&self, run: SubagentRun) {
+        // A restored run keeps its address: the transcript is what a follow-up
+        // rebuilds from, and mail reaches it as long as the party exists.
+        self.open_party(&run.id, &run.session, &run.parent, &run.title);
         if let Ok(mut runs) = self.runs.lock() {
             if runs.iter().any(|existing| existing.id == run.id) {
                 return;
@@ -950,9 +871,6 @@ impl SubagentRegistry {
     }
 
     /// A snapshot in start order.
-    ///
-    /// Test-only: the app reads `headers()` (cheap) or one run by id, never
-    /// every transcript at once.
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Vec<SubagentRun> {
         self.runs
@@ -971,10 +889,6 @@ impl SubagentRegistry {
 }
 
 /// Put one settled run back into Running with the reader's prompt appended.
-///
-/// Both the idle send and the drained queue come through here, so a reopened
-/// run always clears the old outcome and carries the prompt as its next user
-/// row.
 fn reopen(run: &mut SubagentRun, prompt: &str) {
     run.status = SubagentStatus::Running;
     run.revision += 1;

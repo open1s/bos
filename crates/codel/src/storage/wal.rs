@@ -95,16 +95,6 @@ const WAL_FRAME_OVERHEAD: usize = 17;
 const WAL_MAX_ENTRY_LEN: u32 = 1 << 30; // 1 GiB
 
 /// BufWriter capacity shared by open/rotate/recovery reseats.
-///
-/// Every append drains this userspace buffer before acknowledging the write,
-/// so a multi-megabyte capacity cannot batch across requests.  Keeping it at
-/// a conventional I/O-buffer size bounds idle retention when every index owns
-/// multiple WAL shards (the old 8 MiB capacity retained 1 GiB for 128 shards).
-///
-/// Capacity is an allocation/coalescing bound only: frame payloads may be
-/// larger than `WAL_BUF_CAP` (up to `WAL_MAX_ENTRY_LEN`).  Rust's `BufWriter`
-/// flushes and issues direct writes for oversized `write_all` slices, so
-/// correctness of large records is independent of this constant.
 const WAL_BUF_CAP: usize = 64 * 1024;
 
 // Op codes
@@ -204,15 +194,7 @@ impl WalCheckpoint {
 
 // ── WalFile ──────────────────────────────────────────────────────────────────
 
-/// Thin `File` wrapper the `BufWriter` sits on.  Exists for two reasons:
-///
-/// 1. Gives the RC4 W2 #13 recovery path a single place to reseat the
-///    writer on a fresh fd after a torn write.
-/// 2. Test-only fault injection: `fail_after` is a remaining-byte budget —
-///    once it hits zero every write returns `ENOSPC`, and a write that
-///    crosses the boundary is PARTIAL first (exactly how a filling disk
-///    tears a frame).  Zero-cost in release builds (the field doesn't
-///    exist and `write` delegates directly).
+/// Thin `File` wrapper the `BufWriter` sits on.
 pub(crate) struct WalFile {
     file: File,
     #[cfg(test)]
@@ -259,57 +241,11 @@ impl Write for WalFile {
 // ── WalWriter ────────────────────────────────────────────────────────────────
 
 /// Appends entries to the Write-Ahead Log.
-///
-/// This type is wrapped in `Arc<Mutex<...>>` inside [`Shard`](super::shard::Shard)
-/// so multiple threads can serialize through it.  WAL writes are deliberately
-/// **synchronous**: `append` takes a `&mut self` and does a blocking write so
-/// the caller knows data is durable (in `Strict` mode) before returning.
-///
-/// ## Torn-frame recovery (RC4 W2 #13)
-///
-/// Every append path holds the invariant *"the on-disk file ends at a frame
-/// boundary and the userspace buffer is empty between appends"*:
-///
-/// - each append drains the `BufWriter` before returning (Strict fsyncs,
-///   Batched flushes to the kernel), so a frame is either fully in the
-///   kernel or the append reports an error;
-/// - on ANY write/flush/fsync error the writer runs
-///   `recover_after_write_error`: the
-///   buffered torn bytes are DISCARDED (never flushed later), the file is
-///   truncated back to the last good frame boundary, and the failed op is
-///   NACKed.  If the truncate itself fails, the writer rotates to a fresh
-///   generation (the old file keeps a torn TAIL, which replay tolerates);
-///   if even that fails, the writer is poisoned — every subsequent append
-///   fails fast (and re-attempts the fresh-generation heal) instead of
-///   appending after a torn frame.
-///
-/// Pre-fix, a partial frame write (ENOSPC, EIO) left torn bytes MID-FILE
-/// once later appends succeeded: replay stopped at the tear and silently
-/// dropped every acked entry after it (live repro: `PUT a2` acked, gone
-/// after restart; garbage frame headers even poisoned the seq counter via
-/// the unvalidated open-time scan).
 pub struct WalWriter {
     dir: PathBuf,
     generation: u64,
     /// The active generation's file handle and its `WAL_BUF_CAP` userspace
     /// buffer — **materialized on demand** (#873).
-    ///
-    /// `None` means the active generation is EMPTY: the file exists on disk
-    /// (created by `open`/`rotate`, exactly as before) but holds nothing past
-    /// its 16-byte header, so no append, replay, prune, checkpoint or tap path
-    /// has anything to read from it. Holding an open descriptor and a 64 KiB
-    /// buffer for that state is pure resident overhead, and it is the *normal*
-    /// state of an idle index: every index opens with it, and every flush
-    /// returns to it (`wal_maintain_all_verified` → `force_rotate`). With one
-    /// shard per ingest shard — `(cpus/2).next_power_of_two()`, so 8 on a
-    /// 16-core laptop and 16 here — that overhead is multiplied by the shard
-    /// count and again by the number of open indices, which is what made a
-    /// few hundred idle autoindex datasets cost hundreds of MB (#873).
-    ///
-    /// [`ensure_materialized`](Self::ensure_materialized) reopens the file for
-    /// append at the first write; `rotate` drops it again. Nothing on disk
-    /// changes: the file set, the generation numbering and the header bytes are
-    /// byte-for-byte what they were before this became lazy.
     writer: Option<BufWriter<WalFile>>,
     /// Append position in the active generation. Always exactly
     /// `WAL_HEADER_LEN` while `writer` is `None` — that equality *is* the
@@ -327,10 +263,6 @@ pub struct WalWriter {
     /// scheduler ([`wal_fsync`](super::wal_fsync)).  `Some` only when the owning store
     /// runs `wal_sync = "batched"` with `wal_batch_ms > 0`; `Strict` fsyncs
     /// inline and `Async` never fsyncs, so neither registers.
-    ///
-    /// This replaces the per-`IndexStore` fsync thread that made an idle
-    /// node cost one OS thread and `1000 / wal_batch_ms` wakeups per second
-    /// *per index*.
     sync_handle: Option<Arc<super::wal_fsync::WalSyncHandle>>,
     /// Set when torn-frame recovery could neither truncate nor rotate
     /// (e.g. disk completely full).  Appends fail fast while set; each
@@ -340,21 +272,6 @@ pub struct WalWriter {
     /// Rotated generations a prune pass must keep even when every entry in
     /// them is proven durable — the retention floor a WAL consumer (the #320
     /// tap) needs to survive a target outage.
-    ///
-    /// Read by **both** prune paths: [`prune_verified`](Self::prune_verified)
-    /// and — through [`min_retained_generations`](Self::min_retained_generations)
-    /// — `IndexStore::wal_maintain_all_verified`, which is the one the engine
-    /// actually runs. Enforcing it in only one of them is how this knob
-    /// managed to be fully tested and still have no effect on a live node.
-    ///
-    /// `0` (the default) is the historical behaviour: retention never waits
-    /// for anyone. Anything above it is a *bounded* floor, not a lease: the
-    /// extra cost is at most `n * wal_max_size_mb` per shard whatever the
-    /// consumer does, so a stalled consumer can never fill the disk. That
-    /// bound is the whole difference from Elasticsearch's retention leases
-    /// (`ReplicationTracker.addRetentionLease`), which hold translog
-    /// generations for an unbounded time and are why a dead follower can
-    /// wedge a leader's disk.
     min_retained_generations: u64,
     /// Shared sequence number counter — also used by the index store.
     pub seq_counter: Arc<AtomicU64>,
@@ -362,12 +279,6 @@ pub struct WalWriter {
 
 impl WalWriter {
     /// Userspace `BufWriter` capacity for this writer (test/instrumentation).
-    ///
-    /// Always equals [`WAL_BUF_CAP`] once materialized — after the first
-    /// append, and after rotate, truncate-reseat and fresh-generation
-    /// recovery.  Does not grow with record size.  `0` while the shard is
-    /// unmaterialized (#873): an empty active generation holds no buffer at
-    /// all, which is the property the size bound now rests on.
     #[cfg(test)]
     pub(crate) fn buffer_capacity(&self) -> usize {
         self.writer.as_ref().map_or(0, |w| w.capacity())
@@ -375,22 +286,12 @@ impl WalWriter {
 
     /// Whether this shard currently holds an open file descriptor and a
     /// userspace buffer for its active generation (#873).
-    ///
-    /// Exposed so the resident-cost property is assertable rather than
-    /// argued: an index that has not been written to since its last flush
-    /// must report `false` on every shard.
     pub fn is_materialized(&self) -> bool {
         self.writer.is_some()
     }
 
     /// Open the active generation's file for append and allocate its buffer,
     /// if that has not happened yet (#873). Idempotent.
-    ///
-    /// The file is expected to exist — `open` and `rotate` both create it —
-    /// so the normal path is one `open(2)` in append mode. It is created here
-    /// only as a defensive fallback (an operator deleting WAL files under a
-    /// live node), which is strictly better than the alternative of failing an
-    /// acknowledged write.
     fn ensure_materialized(&mut self) -> Result<()> {
         if self.writer.is_some() {
             return Ok(());
@@ -420,23 +321,6 @@ impl WalWriter {
     }
 
     /// Open (or create) the WAL in `dir`.
-    ///
-    /// If a WAL file for the latest generation already exists it is opened for
-    /// append; otherwise a new generation-0 file is created.
-    ///
-    /// RC4 W2 #13 — the active generation's tail is HEALED before any new
-    /// append can land after it.  Pre-fix, `open` appended at the raw file
-    /// length: a torn frame left by a crash/ENOSPC then sat MID-FILE under
-    /// freshly-acked entries, and the next replay silently dropped every
-    /// entry after the tear.  Now:
-    ///
-    /// - clean file → append at its end (unchanged);
-    /// - torn TAIL (garbage after the last valid frame, no valid frame
-    ///   beyond it) → truncate the garbage, append at the boundary;
-    /// - mid-file corruption (valid frames RESUME after a bad region —
-    ///   disk rot or a legacy-binary tear) → freeze the file untouched
-    ///   (replay boundary-resync still recovers its parseable entries;
-    ///   prune retains it) and start a fresh generation for appends.
     pub fn open(
         dir: impl AsRef<Path>,
         max_size_bytes: u64,
@@ -458,12 +342,6 @@ impl WalWriter {
         // Find the highest existing generation
         let (generation, max_seq) = find_latest_generation(&dir)?;
 
-        // Sync the seq counter with what was recovered from the WAL.  The
-        // counter holds the NEXT seq to assign, so seed it one PAST the
-        // highest valid frame (`max_seq` itself would make the next
-        // append duplicate an existing seq — pre-fix this was masked by
-        // the replay path's own `fetch_max(seq + 1)`).  `fetch_max`
-        // rather than store: 16 shard writers share one counter.
         if max_seq > 0 {
             seq_counter.fetch_max(max_seq + 1, Ordering::AcqRel);
         }
@@ -476,9 +354,6 @@ impl WalWriter {
                     (generation, f, end)
                 }
                 Ok(WalTailScan::TornTail { last_good_end }) => {
-                    // Truncate the torn bytes so appends land on a frame
-                    // boundary.  Failure to truncate falls back to a
-                    // fresh generation (the tear stays a TAIL tear).
                     match truncate_wal_file(&path, last_good_end) {
                         Ok(f) => {
                             warn!(
@@ -501,11 +376,6 @@ impl WalWriter {
                     }
                 }
                 Ok(WalTailScan::MidFileCorruption) | Err(_) => {
-                    // Valid frames resume after a bad region (or the file
-                    // is unreadable): truncating would DESTROY acked
-                    // entries.  Freeze the file for replay's boundary
-                    // resync + prune retention; append to a fresh
-                    // generation.
                     warn!(
                         generation,
                         "WAL open: mid-file corruption detected — freezing generation, appending to a fresh one"
@@ -520,11 +390,6 @@ impl WalWriter {
             (generation, f, WAL_HEADER_LEN)
         };
 
-        // #873 — an active generation that holds nothing past its header is
-        // the state every index opens in and every flush returns to. Drop the
-        // descriptor and skip the 64 KiB buffer for it; the first append
-        // reopens the same file for append at the same offset. The file itself
-        // was created above exactly as before, so nothing on disk differs.
         let writer = if current_offset == WAL_HEADER_LEN {
             drop(file);
             None
@@ -549,21 +414,11 @@ impl WalWriter {
 
     /// Set the retention floor: rotated generations a prune pass keeps even
     /// when it can prove every entry in them durable.
-    ///
-    /// Seeded by [`Shard::open`](super::shard::Shard::open) from
-    /// `wal_tap.min_retained_generations`, and re-set **live** by the shard
-    /// (`Shard::set_wal_min_retained_generations` upstream) when an operator
-    /// changes it through `PUT /_xerj/wal_tap`.
     pub fn set_min_retained_generations(&mut self, n: u64) {
         self.min_retained_generations = n;
     }
 
     /// The retention floor currently in force on this shard.
-    ///
-    /// Exposed because the floor has to be enforced by the prune pass the
-    /// engine actually runs (`Shard::wal_maintain_all_verified` upstream), not
-    /// only by [`prune_verified`](Self::prune_verified) — which no production
-    /// path calls.
     pub fn min_retained_generations(&self) -> u64 {
         self.min_retained_generations
     }
@@ -577,12 +432,6 @@ impl WalWriter {
 
     /// Mark the shard as holding un-fsynced bytes and, in batched mode, ask
     /// the shared scheduler for an fsync `wal_batch_ms` from now.
-    ///
-    /// LOAD-BEARING: this is the single chokepoint that every append path
-    /// goes through, which is why the arming lives here rather than in the
-    /// individual append methods — a future append path cannot forget to
-    /// schedule its own durability.  Called under the shard mutex; `arm` is
-    /// one atomic swap when the shard is already queued.
     #[inline]
     fn mark_dirty(&mut self) {
         self.dirty = true;
@@ -604,8 +453,6 @@ impl WalWriter {
     }
 
     /// Append a single entry.  Returns the assigned sequence number.
-    ///
-    /// In `Strict` mode this flushes + fsyncs before returning.
     pub fn append(&mut self, entry: &WalEntry) -> Result<SeqNo> {
         self.ensure_writable()?;
         // Rotate if the file is too large
@@ -615,11 +462,6 @@ impl WalWriter {
 
         let seq_no = self.seq_counter.fetch_add(1, Ordering::AcqRel);
 
-        // Port note: this crate's `StorageError` has no `#[from] serde_json::Error`
-        // (upstream's `Serialization` variant), so an entry that will not encode
-        // is reported as a WAL record failure at the offset its frame would have
-        // occupied. `serde_json` only fails here on a non-finite float or a
-        // non-string map key, i.e. on a caller-supplied value.
         let raw_payload = serde_json::to_vec(entry)
             .map_err(|e| StorageError::WalCorrupt(self.current_offset, format!("JSON: {e}")))?;
         let base_op_code = match entry {
@@ -690,30 +532,12 @@ impl WalWriter {
         if self.sync_mode == SyncMode::Strict {
             self.sync()?;
         } else {
-            // Batched: drain the BufWriter to the kernel page cache so a
-            // process drop / panic / SIGKILL leaves a recoverable WAL.
-            // Skips fsync(2) — bytes survive process death (kernel keeps
-            // the page cache) but not power loss until the next sync().
-            // Mirrors what `wal_append_batch` does after its frame write.
             self.writer().flush()?;
         }
         Ok(())
     }
 
     /// V4 M4.8 — raw-bytes fast path for `WalEntry::Index`.
-    ///
-    /// Skips the `serde_json::to_vec(entry)` round-trip by assembling the
-    /// on-disk JSON envelope directly from the caller's pre-formed source
-    /// bytes.  Output is byte-identical to the legacy `append(Index { .. })`
-    /// path, so replay code is unchanged.
-    ///
-    /// `source_bytes` MUST be a valid JSON object value (typically the raw
-    /// bytes of one NDJSON line from an HTTP bulk body).  `doc_id` must be
-    /// a safe UTF-8 string; we escape `"` and `\` for JSON correctness.
-    ///
-    /// Perf win: on the 60 k docs/s hot path, removing the `to_vec` and the
-    /// upstream `serde_json::Value::clone()` it replaced accounts for ~30 %
-    /// of per-doc CPU.
     pub fn append_index_raw(&mut self, doc_id: &str, source_bytes: &[u8]) -> Result<SeqNo> {
         self.ensure_writable()?;
         if self.current_offset > self.max_size_bytes {
@@ -722,9 +546,6 @@ impl WalWriter {
 
         let seq_no = self.seq_counter.fetch_add(1, Ordering::AcqRel);
 
-        // Assemble `{"Index":{"doc_id":"<escaped>","source":<source_bytes>}}`
-        // as a single byte buffer.  Order of keys matches serde_json's default
-        // derive so replay via `serde_json::from_slice::<WalEntry>(..)` works.
         let mut raw_payload: Vec<u8> = Vec::with_capacity(source_bytes.len() + doc_id.len() + 64);
         raw_payload.extend_from_slice(br#"{"Index":{"doc_id":""#);
         for &b in doc_id.as_bytes() {
@@ -746,13 +567,6 @@ impl WalWriter {
 
         let base_op_code = OP_INDEX;
 
-        // Skip LZ4 for small entries.  Compressing 500-byte log lines
-        // at 77 k docs/s costs ~1 full core of CPU time (~8 µs per
-        // `compress_prepend_size` call) for a ~40 % byte-level win
-        // that's irrelevant when the WAL is 38 MB/s on a 3 GB/s NVMe.
-        // On large bulk payloads (> 1 KB) LZ4 still beats raw writes
-        // handily because the compressor can match across fields, so
-        // the threshold is conservative.
         const WAL_LZ4_MIN: usize = 1024;
         let (payload, op_code) = if raw_payload.len() >= WAL_LZ4_MIN {
             let compressed = compress_prepend_size(&raw_payload);
@@ -765,11 +579,6 @@ impl WalWriter {
             (raw_payload, base_op_code)
         };
 
-        // Durability consistency with `append` (RC4 W1 #8/#9): the frame
-        // core drains the BufWriter to the kernel page cache before the
-        // caller acks, so a SIGKILL cannot lose an acked single-doc
-        // append that was still sitting in the userspace buffer.  Torn
-        // writes are rolled back by the shared recovery (RC4 W2 #13).
         self.write_one_frame_recovered(seq_no, op_code, &payload)?;
         Ok(seq_no)
     }
@@ -777,13 +586,6 @@ impl WalWriter {
     /// Write a pre-assembled batch of framed bytes.  Caller must hold
     /// the WAL mutex.  `total_written` is the byte count to add to
     /// `current_offset`.
-    ///
-    /// RC4 W2 #13 — Batched mode now DRAINS the BufWriter before
-    /// returning (Strict already fsynced).  This makes the caller's
-    /// follow-up `soft_flush()` a no-op and, crucially, keeps the
-    /// "buffer empty between appends" invariant the torn-frame recovery
-    /// relies on: an error anywhere in this batch rolls the WAL back to
-    /// the batch's start boundary and NACKs the whole batch.
     pub fn append_frames_locked(&mut self, frames: &[u8], total_written: u64) -> Result<()> {
         if frames.is_empty() {
             return Ok(());
@@ -812,15 +614,6 @@ impl WalWriter {
     }
 
     /// M5.5 — batched raw-bytes write.
-    ///
-    /// Caller passes pre-built `{"Index":{"doc_id":"...","source":<bytes>}}`
-    /// payloads — the envelope build (allocation + escape loop + source
-    /// extend) is done OUTSIDE the WAL mutex so only CRC + write happens
-    /// while holding the lock.  All frames are assembled into a single
-    /// buffer and emitted with one `write_all`, replacing the previous
-    /// 5 small BufWriter calls per doc.
-    ///
-    /// Returns the first assigned seq_no (subsequent docs are +0, +1, ...).
     pub fn append_index_raw_batch(&mut self, pre_built: &[Vec<u8>]) -> Result<Vec<SeqNo>> {
         if pre_built.is_empty() {
             return Ok(Vec::new());
@@ -883,9 +676,6 @@ impl WalWriter {
             written_total += 4 + 8 + 1 + payload_slice.len() as u64 + 4;
         }
 
-        // Single write_all — one BufWriter call for the whole batch.
-        // Drain in Batched mode too (see `append_frames_locked`); errors
-        // roll the WAL back to the batch boundary and NACK the batch.
         let frame_start = self.current_offset;
         let res: Result<()> = (|| {
             self.writer().write_all(&out)?;
@@ -906,11 +696,6 @@ impl WalWriter {
     }
 
     /// Flush the write buffer and call `fsync`.
-    ///
-    /// A no-op on an unmaterialized shard (#873): its active generation holds
-    /// nothing past the header it was created with and already fsynced, and
-    /// there is no buffer to drain — so there is nothing an fsync could make
-    /// durable that is not durable already.
     pub fn sync(&mut self) -> Result<()> {
         let Some(w) = self.writer.as_mut() else {
             self.dirty = false;
@@ -931,12 +716,6 @@ impl WalWriter {
     /// instead of writing after a torn frame.
     fn ensure_writable(&mut self) -> Result<()> {
         if !self.poisoned {
-            // #873 — the one chokepoint every append path already goes
-            // through, which is why materialization is armed here rather than
-            // in each append method: a future append path cannot forget to
-            // open its own file. `rotate` deliberately re-seats the writer
-            // itself, so the rotate-on-size check that follows every call to
-            // this gate cannot leave the writer unmaterialized.
             return self.ensure_materialized();
         }
         if self.try_reseat_fresh_generation() {
@@ -955,30 +734,13 @@ impl WalWriter {
     }
 
     /// Restore the invariant "file ends at a frame boundary, buffer is
-    /// empty" after a failed append/flush/fsync:
-    ///
-    /// 1. Reseat the BufWriter on a fresh dup of the fd, DISCARDING any
-    ///    buffered torn bytes (`into_parts` — never flushed), and truncate
-    ///    the file back to `frame_start` (the last good boundary captured
-    ///    before the failed frame started).
-    /// 2. If the truncate fails, rotate to a brand-new generation — the
-    ///    old file keeps at worst a torn TAIL, which replay tolerates and
-    ///    open() heals.
-    /// 3. If even that fails, poison the writer (appends fail fast and
-    ///    keep re-trying step 2 via `ensure_writable`).
+    /// empty" after a failed append/flush/fsync.
     fn recover_after_write_error(&mut self, frame_start: u64, cause: &StorageError) {
         let reseat: io::Result<WalFile> = (|| {
-            // Only reachable from a failed append, which materialized the
-            // writer before it wrote (#873) — but recovery is the last thing
-            // that should panic, so an unmaterialized shard falls through to
-            // the fresh-generation heal below instead.
             let Some(w) = self.writer.as_ref() else {
                 return Err(io::Error::other("WAL writer not materialized"));
             };
             let dup = w.get_ref().file().try_clone()?;
-            // Defensive min(): under the drain-per-append invariant the
-            // file can only be AT or PAST the boundary; never extend it
-            // (set_len past EOF would zero-fill — manufactured garbage).
             let len = dup.metadata()?.len();
             let target = frame_start.min(len);
             dup.set_len(target)?;
@@ -1068,23 +830,6 @@ impl WalWriter {
     }
 
     /// First half of an fsync that does not hold the shard mutex (#3324).
-    ///
-    /// Drains the userspace buffer to the kernel, clears `dirty` and returns
-    /// a second descriptor of the active generation. The caller drops the
-    /// shard mutex and then calls `sync_all` on that descriptor: an fsync
-    /// covers every byte the kernel holds for the inode when it starts, so
-    /// every append made before this call is durable when it returns —
-    /// the same guarantee [`sync`](Self::sync) gives, without making every
-    /// append to the shard wait on the disk. On ext4 an fsync can wait
-    /// seconds for the journal commit (#3324 measured 25 s); with the
-    /// mutex held, each append behind it, and each search waiting on the
-    /// publication bracket that append holds, waited that long too.
-    ///
-    /// Appends that land while the fsync runs set `dirty` and re-arm the
-    /// scheduler, so they get their own fsync. If the fsync fails the
-    /// caller must call [`mark_unsynced`](Self::mark_unsynced).
-    ///
-    /// Returns `None` when there is nothing to make durable.
     pub fn begin_unlocked_sync(&mut self) -> Result<Option<File>> {
         if !self.dirty {
             return Ok(None);
@@ -1107,16 +852,6 @@ impl WalWriter {
     }
 
     /// Flush the BufWriter to the kernel without a `fsync(2)`.
-    ///
-    /// The buffered bytes are visible to any reader on the same
-    /// machine immediately (they're in the kernel page cache) but
-    /// are not guaranteed durable across a kernel crash or power
-    /// loss until the next `sync` / file close / background
-    /// writeback completes.  Used by the bulk ingest hot path to
-    /// avoid the ~1 ms per-batch `fsync` round-trip on NVMe —
-    /// each successful segment flush issues its own `fsync` on
-    /// the committed `.seg` file, so acknowledged-and-flushed
-    /// documents are still durable.
     pub fn soft_flush(&mut self) -> Result<()> {
         // Unmaterialized ⇒ no buffer, nothing to drain (#873).
         if let Some(w) = self.writer.as_mut() {
@@ -1127,16 +862,6 @@ impl WalWriter {
 
     /// Write a checkpoint file for the current generation.
     pub fn checkpoint(&mut self, max_seq_no: SeqNo) -> Result<()> {
-        // STALE-CHECKPOINT FIX (2026-07, S3): never checkpoint an EMPTY
-        // active generation.  There is nothing to cover (the previous
-        // generation's checkpoint, if any, still exists), and because
-        // `force_rotate` deliberately no-ops on empty generations, the
-        // .wchk written here would sit on the very generation that
-        // receives FUTURE appends.  Combined with a restart-regressed seq
-        // counter that state made `WalReader::replay` discard every
-        // post-restart acked op (seq_no <= checkpoint.max_seq_no) — byte-
-        // verified as wchk=(offset=16, max_seq_no=X) next to tail entries
-        // seq 1..K in the same shard file, 100% tail loss.
         if self.current_offset <= WAL_HEADER_LEN {
             return Ok(());
         }
@@ -1150,9 +875,6 @@ impl WalWriter {
         let mut f = File::create(&path)?;
         chkpt.write_to(&mut f)?;
         f.sync_all()?;
-        // debug, not info: a checkpoint is written per WAL (16 shards × every
-        // index) on each flush and again on shutdown drain — at info this
-        // floods the console with hundreds of identical lines on Ctrl-C.
         debug!(
             generation = self.generation,
             max_seq_no, "WAL checkpoint written"
@@ -1166,16 +888,6 @@ impl WalWriter {
     }
 
     /// Read every decodable entry of generation `gen_id` from disk.
-    ///
-    /// Returns `(entries, clean)` where `clean == true` means the file was
-    /// decoded to the end without a single framing/CRC/JSON error.  Callers
-    /// verifying prunability MUST treat `clean == false` as "cannot prove
-    /// anything about the undecodable tail" and retain the generation.
-    ///
-    /// For the ACTIVE generation the caller must hold the WAL mutex (this
-    /// is a `&self` read of an append-only file; the writer soft-flushes
-    /// on every append so the on-disk prefix is complete up to
-    /// `current_offset`).
     pub fn read_generation_entries(&self, gen_id: u64) -> (Vec<ReplayEntry>, bool) {
         read_generation_entries_in(&self.dir, gen_id)
     }
@@ -1193,19 +905,6 @@ impl WalWriter {
 
     /// Rotate the active generation out WITHOUT any fsync under the shard
     /// mutex (#3324).
-    ///
-    /// `prepared` is the next generation's file, created and fsynced by
-    /// [`PreparedGeneration::create`] before the caller took the mutex.
-    /// This call drains the buffer, renames that file into place, and
-    /// hands back the generation it froze together with a descriptor of it.
-    /// The caller releases the mutex and only then fsyncs, decodes,
-    /// checkpoints and prunes the frozen generation: nothing appends to it
-    /// any more, so none of that needs the mutex appends wait on.
-    ///
-    /// [`force_rotate`](Self::force_rotate) does the same work with the
-    /// mutex held: an fsync of the active file in `checkpoint`, a second in
-    /// `rotate`, one for the checkpoint file and one for the new
-    /// generation's header — four journal-commit waits per shard per pass.
     pub fn rotate_detached(
         &mut self,
         mut prepared: PreparedGeneration,
@@ -1244,39 +943,9 @@ impl WalWriter {
 
     /// RC4 W1 #8 — remove WAL generations whose entries are **all verified
     /// durable-or-superseded** by the caller-supplied predicate.
-    ///
-    /// This replaces the pre-fix `prune()` whose rule was "gen < active &&
-    /// gen has a checkpoint file".  That rule destroyed acked-but-unflushed
-    /// entries: the flush path checkpointed every shard with a *global*
-    /// max_seq (`current_seq_no()-1`, or a sibling shard's segment max)
-    /// and a full-file offset, so a generation still holding entries whose
-    /// docs lived only in the memtable got a checkpoint and was deleted —
-    /// kill -9 then lost every one of those acked docs (live-verified
-    /// 50/50 loss).
-    ///
-    /// New rule: decode every entry of every `gen < active_generation` and
-    /// delete the file only when
-    ///   1. the file decodes cleanly end-to-end (no torn/corrupt frames), and
-    ///   2. `verify(entry, seq_no)` returns true for EVERY entry.
-    ///
-    /// The verifier is supplied by `IndexStore` and proves an entry durable
-    /// via the version map (doc segment-resident at `>=` seq, superseded by
-    /// a newer retained version, or tombstoned by a retained delete).
-    ///
-    /// ENOENT on `remove_file` is benign: sharded flushes run in parallel
-    /// and every one of them prunes ALL WAL shards; two concurrent
-    /// maintenance passes can race to delete the same file — the loser
-    /// gets NotFound.
-    ///
-    /// Returns the number of generations pruned.
     pub fn prune_verified(&self, verify: &dyn Fn(&WalEntry, SeqNo) -> bool) -> Result<usize> {
         let mut pruned = 0usize;
         let rotated = self.rotated_generations()?;
-        // Retention floor (#320): keep the newest `min_retained_generations`
-        // rotated files whatever the verifier says, so a WAL consumer that is
-        // briefly behind — a tap whose target is down for a minute — still
-        // finds its entries. `rotated_generations` is sorted ascending, so
-        // dropping the tail keeps the NEWEST ones.
         let keep = self.min_retained_generations.min(rotated.len() as u64) as usize;
         let prunable = rotated.len() - keep;
         if keep > 0 {
@@ -1289,9 +958,6 @@ impl WalWriter {
         for gen_id in rotated.into_iter().take(prunable) {
             let (gen_entries, clean) = self.read_generation_entries(gen_id);
             if !clean {
-                // Undecodable bytes — cannot prove them durable; keep the
-                // generation.  (Torn tails from a previous crash park here
-                // until the Wave-2 torn-tail truncation lands.)
                 debug!(gen = gen_id, "WAL generation retained: undecodable entries");
                 continue;
             }
@@ -1344,18 +1010,8 @@ impl WalWriter {
 
     /// Close the active generation and start the next one, seated and ready
     /// to be appended to.
-    ///
-    /// This one deliberately leaves the writer MATERIALIZED (#873): its
-    /// size-driven callers are mid-append and write into the new generation
-    /// immediately. Releasing an empty generation is
-    /// [`force_rotate`](Self::force_rotate)'s job — that is the post-flush
-    /// path, where no write follows.
     fn rotate(&mut self) -> Result<()> {
         self.sync()?;
-        // Bump the generation only AFTER the new file exists: bumping
-        // first meant a failed create left `generation` pointing past the
-        // file still being appended — `rotated_generations()` then listed
-        // the ACTIVE file as a prune candidate.
         let next = self.generation + 1;
         let path = wal_path(&self.dir, next);
         let file = create_wal_file(&path, next)?;
@@ -1371,12 +1027,6 @@ impl WalWriter {
 
     /// V4 M4 — rotate iff the current generation is big enough to
     /// make rotation worthwhile.
-    ///
-    /// Called by `IndexStore::finalize_flush_with_publisher` after a
-    /// checkpoint.  Rotating on EVERY flush was too eager — it added
-    /// an extra fsync per flush and caused ingest regression from
-    /// ~33 k → ~8 k docs/s.  Only rotate when the current generation
-    /// is > 64 MB so the churn amortises across many flushes.
     pub fn rotate_if_large(&mut self, threshold_bytes: u64) -> Result<bool> {
         if self.current_offset >= threshold_bytes {
             self.rotate()?;
@@ -1400,31 +1050,15 @@ impl WalWriter {
     /// still uses `rotate_if_large(64 MB)` to amortise rotation
     /// churn during sustained ingest.
     pub fn force_rotate(&mut self) -> Result<()> {
-        // Only rotate if the current gen has any actual data past the
-        // header — if the user calls `_flush` twice in a row with no
-        // writes between, the second one is a no-op.
         if self.current_offset > WAL_HEADER_LEN {
             self.rotate()?;
         }
-        // #873 — this is the post-flush path (`wal_maintain_all_verified`
-        // calls it on every shard of every flushed index), so the generation
-        // it leaves active is empty by construction. Release its descriptor
-        // and its 64 KiB buffer: an index that stops being written to must
-        // stop paying for a write buffer, which — multiplied by the ingest
-        // shard count and by hundreds of small indices — is a large part of
-        // the resident floor a quiet node was carrying.
         self.release_if_empty();
         Ok(())
     }
 
     /// Drop the active generation's descriptor and userspace buffer when that
     /// generation holds nothing past its header (#873).
-    ///
-    /// Safe to call at any quiescent point: `current_offset == WAL_HEADER_LEN`
-    /// means no frame has been appended to this generation, and every append
-    /// drains the buffer before it returns, so there is nothing buffered to
-    /// lose. The file stays on disk; [`ensure_materialized`](Self::ensure_materialized)
-    /// reopens it for append at the same offset.
     fn release_if_empty(&mut self) {
         if self.current_offset == WAL_HEADER_LEN {
             self.writer = None;
@@ -1434,16 +1068,6 @@ impl WalWriter {
 }
 
 /// M5.8 — lock-free WAL frame builder.
-///
-/// Reserves a contiguous range of seq_nos via fetch_add on the shared
-/// seq counter, then assembles the fully-framed on-disk bytes (len,
-/// seq, op, payload, crc) for every doc.  Callers then acquire the
-/// WAL mutex and emit the resulting Vec in a single `write_all`
-/// (see `WalWriter::append_frames_locked`).
-///
-/// This function runs 100% OUTSIDE the WAL mutex, so multiple concurrent
-/// batches build their frames in parallel on their tokio worker thread
-/// rather than queueing behind the writer.
 pub fn wal_build_frames_lockfree(
     seq_counter: &Arc<AtomicU64>,
     pre_built: &[Vec<u8>],
@@ -1505,19 +1129,6 @@ impl WalReader {
 
     /// Return an iterator over **every** entry in every surviving WAL
     /// generation, ordered by sequence number within each file.
-    ///
-    /// RC4 W1 #8 — replay no longer consults checkpoints to skip entries.
-    /// Both replay consumers (`IndexStore::replay_wal` and the engine FTS
-    /// memtable rebuild) are idempotent: they skip entries whose doc is
-    /// already segment-resident at an equal-or-newer seq via the
-    /// segment-rebuilt version map.  Skipping at the WAL layer, by
-    /// contrast, silently DISCARDED acked-but-unflushed entries whenever a
-    /// checkpoint over-covered (stale checkpoints, global max_seq written
-    /// onto per-shard files, full-file offsets recorded while sibling
-    /// memtables still held acked docs).  Surviving generations are exactly
-    /// the not-yet-verified-durable set (see `prune_verified`), so the
-    /// replay cost of reading them in full is proportional to the data
-    /// that genuinely needs recovery.
     pub fn replay(&self) -> Result<impl Iterator<Item = Result<ReplayEntry>> + '_> {
         let mut gens: Vec<u64> = fs::read_dir(&self.dir)
             .into_iter()
@@ -1539,16 +1150,6 @@ impl WalReader {
 
 /// Discover every WAL directory under `wal_root` and return all replayable
 /// entries merge-sorted by `seq_no`.
-///
-/// Two layouts are supported, matching what `IndexStore` writes:
-/// - legacy single-WAL: `*.wal` files directly in `wal_root`
-/// - sharded WAL: `wal_root/s{N}/` subdirectories, one WAL stream per
-///   ingest shard
-///
-/// Sorting globally by `seq_no` is required for correctness: a delete of a
-/// document can live in a different shard stream than a later re-index of
-/// the same id, so per-directory order alone must not be trusted. Corrupt
-/// entries are skipped with a warning, matching single-dir replay.
 pub fn replay_all_sorted(wal_root: &Path) -> Vec<ReplayEntry> {
     let mut wal_dirs: Vec<PathBuf> = Vec::new();
     // Legacy layout: .wal files directly in the root.
@@ -1729,26 +1330,6 @@ fn truncate_wal_file(path: &Path, len: u64) -> io::Result<File> {
 }
 
 /// Read all entries from a single WAL file.
-///
-/// RC4 W1 #8: checkpoint-based skipping is GONE from replay (see
-/// `WalReader::replay` docs).  The 2026-07 S3 "offset-bounded skip"
-/// hardening was the previous, weaker containment of the same bug class
-/// (stale/over-broad checkpoints discarding acked entries); removing the
-/// skip entirely is its logical conclusion — replay-side loss is now
-/// structurally impossible, and dedup of already-flushed entries is the
-/// job of the idempotent replay consumers.
-///
-/// RC4 W2 #13 — BOUNDARY RESYNC: a corrupt region no longer aborts the
-/// whole file.  Pre-fix the parser `break`-ed at the first bad frame, so
-/// a mid-file tear (crash/ENOSPC leftover appended over by a pre-fix
-/// binary, or disk rot) silently dropped every acked entry after it
-/// (live repro: acked `PUT a2` gone after restart, WARN-only).  Now the
-/// parser records one `Err` per bad region and RESUMES at the next
-/// CRC-valid frame boundary; the `Err` keeps the file "unclean" so
-/// `prune_verified` retains it.  Frames whose framing is intact but
-/// whose payload fails to decode (lz4/json/op-mismatch) also record an
-/// `Err` and CONTINUE at the next frame instead of dropping the rest of
-/// the file.
 fn read_wal_file(path: PathBuf) -> Vec<Result<ReplayEntry>> {
     let buf = match fs::read(&path) {
         Ok(b) => b,
@@ -1825,10 +1406,6 @@ fn read_wal_file(path: PathBuf) -> Vec<Result<ReplayEntry>> {
         }
     }
 
-    // M5.8 — sort by seq_no so that the M5.8 lock-free WAL writer path
-    // (which may land frames out-of-order in the file under high
-    // concurrency) still replays in correct seq_no order.  Errors float
-    // to the end so they don't disturb the sort key.
     results.sort_by_key(|r| match r {
         Ok(e) => (0u8, e.seq_no),
         Err(_) => (1u8, u64::MAX),
@@ -1853,9 +1430,6 @@ enum FrameDecode {
 /// Decode one CRC-valid frame's payload: strip the compression flag,
 /// decompress, parse the JSON, and check the op byte against the decoded
 /// variant.
-///
-/// Shared by [`read_wal_file`] (full replay) and [`tail_wal_file`] (the
-/// WAL-tap reader) so the two can never drift on what a frame means.
 fn decode_frame_payload(
     op_code: u8,
     payload: &[u8],
@@ -1922,21 +1496,6 @@ fn decode_frame_payload(
 // ── WAL tail reader (issue #320) ─────────────────────────────────────────────
 
 /// A consumer's durable position inside ONE WAL shard stream.
-///
-/// The position is a **byte offset**, not a sequence number, and that is not
-/// an accident: the M5.8 lock-free writer reserves its seq_nos with a
-/// `fetch_add` *outside* the shard mutex and only then appends under it, so
-/// frames can land in a file out of seq order (see the sort in
-/// `read_wal_file`). Append order is the only order a file position can be
-/// resumed from without risking a skipped frame, so that is what a cursor is.
-///
-/// `generation` and `drained` exist to answer one question the offset alone
-/// cannot: *was anything pruned out from under us?* Rotated generations are
-/// deleted once every entry in them is durable in a segment
-/// ([`WalWriter::prune_verified`]) — retention never waits for a consumer, by
-/// design, because a slow remote target must not be able to fill the disk. A
-/// consumer that falls far enough behind therefore loses source data, and the
-/// contract here is that it always **finds out** ([`WalShardTail::gap`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalTailCursor {
     /// Generation the cursor sits in.
@@ -1979,21 +1538,10 @@ pub struct WalShardTail {
     pub corrupt_skipped: usize,
     /// Bytes this poll actually read off disk, summed over every generation
     /// file it touched.
-    ///
-    /// The windowed reader exists to keep this proportional to the bytes
-    /// *appended since the last poll* rather than to the size of the stream —
-    /// a caught-up poll costs one 16-byte header read per generation file it
-    /// opens. Exposed so that property is testable through this entry point
-    /// instead of by inspecting the reader's internals, which is what let the
-    /// pre-window `fs::read(path)` shape go uncaught.
     pub bytes_read: u64,
 }
 
 /// Every WAL shard stream under `wal_root`, as `(shard_name, dir)`.
-///
-/// Mirrors what [`Shard`](super::shard::Shard) writes: the
-/// legacy single-WAL layout puts `*.wal` straight in the root (shard name
-/// `""`), the sharded layout uses `s0`, `s1`, … subdirectories.
 pub fn wal_shard_dirs(wal_root: &Path) -> Vec<(String, PathBuf)> {
     let mut dirs: Vec<(String, PathBuf)> = Vec::new();
     let Ok(rd) = fs::read_dir(wal_root) else {
@@ -2029,21 +1577,6 @@ fn generations_in(dir: &Path) -> Vec<u64> {
 }
 
 /// Read the tail of one WAL shard stream.
-///
-/// `cursor == None` is a first look at this stream, and where it starts
-/// depends on one question: has anything ever been pruned here?
-///
-/// - **Generation 0 is still on disk** — nothing has been reclaimed, so the
-///   file set *is* the whole history. Start at the beginning and read it. This
-///   is what makes an index created after the consumer starts get all of its
-///   documents, including the ones written in the first poll interval.
-/// - **Generation 0 is gone** — the stream has been pruned before, so its
-///   surviving files are an arbitrary recent slice. Start at the end instead
-///   and ship only what happens next. Shipping the slice would look like a
-///   backfill while being nothing of the sort; snapshot/restore is the tool
-///   for a real copy.
-///
-/// `max_entries == 0` reads nothing and leaves the cursor where it was.
 pub fn tail_shard(dir: &Path, cursor: Option<WalTailCursor>, max_entries: usize) -> WalShardTail {
     let gens = generations_in(dir);
     let Some(&newest) = gens.last() else {
@@ -2063,11 +1596,6 @@ pub fn tail_shard(dir: &Path, cursor: Option<WalTailCursor>, max_entries: usize)
         Some(c) => c,
         // Never pruned: the files on disk are the entire history, so read it.
         None if first == 0 => WalTailCursor::start_of(0),
-        // Pruned before: start at the end rather than ship an arbitrary slice.
-        // Walk the newest generation to find its last frame boundary — paid
-        // once, when a tap first sees the stream, and with `collect = false`
-        // so it costs a boundary walk rather than decoding every frame in the
-        // file into entries that are then thrown away.
         None => {
             let scan = tail_wal_file(
                 &wal_path(dir, newest),
@@ -2091,16 +1619,7 @@ pub fn tail_shard(dir: &Path, cursor: Option<WalTailCursor>, max_entries: usize)
         }
     };
 
-    // Did the pruner delete generations we had not finished reading?
-    // `drained` on generation g means g is done, so g+1 appearing as the
-    // oldest file on disk is normal progress, not a gap.
     let (start_gen, start_off, gap) = if cursor.generation > newest {
-        // The cursor points past every generation that exists. A stream only
-        // goes backwards when it is not the same stream: the index was deleted
-        // and recreated under the same name, or the data directory was rolled
-        // back. Restart from the beginning and flag it — holding position here
-        // would stall this shard silently and forever, which is precisely the
-        // failure a WAL consumer must never have.
         (first, WAL_HEADER_LEN, true)
     } else if cursor.generation < first {
         let expected_next = cursor.generation + if cursor.drained { 1 } else { 0 };
@@ -2109,19 +1628,6 @@ pub fn tail_shard(dir: &Path, cursor: Option<WalTailCursor>, max_entries: usize)
         (cursor.generation, cursor.offset, false)
     };
 
-    // The generation number can agree and the stream still be a different one.
-    // Delete-and-recreate under the same name restarts the WAL at generation
-    // 0, so a cursor sitting at (0, 4096) survives the `cursor.generation >
-    // newest` check above and resumes at byte 4096 of a file that has nothing
-    // to do with it. A WAL generation file is append-only and is never
-    // truncated below a boundary a consumer could have reached
-    // (`WalTailScan::TornTail` only discards bytes AFTER the last valid
-    // frame), so `offset > len` is a sound, false-positive-free witness that
-    // this cursor belongs to a stream that no longer exists.
-    //
-    // Without this the reader clamped the offset to EOF and reported a clean
-    // drain: every document written to the recreated index was skipped
-    // silently, `gap` stayed false and `_stats` showed a healthy tap.
     let (start_gen, start_off, gap) = if !gap
         && fs::metadata(wal_path(dir, start_gen))
             .map(|m| m.len())
@@ -2157,20 +1663,6 @@ pub fn tail_shard(dir: &Path, cursor: Option<WalTailCursor>, max_entries: usize)
         } else {
             WAL_HEADER_LEN
         };
-        // A rotated generation will never grow again, so a corrupt region in
-        // it is permanent: resync past it exactly like replay does, and treat
-        // a torn tail as the end of the file. The newest generation is still
-        // being appended to, so a bad frame at its tail is almost certainly a
-        // half-written one — re-read it on the next poll rather than resync
-        // over a frame that is about to become valid.
-        //
-        // "Almost certainly" is doing real work there, which is why this flag
-        // no longer decides the whole question: a half-written frame is by
-        // construction the LAST thing in the file, so if a complete valid
-        // frame exists after the bad bytes they are not a partial tail, and
-        // `tail_wal_file` resyncs in the active generation too. Holding the
-        // boundary unconditionally is what wedged a shard forever on a cursor
-        // that had landed mid-frame in a stream replaced underneath it.
         let allow_resync = gen_id != newest;
         let budget = max_entries.saturating_sub(entries.len());
         let scan = tail_wal_file(&wal_path(dir, gen_id), from, allow_resync, budget, true);
@@ -2214,14 +1706,6 @@ struct FileTail {
 }
 
 /// How much one buffer refill reads ahead.
-///
-/// Sized like [`WAL_BUF_CAP`] on the writer side: big enough that a reader
-/// catching up on a burst of small frames pays one `read` for the lot.
-///
-/// It is deliberately **not** applied to the file-header read — see
-/// [`WalWindow::fill_exact`]. That read is the only one a caught-up poll
-/// performs, so charging it 64 KiB of read-ahead that is discarded unread put
-/// the steady-state cost back to 64 KiB per shard per poll.
 const WAL_TAIL_READ_CHUNK: usize = 64 * 1024;
 
 /// Bytes of frame header needed before the payload length is known:
@@ -2229,23 +1713,6 @@ const WAL_TAIL_READ_CHUNK: usize = 64 * 1024;
 const WAL_FRAME_HEADER_LEN: usize = 13;
 
 /// A sliding window over one WAL file, read forward from a byte offset.
-///
-/// This exists so a tail poll costs O(bytes *appended since the last poll*)
-/// instead of O(file). A tap polling 16 shards every 500 ms with a 30 s flush
-/// window would otherwise re-read the node's entire live ingest volume ~60
-/// times per shard per flush cycle — the same read-amplification class as the
-/// RC4 W1 #8 `wal_prune_cache` follow-up recorded in
-/// `index_store.rs:571-584`.
-///
-/// Shape taken from Lucene's `BufferedIndexInput`
-/// (`lucene/core/src/java/org/apache/lucene/store/BufferedIndexInput.java:289-317`,
-/// `refill`): a bounded window whose absolute position is `bufferStart +
-/// buffer.position()`, with the read length clamped to the file length so it
-/// never reads past EOF. The compaction step — carry the unconsumed remainder
-/// to the front, then read into the tail — is
-/// `SegmentingTokenizerBase.refill`
-/// (`lucene/analysis/common/src/java/org/apache/lucene/analysis/util/SegmentingTokenizerBase.java:124-147`).
-/// Apache-2.0, same licence as this repository; adapted, not copied.
 struct WalWindow {
     file: File,
     /// Total file length, sampled once at open. A WAL file only ever grows,
@@ -2258,11 +1725,6 @@ struct WalWindow {
     /// Read position inside `buf`.
     cur: usize,
     /// Bytes this window has actually pulled off the file.
-    ///
-    /// Not diagnostics: it is the property the windowed reader exists to
-    /// bound, and the only way a test can fail if this path regresses to
-    /// `fs::read`. Surfaced all the way out through
-    /// [`WalShardTail::bytes_read`].
     bytes_read: u64,
 }
 
@@ -2298,35 +1760,12 @@ impl WalWindow {
 
     /// Make at least `need` bytes readable at the cursor, pulling more of the
     /// file in if necessary. `false` means the file ends first.
-    ///
-    /// Reads ahead by [`WAL_TAIL_READ_CHUNK`] so a burst of small frames costs
-    /// one syscall. Use [`WalWindow::fill_exact`] where the read-ahead would
-    /// be pure waste.
     fn fill(&mut self, need: usize) -> bool {
         self.fill_chunked(need, WAL_TAIL_READ_CHUNK)
     }
 
     /// [`WalWindow::fill`] with no read-ahead at all: pull `need` bytes and
     /// not one more.
-    ///
-    /// Same escape hatch Lucene gives its own buffered reader:
-    /// `BufferedIndexInput.readBytes(byte[], int, int, boolean useBuffer)`
-    /// (`lucene/core/src/java/org/apache/lucene/store/BufferedIndexInput.java:91-134`,
-    /// Apache-2.0) routes a read around the read-ahead buffer whenever
-    /// buffering would not pay — "there's no performance reason not to read it
-    /// all at once … no need to reread what we had in the buffer". Adapted,
-    /// not copied: the case here is the mirror image, a read too *small* to
-    /// justify a chunk that is then discarded.
-    ///
-    /// The header read is the caller that needs this. It is followed
-    /// immediately by `seek_to(start)`, which throws the buffer away, so any
-    /// read-ahead there is discarded unread — and on a *caught-up* poll it is
-    /// the only read that happens, which made "a caught-up poll costs one
-    /// 16-byte header read" false by 4096x: `fill(16)` took the
-    /// `.max(WAL_TAIL_READ_CHUNK)` branch and pulled 64 KiB, per shard, per
-    /// poll. Measured by
-    /// [`a_caught_up_poll_does_not_read_the_whole_generation`] over a
-    /// 4,176,200-byte generation: 65,536 bytes before this split, 16 after.
     fn fill_exact(&mut self, need: usize) -> bool {
         self.fill_chunked(need, need)
     }
@@ -2374,11 +1813,6 @@ impl WalWindow {
     }
 
     /// Pull the rest of the file into the window.
-    ///
-    /// Only the resync path calls this: [`scan_next_valid_frame`] needs a
-    /// contiguous buffer to walk, and corruption is exceptional. The
-    /// steady-state path never gets here, which is the whole point of the
-    /// window.
     fn fill_to_end(&mut self) {
         let remaining = self.len.saturating_sub(self.pos());
         self.fill(remaining as usize);
@@ -2386,14 +1820,6 @@ impl WalWindow {
 }
 
 /// Read frames from `path` starting at `from_offset`, at most `budget` of them.
-///
-/// Frames are returned in append order. `end_offset` always lands on a frame
-/// boundary, so the caller can persist it and resume from exactly there.
-///
-/// `collect = false` walks the same boundaries without decoding any payload —
-/// what positioning a brand-new cursor at the end of an established stream
-/// needs, and it skips the lz4 + serde work (and the `Vec<ReplayEntry>`) for
-/// every frame in the file.
 fn tail_wal_file(
     path: &Path,
     from_offset: u64,
@@ -2429,10 +1855,6 @@ fn tail_wal_file(
     };
 
     win.seek_to(0);
-    // `fill_exact`, not `fill`: the very next statement is `seek_to(start)`,
-    // which discards the buffer, so read-ahead here is read-and-throw-away —
-    // and on a caught-up poll this is the ONLY read, so the read-ahead was the
-    // whole per-poll cost.
     if !win.fill_exact(WAL_HEADER_LEN as usize) || &win.buf[..4] != WAL_MAGIC {
         return FileTail {
             entries: Vec::new(),
@@ -2445,9 +1867,6 @@ fn tail_wal_file(
     }
     let generation = u64::from_le_bytes(win.buf[4..12].try_into().unwrap());
 
-    // A resume offset past the end is the caller's problem to classify (see
-    // `tail_shard`); clamping here is what silently skipped a recreated
-    // index's whole WAL, so refuse to move rather than clamp.
     let start = from_offset.max(WAL_HEADER_LEN);
     if start > win.len {
         return FileTail {
@@ -2497,15 +1916,6 @@ fn tail_wal_file(
         };
 
         if !framed {
-            // Not a frame. In a rotated generation that is permanent damage
-            // and replay's boundary resync applies. In the ACTIVE generation
-            // the usual cause is a half-written frame at the tail — but a
-            // half-written frame is by construction the LAST thing in the
-            // file (`write_one_frame_inner` drains whole frames), so if a
-            // complete valid frame exists *after* this point these bytes are
-            // not a partial tail. Holding the boundary there is what wedged a
-            // cursor forever on a stream that had been replaced underneath
-            // it; resync instead and count it.
             win.fill_to_end();
             match scan_next_valid_frame(&win.buf, win.cur + 1) {
                 Some(next) => {
@@ -2534,9 +1944,6 @@ fn tail_wal_file(
                     };
                 }
                 None => {
-                    // Active generation, nothing valid beyond: a genuine
-                    // half-written frame. It completes on the writer's next
-                    // flush — hold the boundary.
                     return FileTail {
                         entries,
                         end_offset: win.pos(),
@@ -2813,15 +2220,6 @@ mod tests {
 
     /// #873 — an EMPTY active generation holds no file descriptor and no
     /// 64 KiB buffer, and nothing about the on-disk log changes.
-    ///
-    /// This is the state every index opens in and every flush returns to
-    /// (`wal_maintain_all_verified` → `force_rotate`), multiplied by the
-    /// ingest-shard count and again by the number of open indices — so the
-    /// property under test is "an index that is not being written to stops
-    /// paying for a write buffer", not a micro-optimisation of one shard.
-    /// #3324 — `rotate_detached` freezes the active generation with no
-    /// fsync under the mutex, leaves the next one active and unmaterialized,
-    /// and loses nothing: the frozen file plus later appends replay whole.
     #[test]
     fn rotate_detached_freezes_the_generation_and_keeps_every_frame() {
         let dir = tempfile::tempdir().unwrap();
@@ -3026,12 +2424,6 @@ mod tests {
 
     #[test]
     fn replay_ignores_checkpoints_and_returns_everything() {
-        // RC4 W1 #8: checkpoints must never cause replay to discard
-        // entries.  Pre-fix, a checkpoint with max_seq_no=3 made replay
-        // skip seqs 1..3 — if any of those were acked-but-unflushed
-        // (over-broad checkpoint), they were silently lost.  Replay now
-        // returns every surviving entry; dedup of genuinely-flushed docs
-        // is the idempotent replay consumers' job (version-map guarded).
         let dir = tempfile::tempdir().unwrap();
         let seq_ctr = Arc::new(AtomicU64::new(1));
         let mut w = WalWriter::open(
@@ -3059,10 +2451,6 @@ mod tests {
 
     #[test]
     fn prune_verified_retains_generations_with_unflushed_entries() {
-        // RC4 W1 #8 core regression at the WAL layer: a rotated
-        // generation holding even one entry the verifier cannot prove
-        // durable must survive prune; fully-verified generations are
-        // deleted.
         let dir = tempfile::tempdir().unwrap();
         let seq_ctr = Arc::new(AtomicU64::new(1));
         let mut w = WalWriter::open(
@@ -3246,9 +2634,6 @@ mod tests {
         );
         drop(w);
 
-        // Batched mode flushes each acknowledged append into the kernel even
-        // though it does not fsync inline. Reopen must retain every acked
-        // frame and use the same bounded writer capacity.
         let reopened =
             WalWriter::open(dir.path(), 64 * 1024 * 1024, SyncMode::Batched, seq_ctr).unwrap();
         assert_eq!(reopened.buffer_capacity(), WAL_BUF_CAP);
@@ -3385,9 +2770,6 @@ mod tests {
             "the corrupt region must surface as an error (keeps prune conservative)"
         );
 
-        // Writer-side: open() must FREEZE this generation (mid-file
-        // corruption is never truncated — that would destroy c) and seat
-        // appends on a fresh one.
         let w2 = WalWriter::open(
             dir.path(),
             64 * 1024 * 1024,
@@ -3868,11 +3250,6 @@ mod tests {
     /// the new stream restarts at generation 0, so the cursor's generation is
     /// not "past every generation" — it agrees exactly, and only the byte
     /// offset is nonsense.
-    ///
-    /// Pre-fix the reader clamped that offset to EOF and reported a clean
-    /// drain: every document in the recreated index was skipped, `gap` stayed
-    /// false and the consumer's stats showed a healthy stream. WAL files are
-    /// append-only, so `offset > len` is an exact witness.
     #[test]
     fn a_cursor_past_the_end_of_generation_zero_is_a_gap_not_a_silent_skip() {
         let dir = tempfile::tempdir().unwrap();
@@ -3897,12 +3274,6 @@ mod tests {
 
     /// The other half of the same failure: the stale offset lands INSIDE the
     /// new file but not on a frame boundary.
-    ///
-    /// The active generation refuses to resync, so pre-fix this wedged the
-    /// shard forever — no entries, no gap, no error, and the file kept
-    /// growing underneath it. A half-written frame is by construction the last
-    /// thing in the file, so a valid frame existing *after* the bad bytes
-    /// proves these are not a partial tail.
     #[test]
     fn a_cursor_landing_mid_frame_in_the_active_generation_resyncs_instead_of_wedging() {
         let dir = tempfile::tempdir().unwrap();
@@ -3935,19 +3306,6 @@ mod tests {
 
     /// Reading the tail must cost the bytes appended since the last poll, not
     /// the size of the file.
-    ///
-    /// The pre-fix reader did `fs::read(path)` on every poll and seeked inside
-    /// the resulting `Vec`: fully caught up, it still allocated and copied the
-    /// whole active generation just to find EOF. At 16 shards and a 500 ms
-    /// interval that is ~60x read amplification of the node's live ingest
-    /// volume per flush window, per shard.
-    ///
-    /// Asserted **through `tail_shard`**, on the bytes it reports reading.
-    /// An earlier version of this test hand-built a `WalWindow`, seeked it
-    /// past the header read and asserted on `win.buf.len()`; it never called
-    /// the entry point, so it could not fail if this path regressed to
-    /// `fs::read(path)` — and it did not fail on the 64 KiB header read-ahead
-    /// that made a caught-up poll cost 65,536 bytes rather than 16.
     #[test]
     fn a_caught_up_poll_does_not_read_the_whole_generation() {
         let dir = tempfile::tempdir().unwrap();
@@ -3977,10 +3335,6 @@ mod tests {
         let len = std::fs::metadata(wal_path(dir.path(), 0)).unwrap().len();
         assert!(len > 512 * 1024, "the file must be big enough to matter");
 
-        // The poll that matters: the cursor is at EOF, nothing was appended.
-        // It must read the 16-byte file header to identify the generation and
-        // then stop — not the file (`fs::read`, the original shape), and not a
-        // 64 KiB read-ahead chunk it immediately throws away.
         let idle = tail_shard(dir.path(), Some(caught_up.cursor), 10_000);
         assert!(idle.entries.is_empty(), "nothing was appended");
         assert_eq!(
@@ -4008,10 +3362,6 @@ mod tests {
 
     /// The same property one level up: `tail_shard` must not read the history
     /// in front of a cursor that is far into an established stream.
-    ///
-    /// `fs::read(path)` — the shape this replaced — passes
-    /// [`a_caught_up_poll_does_not_read_the_whole_generation`]'s *correctness*
-    /// assertions perfectly. Only the byte count separates them.
     #[test]
     fn a_poll_from_the_middle_of_a_generation_reads_forward_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -4090,9 +3440,6 @@ mod tests {
     /// The retention floor (#320): `prune_verified` keeps the newest N rotated
     /// generations even when it can prove every entry in them durable, so a
     /// WAL consumer that is briefly behind still finds them.
-    ///
-    /// Bounded by construction — it is a floor, not a lease, so it holds N
-    /// files whether the consumer is one second or one week behind.
     #[test]
     fn a_retention_floor_holds_the_newest_rotated_generations() {
         fn build(dir: &Path) -> WalWriter {

@@ -35,9 +35,6 @@ pub enum QueryError {
 }
 
 /// A parse-level error with a human-readable message.
-///
-/// Prefer `ParseError::invalid(…)` for straightforward "bad input" cases
-/// rather than constructing the struct directly.
 #[derive(Debug, Error)]
 pub enum ParseError {
     #[error("{0}")]

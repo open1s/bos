@@ -1,8 +1,4 @@
 //! The context-pressure trigger shared by the window and the Host.
-//!
-//! The reference condenses an over-threshold request before the turn streams.
-//! Both interfaces price the same request and decide at the same ceiling; the
-//! model call itself stays in the interface's executor.
 
 use crate::model::{ChatMessage, ContextBreakdown};
 use crate::settings::CODING_MAX_TOKENS;

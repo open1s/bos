@@ -44,8 +44,6 @@ pub struct TomlAgentConfig {
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
     /// Optional retry budget for a transient provider failure.
-    ///
-    /// Counts retries after the first attempt; absent keeps the engine's 3.
     #[serde(default)]
     pub max_retries: Option<u32>,
     /// Optional ReAct step cap.
@@ -153,9 +151,6 @@ impl TomlAgentBuilder {
     /// Construct the agent and register every configured tool.
     pub async fn build(self, _session: Option<Arc<ZenohSession>>) -> Result<Agent, AgentError> {
         let mut config: AgentConfig = self.config.clone().into();
-        // `apply_model_defaults` discovers and reads the home config from disk.
-        // Keep that off an async runtime thread when one is present; callers
-        // driving `build` from a plain executor keep the inline path.
         if tokio::runtime::Handle::try_current().is_ok() {
             config = tokio::task::spawn_blocking(move || {
                 apply_model_defaults(&mut config);

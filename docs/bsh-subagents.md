@@ -38,14 +38,37 @@ answer with the `subagent_result` tool: pass the id (and optionally
 result is bounded to 16,000 characters; the full result and the child
 transcript stay in the run registry and the subagent menu.
 
-A child is not a dead end once it starts: `send_message` continues it. On a
-running child the message takes the same path as a prompt the reader queues in
-the composer - it waits behind the current turn and starts the next one when
-that settles - and on a settled, stopped or restored child it reopens the run
-and continues the SAME conversation: the child is rebuilt from the rows it
-produced (a stop drops its process, a restart never had one) and seeded with
-them. Stopping a child is therefore not a dead end either; delegate again only
-when the work needs a fresh context.
+A child is not a dead end once it starts: `send_message` continues it. A message
+to a running child lands in that run's inbox - the same non-injection rule a
+streaming turn follows - so the child reads it when it next calls `messages`.
+On a settled, stopped or restored child the message instead starts a new turn:
+it reopens the run and continues the SAME conversation, with the child rebuilt
+from the rows it produced (a stop drops its process, a restart never had one)
+and seeded with them. Stopping a child is therefore not a dead end either;
+delegate again only when the work needs a fresh context.
+
+An exchange is one call only when the sender says so: `send_message` defaults to
+`wait_seconds` 0, which sends, returns the delivery status and leaves the answer
+for a later `messages` read - a sender that does not need the reply never spends
+the round trip. Passing `wait_seconds` (up to 300) waits and returns the answer
+as `reply` instead. What counts as the answer depends on the address - the
+mail a party writes back, the result a run settles with (or its error, reported
+as `failed`), or a peer's settled task - and taking it removes it from the
+inbox, so a later `messages` does not read it twice. A wait that runs out says
+so and leaves the message in place; it never hides a recipient that already
+failed.
+
+Waiting is a subscription, not a poll. `crates/bsh/src/mailbox.rs` keeps one
+`tokio::sync::Notify` per address, and `deliver` fires it after the envelope is
+in the inbox; the run registry keeps one settle signal that `finish`, `fail` and
+`interrupt` fire. A waiting reader registers on the signal and then reads, so a
+delivery that lands between the read and the wait wakes it instead of being
+missed, and an answer is read the moment it exists - no 200 ms tick, no busy
+loop, and a quiet recipient costs nothing until the deadline. A wait that has
+two possible publishers (the mail a child writes back, or the result its turn
+settles with) selects on both signals. Only a federated peer is still polled:
+its answer is a task on a remote node, reached over HTTP on that node's clock,
+so `federation_await` keeps asking the peer rather than being told.
 
 `interrupt_agent` is the stop control from the model side. It aborts the
 child's detached turn, releases its slot immediately, drops any prompts queued

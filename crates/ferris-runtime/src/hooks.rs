@@ -1,10 +1,4 @@
 //! Observe hooks: the host pushes selected seam events to attached runtimes.
-//!
-//! A hook is not an event. An event is published after the fact and is visible
-//! to any subscriber; a hook is delivered to the package that declared that
-//! point, from a bounded queue, in batches, and never blocks the seam that
-//! produced it. Intercept hooks (which may deny or replace) are a separate
-//! class and are not implemented by this module yet.
 
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
@@ -52,9 +46,6 @@ fn queue() -> &'static Mutex<Queue> {
 }
 
 /// Queue one observe hook event for every attached runtime.
-///
-/// This is called from the seam that owns the work (today the model observer)
-/// and returns immediately: the worker batches and dispatches off-thread.
 pub fn observe(point: &'static str, payload: Value) {
     if !HOOK_POINTS.contains(&point) {
         return;
@@ -113,9 +104,6 @@ fn worker() {
             };
             runtime.block_on(async {
                 for target in targets {
-                    // One package must not stop delivery to the others, but a
-                    // silent failure would make an unattached observer look
-                    // healthy: name the point and the package.
                     if let Err(error) = target.runtime.hook(point, payload.clone()).await {
                         log::warn!("extension {} hook {point} failed: {error}", target.id);
                     }
@@ -134,12 +122,6 @@ fn take_batch() -> Vec<(&'static str, Value)> {
 }
 
 /// One HTTP exchange as the host observed it.
-///
-/// The headers and the bodies are optional and bounded: a host that captures
-/// nothing still publishes the shape, and a host that captures a body publishes
-/// at most what its cap allows. Secret header VALUES are masked before they get
-/// here; a body is passed through [redact] so a credential inside a payload is
-/// masked too.
 #[derive(Default)]
 pub struct HttpEvent<'a> {
     /// What made the call, for example "llm".
@@ -217,9 +199,6 @@ pub fn http_exchange_event(event: HttpEvent<'_>) -> Value {
 }
 
 /// Build one HTTP exchange observation from metadata alone.
-///
-/// The shape-only form the sandbox runtimes report: they have no body to hand
-/// the host, so the payload fields stay absent rather than empty.
 #[allow(clippy::too_many_arguments)]
 pub fn http_exchange(
     source: &str,
@@ -254,9 +233,6 @@ pub fn redact(raw: &str) -> String {
 }
 
 /// Redact one PAYLOAD field: the same masking, with room for a body.
-///
-/// A metadata value is a sentence; a body is a request. The 8 KiB metadata cap
-/// would cut a prompt in half, so a payload gets the tap's own cap.
 pub fn redact_payload(raw: &str) -> String {
     redact_bounded(raw, 32 * 1024)
 }

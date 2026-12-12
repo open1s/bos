@@ -1,30 +1,4 @@
 //! Resource Abstract Definition layer.
-//!
-//! A common, secure, network-aware access layer for AI agents. Every
-//! interaction is a single typed message: `invoke(ResourceAction) ->
-//! Result<ResourceOutput, ResourceError>`. Resources are addressed by URI and
-//! **operated identically whether they live locally or on another machine** —
-//! network location is just part of the URI (`scheme://host/...`), never part of
-//! the calling code.
-//!
-//! # Seamless local ↔ network access
-//!
-//! [`ResourceClient`] is the high-level entry point. It resolves each call in
-//! this order:
-//!
-//! 1. **Local** — a co-located [`ResourceManager`] that has the URI registered.
-//! 2. **Remote by host** — `register_remote(host, transport)` maps a URI's
-//!    authority to the right endpoint (e.g. QUIC), so `invoke("file://node1/x")`
-//!    reaches `node1` transparently.
-//! 3. **Default remote** — a fallback transport for any unmatched URI.
-//!
-//! The remote transport is pluggable ([`Transport`]); the bundled [`transport`]
-//! module ships an in-process dispatcher and a QUIC transport with
-//! certificate-based agent identity and `(agent, uri, action)` policy
-//! enforcement on the server side.
-//!
-//! A [`Resource`] handle pins a single URI to a client for repeated operations
-//! without re-passing the address — again identical for local and remote.
 
 #![warn(missing_docs)]
 

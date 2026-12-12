@@ -1,10 +1,4 @@
 //! Capability-based, read-only access to a registered workspace.
-//!
-//! The root directory is opened once and retained as a directory capability.
-//! Every subsequent lookup is relative to that handle. Path components are
-//! opened one at a time with symlink following disabled, including the final
-//! file component. The embedding host is responsible for selecting the root
-//! directory; after opening, this module does not use ambient paths again.
 
 use std::{
     ffi::OsString,
@@ -35,14 +29,6 @@ pub struct WorkspaceFs {
 
 impl WorkspaceFs {
     /// Open a directory capability for a previously validated workspace.
-    ///
-    /// The host must choose and authorize the workspace root. This operation
-    /// uses ambient authority exactly once to acquire the root handle; all
-    /// subsequent access is relative to that handle.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error if the root directory cannot be opened.
     pub fn open(workspace: &WorkspaceDescriptor) -> Result<Self, WorkspaceFsError> {
         let root_path = workspace.canonical_root().to_path_buf();
         let root = Dir::open_ambient_dir(&root_path, ambient_authority()).map_err(|source| {
@@ -60,16 +46,6 @@ impl WorkspaceFs {
     }
 
     /// Read a regular file beneath the workspace root, enforcing a byte limit.
-    ///
-    /// Absolute paths, parent traversal, current-directory components, and
-    /// paths containing no normal components are rejected. Symlinks are not
-    /// followed in any path component. Special files are rejected after a
-    /// non-blocking open, before their contents are read.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for invalid paths, filesystem failures, non-regular
-    /// files, invalid limits, or files exceeding the supplied byte limit.
     pub fn read_file(
         &self,
         relative_path: impl AsRef<Path>,
@@ -179,9 +155,6 @@ impl WorkspaceFs {
     }
 
     /// Return the canonical root path used to open this capability.
-    ///
-    /// This is informational only. File access is performed through the
-    /// retained directory handle, not by reopening this path.
     #[must_use]
     pub fn root_path(&self) -> &Path {
         &self.root_path

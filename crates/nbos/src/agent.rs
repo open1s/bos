@@ -434,9 +434,6 @@ impl PyPythonTool {
     /// tool. The tool author owns the cancel logic — the binding just passes
     /// the `call_id` through. The callable receives a single positional
     /// argument: the `call_id` string.
-    ///
-    /// Setting a cancel callback automatically marks the tool as cancelable
-    /// so no separate `.cancelable()` call is needed.
     #[pyo3(signature = (callback))]
     fn set_cancel_callback(&mut self, callback: Py<PyAny>) {
         self.cancelable = true;
@@ -499,10 +496,6 @@ impl AsyncTool for PyPythonToolWrapper {
             let tool = inner.borrow(py);
             if let Some(cb) = &tool.cancel_callback {
                 let cb = cb.clone_ref(py);
-                // Pass the call_id through to the Python-side cancel
-                // handler. The Python tool author owns the real abort
-                // logic (kill a process, set an event, close a socket,
-                // etc.).
                 let _ = cb.call1(py, (call_id.to_string(),));
             }
             Ok::<(), PyErr>(())
@@ -663,6 +656,9 @@ pub struct PyAgentConfig {
     /// Advertise skills as a catalogue instead of searching them.
     #[pyo3(get, set)]
     pub skill_catalogue: Option<bool>,
+    /// Workspace root whose `MODEL.md` tune applies to this agent's sampling.
+    #[pyo3(get, set)]
+    pub workspace_root: Option<String>,
 }
 
 impl Default for PyAgentConfig {
@@ -696,6 +692,7 @@ impl Default for PyAgentConfig {
             fallbacks: Vec::new(),
             context_budget: None,
             skill_catalogue: None,
+            workspace_root: None,
         }
     }
 }
@@ -981,6 +978,17 @@ pub struct PyAgent {
 }
 
 impl PyAgent {
+    /// Write the workspace's `MODEL.md` tune over the config this build
+    /// arrived at.
+    fn apply_workspace_tune(root: Option<&str>, cfg: &mut AgentConfig) {
+        let Some(root) = root else {
+            return;
+        };
+        if let Some(tune) = agent::agent::tune::workspace_tune(std::path::Path::new(root)) {
+            tune.apply_sampling(cfg);
+        }
+    }
+
     /// Clone the stored agent for a run, carrying every queued steer into it.
     fn take_run_agent(&self) -> PyResult<Agent> {
         let (agent, leftovers) = {
@@ -1058,7 +1066,9 @@ impl PyAgent {
         let mut cfg: AgentConfig = config.clone().into();
         let context_budget = config.context_budget;
         let skill_catalogue = config.skill_catalogue;
+        let workspace_root = config.workspace_root.clone();
         agent::agent::config::apply_model_defaults(&mut cfg);
+        Self::apply_workspace_tune(workspace_root.as_deref(), &mut cfg);
         let py_hooks = crate::hooks::PyHookRegistry::create();
 
         let mut llm = LlmProvider::new();
@@ -1096,7 +1106,9 @@ impl PyAgent {
         let mut cfg: AgentConfig = config.clone().into();
         let context_budget = config.context_budget;
         let skill_catalogue = config.skill_catalogue;
+        let workspace_root = config.workspace_root.clone();
         agent::agent::config::apply_model_defaults(&mut cfg);
+        Self::apply_workspace_tune(workspace_root.as_deref(), &mut cfg);
         let bus_inner = _bus.inner.clone();
         drop(_bus);
         let current_locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
@@ -1171,9 +1183,6 @@ impl PyAgent {
         server_endpoint: String,
         bus: PyRef<'py, PyBus>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        // Convenience method for adding tools from PythonToolServer
-        // server_endpoint should be "zenoh://server_name" format
-        // Tool will be accessed at "{server_name}/{tool_name}"
         let bus_inner = bus.inner.clone();
         let agent = self.inner.clone();
         let current_locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
@@ -1669,8 +1678,6 @@ impl PyAgent {
     }
 
     /// Register the `update_plan` tool against this agent's plan store.
-    ///
-    /// Returns False when the tool was already registered.
     fn add_plan_tool(&self) -> PyResult<bool> {
         let mut guard = self
             .inner
@@ -1900,8 +1907,6 @@ impl PyAgent {
     }
 
     /// Register the `get_goal` and `update_goal` tools against `store`.
-    ///
-    /// Returns how many tools were registered: 0 when both already exist.
     fn add_goal_tools(&self, store: PyRef<'_, crate::goal::PyGoalStore>) -> PyResult<u32> {
         let mut guard = self
             .inner
@@ -1924,8 +1929,6 @@ impl PyAgent {
     }
 
     /// Register the `job_output` and `job_kill` tools against `jobs`.
-    ///
-    /// Returns how many tools were registered: 0 when both already exist.
     #[pyo3(signature = (jobs, session = "default".to_string()))]
     fn add_job_tools(
         &self,
@@ -1958,8 +1961,6 @@ impl PyAgent {
     }
 
     /// Performance metrics collected across LLM calls (timings in microseconds).
-    ///
-    /// Mirrors JavaScript's `getPerfMetrics`.
     fn get_perf_metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let guard = self
             .inner
@@ -2252,9 +2253,6 @@ impl PyAgent {
     }
 
     /// Register a sandboxed bash tool.
-    ///
-    /// Pass `jobs` and `session` to enable `run_in_background` and route the
-    /// resulting jobs into that registry.
     #[pyo3(signature = (name, workspace_root = None, jobs = None, session = None))]
     fn add_bash_tool<'py>(
         &self,
@@ -2439,10 +2437,6 @@ impl PyAgent {
             .inner
             .lock()
             .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("Agent lock poisoned"))?;
-        // Serialize the canonical session (messages/context/metadata) so the
-        // snapshot round-trips through restore_session_json and matches the JS
-        // binding's getSessionJson. guard.session_state() uses a different
-        // AgentState shape (message_log/agent_id) that restore_from_json rejects.
         let state_json = {
             let session = guard.session();
             serde_json::to_value(&*session)
@@ -2485,9 +2479,6 @@ impl PyAgent {
 
     #[pyo3(signature = (retain_tokens = 0))]
     /// Ask the model to compact the session into a checkpoint now.
-    ///
-    /// Returns None when there is nothing worth folding, or an object with
-    /// replaced/before_tokens/after_tokens/summary when a checkpoint landed.
     fn compact_now<'py>(
         &self,
         py: Python<'py>,
@@ -2511,9 +2502,6 @@ impl PyAgent {
         pyo3_async_runtimes::tokio::future_into_py_with_locals(py, current_locals, async move {
             let signal = std::sync::atomic::AtomicBool::new(false);
             let result = agent.compact_now(retain_tokens, &signal).await;
-            // Publish the compacted session back to the stored agent. Copying
-            // only the session keeps a cancelled future from stranding a
-            // half-swapped agent, and leaves tools/plugins untouched.
             if matches!(&result, Ok(Some(_))) {
                 let (messages, context) = {
                     let session = agent.session();

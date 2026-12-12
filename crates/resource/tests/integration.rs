@@ -703,9 +703,7 @@ async fn operate_local_and_remote_identically_via_facade() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // VirtualNodeResource: aggregates remote managers through transports
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn vnode_fans_out_writes_and_aggregates_list() {

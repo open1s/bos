@@ -38,9 +38,6 @@ fn output_json(output: &JobOutput) -> serde_json::Value {
 }
 
 /// The live roster of background jobs.
-///
-/// Share one instance between the bash tool that spawns jobs, the job tools
-/// that read them, and the host that draws the list.
 #[napi]
 pub struct JobRegistry {
   pub(crate) inner: Arc<agent::jobs::JobRegistry>,

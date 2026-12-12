@@ -25,10 +25,6 @@ pub enum LlmResponse {
 
 impl LlmResponse {
     /// The first non-empty assistant text this response carries.
-    ///
-    /// Both protocols put the words in different places; a caller that only
-    /// needs the answer (a classifier, a title, a summary) uses this instead of
-    /// matching two wire shapes.
     pub fn text(&self) -> Option<&str> {
         match self {
             Self::OpenAI(rsp) => rsp.choices.iter().find_map(|choice| {
@@ -74,10 +70,6 @@ pub enum StreamToken {
     /// A chunk of reasoning text.
     ReasoningContent(String),
     /// Opaque provider state that belongs to the reasoning emitted so far.
-    ///
-    /// Providers that sign or encrypt reasoning send this after the text (or
-    /// instead of it); the engine stores it with the reasoning message so a
-    /// later request can replay the block without reconstructing it.
     ReasoningState(ReasoningState),
     /// A complete tool call.
     ToolCall {
@@ -89,10 +81,6 @@ pub enum StreamToken {
         id: Option<String>,
     },
     /// A tool call finished executing in the ReAct loop.
-    ///
-    /// Yielded by the engine immediately after the [`Self::ToolCall`]
-    /// it answers and once `after_tool_result` hooks approved the result, so
-    /// observers can pair call and result (both arrive with the same `name`).
     ToolResult {
         /// Tool name.
         name: String,

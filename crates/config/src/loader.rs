@@ -1,7 +1,4 @@
 //! Config source discovery, parsing, and merging.
-//!
-//! [`ConfigLoader`] collects [`ConfigSource`]s and merges them according to a
-//! [`ConfigMergeStrategy`].
 
 use crate::error::{ConfigError, ConfigResult};
 use crate::types::{ConfigFormat, ConfigMergeStrategy, ConfigMetadata, ConfigSource};
@@ -69,15 +66,6 @@ impl ConfigLoader {
     }
 
     /// Discover config files from standard locations.
-    ///
-    /// Searches in priority order (later overwrites earlier):
-    /// 1. `/etc/bos/conf`
-    /// 2. `~/.bos/conf`
-    /// 3. `~/.config/bos/conf`
-    /// 4. `./bos/conf` (current working directory)
-    ///
-    /// Supports `.toml`, `.yaml`, `.yml`, `.json` files.
-    /// Skips directories that don't exist — no error.
     pub fn discover(mut self) -> Self {
         self.discover_locations();
         self

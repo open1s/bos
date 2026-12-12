@@ -1,20 +1,8 @@
 //! Advisory (`flock`-style) lock state shared by storage handlers.
-//!
-//! Semantics: a resource holds at most one lock *mode* at a time. Shared locks
-//! can coexist; an exclusive lock excludes everything. Locking when already
-//! locked (by anyone) returns [`ResourceError::Locked`]. Unlocking releases
-//! the resource entirely.
-//!
-//! This is process-local state: locks don't persist, don't survive a restart,
-//! and don't coordinate across separate node processes — same as `flock` on
-//! a local mount.
 
 use crate::error::{ResourceError, Result};
 
 /// Lifecycle of a single advisory lock.
-///
-/// Store one per handler instance; the manager's lock serializes updates, so
-/// no interior mutability is needed here.
 #[derive(Debug, Default)]
 pub struct LockState {
     /// Number of active shared holders.

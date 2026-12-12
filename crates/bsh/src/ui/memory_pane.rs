@@ -1,17 +1,4 @@
 //! The Memory pane: the reader's surface over the Durable Record Kernel.
-//!
-//! One card stack in the federation pane's design language: a header with the
-//! record count and the add/refresh actions, a search field with kind filters,
-//! the record list (or the recall hits while searching), an add/edit form, and
-//! one activity log every action reports through. Reads and writes run on the
-//! runner runtime - never on the UI thread - and every mutation reports
-//! pending, succeeded or failed with the kernel's typed error label.
-//!
-//! The pane opens its own handle through the kernel's canonical-identity
-//! registry, so it shares the very store the agent and the extensions use.
-//! Its viewer is the WORKSPACE scope: the reader manages every record in the
-//! workspace, including session-scoped ones, and writes land at workspace
-//! scope (the reader is the authority here, unlike an extension activation).
 
 use std::sync::Arc;
 
@@ -800,10 +787,6 @@ impl Shell {
                 .count()
         };
 
-        // The scroll container and its content are separate: the container
-        // fills the pane and scrolls, the content keeps its natural height.
-        // Folding them into one flex_1 scroll div left the content floating in
-        // dead space instead of pinned to the top.
         let mut content = div().flex().flex_col().gap(px(12.0)).p(px(14.0)).w_full();
 
         content = content.child(self.memory_hero(count, cx));

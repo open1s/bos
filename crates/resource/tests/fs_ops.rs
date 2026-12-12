@@ -148,9 +148,6 @@ async fn file_ops(client: &ResourceClient, mgr: Option<&Arc<ResourceManager>>) {
         .unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"hello\0\0\0");
 
-    // Rename. The registry still keys the handler by the old URI (routing is
-    // unchanged); the handler's on-disk path moves. We additionally register
-    // the new path so the new URI resolves.
     let new_path = dir.join("moved.txt");
     let new_uri = format!("file://{}", new_path.display());
     let r = client
@@ -285,9 +282,6 @@ async fn watch_ops(client: &ResourceClient, mgr: Option<&Arc<ResourceManager>>) 
         .await
         .unwrap();
 
-    // The watcher is registered eagerly, but a loaded CI runner can still miss
-    // the first inotify event. Keep creating fresh files and poll until one
-    // create event arrives, rather than betting on a single write.
     let got = tokio::time::timeout(Duration::from_secs(20), async {
         let mut attempt = 0u32;
         loop {

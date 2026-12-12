@@ -1,8 +1,4 @@
 //! Node identity: an Ed25519 key that a NodeId names.
-//!
-//! A NodeId is the base64 public key. It is deliberately not a hostname, a
-//! Zenoh id, or a display name: those are endpoints and labels, and a Node
-//! keeps its identity when either changes (RFC section 11.2).
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -53,12 +49,6 @@ impl NodeIdentity {
     }
 
     /// Write this identity's seed as base64, private to the account.
-    ///
-    /// The file is the identity; a later load_or_create reads exactly this.
-    /// The write is atomic and owner-only on every host (issue #299): Unix
-    /// mode 0600, Windows a protected owner-only DACL, and a pre-existing
-    /// world-readable file is hardened by the replacement. A failure to
-    /// establish the private policy fails the save.
     pub fn save(&self, path: &std::path::Path) -> Result<(), IdentityError> {
         hostkit::fspriv::write_private(path, STANDARD.encode(self.signing.to_bytes()).as_bytes())
             .map_err(|source| IdentityError::Io {
@@ -125,11 +115,6 @@ impl NodeIdentity {
     }
 
     /// Load the Node's seed file, creating it when it does not exist.
-    ///
-    /// The file is the Node's identity: a base64 32-byte seed. It is created
-    /// owner-only on every host (issue #299): Unix mode 0600, Windows a
-    /// protected owner-only DACL. Losing the file loses the identity, so a
-    /// caller that needs to keep its grants backs it up like a key.
     pub fn load_or_create(path: &std::path::Path) -> Result<Self, IdentityError> {
         match std::fs::read_to_string(path) {
             Ok(text) => Self::from_seed_base64(text.trim()),

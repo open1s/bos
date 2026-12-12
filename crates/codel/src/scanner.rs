@@ -39,9 +39,6 @@ pub enum ScanDiagnosticKind {
 }
 
 /// Result of an inventory-only workspace scan.
-///
-/// The scanner records paths and no-follow file metadata. It does not read file
-/// contents, parse source code, execute project commands, or follow symlinks.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkspaceScanReport {
     /// Accepted files and directories, sorted by workspace-relative path.
@@ -61,10 +58,6 @@ pub struct WorkspaceScanReport {
 }
 
 /// Deterministic digest of the scanned file inventory (path and byte size).
-///
-/// This is a metadata manifest, not a content hash: it detects added, removed,
-/// and resized files without reading every source again. A same-size edit is
-/// intentionally not detected by this digest.
 #[must_use]
 pub fn scan_manifest_digest(report: &WorkspaceScanReport) -> String {
     use sha2::{Digest, Sha256};
@@ -85,15 +78,6 @@ pub fn scan_manifest_digest(report: &WorkspaceScanReport) -> String {
 }
 
 /// Content hash of the scanned source files.
-///
-/// Reads each regular file through the workspace capability and hashes its
-/// path and exact bytes. This detects same-size edits at the cost of reading the
-/// inventory; parsing is still avoided on a store hit.
-///
-/// # Errors
-///
-/// Returns a filesystem error only for an invalid scan shape; unreadable files
-/// are represented in the digest by an explicit marker.
 pub fn content_manifest_digest(
     workspace: &WorkspaceFs,
     report: &WorkspaceScanReport,
@@ -127,12 +111,6 @@ pub fn content_manifest_digest(
 }
 
 /// Metadata fingerprint of the scanned files: path, size and modification time.
-///
-/// Computing this costs nothing beyond the walk that produced the report -
-/// [`content_manifest_digest`] reads every byte of the inventory on top of it.
-/// A file whose size or modification time moved is exactly the change a
-/// content comparison reports, except for a rewrite that preserves both, which
-/// an editor has to arrange on purpose.
 #[must_use]
 pub fn metadata_manifest_digest(report: &WorkspaceScanReport) -> String {
     use sha2::{Digest, Sha256};
@@ -159,24 +137,11 @@ pub fn metadata_manifest_digest(report: &WorkspaceScanReport) -> String {
 }
 
 /// Scan a workspace using an explicit stack and one shared resource budget.
-///
-/// The function is synchronous and performs inventory only. Hosts should run
-/// it on a bounded worker rather than from latency-sensitive synchronous tool
-/// callbacks. The supplied budget should be dedicated to this scan; clones may
-/// be used for cancellation, but concurrent scanners sharing one budget are
-/// not supported by this sequential implementation.
 pub fn scan_workspace(workspace: &WorkspaceFs, budget: &ScanBudget) -> WorkspaceScanReport {
     scan_workspace_with_policy(workspace, budget, &IgnorePolicy::default())
 }
 
 /// Scan a workspace using an explicit ignore policy and shared resource budget.
-///
-/// The policy is applied before accepted-file accounting. Ignored directory
-/// contents are not enumerated unless a later include rule may match below them.
-///
-/// Later matching policy rules override earlier rules. Ignored entries still
-/// consume the directory-entry budget because they must be enumerated to apply
-/// the policy. Excluded files do not consume the accepted-file budget.
 pub fn scan_workspace_with_policy(
     workspace: &WorkspaceFs,
     budget: &ScanBudget,
@@ -219,9 +184,6 @@ pub fn scan_workspace_with_policy(
         }
         directories_scanned = directories_scanned.saturating_add(1);
 
-        // Count all inspected entries, including omitted symlinks and special
-        // files. This scanner is sequential, so the earlier remaining_entries
-        // snapshot cannot be consumed by another scanner between these calls.
         let mut accounting_failed = false;
         for _ in 0..listing.inspected_entries {
             if let Err(error) = budget.record_entry(depth) {

@@ -1,17 +1,4 @@
 //! The provider tree as an editing surface.
-//!
-//! The tree *is* the document: `GlobalSettings` holds the providers, their
-//! connections and their models, and this module holds every operation the
-//! panes and forms perform on them. Nothing here keeps a second copy of a
-//! provider, so there is no parallel model to drift out of step with the file,
-//! and no leaf can be lost on the way through a round trip.
-//!
-//! Two rules decide where a selection may land:
-//!
-//! - A connection is provider level. A model names a *leaf key* under the
-//!   provider whose connection it uses, which is what the reference editor
-//!   calls inherited: a model carries no endpoint of its own.
-//! - A provider's protocol is the family default, and a leaf overrides it.
 
 #![allow(dead_code)]
 
@@ -21,11 +8,6 @@ use super::global::{self, GlobalSettings, ModelEntry, Provider};
 
 /// The wire protocols a provider can speak, as the value the leaf's api_mode
 /// and the engine's AgentConfig::api_mode carry.
-///
-/// The OpenAI-compatible transport dispatches on all three: chat and
-/// responses on its own wires, Anthropic Messages delegated to the Messages
-/// vendor at the same endpoint and key, so a custom gateway may speak any of
-/// them. The anthropic vendor sends Messages unconditionally.
 pub(crate) const PROTOCOLS: [&str; 3] = ["chat", "responses", "anthropic"];
 
 /// The protocol a provider speaks when neither the family nor the user says.
@@ -35,9 +17,6 @@ pub(crate) const DEFAULT_PROTOCOL: &str = "chat";
 static NO_MODELS: BTreeMap<String, ModelEntry> = BTreeMap::new();
 
 /// Why a provider or a model was refused.
-///
-/// Each variant is a sentence in the locale files; the pane shows the sentence
-/// and the form keeps every field the user typed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProviderRefusal {
     /// A required provider name (or, at the store's own guard, provider id)
@@ -97,10 +76,6 @@ pub(crate) fn family_base_url(provider: &str) -> Option<&'static str> {
 }
 
 /// The first model of a provider that declares text and nothing else.
-///
-/// The shipped families send images on every model, so declaring one
-/// text-only is the user narrowing what the composer offers it. The pane says
-/// so on the row rather than refusing the declaration.
 pub(crate) fn text_only(provider: &Provider) -> Option<&str> {
     provider.models.values().find_map(|leaf| {
         let declared = leaf.input_types.as_deref()?;
@@ -112,10 +87,6 @@ pub(crate) fn text_only(provider: &Provider) -> Option<&str> {
 }
 
 /// Whether a leaf answers image input.
-///
-/// Undeclared is permissive: a model the user never classified keeps taking
-/// whatever the shell sends it, which is also what a leaf written before this
-/// field existed must keep doing.
 pub(crate) fn accepts_image(leaf: &ModelEntry) -> bool {
     !is_text_only(leaf)
 }
@@ -137,10 +108,6 @@ pub(crate) fn shows_input_type(leaf: &ModelEntry, kind: &str) -> bool {
 }
 
 /// Switch one input type on a leaf.
-///
-/// The first toggle materializes the declaration, because a leaf that declares
-/// nothing shows both types lit. Text is never dropped: a model that takes no
-/// text cannot answer a prompt at all.
 pub(crate) fn toggle_input_type(leaf: &mut ModelEntry, kind: &str) {
     let declared: Vec<String> = match leaf.input_types.as_deref() {
         None | Some([]) => vec!["text".to_string(), "image".to_string()],
@@ -161,11 +128,6 @@ pub(crate) fn toggle_input_type(leaf: &mut ModelEntry, kind: &str) {
 }
 
 /// The refusal a provider id draws, if any.
-///
-/// The id is the wire prefix and the credential name, so it follows the
-/// reference's identifier shape: a lower-case letter leading lower-case
-/// letters and digits, in dash-separated segments. An empty id is the name
-/// refusal, which the form words as its own required-field sentence.
 pub(crate) fn id_refusal(raw: &str) -> Option<ProviderRefusal> {
     let value = raw.trim();
     if value.is_empty() {
@@ -201,10 +163,6 @@ pub(crate) fn base_url_refusal(raw: &str) -> Option<ProviderRefusal> {
 }
 
 /// Every input type the pane offers, in the order it draws them.
-///
-/// This is the vocabulary, not a declaration: a leaf that says nothing about
-/// its inputs takes all of them, which is why an absent list reads as
-/// permissive rather than as text only.
 fn all_input_types() -> &'static [&'static str] {
     &["text", "image"]
 }
@@ -213,10 +171,6 @@ fn model_id_refusal(leaf: &ModelEntry, taken: &BTreeSet<String>) -> Option<Provi
     if id.is_empty() {
         return Some(ProviderRefusal::ModelIdRequired);
     }
-    // A composed id comes from a registry whose keys are folded, so a repeat is
-    // judged in lower case; a flat id is what the reader typed and compares
-    // exactly. The fold is a fact about the id, never about what inputs a leaf
-    // declares, so the two answers cannot lean on each other.
     let fold = |value: &str| {
         if value.contains("/") {
             value.to_ascii_lowercase()
@@ -237,20 +191,12 @@ fn model_id_refusal(leaf: &ModelEntry, taken: &BTreeSet<String>) -> Option<Provi
 }
 
 /// A display name as the form typed it.
-///
-/// Unlike [`display_name`] this keeps a blank, because a blank is a refusal and
-/// not an absence: the pane has to see the difference between a field the user
-/// cleared and one they never filled in.
 fn typed_name(name: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
 /// Keep the fields the first leaf already set, and fill the rest from a second
 /// leaf that shares its key.
-///
-/// An id is unique within its provider, so the second leaf cannot be a
-/// separate model. Merging rather than overwriting keeps what the file held:
-/// the field that produced the key never displaces a value a user wrote.
 fn keep_first(entry: &mut ModelEntry, arrival: &ModelEntry) {
     if entry.name.is_none() {
         entry.name = arrival.name.clone();
@@ -278,9 +224,6 @@ fn display_name(name: &str, id: &str) -> Option<String> {
 
 impl GlobalSettings {
     /// The models one provider offers, keyed by nickname.
-    ///
-    /// Reading a provider that is not declared gives an empty map rather than
-    /// nothing, so a caller can ask for its models before it exists.
     pub(crate) fn models_of(&self, provider: &str) -> &BTreeMap<String, ModelEntry> {
         self.provider(provider)
             .map(|entry| &entry.models)
@@ -312,9 +255,6 @@ impl GlobalSettings {
     }
 
     /// Every model id a provider carries, trimmed for comparison.
-    ///
-    /// The fold happens in [`model_id_refusal`], where the family decides
-    /// whether its ids compare exactly or in lower case.
     pub(crate) fn model_ids(&self, provider: &str) -> BTreeSet<String> {
         self.models_of(provider)
             .values()
@@ -342,10 +282,6 @@ impl GlobalSettings {
     }
 
     /// The protocol a provider id speaks when no leaf overrides it.
-    ///
-    /// The node carries the choice the pane made, which a shipped family is
-    /// born with; so a protocol set on the provider reaches every model under
-    /// it that names none of its own.
     pub(crate) fn family_protocol_of(&self, provider: &str) -> String {
         self.provider(provider)
             .and_then(|node| node.api_mode.clone())
@@ -389,20 +325,11 @@ impl GlobalSettings {
     }
 
     /// Whether a preset id is served by the shipped list rather than declared.
-    ///
-    /// A declaration with the same id replaces the shipped row, so this is
-    /// false once one exists.
     pub(crate) fn preset_is_shipped(&self, id: &str) -> bool {
         global::ships_preset(id) && !self.presets.contains_key(id)
     }
 
     /// Add a provider that speaks a shipped family protocol.
-    ///
-    /// The id keys the tree and is the prefix the engine registers the vendor
-    /// under, so it stays fixed. The display name is written as typed unless it
-    /// is blank or repeats the id, which is what a row falls back to anyway.
-    /// The connection is the provider's: a model never carries one. The models
-    /// named here land under their own ids as nicknames.
     pub(crate) fn add_provider(
         &mut self,
         id: &str,
@@ -465,9 +392,6 @@ impl GlobalSettings {
     /// Drop a provider and everything under it.
     pub(crate) fn remove_provider(&mut self, id: &str) -> bool {
         let removed = self.providers.remove(id).is_some();
-        // A default that names a removed provider would refuse every session
-        // that relies on it, so it is cleared with the provider. The pane then
-        // says "no default" instead of failing at send.
         if removed
             && self
                 .default_model
@@ -487,9 +411,6 @@ impl GlobalSettings {
     }
 
     /// Name the vault entry a provider reads its API key from.
-    ///
-    /// An empty id clears the choice rather than writing `Some("")`, so the
-    /// provider falls back to the conventional `provider:<id>:api_key` entry.
     pub(crate) fn set_api_key_vault(&mut self, id: &str, entry: Option<&str>) {
         let entry = entry
             .map(str::trim)
@@ -508,10 +429,6 @@ impl GlobalSettings {
     }
 
     /// Land one model, keyed by the nickname the caller chose.
-    ///
-    /// This is the whole of what a form does when it saves: the catalogue line
-    /// first, then whatever the user typed, extending the leaf it lands on.
-    /// A blank nickname means the model id is its own nickname.
     pub(crate) fn add_model(
         &mut self,
         provider: &str,
@@ -542,8 +459,6 @@ impl GlobalSettings {
     }
 
     /// Land one model on a provider, without a selection's protocol.
-    ///
-    /// Answers whether this call is what put the leaf there.
     fn add_named_model(
         &mut self,
         provider: &str,
@@ -643,9 +558,6 @@ impl GlobalSettings {
     }
 
     /// The providers carrying one model id, in id order.
-    ///
-    /// A model id repeats across a gateway and a direct connection, so the
-    /// window names every connection that reaches it rather than picking one.
     pub(crate) fn providers_carrying(&self, model: &str) -> Vec<String> {
         let model = model.trim();
         if model.is_empty() {
@@ -663,9 +575,6 @@ impl GlobalSettings {
             .collect()
     }
     /// The shipped provider ids the file does not carry yet, in id order.
-    ///
-    /// This is the catalogue the add card offers: an id the tree already
-    /// holds has been taken, so it is not offered again.
     pub(crate) fn addable_providers(&self) -> Vec<String> {
         global::BUILT_IN_PROVIDERS
             .iter()
@@ -676,9 +585,6 @@ impl GlobalSettings {
 
     /// The protocol every model of a provider family speaks, unless one leaf
     /// overrides it.
-    ///
-    /// The family is what a newly added model inherits, so changing it here
-    /// leaves existing leaves alone.
     pub(crate) fn set_family_protocol(&mut self, provider: &str, protocol: &str) {
         if let Some(node) = self.providers.get_mut(provider) {
             node.api_mode = Some(protocol.trim().to_string());
@@ -686,9 +592,6 @@ impl GlobalSettings {
     }
 
     /// The input types a provider declares for one model.
-    ///
-    /// A missing declaration means the model takes everything, which the
-    /// types a family declares expand to.
     pub(crate) fn input_types_of(&self, provider: &str, nickname: &str) -> Vec<String> {
         all_input_types()
             .iter()

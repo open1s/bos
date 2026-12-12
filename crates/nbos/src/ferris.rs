@@ -1,10 +1,4 @@
 //! Python bindings for the Ferris SDK authoring surface.
-//!
-//! A Python object can implement the SDK's Extension trait: it declares a
-//! schema-2.0 manifest and supplies start, invoke and optional shutdown
-//! callbacks. FerrisHarness adapts those callbacks to the Rust
-//! ExtensionRuntime, so an extension written in Python starts and answers calls
-//! exactly like one written in Rust.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -155,10 +149,6 @@ impl PyFerrisManifest {
 }
 
 /// An in-process Ferris extension harness.
-///
-/// This is the Python equivalent of the SDK's TestHarness: it starts the
-/// extension, returns its contributions, and forwards invoke calls. It does not
-/// install or activate packages; that is the host runtime surface.
 #[pyclass(name = "FerrisHarness", skip_from_py_object)]
 pub struct PyFerrisHarness {
     inner: Arc<ExtensionRuntime<PyForeignExtension>>,
@@ -169,10 +159,6 @@ impl PyFerrisHarness {
     #[new]
     #[pyo3(signature = (manifest, root, start, invoke, shutdown = None))]
     /// Build a harness around Python extension callbacks.
-    ///
-    /// start(ctx) receives the start context and returns a list of
-    /// {kind, id, payload} contributions. invoke(call) receives
-    /// {contribution, input, context} and returns the call result.
     fn new(
         manifest: String,
         root: String,

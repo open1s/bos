@@ -1,10 +1,4 @@
 //! The fallible repository API (issue #342).
-//!
-//! [`MemoryRepository`] is the commit-guaranteed surface: every mutation
-//! returns a typed [`MemoryError`] and reports success only after the durable
-//! commit succeeded. The legacy [`super::MemoryStore`] trait remains as the
-//! compatibility adapter for existing consumers (including the Python/Node
-//! bindings); new callers - BSH, capture, governance - use this one.
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -14,11 +8,6 @@ use super::record::MemoryRecord;
 use super::retrieval::{RecallOutcome, RecallRequest};
 
 /// A commit-guaranteed memory repository.
-///
-/// Implementations must be safe to share across tasks (`Send + Sync`).
-/// Every mutation reaches the configured durability boundary before returning
-/// `Ok`; on failure the in-memory state stays consistent with the durable
-/// state and the error is typed.
 #[async_trait]
 pub trait MemoryRepository: Send + Sync {
     /// Commit a new record. The caller's scope must permit the record's scope.

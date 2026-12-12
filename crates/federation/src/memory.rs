@@ -1,8 +1,4 @@
 //! An in-process federation transport.
-//!
-//! It is what the protocol tests run against, and it is the shape every real
-//! transport must honor: a frame either leaves this Node or the caller is told
-//! it did not. An unknown peer is a not-sent failure, never a silent drop.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

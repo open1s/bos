@@ -95,15 +95,6 @@ const KIND_KEYWORD: u8 = 1;
 const KIND_PRESENCE: u8 = 2;
 
 /// Per-doc numeric column.  `None` = no value for that doc.
-///
-/// Also carries a **1-D BKD-style sorted index** (`sorted`) that pairs each
-/// live value with its doc-id, sorted by the raw i64 (which is the f64 bit
-/// pattern in M2 — see `index::build_doc_value_columns`).  Range queries
-/// bisect this index in O(log n) instead of scanning the full column.
-///
-/// Also carries pre-computed **column statistics** (`live_count`, `sum`,
-/// `min`, `max`) built at `from_iter` / `decode` time so
-/// `stats`/`sum`/`avg`/`min`/`max` aggs can return in O(1) per segment.
 #[derive(Debug, Clone)]
 pub struct NumericColumn {
     pub doc_count: u32,
@@ -126,9 +117,6 @@ pub struct NumericColumn {
 }
 
 impl NumericColumn {
-    // Named `from_iter` deliberately; it is not the FromIterator trait method
-    // (returns Self by value from an Option-yielding iterator). Renaming would
-    // break all callers, so the trait-confusion lint is allowed here.
     #[allow(clippy::should_implement_trait)]
     pub fn from_iter<I: IntoIterator<Item = Option<i64>>>(it: I) -> Self {
         let mut null_bitmap = RoaringBitmap::new();
@@ -278,9 +266,6 @@ impl NumericColumn {
             .unwrap();
         out.extend_from_slice(&bitmap_buf);
 
-        // Global frame over live values only. Pass 1 finds u_min; pass 2
-        // accumulates the GCD of (u − u_min), exiting early once it can
-        // no longer shrink (gcd can only decrease, and 1 is the floor).
         let mut u_min = u64::MAX;
         let mut any_live = false;
         for (i, &v) in self.data.iter().enumerate() {
@@ -348,10 +333,6 @@ impl NumericColumn {
             match width {
                 0 => {}
                 ZNV2_WIDE => {
-                    // Post-FOR spread wider than 32 bits (mixed-sign f64
-                    // bit patterns, genuinely wild i64s): store the
-                    // residuals raw. Never larger than ZNV1's block plus
-                    // the varint, and rare in real columns.
                     for (j, &q) in quot.iter().enumerate() {
                         let r = if j < end - start && !self.null_bitmap.contains((start + j) as u32)
                         {
@@ -421,10 +402,6 @@ impl NumericColumn {
             data.push(cur.read_i64::<LittleEndian>().map_err(io_to_storage)?);
         }
 
-        // Build the sorted-by-value index in RAM.  Legacy format stored
-        // it on disk; new format always rebuilds.  For both paths we use
-        // the single canonical `build_sorted_index` so `range_doc_ids`
-        // semantics are identical.
         let sorted = if is_new {
             build_sorted_index(&data, &null_bitmap)
         } else {
@@ -479,9 +456,6 @@ impl NumericColumn {
             let end = (base + ZNV2_BLOCK).min(doc_count as usize);
             match width {
                 0 => {
-                    // Constant block: every live value is the same
-                    // quotient, including the all-null block (q_min 0 —
-                    // the zeroing pass below restores the null contract).
                     let v = znv2_unflip(u_min.wrapping_add(gcd.wrapping_mul(q_min)));
                     for _ in base..end {
                         data.push(v);
@@ -598,11 +572,6 @@ fn read_u64_varint(cur: &mut Cursor<&[u8]>) -> Result<u64> {
 /// Walk the sorted index once and produce (count, sum, min, max).
 /// Called at build / decode time so per-query stats aggs are O(1).
 fn compute_stats(sorted: &[(i64, u32)]) -> (u64, f64, f64, f64) {
-    // Pull min/max via pattern-match on `split_first` so the
-    // empty-input branch and the value-extracting branch live
-    // in the same `match`. Was: `if is_empty() return; ...
-    // sorted.first().unwrap()` — safe but vulnerable to the
-    // fix-the-guard, forget-the-unwrap class of regression.
     let (Some((first, _)), Some((last, _))) = (sorted.first(), sorted.last()) else {
         return (0, 0.0, f64::NAN, f64::NAN);
     };
@@ -623,9 +592,6 @@ fn build_sorted_index(data: &[i64], null_bitmap: &RoaringBitmap) -> Vec<(i64, u3
             out.push((v, doc_id));
         }
     }
-    // Sort by the f64 interpretation so ranges compare correctly for
-    // negative and fractional values.  NaN is unlikely in doc-values (we
-    // skip nulls) but we fall back to bit comparison as a stable tiebreak.
     out.sort_by(|a, b| {
         let fa = f64::from_bits(a.0 as u64);
         let fb = f64::from_bits(b.0 as u64);
@@ -656,23 +622,11 @@ pub struct KeywordColumn {
 }
 
 impl KeywordColumn {
-    // Named `from_iter` deliberately; it is not the FromIterator trait method
-    // (it is fallible, returning Result<Self>). Renaming would break all
-    // callers, so the trait-confusion lint is allowed here.
     #[allow(clippy::should_implement_trait)]
     pub fn from_iter<I: IntoIterator<Item = Option<String>>>(it: I) -> Result<Self> {
         let values: Vec<Option<String>> = it.into_iter().collect();
         let doc_count = values.len() as u32;
 
-        // Collect unique non-null terms.  We assign ordinals in
-        // **lexicographic** order so the on-disk ordinal space is stable
-        // and the FST insert (which requires keys in sorted order) just
-        // walks the same iteration order as the assignment loop.
-        //
-        // sort+dedup over borrowed &str instead of the previous
-        // `BTreeMap<String, ()>` build, which CLONED every non-null cell
-        // (hundreds of thousands of String allocs per 31k-doc flush
-        // segment) — only unique terms are cloned now.
         let mut refs: Vec<&str> = values.iter().filter_map(|v| v.as_deref()).collect();
         refs.sort_unstable();
         refs.dedup();
@@ -848,9 +802,6 @@ impl KeywordColumn {
             ords.push(ord);
         }
 
-        // Rebuild the ord → doc count histogram for fast `doc_freq`
-        // lookups.  This is not serialised — each segment pays O(doc_count)
-        // once at decode time and benefits every term query afterwards.
         let mut per_ord_count: Vec<u32> = vec![0; terms.len()];
         for (i, &ord) in ords.iter().enumerate() {
             if !null_bitmap.contains(i as u32) && (ord as usize) < per_ord_count.len() {
@@ -870,13 +821,6 @@ impl KeywordColumn {
 }
 
 /// Per-row presence of a field that has no value column.
-///
-/// `text` and `semantic_text` ship no doc-values *values* (`doc_values:
-/// false` — a value column would be a second copy of the source). `exists`
-/// only needs to know which rows have a non-null value. The bitmap is that
-/// answer: one bit per present row, not the field bytes. `present` holds
-/// row ids in `0..doc_count`. A row absent from the bitmap has no value
-/// (null, `[]`, and `[null]` are absent).
 #[derive(Debug, Clone)]
 pub struct PresenceColumn {
     pub doc_count: u32,
@@ -1080,9 +1024,6 @@ fn roaring_retained_bytes(bitmap: &RoaringBitmap) -> u64 {
         .n_bytes_array_containers
         .saturating_add(statistics.n_bytes_bitset_containers)
         .saturating_add(statistics.n_bytes_run_containers)
-        // roaring 0.10 does not expose the container Vec capacity. One
-        // conservative three-word allowance per live container covers the
-        // key/store slot without pretending serialized size is heap size.
         .saturating_add(
             u64::from(statistics.n_containers)
                 .saturating_mul(usize_to_u64(3 * std::mem::size_of::<usize>())),
@@ -1111,10 +1052,6 @@ pub fn encode_columns(columns: &BTreeMap<String, Column>) -> Vec<u8> {
 }
 
 /// [`encode_columns`] at a caller-chosen zstd effort level.
-///
-/// Level is a write-side choice only: the reader dispatches on the
-/// `KIND_FLAG_ZSTD` bit and zstd decode is level-independent, so `.dv` files
-/// written at different levels coexist in one index with no format change.
 pub fn encode_columns_at_level(columns: &BTreeMap<String, Column>, level: i32) -> Vec<u8> {
     let mut out = Vec::new();
     out.write_u32::<LittleEndian>(MAGIC).unwrap();
@@ -1125,18 +1062,6 @@ pub fn encode_columns_at_level(columns: &BTreeMap<String, Column>, level: i32) -
             Column::Keyword(_) => KIND_KEYWORD,
             Column::Presence(_) => KIND_PRESENCE,
         };
-        // `level` is DV_ZSTD_LEVEL (3) on flush — fast encode
-        // (~250 MB/s/core), reverted from level 19 because the flush path
-        // needs to keep up with sustained ingest (1 M+ docs/s) and the
-        // level-19 pass collapsed throughput by 70-100× under continuous
-        // load.  See
-        // `engine/reports/2026-04-25T21-50-00_ingest_perf_regression_zstd19.md`.
-        // Merge passes the operator's `compression.level` instead, which is
-        // off the ingest critical path.
-        // Legacy LZ4-framed column payloads are still auto-detected by
-        // the reader via the high bit on the kind byte; level-19-encoded
-        // segments from older builds remain readable (zstd decompress is
-        // level-independent).
         let compress = |payload: &[u8]| -> Vec<u8> {
             zstd::encode_all(payload, level).unwrap_or_else(|_| {
                 // Fallback: a level-1 pass, else the raw payload.
@@ -1145,19 +1070,6 @@ pub fn encode_columns_at_level(columns: &BTreeMap<String, Column>, level: i32) -
             })
         };
         let zstd_payload = match col {
-            // Numeric columns are the one place a transform can LOSE to
-            // the outer zstd pass: a periodic column (the size harness
-            // cycles its 4k-event corpus) is near-nothing after zstd raw,
-            // while FOR+GCD lanes destroy the byte-aligned repetition the
-            // matcher was exploiting — and f64-bit-pattern columns whose
-            // block spread exceeds 32 bits store raw lanes anyway. So
-            // encode both candidates and keep whichever is smaller AFTER
-            // compression (the Parquet rule: pick the smallest encoding,
-            // plain fallback included). The winner's compressed bytes go
-            // straight into the frame, so the only extra cost is one
-            // encode + one zstd pass per numeric column. Measured on the
-            // 100k harness corpus before this guard: bitpack-always was
-            // 2.0× the `.dv` size of raw.
             Column::Numeric(n) => {
                 let znv2 = compress(&n.encode());
                 let znv1 = compress(&n.encode_znv1());
@@ -1181,18 +1093,6 @@ pub fn decode_columns(bytes: &[u8]) -> Result<BTreeMap<String, Column>> {
 }
 
 /// Decode only the named columns of a doc-values sidecar.
-///
-/// A column nobody asked for is stepped over instead of decompressed: the body
-/// column of a graph sidecar is the bulk of its bytes, and a query that wants
-/// `path` and a fingerprint should not pay to inflate every node and edge body
-/// beside them. `None` decodes everything, which is what a caller holding no
-/// field list needs.
-///
-/// # Errors
-///
-/// The same framing errors as [`decode_columns`], plus a column whose declared
-/// length runs past the sidecar. A skipped payload is not decompressed, so
-/// damage inside a column the caller did not name cannot fail this decode.
 pub fn decode_columns_projected(
     bytes: &[u8],
     wanted: Option<&BTreeSet<&str>>,
@@ -1240,9 +1140,6 @@ pub fn decode_columns_projected(
             KIND_NUMERIC => Some(Column::Numeric(NumericColumn::decode(&payload)?)),
             KIND_KEYWORD => Some(Column::Keyword(KeywordColumn::decode(&payload)?)),
             KIND_PRESENCE => Some(Column::Presence(PresenceColumn::decode(&payload)?)),
-            // A kind this build does not know is skipped, not fatal: failing
-            // the whole sidecar would drop every keyword and numeric column
-            // beside it. The unknown field falls through to the source scan.
             _ => None,
         };
         if let Some(column) = column {
@@ -1319,25 +1216,6 @@ fn io_to_storage(e: std::io::Error) -> StorageError {
 }
 
 /// Build one doc-values column per top-level `_source` field of `docs`.
-///
-/// The column builder upstream keeps in its engine crate
-/// (`index::build_doc_value_columns`) is not part of this port, so this is the
-/// codel-side builder that feeds [`encode_columns`]. Without a schema it applies
-/// upstream's mapping defaults to whatever the documents hold:
-///
-/// * every present value is a JSON number or a boolean (`true`/`false` as
-///   `1`/`0`) — a [`NumericColumn`] of the `f64` bit pattern, which is what
-///   the range reader interprets (upstream's `double` mapping); one encoding
-///   for integral and non-integral values alike, so a range query is total;
-/// * every present value is a string — a [`KeywordColumn`];
-/// * anything else — objects, arrays, mixed number/string, mixed
-///   integral/non-integral — a [`PresenceColumn`], so `exists` stays answerable
-///   without parsing the stored JSON.
-///
-/// Rows follow `docs` order, which is the order the stored section holds, so a
-/// row id here is the same row id there. Fields whose every value is null still
-/// get a column: an all-null column answers `exists` with "no rows" instead of
-/// "no such field".
 pub fn build_columns(docs: &[(&str, u64, &serde_json::Value)]) -> BTreeMap<String, Column> {
     let mut fields: BTreeSet<&str> = BTreeSet::new();
     for (_, _, source) in docs {
@@ -1399,12 +1277,6 @@ fn column_shape(values: &[Option<&serde_json::Value>]) -> ColumnShape {
 
 fn column_for(values: &[Option<&serde_json::Value>], row_count: u32) -> Column {
     match column_shape(values) {
-        // One numeric encoding for every number, integral or not: the range
-        // reader compares `f64::from_bits` of each stored value, so an integer
-        // stored as itself would be unqueryable. `f64` is exact up to 2^53,
-        // which covers millisecond timestamps and every counting field; the
-        // exact integer is still in the stored body for a caller that re-checks
-        // a hit.
         ColumnShape::Number => {
             Column::Numeric(NumericColumn::from_iter(values.iter().map(|value| {
                 value
@@ -1618,9 +1490,6 @@ mod tests {
         assert!(bytes.len() < 64, "{} B", bytes.len());
         assert_eq!(NumericColumn::decode(&bytes).unwrap().data, col.data);
 
-        // Boolean column (f64 bit patterns of 0.0 / 1.0): two distinct
-        // values whose difference becomes the GCD → 1-bit lanes instead
-        // of 8 raw bytes per doc.
         let col = NumericColumn::from_iter((0..1_000).map(|i| {
             Some(if i % 3 == 0 {
                 0.0_f64.to_bits() as i64
@@ -1681,9 +1550,6 @@ mod tests {
 
     #[test]
     fn znv2_wide_blocks_roundtrip_and_stay_queryable() {
-        // Mixed-sign f64 bit patterns: the post-flip spread can exceed 32
-        // bits, exercising the 0xFF raw-lane fallback. The decoded column
-        // must still answer f64 range queries exactly.
         let col = NumericColumn::from_iter((0..600).map(|i| {
             Some(if i % 2 == 0 {
                 (-1.0_f64 - i as f64).to_bits() as i64
@@ -1817,10 +1683,6 @@ mod tests {
         );
         assert_eq!(chosen_magic(monotone.clone()), "ZNV2");
 
-        // Periodic column (the size-harness corpus shape: cycles of the
-        // same few events): raw bytes repeat on an 8-byte grid and the
-        // outer zstd pass matches them almost for free, while block-min
-        // variance breaks the repetition in packed/wide lanes — ZNV1 wins.
         let periodic = NumericColumn::from_iter(
             (0..5_000).map(|i| Some((1_i64 << 52) | (((i % 40) as i64) << 47))),
         );

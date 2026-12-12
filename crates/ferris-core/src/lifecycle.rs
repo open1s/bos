@@ -1,8 +1,4 @@
 //! The lifecycle state machine and the per-extension health record.
-//!
-//! The state machine is deliberately small and explicit. A host that can move
-//! an extension from any state to any other has no lifecycle, only a label; an
-//! invalid transition is an error the caller has to fix, not a silent rewrite.
 
 use std::collections::BTreeMap;
 

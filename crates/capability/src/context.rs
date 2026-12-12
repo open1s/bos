@@ -1,8 +1,4 @@
 //! What one invocation is allowed to know about why it is running.
-//!
-//! The context is runtime state, not wire state: the deadline is an absolute
-//! instant and a cancellation token is an in-process flag, so this type is
-//! deliberately not serializable.
 
 use crate::composition::CompositionId;
 use crate::id::{NodeId, WorkspaceId};
@@ -33,10 +29,6 @@ impl std::fmt::Display for InvocationId {
 }
 
 /// One Agent turn.
-///
-/// A turn is not a task: a turn is one model interaction/agent loop, while a
-/// task can span turns and delegations. Keep them separate so a task that
-/// survives a turn does not inherit the turn's reasoning or lifecycle.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TurnId(String);
 
@@ -91,10 +83,6 @@ impl PolicyDecisionRef {
 }
 
 /// The composition instance an invocation belongs to.
-///
-/// This is a reference, not the plan body: an invocation must be able to name
-/// the resolved composition and its snapshot without carrying a mutable plan or
-/// a credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompositionRef {
     /// The composition id.
@@ -134,9 +122,6 @@ pub enum Principal {
 }
 
 /// A per-invocation cancellation flag.
-///
-/// One flag per invocation, never one per provider: a shared flag cancels every
-/// overlapping call, and a later call inherits the earlier cancellation.
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken(Arc<AtomicBool>);
 

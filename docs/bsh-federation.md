@@ -419,7 +419,10 @@ its whole request on a state that cannot move.
 
 A delegation that is not terminal when the wait ends is not lost: the answer
 names its target and id, and `federation_await` reads the owner's record again
-with the same bounded wait. Awaiting never resubmits the work. Both waits ask
+with the same bounded wait. The same tool settles a message: `send_message` to
+`peer:<name>` records a peer-owned task and returns its id, which `await` (or the
+send's own `wait_seconds`) then reads. Awaiting never resubmits the work. Both
+waits ask
 less often as they run (50 ms, growing to a 2 s steady cadence, inside the
 requested wait), so one collection is a handful of round trips rather than five
 per second. Request ids are UUID-based, so two parallel tool calls in the same

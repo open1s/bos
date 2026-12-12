@@ -1,16 +1,4 @@
 //! Starting the Runtime Host inside `bsh tui` (RFC-011, RFC-015).
-//!
-//! `bsh tui` uses this: the Host runs built into the terminal process when no
-//! other process owns the data directory, and is drained on quit. When another
-//! process already owns it, the terminal attaches and leaves it running.
-//!
-//! The lock, not a health probe, decides ownership. `RuntimeHost::open` refuses
-//! a data directory another Host holds, and that refusal is exactly the signal
-//! to attach instead of becoming a second authority. Because the OS releases
-//! an advisory lock when its process ends, a killed `bsh tui` never leaves
-//! behind an owner that blocks the next one.
-//!
-//! An embedded Host shares its owner's process lifetime; the owner stops it.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,17 +10,9 @@ use crate::runtime::host::{HostError, RuntimeHost};
 use crate::runtime::server::{IpcServer, ServerError};
 
 /// How long the endpoint may take to publish before startup counts as failed.
-///
-/// Creating the connection directory and writing the discovery record happen
-/// in the transport task; a client that looked for the record before it exists
-/// would see "no Host" for a Host that is already up.
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long an attaching client waits for a Host that is still starting.
-///
-/// The owner publishes its endpoint right after it serves, so a `bsh tui` started
-/// in the same breath as `bsh host` arrives before the record exists; calling
-/// that Host missing would be a race, not a diagnosis.
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long pending transport work gets after the Host drained.
@@ -50,11 +30,6 @@ pub(crate) enum Authority {
 impl Authority {
     /// Take the Host for `config`'s data directory: start one when it has no
     /// owner, attach when it has.
-    ///
-    /// Fails only when neither is possible: a Host that cannot start (broken
-    /// configuration, unrecoverable journal, unusable provider) or a data
-    /// directory another Host holds while that Host cannot be reached. The
-    /// latter is reported by the client that follows, not swallowed here.
     pub(crate) fn open(config: RuntimeConfig) -> Result<Self, HostError> {
         match EmbeddedHost::start(config.clone()) {
             Ok(host) => Ok(Self::Started(host)),
@@ -71,10 +46,6 @@ impl Authority {
 
     /// Start the Host with an executor a test chose, or attach when another
     /// process already owns the data directory.
-    ///
-    /// The terminal's own tests need a turn that stays running: production
-    /// executors answer or fail too fast to watch, so the frame painted
-    /// mid-answer - the live text - would never be exercised.
     #[cfg(test)]
     pub(crate) fn open_with_executor(
         config: RuntimeConfig,
@@ -144,10 +115,6 @@ impl EmbeddedHost {
     }
 
     /// Drain the Host, stop serving and release the data directory.
-    ///
-    /// Idempotent with respect to a Host that is already draining: a client
-    /// that saw `HostShutdown` and quit first, or another client that asked for
-    /// the shutdown, finds the same drained state here.
     pub(crate) fn stop(self) {
         let Self {
             host,
@@ -158,10 +125,6 @@ impl EmbeddedHost {
         // Host's configured grace before the process goes away.
         host.request_shutdown(ShutdownMode::Graceful);
         runtime.block_on(host.drain());
-        // The transport ends when the phase leaves `Ready`; waiting for it is
-        // what removes the discovery record and the connection directory's
-        // files, so the next `bsh tui` starts a Host instead of dialling a dead
-        // endpoint.
         let _ = runtime.block_on(server);
         runtime.shutdown_timeout(STOP_TIMEOUT);
     }

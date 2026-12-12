@@ -109,10 +109,6 @@ pub(crate) fn build(store: &ReviewStore, change: &Change) -> FileDiff {
 }
 
 /// Build a unified patch for a change, for the kit's full Diff pane.
-///
-/// The Review row is a compact read-only view; the Diff pane owns split view,
-/// syntax highlighting, wrapping and the conflict surface. Handing it the same
-/// snapshots as a real patch keeps one comparison engine instead of two.
 pub(crate) fn build_patch(store: &ReviewStore, change: &Change) -> Option<String> {
     let first = change.revisions.first()?;
     let last = change.revisions.last()?;

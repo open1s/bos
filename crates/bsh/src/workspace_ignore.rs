@@ -1,26 +1,5 @@
 //! The workspace's own ignore file, .bsh/.ignore, and the paths the file
 //! tools always exclude.
-//!
-//! The file is written in .gitignore syntax and read by every file tool -
-//! list_dir, read_file, read_files, write_file, edit_file, patch, glob
-//! and grep - so a workspace can hide the trees its reader does not want the
-//! model to see or touch. It is not a security boundary: the tool policy still
-//! decides every path, and this file only narrows what the file tools offer.
-//! .bsh and .bos are excluded by convention on top of it, because they carry
-//! the harness's own state.
-//!
-//! The file is created on the first file-tool call, with every common tree
-//! COMMENTED OUT: a fresh workspace changes nothing until its reader uncomments
-//! a line. An existing file is never overwritten, so edits survive every call.
-//!
-//! # Caching
-//!
-//! Parsing is cached per workspace and validated by the file's modification
-//! time and size on every load. A create, edit or delete changes that
-//! fingerprint, so the next file-tool call reparses; a hit costs one stat
-//! instead of opening and compiling the file. There is no background watcher on
-//! purpose: the cache is only read from a tool call, so the call is the earliest
-//! point a refresh could be observed.
 
 use std::collections::HashMap;
 use std::fs;
@@ -32,11 +11,6 @@ use std::time::SystemTime;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 /// The metadata that invalidates one cached rule set.
-///
-/// Modification time plus length catches a normal editor save, a truncation,
-/// an append and a replacement. A same-size edit inside the filesystem's
-/// timestamp granularity is the one window this cannot see; the alternative - a
-/// content hash on every call - would defeat the cache it is meant to protect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Fingerprint {
     len: u64,
@@ -62,9 +36,6 @@ struct Cached {
 }
 
 /// The process-wide cache, keyed by the absolute ignore-file path.
-///
-/// A mutex rather than a read-write lock: a hit is one map lookup plus a clone
-/// of the parsed matcher, and file tools are not called at frame rate.
 fn cache() -> &'static Mutex<HashMap<PathBuf, Cached>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, Cached>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -86,22 +57,11 @@ pub(crate) const IGNORE_NAME: &str = ".ignore";
 pub(crate) const BOS_DIR: &str = ".bos";
 
 /// The ceiling on the ignore file the tools parse.
-///
-/// A pattern list is a few dozen lines; a file past this is either a mistake or
-/// a paste of unrelated data, and refusing to parse it keeps one workspace from
-/// slowing every file tool.
 const MAX_IGNORE_BYTES: u64 = 256 * 1024;
 
 /// The file written into a workspace that has none.
-///
-/// Every pattern is commented out on purpose: creating the file must not change
-/// what the tools do. The list is the usual dependency, version-control,
-/// editor, build and cache trees, with node_modules, __pycache__ and .venv
-/// named first. .bsh and .bos are noted but need no rule - they are excluded
-/// unconditionally in code.
 pub(crate) const DEFAULT_IGNORE: &str = r#"# =============================================================================
 # BSH file-tool ignore rules
-# =============================================================================
 #
 # The workspace file tools (list_dir, read_file, read_files, write_file,
 # edit_file, patch, glob, grep) skip every path that matches a pattern
@@ -115,7 +75,6 @@ pub(crate) const DEFAULT_IGNORE: &str = r#"# ===================================
 #
 # .bsh and .bos are always excluded from the file tools and need no rule here.
 # This file is BSH's own: the model cannot read or edit .bsh, so change it here.
-# =============================================================================
 
 # Dependencies, virtualenvs and Python caches
 # node_modules
@@ -159,11 +118,6 @@ pub(crate) const DEFAULT_IGNORE: &str = r#"# ===================================
 "#;
 
 /// The parsed rules for one workspace, or an empty set when there is no file.
-///
-/// A load is served from the process-wide cache when the file's fingerprint is
-/// unchanged, so a tool call does not open and compile the rules every time.
-/// Any create, edit or delete changes the fingerprint and reparses on that
-/// call; see the module's caching note.
 #[derive(Clone, Debug)]
 pub(crate) struct Rules {
     root: PathBuf,
@@ -172,14 +126,6 @@ pub(crate) struct Rules {
 
 impl Rules {
     /// Read the workspace's ignore file, creating it when it is missing.
-    ///
-    /// A workspace root that is not a directory, a .bsh that is not a real
-    /// directory (a symlink out of the workspace, for example), and an
-    /// unreadable file all degrade to "no rules": the file is a convenience,
-    /// and a tool call must not fail because it cannot be read.
-    ///
-    /// The cache is validated by the file's modification time and length, not
-    /// trusted by path alone, so an edit reaches the very next call.
     pub(crate) fn load(root: &Path) -> Self {
         let file_hint = root.join(BSH_DIR).join(IGNORE_NAME);
         let Some((file, fingerprint)) = ensure(root) else {
@@ -197,9 +143,6 @@ impl Rules {
                 file.display(),
                 fingerprint.len
             );
-            // Cache the refusal too: an oversized file should be reported once
-            // per fingerprint, not once per tool call, and a later truncation
-            // changes the fingerprint and is parsed normally.
             let rules = Self::empty(root);
             Self::remember(file, fingerprint, rules.clone());
             return rules;
@@ -257,10 +200,6 @@ impl Rules {
     }
 
     /// Whether path is inside .bsh or .bos under the workspace root.
-    ///
-    /// Checked before the pattern set: these two directories hold the harness's
-    /// own state, so no ignore file can make them visible and no pattern is
-    /// needed to hide them.
     pub(crate) fn is_reserved(&self, path: &Path) -> bool {
         let Ok(relative) = path.strip_prefix(&self.root) else {
             return false;
@@ -275,9 +214,6 @@ impl Rules {
 
     /// Whether path itself, or one of its parents under the workspace root, is
     /// excluded by the ignore file.
-    ///
-    /// A path outside the workspace is never excluded here; the tool policy
-    /// answers that question.
     pub(crate) fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
         if self.is_reserved(path) {
             return true;
@@ -294,10 +230,6 @@ impl Rules {
     }
 
     /// Whether a direct child of a directory already accepted is excluded.
-    ///
-    /// The caller has established that the parent is not ignored, so only the
-    /// child's own name and the patterns anchored at it need checking. This is
-    /// the per-row cost of a listing, without walking every ancestor again.
     pub(crate) fn is_ignored_child(&self, path: &Path, is_dir: bool) -> bool {
         if self.is_reserved(path) {
             return true;
@@ -312,10 +244,6 @@ impl Rules {
     }
 
     /// The sentence a tool returns for an excluded path.
-    ///
-    /// Two causes get two sentences: the reader's own rule file, and the two
-    /// directories the tools always exclude. Both say what the model can do,
-    /// because the file itself is inside .bsh and the model cannot edit it.
     pub(crate) fn refusal(&self, path: &Path) -> String {
         if self.is_reserved(path) {
             return format!(
@@ -332,10 +260,6 @@ impl Rules {
 }
 
 /// Create <root>/.bsh/.ignore with DEFAULT_IGNORE when it is missing.
-///
-/// Returns the file path and the fingerprint of the bytes now on disk when one
-/// exists afterwards. Every failure is a None and not an error: the rules are an
-/// aid, and a read-only workspace must still support every file tool.
 fn ensure(root: &Path) -> Option<(PathBuf, Fingerprint)> {
     if !root.is_dir() {
         return None;

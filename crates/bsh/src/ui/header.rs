@@ -26,11 +26,6 @@ const JOBS_MENU_MAX_W: f32 = 560.0;
 const JOBS_MENU_MAX_H: f32 = 480.0;
 
 /// Static debug selectors for the first rows of the popover.
-///
-/// debug_bounds looks a selector up by a &'static str, so an id-derived name
-/// can be drawn but never read back. These cover the rows a test can see inside
-/// the measured 480px panel; the last entry names every row past the third so a
-/// selector is always drawn.
 const JOB_ROW_DEBUG: [&str; 4] = ["job-row-0", "job-row-1", "job-row-2", "job-row-many"];
 const JOB_DOT_DEBUG: [&str; 4] = ["job-dot-0", "job-dot-1", "job-dot-2", "job-dot-many"];
 const JOB_TOOL_DEBUG: [&str; 4] = ["job-tool-0", "job-tool-1", "job-tool-2", "job-tool-many"];
@@ -92,10 +87,6 @@ fn job_debug(selectors: [&'static str; 4], index: usize) -> &'static str {
 }
 
 /// One application's own image at the measured size.
-///
-/// The reference draws the catalog's icon and falls back to
-/// `IconRightUpOutlineRegular` when the host served none, so a missing image is
-/// the arrow glyph rather than an empty box or an invented placeholder.
 fn app_icon(image: Option<std::sync::Arc<Image>>, size: f32) -> AnyElement {
     match image {
         Some(image) => img(image).w(px(size)).h(px(size)).into_any_element(),
@@ -239,11 +230,6 @@ pub(crate) fn job_status_label(status: agent::jobs::JobStatus, lang: crate::i18n
 }
 
 /// The GoalBar label key for one durable phase and activation.
-///
-/// The reference draws nothing for a completed goal; an active goal reads
-/// differently when its process-local continuation is armed or not, and a
-/// blocked goal is still drawn (with Edit and Clear; its bar offers no Resume,
-/// although the /goal command can resume it).
 pub(crate) fn goal_bar_label_key(goal: &crate::model::Goal) -> Option<&'static str> {
     use agent::goal::GoalState;
     match goal.state {
@@ -258,9 +244,6 @@ pub(crate) fn goal_bar_label_key(goal: &crate::model::Goal) -> Option<&'static s
 impl Shell {
     /// Header, active tab body, composer and status line.
     pub(crate) fn render_main_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // Measured: the reference draws its hero inside the composer stack
-        // while the session is blank, centres that stack in the scroll body,
-        // and leaves the transcript itself empty.
         let hero = self.state.hero_phase();
         // The selected child is a transient Session, so Chat and Trajectory use
         // exactly the renderers the main conversation uses.
@@ -297,10 +280,6 @@ impl Shell {
             .flex()
             .flex_col()
             .overflow_hidden()
-            // The page is painted here, not on the frame, so the sidebar can
-            // stay translucent over the window's vibrancy material. Dark gets a
-            // 1.5% top lift and a 2% floor sink - the graphite depth macOS
-            // gives a window without a visible gradient.
             .when(theme::is_dark(), |column| {
                 column.bg(linear_gradient(
                     180.0,
@@ -360,17 +339,6 @@ impl Shell {
                 if hero {
                     middle.justify_center().child(self.hero_group(cx))
                 } else {
-                    // The transcript is not centred: its right edge keeps the
-                    // band the turn rail and the composer were laid out with,
-                    // and its left edge takes only CHAT_LEFT_SHARE of the band,
-                    // so the text starts where the eye expects it instead of
-                    // behind a wide empty margin.
-                    //
-                    // The band is the TRANSCRIPT's, not the column's. Charging
-                    // it to a master-detail pane (Trajectory, Audit, Review)
-                    // took the room its own side columns need, so those panes
-                    // paint at the column's full width and carry their own
-                    // padding - the tab strip above them is full width too.
                     let band = ((self.conversation_w.as_f32() - self.chat_w()) / 2.0).max(0.0);
                     let column = div()
                         .debug_selector(|| String::from("chat-band"))
@@ -395,9 +363,6 @@ impl Shell {
                                 .flex_none()
                                 .flex()
                                 .flex_col()
-                                // Measured: the to-do panel is a child of the
-                                // composer stack, 64px narrower than the card
-                                // and centred over it, with the stack's own gap.
                                 .gap(px(theme::COMPOSER_STACK_GAP))
                                 .when(self.state.subagent.is_none(), |stack| {
                                     stack
@@ -411,9 +376,6 @@ impl Shell {
                                                     .child(panel),
                                             )
                                         })
-                                        // Measured: the queue dock is the stack's next
-                                        // child, and its own negative bottom margin
-                                        // tucks it under the card's top edge.
                                         .when_some(self.queue_dock(cx), |stack, dock| {
                                             stack.child(
                                                 div()
@@ -451,23 +413,11 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .items_center()
-                    // No leftward shift: it existed to align a SEPARATE meter row
-                    // with the pills. The meter now leads the row, so the shift
-                    // pushed it under the sidebar's edge and clipped it.
                     .child(div().w(px(self.chat_w())).child(self.render_statusbar(cx))),
             )
     }
 
     /// Title row plus tab strip.
-    ///
-    /// Measured: the header is 76 tall over a `10px 28px 0 20px` padding with a
-    /// `.5px` `border-l3` rule under it; the tab strip adds its own 10px margin.
-    ///
-    /// Folded, the row grows its left pad to the traffic-light zone's right
-    /// edge: the window's lights are over the corner the sidebar gave up, so the
-    /// two controls the folded state adds (Show left panel and Add Session) and
-    /// the tabs start past them rather than underneath them. Open, the lights
-    /// are over the sidebar and 20 is right.
     pub(crate) fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pad_left = if self.sidebar_folded() {
             theme::traffic_light_inset().right
@@ -504,19 +454,11 @@ impl Shell {
         let parent_title = self.state.subagent_parent_title().unwrap_or_default();
         div()
             .debug_selector(|| "hdr-title".to_string())
-            // Measured `min-height: 30`, drawn as a fixed height: gpui's own
-            // `min_h` rendered 2px above the CSS floor on this row (32 with a
-            // 20px text child), while the reference renders 30.
             .h(px(30.0))
             .flex()
             .flex_row()
             .items_center()
             .gap(px(10.0))
-            // The reference's folded state: with the sidebar away, the header's
-            // left edge carries the two controls the sidebar used to hold - the
-            // panel toggle that brings it back, and New Session - ahead of the
-            // title. When the sidebar is up, both live in it and the row starts
-            // at the title.
             .when(self.sidebar_folded(), |row| {
                 row.child(
                     div()
@@ -576,23 +518,14 @@ impl Shell {
                         .child(txt("/", 13.0, theme::faint())),
                 )
             })
-            .child(
-                // Measured: the current crumb is 14px/20px at weight 500,
-                // label-primary. It is plain text, so it is also the largest
-                // empty stretch of the title row for the strip's drag.
-                super::window_chrome::drag_grip(
-                    txt(title, theme::BODY_SIZE, theme::text())
-                        .id("hdr-title-grip")
-                        .debug_selector(|| String::from("hdr-title-grip"))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .line_height(px(20.0))
-                        .truncate(),
-                ),
-            )
-            // DSH's header names the agent preset after the title, before the
-            // background-jobs chip. The hero phase draws the same chip in its
-            // own workspace row, so this one is absent there rather than
-            // duplicating it.
+            .child(super::window_chrome::drag_grip(
+                txt(title, theme::BODY_SIZE, theme::text())
+                    .id("hdr-title-grip")
+                    .debug_selector(|| String::from("hdr-title-grip"))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(px(20.0))
+                    .truncate(),
+            ))
             .when(!self.state.hero_phase(), |row| {
                 row.child(self.agent_preset_chip(lang, cx))
             })
@@ -614,9 +547,6 @@ impl Shell {
                 )
             })
             .children(self.subagent_chip(cx))
-            // The stretch between the chips and the right-hand controls is
-            // empty, so it is part of the strip's drag surface (Windows takes
-            // the move from a caption region; the other hosts already have it).
             .child(super::window_chrome::drag_grip(
                 div()
                     .id("hdr-titlebar-grip")
@@ -624,9 +554,6 @@ impl Shell {
                     .h_full()
                     .flex_1(),
             ))
-            // The reference's jobs chip lives in the session header's action
-            // cluster, between the title and the right-hand controls, which is
-            // why its popover hangs right-aligned under the chip.
             .children(self.job_chip(cx))
             .when_some(self.state.active_id.clone(), |row, id| {
                 let pinned = self
@@ -662,14 +589,7 @@ impl Shell {
                         }),
                 )
             })
-            // The reference header carries Open in <editor> and More ways to open
-            // ahead of the panel toggle; the editor is whichever known one is
-            // actually installed.
             .children(self.open_controls(cx))
-            // The reference header ends with the right panel's toggle. The left
-            // column's controls live elsewhere: the sidebar's own strip carries
-            // its fold control while it is up, and the folded state carries
-            // Show-left-panel and New Session at the title row's left edge.
             .child(self.header_button(
                 "hdr-show-right-panel",
                 icon(IconName::PanelRight, 15.0, theme::muted()),
@@ -741,9 +661,6 @@ impl Shell {
                     this.begin_chat_drag(side, event.position.x.as_f32(), cx);
                 }),
             )
-            // The reference reveals the bar on :hover; stopping the move here
-            // is what keeps the body's own move from clearing it instantly. A
-            // drag still updates, so a pointer that stays on the strip works.
             .on_mouse_move(
                 cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
                     this.drag_chat_width(event.position.x.as_f32(), cx);
@@ -753,9 +670,6 @@ impl Shell {
             )
             .child(bar);
         match side {
-            // The transcript is not centred, so each handle parks outside ITS
-            // own edge: the left one follows the narrowed inset rather than the
-            // symmetric offset the right one still uses.
             HandleSide::Left => handle.left(px((self.chat_left_inset()
                 - crate::theme::HANDLE_OFFSET
                 - self.handle_w())
@@ -986,11 +900,6 @@ impl Shell {
                                     .child(txt(time, 10.0, theme::faint()).truncate()),
                             )
                             .into_any_element();
-                        // A fixed content width is what keeps the kit item's
-                        // min-content from widening the popover: the summary is
-                        // nowrap, and a wrapper that only says w_full inherits
-                        // its full min-content width inside the popup's
-                        // shrink-to-fit item row.
                         div()
                             .debug_selector(move || row_debug.to_string())
                             .w(px(SUBAGENT_ROW_W))
@@ -1092,10 +1001,6 @@ impl Shell {
     /// Shell::render after every column rather than as a kit popup layer, so its
     /// expanded rows are ordinary elements and a press can toggle one without
     /// rebuilding the menu.
-    ///
-    /// Sections: Running (only while something runs) above Finished, each with
-    /// the measured 11px/16px header; Clear is the Finished header's right-hand
-    /// action and drops only settled jobs.
     pub(crate) fn render_jobs_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.jobs_open {
             return None;
@@ -1159,18 +1064,12 @@ impl Shell {
                 index += 1;
             }
         }
-        // The main column's right edge: the header's own 28px pad, plus the
-        // right panel when it is open. The chip sits in the right-hand action
-        // cluster, so this is the reference's right-aligned panel.
         let right = 28.0
             + if self.right.open {
                 self.right_panel_w()
             } else {
                 0.0
             };
-        // The measured max-width is min(560px, 100vw - 32px); the 500 default
-        // gives way on a window narrower than that, so the panel never runs off
-        // the left edge.
         let width = JOBS_MENU_W.min((self.viewport_w - 32.0).max(240.0));
         let panel = div()
             .id("jobs-panel")
@@ -1536,19 +1435,6 @@ impl Shell {
 
     /// The reference's Session-header open control: ONE split button, not a
     /// button beside a menu.
-    ///
-    /// Measured from `dsh-client-ui-open-in-app`'s `OpenTargetButton.module.css`:
-    /// `.split{border:.5px solid border-l4;border-radius:radius-sm;height:24px;
-    /// align-items:stretch;display:inline-flex;overflow:hidden}`,
-    /// `.main{gap:4px;padding:3px 5px;font-size:11px;line-height:16px}` holding
-    /// the preferred application's 13px icon (the reference names no compact
-    /// label), and `.chevron{border-left:.5px solid border-l4;
-    /// color:label-secondary;padding:3px 4px 3px 3px}` holding a 10px chevron.
-    /// The chevron's menu is the whole catalog - file managers, editors and
-    /// IDEs, Git GUIs, terminals - with the preferred row reading
-    /// "{app} (default)". A directory gets no separate reveal row: the file
-    /// manager is a catalog application itself, which is why the reference's
-    /// footer is file-only.
     fn open_controls(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let root = self
             .state
@@ -1575,9 +1461,6 @@ impl Shell {
         let menu_apps = apps;
         let main_tip = tip.clone();
 
-        // The kit hands the dropdown only to a Button, so the chevron IS the
-        // button; the measured half-pixel divider and the tooltip ride on the
-        // wrapper, which is also what a debug selector can read back.
         let chevron = Button::new("hdr-open-more-button")
             .ghost()
             .h(px(24.0))
@@ -1698,16 +1581,6 @@ impl Shell {
     }
 
     /// The goal strip above the composer: the reference's GoalBar.
-    ///
-    /// Measured from dsh-client-ui-goal's GoalBar.module.css and JSX: a 36-tall
-    /// row at radius 12, padded 4/5/4/12 at gap 10, holding a 14px goal glyph,
-    /// a 13/24 weight-500 phase label, the ellipsised objective at 13/20, and
-    /// 28px round icon actions. The label AND its actions depend on the durable
-    /// phase and the process-local activation: active+armed is Ongoing with
-    /// Pause; active+disarmed is Inactive with Resume; paused is Paused with
-    /// Resume; blocked is Blocked with Edit and Clear only. A completed goal
-    /// draws nothing.
-    /// The blocked reason is the bar's tooltip (the reference's title attribute).
     fn goal_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         use agent::goal::GoalState;
         let goal = self.state.active_session()?.goal.as_ref()?;
@@ -1748,9 +1621,6 @@ impl Shell {
                     .into_any_element(),
             );
         }
-        // A blocked goal is not finished: restarting clears the blocker and
-        // arms the next round, so the reader does not have to edit the
-        // objective to get out of the blocked state.
         if goal.state == GoalState::Blocked {
             actions.push(
                 action("goal-restart", IconName::Play, lang.tr("goal.restart"))
@@ -1823,9 +1693,6 @@ impl Shell {
                 .id(id)
                 .pb(px(9.0))
                 .border_b_2()
-                // rgba, not rgb: rgb() reads only the low 24 bits, so a packed
-                // zero alpha came out opaque black and every unselected tab
-                // drew a dark underline under its label.
                 .border_color(if selected {
                     rgb(theme::accent())
                 } else {
@@ -1867,10 +1734,6 @@ impl Shell {
             .gap(px(36.0))
             .child(entry("tab-chat", "tab.chat", Tab::Chat, cx))
             .child(entry("tab-review", "tab.review", Tab::Review, cx))
-            // The reference renders the trajectory tab only while its own
-            // `developerTools` preference (Show coding view) is on; measured
-            // in `dsh-client-ui-conversation`, whose header does
-            // `if (!developerTools) return null` for this entry.
             .when(self.state.draft().global.general.developer_tools, |strip| {
                 strip.child(entry(
                     "tab-trajectory",
@@ -1887,9 +1750,6 @@ impl Shell {
                     cx,
                 ))
             })
-            // The audit is not behind Show coding view: a refusal log is a
-            // safety surface, and hiding it behind a developer preference would
-            // make it unreachable exactly when a reader needs it.
             .child(entry("tab-audit", "tab.audit", Tab::Audit, cx))
             // The rest of the strip is empty, so it drags the window too.
             .child(super::window_chrome::drag_grip(

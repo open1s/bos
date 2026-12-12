@@ -1,20 +1,4 @@
 //! Byte accounting for the parts of one model request.
-//!
-//! A provider bills and the provider caches the WHOLE request, so "how big is
-//! the prompt" is not one number: the system prompt, the tool definitions, the
-//! skill catalogue, the conversation history and the new input each ride every
-//! step. A capture that only shows the total cannot attribute a 100 KB request,
-//! which is what this module is for.
-//!
-//! The measurement is taken before dispatch, from the same values the vendor
-//! serializes, and counts bytes with a writer that discards them: nothing is
-//! allocated for a history or a schema just to be priced. It is a composition
-//! measurement, not an invoice: the wire envelope a provider adds (field names,
-//! protocol framing) is not included, which is why the total is reported beside
-//! the transport tap's own `request_bytes` instead of replacing it.
-//!
-//! Only counts leave this module. No message text, tool argument or credential
-//! is recorded, so the report can be logged without a privacy decision.
 
 use serde::{Deserialize, Serialize};
 
@@ -26,9 +10,6 @@ pub struct RequestComposition {
     /// The system prompt this request carries.
     pub system_bytes: usize,
     /// The host guidance composed into that system prompt for this call.
-    ///
-    /// Guidance is runtime policy, not conversation (issue #434); it is
-    /// counted here so the system total the provider bills is attributed.
     pub guidance_bytes: usize,
     /// Every advertised tool definition, name and schema.
     pub tools_bytes: usize,
@@ -126,9 +107,6 @@ impl std::io::Write for ByteCounter {
 /// The serialized byte length of one value, without keeping the serialization.
 fn json_len<T: Serialize + ?Sized>(value: &T) -> usize {
     let mut counter = ByteCounter(0);
-    // A value that cannot be serialized is not a request the vendor can send;
-    // zero is the honest reading and it keeps the meter from panicking on the
-    // request path.
     match serde_json::to_writer(&mut counter, value) {
         Ok(()) => counter.0,
         Err(_) => 0,

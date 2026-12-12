@@ -1,10 +1,4 @@
 //! The Cordis / DeepSeek Harness runtime.
-//!
-//! A Cordis package's payload is a JavaScript apply(ctx, config) entry. This
-//! runtime executes it in the existing capability-gated Node bridge, maps the
-//! registrations it announces to BSH contributions, and proxies tool calls back
-//! over the bridge protocol. The bridge is a subprocess: it does not gain
-//! in-process access to the host.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -247,9 +241,6 @@ impl CordisRuntime {
             std::fs::write(directory.join("SKILL.md"), document)
                 .map_err(|error| self.error(format!("skill {}: {error}", registration.name)))?;
         }
-        // A hook registration must name a stage this host actually dispatches;
-        // refuse it at load rather than exposing a listener nothing will call
-        // (issue #300).
         for registration in &manifest.registrations {
             if registration.kind != BridgeKind::Hook {
                 continue;
@@ -386,12 +377,6 @@ impl Runtime for CordisRuntime {
 
     /// Deliver one observe hook batch to the Cordis listeners that mapped onto
     /// this BSH hook point (issue #300).
-    ///
-    /// The canonical mapping is cordis_hook_stage: a BSH point with no Cordis
-    /// event has no listeners and is a no-op, never a false success. Matching
-    /// registrations are invoked in registration order, each bounded by the
-    /// invoke timeout; a listener error propagates to the hook worker, which
-    /// logs it rather than failing the turn.
     async fn hook(&self, point: &str, payload: Value) -> Result<(), ExtensionError> {
         let Some(stage) = cordis_hook_stage(point) else {
             return Ok(());
@@ -423,10 +408,6 @@ impl Runtime for CordisRuntime {
 
 /// The canonical mapping from a BSH hook point to the Cordis stage the shim
 /// registers (issue #300).
-///
-/// Only points with a real Cordis event map; the rest return None so a hook
-/// the bridge cannot dispatch is never reported as active. The shim's
-/// HOOK_EVENTS table is the other half of this contract.
 pub fn cordis_hook_stage(point: &str) -> Option<&'static str> {
     match point {
         "model.request" => Some("llm_request"),
@@ -438,9 +419,6 @@ pub fn cordis_hook_stage(point: &str) -> Option<&'static str> {
 }
 
 /// Whether a Cordis stage names a BSH hook point this host dispatches.
-///
-/// Used at load to refuse a hook registration that claims a stage nothing will
-/// ever call, rather than exposing a successful registration.
 pub fn cordis_stage_is_dispatchable(stage: &str) -> bool {
     matches!(
         stage,
@@ -474,9 +452,6 @@ mod tests {
         }
     }
 
-    // Runs on every host: the load frame carries an ordinary drive path (the
-    // verbatim \? prefix is stripped), which Node resolves and imports
-    // through pathToFileURL (issue #304).
     #[tokio::test]
     async fn a_real_cordis_entry_registers_and_calls_a_tool() {
         if find_interpreter().is_none() {

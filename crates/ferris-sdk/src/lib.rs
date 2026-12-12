@@ -1,10 +1,5 @@
 #![warn(missing_docs)]
 //! Author-facing SDK for the Ferris extension framework.
-//!
-//! An extension implements Extension and builds its manifest with
-//! ManifestBuilder. Contributions are typed by ContributionSpec, and
-//! ExtensionRuntime adapts the author interface to the framework runtime
-//! trait. There is no macro DSL: the manifest remains the single entry point.
 
 pub mod contribution;
 pub mod error;
@@ -32,11 +27,6 @@ pub use ferris_core::manifest::{
     ServicesSpec,
 };
 /// The memory records contract: extensions on the Durable Record Kernel.
-///
-/// Host-neutral DTOs, the `MemoryRecords` service trait and the JSON transport
-/// seam. Hosts implement the trait over their kernel; extensions acquire it
-/// through the service registry (name `memory`, contract `bos.memory-records`)
-/// or call it over the JSON transport. See `docs/ferris-memory-records.md`.
 pub use ferris_core::memory;
 pub use ferris_core::types::{ExtensionId, Requirement, StartupPolicy, TrustLevel};
 pub use ferris_core::{Contribution, ContributionRef, InvokeContext, RuntimeContext};

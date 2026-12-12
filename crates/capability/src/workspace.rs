@@ -1,13 +1,4 @@
 //! An instantiated workspace: a resolved plan plus the providers it dispatches to.
-//!
-//! The runtime is the same shape at both levels. A local binding dispatches to
-//! the provider that implements the capability here; a remote binding
-//! dispatches to the provider registered for that peer, which proxies the call
-//! across the federation. The workspace never decides which one it is holding:
-//! the binding does, and it was decided by the resolver under policy.
-//!
-//! A workspace is one instance with one id. Using a peer does not create a
-//! second workspace, and it does not merge the peer's authority into this one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,10 +15,6 @@ use crate::id::{CapabilityId, NodeId, ProviderId, WorkspaceId};
 use crate::provider::{CapabilityCall, CapabilityOutput, CapabilityProvider};
 
 /// The provider id a remote binding dispatches through.
-///
-/// A remote capability is a proxy: the peer's provider adapter registers under
-/// this id and performs the authenticated federation call. The capability's own
-/// id is not rewritten, because it still names the peer's capability.
 pub fn remote_provider_id(node: &NodeId) -> ProviderId {
     ProviderId::new(format!("remote:{node}"))
 }
@@ -147,11 +134,6 @@ impl std::fmt::Debug for WorkspaceRuntime {
 
 impl WorkspaceRuntime {
     /// Bind a resolved plan to the providers that will execute it.
-    ///
-    /// A local binding needs its provider id; a remote binding needs the
-    /// provider registered for that peer. Nothing here reaches a peer itself,
-    /// so a missing remote provider fails at instantiation rather than on the
-    /// first call.
     pub fn instantiate(
         plan: ResolvedComposition,
         providers: &[Arc<dyn CapabilityProvider>],
@@ -166,9 +148,6 @@ impl WorkspaceRuntime {
     }
 
     /// Bind a plan with an explicit dependency-first activation order.
-    ///
-    /// The order must name every binding exactly once; a lock's activation
-    /// order is the intended source.
     pub fn instantiate_ordered(
         plan: ResolvedComposition,
         providers: &[Arc<dyn CapabilityProvider>],
@@ -258,10 +237,6 @@ impl WorkspaceRuntime {
     }
 
     /// Invoke one capability.
-    ///
-    /// An id outside the workspace is a NotFound, not a denial: the workspace
-    /// exposes a subset, and a caller cannot ask it for something it was not
-    /// built with.
     pub async fn invoke(
         &self,
         id: &CapabilityId,
@@ -279,9 +254,6 @@ impl WorkspaceRuntime {
         input: serde_json::Value,
         context: &crate::context::InvocationContext,
     ) -> Result<CapabilityOutput, CapabilityError> {
-        // The workspace is the authorization boundary: a context that belongs
-        // to another workspace must not reach this runtime's providers, local
-        // or remote. Checked here once, not in each provider.
         if context.workspace != self.workspace {
             return Err(CapabilityError::Denied {
                 reason: format!(
@@ -300,9 +272,6 @@ impl WorkspaceRuntime {
             return Err(CapabilityError::Cancelled);
         }
         let started = Instant::now();
-        // The default timeout is a ceiling, not an extension: if the caller
-        // supplied an earlier deadline, that one wins; if it supplied a later
-        // one, the composition's ceiling still applies.
         let default_deadline = self
             .budgets
             .default_timeout
@@ -379,11 +348,6 @@ impl WorkspaceRuntime {
     }
 }
 /// A managed workspace: a runtime plus its explicit lifecycle.
-///
-/// Admission, activation, drain, teardown, and resource ownership all happen
-/// here. A workspace is never partially active: if a provider fails to
-/// activate, the already-activated providers are deactivated in reverse order
-/// and the lifecycle ends in Failed.
 pub struct WorkspaceLifecycle {
     runtime: WorkspaceRuntime,
     state: Mutex<WorkspaceState>,
@@ -479,9 +443,6 @@ impl WorkspaceLifecycle {
     }
 
     /// Activate every provider in dependency order.
-    ///
-    /// Idempotent while Active. A failure rolls back the already activated
-    /// providers in reverse order and leaves the lifecycle in Failed.
     pub async fn activate(&mut self) -> Result<(), WorkspaceError> {
         {
             let mut state = self
@@ -584,9 +545,6 @@ impl WorkspaceLifecycle {
     }
 
     /// Close admission, wait for in-flight calls, then deactivate providers.
-    ///
-    /// Idempotent once Stopped. A drain timeout leaves the lifecycle Draining
-    /// so the caller can retry rather than tearing down under running calls.
     pub async fn shutdown(&self, timeout: Duration) -> Result<(), WorkspaceError> {
         {
             let mut state = self
@@ -649,8 +607,6 @@ impl WorkspaceLifecycle {
     }
 
     /// Close admission and wait for in-flight calls, keeping the activation.
-    ///
-    /// On a drain timeout the lifecycle returns to Active.
     pub async fn suspend(&self, timeout: Duration) -> Result<(), WorkspaceError> {
         {
             let mut state = self

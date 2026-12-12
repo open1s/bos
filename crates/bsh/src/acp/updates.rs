@@ -1,21 +1,4 @@
 //! Projecting Host facts onto ACP `session/update` notifications.
-//!
-//! One turn in the Host produces two kinds of observable fact: committed events
-//! (tool calls, the plan, the terminal state) and non-durable activity (assistant
-//! text and reasoning as it streams). ACP has no equivalent distinction, so both
-//! are projected here, once, in one place - the server loop only decides *when*
-//! to send what this module returns.
-//!
-//! The mapping is pure: a [`EventEnvelope`] in, a [`SessionUpdate`] out. That
-//! keeps the shape of what an IDE sees testable without a Host, a turn or a
-//! socket, which is the same split `runtime::projection` uses for the
-//! terminal.
-//!
-//! One projection goes beyond the standard members: an `ask_user` call is
-//! marked under the protocol's `_meta` with the questions it asked and the fact
-//! that their answer is the next `session/prompt` (`asked`). The call itself
-//! is projected exactly as any other - same kind, same status, same result - so
-//! the mark is additive and a client that does not read it loses nothing.
 
 use crate::runtime::contract::{
     CatalogueView, EventEnvelope, EventPayload, MessagePart, MessageRole, ModelReference,
@@ -30,29 +13,14 @@ use super::protocol::v1::{
 };
 
 /// The longest tool text one update carries.
-///
-/// A call's arguments and output are capped in the Host's own journal for
-/// transport, but they are still lines of a file or a command's whole width; an
-/// IDE draws them inline, so the notification carries a preview and the client
-/// can ask the Host for the full record. The cap counts characters, not bytes,
-/// so it never splits a multi-byte character in half.
 pub(crate) const TOOL_PREVIEW_CHARS: usize = 2000;
 
 /// The id one tool call carries for the whole turn.
-///
-/// `turn` is the turn's own prefix - its execution id - and `step` is the
-/// position the Host counted. Both are the Host's, so a `tool_call` and the
-/// `tool_call_update` that follows it name the same call without the adapter
-/// keeping a table of its own.
 pub(crate) fn tool_call_id(turn: &str, step: u64) -> String {
     format!("{turn}:{step}")
 }
 
 /// The ACP `kind` of one Host tool.
-///
-/// ACP has a closed set of kinds, so an unknown tool is `other` rather than a
-/// name the client cannot render. The match is on the tool's name because that
-/// is what the Host journals; the adapter never sees a tool's implementation.
 pub(crate) fn tool_kind(tool: &str) -> &'static str {
     let name = tool.to_ascii_lowercase();
     let has = |needle: &str| name.contains(needle);
@@ -87,18 +55,6 @@ struct Asked {
 }
 
 /// The question one call carries, or `None` for every other call.
-///
-/// The tool's own result is `{"status":"presented"}` - the reader's answer is
-/// their next message, which over ACP is the next `session/prompt` - so a
-/// client that is not told what the call is cannot offer the choices and draws
-/// one more generic row. The marker says both halves: the questions with their
-/// options, read through the same [`crate::model::QuestionBlock`] parser the
-/// window and the terminal draw, and the fact that the answer arrives as a new
-/// prompt rather than as this call's output.
-///
-/// Nothing else about the projection changes. The call keeps its `other` kind
-/// and its `completed` update, so a client that ignores `_meta` reads exactly
-/// the row it read before.
 fn asked(tool: &str, args: &str) -> Option<Asked> {
     if tool != "ask_user" {
         return None;
@@ -155,10 +111,6 @@ fn call_title(tool: &str, summary: &str, question: Option<&Asked>) -> String {
 }
 
 /// The value id one provider-and-model pair carries in the model selector.
-///
-/// The id is what a client sends back, so it has to carry both halves: a model
-/// nickname is unique only inside its provider, and an id that named a bare
-/// model would set the wrong pair when two providers ship the same nickname.
 pub(crate) fn model_value(reference: &ModelReference) -> String {
     format!("{}/{}", reference.provider, reference.model)
 }
@@ -177,13 +129,6 @@ pub(crate) fn model_pin(value: &str) -> Option<ModelReference> {
 
 /// The model selector, projected from the Host's own catalogue and one
 /// session's configuration.
-///
-/// The current value is the truth in this order: what the session names, then
-/// the model the Host resolves for a session that names none, then the first
-/// row of the catalogue - which is the active provider by the catalogue's own
-/// contract, and is the row a picker opens on when a Host cannot resolve a
-/// default. `None` means the catalogue offers nothing to choose, which is a
-/// Host with no configured models rather than a session that may not change one.
 pub(crate) fn model_option(
     catalogue: &CatalogueView,
     config: &SessionConfig,
@@ -194,9 +139,6 @@ pub(crate) fn model_option(
         .map(|(provider, model)| ModelReference { provider, model })
         .or_else(|| catalogue.default_model.clone())
         .or_else(|| rows.first().cloned())?;
-    // A session pinned to a pair the catalogue no longer offers keeps its row:
-    // a select whose current value is missing from its options is a control
-    // that cannot say what it is set to.
     let mut options: Vec<SessionConfigSelectOption> = Vec::with_capacity(rows.len() + 1);
     if !rows.contains(&chosen) {
         options.push(SessionConfigSelectOption {
@@ -234,12 +176,6 @@ fn provider_rows(provider: &ProviderModels) -> Vec<ModelReference> {
 }
 
 /// The modes a session may switch between, and the one in force.
-///
-/// The list is the Host's permission modes rather than a vocabulary of this
-/// adapter's: every mode an editor draws is a value a `ConfigureSession` command
-/// can carry and the Host validates. A stored mode the Host no longer offers
-/// still names its row, because a picker whose current value is missing from its
-/// options cannot say what the session is set to.
 pub(crate) fn mode_state(config: &SessionConfig) -> SessionModeState {
     let mut available: Vec<SessionMode> = mode::all()
         .iter()
@@ -272,20 +208,6 @@ pub(crate) fn mode_state(config: &SessionConfig) -> SessionModeState {
 }
 
 /// Replay one stored session as the `session/update` stream a client attaches to.
-///
-/// `session/load` is the one ACP method that answers with history: the client
-/// holds no transcript for a session it just adopted, so the agent sends the
-/// conversation as the same notifications a live turn would have sent, before it
-/// answers the request. The order is the Host's own: a message's `parts` name the
-/// thunks, text and tool calls in the sequence they arrived, which is what the
-/// desktop transcript paints.
-///
-/// The projection is the loaded window, so a session longer than one window
-/// replays from the oldest row the Host hands over and leaves the rest to a
-/// `LoadOlder` query the ACP surface does not expose; a client that wants the
-/// whole archive opens it in BSH. Compaction checkpoints are agent-side context
-/// and have no ACP counterpart, so they are skipped rather than shown as a
-/// message nobody said.
 pub(crate) fn replay(projection: &SessionProjection) -> Vec<SessionUpdate> {
     let mut updates = Vec::new();
     let mut replayed: Vec<(usize, usize)> = Vec::new();
@@ -328,11 +250,6 @@ pub(crate) fn replay(projection: &SessionProjection) -> Vec<SessionUpdate> {
                                 push_text(&mut updates, segment);
                             }
                             MessagePart::Tool(step) => {
-                                // A part names its call by position in the
-                                // message, counting from zero; a projected call
-                                // carries its step counting from one. Matching
-                                // them raw places every call one row early and
-                                // drops the first to the tail of the stream.
                                 let step = (step as u64).saturating_add(1);
                                 if let Some((position, call)) = calls_of(projection, index)
                                     .into_iter()
@@ -350,9 +267,6 @@ pub(crate) fn replay(projection: &SessionProjection) -> Vec<SessionUpdate> {
             }
         }
     }
-    // A call the projection cannot place inside a message - one whose owning row
-    // is outside the loaded window - still happened, so it is replayed after the
-    // transcript rather than dropped.
     for (position, call) in projection.tool_calls.iter().enumerate() {
         if !replayed.iter().any(|(_, seen)| *seen == position) {
             push_call(&mut updates, call);
@@ -438,18 +352,9 @@ fn push_call(updates: &mut Vec<SessionUpdate>, call: &ToolCallView) {
 }
 
 /// The argument members a Host tool uses to name the file it works on.
-///
-/// The names are the tool schemas' own; a call that carries none of them - a
-/// `bash` command, a `grep` over a pattern - has no location to publish, and
-/// the adapter does not guess one from a command line.
 const PATH_ARGUMENTS: [&str; 3] = ["path", "file_path", "filePath"];
 
 /// The files one call's arguments name, in the order they appear.
-///
-/// The paths travel as the arguments wrote them. Every ACP session this adapter
-/// serves works in the Host's workspace root, which is also the `cwd` the client
-/// created the session with, so a relative path resolves on the client's side to
-/// the same file the Host read.
 pub(crate) fn locations(arguments: Option<&serde_json::Value>) -> Vec<ToolCallLocation> {
     let Some(arguments) = arguments.and_then(|arguments| arguments.as_object()) else {
         return Vec::new();
@@ -470,9 +375,6 @@ pub(crate) fn locations(arguments: Option<&serde_json::Value>) -> Vec<ToolCallLo
             path: Some(path.to_string()),
         });
     }
-    // One call cannot name more files than a patch's hunks would, and a
-    // notification that carried a directory listing's worth of paths would cost
-    // more than the follow-along feature is worth.
     locations.truncate(MAX_LOCATIONS);
     locations
 }
@@ -481,33 +383,18 @@ pub(crate) fn locations(arguments: Option<&serde_json::Value>) -> Vec<ToolCallLo
 const MAX_LOCATIONS: usize = 16;
 
 /// The commands a session accepts, from the skills the Host registered.
-///
-/// This is the Host's catalogue, not a list the adapter keeps: the same rows the
-/// desktop's slash palette draws, in the order the Host names them. A workspace
-/// with no skills publishes an empty set rather than a set of built-ins this
-/// adapter would have to implement itself - the model, mode and permission
-/// controls an editor needs are already ACP's own `configOptions` and `modes`.
 pub(crate) fn commands(skills: &[SkillView]) -> Vec<AvailableCommand> {
     skills
         .iter()
         .map(|skill| AvailableCommand {
             name: skill.name.clone(),
             description: skill.description.clone(),
-            // The gesture is `/name` followed by the reader's own words, which
-            // is what the Host's executor reads; v1's single `unstructured`
-            // variant is that shape, and the words are the reader's, so no
-            // hint is announced.
             input: Some(AvailableCommandInput::Unstructured { hint: None }),
         })
         .collect()
 }
 
 /// The turn a stored call belongs to, as its id prefix.
-///
-/// A live call is named `<execution>:<step>`, and a replayed one has to be named
-/// the same way or a client that already saw the call would draw it twice. The
-/// execution id is the one the Host recorded; a call stored without one - an
-/// old journal - is named by nothing and gets a prefix of its own.
 fn call_started_turn(call: &ToolCallView) -> String {
     call.execution_id
         .map(|execution| execution.to_string())
@@ -515,10 +402,6 @@ fn call_started_turn(call: &ToolCallView) -> String {
 }
 
 /// The projection of one plan item list.
-///
-/// A step the model is working on is `high` priority: ACP's priority ranks what
-/// the client should draw first, and the step a turn is on is the one worth
-/// drawing first.
 pub(crate) fn plan_entries(plan: &[PlanItemView]) -> Vec<PlanEntry> {
     plan.iter()
         .map(|item| {
@@ -555,10 +438,6 @@ pub(crate) fn preview(text: &str) -> String {
 }
 
 /// The update one committed event projects to, when it projects to one.
-///
-/// `None` is the common answer: most facts - a rename, a pin, a goal change -
-/// have no ACP counterpart, and inventing one would show an IDE rows the Host
-/// never produced.
 pub(crate) fn from_event(envelope: &EventEnvelope, turn: &str) -> Option<SessionUpdate> {
     match &envelope.payload {
         EventPayload::ToolCallStarted {
@@ -706,9 +585,6 @@ mod tests {
                 _ => None,
             })
             .collect();
-        // A stored call's step counts from one, while a part's position counts
-        // from zero: read raw, the first call finds no part and the second one
-        // takes the first call's place, so this order is the whole assertion.
         assert_eq!(
             stream,
             vec![
@@ -814,9 +690,6 @@ mod tests {
 
     #[test]
     fn a_replayed_question_carries_the_same_marker() {
-        // A session reloaded by another client projects through `push_call`, so
-        // the marker has to come from the stored call as well, not only from a
-        // live turn's event.
         let at = chrono::Utc::now();
         let call = ToolCallView {
             execution_id: None,
@@ -1039,9 +912,6 @@ mod tests {
 
     #[test]
     fn the_model_selector_opens_on_the_model_the_host_resolves() {
-        // A session that names no model runs the machine default; the selector
-        // reports that resolved pair rather than the first row it happens to
-        // list, so an editor's "current model" is what the next turn runs.
         let option = model_option(&catalogue(), &SessionConfig::default()).expect("an option");
         assert_eq!(option.id, "model");
         assert_eq!(option.kind, "select");
@@ -1077,9 +947,6 @@ mod tests {
 
     #[test]
     fn a_model_the_catalogue_dropped_stays_a_row_so_the_selector_can_name_it() {
-        // A select whose current value is missing from its options is a control
-        // that cannot say what it is set to, so the session's own pair keeps a
-        // row of its own.
         let config = SessionConfig {
             provider: Some("deepseek".to_string()),
             model: Some("deepseek-v3-legacy".to_string()),

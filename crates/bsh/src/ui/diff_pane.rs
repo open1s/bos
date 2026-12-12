@@ -1,32 +1,9 @@
 //! The Diff pane: a patch or a conflicted file, compared in the right panel.
-//!
-//! Three sources feed one surface, and the difference between them is only what
-//! has to be parsed:
-//!
-//! * a PATCH file (`.patch`, `.diff`, or any file whose bytes parse as a
-//!   unified/Git diff) is read with [`DiffFile::parse`],
-//! * a WORKING file with conflict markers is read with
-//!   [`DiffFile::parse_conflicts`], which is the merge half: the kit renders
-//!   each conflict with its own resolution commands and
-//!   [`DiffState::resolved_text`] hands back the merged text to save,
-//! * a file with NO changes is shown as itself (`DiffFile::unchanged`), so the
-//!   pane answers "is this file dirty?" instead of going blank.
-//!
-//! The comparison itself - the row model, the hard wrapping, the line-number
-//! lanes, the two view modes and the conflict commands - belongs to the kit's
-//! `Diff` element. What this module owns is the loader, the two view
-//! preferences and the save.
 
 use std::path::{Path, PathBuf};
 
-use gpui_kit::component::diff::{DiffFile, DiffMode, DiffState};
-// Explicit, never `use gpui_kit::*`: with test-support the glob also brings in
-// GPUI's own `test` macro, which shadows Rust's builtin `#[test]` and expands
-// into itself until the recursion limit trips (a SIGBUS in the proc-macro
-// parser, then `recursion limit reached while expanding #[test]`). The kit's
-// own comment says as much: test modules must import their Kit types
-// explicitly. This module keeps plain unit tests, so the glob is out.
 use gpui_kit::Entity;
+use gpui_kit::component::diff::{DiffFile, DiffMode, DiffState};
 
 use crate::model::ToolEvent;
 use crate::ui::transcript;
@@ -68,11 +45,6 @@ pub(crate) struct DiffView {
 }
 
 /// What a turn's changed file can honestly show as its before-image.
-///
-/// bsh records a tool's ARGUMENTS, not the disk. An edit carries the string it
-/// replaced, so its old side is real; a write carries only the new text, so its
-/// old side is unknown. Naming that difference is the difference between a
-/// comparison and an invented one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum TurnBasis {
     /// The tool recorded the text it replaced.
@@ -113,11 +85,6 @@ pub(crate) struct TurnFile {
 }
 
 /// One turn's changed files, as the Diff pane lists them.
-///
-/// The files are the tool requests the turn recorded, grouped by path - never
-/// a disk diff and never a VCS query, because bsh keeps no before-image of a
-/// file. Rows are resolved only for a file the reader expands, so a turn that
-/// touched forty files costs nothing until one is opened.
 #[derive(Clone, Default)]
 pub(crate) struct TurnView {
     /// The transcript message whose steps the list was built from.
@@ -150,29 +117,16 @@ pub(crate) enum TurnEmpty {
 }
 
 /// The most rows one expanded file draws.
-///
-/// A request can carry a whole file's text, and building thousands of row
-/// elements per frame is exactly the per-frame work this crate's rule forbids.
-/// The pane says how many it left out rather than silently truncating.
 pub(crate) const TURN_MAX_ROWS: usize = 400;
 
 /// Classify a turn's written files, grouped exactly the way the transcript's
 /// closing card groups them.
-///
-/// The GROUPING is `transcript::turn_changes`' job and stays the one source of
-/// it. The BASIS is the pane's own question, answered from the same tool
-/// records: did any step that touched this path carry the text it replaced?
 pub(crate) fn turn_files(tools: &[ToolEvent]) -> Vec<TurnFile> {
     let writing: Vec<(&str, String)> = tools
         .iter()
         .filter(|tool| transcript::is_write_tool(&tool.name))
         .filter_map(|tool| transcript::tool_path(&tool.args).map(|path| (tool.name.as_str(), path)))
         .collect();
-    // `create_file` is in this crate's write-tool vocabulary but shares
-    // `write_file`'s path+content shape, so it is normalised onto that parser
-    // before the grouping runs. Without this the create case would be
-    // classified and then dropped, because `tool_diff` knows only the names it
-    // parses.
     let normalized: Vec<ToolEvent> = tools
         .iter()
         .map(|tool| {
@@ -220,11 +174,6 @@ pub(crate) fn turn_files(tools: &[ToolEvent]) -> Vec<TurnFile> {
 
 /// The unified rows one changed file expands to, or `None` when there is no
 /// recorded before-image to diff against.
-///
-/// Only a recorded old side is diffable. A creation or a rewrite has an unknown
-/// before-image, so drawing `+` lines as if they were a hunk would be exactly
-/// the invented comparison this pane exists to avoid; the caller draws the
-/// basis note instead.
 pub(crate) fn turn_rows(file: &TurnFile, current: Option<&str>) -> Option<Vec<PreviewLine>> {
     if file.basis != TurnBasis::Recorded {
         return None;
@@ -279,10 +228,6 @@ impl DiffView {
 }
 
 /// The view mode a stored preference names.
-///
-/// Unknown values - a hand-edited file, a value from a later version - fall
-/// back to the default rather than being trusted, so a bad string cannot leave
-/// the pane in a mode nothing draws.
 pub(crate) fn mode_of(stored: &str) -> DiffMode {
     match stored {
         "unified" => DiffMode::Unified,
@@ -296,19 +241,11 @@ pub(crate) fn mode_of(stored: &str) -> DiffMode {
 pub(crate) fn mode_key(mode: DiffMode) -> &'static str {
     match mode {
         DiffMode::Unified => "unified",
-        // Split is the default, so a mode the kit adds later - the enum is
-        // `non_exhaustive`, which is exactly that promise - is stored under the
-        // name bsh draws it as rather than under a name nothing knows.
         _ => "split",
     }
 }
 
 /// Read a workspace file as a comparison.
-///
-/// The order matters and is the whole loader: a patch first, because a patch is
-/// what the pane is for; then conflict markers, because a conflicted file is a
-/// document the reader is mid-way through; then the file itself, so a file with
-/// no changes still opens and says so.
 pub(crate) fn load(rel: &str, bytes: &[u8]) -> Result<(Vec<DiffFile>, DiffSource), &'static str> {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Err("diff.binary");
@@ -319,11 +256,6 @@ pub(crate) fn load(rel: &str, bytes: &[u8]) -> Result<(Vec<DiffFile>, DiffSource
         return Ok((files, DiffSource::Patch));
     }
     if text.contains("<<<<<<<") {
-        // A conflicted file is a document the reader is mid-way through, so it
-        // is read as a merge - but only when it actually carries a marker: the
-        // kit's conflict parser accepts any text (a file with no conflict at
-        // all parses as a conflict file with zero conflicts), which would
-        // otherwise turn every plain file into a Merge.
         match DiffFile::parse_conflicts(rel, text) {
             Ok(file) => return Ok((vec![file], DiffSource::Merge)),
             // Markers the parser refused: say so rather than showing the file
@@ -331,17 +263,10 @@ pub(crate) fn load(rel: &str, bytes: &[u8]) -> Result<(Vec<DiffFile>, DiffSource
             Err(_) => return Err("diff.error"),
         }
     }
-    // The last resort, and the reason it exists: the pane answers "does this
-    // file differ from what was committed?" for a file no patch was supplied
-    // for, by showing it as its own single column.
     Ok((vec![DiffFile::unchanged(rel, text)], DiffSource::Patch))
 }
 
 /// A file and whatever git can say about it, read off the UI thread.
-///
-/// Every field is Send, which is the point: the filesystem read and the two
-/// git subprocesses are the slow half of opening a comparison, so they are done
-/// on the runner's runtime and only this crosses back to the window.
 #[derive(Debug)]
 pub(crate) struct Loaded {
     /// The file's own bytes, bounded by the caller before it gets here.
@@ -362,9 +287,6 @@ pub(crate) enum LoadFailure {
 }
 
 /// Read a file and ask git about it. All the I/O of opening a comparison.
-///
-/// This is the half that runs off the UI thread: a large file read plus two
-/// subprocesses are what would otherwise stall the window on a click.
 pub(crate) fn read_for(root: &Path, rel: &Path) -> Result<Loaded, LoadFailure> {
     let path = crate::files::resolve(root, rel).ok_or(LoadFailure::Key("right.files.outside"))?;
     let bytes = std::fs::read(&path).map_err(LoadFailure::Io)?;
@@ -373,9 +295,6 @@ pub(crate) fn read_for(root: &Path, rel: &Path) -> Result<Loaded, LoadFailure> {
     if bytes.len() as u64 > crate::files::MAX_OPEN_BYTES {
         return Err(LoadFailure::Key("diff.oversized"));
     }
-    // The VCS provider is the one source of truth: jj when the checkout has
-    // one, git otherwise. The legacy git helpers remain as a fallback for a
-    // scratch workspace where the provider has nothing to say.
     let git = crate::vcs::diff(root, rel)
         .ok()
         .or_else(|| git_diff(root, rel));
@@ -388,10 +307,6 @@ pub(crate) fn read_for(root: &Path, rel: &Path) -> Result<Loaded, LoadFailure> {
 }
 
 /// Turn a read file into the comparison to draw. Pure: no disk, no subprocess.
-///
-/// Separated from read_for so the parsing can happen on the UI thread while the
-/// I/O happened off it, and so a test can drive every branch with values it
-/// already holds.
 pub(crate) fn classify(
     label: &str,
     bytes: &[u8],
@@ -427,9 +342,6 @@ pub(crate) fn classify(
 }
 
 /// The working copy against the last commit, as a unified diff.
-///
-/// `HEAD` rather than the index, so a staged change is still shown: a reader
-/// asking "what changed?" means since the commit, not since the last `git add`.
 fn git_diff(root: &Path, rel: &Path) -> Option<String> {
     let output = std::process::Command::new("git")
         .arg("-C")
@@ -477,12 +389,6 @@ fn added_file_patch(label: &str, bytes: &[u8]) -> Option<String> {
     patch_for(label, &changes)
 }
 /// Build a unified diff from a change a tool request described.
-///
-/// This is what lets a chat step open its OWN change in the pane: bsh keeps
-/// the arguments and no before-image, so the honest patch is the one the
-/// request carried - the removed lines as `-`, the added ones as `+` - not a
-/// claim about what the disk held. The header pair and the hunk count are
-/// what make it a real unified diff the kit can parse.
 pub(crate) fn patch_for(path: &str, changes: &[(char, String)]) -> Option<String> {
     if changes.is_empty() {
         return None;
@@ -515,18 +421,6 @@ pub(crate) fn patch_for(path: &str, changes: &[(char, String)]) -> Option<String
     Some(patch)
 }
 /// Build a patch whose hunk is LOCATED in the file as it is now.
-///
-/// `patch_for` has to invent `@@ -1,N`: a request names strings, not positions.
-/// But the change has usually been applied, so the added text can be found in
-/// the file, and then the hunk can carry the real start line and the real
-/// surrounding context - which is what makes the pane readable instead of a
-/// two-line block floating at the top.
-///
-/// The old side is the context plus the lines the request REMOVED (they are
-/// gone from the file now), the new side is the context plus the lines it
-/// ADDED. Falls back to `patch_for` when the added block is not in the file -
-/// a reverted edit, an unreadable file - because a synthetic-but-valid header
-/// beats refusing to open.
 pub(crate) fn patch_for_located(
     path: &str,
     changes: &[(char, String)],
@@ -589,11 +483,6 @@ pub(crate) fn patch_for_located(
     Some(patch)
 }
 /// One row of a hover preview: the numbers each side shows and the marked text.
-///
-/// The reference's preview draws a line-number column per side, so a reader can
-/// see WHERE the change sits. bsh can only do that honestly by locating the hunk
-/// in the file as it is now; when that fails the numbers are absent rather than
-/// invented, and the row still shows its text.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PreviewLine {
     /// The line number on the old side, when this row exists there.
@@ -607,11 +496,6 @@ pub(crate) struct PreviewLine {
 }
 
 /// The rows a hover preview draws for one changed file.
-///
-/// The numbers come from the hunk `patch_for_located` builds, walked the way a
-/// unified diff is read: a context row advances both sides, a removed row only
-/// the old, an added row only the new. An unlocatable change keeps its text and
-/// drops its numbers, because a guessed line number is worse than none.
 pub(crate) fn preview_lines(
     path: &str,
     changes: &[(char, String)],
@@ -636,16 +520,9 @@ pub(crate) fn preview_lines(
 }
 
 /// The numbered rows of the first hunk in a unified diff.
-///
-/// A context row advances both sides, a removed row only the old, an added row
-/// only the new - which is what puts the two number columns where a reader
-/// expects them. `None` when the patch carries no hunk at all.
 fn rows_of(patch: &str) -> Option<Vec<PreviewLine>> {
     let mut lines = patch.lines();
     let header = lines.find(|line| line.starts_with("@@"))?;
-    // `split_whitespace`, not `split(' ')`: the header opens with `@@ -1,3`,
-    // so a plain space split yields an EMPTY first part and every start line
-    // parses as a failure.
     let mut parts = header.trim_start_matches("@@").split_whitespace();
     let old = parts.next()?.trim_start_matches('-');
     let new = parts.next()?.trim_start_matches('+');
@@ -690,14 +567,6 @@ fn rows_of(patch: &str) -> Option<Vec<PreviewLine>> {
 }
 
 /// Where a preview panel hangs, from the pointer down the pane.
-///
-/// BELOW by default, ABOVE when the pane has no room underneath: the composer
-/// sits under the transcript, so a card growing downward from a low row was
-/// drawn behind it and read as clipped. When neither side has room the card
-/// sits at the top and its own body scrolls, which is what that scroller is for.
-///
-/// Pure, so the placement can be pinned without a window: the panel's height is
-/// estimated from the rows it will draw rather than measured.
 pub(crate) fn preview_top(pointer_y: f32, panel_h: f32, view_h: f32) -> f32 {
     const GAP: f32 = 16.0;
     const EDGE: f32 = 8.0;
@@ -714,17 +583,6 @@ pub(crate) fn preview_top(pointer_y: f32, panel_h: f32, view_h: f32) -> f32 {
 
 /// The preview rows for one changed file, from the REAL before-image when git
 /// has one.
-///
-/// The card's own summary is built from the tool request, because that is all a
-/// turn records. A PREVIEW can do better: git holds the committed text, so the
-/// rows can be a genuine diff of the file against its last commit - which is
-/// what the reference's preview shows. Three sources, best first:
-///
-/// 1. `git diff HEAD` for the file, parsed into rows with both line numbers;
-/// 2. the file as it is now, with the requested change located inside it;
-/// 3. the request alone, with text and no numbers.
-///
-/// Runs off the UI thread, because the first source is a subprocess.
 pub(crate) fn preview_for_workspace(
     root: &Path,
     path: &str,
@@ -745,10 +603,6 @@ pub(crate) fn preview_for_workspace(
 }
 
 /// A path a step recorded, expressed against the workspace root.
-///
-/// A step records the path the model wrote, which may be absolute; the file
-/// helpers resolve workspace-relative paths only, so an absolute one inside the
-/// workspace is trimmed back to its relative form.
 pub(crate) fn workspace_relative(root: &Path, path: &str) -> std::path::PathBuf {
     let candidate = Path::new(path);
     match candidate.strip_prefix(root) {
@@ -765,18 +619,12 @@ pub(crate) fn display_name(path: &Path) -> String {
 }
 
 /// The language id the kit should highlight a path with.
-///
-/// It comes from `crate::files`, the same table the editor opens its buffers
-/// with, so the pane and the editor can never disagree about what a `.tsx` is.
 pub(crate) fn language_for(path: &Path) -> Option<&'static str> {
     crate::files::language_for(&display_name(path))
 }
 
 #[cfg(test)]
 mod tests {
-    // Explicit, not `use super::*`: a glob here would re-import any macro the
-    // parent module brought in, and GPUI's `test` macro shadows the builtin
-    // `#[test]` these unit tests rely on.
     use super::{
         DiffMode, DiffSource, TurnBasis, TurnEmpty, TurnView, classify, load, mode_key, mode_of,
         patch_for, patch_for_located, preview_for_workspace, preview_lines, preview_top, read_for,

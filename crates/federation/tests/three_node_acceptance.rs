@@ -1,9 +1,4 @@
 //! Three-node federation acceptance: caller -> coordinator -> worker.
-//!
-//! A delegates an objective to B; B selects C, delegates the concrete
-//! capability there, waits for the result, and settles A's parent. The three
-//! nodes use real Zenoh TCP sessions, so this covers routing, trust, grants and
-//! two hops of result propagation.
 
 use std::net::TcpListener;
 use std::sync::Arc;

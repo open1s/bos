@@ -29,10 +29,6 @@ pub struct WorkspaceId(Uuid);
 
 impl WorkspaceId {
     /// Generate a new, globally unique workspace identity.
-    ///
-    /// Persist the returned value in host-managed metadata if it must survive
-    /// restarts. Generating a new ID for an existing checkout intentionally
-    /// creates a new logical workspace identity.
     #[must_use]
     pub fn new() -> Self {
         Self(Uuid::new_v4())
@@ -66,11 +62,6 @@ impl FromStr for WorkspaceId {
 }
 
 /// A workspace identity paired with its canonical directory root.
-///
-/// Construction resolves the supplied path through the filesystem and
-/// rejects missing paths and non-directories. This descriptor is not itself
-/// a sandbox: path checks followed by later file opens can be subject to
-/// symlink and time-of-check/time-of-use races.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkspaceDescriptor {
     id: WorkspaceId,
@@ -80,15 +71,6 @@ pub struct WorkspaceDescriptor {
 impl WorkspaceDescriptor {
     /// Create a descriptor after canonicalizing and validating a workspace
     /// directory.
-    ///
-    /// The supplied ID is caller-owned. The caller must ensure different
-    /// worktrees receive different IDs and persist IDs when stable identity
-    /// across restarts is required.
-    ///
-    /// # Errors
-    ///
-    /// Returns WorkspaceError::Canonicalize if the path cannot be
-    /// canonicalized, or WorkspaceError::NotDirectory if it is not a directory.
     pub fn new(id: WorkspaceId, root: impl AsRef<Path>) -> Result<Self, WorkspaceError> {
         let supplied_root = root.as_ref();
         let canonical_root =
@@ -125,16 +107,6 @@ impl WorkspaceDescriptor {
     }
 
     /// Re-resolve the root and reject a missing or redirected directory.
-    ///
-    /// This detects a root whose path now resolves elsewhere, such as a path
-    /// replaced by a symlink. It does not detect replacement by a different
-    /// directory at the exact same canonical path. Filesystem object identity
-    /// and race-resistant access belong to the later confinement layer.
-    ///
-    /// # Errors
-    ///
-    /// Returns WorkspaceError::Canonicalize if the root is unavailable,
-    /// or WorkspaceError::RootChanged if it resolves to a different path.
     pub fn verify_root(&self) -> Result<(), WorkspaceError> {
         let current = fs::canonicalize(&self.canonical_root).map_err(|source| {
             WorkspaceError::Canonicalize {
@@ -165,10 +137,6 @@ impl WorkspaceDescriptor {
 
 /// In-memory registry that enforces a one-to-one mapping between workspace
 /// IDs and canonical roots within one Engine instance.
-///
-/// The registry does not persist IDs. The embedding host must reload the same
-/// ID for a checkout after restart. Different worktrees must be registered
-/// with different IDs, even when they share a Git repository.
 #[derive(Debug, Default)]
 pub struct WorkspaceRegistry {
     by_id: std::collections::HashMap<WorkspaceId, WorkspaceDescriptor>,
@@ -177,11 +145,6 @@ pub struct WorkspaceRegistry {
 
 impl WorkspaceRegistry {
     /// Register a workspace, allowing an identical registration to be repeated.
-    ///
-    /// # Errors
-    ///
-    /// Returns DuplicateId if an ID is already associated with another root,
-    /// or DuplicateRoot if a root is already associated with another ID.
     pub fn register(&mut self, descriptor: WorkspaceDescriptor) -> Result<(), WorkspaceError> {
         let id = descriptor.id();
         let root = descriptor.canonical_root().to_path_buf();

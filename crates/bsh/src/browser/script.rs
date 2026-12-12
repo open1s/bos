@@ -1,28 +1,13 @@
 //! The native view's script channel.
-//!
-//! The pane renders a `gpui_webview::WebView`, which is `!Send` and lives on
-//! the UI thread. The agent tools run on the turn's runtime, so every
-//! interaction with the view is queued here and drained by the pane's own
-//! clock on the UI thread. A tool posts a command and blocks on its reply,
-//! which keeps the tools' synchronous shape without moving the view.
 
 use std::sync::Mutex;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 /// How long a tool waits for the view to answer one command.
-///
-/// The pane drains the queue on its own clock, so the wait covers at most one
-/// tick plus the script itself; a view that has gone away must not hang the
-/// tool, and this bound is what turns that into an error.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// What the tools need from a page runner: one command, one answer.
-///
-/// The pane's native view and the test harness both implement this. That is
-/// the seam that makes the tool path testable without a native window: the
-/// headless suite runs the SAME tool code against Chromium over CDP, so the
-/// web route is covered by a permanent test rather than a probe.
 pub(crate) trait ScriptRunner: Send + Sync {
     /// Run one command and return its answer, JSON-encoded.
     fn run(&self, command: ScriptCommand) -> Result<String, String>;
@@ -35,10 +20,6 @@ impl ScriptRunner for ScriptBridge {
 }
 
 /// A runner that answers through Chromium over CDP.
-///
-/// Test-only, and the reason the tool path has coverage at all: a native view
-/// cannot be created in the headless harness, but the commands the tools send
-/// are ordinary JavaScript, and the engine can run them.
 #[cfg(test)]
 pub(crate) struct EngineRunner(pub(crate) std::sync::Arc<crate::browser::engine::Engine>);
 
@@ -82,15 +63,8 @@ pub(crate) struct ScriptJob {
 pub(crate) struct ScriptBridge {
     jobs: Mutex<Vec<ScriptJob>>,
     /// The last URL the view navigated to, as its navigation handler reported.
-    ///
-    /// The pane reads this to move the address bar; a tool reads it to know a
-    /// click navigated somewhere.
     last_url: Mutex<Option<String>>,
     /// A link that asked for a NEW window (`target="_blank"`, `window.open`).
-    ///
-    /// The pane has one page, so the request is DENIED and the URL is loaded
-    /// here instead. Without this a search result - Baidu's are all
-    /// `target="_blank"` - looked dead: the click did nothing at all.
     new_window: Mutex<Option<String>>,
 }
 
@@ -147,11 +121,6 @@ impl ScriptBridge {
 }
 
 /// Read a view answer as JSON.
-///
-/// Wry answers with the JavaScript value encoded as JSON, and a script that
-/// returns `JSON.stringify(...)` therefore arrives as a JSON STRING holding
-/// JSON: decoding twice is what turns that back into the object the caller
-/// meant. An object answer is used as it is.
 pub(crate) fn decode_answer(out: &str) -> Result<serde_json::Value, String> {
     let outer: serde_json::Value = serde_json::from_str(out).unwrap_or(serde_json::Value::Null);
     match outer {

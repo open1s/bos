@@ -1,10 +1,4 @@
 //! Governance policy for MCP server and tool invocation.
-//!
-//! An [`McpPolicy`] holds allow/deny rules keyed by MCP server and tool. A rule
-//! field may be an exact name or `*` to match anything. Matching is explicit and
-//! total: a matching `Deny` always beats a matching `Allow`, and when nothing
-//! matches the policy returns its default (an explicit choice, [`McpDecision::Ask`]
-//! unless configured otherwise).
 
 /// The effect of one [`McpRule`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,9 +125,6 @@ impl McpPolicy {
     }
 
     /// Decide whether `server`/`tool` is allowed.
-    ///
-    /// A matching deny beats a matching allow; otherwise a matching allow wins;
-    /// otherwise the configured default is returned.
     pub fn decide(&self, server: &str, tool: &str) -> McpDecision {
         if self
             .rules

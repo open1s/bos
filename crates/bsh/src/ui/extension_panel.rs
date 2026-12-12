@@ -1,14 +1,4 @@
 //! The GPUI renderer for declarative extension panels.
-//!
-//! This view owns no extension state beyond the selected revision. It asks the
-//! owning Runtime for a UiDocument, validates it again at the host boundary,
-//! renders the bounded tree with GPUI widgets, and routes every action back with
-//! the revision it was rendered from. A stale action is refused, so a button
-//! from an old frame cannot mutate a newer one.
-//!
-//! The chooser above the document is one searchable dropdown over the panels
-//! installed for this mount, so the surface keeps its shape whether one package
-//! ships a panel or a dozen do.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -92,10 +82,6 @@ impl Palette {
 }
 
 /// One row of the installed-panel picker.
-///
-/// The row label is the text the picker searches, so it carries the location
-/// too: two packages can ship a panel with the same title, and a reader looking
-/// for the right one needs to tell them apart.
 #[derive(Clone, Debug)]
 struct PanelItem {
     /// Index into the view's `panels`, not into the filtered list.
@@ -116,17 +102,9 @@ impl SearchableListItem for PanelItem {
 }
 
 /// Looks up a panel's surface in the current host generation.
-///
-/// A panel is identified by its qualified id, and the answer is the surface the
-/// live host offers right now — never a stored snapshot.
 type SurfaceResolver = Arc<dyn Fn(&str) -> Option<PanelSurface> + Send + Sync>;
 
 /// Where a panel's rendered document and revision come from.
-///
-/// The production store is the surface host: the renderer draws the document
-/// the host's engine validated, and the action check compares against the
-/// engine's revision. A view built without a host (a unit test) falls back to
-/// the panel's declared document, and its own revision gate.
 trait SurfaceStore: Send + Sync {
     /// The document and revision to draw.
     fn view(&self, panel_id: &str) -> Option<(UiDocument, u64)>;
@@ -190,41 +168,23 @@ pub(crate) struct ExtensionPanelView {
     /// The selected panel's package root, for `asset/…` images and icons.
     panel_root: Option<std::path::PathBuf>,
     /// The revision the controls currently on screen were rendered from.
-    ///
-    /// The action request carries this, not the live session revision: stamping
-    /// it at dispatch time made the staleness check unable to fail.
     render_revision: u64,
     /// The language the picker's own labels are written in.
     lang: Lang,
     /// The installed-panel picker.
-    ///
-    /// Its state needs a `Window`, so it is built on the first frame rather than
-    /// in `new`, and kept afterwards so a re-render does not rebuild it (which
-    /// would drop the reader's search query and the open popover).
     picker: Option<Entity<ComboboxState<SearchableVec<PanelItem>>>>,
     /// Dropping this unsubscribes the picker, and a chosen row would then stop
     /// switching panels, so the view holds it for its whole life.
     picker_subscription: Option<Subscription>,
     /// Whether the chooser row above the document is drawn.
-    ///
-    /// A dedicated tab shows one panel and hides the chooser; the Refresh
-    /// control stays, in a minimal row of its own.
     show_picker: bool,
     /// Whether the runtime's live card has been requested for this selection.
-    ///
-    /// A panel that ships a declared view shows it on the first frame, but that
-    /// view is a placeholder: the runtime may serve a live card for the same
-    /// panel, and it is fetched once per selection (and on Refresh).
     attempted: bool,
     /// Whether the card on screen is a drill-down served by a non-refresh
     /// action (a file diff, say). The auto-refresh must not clobber it: the
     /// reader stays on the diff until Back or Refresh returns to the live card.
     drilled: bool,
     /// Editable input state, keyed by node path.
-    ///
-    /// A declared input carries a starting value, not the field's life: the
-    /// state entity is kept per path so typing survives a re-render, and the
-    /// Apply action reads it back.
     inputs: RefCell<BTreeMap<String, (String, Entity<InputState>)>>,
     /// Section open state, keyed by node path.
     sections: RefCell<BTreeMap<String, bool>>,
@@ -242,11 +202,6 @@ pub(crate) struct ExtensionPanelView {
     /// Whether a refresh timer is already scheduled for this view.
     refresh_pending: bool,
     /// How the view finds a panel's surface in the current host generation.
-    ///
-    /// The surfaces a view is built with name the runtimes of the generation
-    /// that was live when it was made, and a rebuild shuts those down. This
-    /// resolves the replacement. It is a field, not a direct call, so the rebind
-    /// path can be tested without the process-global host.
     surface_resolver: SurfaceResolver,
 }
 
@@ -304,18 +259,12 @@ impl ExtensionPanelView {
     }
 
     /// Hide the panel chooser: a dedicated tab shows its one panel directly.
-    ///
-    /// The Refresh control stays, in a minimal row of its own, so the panel
-    /// can still be re-read without a picker that has nothing to choose.
     pub(crate) fn without_picker(mut self) -> Self {
         self.show_picker = false;
         self
     }
 
     /// The cached surface for one panel id, when this view holds it.
-    ///
-    /// The dedicated-tab open path prefers the live host's surface and falls
-    /// back to this cached one when no host is open.
     pub(crate) fn panel_surface(&self, panel_id: &str) -> Option<PanelSurface> {
         self.panels
             .iter()
@@ -335,9 +284,6 @@ impl ExtensionPanelView {
 
     /// Open one panel by its qualified id: select it, or refresh it when it is
     /// already the selected one.
-    ///
-    /// The Start launcher opens dedicated tabs now, so the by-id path is kept
-    /// for the tests; the picker dropdown itself selects by index.
     #[allow(dead_code)]
     pub(crate) fn select_panel_by_id(&mut self, panel_id: &str, cx: &mut Context<Self>) {
         let Some(index) = self
@@ -394,9 +340,6 @@ impl ExtensionPanelView {
     }
 
     /// Build the picker on the first frame.
-    ///
-    /// `ComboboxState` needs a `Window`, and the view is constructed before one
-    /// is available, so this is the earliest point that can build it.
     fn ensure_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.picker.is_some() || self.panels.is_empty() {
             return;
@@ -432,23 +375,12 @@ impl ExtensionPanelView {
     }
 
     /// Whether this frame should request the runtime's card.
-    ///
-    /// A declared view counts as a placeholder, not an answer: the live card is
-    /// still fetched once, so a package that ships both does not freeze on the
-    /// static copy.
     fn should_fetch(&self) -> bool {
         !self.attempted && !self.loading
     }
 
     /// Fetch the runtime's live card again.
-    ///
-    /// A panel's data (a capture store, a job list) moves after the first
-    /// frame; without this the only way to see new rows was to switch panels or
-    /// reopen the pane.
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        // The reader asked for the live card, so drop a drill-down even while
-        // another load is in flight: that load will then land the live card
-        // instead of leaving the reader on the detail they dismissed.
         self.drilled = false;
         self.error = None;
         self.message = None;
@@ -470,9 +402,6 @@ impl ExtensionPanelView {
     }
 
     /// Arm the next live re-read, when the package declared an interval.
-    ///
-    /// The timer is armed from a render, so a hidden pane stops refreshing by
-    /// itself: no render, no new timer. A visible pane re-arms after each tick.
     fn schedule_refresh(&mut self, cx: &mut Context<Self>) {
         let Some(ms) = self.refresh_ms else {
             return;
@@ -504,11 +433,6 @@ impl ExtensionPanelView {
         let existing = self.inputs.borrow().get(path).cloned();
         if let Some((declared, entity)) = existing {
             if declared != value {
-                // Never overwrite the field the reader is typing in: a live
-                // card that re-sends an older value would otherwise clobber
-                // the caret and the input method's composition buffer. The
-                // cache stays at the declared value, so the update lands on
-                // the first frame after focus leaves.
                 let focused = entity.read(cx).focus_handle(cx).is_focused(window);
                 if focused {
                     return entity;
@@ -540,9 +464,6 @@ impl ExtensionPanelView {
     }
 
     /// A semantic tone from the active panel palette.
-    ///
-    /// A component names a role, never a colour, so every node follows the
-    /// package theme (when one is named) and the reader's light/dark choice.
     fn tone_color(&self, tone: Tone) -> u32 {
         match tone {
             Tone::Neutral => self.palette.text,
@@ -556,11 +477,6 @@ impl ExtensionPanelView {
     }
 
     /// Report a failed live fetch.
-    ///
-    /// A panel that ships a declared view keeps it on screen: a runtime without
-    /// a live card is a note under the declared view, not an empty pane. A
-    /// panel with nothing to show still reports the error where the card would
-    /// be.
     fn live_failure(&mut self, error: String) {
         if self.document.is_some() {
             self.message = Some(tr_args(
@@ -645,9 +561,6 @@ impl ExtensionPanelView {
     }
 
     /// Point the view's copy of a panel at the runtime that just answered.
-    ///
-    /// A panel is looked up by id, not by its row index, because the reader can
-    /// switch panels while the call is in flight.
     fn rebind(&mut self, surface: &PanelSurface) {
         if let Some(index) = self
             .panels
@@ -681,10 +594,6 @@ impl ExtensionPanelView {
             // frame that needs the document, so resolve the generation here.
             let resolved = live_surface(&panel, &*resolve);
             let panel = resolved.clone().unwrap_or(panel);
-            // The panel call runs on the extension's tokio runtime, the same
-            // seam the action dispatch uses: a runtime like Cordis bridges
-            // through spawn_blocking, which panics on the GPUI executor
-            // ("there is no reactor running").
             let runtime = Arc::clone(&panel.runtime);
             let contribution = panel.contribution_id.clone();
             let outcome =
@@ -696,9 +605,6 @@ impl ExtensionPanelView {
                     let _ = this.store.renew(&fresh.panel_id);
                 }
                 this.loading = false;
-                // A drill-down card is sticky: the periodic refresh keeps the
-                // live data fresh underneath, but does not pull the reader off
-                // the diff they opened. Back / Refresh clears the flag.
                 if this.drilled {
                     cx.notify();
                     return;
@@ -722,9 +628,6 @@ impl ExtensionPanelView {
         let Some(mut panel) = self.panels.get(self.selected).cloned() else {
             return;
         };
-        // A composed slot prefixes its actions with the panel that owns the
-        // region. Route the press to that provider's tools and policy; the
-        // parent's revision gate still covers the frame the reader saw.
         let mut action = action.to_string();
         while let Some((head, rest)) = action.split_once('\u{1f}') {
             let Some(next) = self
@@ -738,9 +641,6 @@ impl ExtensionPanelView {
             panel = next;
             action = rest.to_string();
         }
-        // The rendered revision is the one the host's engine validated. A
-        // surface-backed panel asks the host; a locally seeded one (no open
-        // host, as in a unit test) keeps the same revision equality rule.
         let accepted = if self.host_backed {
             self.store.accept(&panel.panel_id, self.render_revision)
         } else if self.render_revision == self.revision {
@@ -756,14 +656,6 @@ impl ExtensionPanelView {
             cx.notify();
             return;
         }
-        // A panel action is a tool call on a surface that is not the agent, so
-        // it needs the same per-call capability decision and audit line.
-        //
-        // A schema 1.1 panel names a binding, not a tool. Resolve the binding's
-        // capability to the tool that implements it: an exact id, or the local
-        // name after the provider slash (optionally namespaced). A binding with
-        // no tool behind it is refused with the capability named, never sent to
-        // the command seam as if it were a contribution id.
         let mut call_name = action.clone();
         let mut descriptor = panel
             .tools
@@ -841,9 +733,6 @@ impl ExtensionPanelView {
                 30_000,
             );
             let outcome = crate::extension::run_on_tokio(async move {
-                // An action names either a tool or a runtime command. Tools are
-                // the common case (the hello panel's Echo is a tool); fall back
-                // to the command seam only when no tool owns the id.
                 let runtime = surface.runtime.clone();
                 match runtime
                     .call_tool(&action_for_call, payload.clone(), &context)
@@ -1009,9 +898,6 @@ impl ExtensionPanelView {
                 submit_label,
                 submit_icon,
             } => {
-                // A declared input is a real field: the state entity keeps what
-                // the reader typed across frames, and the submit sends it as
-                // a value payload instead of an empty one.
                 let entity = self.input_for(path, value, placeholder, window, cx);
                 let read_path = path.to_string();
                 let mut field = div()
@@ -1037,9 +923,6 @@ impl ExtensionPanelView {
                 if let Some(name) = trailing.as_deref().and_then(catalog_icon) {
                     field = field.child(icon(name, 14.0, self.palette.muted).into_any_element());
                 }
-                // Cmd+Enter always submits; a field with no submit button also
-                // submits on plain Enter, the way the reference's message box
-                // does. Shift+Enter is left to the field.
                 let key_path = path.to_string();
                 let key_action = action.clone();
                 let enter_submits = submit_label.is_empty();
@@ -1104,9 +987,6 @@ impl ExtensionPanelView {
                 options,
                 action,
             } => {
-                // A real dropdown: one closed field naming the current option,
-                // opening a menu of the rest. The open state is the view's, so
-                // a live refresh does not close the menu under the reader.
                 let is_open = *self
                     .selects
                     .borrow_mut()
@@ -1319,9 +1199,6 @@ impl ExtensionPanelView {
                 open,
                 children,
             } => {
-                // The document's default is recorded the first time the node is
-                // drawn; afterwards the reader's toggle wins, including across
-                // an auto-refresh that rebuilds the document.
                 let is_open = {
                     let mut sections = self.sections.borrow_mut();
                     *sections.entry(path.to_string()).or_insert(*open)
@@ -1381,10 +1258,6 @@ impl ExtensionPanelView {
                 rows,
                 widths,
             } => {
-                // A table is a grid, not a wall of text: the header is quieter
-                // and every row is ruled off, so a twelve-row capture table can
-                // be read across without losing the row. Weights let a package
-                // say which column needs the room.
                 let mut table = div().flex().flex_col().w_full();
                 let mut header = div().flex().flex_row().gap(px(8.0)).w_full().pb(px(3.0));
                 for (index, column) in columns.iter().enumerate() {
@@ -1437,9 +1310,6 @@ impl ExtensionPanelView {
             }),
             UiNode::Fill => div().flex_1().into_any_element(),
             UiNode::Timeline { items } => {
-                // The reference's commit rail: a dot per row joined by a line,
-                // chips and the title beside it. The line stops at the last
-                // row, so the rail does not dangle past the history.
                 let mut column = div().flex().flex_col().w_full();
                 for (index, item) in items.iter().enumerate() {
                     let last = index + 1 == items.len();
@@ -1746,10 +1616,6 @@ impl ExtensionPanelView {
 }
 
 /// Resolve a contract icon name to the host's Lucide catalog.
-///
-/// Names are kebab-case strings, not Rust variants, so a package document
-/// stays stable across kit upgrades; an unknown name draws no icon rather
-/// than failing the card.
 fn catalog_icon(name: &str) -> Option<IconName> {
     Some(match name {
         "folder" => IconName::Folder,
@@ -1821,12 +1687,6 @@ fn panel_palette<'a>(
 }
 
 /// The surface a call must use, when the stored one has been retired.
-///
-/// A view keeps the `PanelSurface` it was built with, and a host rebuild shuts
-/// that surface's runtime down before building the package again. Calling the
-/// dead handle is what surfaced `extension lazy runtime error: runtime is shut
-/// down`; a retired surface is swapped for the current generation's instead.
-/// `None` means the stored surface is still the live one.
 fn live_surface(
     stored: &PanelSurface,
     resolve: &dyn Fn(&str) -> Option<PanelSurface>,
@@ -1849,9 +1709,6 @@ fn summarize(value: &Value) -> String {
 
 impl Render for ExtensionPanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The palette is recomputed per frame so a light/dark switch lands
-        // without rebuilding the pane, and a package theme's dark variant wins
-        // in dark mode.
         self.palette = Palette::new(panel_palette(&self.panel_theme, &self.panel_theme_dark));
         self.ensure_loaded(cx);
         self.schedule_refresh(cx);
@@ -1875,11 +1732,6 @@ impl Render for ExtensionPanelView {
                 self.palette.muted,
             ));
         }
-        // One searchable dropdown over every panel installed for this mount.
-        // The pill strip it replaces had to be scanned left to right, and a
-        // reader with a dozen packages had no way to ask for one by name. A
-        // dedicated tab hides the chooser - its strip chip already names the
-        // panel - and keeps only the Refresh control in the row.
         let mut chooser = div().flex().flex_row().items_center().gap(px(8.0)).w_full();
         if self.show_picker {
             chooser = chooser
@@ -1996,9 +1848,6 @@ mod tests {
     }
 
     /// A runtime whose life-cycle state the test controls.
-    ///
-    /// `is_shutdown` is what the rebind path keys on, so the state has to be
-    /// settable without standing up a real host and rebuilding it.
     struct Swappable {
         alive: AtomicBool,
     }
@@ -2257,9 +2106,7 @@ mod tests {
         assert!(!item.matches("federation"));
     }
 
-    // -------------------------------------------------------------------
     // Interaction tests: the high-fidelity controls, clicked for real.
-    // -------------------------------------------------------------------
 
     use gpui_kit::{
         AppContext as _, Context, Entity, Focusable, IntoElement, Modifiers, Render,
@@ -2605,10 +2452,6 @@ mod tests {
         let view = cx.new(|_| ExtensionPanelView::new(vec![surface], Lang::En));
         let harness_view = view.clone();
         let (_harness, vcx) = cx.add_window_view(move |_, _| PanelHarness { view: harness_view });
-        // Before the fix this aborted the whole process: the load called
-        // spawn_blocking on the GPUI executor, which has no tokio reactor.
-        // The call now runs on the extension runtime; reaching it at all is
-        // the regression, so wait for the tokio side to report in.
         let mut reached = false;
         for _ in 0..40 {
             vcx.update(|window, cx| window.draw(cx).clear(cx));

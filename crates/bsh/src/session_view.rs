@@ -38,11 +38,6 @@ pub(crate) struct Event {
     /// Where the line came from: a tool row names the tool.
     pub(crate) source: String,
     /// How long the record took, when a clock measured it.
-    ///
-    /// A tool carries its own milliseconds; a message carries the turn it
-    /// opened (the user row its wait for the first output, the assistant row
-    /// its settled span). `None` is a record written before timing existed,
-    /// which the view reports as unavailable rather than as a zero.
     pub(crate) ms: Option<u64>,
     /// True while the row is still producing data: a call whose result has
     /// not landed yet, or the model's own row while no call is in flight and
@@ -55,11 +50,6 @@ pub(crate) struct Event {
     /// When the event started, epoch milliseconds, when the record carries it.
     pub(crate) at: Option<u64>,
     /// The path, host or command the policy was asked about.
-    ///
-    /// A tool row's `title` is a clipped DISPLAY string (`# read_file {"path":…}`),
-    /// so the policy tab cannot read the target back out of it. This field
-    /// carries the call's own argument, undipped, which is what the audit ring
-    /// records and therefore what a verdict can be matched against.
     pub(crate) target: String,
 }
 
@@ -72,10 +62,6 @@ pub(crate) fn first_line(text: &str) -> String {
 }
 
 /// A duration as the detail panel shows it.
-///
-/// The reference's own rule: whole milliseconds below a second, seconds with a
-/// varying precision above it. `None` is a record that carries no clock, and
-/// the em dash says so rather than claiming a zero-length turn.
 pub(crate) fn duration_label(ms: Option<u64>) -> String {
     match ms {
         None => "\u{2014}".to_string(),
@@ -106,14 +92,7 @@ fn timing_of(message: &ChatMessage) -> Option<&MessageTiming> {
 }
 
 /// The span a user row owns: from its submission to the reply's first output.
-///
-/// The reply is the next message in the log. A turn that settled without ever
-/// producing output (a refusal or an immediate stop) reports its whole span; a
-/// record written before timing existed reports none.
 fn user_wait(session: &Session, index: usize, message: &ChatMessage) -> Option<u64> {
-    // Milliseconds, the unit `first_output` is stamped in; a row the earlier
-    // runtime wrote in seconds is read through the same accessor so the
-    // difference stays a duration instead of a 1970 offset.
     let start = timing_of(message)?.start_ms()?;
     // Only the assistant turn that answers this submission is its reply.
     let reply = session
@@ -128,9 +107,6 @@ fn user_wait(session: &Session, index: usize, message: &ChatMessage) -> Option<u
 }
 
 /// The event log for one session, oldest first.
-///
-/// `streaming` says whether this session's turn is in flight: a live row never
-/// reports an invented elapsed time, which is the reference's own rule.
 pub(crate) fn events_for(session: &Session, streaming: bool, lang: Lang) -> Vec<Event> {
     #[cfg(test)]
     TRAJ_FLATTENS.with(|flat| flat.set(flat.get() + 1));
@@ -142,9 +118,6 @@ pub(crate) fn events_for(session: &Session, streaming: bool, lang: Lang) -> Vec<
     // earliest start seen, so the list stays as short as the overlap does.
     let mut open_calls: Vec<(u64, u64)> = Vec::new();
     let mut earliest = u64::MAX;
-    // The goal is context the agent is handed every turn; the reference draws
-    // its injected context as CONTEXT lines, and this is the one such item bsh
-    // actually keeps.
     if let Some(goal) = &session.goal {
         out.push(Event {
             kind: Kind::Context,
@@ -164,9 +137,6 @@ pub(crate) fn events_for(session: &Session, streaming: bool, lang: Lang) -> Vec<
             target: String::new(),
         });
     }
-    // A compaction happens between turns, so its row sits where the boundary it
-    // installed is: above the checkpoint the model was given in place of the
-    // folded history. The marker names how much moved and what replaced it.
     let mut markers = session.compactions.iter().peekable();
     for (index, message) in session.messages.iter().enumerate() {
         // A steer is an occurrence INSIDE the running turn, not a new turn:
@@ -202,24 +172,13 @@ pub(crate) fn events_for(session: &Session, streaming: bool, lang: Lang) -> Vec<
                 target: String::new(),
             });
         }
-        // Only the LAST message of a streaming turn can own a live row, and
-        // inside it only the row still producing data: a call with no result
-        // yet, or the model itself while no call is in flight. A completed
-        // call in the same message is done, not "running" until the turn ends.
         let message_live = streaming && index == last;
         let call_running = message
             .tools
             .iter()
             .any(|tool| tool.output.is_none() && tool.ms.is_none());
         let assistant_live = message_live && !call_running && message.error.is_none();
-        // The message's own clock is the turn's recorded start. A record with
-        // no timing falls back to its first call, then to the call before it,
-        // so an old log still places its rows.
         let timing = timing_of(message);
-        // Every clock the trajectory draws is milliseconds: the row's own
-        // accessor, then a call's instant, then the clock carried from the row
-        // before. A seconds-era row is read through the accessor so it does
-        // not land in 1970 beside its neighbours.
         let anchor = timing
             .and_then(|timing| timing.start_ms())
             .or_else(|| message.tools.iter().find_map(|tool| tool.at))
@@ -293,12 +252,6 @@ pub(crate) fn events_for(session: &Session, streaming: bool, lang: Lang) -> Vec<
         }
         for (tool_index, tool) in message.tools.iter().enumerate() {
             let args = clip(&tool.args, 48);
-            // Nested when its start falls inside a call already in flight. `at`
-            // and `ms` are the two facts every record carries, so the depth is
-            // derived on read and old logs need no migration. The calls still
-            // open are kept in their own short list: scanning the events built so
-            // far made this flatten quadratic in the number of calls, which a
-            // long session paid on every streamed delta.
             let nested = tool.at.is_some_and(|at| {
                 open_calls
                     .iter()
@@ -306,9 +259,6 @@ pub(crate) fn events_for(session: &Session, streaming: bool, lang: Lang) -> Vec<
             });
             let outcome = match tool.output.as_deref().map(str::trim) {
                 Some(output) if !output.is_empty() => {
-                    // The envelope's summary is the outcome in one line; a
-                    // projected row carries none, so the payload's own summary
-                    // or the verdict word is used instead of the JSON head.
                     let line =
                         crate::tool_output::outcome(output).unwrap_or_else(|| first_line(output));
                     clip(line.as_str(), 72)
@@ -339,10 +289,6 @@ pub(crate) fn events_for(session: &Session, streaming: bool, lang: Lang) -> Vec<
             if tool.at.is_some() {
                 carry = tool.at;
             }
-            // A call that started outside every other call is a PARENT for the
-            // calls after it; a nested one is drawn indented and never parents
-            // anything, which is the rule the old scan encoded by filtering for
-            // `Kind::Tool`.
             if let Some(at) = tool.at {
                 earliest = earliest.min(at);
                 // Anything that ended before the earliest start seen so far can

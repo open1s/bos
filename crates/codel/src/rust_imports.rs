@@ -1,9 +1,4 @@
 //! Conservative mapping of Rust `use` paths onto known module graph nodes.
-//!
-//! This resolves only module prefixes supported by the crate-root module graph.
-//! Remaining path segments are reported as member-path candidates, not symbol
-//! resolutions. Unqualified paths are intentionally left unresolved because
-//! they may refer to the extern prelude or language-specific scope rules.
 
 use std::path::PathBuf;
 
@@ -97,11 +92,6 @@ pub enum RustImportResolutionError {
 }
 
 /// Map structured Rust import paths onto known module nodes.
-///
-/// Supports explicit `crate::`, `self::`, and repeated `super::` roots.
-/// Bare paths are left unresolved. The longest known module prefix is returned;
-/// any remaining segments are merely a member-path candidate and are not
-/// asserted to identify a real symbol. Aliases and glob markers are preserved.
 pub fn resolve_rust_import_module_candidates(
     parse_results: &[ParseResult],
     graph: &RustModuleGraph,

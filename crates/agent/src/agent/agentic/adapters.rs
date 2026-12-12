@@ -35,11 +35,6 @@ impl ReactToolTrait for ExtensibleToolAdapter {
     }
 
     fn run(&self, input: &serde_json::Value) -> Result<serde_json::Value, ReactToolError> {
-        // Note: Hook triggering is handled by AgentReActApp at the agent level
-        // to avoid duplicate hook firing. The tool's error is already the
-        // canonical `ToolError`; re-wrapping it in `Failed(e.to_string())`
-        // lost its class and added a "Tool execution failed:" prefix per
-        // adapter layer.
         self.inner.run(input)
     }
 

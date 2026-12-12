@@ -1,14 +1,4 @@
 //! The Windows terminal pane's ConPTY host (issue #296).
-//!
-//! macOS and Linux draw Ghostty's native surface; Windows has none, so the pane
-//! spawns the shell attached to a Windows pseudoconsole (ConPTY), parses its
-//! output into a software screen ([`crate::terminal_grid`]) and draws that grid.
-//! This module owns the process and the reader thread; the view owns rendering
-//! and input.
-//!
-//! Confinement: a ConPTY shell is NOT launched inside the turn's AppContainer,
-//! so the pane reports an unconfined terminal truthfully (the same gate as the
-//! interactive terminal, issue #323).
 
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
@@ -149,24 +139,9 @@ mod tests {
 
     /// A real ConPTY spawn runs a command and its output reaches the screen
     /// grid (issue #296).
-    ///
-    /// Ignored on the CI lane: GitHub's Windows runners execute in a service
-    /// session with no interactive window station, and `CreatePseudoConsole`
-    /// there creates a console the child never attaches to - the child keeps
-    /// the service console, its prompt shows up in the job log and the pty
-    /// yields no bytes (measured: HTTP-less grid, prompt on stdout). The pane
-    /// is meant for an interactive desktop session, where the pseudoconsole
-    /// attach works; run this case by hand on such a host:
-    /// `cargo test -p bsh --lib terminal_windows -- --ignored`.
     #[ignore = "ConPTY needs an interactive Windows session; the CI runner is a service console"]
     #[test]
     fn a_conpty_spawn_reaches_the_screen() {
-        // Spawn an interactive shell and type the command, rather than running
-        // a one-shot `echo ...`: a short-lived child can exit before the
-        // pseudoconsole reader attaches. `cmd` is used because the CI
-        // runner's PowerShell needs ~10s for its first prompt (AMSI/JIT on a
-        // cold image), which consumed the whole wait window and made the test
-        // look like a pty failure.
         let mut terminal = ConPtyTerminal::spawn("cmd", 24, 80).expect("spawn");
         terminal
             .write_input(b"echo bsh-conpty-ok\r\n")

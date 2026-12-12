@@ -59,9 +59,6 @@ fn refresh_once(root: Option<PathBuf>) -> Result<(), String> {
         Some(root) => root,
         None => return Err("a root argument or CODEL_ROOT is required for refresh".to_owned()),
     };
-    // A refresh has to land in the store the server reads, so a host context
-    // that names a workspace id but no store still gets the worktree store
-    // rather than a graph that is built and dropped.
     let host = match workspace::host_from_env() {
         Some(mut host) => {
             if host.store_root.is_none() {

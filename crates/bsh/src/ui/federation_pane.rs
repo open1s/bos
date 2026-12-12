@@ -1,22 +1,4 @@
 //! The Federation pane.
-//!
-//! One surface for the node, the peers it trusts, the work it delegates, the
-//! resources it can reach and the knowledge it serves. The layout is the
-//! reference's own card stack: a gradient hero that reports health and offers
-//! the three node actions, a segmented tab row, and one card per concern.
-//!
-//! Two rules shape the code:
-//!
-//! - The ordinary surface never asks for an id. A peer is trusted from the row
-//!   that announces it, a grant is a peer then a capability this node offers,
-//!   publishing is a target peer and a payload,
-//!   and exposing a capability is a row checked against the node's own list.
-//!   The raw fields (a node id to enroll by hand, the expose root, a lease id
-//!   and a resource uri) live behind Advanced.
-//! - Every action reports one state. [\`FederationActivity\`] is the pane's one
-//!   operation log, so a store write, a remote query and a node restart all say
-//!   pending, running, succeeded, failed, revoked or cancelled in the same
-//!   place, with the target they touched.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -101,9 +83,6 @@ impl Shell {
             state: FederationActivityState::Pending,
             detail: None,
         });
-        // The log is a glance, not history: the audit receipts action owns the
-        // durable record. Keep the newest eight so a burst of retries cannot
-        // grow a frame.
         while pane.activity.len() > 8 {
             pane.activity.remove(0);
         }
@@ -200,18 +179,11 @@ pub(crate) fn pane(shell: &Shell, cx: &mut Context<Shell>) -> AnyElement {
 }
 
 /// One opaque packed RGB colour as a gradient stop.
-///
-/// gpui-pre's `rgba` reads its argument as `0xRRGGBBAA`, so an RGB token (the
-/// shape every `theme` accessor returns) must be shifted up and given a full
-/// alpha byte; passing it directly made the first version of the hero render
-/// cyan, because the blue byte became the alpha and red became zero.
 pub(crate) fn opaque(color: u32) -> Rgba {
     rgba((color << 8) | 0xFF)
 }
 
-// ---------------------------------------------------------------------------
 // The hero: identity, health and the three node actions.
-// ---------------------------------------------------------------------------
 
 fn hero(
     shell: &Shell,
@@ -495,9 +467,7 @@ fn hero(
         .into_any_element()
 }
 
-// ---------------------------------------------------------------------------
 // Tabs and the shared card vocabulary.
-// ---------------------------------------------------------------------------
 
 fn tabs(shell: &Shell, cx: &mut Context<Shell>) -> AnyElement {
     let lang = shell.state.lang;
@@ -815,9 +785,7 @@ where
         .into_any_element()
 }
 
-// ---------------------------------------------------------------------------
 // Activity: one log for every action.
-// ---------------------------------------------------------------------------
 
 fn activity_card(shell: &Shell, cx: &mut Context<Shell>) -> AnyElement {
     let lang = shell.state.lang;
@@ -921,9 +889,7 @@ fn activity_label(lang: crate::i18n::Lang, state: FederationActivityState) -> St
     })
 }
 
-// ---------------------------------------------------------------------------
 // Peers.
-// ---------------------------------------------------------------------------
 
 fn advanced_footer(shell: &Shell, cx: &mut Context<Shell>) -> AnyElement {
     let lang = shell.state.lang;
@@ -2108,10 +2074,6 @@ fn capability_label_localized(lang: crate::i18n::Lang, id: &str) -> String {
 }
 
 /// The menu label for a capability this node can grant.
-///
-/// Read tools reuse the expose wording ("read_file — read one text file") so
-/// the grant menu and the expose list speak the same language; the knowledge
-/// service has its own two lines.
 fn grantable_label(lang: crate::i18n::Lang, id: &str) -> String {
     if let Some(name) = id.strip_prefix("builtin/")
         && crate::federation_node::exposable_capabilities().contains(&name)
@@ -2195,9 +2157,7 @@ fn copy_button(
     )
 }
 
-// ---------------------------------------------------------------------------
 // Node identity and the contextual grant.
-// ---------------------------------------------------------------------------
 
 fn identity_card(
     shell: &Shell,
@@ -2343,10 +2303,6 @@ fn grant_card(shell: &Shell, cx: &mut Context<Shell>) -> AnyElement {
     let selected = shell.right.federation.selected;
     let peer = selected.and_then(|index| shell.right.federation.peers.get(index));
     let peer_id = peer.map(|peer| peer.node.clone()).unwrap_or_default();
-    // A grant is a permission the peer holds to call a capability ON THIS
-    // NODE, so the menu is this node's grantable surface. The peer's own
-    // advertised catalogue is what it offers us; it can be empty when the peer
-    // is offline, and it never belonged in this menu.
     let mut capabilities: Vec<String> = crate::federation_node::grantable_capabilities();
     for info in &shell.right.federation.extension_tools {
         capabilities.push(format!("builtin/{}", info.qualified));
@@ -2732,9 +2688,7 @@ fn label_line(label: String, control: AnyElement) -> Div {
         .child(control)
 }
 
-// ---------------------------------------------------------------------------
 // Exposed capabilities.
-// ---------------------------------------------------------------------------
 
 fn exposed_card(shell: &Shell, cx: &mut Context<Shell>) -> AnyElement {
     let lang = shell.state.lang;
@@ -2862,9 +2816,7 @@ fn exposed_card(shell: &Shell, cx: &mut Context<Shell>) -> AnyElement {
     card.into_any_element()
 }
 
-// ---------------------------------------------------------------------------
 // Work.
-// ---------------------------------------------------------------------------
 
 fn work_tab(
     shell: &Shell,
@@ -3162,12 +3114,6 @@ fn work_tab(
 }
 
 /// The caps this node applies to the remote work it accepts.
-///
-/// A peer task that asks for more steps, tokens or wall clock than the cap is
-/// REFUSED, not clamped, so the three numbers are an admission policy. They sit
-/// on the Work tab beside the delegations they govern, and they save together:
-/// a half-written budget must not become the policy. The shell reads them when
-/// it claims the next due task, so a saved change needs no restart.
 fn remote_task_limits_card(shell: &Shell, cx: &mut Context<Shell>) -> AnyElement {
     let lang = shell.state.lang;
     let mut card = card();
@@ -3292,9 +3238,7 @@ fn peer_display(shell: &Shell, node: &str) -> String {
         .unwrap_or_else(|| short_node(node))
 }
 
-// ---------------------------------------------------------------------------
 // Resources.
-// ---------------------------------------------------------------------------
 
 fn resources_tab(shell: &Shell, cx: &mut Context<Shell>) -> AnyElement {
     let lang = shell.state.lang;
@@ -3558,9 +3502,7 @@ fn format_bytes(used: u64, max: Option<u64>) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Knowledge.
-// ---------------------------------------------------------------------------
 
 fn knowledge_tab(shell: &Shell, cx: &mut Context<Shell>) -> AnyElement {
     let lang = shell.state.lang;
@@ -3986,9 +3928,7 @@ fn knowledge_tab(shell: &Shell, cx: &mut Context<Shell>) -> AnyElement {
     column.into_any_element()
 }
 
-// ---------------------------------------------------------------------------
 // Advanced: the raw controls, behind one disclosure.
-// ---------------------------------------------------------------------------
 
 fn advanced_card(shell: &Shell, cx: &mut Context<Shell>) -> AnyElement {
     let lang = shell.state.lang;
@@ -4424,10 +4364,6 @@ mod tests {
     use crate::i18n::Lang;
 
     /// A gradient stop must keep the RGB token it was given and stay opaque.
-    ///
-    /// gpui-pre's `rgba` reads `0xRRGGBBAA`, so handing it an `0xRRGGBB`
-    /// token turned the blue byte into alpha and dropped red - the hero
-    /// rendered cyan until this helper shifted the colour up.
     #[test]
     fn a_gradient_stop_keeps_its_colour_and_is_opaque() {
         let colour = opaque(0x4176E6);

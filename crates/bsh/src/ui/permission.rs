@@ -1,52 +1,4 @@
 //! The permission MODE: the reader's one access decision.
-//!
-//! Three choices, in the reference's own vocabulary - Read Only, Workspace
-//! Write and Full access - each mapped onto the tier the backend already
-//! enforces. The mode is the only permission choice the front of the shell
-//! offers; every other field (path scopes, egress, sandbox, web search, policy
-//! mode, level) is a detail behind the preset's Advanced disclosure and keeps
-//! enforcing exactly as before.
-//!
-//! One source of truth: the chip, the slash picker, the General row and the
-//! preset card all call these functions, so no two surfaces can name or explain
-//! the same mode differently.
-//!
-//! # Two lengths of the same truth
-//!
-//! The composer MENU stays scannable: one row per mode, the reference's label
-//! plus a deliberately short qualifier ("Writes stay in this workspace."), no
-//! second line and no parenthetical. [`Mode::qualifier`] is that copy.
-//!
-//! The DETAILED sentence lives where the reader is choosing a default or has
-//! already opened a preset: [`Mode::consequence`] feeds the Settings pane's
-//! mode select, and the preset card carries its own short form. That sentence
-//! is DERIVED, because a mode line that described files and commands but said
-//! nothing about the network would be false by omission: Workspace Write can
-//! reach the network, while Read Only cannot write and its session tier refuses
-//! local egress. The clause for a WRITABLE mode is built from the resolved
-//! egress state at the moment the sentence is drawn:
-//!
-//! - the workspace's `.bsh/egress-allowlist` is TRI-STATE - ABSENT leaves the
-//!   network unrestricted, PRESENT with no rule is a deliberate deny-all, and
-//!   PRESENT with rules is the allowlist;
-//! - a preset's own `egress` field intersects (never unions) with that state;
-//!   `egress = []` denies every destination, entries narrow the reach.
-//!
-//! The classification goes through the policy's own parser, so a sentence
-//! cannot claim an "unrestricted" network a deny-all preset forbids, nor a
-//! "bounded" one when no file and no preset narrows anything.
-//!
-//! Read Only is the ONE exception, and it is deliberately not derived: the
-//! session tier (`session-read-only-egress` in
-//! `agent::policy::SESSION_PERMISSION_REGO`) refuses every local egress at that
-//! mode, so no workspace allowlist can make a local socket reachable. Its
-//! detailed sentence states that refusal and names hosted web search - which
-//! runs on the model provider and opens no local socket - as the one thing
-//! still available.
-//!
-//! The sandbox state is deliberately absent from the menu rows: it is already
-//! visible in the Settings switch row, the terminal status line and each call's
-//! audit, and a row cannot mention it without outgrowing the scannable shape.
 
 use crate::caps::WorkspaceEgress;
 use crate::i18n::{Lang, tr, tr_args};
@@ -117,13 +69,6 @@ impl Mode {
     }
 
     /// The locale key of the SHORT qualifier a menu row carries.
-    ///
-    /// Read Only's qualifier is the same sentence its detailed form starts
-    /// with, so it reuses that key; the two writable modes get a dedicated
-    /// one-liner. None names the network, the sandbox, the proxy or the
-    /// browser: those facts belong to the detailed sentence and to the
-    /// surfaces that already show them, and a row that repeated them stopped
-    /// being scannable.
     pub(crate) fn qualifier_key(self) -> &'static str {
         match self {
             Self::ReadOnly => "permission.consequenceReadOnly",
@@ -143,27 +88,6 @@ impl Mode {
     }
 
     /// The DETAILED consequence in the active language, network included.
-    ///
-    /// This is the Settings pane's mode select and the preset card's sentence,
-    /// not the composer menu row: the menu shows [`Self::qualifier`], because a
-    /// row that repeated this sentence stopped being scannable.
-    ///
-    /// The filesystem and command half is the mode's own sentence; the network
-    /// half of a WRITABLE mode is built from `network` so the sentence cannot
-    /// state a reach the turn does not get. Read Only is deliberately NOT
-    /// derived:
-    /// its local egress is refused by the session tier, so no workspace
-    /// allowlist can make the browser, a page fetch or MCP HTTP reachable.
-    /// Under Full access a preset that keeps the shell confined swaps in the
-    /// sentence that names that constraint, because it is the fact the reader
-    /// cannot otherwise see.
-    ///
-    /// `release` is the SAME resolved sandbox fact the preset cards read. It
-    /// changes the writable sentences because a released shell is not confined
-    /// by the workspace and is not behind the egress proxy either: a sentence
-    /// that still said "writes and commands stay in this workspace" or that
-    /// named the allowlist as the bound would describe a confinement half the
-    /// turn does not have.
     pub(crate) fn consequence(
         self,
         lang: Lang,
@@ -176,9 +100,6 @@ impl Mode {
             // No shell exists at this mode, so a release changes nothing and
             // the sentence keeps stating the session tier's own egress refusal.
             Self::ReadOnly => (self.consequence_key(), tr(lang, "permission.netReadOnly")),
-            // The released arm: the files half is still true (the tool boundary
-            // and its policy remain), the command half is not, and no proxy
-            // consulted the workspace allowlist.
             Self::WorkspaceWrite if released => (
                 "permission.consequenceWorkspaceSandboxOff",
                 tr(lang, "permission.netCommandsUnconfined"),
@@ -220,11 +141,6 @@ impl Mode {
 }
 
 /// Whether the settings master switch released the shell.
-///
-/// The permission's own release is NOT a variant: at full access with no policy
-/// asking for heel the shell is released by the tier, which is the ordinary
-/// full-access state rather than a policy choice. The DETAILED sentence only
-/// needs the settings arm; the cards read the resolved sandbox fields directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ShellRelease {
     /// Confinement is not released by a policy.
@@ -234,14 +150,6 @@ pub(crate) enum ShellRelease {
 }
 
 /// The network reach the DETAILED sentence must state.
-///
-/// Derived from the two facts that set it - the workspace file's tri-state and
-/// the preset's resolved `egress` field - because the sentence cannot claim
-/// more reach than a turn would get. The vocabulary is the policy's own: absent
-/// file
-/// leaves egress UNRESTRICTED, a present file with no rule is a DENY ALL, and a
-/// present file with rules is the allowlist; a preset's list INTERSECTS the
-/// workspace's and never widens it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NetworkReach {
     /// No workspace file and no preset narrowing: nothing constrains egress.
@@ -258,9 +166,6 @@ pub(crate) enum NetworkReach {
 
 impl NetworkReach {
     /// Whether any destination can be reached.
-    ///
-    /// The tests read it to discriminate a permitted state from a deny-all one;
-    /// the sentence itself is chosen by [`Self::phrase_key`].
     #[cfg(test)]
     pub(crate) fn permitted(self) -> bool {
         !matches!(self, Self::DeniedByWorkspace | Self::DeniedByPreset)
@@ -291,10 +196,6 @@ pub(crate) struct NetworkFacts<'a> {
 
 impl<'a> NetworkFacts<'a> {
     /// The workspace floor alone.
-    ///
-    /// A DEFAULT row (the General pane's mode select) chooses a mode for future
-    /// sessions, whose preset is not chosen yet, so only the workspace file is a
-    /// fact that row can state.
     pub(crate) fn for_workspace(state: &'a AppState) -> Self {
         Self {
             workspace: workspace_egress(state.egress_allowlist_present, &state.egress_allowlist),
@@ -322,13 +223,6 @@ impl<'a> NetworkFacts<'a> {
 }
 
 /// The workspace file's state, from the two facts the app already read.
-///
-/// The app reads the file once per workspace switch and per pane edit
-/// (`AppState::refresh_egress_allowlist`), so a render never touches the disk.
-/// The entries are classified through the policy's own parser
-/// (`agent::policy::EgressRuleSet`), the same one `caps::read_egress_rules`
-/// feeds, so a line cannot mean one thing to the label and another to the
-/// enforcement.
 pub(crate) fn workspace_egress(present: bool, entries: &[String]) -> WorkspaceEgress {
     if !present {
         return WorkspaceEgress::Absent;
@@ -342,10 +236,6 @@ pub(crate) fn workspace_egress(present: bool, entries: &[String]) -> WorkspaceEg
 }
 
 /// One sentence stating the network reach, in `reach`'s terms.
-///
-/// `actors` names WHO uses the network when the mode has a class of users worth
-/// naming; a row whose shell and tools share one reach passes `None` and states
-/// the network itself.
 fn network_sentence(reach: NetworkReach, actors: Option<String>, lang: Lang) -> String {
     let phrase = tr(lang, reach.phrase_key());
     match actors {
@@ -363,10 +253,6 @@ fn network_sentence(reach: NetworkReach, actors: Option<String>, lang: Lang) -> 
 }
 
 /// Upper-case the first character of a sentence fragment.
-///
-/// The generic network sentence starts with its phrase, which the shared keys
-/// write in lower case for the actor form; Chinese has no case, so this is a
-/// no-op there.
 fn capitalise(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
@@ -376,11 +262,6 @@ fn capitalise(text: &str) -> String {
 }
 
 /// The three rows the permission chip draws for one resolved session.
-///
-/// The render path and the rendered test call this same function, so the test
-/// reads exactly the rows the menu is built from. Only the RESOLVED permission
-/// is read: the menu makes no egress or sandbox claim, so a frame no longer
-/// classifies the workspace allowlist for copy it does not show.
 pub(crate) fn permission_rows(lang: Lang, effective: &Effective) -> Vec<ModeChoice> {
     rows(lang, &effective.permission).to_vec()
 }
@@ -405,16 +286,6 @@ pub(crate) struct ModeChoice {
 }
 
 /// The three menu rows: label plus SHORT qualifier, current mode marked.
-///
-/// The checkmark follows the EFFECTIVE mode - the mode the tools obey - because
-/// the chip shows that mode and two controls must never disagree. A mode above
-/// a preset's ceiling is disabled and states which mode the preset keeps, so
-/// "presets only narrow" is visible where the choice is made; that tail stays
-/// short for the same reason the enabled rows do.
-///
-/// The menu deliberately takes no sandbox or egress facts: the rows it draws
-/// cannot mention either, and the DETAILED sentence that does
-/// ([`Mode::consequence`]) is read in the Settings pane and on the card.
 pub(crate) fn rows(lang: Lang, permission: &PermissionResolution) -> [ModeChoice; 3] {
     let effective = Mode::from_permission(&permission.effective);
     // A mode above the effective one is only unavailable when a PRESET lowered
@@ -447,11 +318,6 @@ pub(crate) fn chip_text(lang: Lang, permission: &PermissionResolution) -> String
 
 /// The preset card's mode line: the grade name and one plain sentence about
 /// what the resolved mode permits.
-///
-/// It reads the RESOLVED permission and sandbox, never the declaration, so the
-/// collapsed card cannot claim more access than a turn would get. A preset that
-/// caps the session says so; a full-access session whose preset keeps the shell
-/// confined says that instead of "no confinement".
 pub(crate) fn card_mode_line(
     lang: Lang,
     grade: &str,
@@ -459,16 +325,6 @@ pub(crate) fn card_mode_line(
     sandbox: &SandboxResolution,
 ) -> String {
     let effective = Mode::from_permission(&permission.effective);
-    // The card's line is deliberately short enough for one line at the measured
-    // 330px card: the full consequence is in the mode menu, while the collapsed
-    // card still answers "what may this turn do" without a paragraph.
-    //
-    // While the master switch is off, EVERY card carries the released-shell
-    // clause. A preset that declares no sandbox overrides nothing, so its card
-    // shows no override line - and without this clause it would say nothing at
-    // all about the shell, which is exactly the card that implies a confinement
-    // that is not applied. Read Only says it has no shell to release; the
-    // writable cards name the half that survived and the half that did not.
     let sentence = if permission.reduced_by.is_some() {
         if sandbox.switch_off {
             if effective == Mode::ReadOnly {
@@ -495,9 +351,6 @@ pub(crate) fn card_mode_line(
         match effective {
             Mode::ReadOnly => tr(lang, "permission.cardReadOnlySandboxOff"),
             Mode::WorkspaceWrite => tr(lang, "permission.cardWorkspaceSandboxOff"),
-            // Three different controls can leave a full-access shell
-            // unconfined; the card names the one that applies rather than an
-            // anonymous "sandbox off".
             Mode::FullAccess if sandbox.off_by_preset => tr(lang, "permission.cardFullPresetOff"),
             Mode::FullAccess if sandbox.off_by_settings => {
                 tr(lang, "permission.cardFullSettingsOff")
@@ -638,12 +491,6 @@ mod tests {
     /// present file with no rule denies all, and a present file with rules is
     /// the workspace allowlist. A hardcoded "allowlist" passes one case and lies
     /// in the other two, which is what this discriminates against.
-    ///
-    /// This is the sentence the Settings pane's mode select reads; the composer
-    /// MENU row deliberately carries none of it (see the short-row test below).
-    /// Read Only is excluded on purpose: its sentence is NOT derived from the
-    /// file (the session tier denies every local egress there), and its own test
-    /// below pins that independent sentence.
     #[test]
     fn the_detailed_sentence_states_the_network_truth_for_the_three_file_states() {
         let none: Vec<String> = Vec::new();
@@ -790,17 +637,6 @@ mod tests {
 
     /// The Read Only DETAILED sentence states the SESSION tier's refusal, not a
     /// reach; the MENU row is the short qualifier and says none of it.
-    ///
-    /// `session-read-only-egress` (`SESSION_PERMISSION_REGO` in
-    /// `agent::policy`) refuses every local egress under read-only, so the
-    /// browser's navigation, page fetches, MCP HTTP and the local web-search
-    /// tool all open no socket. The Settings sentence names search as refused
-    /// too, because search is local access since the tool moved in-process.
-    ///
-    /// This pins the sentence the Settings pane reads, and pins non-derivation:
-    /// the same sentence in every workspace and preset egress state, since
-    /// neither can widen a read-only session. The menu row is asserted to stay
-    /// short in both locales, in the same states.
     #[test]
     fn the_read_only_consequence_states_the_session_refusal_not_an_allowlist() {
         let none: Vec<String> = Vec::new();
@@ -1059,9 +895,6 @@ mod tests {
             line,
             "the sentence is localized"
         );
-        // Read Only registers no shell, but its card must still say so rather
-        // than fall silent while the switch is off: silence is the card that
-        // implies a confinement that is not applied.
         let ro = resolution(crate::caps::READ_ONLY, None);
         let ro_off = SandboxResolution::resolve(false, None, None, &ro.effective);
         let ro_line = card_mode_line(Lang::En, "Read Only", &ro, &ro_off);
@@ -1084,9 +917,6 @@ mod tests {
             "and it is not the switch-on line"
         );
 
-        // Full access attributes its release to the control that made it. The
-        // three arms are separate sentences because each is reversed by a
-        // different control.
         let full = resolution(crate::caps::FULL_ACCESS, None);
         let released = SandboxResolution::resolve(false, None, None, &full.effective);
         let released_line = card_mode_line(Lang::En, "Elevated", &full, &released);
@@ -1135,13 +965,6 @@ mod tests {
     /// The MENU is a choice, not a briefing: each row is the reference's label
     /// and one very short qualifier, in both locales, with no network, egress,
     /// sandbox, proxy, MCP, browser, shell or terminal clause and no second line.
-    ///
-    /// The 48-character bound is the owner's "label and a very short qualifier"
-    /// made testable: the longest target row ("Workspace Write · Writes stay in
-    /// this workspace.") is exactly 48, while the rows that shipped before this
-    /// copy round ran past 100. A row that would need a qualifier to stay
-    /// truthful drops the qualifier instead of growing: the truth is in the
-    /// Settings pane and on the preset card.
     #[test]
     fn the_permission_rows_stay_a_label_and_a_short_qualifier() {
         const ROW_MAX_CHARS: usize = 48;
@@ -1227,11 +1050,6 @@ mod tests {
 
     /// The released-shell truth survived the copy round, in the DETAILED
     /// sentence the Settings pane reads; the MENU row stays short.
-    ///
-    /// With the master switch off, a Workspace Write session is still confined
-    /// for files but not for commands, and no proxy consulted the allowlist.
-    /// That is the sentence `permission_option_text` draws in the pane; it must
-    /// not creep back into the menu rows.
     #[test]
     fn the_released_shell_lives_in_the_detailed_sentence_not_the_menu() {
         let workspace = resolution(crate::caps::WORKSPACE_WRITE, None);

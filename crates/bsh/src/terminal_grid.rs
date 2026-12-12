@@ -1,10 +1,4 @@
 //! A software terminal screen for the Windows pane (issue #296).
-//!
-//! macOS and Linux draw Ghostty's own native surface; Windows has no Ghostty
-//! render surface, so the pane parses the ConPTY byte stream with a VT parser
-//! into a cell grid and draws that grid itself. This module is the grid half —
-//! pure Rust and cross-platform, so its parsing is unit-tested on every host;
-//! the ConPTY host that feeds it is Windows-only (`terminal_windows`).
 
 /// One rendered cell: a character plus its foreground/background palette index.
 #[derive(Debug, Clone, PartialEq, Eq)]

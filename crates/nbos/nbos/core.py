@@ -229,6 +229,8 @@ class AgentBuilder:
             self._config.context_budget = opts["context_budget"]
         if opts.get("skill_catalogue") is not None:
             self._config.skill_catalogue = bool(opts["skill_catalogue"])
+        if opts.get("workspace_root") is not None:
+            self._config.workspace_root = opts["workspace_root"]
         for provider in opts.get("fallbacks") or []:
             self._config.add_fallback(
                 provider["base_url"],
@@ -334,6 +336,19 @@ class AgentBuilder:
     def with_skill_catalogue(self, enabled: bool = True) -> "AgentBuilder":
         """Advertise skills as a catalogue instead of searching them."""
         self._config.skill_catalogue = enabled
+        return self
+
+    def with_workspace_root(self, root: str) -> "AgentBuilder":
+        """Point the agent at a workspace whose ``MODEL.md`` tune it should use.
+
+        The workspace is the caller's to name: with no root set no ``MODEL.md``
+        is read, so a script that stands in a repository is never tuned behind
+        its author's back. Only sampling is tuned - a ``MODEL.md`` never picks a
+        model or an endpoint - and a field it omits keeps the configured value.
+        A workspace with no file is given a commented-out template, so nothing
+        changes until a line is uncommented.
+        """
+        self._config.workspace_root = root
         return self
 
     def with_fallback(
@@ -455,6 +470,8 @@ class AgentBuilder:
             self._config.context_budget = config["context_budget"]
         if config.get("skill_catalogue") is not None:
             self._config.skill_catalogue = bool(config["skill_catalogue"])
+        if config.get("workspace_root"):
+            self._config.workspace_root = config["workspace_root"]
         for provider in config.get("fallbacks") or []:
             self._config.add_fallback(
                 provider["base_url"],

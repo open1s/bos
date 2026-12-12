@@ -1,13 +1,4 @@
 //! The BSH memory capture coordinator (issue #343).
-//!
-//! Triggered at the completed-turn boundary, the coordinator turns the turn's
-//! evidence into typed candidates, deduplicates and governs them, and commits
-//! through the fallible repository - ASYNCHRONOUSLY, so a capture failure never
-//! invalidates the turn. Raw conversation retention (auto-remember) stays a
-//! separate policy; this pipeline extracts reusable knowledge only.
-//!
-//! Every run is observable: the last summary is readable for diagnostics, and
-//! the log names counts and ids, never memory content.
 
 use std::sync::{Arc, Mutex};
 
@@ -70,11 +61,6 @@ impl CaptureHandle {
     }
 
     /// The most recent run's summary, when one has run.
-    ///
-    /// The diagnostic read seam for the capture pane a later slice adds; until
-    /// then the tests are the reader, so the field is deliberately kept wired
-    /// to the log above and readable here (the same pattern as the build's
-    /// policy ring).
     #[allow(dead_code)]
     pub(crate) fn last_summary(&self) -> Option<CaptureSummary> {
         self.last

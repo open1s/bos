@@ -1,13 +1,4 @@
 //! Plugin seam, declarative presets, and registry collision detection.
-//!
-//! A [`Plugin`] is a small unit of extension that contributes up to three kinds
-//! of item to a host: a tool, a UI panel, and a command. [`PluginRegistry`]
-//! stores all three in one namespace and rejects a name that is already taken by
-//! *any* kind, reporting both the previous owner and the incoming owner so the
-//! conflict is actionable.
-//!
-//! [`presets`] holds the declarative preset format and its field-level
-//! validation errors.
 
 /// Declarative preset loading and validation.
 pub mod presets;
@@ -107,19 +98,10 @@ pub trait Plugin: Send + Sync + 'static {
     fn name(&self) -> &str;
 
     /// Contribute items to `registry`.
-    ///
-    /// Registrations are made through [`PluginRegistry::register_tool`],
-    /// [`PluginRegistry::register_panel`], and
-    /// [`PluginRegistry::register_command`]. Each returns a [`PluginError`] on a
-    /// name conflict, which [`PluginRegistry::install`] surfaces to its caller.
     fn register(&self, registry: &mut PluginRegistry);
 }
 
 /// Stores the tools, panels, and commands contributed by plugins.
-///
-/// All three kinds share one namespace: a tool, panel, and command cannot share
-/// a name. [`PluginRegistry::register_tool`] and friends return
-/// [`PluginError::NameConflict`] on a duplicate.
 #[derive(Default)]
 pub struct PluginRegistry {
     tools: HashMap<String, Arc<dyn Tool>>,
@@ -136,10 +118,6 @@ impl PluginRegistry {
     }
 
     /// Install `plugin`, returning the first name conflict it raised.
-    ///
-    /// An install is all-or-nothing: a plugin that registers some items and
-    /// then hits a conflict has those earlier registrations rolled back, so a
-    /// failed install never leaves half a plugin in the namespace.
     pub fn install(&mut self, plugin: &dyn Plugin) -> Result<(), PluginError> {
         self.errors.clear();
         let snapshot = (
@@ -239,9 +217,6 @@ impl PluginRegistry {
     }
 
     /// Revoke every tool, panel and command owned by the supplied owner.
-    ///
-    /// Ownership is checked against the registry's authoritative owner map;
-    /// names contributed by another extension are never removed.
     pub fn remove_owner(&mut self, owner: &str) -> usize {
         let names: Vec<String> = self
             .owners

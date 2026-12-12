@@ -1,9 +1,5 @@
 //! Package sources: local directories and archives, Git checkouts, and
 //! official/private HTTP registry indexes.
-//!
-//! A source is fetched into the cache, validated by the normal manifest and
-//! signature path, and then installed by the store. Fetching never writes into
-//! installed/: the only promotion is the store's staged rename.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -193,11 +189,6 @@ fn split_hash(raw: &str) -> (&str, Option<&str>) {
 }
 
 /// Clone a Git repository into the cache and return its package root.
-///
-/// An optional `subpath` selects a package inside the checkout. It is
-/// untrusted (a registry index supplies it), so it is validated as a strictly
-/// relative Git package path and proven to stay inside the canonical checkout
-/// before the manifest is checked or read; see `git_package_root`.
 pub fn fetch_git(
     repository: &str,
     revision: Option<&str>,
@@ -254,22 +245,6 @@ pub fn fetch_git(
 }
 
 /// Select the package root inside a Git checkout (issue #322).
-///
-/// The subpath comes from an untrusted registry index or a direct caller, so:
-///
-/// 1. [`hostkit::paths::validate_relative`] rejects every rooted or
-///    traversing form (absolute Unix paths, Windows drive and drive-relative
-///    paths, UNC/device namespaces, alternate data streams, `..`, reserved
-///    names) BEFORE any join. Git's forward-slash convention is preserved;
-///    validated components are joined one by one, never the raw string.
-/// 2. [`hostkit::paths::is_contained`] canonicalizes the checkout and the
-///    selected root and proves containment, so a symlinked intermediate
-///    directory cannot walk out of the checkout.
-/// 3. The manifest itself must also stay inside the checkout: a symlinked
-///    `extension.toml` pointing outside is refused before it is read.
-///
-/// Every caller of [`fetch_git`] (registry index and direct) goes through
-/// this check.
 fn git_package_root(destination: &Path, subpath: Option<&str>) -> Result<PathBuf, ExtensionError> {
     let root = match subpath {
         Some(subpath) => {

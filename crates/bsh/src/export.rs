@@ -1,13 +1,4 @@
 //! Session-log export: the Export command's real work.
-//!
-//! The reference's Export row downloads the Session log as a ZIP archive. bsh's
-//! log is a directory (the manifest plus its Parquet segments), so the same row
-//! writes those files into a ZIP the reader can keep.
-//!
-//! Entries are STORED (method 0), not deflated. The segments are already
-//! compressed by the log writer, so a stored archive is both smaller to produce
-//! and byte-exact; it also keeps the writer dependency-free, which matters for
-//! a desktop binary that already links a large UI stack.
 
 use std::fs;
 use std::io::{self, Write};
@@ -67,10 +58,6 @@ fn collect(dir: &Path, root: &Path, out: &mut Vec<Entry>) -> io::Result<()> {
 }
 
 /// Write every file under `dir` into a store-only ZIP at `out`.
-///
-/// Returns the number of entries written. The archive is written beside the
-/// target and renamed into place, so a failed export never leaves half a file
-/// under the name the reader chose.
 pub(crate) fn write_zip(dir: &Path, out: &Path) -> io::Result<usize> {
     let mut entries: Vec<Entry> = Vec::new();
     collect(dir, dir, &mut entries)?;
@@ -141,12 +128,6 @@ pub(crate) fn write_zip(dir: &Path, out: &Path) -> io::Result<usize> {
 }
 
 /// Write the audit as Markdown plus JSON beside the path the reader chose.
-///
-/// One save dialog names the pair: the chosen path receives the Markdown unless
-/// it already carries a .json extension, in which case it receives the JSON and
-/// the Markdown takes the sibling .md. Both files are written beside the target
-/// and renamed into place, so a failed export never leaves half a file under the
-/// name the reader chose.
 pub(crate) fn write_audit(
     view: &crate::runtime::audit_view::AuditView,
     lang: crate::i18n::Lang,
@@ -349,9 +330,6 @@ mod tests {
         let markdown = std::fs::read_to_string(&markdown_path).expect("the Markdown");
         assert!(markdown.contains("read_file"));
         assert!(markdown.contains("deny-outside"));
-        // The Markdown table carries the confinement column the JSON already
-        // had: the shell's own backend and reach, so a Markdown reader can tell
-        // a confined command from a released one.
         assert!(
             markdown.contains("| Confinement |"),
             "the table names the confinement column: {markdown}"
@@ -370,9 +348,6 @@ mod tests {
             .map(|turn| turn["calls"].as_array().map_or(0, Vec::len))
             .sum();
         assert_eq!(calls, 2, "one JSON object per call");
-        // The per-call confinement the shell's own result reported travels with
-        // the export, and a call that carried none stays null rather than
-        // inheriting the shell's tier.
         let shell = &json["turns"][0]["calls"][1];
         assert_eq!(shell["sandbox"], serde_json::json!("heel"));
         assert_eq!(shell["network"], serde_json::json!("deny-all"));

@@ -266,6 +266,81 @@ pair is read once and given to the session that is open, and the remembered
 session id is read once into the machine preference `active_session`. A
 saved file carries none of the three lines.
 
+## Workspace model tune — `<root>/MODEL.md`
+
+A workspace can tune the model it runs on without editing any settings file.
+`MODEL.md` in the workspace root is one file with two halves:
+
+```markdown
+---
+temperature: 0.2
+max_tokens: 8192
+reasoning_effort: high          # `off`/`none` disable it
+api_mode: chat                  # chat | responses
+---
+
+Prefer the smallest diff that passes the tests.
+```
+
+- The **frontmatter** is the tune, and it is SAMPLING ONLY. It is written over
+  the effective settings when the turn's agent is built, so every field it
+  names wins and every field it omits keeps the value below it. The four keys
+  are all it owns. It never selects a model: whatever model the session runs,
+  the tune applies to it, and switching models neither invalidates the file nor
+  needs editing it. A file that names `model`, `base_url` or `api_key` is
+  refused with that reason and the settings files stay in force - those belong
+  to the settings file and the session, not to a workspace tune.
+- The **body** is prose for the model, injected per turn exactly like
+  `AGENTS.md` and subject to the same frame, cache and budget. The frontmatter is
+  stripped, so the model never reads `temperature: 0.2` as an instruction. A
+  file with no body is a pure config file and costs no prompt tokens; a file
+  with no frontmatter is an instruction file and nothing else.
+
+The tune ladder, lowest to highest: built-in defaults, the settings files, this
+file, then a skill invoked by the turn. A value no request may carry (a
+`temperature` outside `0.0..=2.0`, a zero `max_tokens`, a blank field) is
+refused rather than clamped, and the layer below stays in force with the reason
+logged.
+
+The root is named by the entry point and never guessed: the desktop app and
+`bsh` take the open workspace, and a host embedding the JavaScript or Python
+binding passes `workspaceRoot` or `workspace_root`. A run that names no root
+reads no `MODEL.md`, so a script that happens to stand in a repository is not
+tuned behind its author's back. The desktop app writes the commented-out
+template when a workspace is opened, so the file is there before the first
+send, and a root a host named is seeded on its first read.
+
+A workspace that has no `MODEL.md` is given one the first time its tune is read,
+and that template has every field commented out: the vocabulary and the ladder
+arrive without any behaviour changing, and a `#` removed from a line is the
+whole gesture. An existing file is never overwritten, and a template file
+contributes no prompt text - its body is empty on purpose.
+
+A skill declares the same vocabulary in its own `SKILL.md` frontmatter, under
+`model:`:
+
+```markdown
+---
+name: review
+description: Review a diff for defects before it ships
+model:
+  temperature: 0.0
+  max_tokens: 32768
+---
+```
+
+It is applied at the send that invokes the skill, which makes it the last word
+on the requests of that turn - the engine reads the sampling afresh on every
+request, so the whole turn is governed and not only its first message. The same
+block applies when the MODEL opens a skill through `load_skill`: that is the
+model's own pick for the work in front of it, and the only path there is in the
+JavaScript and Python bindings, where no `/name` gesture exists. A tune written
+that way rides the run it was opened in and is cleared when the next run starts,
+so loading a skill cannot silently tune every later turn. Its
+vocabulary is the same sampling four, so it never names a model either: `model`,
+`base_url` and `api_key` are refused by name rather than silently dropped, and
+the model stays the one the session runs.
+
 ## Session — `<root>/.bsh/sessions/<id>.json`
 
 ```json

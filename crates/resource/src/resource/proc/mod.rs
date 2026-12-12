@@ -1,16 +1,4 @@
 //! Compute-class resources: child processes, addressable as `proc://`.
-//!
-//! Process handling is portable across macOS, Linux, and Windows via
-//! `tokio::process`. Termination *intent* is captured by [`Terminate`]
-//! (graceful vs force vs raw Unix signal); `tokio::process::Child::start_kill`
-//! maps it to `SIGKILL` / `TerminateProcess` as appropriate, so the semantics
-//! stay consistent without leaking POSIX specifics.
-//!
-//! The child is owned by a dedicated *reaper task*: the single owner of the
-//! `Child` handle, which serves kill requests from a channel and broadcasts
-//! the exit status on a `watch` channel. This lets `Wait` (possibly several
-//! concurrent callers), event subscribers, and peeks at status all observe the
-//! same underlying process without touching the handle itself.
 
 pub mod manager;
 pub mod supervisor;
@@ -70,9 +58,6 @@ fn spawn_reaper(mut child: Child) -> ProcHandle {
 }
 
 /// A child-process resource (`proc://<name>`).
-///
-/// `Spawn` on a bare resource starts the program named by `args[0]`;
-/// `Kill`/`SendSignal` terminate it; `Wait` awaits exit and returns the code.
 pub struct ProcResource {
     meta: ResourceMeta,
     inner: Mutex<Option<ProcHandle>>,
@@ -166,11 +151,6 @@ impl ResourceHandler for ProcResource {
             }
             ResourceAction::Kill { signal } => {
                 let h = inner.as_ref().ok_or(ResourceError::Closed)?;
-                // `start_kill` is SIGKILL on Unix and TerminateProcess on
-                // Windows. The signal number is treated as a *force* hint; a
-                // "graceful" intent would need a platform-specific delivery
-                // mechanism (e.g. `kill` on Unix), which `start_kill` does not
-                // expose. See [`Terminate`].
                 let _ = signal;
                 h.cmd
                     .send(ProcCmd::Kill)
@@ -179,11 +159,6 @@ impl ResourceHandler for ProcResource {
             }
             ResourceAction::SendSignal { signal } => {
                 let h = inner.as_ref().ok_or(ResourceError::Closed)?;
-                // System-class signal delivery. On Unix, SIGKILL-equivalent via
-                // `start_kill`; a non-force signal is only honorably delivered
-                // via `kill(2)`, which `tokio::process` does not expose portably.
-                // We normalize intent through [`Terminate`] and document the
-                // degradation: non-force signals collapse to termination.
                 let _term = Terminate::Unix(signal);
                 h.cmd
                     .send(ProcCmd::Kill)

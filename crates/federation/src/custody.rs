@@ -1,15 +1,4 @@
 //! Where a node's private key lives.
-//!
-//! A custody backend holds one opaque secret per name. The default file backend
-//! keeps a 0600 file in a directory the host owns; the passphrase backend wraps
-//! the secret in an Argon2id-derived XChaCha20-Poly1305 document, so the key is
-//! not readable from the filesystem alone. Platform keychains are a separate
-//! backend (tracked as follow-up work); the identity only needs this trait.
-//!
-//! Backup and recovery use the same secret the backend stores: an encrypted
-//! passphrase file can be copied to another machine and opened with the same
-//! passphrase; a file-backend secret is the plaintext key and must be handled
-//! accordingly.
 
 use std::path::{Path, PathBuf};
 
@@ -82,12 +71,6 @@ fn safe_name(name: &str) -> String {
 }
 
 /// Store secret bytes owner-only on every host (issue #299).
-///
-/// Delegates to [`hostkit::fspriv::write_private`]: Unix mode 0600, Windows a
-/// protected owner-only DACL, atomic temp+fsync+rename replacement that also
-/// hardens a pre-existing world-readable file. Fails closed: if the private
-/// policy cannot be established, the store errors instead of silently keeping
-/// the secret readable.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), CustodyError> {
     hostkit::fspriv::write_private(path, bytes).map_err(|error| CustodyError::Io {
         path: path.display().to_string(),
@@ -273,10 +256,6 @@ impl Custody for PassphraseCustody {
 }
 
 /// Move a secret between backends.
-///
-/// The target stores first and the source is deleted only after that succeeds,
-/// so a failed migration leaves the original in place. Returns whether a secret
-/// was found.
 pub fn migrate(from: &dyn Custody, to: &dyn Custody, name: &str) -> Result<bool, CustodyError> {
     let Some(secret) = from.load(name)? else {
         return Ok(false);
@@ -287,15 +266,6 @@ pub fn migrate(from: &dyn Custody, to: &dyn Custody, name: &str) -> Result<bool,
 }
 
 /// A platform keychain backend.
-///
-/// macOS uses `security` generic passwords; Linux uses `secret-tool` (Secret
-/// Service). Windows and any host without the tool report `available() == false`
-/// and the caller falls back explicitly.
-///
-/// macOS note: `security add-generic-password -w` takes the secret on the
-/// command line, so it is briefly visible in the process list. The keychain
-/// itself encrypts it at rest; a prompt-based flow is not available to a
-/// headless launch.
 #[derive(Debug, Clone)]
 pub struct KeychainCustody {
     service: String,

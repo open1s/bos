@@ -1,9 +1,4 @@
 //! Conservative symbol candidate indexing over source-backed syntax facts.
-//!
-//! This layer deliberately does not claim semantic name resolution. The Rust
-//! provider currently emits declaration names, call spellings, and raw import
-//! declarations without full lexical scope, module paths, or type information.
-//! Matching names therefore produces candidates, never resolved edges.
 
 use std::path::PathBuf;
 
@@ -171,12 +166,6 @@ pub enum SymbolCandidateError {
 }
 
 /// Build a deterministic declaration catalog and conservative reference candidates.
-///
-/// Only facts from complete, recovered, or limited parse results are consumed.
-/// Failed and unsupported files remain represented by the source-index report
-/// and do not contribute declarations. A unique name match is explicitly only
-/// a candidate: this function does not know Rust lexical scopes, visibility,
-/// module resolution, macro expansion, traits in scope, or receiver types.
 pub fn build_symbol_candidates(
     workspace_id: WorkspaceId,
     source: &SourceIndexReport,
@@ -280,11 +269,6 @@ pub fn build_symbol_candidates(
     let mut unresolved_references = 0u64;
     let mut unsupported_references = 0u64;
 
-    // `symbols` is sorted by name, so the declarations one reference may bind to
-    // are a contiguous window: two binary searches find it instead of comparing
-    // the spelling against every declaration in the workspace. The old linear
-    // scan was quadratic - a checkout with tens of thousands of references spent
-    // its entire scan budget here before any graph was built.
     let by_name = |name: &str| {
         let start = symbols.partition_point(|symbol| symbol.name.as_str() < name);
         let end = symbols.partition_point(|symbol| symbol.name.as_str() <= name);
@@ -379,9 +363,6 @@ pub fn build_symbol_candidates(
 }
 
 /// Extract the final identifier from a simple Rust use path.
-///
-/// Grouped imports, globs, aliases, and malformed declarations are deliberately
-/// left unsupported until the provider emits structured Tree-sitter import facts.
 fn import_leaf(import: &str) -> Option<&str> {
     let declaration = import
         .trim()

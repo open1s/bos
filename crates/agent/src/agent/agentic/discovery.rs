@@ -1,21 +1,4 @@
 //! On-demand tool discovery: one search tool that reveals schemas in place.
-//!
-//! A machine accumulates tools - an MCP server alone can contribute hundreds -
-//! and every one of them costs prompt bytes on every step when it is
-//! advertised. A tool marked `deferred` (see [`react::tool::registry::Tool`])
-//! stays registered and stays callable; it is missing from the advertised
-//! array only. The model asks `find_tool`, whose reported definitions join the
-//! next request's tool array, and then calls the tool by its own name.
-//!
-//! Search is LEXICAL, and that is a promise worth stating: a tool is found by
-//! the words in its name and description, so a synonym its description does not
-//! use will not reach it. A tool that must answer "find the code" has to say
-//! "code" somewhere; the recall fixture below pins the shortlist for the queries
-//! a reader actually types.
-//!
-//! Discovery is deliberately NOT a capability boundary: a deferred tool stays
-//! registered and callable. What is withheld is the definition, not the
-//! ability, and policy still sees the real tool name on the direct call.
 
 use crate::tools::{FunctionTool, ToolRegistry};
 use react::llm::LlmTool;
@@ -27,10 +10,6 @@ use std::sync::{Arc, RwLock};
 pub const FIND_TOOL: &str = "find_tool";
 
 /// The description both the definition and the tool carry.
-///
-/// It promises the full argument schema, because a search that described a
-/// tool's parameters in shorthand left the model guessing at the JSON that
-/// actually runs it.
 const FIND_DESCRIPTION: &str = "Find a tool you were not given directly, by what you need to do or by its exact name. Returns each match's description and full JSON Schema for its arguments. The reported tools are added to your tool list, so call them directly by name with args matching that schema. Tools already in your list are not returned. Use it before concluding a capability is missing, and before you script the work in bash: a dedicated tool may already exist.";
 
 /// Most tools one search describes in full.
@@ -38,10 +17,6 @@ const FIND_DESCRIBED: usize = 3;
 /// The longest description one result keeps.
 const FIND_DESCRIPTION_CHARS: usize = 200;
 /// The byte budget for one search result.
-///
-/// A result now carries each shortlisted tool's whole schema rather than a
-/// one-line rendering, so the budget is priced against the JSON the model
-/// actually has to send.
 const FIND_BUDGET: usize = 4_096;
 /// Most names a result lists without describing them.
 const FIND_NAMES: usize = 80;
@@ -91,16 +66,6 @@ pub fn find_skill_definition() -> LlmTool {
 }
 
 /// The discovery section for the tool array a request actually carries.
-///
-/// The array is the one fact that says what the model may call. A prompt that
-/// named a search the request does not carry tells the model to call a tool it
-/// was never given, and a prompt that omitted one the request does carry hides
-/// the way back to every withheld tool - so the block is derived from the same
-/// list the request sends, never from a second guess at the same policy.
-///
-/// The heading is written once, and a paragraph appears only for the search
-/// that is really there. An empty return means this request carries nothing to
-/// search, and the model is told nothing it cannot do.
 pub(crate) fn prompt_block(tools: &[LlmTool]) -> String {
     let tool_search = tools.iter().any(|tool| tool.name == FIND_TOOL);
     let skill_search = tools.iter().any(|tool| tool.name == FIND_SKILL);
@@ -108,9 +73,6 @@ pub(crate) fn prompt_block(tools: &[LlmTool]) -> String {
         return String::new();
     }
     let mut block = String::from(crate::agent::prompts::DISCOVERY_PRIORITY);
-    // The heading names the searches it introduces, and only those. Naming
-    // both unconditionally was the first draft of this block, and it told a
-    // request that carried only one search to call the other.
     block.push_str(&match (tool_search, skill_search) {
         (true, true) => format!(" with {FIND_TOOL} or {FIND_SKILL}"),
         (true, false) => format!(" with {FIND_TOOL}"),
@@ -152,10 +114,6 @@ struct SkillEntry {
 }
 
 /// Build the skill search over the agent's base skills and its live overlay.
-///
-/// A package's skills arrive after the build, so the live half is read on every
-/// call; the base half is a snapshot, because those skills are fixed for the
-/// life of this engine.
 pub fn find_skill(
     base: Vec<crate::skills::SkillContent>,
     live: Arc<RwLock<Vec<crate::skills::SkillContent>>>,
@@ -225,9 +183,6 @@ fn search_skills(entries: &[SkillEntry], args: &Value) -> Value {
         });
     }
 
-    // Ranking uses the Skill metadata-aware scorer, which weighs category
-    // and tags and normalizes Unicode; it returns a deterministic name
-    // tiebreak. Results stay metadata-only.
     let mut ranked: Vec<(i64, &SkillEntry)> = entries
         .iter()
         .map(|entry| {
@@ -279,12 +234,6 @@ fn search_skills(entries: &[SkillEntry], args: &Value) -> Value {
 }
 
 /// The host's withheld-name policy, snapshotted when the search was built.
-///
-/// A tool that withholds itself (`Tool::deferred`) and an MCP tool travel with
-/// their own mark, so those are read at call time; this carries the names the
-/// host listed explicitly, which a tool cannot know about itself, and the names
-/// the byte budget withheld, which the host computes when it admits the initial
-/// array.
 #[derive(Clone, Default)]
 pub struct Withheld {
     exact: Arc<Vec<String>>,
@@ -326,10 +275,6 @@ impl Withheld {
 }
 
 /// What the search may offer: the tools the request does NOT carry.
-///
-/// A tool the model already has is not a search result. Offering one would
-/// invite a reverse lookup for something a direct call does better, and it would
-/// spend the shortlist on answers the model can already see.
 struct Catalogue<'a> {
     registry: Option<&'a ToolRegistry>,
     live: Option<&'a ToolRegistry>,
@@ -385,12 +330,6 @@ impl Catalogue<'_> {
     }
 
     /// Advertised tools that answer the query.
-    ///
-    /// These are already in the model's array, so they are NOT withheld and
-    /// must not be reported as newly discovered. A short matching list still
-    /// helps when the model asks for a capability by intent (for example
-    /// "codel" or "search"): it gets the real direct name and schema instead
-    /// of an empty result.
     fn advertised_matches(&self, query: &str, limit: usize) -> Vec<ToolEntry> {
         let mut out: Vec<ToolEntry> = Vec::new();
         for registry in [self.registry, self.live].into_iter().flatten() {
@@ -459,14 +398,6 @@ impl Catalogue<'_> {
     }
 
     /// The registered name a reader's word refers to, when that is unambiguous.
-    ///
-    /// A skill or a command names a tool the way its author says it - "call
-    /// design" - while the registry exposes the package's tool under a namespace
-    /// prefix ("extdev__design"). An exact-match-only lookup turns that into a
-    /// wasted round trip: the model asks for a name that exists, is told it does
-    /// not, and has to search for it. A bare word resolves to the one withheld
-    /// tool whose last segment is that word; two candidates stay unresolved,
-    /// because guessing one would run the wrong tool.
     fn resolve(&self, requested: &str) -> Option<String> {
         let requested = requested.trim();
         if requested.is_empty() {
@@ -529,11 +460,6 @@ pub fn find_tool(
         find_tool_schema(),
         move |args: &Value| {
             let guard = live.read().ok();
-            // The authoritative registry is the one the agent currently runs,
-            // not the one captured when the engine was built. A host that
-            // replaces the registry through the capability composition (the
-            // workspace view) publishes it here, so a search cannot offer a
-            // tool the view no longer admits.
             let current = view.read().ok().and_then(|view| view.clone());
             let base = current.as_deref().or(registry.as_deref());
             let catalogue = Catalogue {
@@ -549,9 +475,6 @@ pub fn find_tool(
 /// One search: an exact name, a ranked query, or the whole list of names.
 fn search(catalogue: &Catalogue<'_>, args: &Value) -> Value {
     if let Some(requested) = args.get("name").and_then(Value::as_str) {
-        // A bare word a skill uses ("design") is resolved to the unique
-        // namespaced tool it names ("extdev__design"); the answer always
-        // carries the registered name, so the direct call runs.
         let canonical = catalogue
             .resolve(requested)
             .unwrap_or_else(|| requested.to_string());
@@ -636,9 +559,6 @@ fn search(catalogue: &Catalogue<'_>, args: &Value) -> Value {
     let mut described = Vec::new();
     let mut spent = 0usize;
     for (_, entry) in ranked.iter().take(limit) {
-        // Price the schema itself, not a rendering of it: the JSON below is
-        // what the model reads, and parameter definitions are the reason it
-        // asked.
         spent += entry.name.len() + entry.description.len() + entry.schema.to_string().len();
         if spent > FIND_BUDGET && !described.is_empty() {
             break;
@@ -719,10 +639,6 @@ struct ToolEntry {
 }
 
 /// How well one tool answers the query.
-///
-/// A name match outranks metadata, which outranks a description mention. The
-/// weights are the documented contract: exact name 120, name prefix 60, name
-/// term 25, tag 18, intent 18, category 12, description 6.
 fn score(query: &str, entry: &ToolEntry) -> i64 {
     let normalized = query.trim().to_lowercase();
     if normalized.is_empty() {
@@ -1018,14 +934,6 @@ mod tests {
 
     /// A query phrased as work, not as a tool name, must still shortlist the
     /// tool that does it.
-    ///
-    /// Ranking is lexical, so this measures RECALL OF THE SHORTLIST - the three
-    /// tools a search describes in full - and not semantic understanding. The
-    /// point is to keep a query a reader would plausibly type from missing the
-    /// obvious tool, because a miss costs a second search and possibly the turn.
-    ///
-    /// A measured baseline for tool retrieval. Assertions pin recall and rank
-    /// so a scoring change that loses a synonym fails the suite.
     #[test]
     fn the_tool_retrieval_corpus_reports_precision_recall_and_mrr() {
         let registry = registry_with(&[

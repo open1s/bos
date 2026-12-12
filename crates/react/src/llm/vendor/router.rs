@@ -7,11 +7,6 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 
 /// Routes requests to named vendor clients by model prefix.
-///
-/// When the primary vendor errors — transport, auth, rate limit, parse —
-/// the router walks the registered fallbacks in order and returns the first
-/// success, so one dead endpoint never takes the session down. If every
-/// provider fails, a single aggregated error names each attempt in order.
 pub struct LlmRouter<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> {
     vendors: DashMap<String, Box<dyn LlmClient<S, C>>>,
     fallbacks: Vec<Fallback<S, C>>,
@@ -40,12 +35,6 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmRouter<S, 
     }
 
     /// Register a fallback tried whenever the primary vendor errors.
-    ///
-    /// `model` may carry a `vendor/` prefix; it is stripped with the same
-    /// rule as dispatch, so the fallback receives the bare model id its
-    /// endpoint expects. Fallbacks are tried in registration order and each
-    /// is attempted at most once per request — a broken chain fails fast
-    /// instead of looping.
     pub fn register_fallback(&mut self, model: String, client: Box<dyn LlmClient<S, C>>) {
         let send_model = Self::split_model(&model).1.to_string();
         self.fallbacks.push(Fallback { send_model, client });
@@ -64,10 +53,6 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmRouter<S, 
 
     /// Whether the vendor that will serve `model` needs an earlier turn's
     /// reasoning replayed.
-    ///
-    /// The answer is per vendor, not per process: a router serves several
-    /// providers whose pass-back rules differ. An unknown vendor keeps the
-    /// turn-local default rather than guessing.
     pub fn replays_reasoning_across_turns(&self, model: &str) -> bool {
         let (vendor_id, _) = Self::split_model(model);
         let entry = if let Some(vid) = vendor_id {
@@ -187,9 +172,6 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmClient<S, 
                     .stream_complete(persona.clone(), req, session, context)
                     .await
             } else {
-                // An unknown vendor is a refusal, not an empty completion:
-                // returning an empty stream would look like a finished answer
-                // and would skip the fallbacks registered below.
                 Err(LlmError::Other(format!(
                     "Unknown vendor: {}",
                     request.model

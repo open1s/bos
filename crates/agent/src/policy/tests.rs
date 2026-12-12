@@ -1,9 +1,4 @@
 //! Tests for the tool-boundary policy substrate.
-//!
-//! The acceptance criterion is proof, not a message: a denied write proves the
-//! file was never created, a denied egress proves no socket was opened, and
-//! every assertion is paired with a positive case so a policy that denies
-//! everything cannot pass.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -81,9 +76,6 @@ fn the_session_permission_module_follows_the_effective_level() {
         [baseline_source(), read_only],
         PolicyData::new(dir.path())
             .with_permission("read-only")
-            // Allowlisted so the BASELINE allows the egress and the session
-            // module is the tier that refuses it; without this the baseline's
-            // own not-allowlisted rule would answer first.
             .with_egress_allowlist(["1.2.3.4"]),
     );
     assert!(set.error().is_none(), "{:?}", set.error());
@@ -294,13 +286,6 @@ fn spawn_is_the_shell_in_the_workspace_and_nothing_else() {
 }
 
 /// The RELEASED tier's spawn arm, and the three directions it must not widen.
-///
-/// `danger-full-access` hands the shell no workspace root, so its working
-/// directory is the host's own launch directory. The baseline therefore permits
-/// the shell by TIER at that permission, while the confined tiers keep the path
-/// rule. The arm is bash-only and tier-only: another process at the same
-/// non-workspace path still falls to `spawn-not-allowed`, and the same shell
-/// under a confined tier answers exactly as it did before the arm existed.
 #[test]
 fn the_released_tier_may_spawn_the_shell_outside_the_workspace() {
     let dir = workspace();
@@ -865,9 +850,6 @@ fn a_thousand_checks_stay_under_the_ceiling() {
     // compile-once rather than of the steady-state budget.
     assert!(set.check(&input).is_allowed());
 
-    // Five batches, and the ceiling is checked against the best batch: test
-    // threads run in parallel, so a single wall-clock average can double under
-    // someone else's CPU load. The overall average is printed as well.
     let mut best = std::time::Duration::MAX;
     let mut total = std::time::Duration::ZERO;
     for _ in 0..5 {
@@ -911,9 +893,6 @@ fn egress_rules_are_classified_by_what_they_can_be() {
     assert_eq!(rules.ports, vec![443]);
     assert!(!rules.is_empty());
 
-    // A netmask that is not an address is a hostname, not an address: the
-    // classifier checks the base, so a stray "/" cannot smuggle a rule into
-    // the strong door.
     let odd = EgressRuleSet::parse(["foo/24"]);
     assert!(odd.addresses.is_empty());
     assert_eq!(odd.hosts, vec!["foo/24"]);

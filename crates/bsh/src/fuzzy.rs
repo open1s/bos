@@ -1,17 +1,5 @@
 //! The composer's fuzzy matcher: skim's own subsequence scoring, one
 //! implementation for every card that filters rows.
-//!
-//! Both the `/` slash palette and the `@` reference card rank rows with this
-//! module, so "partial match" means one thing in the whole composer: a needle
-//! `ab` matches a choice `a...b` in order, with skim's bonuses for word
-//! starts, gaps and case. The matcher is skim's `SkimMatcherV2` used as a
-//! LIBRARY; the picker draws in GPUI, so skim's terminal UI is never started.
-//!
-//! The module is deliberately GPUI-free: it returns scores and CHARACTER
-//! indices, and `crate::ui::highlight` turns those into styled text runs. A
-//! character index is not a byte offset (a CJK needle, or a CJK file name,
-//! makes the two differ), so the conversion lives here with tests rather than
-//! in a view where an off-by-one would only be visible as a mis-coloured glyph.
 
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -31,11 +19,6 @@ pub(crate) struct Hit {
 }
 
 /// The one configured matcher.
-///
-/// `SkimMatcherV2::default()` is smart case (a lowercase needle ignores case,
-/// an uppercase character makes it sensitive) and keeps its pattern/choice
-/// caches thread-local, which is exactly the behaviour a reader expects from
-/// an fzf prompt. One static is shared by both cards so they cannot drift.
 fn matcher() -> &'static SkimMatcherV2 {
     static MATCHER: OnceLock<SkimMatcherV2> = OnceLock::new();
     MATCHER.get_or_init(SkimMatcherV2::default)
@@ -52,11 +35,6 @@ pub(crate) fn hit(choice: &str, needle: &str) -> Option<(i64, Vec<usize>)> {
 }
 
 /// Every candidate that matches, best first.
-///
-/// Ties keep the caller's order: the input sequence is itself the last
-/// tie-break, so a stable list (folders before files, sessions before files)
-/// survives a scoring change. An empty needle keeps the caller's order
-/// untouched, because a blank query is not a match to rank.
 pub(crate) fn rank<'a>(needle: &str, choices: impl IntoIterator<Item = &'a str>) -> Vec<Hit> {
     let mut hits: Vec<Hit> = choices
         .into_iter()
@@ -81,12 +59,6 @@ pub(crate) fn rank<'a>(needle: &str, choices: impl IntoIterator<Item = &'a str>)
 
 /// The byte ranges of the matched characters that fall inside `range`, relative
 /// to `range.start`.
-///
-/// `chars` is what skim returns: indices into `text`'s CHARACTERS. A run is a
-/// byte range an editor can style with one `TextRun` (`len` is UTF-8 bytes),
-/// and consecutive characters coalesce so a five-letter word is one run rather
-/// than five. Characters outside the slice are dropped, which is what lets the
-/// caller split one path match across the drawn basename and its parent path.
 pub(crate) fn runs_in(text: &str, chars: &[usize], range: Range<usize>) -> Vec<(usize, usize)> {
     // char index -> byte offset, with one extra entry for the end of the text.
     let offsets: Vec<usize> = text
@@ -115,27 +87,11 @@ pub(crate) fn runs_in(text: &str, chars: &[usize], range: Range<usize>) -> Vec<(
 
 /// The byte range of the first case-insensitive occurrence of `needle` in
 /// `text`, for a PROSE field.
-///
-/// Names, paths and titles are matched as subsequences; a one-line description
-/// is prose, where a scattered subsequence would match nearly every row (the
-/// word "Compact older conversation history" contains m...o...t). A substring
-/// is the signal a reader expects from prose, so this helper keeps that half
-/// of the filter literal while the name half stays fuzzy.
-///
-/// An empty result means "no match", not "no highlight": the caller uses it as
-/// the match test too. Lowercasing can change a string's byte length (some
-/// scripts expand), so a length change is reported as no match rather than as a
-/// possibly-wrong range.
 pub(crate) fn substring_runs(text: &str, needle: &str) -> Vec<(usize, usize)> {
     let needle = needle.trim();
     if needle.is_empty() {
         return Vec::new();
     }
-    // skim's smart case: an uppercase character in the needle makes the match
-    // case-sensitive. The fuzzy half already behaves that way, and the two
-    // halves must agree or one query would find a row by its description while
-    // missing it by its name - and an ALL-UPPERCASE needle would still match a
-    // mixed-case row through the prose fallback.
     if needle.chars().any(char::is_uppercase) {
         return match text.find(needle) {
             Some(start) => vec![(start, start + needle.len())],

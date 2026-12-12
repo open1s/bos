@@ -1,37 +1,4 @@
 //! What the reader asked for, as a deterministic local classification.
-//!
-//! The engine's action contract needs one bit of context the prompt cannot
-//! supply reliably: was this turn a request to DO something in the workspace,
-//! or a request to EXPLAIN something? The distinction is about the METHOD, not
-//! the deliverable: "why does the build fail?" delivers an explanation, but in
-//! an active repository it is produced by reading code and running the failing
-//! command, so it classifies as `Action`.
-//!
-//! The classifier is deliberately small, local and reproducible: it never calls
-//! a model, never reads the workspace, and only decides whether the engine may
-//! spend one corrective retry on a prose-only reply. `Unknown` is the default
-//! and the safe answer - a turn classified as unknown gets exactly the prompt's
-//! behaviour with no runtime policy.
-//!
-//! The rules are ordered, and the ordering is the policy:
-//!
-//! 1. An explicit explanation verb ("explain", "summarize", "解释") is an
-//!    explanation even when it mentions an error.
-//! 2. A diagnostic question ("why ... fail", "what is wrong", "为什么失败")
-//!    or an imperative change verb ("fix", "add", "review", "修复") is action,
-//!    but only with a workspace referent, an action ask or a diagnostic form.
-//! 3. A generic defect word alone (error, problem, slow, broken) is NOT
-//!    action: "what is an error?", "my network is slow" and "I have a problem
-//!    with my phone" stay conversation. A defect statement with enough content
-//!    and no personal context ("login is broken") is a report and is action.
-//! 4. A bare conceptual opener ("what is", "how does", "是什么") is an
-//!    explanation; so is "show me how ...", ahead of the file-read verbs.
-//! 5. A read verb ("read", "open", "show", "查看") is action, but only when the
-//!    message names what to read. A verb with no object ("fix it") is
-//!    materially incomplete, so it is UNKNOWN and gets no execution policy.
-//!
-//! Only the ask sentence is read: a pasted stack trace or a quoted document later
-//! in the message cannot flip the classification.
 
 use react::llm::ActionIntent;
 
@@ -40,9 +7,6 @@ use react::llm::ActionIntent;
 const HEAD_CHARS: usize = 400;
 
 /// Terms that make a message about THIS workspace rather than a concept.
-///
-/// A question containing one of these is repository-specific; it is why the
-/// local classifier can route it without a keyword verb or a model.
 const WORKSPACE_REFERENCES: &[&str] = &[
     "this file",
     "that file",
@@ -129,11 +93,6 @@ const CONCEPT_OPENERS: &[&str] = &[
 ];
 
 /// Verbs that ask to open or read workspace material.
-///
-/// A read is a concrete action even when it changes nothing: it needs a tool,
-/// and a prose answer would not satisfy it. It is listed apart from ACTION
-/// because "show me how X works" is a concept question, not a file read, so the
-/// concept openers must win first.
 const FILE_READ: &[&str] = &[
     "read",
     "open",
@@ -155,12 +114,6 @@ const FILE_READ: &[&str] = &[
 ];
 
 /// Words that name no object on their own.
-///
-/// A request built only from a verb and these words ("fix it", "make it
-/// better") does not carry a complete intent: the referent lives in the
-/// conversation, not in the workspace being open. The classifier answers
-/// ActionIntent::Unknown for it, so the engine applies no execution policy and
-/// the model can ask the one question that resolves it (issue #434).
 const NO_OBJECT: &[&str] = &[
     "a",
     "an",
@@ -343,17 +296,10 @@ pub(crate) fn classify(text: &str) -> ActionIntent {
     if matches_any(&head, DEFECT) && defect_is_action(&lower, &head) {
         return ActionIntent::Action;
     }
-    // A concept opener at the head of the message outranks a generic action
-    // word: "how does the build cache work?" is a question about a build,
-    // not a request to build. Diagnostic forms (why + defect) were claimed
-    // above, so "why is the build slow?" still routes to action.
     if matches_any(&head, CONCEPT_OPENERS) {
         return ActionIntent::Explanation;
     }
     if matches_any(&head, ACTION) || matches_any(&head, FILE_READ) {
-        // A verb alone is not a complete intent. "Fix it" and "make it better"
-        // name no object, so their referent is only in the conversation; an
-        // open workspace is not evidence of what the reader meant (issue #434).
         return if names_a_concrete_object(&lower, &head) {
             ActionIntent::Action
         } else {
@@ -370,10 +316,6 @@ const PERSONAL_CONTEXT: &[&str] = &[
 ];
 
 /// Whether a defect word is enough to enter the work path.
-///
-/// A generic word (error, problem, slow, broken) must not route a turn by
-/// itself. Action needs an explicit workspace referent, an action verb or a
-/// diagnostic question; a personal report ("my phone") never qualifies.
 fn defect_is_action(lower: &str, padded_head: &str) -> bool {
     let referent = matches_any(padded_head, WORKSPACE_REFERENCES)
         || matches_any(padded_head, CODE_NOUNS)
@@ -421,11 +363,6 @@ fn substance(lower: &str) -> usize {
 }
 
 /// Whether the message names something the request is about.
-///
-/// Workspace and code-object references are conclusive. Otherwise the first
-/// action verb is discounted - it is the ask, not the object - and any
-/// remaining content word counts. Filler and deictic words never do, which is
-/// what turns "fix it" into an ambiguous request rather than a work order.
 fn names_a_concrete_object(lower: &str, padded_head: &str) -> bool {
     if matches_any(padded_head, WORKSPACE_REFERENCES) || matches_any(padded_head, CODE_NOUNS) {
         return true;
@@ -449,9 +386,6 @@ fn names_a_concrete_object(lower: &str, padded_head: &str) -> bool {
         }
         return true;
     }
-    // CJK is not whitespace-separated. Strip one ask verb and the filler, and
-    // treat any remaining letter as the object: "修复它" has none, "修复登录"
-    // has one.
     let mut rest = lower.to_string();
     for verb in ACTION.iter().chain(FILE_READ.iter()) {
         if let Some(position) = rest.find(verb) {
@@ -467,12 +401,6 @@ fn names_a_concrete_object(lower: &str, padded_head: &str) -> bool {
 
 /// The local feature classifier: the semantic fallback used when no model is
 /// reachable.
-///
-/// It is still deterministic, but it reads STRUCTURE a keyword list cannot:
-/// whether the message names this workspace's objects (a file, the build, a
-/// parser), whether it is a statement or a question, and whether it is a
-/// definition rather than a task. That is what lets a provider outage keep a
-/// routed answer instead of dropping to the raw keyword rules.
 fn local_semantics(lower: &str, padded_head: &str) -> Option<ActionIntent> {
     let workspace = matches_any(padded_head, WORKSPACE_REFERENCES);
     let code = matches_any(padded_head, CODE_NOUNS);
@@ -500,9 +428,6 @@ fn local_semantics(lower: &str, padded_head: &str) -> Option<ActionIntent> {
 
 /// Pad a lowercase message with spaces and turn punctuation into spaces, so an
 /// ASCII keyword matches a whole word: "add" must not match "address".
-///
-/// Unicode letters (Chinese among them) pass through unchanged, which keeps a
-/// CJK substring working without a tokenizer.
 fn padded(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push(' ');

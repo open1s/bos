@@ -1,10 +1,4 @@
 //! The command seam: the shell tool a session's turn already built.
-//!
-//! A scheduled job must run under the SAME policy, sandbox and preset as a turn
-//! in that session. Rebuilding a tool from settings would duplicate the
-//! permission decision; instead the agent build publishes the tool it built, and
-//! the scheduler looks it up by session. A session that never built an agent has
-//! no tool, and the job is refused with a reason rather than run unconfined.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};

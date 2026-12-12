@@ -31,10 +31,6 @@ struct ProcEntry {
 }
 
 /// The node-local process manager.
-///
-/// `Spawn` is the only mutation; children become standalone `ProcResource`s.
-/// The manager never reaps them itself: `Wait` on a child either returns
-/// its exit code or times out on the server.
 pub struct ProcManager {
     meta: ResourceMeta,
     /// Resource manager to register each spawned child into.

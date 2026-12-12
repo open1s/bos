@@ -1,14 +1,4 @@
 //! Delegation: a bounded task request, its durable state, and attenuation.
-//!
-//! Delegation transfers a task, never control of a Node (RFC section 13). The
-//! store keeps the authoritative state; every transition is validated, so a
-//! completion cannot overwrite a cancellation and a finished task cannot be
-//! cancelled again.
-//!
-//! Sub-delegation is disabled by default. When a delegation allows it, the
-//! child may only carry a subset of the parent's capabilities, target the same
-//! Node, and end no later than the parent: forwarding a task must never
-//! manufacture authority.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -111,10 +101,6 @@ pub struct DelegationRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DelegationRecord {
     /// The authenticated peer that submitted the request.
-    ///
-    /// Absent on records written before ownership was recorded; those are
-    /// owner-only operations nobody can prove, so status and cancel refuse
-    /// them rather than guessing.
     #[serde(default)]
     pub origin: Option<NodeId>,
     /// The request as accepted into the store.
@@ -294,9 +280,6 @@ impl DelegationStore {
                 });
             }
         }
-        // Scope attenuates exactly like the capability list: a bounded parent
-        // does not permit an unbounded child, and a child selector must be
-        // covered by one of the parent's selectors.
         if !parent_record.request.operations.is_empty()
             && (request.operations.is_empty()
                 || !request.operations.iter().all(|child| {
@@ -321,9 +304,6 @@ impl DelegationStore {
         {
             return Err(DelegationError::ScopeExceedsParent);
         }
-        // A child may not widen the parent's temporal bound: a later deadline
-        // is refused, and so is omitting the deadline entirely when the parent
-        // has one. Only a parent without a deadline leaves the child free.
         if let Some(parent_deadline) = parent_record.request.deadline_ms {
             match request.deadline_ms {
                 Some(child) if child > parent_deadline => {
@@ -350,9 +330,6 @@ impl DelegationStore {
     }
 
     /// Cancel every active delegation submitted by one origin.
-    ///
-    /// A revoked peer must not keep work running that it started; the records
-    /// stay for the audit trail, in the cancelled state.
     pub fn cancel_from(&mut self, origin: &NodeId, now_ms: u64) -> usize {
         let ids: Vec<DelegationId> = self
             .records
@@ -505,10 +482,6 @@ impl DelegationStore {
     }
 
     /// Read a store from its persistence file; a missing file is empty.
-    ///
-    /// Recovery is explicit: a delegation that was still Created, Accepted, or
-    /// Running when the process stopped is marked Failed with an indeterminate-
-    /// outcome reason. The rewritten file is saved before the store is returned.
     pub fn load(path: &Path) -> std::io::Result<Self> {
         let mut store = Self::load_read_only(path)?;
         if store.recover(capability::unix_ms()) > 0 {
@@ -518,10 +491,6 @@ impl DelegationStore {
     }
 
     /// Read a store without the restart recovery pass.
-    ///
-    /// Read-only commands must use this: loading a shared file must not turn a
-    /// live Accepted/Running delegation into a Failed one behind the owning
-    /// process.
     pub fn load_read_only(path: &Path) -> std::io::Result<Self> {
         match std::fs::read_to_string(path) {
             Ok(text) => Self::from_json(&text),
@@ -531,10 +500,6 @@ impl DelegationStore {
     }
 
     /// Mark every non-terminal delegation as failed after a restart.
-    ///
-    /// Returns how many records were changed. The outcome is deliberately
-    /// indeterminate rather than guessed: a completed call whose result was
-    /// never recorded must not be reported as success.
     pub fn recover(&mut self, now_ms: u64) -> usize {
         let mut changed = 0;
         for record in self.records.values_mut() {
@@ -590,10 +555,6 @@ fn allowed(from: DelegationState, to: DelegationState) -> bool {
 }
 
 /// Whether a parent selector covers a child selector.
-///
-/// Both are exact strings or prefixes ending in '*'. The bare "*" covers
-/// everything; a child wildcard is only covered by a parent wildcard whose
-/// prefix contains it.
 fn selector_covers(parent: &str, child: &str) -> bool {
     if parent == "*" {
         return true;

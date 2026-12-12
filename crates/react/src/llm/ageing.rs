@@ -1,67 +1,23 @@
 //! Request-time ageing of conversation history (issue #465).
-//!
-//! A provider request is rebuilt on every step, and the history it carries is
-//! the same history every time: a result read twice is sent twice, a listing
-//! asked for again is sent again, and the bytes stay in the request for the
-//! rest of the conversation even though the newest copy says exactly the same
-//! thing. That is the cheapest part of a bloated request to remove, because it
-//! changes nothing the model can observe: the newest copy of a repeated result
-//! is kept verbatim, and every older copy is replaced by a one-line stub that
-//! says where the same output lives.
-//!
-//! Two rules keep this safe:
-//!
-//! - **Never break a pairing.** Only the body of a [`LlmMessage::ToolResult`]
-//!   is replaced. The message stays, in its place, answering the same
-//!   `tool_call_id`, so the call/result relationships a provider validates are
-//!   exactly what they were.
-//! - **Never guess.** Only a byte-identical duplicate of an earlier result body
-//!   is folded, and only when the body is long enough that the stub is a net
-//!   saving. Two results that merely look similar are untouched.
-//!
-//! This module is the deterministic front line, not a summarizer: it makes no
-//! model call and reads no clock. [`crate::engine::ReActEngine`] runs it on
-//! every step of every turn, so a repeated body is never carried twice; it is
-//! idempotent and never grows a request, which is what makes it safe to run
-//! unconditionally.
 
 use std::collections::HashMap;
 
 use crate::llm::types::LlmMessage;
 
 /// How much shorter than the stub a body must be before it is left alone.
-///
-/// The pass folds every duplicate whose body is longer than the stub that
-/// replaces it, so it never grows a request. This margin is what stops a
-/// borderline body from trading a duplicate for a stub of about the same size.
 pub const MIN_FOLD_SAVING: usize = 32;
 
 /// Fold from the first byte: a duplicate body is replaced whenever the stub is
 /// shorter than the body it replaces.
-///
-/// Kept as a named floor for hosts that pass an explicit
-/// [`AgeingPolicy::new`] value; the default policy is `0` so that no duplicate
-/// body is carried merely because it is short.
 pub const MIN_FOLD_BYTES: usize = 0;
 
 /// How much of a repeated body the ageing pass may fold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgeingPolicy {
     /// Shortest body worth replacing with a stub, in bytes.
-    ///
-    /// A body must ALSO be longer than its stub by [`MIN_FOLD_SAVING`], so the
-    /// pass never trades a duplicate for a bigger stub. The default is `0`:
-    /// every duplicate that a reference actually shrinks is folded, because a
-    /// repeated body is information the request already carries once.
     pub min_fold_bytes: usize,
     /// User turns a skill body may sit unused before it is replaced by a
     /// reference. `0` disables the pass.
-    ///
-    /// Folding a duplicate loses nothing - the request still carries the same
-    /// text. Ageing a skill body DOES lose something the request alone cannot
-    /// recover, so it is off by default and the engine turns it on only for a
-    /// request that is over its ceiling, where the alternative is a compaction
-    /// that would drop more.
     pub idle_skill_turns: usize,
 }
 
@@ -114,17 +70,6 @@ impl AgeingReport {
 }
 
 /// The body a folded result is replaced with.
-///
-/// It names the tool and the turn that still carries the output, so the model
-/// can tell an elision from an empty result and knows the content is not lost.
-/// The text is a function of the tool name and the turn alone, so two runs of
-/// the same history produce byte-identical requests.
-///
-/// The turn number is the turn the copy sat in when the fold ran. A later
-/// compaction that condenses the turns before it moves the copy, so the number
-/// is a hint and the direction is the fact: the copy is always later in the
-/// conversation than the stub naming it, which is what mechanical compaction
-/// preserves by condensing from the oldest end.
 pub fn duplicate_stub(tool: &str, turn: usize) -> String {
     format!(
         "[duplicate result elided: the output of this {tool} call is byte-identical to the one at turn {turn}, which appears later in this conversation]"
@@ -132,11 +77,6 @@ pub fn duplicate_stub(tool: &str, turn: usize) -> String {
 }
 
 /// Replace older byte-identical tool results with a stub naming the newest copy.
-///
-/// The newest copy of a repeated output is always kept: it is the one the model
-/// read most recently and the one a stub points at. A turn number is the count
-/// of user messages the copy follows, so it is stable across the retries a
-/// provider makes and readable in a transcript.
 pub fn fold_duplicate_results(messages: &mut [LlmMessage], policy: &AgeingPolicy) -> AgeingReport {
     let mut report = AgeingReport::default();
     for message in messages.iter() {
@@ -145,9 +85,6 @@ pub fn fold_duplicate_results(messages: &mut [LlmMessage], policy: &AgeingPolicy
         }
     }
 
-    // The newest index that carries each body, keyed by a hash so a long result
-    // is never copied to be compared. A hash match is confirmed by comparing
-    // the bodies themselves before anything is folded.
     let mut newest: HashMap<u64, usize> = HashMap::new();
     for (index, message) in messages.iter().enumerate() {
         let LlmMessage::ToolResult { content, .. } = message else {
@@ -162,9 +99,6 @@ pub fn fold_duplicate_results(messages: &mut [LlmMessage], policy: &AgeingPolicy
         return report;
     }
 
-    // A call id resolves to the tool name the stub names: the result alone does
-    // not carry it, and "duplicate result" without a tool is not a fact the
-    // model can act on.
     let mut tool_of_call: HashMap<&str, &str> = HashMap::new();
     for message in messages.iter() {
         if let LlmMessage::AssistantToolCall {
@@ -242,11 +176,6 @@ const SKILL_CLOSE: &str = "</skill_content>";
 const SKILL_LOADER: &str = "load_skill";
 
 /// User turns a skill body may sit unused before it leaves a pressured request.
-///
-/// The same horizon the tool array uses ([`crate::tool::admission::
-/// AGED_TOOL_IDLE_TURNS`]): a skill that has not been touched for eight user
-/// turns is not what the conversation is working on, and its body is the largest
-/// single block a skill ever adds.
 pub const AGED_SKILL_IDLE_TURNS: usize = 8;
 
 /// One skill block found in the history, located in the message that carries it.
@@ -262,18 +191,6 @@ struct SkillBlock {
 }
 
 /// Fold skill bodies the history already carries once.
-///
-/// A reader's `/name` gesture attaches the skill's whole instructions to the
-/// message it rides on, and that message stays in the conversation: invoking
-/// the same skill again in a later turn sent the identical body a second time,
-/// on every step from then on. The body is not information the request lacks -
-/// the earlier block says exactly the same thing - so the older block keeps its
-/// framing (`<skill_content name="...">`) and its place in the conversation, and
-/// its interior becomes a one-line reference to the copy that stays.
-///
-/// Only a byte-identical block is folded, and only when the reference is
-/// shorter than the block it replaces, so the reader's own words are never
-/// touched and a short skill costs nothing to keep.
 pub fn fold_duplicate_skill_bodies(
     messages: &mut [LlmMessage],
     policy: &AgeingPolicy,
@@ -342,27 +259,6 @@ pub fn fold_duplicate_skill_bodies(
 }
 
 /// Replace skill bodies the conversation stopped using with a reference.
-///
-/// A `/name` gesture attaches the skill's whole instructions to a message, and
-/// that message stays in the conversation for the rest of it. A skill invoked
-/// once in turn 3 and never used again is therefore still paid for in turn 30 -
-/// usually the largest single block in the request - while the conversation has
-/// long moved on. This pass retires it: the block keeps its framing and its
-/// place, and its interior becomes one line that names the skill and the way
-/// back, [`load_skill`] (or the reader's `/name` gesture).
-///
-/// Three rules keep it safe:
-///
-/// - **Off by default.** [`AgeingPolicy::idle_skill_turns`] is `0` unless a
-///   caller asks for it, and the engine asks only when the request is over its
-///   ceiling. A fold loses nothing; ageing a skill body is information the
-///   request then lacks, so it happens where the alternative is worse.
-/// - **Idleness is measured from the last use**, a later block of the same
-///   skill or a `load_skill` naming it, in USER turns - the conversation's own
-///   clock. A turn that spends forty steps inside a skill keeps it.
-/// - **The way back is named.** The stub says which skill left and which call
-///   restores it, so the model can recover the instructions in one step instead
-///   of guessing at them.
 pub fn age_idle_skill_bodies(messages: &mut [LlmMessage], policy: &AgeingPolicy) -> AgeingReport {
     let mut report = AgeingReport::default();
     if policy.idle_skill_turns == 0 {
@@ -376,9 +272,6 @@ pub fn age_idle_skill_bodies(messages: &mut [LlmMessage], policy: &AgeingPolicy)
         report.bytes_before += block.body.len();
     }
 
-    // The newest use of each skill, by message index: a later block of that
-    // skill, or a loader call that names it. A skill with no entry here has no
-    // body in the history, so there is nothing to age.
     let mut newest_use: HashMap<&str, usize> = HashMap::new();
     for block in &blocks {
         let slot = newest_use
@@ -571,11 +464,6 @@ fn elided_skill(name: &str, turn: usize) -> String {
 
 /// The turn a message belongs to: the number of user messages it follows, which
 /// is the number of the turn it sits in.
-///
-/// A result always follows the user message that started its turn, so the first
-/// turn is 1 and the second is 2 - the number a reader counts, and the one the
-/// stub quotes. A message before any user message (a replayed prologue) is
-/// reported as turn 1 rather than turn 0.
 fn turn_of(messages: &[LlmMessage], index: usize) -> usize {
     messages[..index]
         .iter()
@@ -596,9 +484,6 @@ fn turn_of_carrier(messages: &[LlmMessage], index: usize) -> usize {
 }
 
 /// A stable, cheap digest of one result body.
-///
-/// The standard hasher with fixed keys is enough here: this is a bucket for a
-/// comparison that still checks the bytes, not a value anyone persists.
 fn hash(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -837,11 +722,6 @@ mod tests {
         assert_eq!(report.folded, 0);
         assert!(identical(&messages, &once));
     }
-
-    // ---------------------------------------------------------------------
-    // Skill ageing (issue #465): the body a conversation stopped using leaves
-    // a pressured request, and names the way back.
-    // ---------------------------------------------------------------------
 
     fn text_of(message: &LlmMessage) -> String {
         match message {

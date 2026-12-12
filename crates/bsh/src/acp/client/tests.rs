@@ -216,12 +216,6 @@ fn a_malformed_frame_is_refused() {
     }
 }
 
-// ------------------------------------------------------------------
-// Real processes. These start something, so each one is gated on the
-// program it needs existing: a machine without python3 or cat skips the
-// case rather than failing it.
-// ------------------------------------------------------------------
-
 /// A Python 3 interpreter, as an absolute path (the launch policy refuses a
 /// bare name, and rightly).
 fn python3() -> Option<PathBuf> {
@@ -363,9 +357,6 @@ fn a_program_that_is_not_an_agent_is_refused() {
         env: BTreeMap::new(),
         cwd: None,
     });
-    // `cat` echoes the initialize request back. That is a REQUEST, not an
-    // answer, so the handshake is refused and the child is stopped rather than
-    // left running with nobody reading it.
     match Connection::start(prepared) {
         Err(ConnectError::Protocol(detail)) => assert!(
             detail.contains("before the version was negotiated"),
@@ -379,9 +370,7 @@ fn a_program_that_is_not_an_agent_is_refused() {
     }
 }
 
-// ------------------------------------------------------------------
 // `bsh acp connect`, driven without a terminal.
-// ------------------------------------------------------------------
 
 #[test]
 fn connect_help_is_a_success_and_an_unknown_flag_is_a_usage_error() {
@@ -482,12 +471,6 @@ fn connect_launches_the_agent_whose_digest_was_approved() {
     stale[last] = "0".repeat(64);
     assert_eq!(connect_main(&stale), 1, "a stale digest does not launch");
 }
-
-// ------------------------------------------------------------------
-// Turns. The scripted cases drive the same wait the connection uses, so a
-// turn's rules are tested without a process; the last case runs the real
-// fake Agent over real pipes.
-// ------------------------------------------------------------------
 
 /// An answer to request `id` carrying `result`.
 fn answered(id: i64, result: Value) -> Value {

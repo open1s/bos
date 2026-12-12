@@ -1,18 +1,4 @@
 //! The built-in preset CATALOGUE and the resolved authorization scope.
-//!
-//! The catalogue is not a second copy of the shipped declarations: it walks
-//! [`GlobalSettings::preset_ids`] and asks [`GlobalSettings::preset`] for each
-//! one, so a card and the build that runs the preset cannot describe two
-//! different presets. A shipped preset therefore appears with the level its
-//! declaration (or the derivation) produces, and a reader's declaration replaces
-//! it wholesale, exactly as the build does.
-//!
-//! The resolved scope is the second half: a card shows what the preset will
-//! ACTUALLY allow once the session's permission and the workspace's egress
-//! state are folded in, not only what the file declares. A read-only session
-//! shows "no writes" even when the preset grants a write scope; a declared
-//! write scope shows the roots AND that the baseline still confines them to the
-//! workspace.
 
 use super::settings::global::{
     GlobalSettings, MAX_PRESET_LEVEL, PolicyMode, Preset, SandboxChoice,
@@ -114,9 +100,6 @@ pub(crate) enum EgressReach {
 }
 
 /// Read the workspace reach out of the live policy's data document.
-///
-/// No file is read here: the policy already parsed the workspace allowlist at
-/// build time, and the pane must not touch the disk per frame.
 pub(crate) fn workspace_reach(policy: Option<&PolicySet>) -> EgressReach {
     let Some(policy) = policy else {
         return EgressReach::Unknown;
@@ -139,10 +122,6 @@ pub(crate) fn workspace_reach(policy: Option<&PolicySet>) -> EgressReach {
 }
 
 /// The preset's egress reach intersected with the workspace's.
-///
-/// `None` inherits the workspace; a declared empty list denies all; a declared
-/// list is the preset's, further narrowed by the workspace list when one
-/// exists. The intersection is never a union.
 pub(crate) fn egress_reach_list(egress: Option<&[String]>, workspace: &EgressReach) -> EgressReach {
     match egress {
         None => workspace.clone(),
@@ -193,10 +172,6 @@ pub(crate) struct ResolvedPresetScope {
 impl ResolvedPresetScope {
     /// Resolve one bare declaration against the session's permission and the
     /// workspace's reach.
-    ///
-    /// Test-only: the UI reads [`Self::from_catalogue`], and this is the same
-    /// computation for a declaration that is not in a catalogue. It stays in
-    /// one place so the two cannot drift.
     #[cfg(test)]
     pub(crate) fn resolve(
         preset: &Preset,
@@ -218,10 +193,6 @@ impl ResolvedPresetScope {
     }
 
     /// Resolve one CATALOGUE entry, the list the UI actually reads.
-    ///
-    /// It reads the entry's declared fields directly, so the catalogue is the
-    /// one source a card needs; [`Self::resolve`] is the same computation for
-    /// tests that hold a bare declaration.
     pub(crate) fn from_catalogue(
         entry: &CatalogueEntry,
         session_permission: &str,
@@ -290,12 +261,6 @@ impl ResolvedPresetScope {
 }
 
 /// One consequence a preset change carries, named in the dialog.
-///
-/// The first four are what a TARGET preset adds when it widens; the `Loses*`
-/// arm is what turning every preset off takes away. The words are the same
-/// facts the audit and the bash result use: `danger-full-access` for the tier,
-/// `PRESET_SANDBOX_OFF_REASON` for the released shell, the egress allowlist for
-/// the closed network and the recorded refusal for an advisory policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RiskFact {
     /// The preset's ceiling is `danger-full-access`.
@@ -331,15 +296,6 @@ pub(crate) enum RiskFact {
 }
 
 /// The consequences switching the SANDBOX master switch OFF takes away.
-///
-/// The switch is a widening with a fixed shape - the two losses are the same for
-/// every harness - so the base facts are always the pair. The override fact is
-/// added only when some preset actually declares `sandbox = "heel"`, because a
-/// reader confirming a change that overrides nothing should not be told it did.
-///
-/// Empty means the switch changes NOTHING: at full access with no heel preset
-/// the permission has already released the shell, so the switch applies without
-/// a confirmation rather than pretending it widened something.
 pub(crate) fn sandbox_off_facts(
     preset: Option<&Preset>,
     effective_permission: &str,
@@ -362,12 +318,6 @@ pub(crate) fn sandbox_off_facts(
 }
 
 /// The consequences turning presets OFF actually removes for `current`.
-///
-/// Only what is really lost is named: a preset that inherits the ceiling and
-/// declares no scope, sandbox, egress, tool set or policy contributes nothing
-/// to lose, and the switch then needs no confirmation. `session_permission` is
-/// the mode the session asked for, because a ceiling only narrows that mode
-/// and heel only confines a session that would otherwise be released.
 pub(crate) fn disabling_facts(current: Option<&Preset>, session_permission: &str) -> Vec<RiskFact> {
     use crate::settings::resolve::{is_full_access, permission_rank};
     let Some(preset) = current else {
@@ -386,9 +336,6 @@ pub(crate) fn disabling_facts(current: Option<&Preset>, session_permission: &str
     if preset.read.is_some() || preset.write.is_some() || !preset.deny.is_empty() {
         facts.push(RiskFact::LosesPathScope);
     }
-    // heel confines a full-access session, so losing it releases the shell
-    // exactly when the session's own mode would. A narrower session stays
-    // confined by the permission, and the fact would be false.
     if preset.sandbox == Some(SandboxChoice::Heel) && is_full_access(session_permission) {
         facts.push(RiskFact::LosesSandbox);
     }
@@ -434,12 +381,6 @@ pub(crate) fn risk_facts(preset: &Preset) -> Vec<RiskFact> {
 }
 
 /// The consequences to confirm when `target` would widen over `current`.
-///
-/// A change widens when it RAISES the authorization level, or when it makes
-/// the preset's own policy advisory (a refusal that no longer stops the call)
-/// without lowering the level. A preset that only narrows - read-only, or a
-/// lower grade - never prompts, which is why picking one of those is still a
-/// single click. The returned facts are what the dialog names.
 pub(crate) fn widening_facts(current: Option<&Preset>, target: &Preset) -> Vec<RiskFact> {
     let current_level = current.map(Preset::effective_level).unwrap_or(0);
     let target_level = target.effective_level();
@@ -466,11 +407,6 @@ mod tests {
     }
 
     /// The level table, measured from what each shipped preset actually allows.
-    ///
-    /// read-only denies writes and the shell and denies local egress - grade 1.
-    /// standard, federation and creator declare NO ceiling and keep the shell, so the
-    /// session tier decides - they are one grade, 2, and inventing a different
-    /// one would contradict the code. The deriving rule points the same way.
     #[test]
     fn each_shipped_preset_resolves_to_a_level_consistent_with_what_it_allows() {
         let table: [(&str, u8, Option<&str>, bool, bool); 4] = [

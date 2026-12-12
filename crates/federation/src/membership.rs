@@ -1,10 +1,4 @@
 //! Federation membership metadata.
-//!
-//! A federation is a policy and trust domain, not a superuser. Membership is
-//! advertised and recorded beside the per-peer trust decision; it never grants
-//! a peer authority by itself. The policy revision names the version of the
-//! rules a Node is applying, so a reader can tell a stale membership view from
-//! a current one.
 
 use std::fmt;
 

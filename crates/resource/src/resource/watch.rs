@@ -1,10 +1,4 @@
 //! Filesystem watch (change notifications) for `file://` and `folder://`.
-//!
-//! Uses `notify`'s `RecommendedWatcher`. Events are bridged into the async
-//! world via a small *bounded* Tokio channel (`try_send` never blocks, so the
-//! watcher callback is safe to call from a sync thread), then re-exposed as a
-//! stream of [`ResourceEvent`]. A subscriber that falls far behind loses
-//! events rather than growing the channel without bound.
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;

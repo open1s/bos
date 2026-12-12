@@ -1,10 +1,4 @@
 //! Per-language import resolvers for the generic grammar layer.
-//!
-//! A resolver maps an import written in source to a workspace-relative file when
-//! the language has a deterministic conventional mapping. It is deliberately
-//! conservative: an unresolved import produces no edge, and a resolved edge is
-//! still labelled inferred because the mapping is conventional, not compiler
-//! proof.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

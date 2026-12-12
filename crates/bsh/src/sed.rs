@@ -1,44 +1,4 @@
 //! The sed tool's engine: one bounded sed program over a workspace file.
-//!
-//! The engine is uutils sed (the sed crate), the Rust reimplementation of POSIX
-//! sed with its GNU extensions. Its public library surface is the compiler and
-//! the file processor, not the CLI: uumain returns an exit code, installs
-//! process-global signal handlers and prints errors to stderr, all wrong inside
-//! a GUI process. This module therefore compiles the script itself and drives
-//! process_all_files over a context whose in-place mode is on, so the engine's
-//! entire output goes to a file this module owns and nothing reaches stdout.
-//!
-//! The wrapper keeps GNU's in-place output semantics: the automatic print and
-//! the explicit output commands (p, P, =, l, F and the s///p flag) all write to
-//! the edited file, which is what makes "quiet + /pattern/p" a filter. F is the
-//! one name that needs care: it would otherwise print the private copy's path,
-//! so its bytes are rewritten to the target the caller named.
-//!
-//! The compile-time sandbox is always on. It refuses e, r, R, w, W and the e/w
-//! substitution flags before any side effect, so a sed script cannot reach a
-//! file or a process that the tool's policy never saw. That is GNU sed's own
-//! --sandbox, not a second dialect.
-//!
-//! One GNU flag is deliberately absent: uutils sed 0.3.0 parses -z but never
-//! reads ProcessingContext.null_data, so a null_data option here would be a
-//! silent no-op. The tool does not advertise a switch that does nothing.
-//!
-//! An edit never runs on the reader's file: the program processes a private
-//! copy beside the target and the copy replaces the target by rename. That is
-//! GNU sed -i's own rule: a successful in-place run replaces the file even when
-//! its bytes are identical, so the inode and mtime move. A failed script leaves
-//! the original untouched.
-//!
-//! The target is resolved through symlinks, as every BSH file tool does. That is
-//! GNU's --follow-symlinks arm; GNU's default of replacing the link itself is
-//! deliberately not offered, because the link can name a file outside the
-//! policy's read scope while the link path alone looks local.
-//!
-//! This module owns the engine and its bounds - script size, input size, the
-//! preview cap and the refusals - and nothing about permissions. The caller
-//! resolves the path, asks the policy, takes the file lock and records the
-//! review snapshot. An edit also reports a bounded line diff, which is the only
-//! source the transcript has for what a sed program actually changed.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -56,32 +16,18 @@ use sed::sed::script_line_provider::ScriptValue;
 use crate::caps::MAX_EDIT_BYTES;
 
 /// Serializes the sed runs that read uucore's process-global exit status.
-///
-/// Only q/Q write that global; the lock is what makes one call's status
-/// readable by that call and no other.
 static EXIT_CODE_LOCK: Mutex<()> = Mutex::new(());
 
 /// The most bytes one sed script may carry.
-///
-/// A script is a program, not a document: this is forty times the longest
-/// script in sed's own test corpus, and past it the request is more likely a
-/// pasted file than a program.
 pub(crate) const MAX_SCRIPT_BYTES: usize = 8 * 1024;
 
 /// The most changed lines the result carries for the transcript card.
-///
-/// The card is a preview, and the whole tool result rides under the agent's
-/// output cap: twenty 160-character lines stay well inside it while the counts
-/// remain exact.
 pub(crate) const MAX_DIFF_LINES: usize = 20;
 
 /// The widest changed line the result carries, in characters.
 const MAX_DIFF_LINE_CHARS: usize = 160;
 
 /// The most bytes a dry run returns as text.
-///
-/// A preview is read to decide whether to keep the edit, so the head of a large
-/// result is enough; the full text is one in-place call away.
 pub(crate) const MAX_PREVIEW_BYTES: usize = 64 * 1024;
 
 /// One sed request, after the caller parsed its arguments.
@@ -160,11 +106,6 @@ impl Error {
 }
 
 /// Apply one sed program to target.
-///
-/// A dry run processes a private copy in the system temp directory and removes
-/// it. An edit processes a private copy BESIDE the target and renames that copy
-/// over the target, as GNU sed -i does even when the bytes are identical. A
-/// failed script leaves the original file untouched.
 pub(crate) fn apply(target: &Path, request: &Request, dry_run: bool) -> Result<Outcome, Error> {
     if request.script.trim().is_empty() {
         return Err(Error::Refused("script must not be empty".to_string()));
@@ -189,18 +130,12 @@ pub(crate) fn apply(target: &Path, request: &Request, dry_run: bool) -> Result<O
     let before_bytes = before.len();
 
     let temporary = CopyTarget::new(target, dry_run)?;
-    // q/Q set a process-global exit status. Sed calls are serialized by this
-    // lock so one call's q cannot be read by another; every other use of that
-    // global in this process is unrelated to sed.
     let exit_guard = EXIT_CODE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     uucore::error::set_exit_code(0);
     let processed = process_all_files(program, vec![temporary.path().to_path_buf()], &mut context)
         .map_err(|error| {
-            // The engine names the path it processed, which is the private
-            // copy. The request was about the target, so rewrite the copy's
-            // name to the file the caller named.
             let mut message = error.to_string();
             if let Some(copy) = temporary.path().to_str() {
                 message = message.replace(copy, &target.display().to_string());
@@ -213,10 +148,6 @@ pub(crate) fn apply(target: &Path, request: &Request, dry_run: bool) -> Result<O
 
     let mut after = read_bounded(temporary.path())?;
     if prints_filename {
-        // GNU's F writes the CURRENT input path. Here that is the private copy,
-        // so the bytes are rewritten to the target before the result is judged
-        // or kept. A dry run only needs the in-memory text; an edit must also
-        // correct the copy that is about to replace the target.
         let remapped = remap_input_name(&after, temporary.path(), target);
         if !dry_run && remapped != after {
             rewrite_private(temporary.path(), &remapped)?;
@@ -261,9 +192,6 @@ pub(crate) fn apply(target: &Path, request: &Request, dry_run: bool) -> Result<O
 
 /// Compile the script under the same flags the processor will use, and note
 /// whether it names F.
-///
-/// The compiled program and the context travel together: compile fills the
-/// context with the label map and ranges the processor reads.
 fn compile_program(request: &Request) -> Result<CompiledProgram, Error> {
     let mut context = context(request)?;
     let program = compile(
@@ -280,9 +208,6 @@ fn compile_program(request: &Request) -> Result<CompiledProgram, Error> {
 }
 
 /// Build the context the compiler and the processor share.
-///
-/// The flags, the character mode, the sandbox and in-place output are what this
-/// tool decides; the rest is the engine's own initial state.
 fn context(request: &Request) -> Result<ProcessingContext, Error> {
     let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
         .into_iter()
@@ -306,10 +231,6 @@ fn context(request: &Request) -> Result<ProcessingContext, Error> {
 }
 
 /// Whether the script names GNU's F, which writes the current input path.
-///
-/// In-place output sends that path to the edited file, and here the path is the
-/// private copy; knowing about F up front is what lets the result carry the
-/// target's name instead.
 fn prints_filename(root: &Program) -> bool {
     let mut pending = vec![root.clone()];
     let mut seen: HashSet<*const RefCell<Command>> = HashSet::new();
@@ -336,9 +257,6 @@ fn prints_filename(root: &Program) -> bool {
 }
 
 /// Rewrite F's copy path to the target path, byte for byte.
-///
-/// F writes the path exactly as the engine received it, so the needle and the
-/// replacement are the OS-encoded path bytes, not a display string.
 fn remap_input_name(bytes: &[u8], copy: &Path, target: &Path) -> Vec<u8> {
     let needle = copy.as_os_str().as_encoded_bytes();
     if needle.is_empty() || memchr::memmem::find(bytes, needle).is_none() {
@@ -357,10 +275,6 @@ fn remap_input_name(bytes: &[u8], copy: &Path, target: &Path) -> Vec<u8> {
 }
 
 /// Replace a private copy's bytes atomically, keeping its mode.
-///
-/// F's output must be corrected before an edit is kept, and the copy may carry
-/// the target's read-only mode; a fresh temp plus rename writes the correction
-/// without asking the read-only file for write permission.
 fn rewrite_private(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     let parent = path
         .parent()
@@ -400,10 +314,6 @@ struct CopyTarget {
 
 impl CopyTarget {
     /// Copy source into a private temp file.
-    ///
-    /// An edit's copy sits beside the target so the kept result can replace the
-    /// target by rename on the same filesystem; a dry run's copy lives in the
-    /// system temp directory.
     fn new(source: &Path, dry_run: bool) -> Result<Self, Error> {
         let mut builder = tempfile::Builder::new();
         builder.prefix(".bsh-sed-").suffix(".tmp");
@@ -446,10 +356,6 @@ impl CopyTarget {
     }
 
     /// Move the original to backup, then the processed copy over the target.
-    ///
-    /// This is GNU's -iSUFFIX order: the backup is the original inode, mode and
-    /// mtime (a rename, not a copy), and the target is the processed copy. A
-    /// failed second rename restores the backup so the target is never lost.
     fn replace_with_backup(self, target: &Path, backup: &Path) -> Result<(), Error> {
         let path = self.keep(target)?;
         if let Err(error) = crate::atomic_replace::replace(target, backup) {
@@ -517,10 +423,6 @@ fn read_bounded(target: &Path) -> Result<Vec<u8>, Error> {
 }
 
 /// The changed lines between two UTF-8 versions, with full counts.
-///
-/// A binary pair has no line diff; the counts stay zero and the transcript omits
-/// the card's preview rather than pretending bytes are lines. Context lines are
-/// left out because the existing card previews only the lines a step changed.
 pub(crate) fn line_diff(before: &[u8], after: &[u8]) -> (Vec<(char, String)>, usize, usize, bool) {
     let (Ok(before), Ok(after)) = (std::str::from_utf8(before), std::str::from_utf8(after)) else {
         return (Vec::new(), 0, 0, false);

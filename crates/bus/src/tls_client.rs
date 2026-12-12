@@ -1,8 +1,4 @@
 //! A reloadable TLS client proxy in front of a loopback Zenoh connector.
-//!
-//! Zenoh builds its client config when a session starts. BSH connects to this
-//! proxy over loopback and the proxy performs the TLS handshake with a client
-//! config that can be replaced without touching established connections.
 
 use std::io::BufReader;
 use std::net::SocketAddr;

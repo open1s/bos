@@ -1,29 +1,4 @@
-// The clone keeps upstream's text, including where upstream documents an item
-// and where it does not: codel's `missing_docs` bar is met by the crate's own
-// modules, not by re-documenting a verbatim copy.
 #![allow(missing_docs)]
-
-// Cloned verbatim from `xerj` (`engine/crates/xerj-fts/src/t2s_table.rs`) at commit
-// 6dc137b1994c954ed7e3712e8838c576c01633c5, Copyright the xerj authors,
-// licensed under Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0).
-// Kept byte-for-byte so codel's analysis and scoring are the upstream ones;
-// the only local edits are the module wiring in `lib.rs` and the visibility of
-// one helper, each marked with a `codel:` comment.
-
-// Traditional -> Simplified Han folding table for the `xerj_cjk` analyzer (#3377).
-//
-// Generated from Unihan_Variants.txt (Unicode 18.0.0, 2026-07-31), field
-// kSimplifiedVariant: one pair per character in U+4E00..=U+9FFF whose
-// simplified variants do not include the character itself (a character that
-// is also a valid simplified form, such as 乾 or 著, is left alone), with
-// chains followed to their end. The string holds the pairs back to back,
-// traditional then simplified, sorted by the traditional code point.
-//
-// Copyright © 1991-2026 Unicode, Inc. Distributed under the Unicode License
-// v3 (https://www.unicode.org/license.txt): permission is granted to use,
-// copy, modify and distribute the Data Files provided that this copyright and
-// permission notice appear in all copies. THE DATA FILES ARE PROVIDED "AS IS",
-// WITHOUT WARRANTY OF ANY KIND.
 
 /// 2671 (traditional, simplified) pairs, flattened.
 pub(crate) const T2S_PAIRS: &str = concat!(

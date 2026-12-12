@@ -12,10 +12,6 @@ use crate::theme;
 use crate::ui::todo_panel::{SPIN_FPS, SPIN_PERIOD};
 
 /// The scroll a navigation key asks for, or `None` when the key is not one.
-///
-/// A page keeps one row of context on screen, which is what every list does;
-/// Home and End are open-ended because the caller clamps them against the real
-/// bounds.
 pub(crate) fn tree_key_delta(key: &str, page: Pixels) -> Option<f32> {
     let page = f32::from(page) - theme::ROW_H;
     match key {
@@ -30,20 +26,9 @@ pub(crate) fn tree_key_delta(key: &str, page: Pixels) -> Option<f32> {
 }
 
 /// The brand emblem's box in the sidebar row.
-///
-/// The old harness glyph was 20 wide; the mantis-shrimp emblem carries its own
-/// padding inside the square, so it takes 24 to read at the same weight beside
-/// the 18px wordmark.
 const BRAND_MARK: f32 = 24.0;
 
 /// How many rows the sidebar's scroller actually paints.
-///
-/// The tree's row heights are fixed (a 28px workspace header, a 44px session
-/// row, a 38px archive header, the 32px tail), so visibility is arithmetic -
-/// no measurement cache is needed. A row outside the tree's viewport paints as
-/// a same-sized blank, which keeps the scroll height, the wheel and the keys
-/// exact while a 400-session install no longer builds 400 rows (menus, icons,
-/// hover groups) on every frame.
 struct TreeWindow {
     /// The top of the next row, in content coordinates.
     top: f32,
@@ -106,12 +91,6 @@ fn session_actions_w(streaming: bool) -> f32 {
 }
 
 /// The row's leading status dot.
-///
-/// A running session breathes in a deep live green so it reads as active at a
-/// glance - distinct from the selected row's static accent dot and an idle
-/// row's grey, which used to be the same pill for running and selected alike.
-/// The pulse rides the shared StateDot cycle ([`SPIN_PERIOD`]) and, like every
-/// other animated mark, freezes at its start under reduced motion.
 fn lead_dot(streaming: bool, selected: bool, id: &str) -> AnyElement {
     let dot = div().w(px(theme::TREE_ROW_LEAD)).h(px(6.0)).rounded_full();
     if streaming {
@@ -123,9 +102,6 @@ fn lead_dot(streaming: bool, selected: bool, id: &str) -> AnyElement {
                 format!("session-running-{id}"),
                 Animation::new(SPIN_PERIOD).repeat().with_max_fps(SPIN_FPS),
                 |dot, phase| {
-                    // A 0.8 -> 1 -> 0.8 breath: the high floor keeps the deep
-                    // green from washing out against the sidebar - alive, never
-                    // pale.
                     let breath = 0.8 + 0.2 * (0.5 - 0.5 * (phase * std::f32::consts::TAU).cos());
                     dot.opacity(breath)
                 },
@@ -145,25 +121,12 @@ fn lead_dot(streaming: bool, selected: bool, id: &str) -> AnyElement {
 const WORKSPACE_ACTIONS_W: f32 = ROW_ACTION_BOX + MENU_BUTTON + ROW_ACTION_GAP;
 
 /// A row's hover controls, in the row's flow instead of on top of its title.
-///
-/// The reference swaps the age for these buttons while a row is hovered, so the
-/// title is truncated before them. As an absolute overlay - what bsh drew - the
-/// menu button sat under the tail of a long title, which is how the session menu
-/// came to be hidden behind its own label. The slot is zero wide until the
-/// pointer arrives and then takes exactly the width its boxes need, so the
-/// title, which is the row's only flexible child, gives up that much and no
-/// more. `width` therefore has to be the cluster's real width: [`session_actions_w`]
-/// and [`WORKSPACE_ACTIONS_W`] are that measurement.
 fn hover_actions(
     id: SharedString,
     group: SharedString,
     width: f32,
     build: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
 ) -> AnyElement {
-    // The id is load bearing, not an anchor: a hover style that changes LAYOUT
-    // is read while the element is laid out, and only a stateful element keeps
-    // the hover bit between the pointer's move and that layout. A plain div
-    // would fade its ink but keep its width.
     build(
         div()
             .id(id)
@@ -190,12 +153,6 @@ const WORKSPACE_FOLDER_CLOSED: &[u8] = include_bytes!("../assets/workspace-folde
 const WORKSPACE_CARET: &[u8] = include_bytes!("../assets/workspace-caret.svg");
 
 /// The folder a workspace row shows at rest, and the ink it takes.
-///
-/// Measured from the reference's `ProjectRowItem`: the icon is
-/// `IconFolderOpenRegular` while the row is expanded and
-/// `IconFolderCloseRegular` while it is folded, coloured `label-tertiary`
-/// until the workspace contains the session on screen, where it takes the
-/// business primary (`.folderActive`).
 fn workspace_folder(folded: bool, active: bool) -> (&'static [u8], u32) {
     let folder = if folded {
         WORKSPACE_FOLDER_CLOSED
@@ -225,9 +182,6 @@ impl Shell {
             .left(px(self.sidebar_w() - crate::theme::SIDEBAR_HANDLE_W / 2.0))
             .w(px(crate::theme::SIDEBAR_HANDLE_W))
             .cursor(CursorStyle::ResizeLeftRight)
-            // The press and the release are the strip's, the way the
-            // reference's handle captures its own pointer; the moves go to
-            // whatever is under the pointer, so the frame root hears those.
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _window, cx| {
@@ -245,9 +199,6 @@ impl Shell {
     /// The left column.
     pub(crate) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = theme::is_dark();
-        // macOS graphite: a lifted top and a sunken floor, translucent so the
-        // window's blurred backdrop reads through the column. Light keeps the
-        // blue-white wave it was designed around.
         let (top, bottom, alpha) = if dark {
             (
                 theme::lift(theme::sidebar_bg(), 0.025),
@@ -280,9 +231,6 @@ impl Shell {
             ))
             .when(dark, |sidebar| {
                 sidebar.child(
-                    // The floor glow is the one colour in the column: a 6%
-                    // system-blue wash at the bottom, where macOS vibrancy
-                    // picks up the wallpaper's tint.
                     div()
                         .absolute()
                         .bottom(px(0.0))
@@ -320,19 +268,11 @@ impl Shell {
                         .child(view),
                 )
             })
-            // The tree is the column's only flexible region, so a long session
-            // list scrolls INSIDE the sidebar instead of pushing the account row
-            // off the bottom of the window.
             .child(self.workspace_tree(cx))
             .child(self.account_row(cx))
     }
 
     /// The strip the traffic lights sit in, with the sidebar's own fold control.
-    ///
-    /// The strip is the traffic-light zone itself: the sidebar owns the window's
-    /// top-left corner while it is open, so it reserves the measured 52px (see
-    /// [`crate::theme::traffic_light_inset`]) and the lights sit in the empty
-    /// left of the row, which AppKit keeps draggable as the window's titlebar.
     fn titlebar_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mark = if self.sidebar_folded() {
             IconName::PanelLeftOpen
@@ -349,11 +289,6 @@ impl Shell {
             .flex_row()
             .items_center()
             .justify_end()
-            // The empty width between the window buttons and the fold control
-            // is the strip's drag surface on Windows, which moves a frameless
-            // window from the region that answers HTCAPTION. It starts past the
-            // buttons (the row's left pad is the inset less the sidebar's own),
-            // so a press here can never land on one.
             .child(super::window_chrome::drag_grip(
                 div()
                     .id("side-titlebar-grip")
@@ -425,9 +360,6 @@ impl Shell {
             .px(px(12.0))
             .rounded(px(12.0))
             .border_color(rgb(theme::border_soft()))
-            // In dark the button is a raised graphite control, the way macOS
-            // lifts a toolbar button off the vibrant sidebar; light keeps the
-            // white card.
             .bg(if theme::is_dark() {
                 rgb(theme::new_session_fill())
             } else {
@@ -472,11 +404,6 @@ impl Shell {
     }
 
     /// Scroll the workspace tree by `delta` pixels.
-    ///
-    /// Positive moves towards the top. GPUI stores a scrolled-down offset as a
-    /// NEGATIVE y, so the sum is clamped between `-max_offset` and zero rather
-    /// than between zero and the max - getting that sign wrong makes the list
-    /// jump to its end on the first arrow press.
     pub(crate) fn scroll_tree_by(&mut self, delta: f32, cx: &mut Context<Self>) {
         let max = f32::from(self.side_scroll.max_offset().y);
         if max <= 0.0 {
@@ -522,9 +449,6 @@ impl Shell {
             .flex()
             .flex_col();
         let mut window = TreeWindow::new(&self.side_scroll, self.viewport_h);
-        // The folder mark follows the session on screen, as the reference's
-        // `containsCurrent` does; the workspace a session is tagged with is the
-        // stable id, not the root.
         let current_workspace = self
             .state
             .active_session()
@@ -565,11 +489,6 @@ impl Shell {
                         .gap(px(6.0))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(theme::hover())))
-                        // The reference's icon gutter: the folder states open or
-                        // closed at rest and the pointer swaps it for the
-                        // disclosure triangle in the same 16x20 box, so the title
-                        // never moves. The triangle points right while folded and
-                        // down while open, the reference's 90-degree turn.
                         .child(
                             div()
                                 .relative()
@@ -608,9 +527,6 @@ impl Shell {
                                 ),
                         )
                         .child(if renaming {
-                            // The rename happens in place, and the wrapper takes its
-                            // own id so a press inside the field does not collapse
-                            // the workspace under it.
                             div()
                                 .id("workspace-rename")
                                 .debug_selector(|| String::from("workspace-rename"))
@@ -634,11 +550,6 @@ impl Shell {
                                 .flex_1()
                                 .into_any_element()
                         })
-                        // The row's own controls: a chat in this workspace, and the
-                        // menu the reference hangs off the ellipsis. They take the
-                        // title's trailing space under the pointer, the way the
-                        // reference swaps them with the age, so a long name cannot
-                        // bury the menu.
                         .child(hover_actions(
                             SharedString::from(format!("ws-actions-{}", ws_id)),
                             row_group.clone(),
@@ -794,11 +705,6 @@ impl Shell {
                             },
                         ))
                         .child(if self.renaming_session.as_deref() == Some(id.as_str()) {
-                            // The rename happens in place on the row: the
-                            // reference's ⌥⌘G puts the field where the title
-                            // was, so the reader's eye never leaves the list.
-                            // The wrapper takes its own id so a press inside the
-                            // field stops here instead of opening the session.
                             div()
                                 .id("session-rename")
                                 .debug_selector(|| String::from("session-rename"))
@@ -821,10 +727,6 @@ impl Shell {
                                 .flex_1()
                                 .into_any_element()
                         })
-                        // The trailing slot holds the hover actions and the age. Under
-                        // the pointer the buttons take the age's place, as the
-                        // reference swaps them, so the title is truncated before the
-                        // menu instead of painting underneath it.
                         .child(
                             div()
                                 .flex_none()
@@ -998,9 +900,6 @@ impl Shell {
                                         })
                                     },
                                 ))
-                                // The pinned row's marker: the reference's own
-                                // non-interactive star, which the pointer swaps out
-                                // for the actions.
                                 .when(pinned, |wrapper| {
                                     wrapper.child(
                                         div()
@@ -1092,9 +991,6 @@ impl Shell {
                         continue;
                     }
                     let restore_id = id.clone();
-                    // An archived row offers the same menu a live one does, from the
-                    // same hover-revealed ellipsis. Its archive cell reads "Unarchive",
-                    // because a chat in the archive cannot be archived again.
                     let menu_id = id.clone();
                     let items_id = id.clone();
                     let more_shell = cx.entity();
@@ -1115,9 +1011,6 @@ impl Shell {
                             .items_center()
                             .gap(px(8.0))
                             .hover(|row| row.bg(rgb(theme::hover())))
-                            // The same leading column the live rows use, empty: an
-                            // archived session is the same session, put away, so it
-                            // starts where they start.
                             .child(div().w(px(theme::TREE_ROW_LEAD)).h(px(6.0)).flex_none())
                             .child(icon(IconName::MessageSquare, 13.0, theme::faint()))
                             .child(
@@ -1201,11 +1094,6 @@ impl Shell {
     }
 
     /// The Workspaces heading and its three controls.
-    ///
-    /// Pinned ABOVE the scroller rather than made its first child: the reference
-    /// keeps the section title, the search, the sort and the add control in place
-    /// while the rows move under them, and a header that scrolls away leaves the
-    /// list looking like it has no name.
     fn workspace_tree_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let shell = cx.entity();
         let lang = self.state.lang;
@@ -1385,11 +1273,6 @@ impl Shell {
                                     });
                                 },
                             ))
-                            // The one setup action in this menu: it puts the
-                            // running app on PATH, which is what makes `bsh
-                            // tui`, `bsh config` and an editor's agent reachable
-                            // from a terminal. Last, because it is a one-shot
-                            // act rather than a preference a reader returns to.
                             .item(
                                 PopupMenuItem::new(cli_label.clone()).on_click(
                                     move |_, _window, cx| {
@@ -1402,11 +1285,6 @@ impl Shell {
                         }
                     }),
             )
-            // The row's flexible cell. The account menu's trigger is wrapped by
-            // the kit's popover, so a `flex_1` on the Button cannot claim the
-            // row's free width - the wrapper, not the button, is the flex item.
-            // This spacer holds that width, which parks the gear and the bin on
-            // the pane's trailing edge instead of letting them trail the label.
             .child(div().flex_1())
             .child(self.sidebar_icon_button(
                 "side-settings",

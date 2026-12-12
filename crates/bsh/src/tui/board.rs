@@ -1,29 +1,13 @@
 //! The inspector column: the design's third card.
-//!
-//! The adjusted workspace concept leads the column with the run the reader is
-//! watching: its verdict, the plan's progress, the files the turn patched, the
-//! phases it spent time on, and the model it resolved. Every field is already a
-//! fact this client holds - the open projection and the host's status - so this
-//! module paints state the app gathered rather than keeping a store of its own.
-//!
-//! It is a plain data structure in and rows out, so the layout can be checked
-//! without a terminal: lines() answers exactly the rows a frame of a given
-//! width and height would paint.
 
 use super::app::{cells, truncate};
 use super::skin::Tone;
 
 /// The narrowest frame that carries the inspector.
-///
-/// Below it the design drops the column rather than squeezing three panes onto
-/// a terminal too narrow to read them.
 pub(crate) const MIN_FRAME: usize = 128;
 
 /// The inspector's outer width on a frame frame cells wide, or None when
 /// the frame is too narrow to carry one.
-///
-/// The design's column is a little over a fifth of its canvas; the bound keeps
-/// it wide enough for the agent-mode line it carries at the top.
 pub(crate) fn width(frame: usize) -> Option<usize> {
     (frame >= MIN_FRAME).then(|| (frame * 23 / 100).clamp(26, 38))
 }
@@ -117,10 +101,6 @@ pub(crate) struct Board {
 
 /// The rows the inspector paints on a column width cells wide and rows
 /// tall.
-///
-/// Exactly rows rows come back - a short board is padded with blanks - because
-/// the frame composes columns row by row and a ragged column would shift the
-/// speaker on the row above it.
 pub(crate) fn lines(board: &Board, width: usize, rows: usize) -> Vec<Row> {
     let width = width.max(8);
     let mut painted: Vec<Row> = Vec::new();
@@ -129,9 +109,6 @@ pub(crate) fn lines(board: &Board, width: usize, rows: usize) -> Vec<Row> {
     painted.push(pad(vec![(" Run Context".to_string(), Tone::Cyan)], width));
     painted.push(rule(width));
     painted.push(pad(vec![(" Task Status".to_string(), Tone::Strong)], width));
-    // With no execution the plan itself is the state: a step in flight means
-    // the work is running, an all-finished plan means it completed, and an
-    // empty plan means nothing is under way.
     let planned = if board
         .plan
         .iter()
@@ -156,9 +133,6 @@ pub(crate) fn lines(board: &Board, width: usize, rows: usize) -> Vec<Row> {
         width,
     ));
 
-    // The plan's progress: finished steps against the ones the model wrote.
-    // With no plan the verdict is the progress: a completed run is 100%, a
-    // failed or idle one is 0%, a running one is drawn empty until it lands.
     let (done, total) = if board.plan.is_empty() {
         (usize::from(state == "Completed"), 1)
     } else {
@@ -172,9 +146,6 @@ pub(crate) fn lines(board: &Board, width: usize, rows: usize) -> Vec<Row> {
         )
     };
     painted.push(progress(done, total, width));
-    // The span the run took, under the bar it earned. One figure, not two:
-    // the inspector's Duration row already carries the same span, and a row
-    // that printed it twice read as a fraction that was never one.
     painted.push(pad(vec![(format!(" {elapsed}"), Tone::Muted)], width));
     painted.push(blank());
 
@@ -213,9 +184,6 @@ pub(crate) fn lines(board: &Board, width: usize, rows: usize) -> Vec<Row> {
         Some(task) => {
             for (index, phase) in task.phases.iter().enumerate() {
                 painted.push(phase_row(phase, width));
-                // The design threads a line between the phase marks. A
-                // terminal has no inter-row air, so the line takes a row of
-                // its own when the panel is tall enough to afford it.
                 if index + 1 < task.phases.len() && rows >= 30 {
                     painted.push(pad(vec![(" │".to_string(), Tone::Border)], width));
                 }

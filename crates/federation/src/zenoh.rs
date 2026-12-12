@@ -1,12 +1,4 @@
 //! The Zenoh transport: sealed frames addressed by Node id.
-//!
-//! Key space (ADR-009):
-//!
-//!   `bsh/v1/node/<node-key>/inbox`
-//!
-//! where node-key is the hex public key. The id is never the routing decision:
-//! a peer that can publish to a key is still refused by the receiving kernel.
-//! The key only says where a frame is delivered.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,10 +19,6 @@ pub const KEY_PREFIX: &str = "bsh/v1/node";
 pub const ANNOUNCE_KEY: &str = "bsh/v1/announce";
 
 /// How many inbox frames the transport buffers ahead of the router.
-///
-/// A slow router must not let a sender grow the process without bound, so the
-/// queue is bounded and overflow is dropped and logged. A frame is one sealed
-/// message; the cap is far above any healthy burst.
 const INGRESS_CAPACITY: usize = 1024;
 
 /// The announcement queue is smaller: announcements are periodic presence, and
@@ -38,11 +26,6 @@ const INGRESS_CAPACITY: usize = 1024;
 const ANNOUNCE_CAPACITY: usize = 256;
 
 /// The largest inbound frame this transport accepts.
-///
-/// A sealed control frame is small; resource bytes travel as a separate
-/// chunked stream, so this ceiling cannot truncate a legitimate transfer. The
-/// check runs on the transport sample BEFORE the payload is copied or decoded,
-/// so an oversized frame from an authenticated peer costs no allocation.
 pub const MAX_FRAME_BYTES: usize = 1 << 20;
 
 /// Announcements are smaller still: they carry presence metadata only.
@@ -130,9 +113,6 @@ impl ZenohTransport {
     }
 
     /// Subscribe to this Node's inbox.
-    ///
-    /// The returned inbox yields raw frames; decoding and verification happen
-    /// above the transport, where the envelope lives.
     pub async fn subscribe(&self) -> Result<Inbox, CapabilityError> {
         let key = inbox_key(&self.node)?;
         let subscriber = self
@@ -244,9 +224,6 @@ pub fn inbox_key(node: &NodeId) -> Result<String, CapabilityError> {
 }
 
 /// The filesystem- and key-expression-safe form of a Node id.
-///
-/// A base64 Node id contains "=", "+", and "/", and "/" is the key expression
-/// separator; the hex form is stable and cannot be mistaken for a hierarchy.
 pub fn node_key(node: &NodeId) -> Result<String, CapabilityError> {
     let bytes = STANDARD
         .decode(node.as_str())

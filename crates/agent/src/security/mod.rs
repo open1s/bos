@@ -59,23 +59,6 @@ impl WorkspaceValidator {
     }
 
     /// Resolve `path` inside the workspace, rejecting traversal and escapes.
-    ///
-    /// The contract (issue #308):
-    /// - rooted and Windows-specific escape forms (drive-relative, UNC,
-    ///   device namespace, alternate data streams) are refused before any
-    ///   filesystem access, on every host;
-    /// - with symlinks disallowed, EVERY existing component is checked, not
-    ///   just the final one;
-    /// - a write target that does not exist yet is validated against its
-    ///   deepest existing ancestor, so new files are not refused merely
-    ///   because canonicalize needs an existing target;
-    /// - the final resolved target must stay inside the canonical root.
-    ///
-    /// Residual threat model: validation and the caller's later open are two
-    /// operations, so a concurrent rename of an intermediate directory can
-    /// still race (TOCTOU). Tools that need a hard guarantee must open
-    /// relative to a directory handle with no-follow semantics; this
-    /// validator is the policy gate, not the kernel boundary.
     pub fn validate_path(&self, path: &str) -> Result<PathBuf, SecurityError> {
         let input_path = Path::new(path);
 
@@ -86,9 +69,6 @@ impl WorkspaceValidator {
             )));
         }
 
-        // Windows escape forms are refused on every host: a package or tool
-        // path must be workspace-relative, and these forms root or redirect
-        // it on Windows even though they look like ordinary names on Unix.
         if let Some(reason) = windows_escape_form(path) {
             return Err(SecurityError::OutsideWorkspace(format!(
                 "{}: {}",
@@ -122,9 +102,6 @@ impl WorkspaceValidator {
         // With symlinks disallowed, check every existing component of the
         // joined path, not only the input's final component.
         if !self.allow_symlinks {
-            // Walk only the components BELOW the workspace root: the root's
-            // own ancestors are the host's (macOS /var is a symlink to
-            // /private/var) and are established by the caller, not the input.
             if let Ok(relative) = full_path.strip_prefix(&self.workspace_root) {
                 let mut prefix = self.workspace_root.clone();
                 for component in relative.components() {
@@ -155,9 +132,6 @@ impl WorkspaceValidator {
             return Ok(normalized);
         }
 
-        // A non-existing write target: canonicalize the deepest existing
-        // ancestor and prove IT is contained; the remaining components are
-        // already traversal-free.
         let mut ancestor = full_path.as_path();
         while !ancestor.exists() {
             match ancestor.parent() {
@@ -220,8 +194,6 @@ impl WorkspaceValidator {
 }
 
 /// A Windows path form that roots or redirects a path, refused on every host.
-///
-/// Returns a human-readable reason, or None for an ordinary relative path.
 fn windows_escape_form(path: &str) -> Option<&'static str> {
     if path.starts_with("\\") || path.starts_with("//") {
         return Some("UNC or device namespace path");

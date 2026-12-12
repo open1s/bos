@@ -1,8 +1,4 @@
 //! Authorization policy using regorus (Rego/OPA) as the backend.
-//!
-//! Policies are written in Rego and evaluated by the regorus engine.
-//! The policy document can contain either traditional rule-based JSON
-//! (for backwards compatibility) or native Rego policies.
 
 use regorus::Engine;
 use serde::{Deserialize, Serialize};
@@ -13,12 +9,6 @@ use crate::error::{ResourceError, Result};
 
 thread_local! {
     /// Per-thread cache of the parsed Rego module.
-    ///
-    /// [regorus::Engine] is `Rc`-backed and therefore neither `Send` nor
-    /// `Sync`, so it cannot be stored in [`SharedPolicy`]. A thread-local
-    /// keeps one parsed engine per worker thread and rebuilds it only when the
-    /// policy source changes; parsing the module on every authorization call
-    /// dominated dispatch latency.
     static REGO_ENGINE: RefCell<Option<(String, Engine)>> = const { RefCell::new(None) };
 }
 

@@ -1,13 +1,4 @@
 //! The stat pills under the composer.
-//!
-//! Measured from the reference's `StatsPills` (round 102): a centred row of
-//! pills over a 12px gap, each a 14px glyph plus a `secondary - 1px` label with
-//! a `·` between its parts, and the usage pill opens the measured token dialog.
-//!
-//! A notice is a sentence rather than a figure, so it draws on a second centred
-//! row under the pills. On the pills' line, a long warning made flex shrink the
-//! time pill to zero width, and its label painted over the usage pill's total:
-//! fixed-size figures do not shrink, and the warning gets its own line.
 
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
@@ -21,10 +12,6 @@ use crate::theme;
 
 impl Shell {
     /// The reference's stat pills: the time pill first, then the usage pill.
-    ///
-    /// The reference's time pill is a plain span unless its timing projection
-    /// has values, and bsh models no per-step timings, so it stays that shape.
-    /// The usage pill is the button over the token dialog.
     pub(crate) fn render_statusbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let size = self.state.draft().global.general.content_font_size;
         let lang = self.state.lang;
@@ -33,12 +20,6 @@ impl Shell {
             .active_session()
             .map(|session| (session.turn_count(), session.step_count()))
             .unwrap_or((0, 0));
-        // The figures and a notice are two different readings, so they get two
-        // rows: a fixed-size pill is not something flex may shrink, and a
-        // sentence sharing the line with them shrank the time pill to zero width
-        // while its label painted over the usage pill. The stats line stays the
-        // single centred row the reference measures; the warning, which is a
-        // sentence rather than a figure, gets a line of its own underneath.
         let mut row = div()
             .debug_selector(|| "status-pills".to_string())
             .w_full()
@@ -77,12 +58,6 @@ impl Shell {
     }
 
     /// The warning line under the figures, with its recovery control.
-    ///
-    /// The notice is a sentence, so it owns a row: on the stats line it stole
-    /// width from the pills until the time pill was squeezed to nothing and its
-    /// label painted over the usage pill. Capped at the 560px text budget and
-    /// ellipsised, the warning can never widen the row past the chat column,
-    /// and Retry keeps its intrinsic width.
     fn status_notice_row(&self, size: u32, cx: &mut Context<Self>) -> Option<Div> {
         let notice = self.state.notice.clone();
         let prompt = self.state.notice_retry.clone();
@@ -99,9 +74,6 @@ impl Shell {
             .justify_center()
             .gap(px(theme::STAT_GAP));
         if let Some(notice) = notice {
-            // The 560px text budget ellipsises a longer sentence, so the whole
-            // warning stays readable on hover - the ellipsis hides the half that
-            // says what to check, not a decorative tail.
             let tip = notice.clone();
             row = row.child(
                 div()
@@ -259,9 +231,6 @@ impl Shell {
                 this.state.toggle_stat();
                 cx.notify();
             }));
-        // The panel rides beside the pill in a relative wrapper: the stat row is
-        // the last child of the centre column, so an absolute panel paints over
-        // the composer rather than under it.
         div()
             .relative()
             .flex_shrink_0()

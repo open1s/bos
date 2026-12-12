@@ -1,24 +1,4 @@
 //! ACP v1 wire types used by the Agent role.
-//!
-//! Only the shapes this adapter actually sends or accepts are modelled: the
-//! stable v1 surface from `docs/rfc/acp-shared-runtime.md` §8.3 - every
-//! agent-side method the published schema ships ungated (`initialize`,
-//! `authenticate`, `logout`, `session/new`, `session/load`, `session/resume`,
-//! `session/list`, `session/delete`, `session/close`, `session/set_mode`,
-//! `session/set_config_option`, `session/prompt`, `session/cancel`), the
-//! `session/update` notifications behind them, modes, the model selector and
-//! the client-side `session/request_permission`.
-//!
-//! What stays absent is what BSH cannot enforce: the client-side `fs/*`,
-//! `terminal/*` and `elicitation/*` callbacks (RFC §9.3) and the unstable
-//! methods the schema gates behind `unstable_*` features (`session/fork`,
-//! `session/status`, `providers/*`, proxy chains). Those are never advertised,
-//! and a client that calls one is told `method not found`.
-//!
-//! Wire names follow the published v1 schema
-//! (<https://agentclientprotocol.com/protocol/v1/overview>): JSON-RPC frames in
-//! [`super::super::jsonrpc`], camelCase members here, and `sessionUpdate` as the
-//! update discriminator.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -59,20 +39,10 @@ pub(crate) mod method {
     /// Request asking the client's user to decide a pending approval.
     pub(crate) const SESSION_REQUEST_PERMISSION: &str = "session/request_permission";
     /// General notification cancelling one outstanding request by its id.
-    ///
-    /// It is the protocol-wide cancellation, so a client that does not know a
-    /// session can still stop the request it is waiting on; `session/cancel`
-    /// remains the session-scoped form and both end the same turn.
     pub(crate) const CANCEL_REQUEST: &str = "$/cancel_request";
 }
 
 /// The mode vocabulary.
-///
-/// ACP modes are the one place an editor can switch how much a session may do,
-/// and BSH already has exactly that concept: the Host's permission mode, which
-/// every tool call is policed against. The ids are the Host's own strings, so a
-/// `session/set_mode` is a `ConfigureSession` command with the value the Host
-/// validates, and no adapter-private vocabulary sits between the two.
 pub(crate) mod mode {
     /// The Host's permission mode strings, in the order a picker draws them.
     pub(crate) fn all() -> [&'static str; 3] {
@@ -154,12 +124,6 @@ pub(crate) mod permission_option {
 }
 
 /// The `_meta` member that makes one tool call a question the reader answers.
-///
-/// ACP has no question kind, and a client that reads only the standard members
-/// sees an ordinary `other`-kind tool call. The protocol reserves `_meta` for
-/// exactly this kind of extension, so the marker rides there: a client that
-/// reads the key draws the options as buttons, and one that does not reads the
-/// same call it read before.
 pub(crate) mod ask_user {
     /// Key under a `tool_call` update's `_meta`.
     pub(crate) const META_KEY: &str = "bsh.askUser";
@@ -249,11 +213,6 @@ pub(crate) struct AgentCapabilities {
 }
 
 /// The session-management methods this adapter answers.
-///
-/// A capability is advertised by its presence, as the schema defines it: an
-/// absent member is a method the client must not call. Every member here is a
-/// method `server.rs` dispatches, so the advertisement and the dispatch cannot
-/// drift apart without a test failing.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionCapabilities {
@@ -314,13 +273,6 @@ impl InitializeResult {
             agent_capabilities: AgentCapabilities {
                 load_session: true,
                 prompt_capabilities: PromptCapabilities {
-                    // The Host takes pictures with a turn and checks them where
-                    // it checks the desktop's own paste, so an editor may send
-                    // them. Embedded context is the only channel context that
-                    // is not a file on disk has - an editor's terminal
-                    // selection, a buffer with unsaved edits - and an editor
-                    // that is told `false` sends a link the model cannot open
-                    // instead, so the turn loses the reader's own selection.
                     image: true,
                     audio: false,
                     embedded_context: true,
@@ -342,11 +294,6 @@ impl InitializeResult {
 }
 
 /// `initialize` params, as the CLIENT role sends them.
-///
-/// The server role inverts the same members: it reads a peer's
-/// [`InitializeParams`] and answers with [`InitializeResult`]. A connection
-/// between BSH and an external Agent is those two views of one exchange, so the
-/// wire names here are the same ones.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ClientInitializeParams {
@@ -359,24 +306,11 @@ pub(crate) struct ClientInitializeParams {
 }
 
 /// What this Client advertises to an external Agent.
-///
-/// Deliberately empty. ACP v1's optional client capabilities are the filesystem
-/// and terminal ones - callbacks the Agent uses to read, write and spawn through
-/// the Client. BSH may not advertise them until it can enforce their
-/// authorization and sandbox semantics (RFC §9.3), and an adapter that claimed
-/// them while refusing every call would be lying about what it can do. The
-/// struct exists rather than a `Value::Object` so advertising one later is a
-/// field plus its enforcement, not a hand-written JSON blob.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ClientCapabilities {}
 
 /// `initialize` result, as the CLIENT role reads it.
-///
-/// Every optional member is defaulted: an Agent that omits `agentCapabilities`,
-/// `agentInfo` or `authMethods` is a valid peer that simply says less, and a
-/// client that refused it would be insisting on fields the schema does not
-/// require.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ClientInitializeResult {
@@ -429,10 +363,6 @@ pub(crate) struct SessionNewResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) modes: Option<SessionModeState>,
     /// The configuration options the client may change, when this Host has any.
-    ///
-    /// Absent for a Host whose catalogue carries no models: an empty selector
-    /// is a control a reader can open and find nothing in, so the client is
-    /// told nothing rather than told nothing is available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) config_options: Option<Vec<SessionConfigOption>>,
 }
@@ -462,9 +392,6 @@ pub(crate) struct SessionModeState {
 }
 
 /// `session/load` params.
-///
-/// `session/load` is `session/new` for a session that already exists: the same
-/// working-directory and MCP members, plus the id to adopt.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionLoadParams {
@@ -544,11 +471,6 @@ pub(crate) struct SessionInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) updated_at: Option<String>,
     /// The `_meta` bag ACP reserves for a field its schema does not name.
-    ///
-    /// Archive state is such a field: the Host knows the difference between an
-    /// archived session and a deleted one, and v1 has no slot for it, so it
-    /// rides here rather than being dropped - a client that groups by it draws
-    /// the same two lists the window does.
     #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub(crate) meta: Option<Value>,
 }
@@ -573,9 +495,6 @@ impl SessionInfo {
 }
 
 /// `session/list` params.
-///
-/// Both members are optional: a client that sends `{}` gets the first page of
-/// every session, and one that names a `cwd` gets the rows that run there.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionListParams {
@@ -588,10 +507,6 @@ pub(crate) struct SessionListParams {
 }
 
 /// `session/list` result.
-///
-/// `nextCursor` is present exactly when a further page exists, and it names the
-/// last row this page carried: a token that advances the same list rather than a
-/// promise the next call may not keep.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionListResult {
@@ -626,10 +541,6 @@ pub(crate) struct SessionConfigSelectOption {
 }
 
 /// One settable session configuration option and its current state.
-///
-/// The adapter publishes one: the model selector. The `type` member is the
-/// payload discriminator the schema requires, and this adapter only ever sends
-/// `select`, so the payload is flat rather than an enum.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionConfigOption {
@@ -665,10 +576,6 @@ pub(crate) struct SetSessionConfigOptionParams {
 }
 
 /// The value of a configuration-option change.
-///
-/// The schema names the shape with a `type` discriminator and puts the value in
-/// a member beside it; clients in the wild also send the bare id, so both forms
-/// parse. A boolean toggle is not modelled because this adapter publishes none.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum ConfigOptionValue {
@@ -700,17 +607,6 @@ pub(crate) struct SetSessionConfigOptionResult {
 }
 
 /// One prompt content block, as far as this adapter inspects it.
-///
-/// The v1 schema sets the floor: every agent MUST take text and `resource_link`
-/// blocks in a prompt, and MUST take `image` blocks when it advertises
-/// `promptCapabilities.image`. This adapter does all three - text and links
-/// become the turn's words, an image becomes one of the Host's attachments -
-/// and takes `resource` (embedded) blocks too, because that is the only channel
-/// an editor has for context that is not a file on disk: Zed sends every file
-/// and selection an `@`-mention names inline once the agent advertises
-/// `promptCapabilities.embeddedContext`. Only `audio` is refused by name in
-/// [`super::super::server`], because the Host has no channel for it and a
-/// silently dropped block is worse than a named refusal.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PromptContentBlock {
@@ -800,10 +696,6 @@ pub(crate) struct SessionCancelParams {
 }
 
 /// `$/cancel_request` params.
-///
-/// The protocol-wide cancellation: the id is the one the cancelled request was
-/// sent with, in whichever form the client chose (`Id` is untagged, so a number
-/// and a string both parse into the same key the request table uses).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CancelRequestParams {
@@ -830,10 +722,6 @@ impl ContentChunk {
 }
 
 /// A place a tool call touched.
-///
-/// `path` is optional in the schema, and this adapter fills it only from a path
-/// the call itself declared, so an editor that jumps to the location gets an
-/// honest hint rather than a guess about which file a command touched.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ToolCallLocation {
@@ -856,11 +744,6 @@ pub(crate) struct AvailableCommand {
 }
 
 /// The argument model of an [`AvailableCommand`].
-///
-/// ACP v1 defines one variant, `unstructured`: the client lets the reader type
-/// words and the agent parses them. That is exactly how a Host skill is invoked,
-/// with the `/name` gesture and the reader's own words around it, so a skill is
-/// announced with this shape and no `hint`, because the words are the reader's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum AvailableCommandInput {
@@ -905,9 +788,6 @@ pub(crate) struct PlanEntry {
 }
 
 /// One update to the client's view of a session.
-// A projected call carries four strings, two optionals and the payload it was
-// called with; boxing it to even out the variants would cost an allocation per
-// tool call of a turn and buy a smaller enum no one keeps.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "sessionUpdate", rename_all = "snake_case")]
@@ -949,11 +829,6 @@ pub(crate) enum SessionUpdate {
         raw_input: Option<Value>,
         /// Adapter-to-client metadata, under the protocol's reserved `_meta`
         /// key.
-        ///
-        /// Only a marker BSH defines rides here - today the one that makes an
-        /// `ask_user` call a question (`ask_user`) - so a client that does not
-        /// read it sees exactly the call it saw before, and a client that does
-        /// reads the same standard members plus one extension.
         #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
         meta: Option<Value>,
     },
@@ -993,10 +868,6 @@ pub(crate) enum SessionUpdate {
         current_mode_id: String,
     },
     /// The session's title, or its last mutation time, changed.
-    ///
-    /// Only `title` is ever carried: the Host journals a rename, and a
-    /// timestamp it already stamps on every event would be this adapter
-    /// inventing a second clock.
     SessionInfoUpdate {
         /// The new title, when a rename is what changed.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1239,9 +1110,6 @@ mod tests {
         assert_eq!(value["toolCallId"], "e-1");
         assert_eq!(value["rawInput"]["path"], "src/main.rs");
         assert_eq!(value["locations"][0]["path"], "src/main.rs");
-        // A call with nothing to say to a client that reads `_meta` sends no
-        // `_meta` member at all, so the standard members stay exactly as the
-        // schema draws them.
         assert!(value.get("_meta").is_none(), "{value}");
 
         let plan = SessionUpdate::Plan {

@@ -27,10 +27,6 @@ impl PyStreamSender {
 #[pymethods]
 impl PyStreamSender {
     /// Push one reply chunk back to the caller.
-    ///
-    /// The bus buffers a fixed number of replies and only drains them after the
-    /// handler returns, so this never waits for capacity: waiting here would
-    /// hold the GIL on a parked Tokio worker and deadlock the query.
     fn send(&self, chunk: String) -> PyResult<()> {
         if let Some(tx) = &self.inner {
             match tx.try_send(Ok(chunk)) {
@@ -53,9 +49,6 @@ impl PyStreamSender {
     }
 
     /// Stop using this sender; later `send` calls are ignored.
-    ///
-    /// The reply stream itself ends when the handler returns, because the bus
-    /// drains buffered replies only then.
     fn close(&mut self) {
         self.inner = None;
     }
@@ -355,9 +348,6 @@ impl PyQueryable {
             >| {
                 let handler = handler.clone();
                 async move {
-                    // Keep a sender for reporting handler failures: an exception
-                    // raised by the Python handler must reach the caller as a
-                    // stream error instead of silently truncating the replies.
                     let error_tx = tx.clone();
                     let tx_wrapper = PyStreamSender::new(tx);
 

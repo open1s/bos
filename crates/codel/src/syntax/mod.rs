@@ -83,9 +83,6 @@ pub enum SyntaxFactKind {
 }
 
 /// Rust visibility written on a declaration or import.
-///
-/// This records the syntactic visibility modifier only. It does not calculate
-/// effective accessibility through ancestor modules, cfg selection, or re-exports.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RustVisibility {
     /// No explicit visibility modifier was present.
@@ -156,8 +153,6 @@ pub enum ParseLimitKind {
 }
 
 /// One structured Rust-style import path extracted from grammar nodes.
-///
-/// The path is syntactic evidence, not a resolved module or symbol identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImportFact {
     /// Lexical module scope containing the import, from outermost to innermost.
@@ -198,10 +193,6 @@ pub struct RelationFact {
 }
 
 /// One Rust module declaration extracted from the syntax tree.
-///
-/// `is_inline` distinguishes a module body in this file from an external
-/// `mod name;` declaration. This is syntactic evidence only; it does not
-/// establish that a corresponding module file exists.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RustModuleFact {
     /// Lexical module scope containing the declaration, outermost first.
@@ -212,9 +203,6 @@ pub struct RustModuleFact {
     pub is_inline: bool,
     /// Whether module-resolution-affecting attributes such as `cfg`, `cfg_attr`,
     /// or `path` are present.
-    ///
-    /// Documentation and lint attributes do not set this flag. The resolver
-    /// preserves uncertainty until relevant attributes are configuration-aware.
     pub has_resolution_attributes: bool,
     /// Exact source byte range of the module declaration.
     pub range: SourceRange,
@@ -252,10 +240,6 @@ pub struct ParseResult {
 }
 
 /// Input to a language provider.
-///
-/// The caller is responsible for reading bytes through `WorkspaceFs` and
-/// reserving their size through the shared `ScanBudget` before constructing
-/// this input. Providers never access the filesystem or execute project code.
 pub struct ParseInput<'a> {
     /// Host-supplied workspace identity.
     pub workspace_id: WorkspaceId,
@@ -343,11 +327,6 @@ pub trait LanguageProvider: Send + Sync {
     fn provider_version(&self) -> &'static str;
 
     /// Native Tree-sitter grammar used to compile queries for this provider.
-    ///
-    /// The default returns `None`, which keeps existing providers source
-    /// compatible but makes them ineligible for query registration. A provider
-    /// that returns a grammar must return the same grammar it uses to parse
-    /// documents.
     fn tree_sitter_language(&self) -> Option<tree_sitter::Language> {
         None
     }
@@ -356,10 +335,6 @@ pub trait LanguageProvider: Send + Sync {
     fn parse(&self, input: ParseInput<'_>) -> Result<ParseResult, ProviderError>;
 
     /// Parse with cooperative cancellation and per-file output limits.
-    ///
-    /// Providers should override this method to observe progress while parsing.
-    /// The default preserves compatibility for simple providers but can only
-    /// check the budget before and after their non-interruptible parse call.
     fn parse_with_control(
         &self,
         input: ParseInput<'_>,

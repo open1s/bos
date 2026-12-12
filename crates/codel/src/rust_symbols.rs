@@ -1,8 +1,4 @@
 //! Crate-root-aware Rust symbol catalog built from syntax facts and the module graph.
-//!
-//! This catalog preserves source scope and crate-root context. It deliberately
-//! does not perform compiler-equivalent name resolution, visibility checking,
-//! cfg evaluation, re-export expansion, or type-based method resolution.
 
 use std::path::PathBuf;
 
@@ -88,10 +84,6 @@ pub enum RustScopedSymbolError {
 }
 
 /// Build symbols in crate-root-specific module contexts.
-///
-/// A source file shared by multiple crate roots intentionally produces distinct
-/// symbol identities. Facts in function/block-local scopes are excluded because
-/// this module-level catalog cannot model their lexical visibility accurately.
 pub fn build_rust_scoped_symbols(
     parse_results: &[ParseResult],
     graph: &RustModuleGraph,

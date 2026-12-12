@@ -1,30 +1,4 @@
 //! Durable, workspace-scoped persistence for one evidence index generation.
-//!
-//! This is deliberately a separate layer: [`EvidenceIndex`] stays an in-memory
-//! contract and knows nothing about files or formats. The store owns the durable
-//! representation.
-//!
-//! # Isolation
-//!
-//! Each store root contains one directory per host-supplied [`WorkspaceId`]:
-//! `<root>/<workspace-id>/`. Two Git worktrees of the same repository therefore
-//! have separate snapshots even when they share one store root, and a snapshot
-//! whose embedded identity disagrees with the expected workspace is rejected.
-//!
-//! # Durability
-//!
-//! A save writes a checksummed envelope to a temporary file, fsyncs it, moves the
-//! current snapshot to `snapshot.prev.json`, and renames the temporary file into
-//! place. A failed or interrupted save never replaces a readable snapshot with a
-//! partial one. On load, a corrupt current generation falls back to the previous
-//! one and reports [`Recovery::PreviousGeneration`].
-//!
-//! # What is persisted
-//!
-//! Evidence only: workspace-relative paths, source fingerprints, provider and
-//! query identities, byte ranges, captures, coverage, and staleness. Source text
-//! is never written. Diagnostics are regenerated on the next index pass rather
-//! than persisted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -67,23 +41,6 @@ pub const IGNORE_EVERYTHING: &str =
 
 /// Create `dir` and leave a `.gitignore` in it that hides the folder and its
 /// contents from git.
-///
-/// The store lives inside the worktree (`.codel/store`) so it travels with the
-/// checkout it belongs to. Without an ignore file the whole index, and the
-/// workspace marker next to it, show up as untracked files in `git status` the
-/// moment the first index is written. The rule is `*`: it matches every name at
-/// every depth below the folder that carries it, so the ignore file ignores
-/// itself too and git reports nothing at all.
-///
-/// Idempotent and cheap: an existing ignore file is the reader's and is left
-/// untouched, so a narrower or extended rule survives. A directory that cannot
-/// be written is an error the caller may log; it must not fail the indexing that
-/// the directory exists for.
-///
-/// # Errors
-///
-/// Returns the I/O error when the directory cannot be created or the ignore
-/// file cannot be written.
 pub fn keep_untracked(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let file = dir.join(GITIGNORE);
@@ -103,9 +60,6 @@ pub struct IndexStore {
 
 impl IndexStore {
     /// Bind a store root to one workspace identity.
-    ///
-    /// `limits` is used only for an empty workspace; a persisted snapshot keeps
-    /// the limits it was validated under.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>, workspace_id: WorkspaceId, limits: IndexLimits) -> Self {
         Self {
@@ -122,12 +76,6 @@ impl IndexStore {
     }
 
     /// Persist one generated snapshot atomically.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::WorkspaceMismatch`] when the snapshot belongs to a
-    /// different workspace, and [`StoreError::Io`] when the directory, temporary
-    /// file, fsync, or rename fails.
     pub fn save(&self, snapshot: &IndexSnapshot) -> Result<(), StoreError> {
         if snapshot.workspace_id() != self.workspace_id {
             return Err(StoreError::WorkspaceMismatch {
@@ -183,11 +131,6 @@ impl IndexStore {
     }
 
     /// Load the newest readable generation for this workspace.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Corrupt`] when a snapshot exists but neither the
-    /// current nor the previous generation can be read and validated.
     pub fn load(&self) -> Result<LoadedIndex, StoreError> {
         let directory = self.workspace_dir();
         let current = directory.join(CURRENT_FILE);

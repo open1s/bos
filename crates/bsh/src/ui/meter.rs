@@ -1,11 +1,4 @@
 //! The composer's context meter.
-//!
-//! Measured from ContextMeter.module.css (round 103): a 14px ring beside the
-//! percentage under the composer card, opening a panel 8px above it on the menu
-//! surface. The panel's three buckets are the reference's own contextBreakdown
-//! heuristic, which its README documents as the context's composition rather
-//! than its provider-billed size - every figure in it carries the reference's
-//! own tilde.
 
 use gpui_kit::*;
 
@@ -33,9 +26,6 @@ impl Shell {
         let size = self.state.draft().global.general.content_font_size;
         let lang = self.state.lang;
         let open = self.state.meter_open;
-        // The breakdown prices every model-visible message, so it is read only
-        // while the panel that draws it is up: pricing the whole transcript for
-        // a panel nobody opened was a per-frame walk of the conversation.
         let breakdown = if open {
             self.state.context_breakdown()
         } else {
@@ -91,11 +81,6 @@ impl Shell {
     }
 
     /// The 14px ring: a full track with the reading's arc over it.
-    ///
-    /// GPUI has no arc primitive, so the ring is painted on a canvas. Both
-    /// circles are polylines at the reference's 2px stroke: the track in the
-    /// border-l3 colour and the arc, swept from twelve o'clock, in the tertiary
-    /// label colour.
     fn meter_ring(&self, percent: u64) -> impl IntoElement {
         let sweep = percent.min(100) as f32 / 100.0;
         let stroke = px(theme::METER_STROKE);
@@ -258,10 +243,6 @@ impl Shell {
             .child(bar)
             .child(rows);
         let panel = hairline_all(panel).border_color(rgb(theme::border_soft()));
-        // The wrapper spans the trigger. The panel hangs from the trigger's LEFT
-        // edge, not centred on it: the trigger now leads the status row, so a
-        // centred 264px panel ran off the column's left edge and lost its first
-        // characters ("system prompt" was drawn "ystem prompt").
         div()
             .absolute()
             .bottom(px(theme::stat_line_at(size)
@@ -314,11 +295,6 @@ impl Shell {
 }
 
 /// The reference's occupancy sentence, split on where the reading goes.
-///
-/// Its headBefore and headAfter are the halves of context.aria around a reading
-/// slot, so splitting bsh's own template on the same {percent} slot gives both
-/// halves without rendering the number twice: the English sentence opens with
-/// the figure and the Chinese one ends with it.
 fn headline_parts(lang: Lang) -> (String, String) {
     let template = crate::i18n::tr(lang, "context.aria");
     match template.split_once("{percent}") {

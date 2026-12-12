@@ -1,17 +1,6 @@
 //! Cross-platform OS abstraction seam.
-//!
-//! The resource layer is a high-level abstraction over OS resources that must
-//! behave identically (or degrade gracefully) across macOS, Linux, and Windows.
-//! Portable primitives come from `tokio` (`tokio::fs`, `tokio::process`,
-//! `tokio::net`), so most platform differences are already absorbed. Anything
-//! that genuinely differs by OS — process termination, signals, PID typing — is
-//! confined here so the rest of the crate never needs `#[cfg(...)]` branching.
 
 /// The host operating system the resource layer is running on.
-///
-/// Reported to agents via metadata so discovery can distinguish e.g. a file
-/// resource hosted on Windows from one on Linux, without the caller having to
-/// care about how each is implemented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Os {
     /// Linux.
@@ -61,11 +50,6 @@ impl std::fmt::Display for Os {
 }
 
 /// Terminal signal semantics for a process, normalized across platforms.
-///
-/// POSIX exposes a rich signal set (SIGTERM, SIGKILL, SIGINT, …); Windows only
-/// meaningfully supports unconditional termination (`TerminateProcess`). Rather
-/// than leak raw POSIX signal numbers through the abstraction, we describe
-/// *intent* and map it to platform specifics at the single point of use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Terminate {
     /// Graceful: request the process to exit (SIGTERM on Unix, TerminateProcess

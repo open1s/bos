@@ -1,29 +1,10 @@
 //! The right panel's workspace tree: listing, typing and mutation.
-//!
-//! This is the framework-free half of Workspace Files. It knows how to walk a
-//! directory, how a name maps onto an editor language, and how a row is
-//! created, renamed or deleted - and nothing about GPUI, so every rule here is
-//! testable against a scratch directory.
-//!
-//! Two properties are load-bearing and neither is a formatting detail:
-//!
-//! * Every path the panel touches is [`resolve`]d against the workspace root,
-//!   so a name built from user input cannot walk the panel out of its own
-//!   workspace. The check is lexical - `..` is collapsed before it is joined -
-//!   which is the right scope for a viewer the reader drives by hand; the agent
-//!   tools keep their own canonical check because they take paths from a model.
-//! * A file is classified before it is read. The editor is a text control, so
-//!   a binary or an oversized file is refused up front rather than being pasted
-//!   into a rope as mojibake.
 
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
 /// The directories the listing never descends into.
-///
-/// The same set the `@` reference lookup skips: version control, build output
-/// and dependency trees are noise in a file list and ruin its first paint.
 const SKIP: [&str; 7] = [
     ".git",
     ".jj",
@@ -39,9 +20,6 @@ const SKIP: [&str; 7] = [
 const MAX_ROWS: usize = 2_000;
 
 /// The largest file the editor will open, in bytes.
-///
-/// Past this the rope would cost more than the reading is worth and the frame
-/// would stall on the read, so the panel refuses and says why instead.
 pub(crate) const MAX_OPEN_BYTES: u64 = 4 * 1024 * 1024;
 
 /// One row of the panel's listing.
@@ -71,18 +49,6 @@ pub(crate) enum Kind {
 }
 
 /// Join a path onto a workspace root without ever leaving it.
-///
-/// `rel` is collapsed lexically and refused outright when it does not stay
-/// under `root`: a rooted or prefixed path is rejected, and a `..` component
-/// that would climb out of the root is rejected rather than clamped, so a
-/// traversal attempt reads as a refusal instead of quietly landing elsewhere.
-/// Every read and write the panel performs goes through this, which is what
-/// keeps a name typed into the rename field inside the workspace.
-///
-/// The check is lexical, so a symlink inside the workspace that points out of
-/// it is followed. That is the right scope for a viewer the reader drives by
-/// hand; the agent's own file tools take paths from a model and keep their
-/// canonical check for that reason.
 pub(crate) fn resolve(root: &Path, rel: &Path) -> Option<PathBuf> {
     let mut out = root.to_path_buf();
     for component in rel.components() {
@@ -102,11 +68,6 @@ pub(crate) fn resolve(root: &Path, rel: &Path) -> Option<PathBuf> {
 }
 
 /// One directory's rows, directories first and each group by name.
-///
-/// Hidden entries are skipped unless asked for; the skipped directories are
-/// skipped by name; and the listing is capped. A directory that cannot be read
-/// is an error the caller reports, not an empty listing the reader has to
-/// guess at.
 pub(crate) fn list(dir: &Path, show_hidden: bool) -> io::Result<Vec<Row>> {
     let mut rows: Vec<Row> = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -143,10 +104,6 @@ pub(crate) fn list(dir: &Path, show_hidden: bool) -> io::Result<Vec<Row>> {
 }
 
 /// How a file of this name and size opens in the panel.
-///
-/// The extension decides the language and the image family; the size decides
-/// whether an otherwise editable file is refused, because the editor is a
-/// rope and a 40MB log would be pasted into one.
 pub(crate) fn kind_for(name: &str, size: u64) -> Kind {
     if size > MAX_OPEN_BYTES {
         return Kind::Opaque;
@@ -160,19 +117,6 @@ pub(crate) fn kind_for(name: &str, size: u64) -> Kind {
 }
 
 /// The tree-sitter language id a filename maps to, or none for plain text.
-///
-/// The ids are exactly the ones the kit's registry registers - the same list
-/// `gpui-component`'s `Language` enum builds in - because a name the registry
-/// does not know resolves to a config with no grammar, which is a file that
-/// opens unhighlighted while looking like it should not. `tree-sitter-languages`
-/// is what makes the whole list real; see the dependency note in Cargo.toml.
-///
-/// A name is matched in three steps, in this order:
-/// 1. the bare file name, for the extensionless files a language owns
-///    (`Makefile`, `CMakeLists.txt`),
-/// 2. the extension after the last dot, case-blind,
-/// 3. nothing - an unknown extension is PLAIN TEXT, not a guess. The editor
-///    still opens it, edits it and saves it; it simply does not colour it.
 pub(crate) fn language_for(name: &str) -> Option<&'static str> {
     if let Some(language) = language_for_name(name) {
         return Some(language);
@@ -185,11 +129,6 @@ pub(crate) fn language_for(name: &str) -> Option<&'static str> {
 }
 
 /// The languages a whole file name owns, for files that carry no extension.
-///
-/// Compared with `eq_ignore_ascii_case` rather than against a lowercased copy:
-/// this runs once per visible row per frame through the row's glyph, and an
-/// allocation per row per frame is exactly the kind of cost a listing pays for
-/// without anyone seeing it.
 fn language_for_name(name: &str) -> Option<&'static str> {
     let same = |candidate: &str| name.eq_ignore_ascii_case(candidate);
     if same("makefile") || same("gnumakefile") || same("bsdmakefile") {
@@ -201,9 +140,6 @@ fn language_for_name(name: &str) -> Option<&'static str> {
     if same("cargo.lock") {
         return Some("toml");
     }
-    // The kit has no Dockerfile, nginx, terraform or justfile grammar, so those
-    // names stay plain text rather than claiming a language the registry would
-    // then fail to parse.
     None
 }
 
@@ -272,10 +208,6 @@ pub(crate) fn image_extension(name: &str) -> bool {
 }
 
 /// Whether a path names a Markdown document the pane can also render.
-///
-/// The source stays the editable truth (comments, save, undo), so this only
-/// decides whether the tab OPENS on the rendered document and which glyph the
-/// strip's preview control offers; an unknown extension is not a guess.
 pub(crate) fn is_markdown(rel: &Path) -> bool {
     rel.extension()
         .and_then(|ext| ext.to_str())
@@ -291,11 +223,6 @@ pub(crate) fn is_svg(rel: &Path) -> bool {
 }
 
 /// Whether the bytes are text the editor can hold.
-///
-/// NUL in the first 8KiB is the portable test: a UTF-8 file never contains
-/// one, and every binary format the panel will meet either starts with them or
-/// settles into them quickly. A file that is not valid UTF-8 is refused too,
-/// because the rope stores strings and lossy replacement would corrupt a save.
 pub(crate) fn is_text(bytes: &[u8]) -> bool {
     let probe = &bytes[..bytes.len().min(8 * 1024)];
     !probe.contains(&0) && std::str::from_utf8(bytes).is_ok()
@@ -480,14 +407,6 @@ mod tests {
     }
 
     /// Every grammar the kit COMPILED IN is reachable from a file name.
-    ///
-    /// This is the contract the panel needs and the one that was silently
-    /// missing: `tree-sitter-languages` can be off - the kit then registers the
-    /// same language NAMES with no grammar behind them - so a table that maps
-    /// extensions to ids proves nothing on its own. The list below is
-    /// `gpui-component`'s own `Language` enum; a name missing from it is a
-    /// language the editor cannot highlight at all, so the two have to be kept
-    /// in step by hand.
     #[test]
     fn every_bundled_grammar_has_an_extension() {
         const GRAMMARS: [&str; 34] = [

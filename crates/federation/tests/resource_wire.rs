@@ -356,9 +356,6 @@ async fn duplicate_and_out_of_order_chunks_are_rejected() {
         ResourceStreamMessage::Chunk { seq: 0, .. }
     ));
 
-    // Forge as the provider itself. The transport joins under a throwaway id so
-    // it does not replace the provider's real inbox; the signature, not the
-    // transport, is what names the sender.
     let (provider_transport, _keepalive) = setup.network.join(identity(54).node_id());
     for message in [
         ResourceStreamMessage::Chunk {

@@ -97,9 +97,6 @@ impl CapabilityProvider for NativeToolProvider {
             });
         }
 
-        // Resolve the surface before validating, so an unknown capability is a
-        // NotFound rather than a schema complaint about a tool that does not
-        // exist.
         let sync_tool = self.registry.get(&name);
         let async_tool = if sync_tool.is_none() {
             self.registry.get_async(&name)
@@ -122,9 +119,6 @@ impl CapabilityProvider for NativeToolProvider {
         self.remember(&invocation, &name);
 
         let outcome = if let Some(tool) = sync_tool {
-            // A synchronous body must not occupy an async worker: it may block
-            // for as long as a process takes. It runs on the blocking pool,
-            // and a deadline that expires first is reported as a timeout.
             let body = Arc::clone(&tool);
             let input = call.input.clone();
             let join = tokio::task::spawn_blocking(move || body.run(&input));
@@ -177,9 +171,6 @@ impl CapabilityProvider for NativeToolProvider {
         self.forget(&invocation);
         let value = outcome?;
 
-        // A call that was cancelled while it ran still produced a value; the
-        // caller asked for it to stop, so report the stop rather than a result
-        // it will discard.
         if call.context.cancelled() {
             return Err(CapabilityError::Cancelled);
         }
@@ -209,9 +200,6 @@ impl CapabilityProvider for NativeToolProvider {
 }
 
 fn invalid(error: &ToolError) -> CapabilityError {
-    // The message keeps the offending field (the tool error's Display names
-    // it), so a caller that only has the capability error still knows which
-    // argument to repair.
     CapabilityError::Invalid {
         message: error.to_string(),
     }

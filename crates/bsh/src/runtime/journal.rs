@@ -1,11 +1,4 @@
 //! Durable Runtime Event Journal (RFC-013).
-//!
-//! The journal is the source of replayable committed facts. The in-process
-//! dispatch to subscribers is best effort: a subscriber that falls behind can
-//! always recover committed events by replaying from its last cursor.
-//!
-//! Every append is written and synced before it becomes visible to memory or
-//! to a subscriber, so "published" never means "maybe on disk".
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -209,11 +202,6 @@ impl Journal {
     }
 
     /// Append one fact. Returns only after the bytes are synced.
-    ///
-    /// Publication is a separate step ([`Journal::publish`]) so the Host can
-    /// fold the event into its projections first: a client that reacts to an
-    /// event by querying must never observe a projection that lags the fact it
-    /// just received.
     pub fn append(&self, draft: EventDraft) -> Result<EventEnvelope, JournalError> {
         let mut inner = self.inner.lock().expect("journal lock");
         let sequence = inner.head + 1;
@@ -236,10 +224,6 @@ impl Journal {
             line: (sequence as usize).saturating_add(1),
             detail: format!("event cannot be serialized: {error}"),
         })?;
-        // The record and its separator go out in one write: an append is
-        // atomic under `O_APPEND`, so a process that dies mid-append can never
-        // leave a complete record without its newline for the next Host to
-        // glue its own first record onto.
         let mut record = Vec::with_capacity(line.len() + 1);
         record.extend_from_slice(&line);
         record.push(b'\n');
@@ -255,10 +239,6 @@ impl Journal {
     }
 
     /// Dispatch one already-committed event to live subscribers.
-    ///
-    /// A slow subscriber is disconnected rather than allowed to make the Host
-    /// drop a committed event; it can recover everything by replaying from its
-    /// last cursor.
     pub fn publish(&self, envelope: &EventEnvelope) {
         let mut inner = self.inner.lock().expect("journal lock");
         inner
@@ -267,9 +247,6 @@ impl Journal {
     }
 
     /// Register a subscriber with a gap-free replay-to-live handoff.
-    ///
-    /// The replay slice and the live sender are installed under the same lock
-    /// that appends take, so no event can fall between them.
     pub fn subscribe(&self, cursor: Option<u64>) -> Result<Subscription, SubscriptionError> {
         let mut inner = self.inner.lock().expect("journal lock");
         let head = inner.head;
@@ -382,11 +359,6 @@ fn read_events(path: &Path) -> Result<Vec<EventEnvelope>, JournalError> {
     let mut events = Vec::new();
     for (index, chunk) in chunks.iter().enumerate() {
         let line = chunk.trim_end_matches('\n');
-        // A crash between an event and its trailing newline leaves an
-        // unterminated last line, whether or not the bytes happen to be a
-        // complete record. That event was never acknowledged to its writer, so
-        // dropping it is the honest recovery; the tail is truncated so the next
-        // append starts from a clean line. Only whole lines can be unterminated.
         if !chunk.ends_with('\n') {
             match parse_line(line) {
                 Err(error) => log::warn!(
@@ -429,12 +401,6 @@ fn read_events(path: &Path) -> Result<Vec<EventEnvelope>, JournalError> {
 }
 
 /// Parse one physical line into the events it carries, in order.
-///
-/// A committed line normally carries exactly one event. A process that died
-/// between a record and its newline used to leave a complete record, and the
-/// next Host's first append landed on that same line; every value that parses
-/// cleanly is returned so such a line stays usable. Anything after the last
-/// complete value is an error, never a silent drop.
 fn parse_line(line: &str) -> Result<Vec<EventEnvelope>, serde_json::Error> {
     let mut events = Vec::new();
     for item in serde_json::Deserializer::from_str(line).into_iter::<EventEnvelope>() {

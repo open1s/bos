@@ -1,10 +1,4 @@
 //! bsh own capabilities, declared through the framework plugin registry.
-//!
-//! `agent::plugins` is the host-side extension seam: a `Plugin` contributes
-//! tools, panels and commands, and `PluginRegistry` is where they land with an
-//! owner recorded against every item. bsh capabilities - the shell, the file
-//! tools and the plan tool - are exactly such bundles, so they are declared
-//! here and the registry, not a second list, is what the agent is built from.
 
 use std::sync::Arc;
 
@@ -54,11 +48,6 @@ impl Plugin for Bundle {
 }
 
 /// Install the enabled bundles and report every bundle, grouped by owner.
-///
-/// A bundle named in the disabled list is left out of the registry, so the
-/// tools it would have contributed never reach the agent; it is still
-/// reported, with no tools and enabled false, because the pane has to list it
-/// to switch it back on.
 pub(crate) fn install(
     bundles: Vec<Bundle>,
     disabled: &[String],
@@ -69,9 +58,6 @@ pub(crate) fn install(
         if disabled.iter().any(|name| name == bundle.name) {
             continue;
         }
-        // The registry rolls a conflicting bundle back whole; the host must
-        // surface that failure, not discard it and report the bundle enabled
-        // with none of its tools installed (issue #328).
         if let Err(error) = registry.install(bundle) {
             log::warn!("plugin bundle '{}' failed to install: {error}", bundle.name);
             failures.insert(bundle.name.to_string(), error.to_string());

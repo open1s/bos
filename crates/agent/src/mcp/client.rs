@@ -169,10 +169,6 @@ impl McpClient {
     }
 
     /// Create an HTTP client whose requests carry `headers`.
-    ///
-    /// This is the credential path: the settings entry's `headers` ride on every
-    /// JSON-RPC request, so a server that answers 401 without an API key works
-    /// without a second auth scheme in the client.
     pub fn connect_http_with_headers(
         base_url: impl Into<String>,
         headers: Vec<(String, String)>,
@@ -213,9 +209,6 @@ impl McpClient {
                 "initialize",
                 Some(serde_json::json!({
                     "protocolVersion": super::protocol::PROTOCOL_VERSION,
-                    // Advertise only what this client implements. Roots and
-                    // sampling were declared but never answered, so a server
-                    // that used them waited forever for a reply.
                     "capabilities": {},
                     "clientInfo": {
                         "name": "brainos-agent",
@@ -253,12 +246,6 @@ impl McpClient {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         *self.state.lock().unwrap() = ConnectionState::Connected;
 
-        // The handshake is complete: the server answered `initialize` and is
-        // ready for requests. The `initialized` notification is a courtesy the
-        // spec asks the client to send, so a server that rejects it (some parse
-        // `id` as required and answer 400) must not make a working connection
-        // look dead - the pool would drop a server whose `tools/list` already
-        // answers. A transport that is really gone surfaces on the next call.
         let notified = self.notify("notifications/initialized", None).await;
         if let Err(error) = notified {
             *self.last_error.lock().unwrap() = Some(error.to_string());
@@ -500,9 +487,6 @@ impl McpClient {
         method: &str,
         params: Option<serde_json::Value>,
     ) -> Result<JsonRpcResponse, McpError> {
-        // A retired connection's response stream is ambiguous: a late reply
-        // to the abandoned request could be misattributed to this one. Refuse
-        // until restart() re-establishes the exchange (issue #331).
         if self.retired.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(McpError::Protocol(
                 "MCP connection retired after an abandoned request; restart the server before calling again"
@@ -571,11 +555,6 @@ impl McpClient {
                         continue;
                     };
                     if message.get("method").is_some() {
-                        // A server-initiated request or notification. This
-                        // client implements no server requests, so a request
-                        // is answered with JSON-RPC's "method not found"
-                        // instead of being dropped (which left the server
-                        // waiting).
                         if let Some(request_id) = message.get("id")
                             && !request_id.is_null()
                         {
@@ -584,9 +563,6 @@ impl McpClient {
                                 .and_then(serde_json::Value::as_str)
                                 .unwrap_or("");
                             let reply = if method == "ping" {
-                                // `ping` is the one request either peer
-                                // may send; it must be answered, not
-                                // refused.
                                 serde_json::json!({
                                     "jsonrpc": "2.0",
                                     "id": request_id.clone(),
@@ -749,10 +725,6 @@ for _ in sys.stdin:
     }
 
     /// A server that answers requests but rejects notifications with 400.
-    ///
-    /// This is the llm-broker behaviour that made an otherwise usable server
-    /// look disconnected: it parses the id as required, so the spec's
-    /// notifications/initialized (which has none) is a parse error to it.
     fn serve_rejecting_notifications() -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");

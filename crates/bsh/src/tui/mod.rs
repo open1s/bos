@@ -1,8 +1,4 @@
 //! The terminal interface (RFC-015) as a client of the Runtime Host.
-//!
-//! The loop is intentionally dumb: pump committed events, paint a frame, wait
-//! briefly for a key. All state lives on the Host, so a TUI that stalls, is
-//! suspended or is killed loses nothing but its own view.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -27,19 +23,11 @@ mod term;
 /// Attach to the Host that serves `data_dir` and run the interface until the
 /// user quits. Returns `Err` only when the client cannot continue (no Host, a
 /// closed connection or a terminal failure).
-///
-/// `workspace` is the folder this client offers in its `@` list: it is the
-/// root the Host was handed, so the terminal lists the folder the window would
-/// open instead of whichever directory the shell happened to inherit.
 pub(crate) fn run(
     data_dir: &Path,
     session: Option<SessionId>,
     workspace: Option<PathBuf>,
 ) -> Result<(), String> {
-    // The frame owns the screen, so nothing else may write to the terminal: a
-    // child process or a background thread that prints to stderr lands on top
-    // of the composer. Stderr moves to a log file before the Host starts, which
-    // is before anything can inherit it.
     #[cfg(unix)]
     let mut log = StderrLog::capture(data_dir);
     let outcome = attach_and_run(data_dir, session, workspace);
@@ -68,31 +56,18 @@ fn attach_and_run(
     session: Option<SessionId>,
     workspace: Option<PathBuf>,
 ) -> Result<(), String> {
-    // The terminal is asked what it can paint a picture with before the event
-    // loop reads a key: the query reads the terminal's reply from the same
-    // standard input the keys come from, so it has to go first. Whether it
-    // answers Kitty, iTerm2, Sixel or nothing at all is the difference between
-    // an opened screenshot a reader can read and a column of half blocks.
     let graphics = images::Graphics::detect();
     let mut app =
         app::App::connect(data_dir, session, workspace).map_err(|error| error.to_string())?;
     app.use_graphics(graphics);
     let mut terminal = term::Terminal::new().map_err(|error| format!("terminal: {error}"))?;
     let outcome = event_loop(&mut app, &mut terminal);
-    // The composer is client state, not a Host fact: the last line typed for a
-    // session is stored once more before the frame is released, so quitting
-    // never loses a draft the next launch would have restored.
     app.persist_preferences();
     terminal.restore();
     outcome
 }
 
 /// This process's stderr, moved to a file while the interface runs.
-///
-/// The words a child process or a background thread prints would otherwise be
-/// drawn over the frame - an MCP server's own log line lands on the composer -
-/// so they are kept in a file the reader can go back to instead of in the cells
-/// the frame owns. Windows keeps its own handle arithmetic and is left alone.
 #[cfg(unix)]
 struct StderrLog {
     path: PathBuf,
@@ -103,10 +78,6 @@ struct StderrLog {
 #[cfg(unix)]
 impl StderrLog {
     /// Move stderr to `data_dir/tui.log`.
-    ///
-    /// `None` when that cannot be done, in which case stderr stays where it
-    /// was: an unwritable log must not stop the interface, and it must not
-    /// silence anything either.
     fn capture(data_dir: &Path) -> Option<Self> {
         use std::os::unix::io::AsRawFd;
 
@@ -203,10 +174,6 @@ fn event_loop(app: &mut app::App, terminal: &mut term::Terminal) -> Result<(), S
                     })
                     .collect();
                 frame.render_widget(Paragraph::new(lines).style(app.page_style()), area);
-                // The picture the reader opened is painted over the blank body
-                // its card left, and only after the rows: the terminal's own
-                // protocol writes escape sequences into the cells, which the
-                // rows' own text filter must never see.
                 app.paint_picture(frame);
                 if let Some((row, column)) = cursor {
                     frame.set_cursor_position((column as u16, row as u16));
@@ -220,9 +187,6 @@ fn event_loop(app: &mut app::App, terminal: &mut term::Terminal) -> Result<(), S
         // user is not typing; the Host, not this loop, drives the turn.
         match terminal.next_key(Duration::from_millis(60)) {
             Ok(Some(key)) => {
-                // Clearing per event makes the screen flicker: a clear and a
-                // full rewrite are two visible states. It is a repair for a
-                // drifted emulator, so it is asked for, not automatic.
                 repaint = key == term::Key::Ctrl('l');
                 app.handle_key(key);
                 // Handle the rest of a burst before the next frame; the routing

@@ -1,7 +1,4 @@
 //! Node.js bindings for the bos agent framework.
-//!
-//! Exposes the agent, bus, configuration, MCP, and plugin surfaces as napi
-//! classes so JavaScript programs can build agents and message over the bus.
 #![warn(missing_docs)]
 
 use napi::Unknown;
@@ -14,11 +11,6 @@ pub(crate) type StringHandlerSlot =
   Arc<Mutex<Option<Arc<ThreadsafeFunction<String, Unknown<'static>>>>>>;
 
 /// Lock `mutex`, recovering the guard if a panic poisoned it.
-///
-/// A panic must never unwind across the N-API boundary, and every mutex in this
-/// crate guards an `Option<Arc<..>>` slot whose value stays usable after a
-/// panic, so silently recovering is both safe and strictly better than
-/// `unwrap()` aborting the host process.
 pub(crate) fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
   mutex
     .lock()
@@ -26,10 +18,6 @@ pub(crate) fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Call a JavaScript string handler and await its result.
-///
-/// A handler may be `async`: the returned promise is awaited instead of being
-/// stringified into `"[object Promise]"` (which is what a plain
-/// `coerce_to_string` does).
 pub(crate) async fn call_js_string_handler(
   handler: &ThreadsafeFunction<String, Unknown<'static>>,
   input: String,
@@ -88,10 +76,6 @@ pub(crate) async fn call_js_string_handler(
 }
 
 /// Convert a JavaScript millisecond count into a duration.
-///
-/// `i64 as u64` wraps a negative count into a duration of centuries, so a
-/// caller passing `-1` would effectively wait forever instead of getting an
-/// error for its mistake.
 pub(crate) fn millis_from_js(name: &str, value: i64) -> napi::Result<std::time::Duration> {
   u64::try_from(value)
     .map(std::time::Duration::from_millis)

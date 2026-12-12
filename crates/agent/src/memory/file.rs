@@ -1,19 +1,4 @@
 //! File-backed memory on the durable record kernel (issues #341, #342, #344).
-//!
-//! [`FileMemory`] is the compatibility handle; [`FileRepository`] is the
-//! commit-guaranteed API behind it. Both route through ONE shared store per
-//! canonical storage identity: a process-wide registry keyed by
-//! [`hostkit::coord::canonical_identity`] gives every handle to the same file
-//! the same cache and the same async write gate, and every commit additionally
-//! takes the cross-process [`hostkit::coord::FileLock`], re-reads the durable
-//! snapshot, applies the mutation and commits through
-//! [`hostkit::durable::commit`] BEFORE publishing to the cache. A failed
-//! commit leaves live and durable state identical and returns a typed error.
-//!
-//! Compatibility: the legacy [`MemoryStore`] methods stay best-effort adapters
-//! (they log and degrade exactly as before, so existing consumers keep their
-//! signatures); the `try_*` methods and [`FileRepository`] carry the commit
-//! guarantee. New production callers use the fallible surface.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -41,10 +26,6 @@ fn registry() -> &'static RwLock<HashMap<PathBuf, std::sync::Weak<SharedStore>>>
 }
 
 /// One coordinated store per canonical storage identity (issue #341).
-///
-/// Every handle to the same file shares this state: one cache, one async write
-/// gate, one capacity. The cross-process lock is taken per commit, so two
-/// processes also serialize their read-modify-write cycles.
 pub(crate) struct SharedStore {
     path: PathBuf,
     records: RwLock<Vec<MemoryRecord>>,
@@ -91,9 +72,6 @@ impl SharedStore {
     ) -> Result<T, MemoryError> {
         let _serial = self.write_gate.lock().await;
         let _cross_process = FileLock::acquire(&self.path)?;
-        // Under the lock the file is the authority: another process may have
-        // committed since our last read. Re-reading here is what makes the
-        // merge conflict-safe instead of last-writer-wins.
         let mut records = read_durable(&self.path, &self.default_scope)?;
         let outcome = apply(&mut records)?;
         self.enforce_capacity(&mut records);
@@ -215,12 +193,6 @@ fn shared_for(path: &Path, default_scope: &MemoryScope) -> Result<Arc<SharedStor
 }
 
 /// A file-backed memory handle on the shared, coordinated store.
-///
-/// Opening the same canonical path twice yields two handles over ONE store:
-/// no stale snapshots, no lost updates (issue #341). The legacy
-/// [`MemoryStore`] surface is a best-effort adapter; [`FileMemory::try_add`],
-/// [`FileMemory::try_remove`], [`FileMemory::try_clear`] and
-/// [`FileMemory::repository`] carry the durable-commit guarantee.
 pub struct FileMemory {
     shared: Arc<SharedStore>,
     /// The path the caller opened, kept for the legacy `path()` contract.
@@ -239,11 +211,6 @@ impl std::fmt::Debug for FileMemory {
 
 impl FileMemory {
     /// Open (or create) a store backed by `path`, unscoped.
-    ///
-    /// A missing file yields an empty store. A file whose lines do not parse
-    /// returns [`std::io::ErrorKind::InvalidData`], naming the offending line,
-    /// rather than silently dropping data. Legacy bare-item lines migrate to
-    /// records on read (issue #344).
     pub async fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
         Self::open_scoped(path, MemoryScope::user("local"), None)
             .await
@@ -256,12 +223,6 @@ impl FileMemory {
     }
 
     /// Open a store with an explicit storage scope and viewer (issue #340).
-    ///
-    /// `default_scope` is the store's identity: legacy lines migrate into it
-    /// and it bounds what the store holds. The WRITE scope is the viewer's own
-    /// scope when one is given (a session writes session records, never
-    /// workspace-wide ones), else the storage scope. Reads are restricted to
-    /// the viewer's permitted chain.
     pub async fn open_scoped(
         path: impl AsRef<Path>,
         default_scope: MemoryScope,
@@ -297,9 +258,6 @@ impl FileMemory {
     }
 
     /// Cap the store at `max_items`, evicting the oldest on overflow.
-    ///
-    /// The cap belongs to the shared store: every handle to the same canonical
-    /// path observes it (issue #341).
     #[must_use]
     pub fn with_max_items(self, max_items: usize) -> Self {
         *self
@@ -321,9 +279,6 @@ impl FileMemory {
     }
 
     /// Install a commit gate for fault injection (tests and chaos drills).
-    ///
-    /// The gate is shared by every handle to this storage identity, so an
-    /// injected failure is observed by all of them.
     #[must_use]
     pub fn with_commit_gate(self, gate: Arc<dyn CommitGate>) -> Self {
         *self

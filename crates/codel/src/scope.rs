@@ -1,15 +1,4 @@
 //! Tenant, user, session, and workspace access boundaries.
-//!
-//! Every retrievable unit carries an [`Acl`]: who owns it, how widely it may
-//! be shared, and which workspace it belongs to. A query carries an
-//! [`AccessContext`]. [`AccessContext::allows`] is the single authority that
-//! decides whether a unit may be returned. Retrieval, context assembly, and
-//! the Elasticsearch-compatible surface all filter through it, so a unit
-//! invisible to one caller is never leaked by another code path.
-//!
-//! Boundaries are enforced by identity comparison, not by path prefix or
-//! string matching. Cross-tenant access is always denied, including for
-//! [`Visibility::Tenant`] and [`Visibility::Workspace`] units.
 
 use std::{fmt, str::FromStr};
 
@@ -171,9 +160,6 @@ impl AccessContext {
     }
 
     /// Whether this context may see a unit with the supplied ACL.
-    ///
-    /// Denial is the default: a workspace-derived unit is invisible when the
-    /// requester is in another workspace, and nothing crosses a tenant.
     #[must_use]
     pub fn allows(&self, acl: &Acl) -> bool {
         if acl.owner.tenant != self.owner.tenant {

@@ -1,14 +1,4 @@
 //! Deterministic, explainable hybrid retrieval (issue #345).
-//!
-//! No vector database, no native dependency: Unicode-normalized tokens with
-//! CJK character n-grams, BM25 term-frequency ranking, scope/kind/metadata
-//! filtering BEFORE ranking, kind/recency/verification features, per-hit score
-//! explanations, and a token-budgeted top-K. Every step is deterministic for a
-//! given corpus and clock, so recall is reproducible and auditable.
-//!
-//! The legacy [`super::MemoryStore::search`] ranking stays untouched for the
-//! binding fixtures; this module is the new `recall` seam the agent prompt
-//! path uses.
 
 use serde::{Deserialize, Serialize};
 
@@ -110,10 +100,6 @@ fn fold_width(c: char) -> char {
 }
 
 /// Split a CJK run into character unigrams and bigrams.
-///
-/// Continuous CJK text has no word boundaries; unigrams let a single-character
-/// query match, bigrams let multi-character terms match with far fewer false
-/// positives than unigrams alone. Both are emitted, deterministically.
 fn flush_cjk(run: &mut String, tokens: &mut Vec<String>) {
     let chars: Vec<char> = run.chars().collect();
     for c in &chars {

@@ -1,7 +1,4 @@
 //! One resolver, two composition scopes.
-//!
-//! Every case here is a rule from ADR-008: the layers share a capability model
-//! and separate their authority.
 
 use capability::catalogue::Catalogue;
 use capability::composition::{
@@ -323,10 +320,6 @@ fn a_required_peer_is_held_to_the_health_policy() {
 
 #[test]
 fn a_peer_only_capability_is_authorized_by_the_spec_not_the_local_view() {
-    // The view admits the local catalogue, so it admits nothing here. The
-    // binding is still valid: a Workspace composes a capability no Node
-    // implements locally, and the spec's allowlist plus the peer's grant
-    // authorize it (both kernels check the call again at invoke time).
     let local = Catalogue::new();
     let scope = LocalScope::admitting(workspace(), &local);
     let peer = peer_catalogue("node-b", &[("builtin/build", "1.0.0")]);

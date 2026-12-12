@@ -114,6 +114,7 @@ new AgentBuilder(bus, options = {})
 | `webSearch(enabled)` | Offer the provider's hosted web-search tool | `AgentBuilder` |
 | `contextBudget(tokens)` / `setContextBudget(tokens)` | Set (or with no argument read) the send-side context budget | `AgentBuilder` |
 | `skillCatalogue(enabled)` / `setSkillCatalogue(enabled)` | Read or choose catalogue vs on-demand search | `AgentBuilder` |
+| `workspaceRoot(root)` | Read this workspace's `MODEL.md` tune; unset, no `MODEL.md` is read | `AgentBuilder` |
 | `fallback(baseUrl, model, apiKey)` | Append an alternate endpoint tried after a provider failure | `AgentBuilder` |
 | `deferTool(name)` | Keep a tool out of the advertised array; it stays callable | `AgentBuilder` |
 | `deferToolPrefix(prefix)` | Keep every tool whose name starts with `prefix` out of the array | `AgentBuilder` |

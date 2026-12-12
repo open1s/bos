@@ -1,10 +1,4 @@
 //! The host adapter between the ferris memory contract and the kernel.
-//!
-//! [`KernelMemoryService`] implements `ferris_sdk::memory::MemoryRecords`
-//! over the Durable Record Kernel: the same commit guarantees, the same scope
-//! enforcement, the same typed failures the host itself uses. Extensions never
-//! get a bypass - they get the kernel, bound to their activation's scope and
-//! attributed to their identity (docs/ferris-memory-records.md).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -53,12 +47,6 @@ fn from_dto(dto: MemoryRecordDto) -> Result<MemoryRecord, ExtensionError> {
 }
 
 /// The kernel-backed memory service bound to one activation.
-///
-/// Reads are viewer-scoped before ranking; writes land at the viewer's scope
-/// and require the `memory.write` grant, re-checked here at the service
-/// boundary (defense in depth beyond acquisition). Every committed record
-/// gains an `extension:<id>` evidence reference, so extension-written
-/// knowledge is always attributable.
 pub(crate) struct KernelMemoryService {
     store: Arc<FileMemory>,
     actor: String,
@@ -100,11 +88,6 @@ impl KernelMemoryService {
     }
 
     /// Stamp attribution, scope and commit-readiness onto an incoming record.
-    ///
-    /// The scope is HOST-BOUND: whatever the caller declared, the record lands
-    /// at this activation's viewer scope, so an extension can never publish
-    /// wider than the session it runs in. The caller's declared scope is
-    /// advisory; the binding is the guarantee.
     fn prepare(&self, dto: MemoryRecordDto) -> Result<MemoryRecord, ExtensionError> {
         let mut record = from_dto(dto)?;
         if record.id.trim().is_empty() {
@@ -257,11 +240,6 @@ pub(crate) fn grants(
 }
 
 /// Open the bound store handle and build the service for one activation.
-///
-/// The handle joins the kernel's canonical-identity registry, so the service
-/// shares the very store the agent and the memory pane use - never a stale
-/// copy. Failure is logged and reported as absent: an extension that cannot
-/// reach memory simply does not get the service.
 pub(crate) fn build_service(
     binding: &MemoryBinding,
     session_id: &str,

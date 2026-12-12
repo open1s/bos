@@ -645,6 +645,9 @@ class AgentBuilder {
       webSearch: options.webSearch,
       contextBudget: options.contextBudget,
       skillCatalogue: options.skillCatalogue,
+      // The workspace whose `MODEL.md` tune applies to this agent's sampling.
+      // Left unset, no `MODEL.md` is read and the sampling here stands.
+      workspaceRoot: options.workspaceRoot,
       fallbacks: options.fallbacks ? [...options.fallbacks] : [],
     };
   }
@@ -678,6 +681,7 @@ class AgentBuilder {
     if (config.webSearch !== undefined) this._config.webSearch = config.webSearch;
     if (config.contextBudget !== undefined) this._config.contextBudget = config.contextBudget;
     if (config.skillCatalogue !== undefined) this._config.skillCatalogue = config.skillCatalogue;
+    if (config.workspaceRoot) this._config.workspaceRoot = config.workspaceRoot;
     if (Array.isArray(config.fallbacks)) this._config.fallbacks = [...config.fallbacks];
     if (config.circuitBreaker) {
       this._config.circuitBreakerMaxFailures = config.circuitBreaker.maxFailures;
@@ -799,6 +803,11 @@ class AgentBuilder {
 
   setSkillCatalogue(enabled = true) {
     return this.skillCatalogue(enabled);
+  }
+
+  workspaceRoot(root) {
+    this._config.workspaceRoot = root;
+    return this;
   }
 
   fallback(baseUrl, model, apiKey = '') {

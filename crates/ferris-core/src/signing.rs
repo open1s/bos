@@ -1,9 +1,4 @@
 //! Publisher identity and package signatures.
-//!
-//! A package signature is Ed25519 over a canonical message naming the
-//! extension id, exact version and package hash. Verification needs a trusted
-//! public key from extension-state/trust.toml; a signature alone is not a grant
-//! of trust. A signature proves origin and integrity, never benign behaviour.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -68,10 +63,6 @@ pub fn signed_message(id: &str, version: &str, hash: &str) -> Vec<u8> {
 }
 
 /// Sign a package in place, writing package.sig.
-///
-/// The secret key is a base64 32-byte Ed25519 seed. The public key is derived
-/// and recorded in the signature file; trust in that publisher is a separate
-/// step, performed by the trust CLI command.
 pub fn sign_package(
     root: &Path,
     publisher: &str,

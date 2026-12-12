@@ -1,23 +1,4 @@
 //! When a running turn writes, and what one write costs.
-//!
-//! A turn's newest rows live in memory while it runs: the answer it is still
-//! streaming, the tool results that just landed. Writing them mid-turn is what
-//! keeps a long turn durable instead of waiting for its end, and the price of
-//! the write is the ROW's size - the write replaces the row the log ends on,
-//! so it serializes that row. The cadence is therefore a function of the
-//! bytes: a small row is written every second, a large one rarely, and one
-//! too large to rewrite is left to the terminal save, because serializing it
-//! on the event path is the hang, not a safety net.
-//!
-//! Both interfaces share this policy: the window commits its streamed deltas
-//! to the row and flushes the log, and the terminal does the same when a tool
-//! call it ran lands on the row. Both write the same shape - a replaced row in
-//! the log, or the journal beside it when that write cannot land - so they
-//! cannot disagree about how much a running turn writes. The numbers were
-//! measured before that write reached the log, on the terminal's journal (a
-//! 7.5 MB in-flight row put 1374 of 1374 main-thread samples inside
-//! `checkpoint_turn`); a log flush serializes the same row, so the cadence
-//! holds for either side.
 
 use std::time::Duration;
 

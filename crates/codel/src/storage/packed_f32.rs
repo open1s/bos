@@ -1,17 +1,4 @@
 //! Compact stand-in for a JSON array of finite `f32`s.
-//!
-//! A 384-d embedding stored as `serde_json::Value::Number`s is one `Value`
-//! per component. On the lexical embedder that is what `semantic_text`
-//! writes into every autoindexed record, and both memtables retain that
-//! tree until flush. Measured on the #1940 corpus (5,000 records, ~195
-//! bytes each) the parsed tree was ~43 KB/doc in the stored-values cache
-//! and ~78 KB/doc of RSS growth during `index`, against ~1.5 KB of actual
-//! `f32` payload.
-//!
-//! The packed form is a single string, `xerj:f32:` plus lowercase hex of
-//! the little-endian `f32` bits. It round-trips bit-exactly, survives the
-//! stored-section JSON codec, and expands back to a number array only when
-//! a response actually returns the field.
 
 use serde_json::Value;
 
@@ -74,15 +61,9 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 }
 
 /// A JSON number array, or a packed string, as finite `f32`s.
-///
-/// Number arrays use the same `as_f64() as f32` conversion the exact kNN
-/// scan has always used, which is bit-exact for every finite `f32`.
 pub fn json_to_f32_vector(value: &Value) -> Option<Vec<f32>> {
     match value {
         Value::String(text) => unpack_f32_vector(text),
-        // An empty array is a present-but-empty vector. The kNN projection
-        // treats that as supported (`Some(vec![])`), distinct from null and
-        // from a shape it cannot score. Packing still refuses it.
         Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
@@ -133,10 +114,6 @@ fn try_compact(value: &Value) -> Option<Value> {
 }
 
 /// Expand packed strings back into JSON number arrays, recursively.
-///
-/// Response paths call this on the page (or the one document) they are
-/// about to return. The memtable and the stored-values cache keep the
-/// packed form.
 pub fn expand_packed_f32_values(value: &mut Value) {
     if let Value::String(text) = value {
         if let Some(floats) = unpack_f32_vector(text) {

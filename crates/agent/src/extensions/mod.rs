@@ -1,52 +1,5 @@
 //! Common extension substrate for the DeepSeek Harness and Codex plugin
 //! standards.
-//!
-//! One registry serves both standards. A package is parsed by the shim for its
-//! standard (`dsh` or `codex`), lowered onto the one [`Extension`] model,
-//! and its contributions are registered once in [`ExtensionRegistry`]. The
-//! registry can be queried by standard, capability, or contribution kind, and
-//! can install its contributions onto the existing seams:
-//!
-//! | Contribution | Existing seam | Installed by |
-//! |---|---|---|
-//! | [`Contribution::Tool`] | [`react::tool::Tool`] / [`react::tool::ToolRegistry`] | [`ExtensionRegistry::apply_to_agent`] -> [`crate::agent::Agent::try_add_tool`] |
-//! | [`Contribution::Hook`] | [`crate::agent::plugin::AgentPlugin`] and its wrappers ([`crate::agent::plugin::LlmRequestWrapper`], [`crate::agent::plugin::LlmResponseWrapper`], [`crate::agent::plugin::StreamTokenWrapper`], [`crate::agent::plugin::ToolCallWrapper`], [`crate::agent::plugin::ToolResultWrapper`]) | [`ExtensionRegistry::apply_to_agent`] -> [`crate::agent::Agent::add_plugin`] |
-//! | [`Contribution::Command`] | [`crate::plugins::PluginCommand`] | [`ExtensionRegistry::install_host_items`] -> [`crate::plugins::PluginRegistry::register_command`] |
-//! | [`Contribution::Panel`] | [`crate::plugins::UiPanel`] | [`ExtensionRegistry::install_host_items`] -> [`crate::plugins::PluginRegistry::register_panel`] |
-//! | [`Contribution::Skill`] | [`crate::skills::SkillLoader`] / [`crate::skills::SkillContent`] | [`ExtensionRegistry::apply_to_agent`] -> [`crate::agent::Agent::register_skill_manifest`] |
-//! | [`Contribution::SkillDir`] | [`crate::skills::SkillLoader`] | [`ExtensionRegistry::apply_to_agent`] -> [`crate::agent::Agent::register_skills_from_dir`] |
-//! | [`Contribution::Prompt`] | host prompt surface; a `commands/*.md` prompt also yields a callable [`Contribution::Tool`] | [`ExtensionRegistry::prompts`] / [`crate::agent::Agent::try_add_tool`] |
-//!
-//! # What the two standards actually declare
-//!
-//! The shipped DeepSeek Harness manifest (`dsh-package-manifest`, version
-//! `0.2.1-rc.2`) carries identity in `package.json` and a `dsh` object
-//! with three public fields: `dsh.manifestVersion` (format `1`),
-//! `dsh.bundle.patch` (a `cordis.patch.yml` path or an ordered list), and
-//! `dsh.client` (`platform`, `immediately`, `inject`, `external`). Its host
-//! entry exports `apply(ctx, config)` and registers capabilities imperatively
-//! with `ctx.tools.register(defineTool(...))`, `ctx.commands.register(...)`,
-//! `ctx.skills.register(...)`, and Cordis events (`ctx.on`). There is no
-//! `dsh.tools`, `dsh.commands`, or `dsh.skills` manifest field. This shim
-//! therefore parses the declarative fields and refuses the JavaScript entry
-//! with a [`Refusal`]: the workspace has no JavaScript runtime, so executing it
-//! would be a lie. A bundle patch is parsed for its row ids and then recorded as
-//! a [`RefusedFeature::BundleMount`] refusal: mounting the rows needs the DSH
-//! Cordis loader, which this shim does not embed.
-//!
-//! A Codex plugin carries `.codex-plugin/plugin.json` (`name`, `version`,
-//! `description`, `author`, `homepage`, `repository`, `license`, `keywords`,
-//! `skills`, `mcpServers`, `apps`, `interface`), `commands/*.md` prompt files
-//! with a `description` frontmatter and `$ARGUMENTS` interpolation, and
-//! `skills/<name>/SKILL.md`. Its MCP servers and app connectors are external
-//! processes and are refused.
-//!
-//! Because neither standard declares tools as JSON Schema in its manifest, both
-//! shims read the same explicitly BOS-owned declarative surface when a package
-//! ships it: `tools/*.json` (a JSON Schema plus a pure `echo_arguments`,
-//! `constant`, or `template` body), `commands/*.md`, `skills/*/SKILL.md`, and
-//! `agents/*.md`. Those files contribute real tools, commands, skills, and
-//! prompts without executing code; the imperative path stays refused.
 
 pub mod bridge;
 mod codex;
@@ -86,10 +39,6 @@ impl ExtensionStandard {
     }
 
     /// Detect the standard of the package at `root`.
-    ///
-    /// A directory carrying both markers is ambiguous and is refused rather
-    /// than guessed: reading a Codex plugin as DSH (or the reverse) would
-    /// silently load the wrong contribution set.
     pub fn detect(root: &Path) -> Result<Self, ExtensionError> {
         let codex = root.join(".codex-plugin").join("plugin.json").is_file();
         let dsh = match package_json_has_dsh(root) {
@@ -163,11 +112,6 @@ impl ContributionKind {
 }
 
 /// A capability an extension declares, whether or not the contribution loaded.
-///
-/// A package can declare a capability it could not deliver (an imperative DSH
-/// host entry, a Codex MCP server). The capability stays listed so a host can
-/// show what the package asked for next to the [`Refusal`] explaining why it is
-/// unavailable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Capability {
     /// Model-facing tools.
@@ -219,11 +163,6 @@ pub struct Extension {
     /// The standard the package was read as.
     pub standard: ExtensionStandard,
     /// Capabilities the package DECLARED, whether or not they loaded.
-    ///
-    /// A DSH package declares what its JavaScript host entry would register,
-    /// so this list can name a capability that nothing delivered. What the
-    /// host actually loaded is [`Extension::loaded_capabilities`], which is
-    /// derived from the contributions and cannot drift from them.
     pub capabilities: Vec<Capability>,
     /// Package root directory.
     pub source: PathBuf,
@@ -333,16 +272,6 @@ impl Extension {
     }
 
     /// The capabilities the host actually loaded.
-    ///
-    /// This is derived from the contributions and never from what the package's
-    /// source mentions. A capability the package ASKS for and a capability the
-    /// host DELIVERED are two different facts: a package whose script was
-    /// refused declares "models" and delivers none, and a row that prints the
-    /// declaration alone tells the reader it can select a model it cannot.
-    ///
-    /// The refusal list already names the parts that did not load, so a host
-    /// that draws both has the whole story: what arrived, and what was
-    /// declined.
     pub fn loaded_capabilities(&self) -> Vec<Capability> {
         let mut capabilities: Vec<Capability> = Vec::new();
         for contribution in &self.contributions {
@@ -365,10 +294,6 @@ impl Extension {
 }
 
 /// Standard-specific facts about an extension.
-///
-/// Everything here is declarative metadata. Configuration values, environment
-/// maps, and prompt bodies are deliberately absent: a diagnostics list must
-/// never become a path for a plugin secret to reach a log.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExtensionDetails {
     /// The DSH `dsh.manifestVersion` when declared.
@@ -392,12 +317,6 @@ pub struct ExtensionDetails {
 }
 
 /// Whether a package may have its JavaScript entry EXECUTED.
-///
-/// This is the gate the whole imperative path hangs on. Installing a package,
-/// or reading its manifest, must never execute anything: the reader has to say
-/// yes first. The host owns the stored decision (bsh keeps it in the settings
-/// document, cleared when the package path changes); this crate only enforces
-/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Trust {
     /// The package has not been approved. Its declaration is read and its
@@ -425,12 +344,6 @@ impl Trust {
     }
 }
 /// The Codex `interface` block, in the shape the shipped plugins declare it.
-///
-/// Measured over the 64 Codex plugin manifests on this machine: every one
-/// carries `displayName`, `shortDescription`, `longDescription`, `developerName`,
-/// `category`, `capabilities` and `defaultPrompt`; 61 carry the three URL fields;
-/// 57-60 carry `composerIcon`/`logo`; 49 carry `brandColor`; 46 carry
-/// `screenshots`; 15 carry `supportURL`; 10 carry the dark pair.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodexInterface {
     /// The card title.
@@ -598,16 +511,6 @@ pub struct SkillDirContribution {
 }
 
 /// A model provider contributed by an extension.
-///
-/// This is the declarative carrier for what a DSH package registers
-/// imperatively with `ctx.llm.registerAdapter([id], adapter)` and what a Codex
-/// package has no field for at all: an LLM endpoint plus the models it offers.
-///
-/// The shape is deliberately the same one a host provider tree already holds -
-/// an id, a base URL, a protocol, and a set of model ids - so lowering it needs
-/// no reinterpretation. What the package CANNOT declare here is a credential:
-/// a key is the reader's, resolved from the vault against the id, never a value
-/// a package ships.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderContribution {
     /// The provider id. This is the registry key, the router prefix, and the
@@ -718,10 +621,6 @@ impl fmt::Display for RefusedFeature {
 }
 
 /// An explicit, localized refusal: which extension, which feature, and why.
-///
-/// The reason never carries plugin configuration values, environment maps, or
-/// file contents. It names the package, the feature, and the path the host can
-/// show the reader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     /// The extension id the refusal belongs to.
@@ -937,9 +836,6 @@ pub(crate) fn manifest_string(
 }
 
 /// Read at most `max` bytes of a file, decoded lossily.
-///
-/// Used only to look for registration API names in JavaScript entry files; the
-/// content is never logged or stored.
 pub(crate) fn read_prefix(path: &Path, max: usize) -> Result<String, ExtensionError> {
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(|source| ExtensionError::Io {
@@ -957,10 +853,6 @@ pub(crate) fn read_prefix(path: &Path, max: usize) -> Result<String, ExtensionEr
 }
 
 /// Resolve a manifest-declared relative path inside the package.
-///
-/// Absolute paths and `..` components are refused. When the target exists its
-/// canonical form must stay under the canonical package root, so a symlink
-/// cannot smuggle a file in from outside.
 pub(crate) fn resolve_package_path(
     root: &Path,
     raw: &str,

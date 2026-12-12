@@ -1,23 +1,4 @@
 //! The window chrome the host does not draw for us.
-//!
-//! BSH opens a frameless window: the reference's content starts at y=0 and its
-//! three window buttons sit inside the sidebar's own top strip, which macOS
-//! does for it through TitlebarOptions::traffic_light_position. The other
-//! hosts have no such service, so the same strip, which every column that can
-//! own the window's top-left corner already reserves
-//! ([crate::theme::traffic_light_inset]), carries two things here:
-//!
-//! - the three buttons, drawn at the measured macOS positions and wired to the
-//!   window operations the host understands, and
-//! - the drag surface. On Linux the compositor takes the move when
-//!   [Window::start_window_move] is called on the first motion of a press that
-//!   landed on the strip; on Windows the strip's empty stretches answer
-//!   HTCAPTION through [WindowControlArea::Drag]; on macOS AppKit owns both
-//!   already.
-//!
-//! The Linux buttons are drawn only when the window has no window manager
-//! frame: a server-decorated window already carries its own buttons, and two
-//! close buttons in one corner is worse than none.
 
 use std::cell::Cell;
 
@@ -59,10 +40,6 @@ pub(crate) fn host() -> Host {
 }
 
 /// Whether BSH has to draw the window buttons itself.
-///
-/// The platform's own answer is part of the decision: a server-decorated Linux
-/// window already carries the window manager's buttons, and drawing a second
-/// set would stack two close buttons in the same corner.
 pub(crate) fn draws_buttons_for(host: Host, decorations: Decorations) -> bool {
     match host {
         Host::MacOs => false,
@@ -72,10 +49,6 @@ pub(crate) fn draws_buttons_for(host: Host, decorations: Decorations) -> bool {
 }
 
 /// Whether this frame draws the window buttons itself.
-///
-/// The decoration answer is read on every host and only the Linux arm of the
-/// matrix looks at it: asking the window is cheap, and one path here keeps the
-/// platform question in one place.
 pub(crate) fn draws_buttons(window: &Window) -> bool {
     draws_buttons_for(host(), window.window_decorations())
 }
@@ -157,9 +130,6 @@ fn button(id: &'static str, light: Light, cx: &mut Context<Shell>) -> Stateful<D
 
 /// Give one button the behaviour its host understands.
 fn wire_button(cell: Stateful<Div>, light: Light, cx: &mut Context<Shell>) -> Stateful<Div> {
-    // Windows turns a hit test on HTCLOSE, HTMINBUTTON and HTMAXBUTTON back
-    // into the window operation itself - including the maximize/restore toggle
-    // and the system menu - so doing the work here as well would run it twice.
     #[cfg(target_os = "windows")]
     {
         let _ = cx;
@@ -170,19 +140,12 @@ fn wire_button(cell: Stateful<Div>, light: Light, cx: &mut Context<Shell>) -> St
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         cell.cursor_pointer().on_click(cx.listener(
-            move |shell, _event: &ClickEvent, window, _cx| {
-                match light {
-                    Light::Minimize => window.minimize_window(),
-                    Light::Zoom => window.zoom_window(),
-                    Light::Close => {
-                        // The platform's own close runs on_window_should_close,
-                        // which settles every streaming turn and persists the
-                        // sessions before the process exits. A drawn button
-                        // must take the same path; remove_window alone would
-                        // drop a running turn's stream.
-                        shell.state.shutdown();
-                        window.remove_window();
-                    }
+            move |shell, _event: &ClickEvent, window, _cx| match light {
+                Light::Minimize => window.minimize_window(),
+                Light::Zoom => window.zoom_window(),
+                Light::Close => {
+                    shell.state.shutdown();
+                    window.remove_window();
                 }
             },
         ))
@@ -207,10 +170,6 @@ thread_local! {
 }
 
 /// How far the pointer has to travel before an armed press starts a move.
-///
-/// A click is a press and a release in place, so a hand that trembles while
-/// pressing the fold control or a header chip must still get its click: 3px is
-/// under the reach of a drag and over the jitter of a click.
 #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 pub(crate) const DRAG_THRESHOLD: f32 = 3.0;
 
@@ -221,9 +180,6 @@ pub(crate) fn strip_height() -> f32 {
 }
 
 /// Whether a press at this window height belongs to the title strip.
-///
-/// Pure, so the rule is testable on every host even though only the hosts that
-/// do not move a frameless window for us act on it.
 #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 pub(crate) fn is_strip(y: f32) -> bool {
     y < strip_height()
@@ -236,10 +192,6 @@ pub(crate) fn is_drag(dx: f32, dy: f32) -> bool {
 }
 
 /// Whether a point falls on one of the three buttons.
-///
-/// The buttons are the strip's one exception to dragging: a press on close,
-/// minimize or zoom belongs to that button, and a hand that trembles while
-/// aiming at close must not turn into a window drag instead.
 #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 pub(crate) fn is_over_buttons(x: f32, y: f32) -> bool {
     let (left, top) = lights_origin();
@@ -247,13 +199,6 @@ pub(crate) fn is_over_buttons(x: f32, y: f32) -> bool {
 }
 
 /// Handle a left press on the window's title strip.
-///
-/// The move starts on the first motion, not on the press: a strip also carries
-/// real controls (the fold button, the tabs, the header's chips), and taking
-/// the pointer at press time would turn every one of their clicks into a
-/// window drag. A double click on the strip zooms the window, the way a
-/// double click on a titlebar does; the buttons are carved out of both, so a
-/// press aiming at close stays a press on close.
 pub(crate) fn strip_pressed(event: &MouseDownEvent, window: &mut Window) {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
@@ -302,10 +247,6 @@ pub(crate) fn disarm_drag() {
 }
 
 /// Turn an empty stretch of the strip into a Windows caption region.
-///
-/// Windows has no start_window_move: the window moves when the region under the
-/// pointer answers HTCAPTION, which the drag hitbox arranges. The element must
-/// be empty - a caption region swallows the clicks of anything drawn inside it.
 pub(crate) fn drag_grip(grip: Stateful<Div>) -> Stateful<Div> {
     #[cfg(target_os = "windows")]
     {

@@ -1,13 +1,4 @@
-// The clone keeps upstream's text, including where upstream documents an item
-// and where it does not: codel's `missing_docs` bar is met by the crate's own
-// modules, not by re-documenting a verbatim copy.
 #![allow(missing_docs)]
-// Cloned verbatim from `xerj` (`engine/crates/xerj-fts/src/bm25.rs`) at commit
-// 6dc137b1994c954ed7e3712e8838c576c01633c5, Copyright the xerj authors,
-// licensed under Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0).
-// Kept byte-for-byte so codel's analysis and scoring are the upstream ones;
-// the only local edits are the module wiring in `lib.rs` and the visibility of
-// one helper, each marked with a `codel:` comment.
 
 //! BM25 relevance scoring — identical constants and formula to Elasticsearch/Lucene.
 //!
@@ -42,8 +33,6 @@ pub const DEFAULT_B: f32 = 0.75;
 // ── Scorer ────────────────────────────────────────────────────────────────────
 
 /// Stateless BM25 scorer seeded with per-segment statistics.
-///
-/// Create one instance per field per segment and reuse it for every query term.
 #[derive(Debug, Clone)]
 pub struct Bm25Scorer {
     /// Term frequency saturation (k₁ in the BM25 formula).
@@ -78,11 +67,6 @@ impl Bm25Scorer {
     }
 
     /// Compute IDF for a term.
-    ///
-    /// Uses the Lucene smoothed IDF formula:
-    /// `IDF = ln(1 + (N - n + 0.5) / (n + 0.5))`
-    ///
-    /// This is always positive and never zero, even for very common terms.
     #[inline]
     pub fn idf(&self, doc_freq: u64) -> f32 {
         let n = self.total_docs as f32;
@@ -91,8 +75,6 @@ impl Bm25Scorer {
     }
 
     /// Compute the TF normalization factor.
-    ///
-    /// `TF_norm = (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * dl/avgdl))`
     #[inline]
     pub fn tf_norm(&self, term_freq: u32, doc_length: u32) -> f32 {
         let tf = term_freq as f32;
@@ -103,11 +85,6 @@ impl Bm25Scorer {
     }
 
     /// Score a single (term, document) pair.
-    ///
-    /// # Arguments
-    /// * `doc_freq`    — number of documents in the segment containing this term
-    /// * `term_freq`   — occurrences of the term in the candidate document
-    /// * `doc_length`  — field length of the candidate document (in tokens)
     #[inline]
     pub fn score_term(&self, doc_freq: u64, term_freq: u32, doc_length: u32) -> f32 {
         self.idf(doc_freq) * self.tf_norm(term_freq, doc_length)
@@ -144,8 +121,6 @@ impl Bm25Scorer {
 // ── Explanation ───────────────────────────────────────────────────────────────
 
 /// Detailed breakdown of how a BM25 score was computed.
-///
-/// Matches the structure of Elasticsearch's `_explain` API response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScoreBreakdown {
     /// Final BM25 score = `idf * tf_norm`.
@@ -258,38 +233,6 @@ impl std::ops::AddAssign<&FieldStats> for FieldStats {
 /// Index-wide BM25 collection statistics — the union over every live scoring
 /// arm (all segments **and** the memtable), for exactly the (field, term)
 /// pairs one query needs.
-///
-/// ## Why this exists (#188)
-///
-/// BM25 is only comparable between two documents when both were scored
-/// against the *same* `N`, `avgdl` and `doc_freq`.  Before this type each arm
-/// scored against its own local statistics: every segment used its own
-/// `FieldStats`, and the memtable used the union over its shards.  Two
-/// consequences, both user-visible:
-///
-///  * **Overwriting a document promoted it.**  An overwrite moves the live
-///    copy into the memtable; if it is the only doc there, `N = 1`,
-///    `df = 1` and `dl/avgdl = 1`, so `idf = ln(4/3) = 0.2877` and
-///    `tf_norm = 1.0` — a fixed 0.2877 that outranks almost any correctly
-///    scored segment hit, regardless of the document's real length or the
-///    corpus.
-///  * **Scores depended on segment topology.**  The same corpus flushed into
-///    1 segment vs 16 gave the same document scores differing by >3×,
-///    because `avgdl`/`N` were per-segment.
-///
-/// Feeding one `CollectionStats` to every arm makes the score a function of
-/// the index, not of where a document happens to be sitting.
-///
-/// ## Semantics
-///
-/// Statistics are **physical / ghost-inclusive** — tombstoned and superseded
-/// versions still count until a merge purges them.  That matches Lucene (which
-/// counts deleted docs in `docFreq`/`docCount` until they are merged away) and
-/// the memtable's existing delete-aware aggregation.
-///
-/// `N` is the per-field *docs-with-field* count, not the index doc count —
-/// the same pairing Lucene's `BM25Similarity.idfExplain` uses
-/// (`fieldStats.docCount()` with `termStats.docFreq()`).
 #[derive(Debug, Clone, Default)]
 pub struct CollectionStats {
     /// Per-field union over every live arm.
@@ -333,10 +276,6 @@ impl CollectionStats {
     }
 
     /// A scorer seeded with the index-wide `avgdl` + `N` for `field`.
-    ///
-    /// `None` when no arm reported the field — callers must then fall back to
-    /// their local statistics rather than score against `N = 0` (which would
-    /// clamp every IDF to zero).
     pub fn scorer(&self, field: &str) -> Option<Bm25Scorer> {
         self.fields
             .get(field)
@@ -347,10 +286,6 @@ impl CollectionStats {
     /// Index-wide doc_freq for `(field, term)`; `None` when the pair was not
     /// collected (caller falls back to its local df).
     pub fn df(&self, field: &str, term: &str) -> Option<u64> {
-        // Borrowing a `(String, String)` key without allocating needs the
-        // `Borrow` trick, which tuples don't support — this map is only ever
-        // probed a handful of times per query (once per field × query term),
-        // so the two short allocations are not worth a custom key type.
         self.doc_freq
             .get(&(field.to_owned(), term.to_owned()))
             .copied()

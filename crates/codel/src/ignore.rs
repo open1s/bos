@@ -1,8 +1,4 @@
 //! Configurable workspace exclusion rules for inventory scans.
-//!
-//! Rules are workspace-relative and evaluated in insertion order. The last
-//! matching rule wins. This is intentionally a small path-policy API; it does
-//! not claim compatibility with .gitignore syntax.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -14,12 +10,6 @@ use crate::fs::WorkspaceEntryKind;
 const BUILTIN_IGNORED_DIRECTORY_NAMES: &[&str] = &[
     ".git",
     ".codel",
-    // The shell's own state, next to the store: history, review changesets and
-    // the spill files a truncated tool answer lands in. They are not sources,
-    // and they are rewritten constantly - a scan that indexed them would both
-    // pollute the graph and see a new manifest digest on every turn, which
-    // sends every reading call down the patch path instead of reusing the
-    // stored generation.
     ".bsh",
     ".bsh-run",
     ".bsh-spill",
@@ -198,14 +188,6 @@ impl IgnoreRule {
 }
 
 /// Ordered, configurable workspace exclusion policy.
-///
-/// The default policy excludes common VCS metadata and generated/dependency
-/// directories. Add rules with IgnorePolicy::push; later matching rules
-/// override earlier ones. Built-ins behave as the first exclusion rule, so a
-/// custom include rule can explicitly re-include a path.
-///
-/// This policy is not a .gitignore parser. Git-ignore file discovery and its
-/// nested precedence semantics are intentionally left to a future adapter.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IgnorePolicy {
     include_builtins: bool,

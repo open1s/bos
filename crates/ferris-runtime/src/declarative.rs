@@ -1,13 +1,4 @@
 //! The declarative runtime: contributions that are files, not code.
-//!
-//! A declarative package can ship tools whose bodies are pure transformations,
-//! prompt commands, prompt and context fragments, and a declarative panel. It
-//! executes nothing, so it needs no process and no wasm instance; the security
-//! boundary is the file parser and the UI validator.
-//!
-//! Every declared contribution must have its file. A package that declares a
-//! tool and ships no descriptor is refused rather than silently contributing
-//! less than it said, because the manifest is the standard's contract.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -78,17 +69,10 @@ pub struct PanelContribution {
     /// The theme id the panel renders with in dark mode, when it names one.
     pub theme_dark: Option<String>,
     /// How often the host re-reads a live card, when the panel declares it.
-    ///
-    /// A capture or job panel changes after the first frame; without this the
-    /// only way to see new rows was a manual refresh.
     pub refresh_ms: Option<u64>,
     /// The validated view, lowered for the 1.0 renderer.
     pub view: UiDocument,
     /// The schema 1.1 surface, when the panel shipped one.
-    ///
-    /// A 1.1 panel keeps its binding table and slot nodes; `view` is the same
-    /// tree lowered for the renderer. The host mounts `surface` so actions and
-    /// composition are preserved, and draws `view`.
     pub surface: Option<SurfaceDocument>,
 }
 
@@ -595,12 +579,6 @@ fn raw_contribution(
             ),
         });
     }
-    // A declared file must parse at load time: an unreadable theme or provider
-    // descriptor used to pass `validate`, install, and then vanish at the
-    // consumer, which §13/§14 forbid.
-    // Raw JSON contributions (workflows, themes, presets, providers,
-    // languages, integrations) share the 256 KiB budget. Read through a bounded
-    // handle so a hostile file cannot allocate without limit.
     let file = std::fs::File::open(&path).map_err(|source| ExtensionError::Io {
         path: path.clone(),
         source,
@@ -646,10 +624,6 @@ fn text_contribution(
 }
 
 /// Split optional YAML frontmatter from a Markdown contribution.
-///
-/// Only the two keys this standard defines are read: description and name.
-/// Unknown keys are ignored so a shared frontmatter vocabulary does not make a
-/// package unreadable.
 fn parse_markdown(text: &str, id: &ContributionId) -> (String, String, Vec<String>) {
     let trimmed = text.trim_start_matches('\u{feff}');
     let mut description = None;

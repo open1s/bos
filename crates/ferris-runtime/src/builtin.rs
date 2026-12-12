@@ -1,9 +1,4 @@
 //! The first-party Rust runtime.
-//!
-//! A built-in extension is linked into BSH, so it does not need a dynamic ABI
-//! or a process. It still has a manifest, still declares capabilities, and
-//! still moves through the same lifecycle: being first-party is a trust level,
-//! not an exemption from the contract.
 
 use std::sync::Arc;
 
@@ -176,10 +171,6 @@ impl Runtime for BuiltinRuntime {
 }
 
 /// A built-in extension defined by a closure.
-///
-/// This is the seam the host uses for a first-party contribution whose body
-/// needs live host state. It is not a dynamic loader: the closure is Rust code
-/// compiled into this binary, exactly like any other first-party extension.
 pub struct ClosureExtension {
     manifest_toml: &'static str,
     tools: Vec<ToolDescriptor>,
@@ -200,9 +191,6 @@ impl ClosureExtension {
     }
 
     /// Build a closure-backed extension that reads the call context.
-    ///
-    /// The context carries the calling session and workspace, which is what a
-    /// tool acting on a turn needs; a two-argument handler cannot see either.
     pub fn new_with_context(
         manifest_toml: &'static str,
         tools: Vec<ToolDescriptor>,

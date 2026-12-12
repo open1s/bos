@@ -28,13 +28,7 @@ fn refresh_provider_snapshot<S: ReactSession, C: ReactContext>(
     if let Some(persona) = persona {
         provider.system_prompt = Some(persona.clone());
     }
-    // Host corrections belong to THIS call only (issue #434): they ride
-    // outside the message list and are dropped once the call is made, so no
-    // reader turn is ever followed by a synthetic reader instruction.
     provider.host_guidance = request.host_guidance.clone();
-    // Context blocks ride the same one-call window as guidance, but are a
-    // non-message channel: adapters frame them as user-role data before the
-    // input, never as system policy (#439/#440).
     if !request.context_blocks.is_empty() {
         provider.context_blocks = request.context_blocks.clone();
     }
@@ -43,9 +37,6 @@ fn refresh_provider_snapshot<S: ReactSession, C: ReactContext>(
 
 impl<A: ReActApp> ReActEngine<A> {
     /// Whether an LLM error is worth retrying.
-    ///
-    /// Delegates to [`LlmError::is_retryable`], which classifies by variant
-    /// and HTTP status rather than by matching on the debug text.
     fn is_transient_error(err: &LlmError) -> bool {
         err.is_retryable()
     }
@@ -127,9 +118,6 @@ impl<A: ReActApp> ReActEngine<A> {
                 return result.map_err(ReactError::from);
             }
 
-            // `max_retries` counts retries after the first attempt, matching
-            // `RateLimiterConfig` and `ReActResilience::execute_with`. Compare
-            // before incrementing so a limit of 3 retries makes four calls.
             if attempt >= max_retries {
                 info!("[TIMING] call_llm total (max retries): {:?}", t0.elapsed());
                 return result.map_err(ReactError::from);
@@ -167,11 +155,6 @@ impl<A: ReActApp> ReActEngine<A> {
         A::Session: ReactSession,
     {
         refresh_provider_snapshot(&mut request, &persona, session, context);
-        // The same retry contract as `call_llm`: a provider that answers 429 or
-        // 503 before the stream opens is transient, and the streaming path is
-        // the one the interactive turn uses. Measured: a quota 429 failed the
-        // turn in 1.5 s, six times in a row, while the retry loop sat unused on
-        // the non-streaming path.
         let max_retries = self
             .resilience
             .as_ref()
@@ -207,9 +190,6 @@ impl<A: ReActApp> ReActEngine<A> {
             }
 
             match result {
-                // A stream that opened is returned as-is: a failure AFTER it
-                // opens is reported through the stream, where a retry would
-                // duplicate the text already shown.
                 Ok(stream) => return Ok(stream),
                 Err(error) => {
                     if !Self::is_transient_error(&error) || attempt >= max_retries {

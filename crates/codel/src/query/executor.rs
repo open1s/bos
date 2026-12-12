@@ -1,20 +1,4 @@
 //! Query executor — runs an [`ExecutionPlan`] and produces [`SearchResult`].
-//!
-//! ## Design
-//!
-//! Unlike Elasticsearch's two-phase query+fetch model (first collect doc IDs
-//! and scores, then fetch source), xerj uses a **single-pass** model:
-//!
-//! 1. Each segment engine implements the [`SegmentExecutor`] trait.
-//! 2. The top-level executor fans out to all segments in parallel (via rayon).
-//! 3. Results from all segments are merged into a single top-K heap.
-//! 4. Source is fetched as hits are produced — no second network round-trip.
-//!
-//! ## Pagination
-//!
-//! `from`/`size` pagination is supported for small offsets.  For deep
-//! pagination, use `search_after` (keyset pagination), which avoids the
-//! O(from + size) cost of the heap.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -36,9 +20,7 @@ pub fn strip_internal_passage_metadata(source: &mut serde_json::Value) {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Result types
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// A single matched document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -76,11 +58,6 @@ pub struct Hit {
     pub matched_queries: Vec<String>,
     /// Winning passage, populated only when the caller explicitly requests
     /// the `_passage` pseudo-field.
-    ///
-    /// Semantic/kNN hits derive it from compact ingest-time byte offsets;
-    /// lexical hits compute the query-term-densest line-snapped window over
-    /// the returned page at query time. Either way it is not persisted as a
-    /// second text copy and is absent from ordinary responses.
     #[serde(rename = "_passage", skip_serializing_if = "Option::is_none", default)]
     pub passage: Option<PassageMatch>,
 }
@@ -157,31 +134,6 @@ impl Explanation {
 
 /// What this response did **not** have to send, because of a choice **the
 /// caller made** on **this** request.
-///
-/// The honesty invariants this type exists to enforce (see
-/// `SAVINGS-STATS-REPORT.md` for the full rationale):
-///
-/// * **The baseline is the response the caller would otherwise have
-///   received** — same query, same page, no `_source` clause. It is NOT a
-///   response containing raw embedding vectors: this engine has not returned
-///   those by default since #309, so measuring against them would credit the
-///   caller for the engine's own default and overstate the realised saving by
-///   ~9x. A blind UX dogfood caught exactly that; the counterfactual is now
-///   the only one a reader would recognise.
-/// * `bytes` counts only values that were materialised on this request and
-///   then left out of this response. Never a hypothetical, never a running
-///   total across requests.
-/// * The whole struct is `None` when nothing was saved, and the rendered
-///   block is `None` when the saving was too small to be worth the bytes
-///   spent reporting it — see [`PayloadSavings::rescoped`].
-/// * `bytes` is the measured quantity and the only number on the wire. There
-///   is deliberately no token conversion: dividing a byte count by a constant
-///   produces a bigger number, not more information, and printing
-///   "14,008,655 tokens" beside a 22 KB response is what cost an earlier
-///   revision its credibility with a real reader.
-/// * `measured: "sampled"` appears when long arrays were extrapolated rather
-///   than counted. Its **absence means the figure is exact** — an estimate is
-///   always labelled, a precise number never needs to be.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PayloadSavings {
     /// Bytes of JSON omitted from this response, relative to the same
@@ -200,12 +152,6 @@ pub struct PayloadSavings {
     #[serde(skip)]
     pub substitutable: bool,
     /// Per-hit attribution, `(hit id, omitted bytes)`.
-    ///
-    /// Never serialized: the ES-compat layer re-paginates, de-duplicates and
-    /// caps the merged hit set *after* the engine has run, so it re-sums this
-    /// over the hits it actually emits. Summing the engine-side total instead
-    /// would over-report on multi-index, PIT, kNN-capped and collapsed
-    /// searches — i.e. it would inflate.
     #[serde(skip)]
     pub per_hit: Vec<(String, u64)>,
 }
@@ -225,19 +171,10 @@ pub enum SavingsMethod {
 }
 
 /// How many times its own size a saving must be before it is worth printing.
-///
-/// A block that spends 135 bytes to announce a 19-byte saving is a net loss
-/// to the very budget it claims to protect, and the dogfood found that shape
-/// on ordinary single-document lookups. Silence is already correct when
-/// nothing was saved; this is the same principle applied to "saved so little
-/// that telling you costs more than it saved".
 pub const SAVINGS_REPORT_FLOOR_RATIO: u64 = 10;
 
 impl PayloadSavings {
     /// Build a savings record, or `None` when nothing was actually saved.
-    ///
-    /// The `None`-on-zero rule lives here so no call site can accidentally
-    /// emit a `"bytes": 0` block.
     pub fn new(
         method: SavingsMethod,
         note: impl Into<String>,
@@ -259,11 +196,6 @@ impl PayloadSavings {
 
     /// Render the wire block for a byte total computed over a *different* hit
     /// set (the ES-compat layer's post-merge page).
-    ///
-    /// Returns `None` when the total is zero, and also when the saving is
-    /// less than [`SAVINGS_REPORT_FLOOR_RATIO`] times what the block itself
-    /// would add to the response. The floor is measured against the rendered
-    /// block, not guessed, so it stays true if the wording changes.
     pub fn rescoped(&self, bytes: u64) -> Option<serde_json::Value> {
         if bytes == 0 {
             return None;
@@ -312,13 +244,6 @@ pub struct SearchResult {
     pub max_score: Option<f32>,
     /// A Painless **resource-limit** trip (call depth, eval depth, invocation
     /// count, source size) hit while scoring or aggregating this request.
-    ///
-    /// The scoring paths have no error channel — `apply_function_score` and
-    /// friends return a bare `f32` — so before this field a script that blew
-    /// the closure call-depth limit silently scored the document `0.0` and
-    /// the caller got a wrong number with no indication anything failed.
-    /// Populated from the interpreter's fault sink; the API layer turns it
-    /// into an error response rather than serving the degraded scores.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub script_failure: Option<String>,
     /// Measured payload the response did not have to carry, populated only
@@ -349,28 +274,11 @@ impl SearchResult {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // SegmentExecutor trait
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// The interface that each segment engine must implement.
-///
-/// The query executor calls `execute` on every live segment and then merges
-/// the results.  Each segment returns the top-`limit` hits it found, which the
-/// top-level executor merges into the global top-K.
-///
-/// # Thread safety
-///
-/// Segments are executed in parallel via rayon, so implementations must be
-/// `Send + Sync`.  In practice this means holding segment data behind an
-/// `Arc<RwLock<…>>` or using memory-mapped read-only slices.
 pub trait SegmentExecutor: Send + Sync {
     /// Execute `plan` within this segment and return up to `limit` hits.
-    ///
-    /// * `limit`        — how many hits to return (at most `from + size`).
-    /// * `sort_fields`  — determines hit ordering within the segment.
-    /// * `search_after` — keyset cursor; skip hits that sort ≤ cursor.
-    /// * `explain`      — populate `Hit::explain` if `true`.
     fn execute(
         &self,
         plan: &ExecutionPlan,
@@ -381,29 +289,15 @@ pub trait SegmentExecutor: Send + Sync {
     ) -> Result<Vec<Hit>>;
 
     /// Count matching documents without returning source or scores.
-    ///
-    /// May be much cheaper than `execute` when only the total count is needed.
     fn count(&self, plan: &ExecutionPlan) -> Result<u64>;
 
     /// A human-readable identifier for this segment (for logging/tracing).
     fn segment_id(&self) -> &str;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Top-level merge
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Merge hits from multiple segments into a single sorted top-K result.
-///
-/// # Parameters
-///
-/// * `segment_hits`  — Per-segment hit lists (each already locally sorted).
-/// * `from`          — Skip this many hits from the merged result.
-/// * `size`          — Return at most this many hits after `from`.
-/// * `sort_fields`   — The sort specification used to compare hits.
-///
-/// This function runs in O((N·log·k)) time where N is total hits across all
-/// segments and k = `from + size`.
 pub fn merge_hits(
     segment_hits: Vec<Vec<Hit>>,
     from: usize,
@@ -415,11 +309,6 @@ pub fn merge_hits(
         return vec![];
     }
 
-    // We use a max-heap keyed by (score, id) for the default _score sort,
-    // or a general comparator for field sorts.
-    //
-    // For simplicity we flatten all hits and sort.  For production we would
-    // use a k-way merge with per-segment cursors.
     let mut all: Vec<Hit> = segment_hits.into_iter().flatten().collect();
 
     if sort_fields.is_empty() || (sort_fields.len() == 1 && sort_fields[0].is_score()) {
@@ -440,8 +329,6 @@ pub fn merge_hits(
 }
 
 /// Merge per-segment total-hit counts.
-///
-/// If any segment returned `Gte`, the merged relation is also `Gte`.
 pub fn merge_totals(segment_totals: &[(u64, TotalHitsRelation)]) -> TotalHits {
     let mut total = 0u64;
     let mut relation = TotalHitsRelation::Eq;
@@ -457,13 +344,9 @@ pub fn merge_totals(segment_totals: &[(u64, TotalHitsRelation)]) -> TotalHits {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // score-based Top-K heap  (used by segment implementations)
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// A fixed-capacity max-heap for collecting top-K hits by score.
-///
-/// Segment executors should use this to bound memory during scan.
 pub struct TopKHeap {
     capacity: usize,
     /// `Reverse` so the heap is a min-heap (we drop the lowest scorer).
@@ -540,9 +423,7 @@ impl TopKHeap {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

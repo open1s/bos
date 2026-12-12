@@ -53,11 +53,6 @@ impl Span {
 pub type StreamSpan = Span;
 
 /// The length of `bytes` that ends on a complete UTF-8 code point.
-///
-/// Transport chunks can split a multi-byte character. Decoding the whole
-/// chunk with `from_utf8_lossy` would turn the two halves into replacement
-/// characters, so callers decode this prefix now and keep the tail for the
-/// next chunk.
 pub(crate) fn complete_utf8_prefix(bytes: &[u8]) -> usize {
     let mut start = bytes.len();
     for _ in 0..4 {
@@ -335,10 +330,6 @@ impl StreamExtractor for XmlExtractor {
             if b == b'<' {
                 let next = buf.get(i + 1).copied();
                 if next == Some(b'/') {
-                    // Closing tag. Its '>' can land in the next transport
-                    // chunk; ending the span at the buffer edge would point
-                    // past the arena and panic in extract(), so defer the tag
-                    // and rescan it from '<' once more bytes arrive.
                     let name_start = i + 2;
                     let name_end = find_tag_end(buf, name_start);
                     let terminator_from = name_end.min(buf.len());

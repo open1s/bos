@@ -1,39 +1,4 @@
 //! Task-scoped activation of extension prompt contributions (issue #436).
-//!
-//! An installed extension contributes instructions and workspace contexts. Its
-//! presence in the workspace does not mean every turn needs its workflow: the
-//! captured greeting carried the full Extension DevKit guide. This module
-//! selects a contribution only when the current task, an explicit extension
-//! command or an admitted extension capability makes it relevant, and reports
-//! every other contribution with a reason.
-//!
-//! Activation has two levels:
-//!
-//! - an EXTENSION-level signal (an explicit command, an admitted capability the
-//!   task names, or a task that names the extension) selects all of that
-//!   extension's contributions;
-//! - otherwise each CONTRIBUTION is evaluated on its own declared description,
-//!   triggers, commands and tools. A later contribution can match while the
-//!   first does not.
-//!
-//! Relevance is lexical and derived from the extension's own declared
-//! metadata; nothing here knows what a particular ecosystem's vocabulary looks
-//! like, so no domain word list has to be maintained. The tokenizer is the
-//! memory-retrieval one, so a Chinese task and English metadata can meet on a
-//! shared CJK bigram.
-//!
-//! Selection is deterministic and bounded:
-//!
-//! - groups and contributions are visited in owner/id order, so the request
-//!   prefix cannot depend on registration order;
-//! - a contribution whose body is empty (denied, empty, over the install
-//!   budget) is omitted with its recorded diagnostic;
-//! - a per-extension and an aggregate byte ceiling bound one turn; anything
-//!   over either is omitted with an explicit reason, never silently dropped.
-//!
-//! Extension text is untrusted data. It cannot grant a capability or weaken a
-//! permission: the policy engine authorizes invocation independently, and the
-//! host's own security invariants are not extension contributions.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -146,10 +111,6 @@ impl ActivationPlan {
 }
 
 /// Select the extension contributions one turn needs.
-///
-/// `admitted_tools` is the authoritative capability view, not the initial
-/// model-visible array: a deferred extension capability is absent from the
-/// array but still admitted, and naming it must activate its guidance.
 pub(crate) fn activate(
     prompts: &[ConditionalPrompt],
     task: &str,
@@ -252,10 +213,6 @@ fn extension_signal(
     task: &str,
     admitted: &BTreeSet<&str>,
 ) -> Option<String> {
-    // An admitted capability is relevant only when THIS task names it. Merely
-    // having an extension tool installed must not inject its guide into an
-    // unrelated work turn (issue #436 review): a research question about LLMs
-    // must not carry the extension-development workflow.
     if let Some(command) = first
         .commands
         .iter()
@@ -480,9 +437,6 @@ mod tests {
         );
         guide.triggers = triggers;
         guide.commands.clear();
-        // The admitted capabilities are the qualified names; the local aliases
-        // the record also lists are not admitted, so naming "design" in prose
-        // is not naming a capability.
         guide.tools = vec![
             "extdev__design".to_string(),
             "design".to_string(),

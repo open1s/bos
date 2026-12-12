@@ -1,14 +1,4 @@
 //! Composition profiles, groups, and patches.
-//!
-//! A profile is the host-level description of what to mount. Packages describe
-//! what they can contribute; profiles select, group, configure, and patch the
-//! live set. The planner is pure: it validates the whole plan before any effect
-//! runs and returns a deterministic activation order.
-//!
-//! The file format is intentionally close to Cordis's loader tree: entries have
-//! ids, groups, config, enabled flags, isolate maps, and dependencies. A
-//! cordis.patch.yml row can be lowered into the same entry shape by the Cordis
-//! runtime adapter.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -357,11 +347,6 @@ pub fn load_cordis_patch(path: &Path, package: &str) -> Result<Vec<PlanEntry>, P
 }
 
 /// Lower Cordis patch YAML text into profile entries.
-///
-/// The accepted shape is the one DSH ships: a sequence of operations, or one
-/// mapping with an insert sequence. Each inserted row becomes a PlanEntry whose
-/// source is `cordis:<package>#<name>`; unknown non-insert rows are ignored here
-/// and refused by the caller's plan validation if they are referenced.
 pub fn parse_cordis_patch(text: &str, package: &str) -> Result<Vec<PlanEntry>, PlanError> {
     let root: serde_yaml::Value =
         serde_yaml::from_str(text).map_err(|error| PlanError::Toml(error.to_string()))?;

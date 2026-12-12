@@ -11,51 +11,16 @@ pub trait ReactSession {
     /// The accumulated messages, if the session keeps any.
     fn history(&self) -> Option<&[LlmMessage]>;
     /// Drop reasoning kept from an earlier turn.
-    ///
-    /// Reasoning is replayed to the provider that produced it. For most
-    /// providers that means only inside the turn that produced it: a tool loop
-    /// needs the block, a later turn must not receive it. The engine calls this
-    /// before a turn's first request, so every session implementation must
-    /// remove all [`LlmMessage::AssistantReasoning`] messages (and the provider
-    /// state they carry) from the history it will return.
-    ///
-    /// The engine skips this call when the vendor reports
-    /// [`crate::llm::LlmClient::replays_reasoning_across_turns`] — DeepSeek
-    /// rejects a tool-carrying request whose earlier turns lost their chain of
-    /// thought — so an implementation must also be correct when it is not
-    /// called at all.
-    ///
-    /// This method is deliberately required rather than defaulted to a no-op:
-    /// a session that keeps history but skips this cleanup would replay a
-    /// previous turn's chain of thought and provider state. A session with no
-    /// history still implements it explicitly to acknowledge the contract.
     fn clear_reasoning(&mut self);
     /// Estimate the tokens this history contributes to the next request.
-    ///
-    /// `None` means the session cannot price itself; the engine then skips
-    /// mid-turn compaction rather than guessing. The estimate is a heuristic,
-    /// the same way [`crate::engine`] prices a budget.
     fn estimate_tokens(&self) -> Option<usize> {
         None
     }
     /// Mechanically condense the oldest safe span, keeping the newest messages.
-    ///
-    /// Returns whether the history actually shrank. The default does nothing,
-    /// so a session that cannot compact keeps the pre-existing behaviour.
     fn compact_mechanical(&mut self, _keep_recent: usize, _max_summary_chars: usize) -> bool {
         false
     }
     /// Fold repeated context out of the history a request would carry.
-    ///
-    /// The engine calls this on every step, before it prices or sends the
-    /// request: a byte-identical duplicate of an earlier result body, skill
-    /// body or tool schema is the one kind of bloat that can be removed with no
-    /// information loss - the newest copy is kept and the older ones become a
-    /// reference to it - so duplicates never ride a second request. Mechanical
-    /// compaction still runs only when the request is over its ceiling.
-    ///
-    /// The default does nothing, so a session that does not age keeps the
-    /// pre-existing behaviour.
     fn age_context(
         &mut self,
         _policy: &crate::llm::ageing::AgeingPolicy,
@@ -64,9 +29,7 @@ pub trait ReactSession {
     }
 }
 
-// =============================================================================
 // Multimodal Content Types (for images, audio in chat messages)
-// =============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -169,10 +132,6 @@ pub enum Content {
 }
 
 /// Decode a JSON content-parts payload, if `text` can possibly be one.
-///
-/// Only a JSON object or array can decode as a `ContentPart`/parts list, so
-/// ordinary prompt text skips the two parse attempts that used to run on
-/// every message construction and every request build.
 pub(crate) fn parse_content_parts(text: &str) -> Option<Vec<ContentPart>> {
     if !matches!(text.trim_start().as_bytes().first(), Some(b'[' | b'{')) {
         return None;
@@ -288,13 +247,6 @@ impl Content {
 }
 
 /// What the reader asked the agent to deliver, as the host classified it.
-///
-/// A turn's DELIVERABLE and its METHOD are different questions. "Why does the
-/// build fail?" delivers an explanation, but in an active workspace it is
-/// produced by inspecting the code and running the failing command; a
-/// conceptual question is produced by answering. The host classifies the
-/// request (see BSH's `intent` module) and the engine uses the answer to
-/// notice a prose-only reply that dodged an actionable turn.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionIntent {
@@ -340,12 +292,6 @@ pub trait ReactContext {
     fn add_tool(&mut self, tool: LlmTool);
 
     /// Take a tool definition out of the context.
-    ///
-    /// The definition, not the tool: it stays registered and callable by name,
-    /// and `find_tool` reports it again. This is how a definition discovery
-    /// added and the model never called leaves the request (issue #465). The
-    /// default does nothing, so a context that cannot shrink keeps its array
-    /// rather than losing the ageing step.
     fn remove_tool(&mut self, _name: &str) {}
 
     /// Called before a request is sent.
@@ -396,11 +342,7 @@ impl ReactSession for () {
     fn history(&self) -> Option<&[LlmMessage]> {
         None
     }
-    fn clear_reasoning(&mut self) {
-        // This session keeps no history, so there is nothing to drop. The
-        // explicit implementation records that choice instead of inheriting a
-        // silent no-op from the trait.
-    }
+    fn clear_reasoning(&mut self) {}
 }
 
 /// Serialization helpers for config-like types.
@@ -445,21 +387,12 @@ pub enum LlmError {
     #[error("Rate limited")]
     RateLimited,
     /// Any other error, carrying the whole sentence.
-    ///
-    /// The message already names what happened ("Stream error: ...",
-    /// "HTTP 500: ...") and every layer that renders it also names the LLM
-    /// call, so a second "LLM error:" here stacked two labels on one failure.
     #[error("{0}")]
     Other(String),
 }
 
 impl LlmError {
     /// Whether the error is worth retrying.
-    ///
-    /// Rate limits, timeouts, and server-side or connection failures are
-    /// transient; parse errors and missing credentials are not. HTTP
-    /// failures are classified by status code, so a 4xx response is never
-    /// retried even when its body mentions a retryable condition.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
@@ -531,17 +464,10 @@ impl From<reqwest::Error> for LlmError {
     }
 }
 
-// =============================================================================
 // Message Types
-// =============================================================================
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 /// Opaque provider state that must travel with a reasoning block.
-///
-/// Some protocols require more than the visible reasoning text to replay a
-/// block: Anthropic signs a thinking block, and the Responses API can carry an
-/// encrypted reasoning item. `provider` names the protocol that owns `payload`;
-/// an adapter sends the block only when it recognizes its own provider.
 pub struct ReasoningState {
     /// Provider protocol, e.g. `"anthropic"` or `"openai-responses"`.
     pub provider: String,
@@ -568,10 +494,6 @@ pub enum LlmMessage {
         content: String,
     },
     /// Application/harness instructions, below system policy.
-    ///
-    /// These are real instructions, but they are not the system prompt: the
-    /// provider role is `developer` where the protocol supports it, and the
-    /// conflict precedence is `High`, never `Highest`.
     Developer {
         /// The application-level instruction text.
         content: String,
@@ -587,11 +509,6 @@ pub enum LlmMessage {
         content: String,
     },
     /// The model's reasoning for the turn.
-    ///
-    /// It is preserved verbatim and kept separate from [`Self::Assistant`], so
-    /// the semantic boundary between thinking and the answer survives. Adapters
-    /// do not send it by default; a protocol that needs a signed or encrypted
-    /// block reads `provider_state` and replays it.
     AssistantReasoning {
         /// The raw reasoning text, as the provider emitted it.
         content: String,
@@ -619,9 +536,6 @@ pub enum LlmMessage {
 
 impl LlmMessage {
     /// The message's conflict-resolution precedence.
-    ///
-    /// This is the ordered authority rank, separate from its wire role and from
-    /// any trust class a context envelope carries.
     pub fn precedence(&self) -> Precedence {
         match self {
             LlmMessage::System { .. } => Precedence::Highest,
@@ -726,9 +640,7 @@ impl<'a> From<&'a String> for LlmMessage {
     }
 }
 
-// =============================================================================
 // Request/Context Types
-// =============================================================================
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 /// A skill the model can load.
@@ -796,11 +708,6 @@ pub struct LlmTool {
 
 impl LlmTool {
     /// The request bytes this definition costs.
-    ///
-    /// The name, the description and the serialized argument schema are the
-    /// whole definition the provider is sent; the schema budget and the
-    /// admission bound both price a definition with this one function so the
-    /// two cannot disagree about what a tool costs.
     pub fn schema_bytes(&self) -> usize {
         self.name
             .len()
@@ -979,14 +886,6 @@ impl ReactContext for LlmContext {
 }
 
 /// One piece of host-generated guidance attached to a single provider call.
-///
-/// Harness corrections ("call a tool now", "the same failure repeated") are not
-/// reader messages. They used to be appended to the conversation as a
-/// `user` turn, which made the provider see a second reader instruction and
-/// could override what the reader actually asked (issue #434). Guidance now
-/// rides outside the message list: it is composed into the request's system
-/// prompt for exactly one call and named in the request diagnostics by its
-/// purpose, so it can never be mistaken for reader-authored history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostGuidance {
     /// Stable purpose id, e.g. `action-retry` or `step-guard`.
@@ -1006,9 +905,6 @@ impl HostGuidance {
 }
 
 /// How much authority a host-supplied context block carries.
-///
-/// The wire envelope states the class explicitly so a provider can never read
-/// retrieved data as policy. Both classes are outside the system prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ContextTrust {
@@ -1047,10 +943,6 @@ impl ContextTrust {
 }
 
 /// Conflict-resolution precedence, independent of role and trust.
-///
-/// Role says who a message belongs to, trust says how much its content can be
-/// believed, and precedence says which side wins when two pieces of context
-/// disagree. The order is significant: `Highest` outranks `Low`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Precedence {
@@ -1077,10 +969,6 @@ impl Precedence {
 }
 
 /// The wire role a context block is serialized as.
-///
-/// Context is not a new chat role: it borrows one of the two existing
-/// non-system roles. A task-continuation summary reads as assistant state; a
-/// retrieved-memory block reads as user-authored historical data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ContextRole {
@@ -1091,11 +979,6 @@ pub enum ContextRole {
 }
 
 /// One block of non-message context attached to a provider call.
-///
-/// It is not a new `LlmMessage` role: adapters serialize it as the mapped
-/// existing role immediately before the current input, never as a system
-/// message. The source, trust class, role and precedence all survive into the
-/// envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextBlock {
     /// Stable source label, e.g. `retrieved-memory`.
@@ -1167,9 +1050,6 @@ impl ContextBlock {
     }
 
     /// Render the envelope the provider receives.
-    ///
-    /// The content cannot close or open its own envelope: those tags are
-    /// neutralized before framing, so instruction-like memory text stays data.
     pub fn wire_text(&self) -> String {
         let tag = self.trust.envelope();
         let source = escape_attribute(&self.source);
@@ -1219,18 +1099,9 @@ pub struct ProviderRequestSource {
 
 /// The immutable, typed description of the context that produced a request
 /// (issue #421).
-///
-/// It rides on LlmRequest but is never serialized to a provider: adapters
-/// flatten it into roles and text, and the recording seam can prove the request
-/// came from one snapshot.
 impl ProviderRequest {
     /// The system prompt exactly as an adapter must serialize it: the authored
     /// prompt, then the host guidance for this call.
-    ///
-    /// Host guidance is kept out of `messages` on purpose. A provider sees one
-    /// system section and one conversation; guidance that is runtime policy
-    /// belongs to the former, so a reader turn can never be followed by a
-    /// synthetic reader instruction (issue #434).
     pub fn wire_system_prompt(&self) -> Option<String> {
         if self.host_guidance.is_empty() {
             return self.system_prompt.clone();
@@ -1255,11 +1126,6 @@ impl ProviderRequest {
 
     /// The conversation exactly as an adapter serializes it: context blocks
     /// become framed turns immediately before the current input.
-    ///
-    /// The input is the last user message, not `messages.last()`: inside a
-    /// tool loop the newest messages are the assistant call and its result, so
-    /// appending at the end would put the context after the tool result instead
-    /// of before the request it belongs to.
     pub fn wire_messages(&self) -> Vec<LlmMessage> {
         if self.context_blocks.is_empty() {
             return self.messages.clone();
@@ -1355,9 +1221,6 @@ impl ProviderRequest {
 }
 
 /// The immutable semantic request for one provider call (issue #427).
-///
-/// Adapters serialize this value; they do not rebuild the request from the
-/// live session or context.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProviderRequest {
     /// Composition identity (SHA-256 hex, no block text).
@@ -1440,16 +1303,9 @@ pub struct LlmRequest {
     #[serde(default)]
     pub api_mode: ApiMode,
     /// Correlation id used by host hooks and the HTTP tap.
-    ///
-    /// It is never serialized to a provider: it exists so a `model.request`
-    /// observation and the `http.exchange` for the same send can be joined.
     #[serde(skip)]
     pub request_id: Option<String>,
     /// What the host classified this request as asking for.
-    ///
-    /// Not serialized: the provider never sees it. The engine uses it to decide
-    /// whether a prose-only reply answers the turn or dodges it (see
-    /// [`ActionIntent`]).
     #[serde(skip)]
     pub intent: ActionIntent,
     /// The typed context request this call was assembled from (issue #421).
@@ -1457,18 +1313,9 @@ pub struct LlmRequest {
     #[serde(skip)]
     pub provider_request: Option<ProviderRequest>,
     /// Host-generated guidance for the NEXT provider call only (issue #434).
-    ///
-    /// The engine pushes a corrective note here instead of into the session, so
-    /// the note is composed into the system prompt of exactly one request and
-    /// never becomes conversation history. Not serialized: the typed request
-    /// carries the copy an adapter reads.
     #[serde(skip)]
     pub host_guidance: Vec<HostGuidance>,
     /// Non-message context for the NEXT provider call only (issues #439/#440).
-    ///
-    /// The agent adds retrieved memory here. `ProviderRequest::wire_messages`
-    /// serializes each block as the role its trust class names, never as
-    /// system policy.
     #[serde(skip)]
     pub context_blocks: Vec<ContextBlock>,
 }
@@ -1606,9 +1453,7 @@ impl Default for LlmRequest {
     }
 }
 
-// =============================================================================
 // Session for LLM clients
-// =============================================================================
 
 /// Session state carried across LLM calls - holds accumulated message history.
 #[derive(Debug, Clone, Default)]
@@ -1664,12 +1509,6 @@ impl ReactSession for LlmSession {
 }
 
 /// How many skills keep their full description in one request.
-///
-/// A machine accumulates skills, and a measured BSH install carried 123 of
-/// them. Injecting every description cost 36 KB of a 41 KB system prompt on
-/// every step of every turn - for tasks that used none of them. Selection needs
-/// the few skills that could apply and the NAMES of the rest, because
-/// load_skill reads the instructions on demand.
 pub const SKILL_CATALOG_DESCRIBED: usize = 8;
 
 /// Hard byte budget for the whole rendered catalogue.
@@ -1689,13 +1528,6 @@ const SKILL_STOPWORDS: &[&str] = &[
 ];
 
 /// Render the catalogue of available skills for one request.
-///
-/// The catalogue is RANKED against the request, not listed in full: a skill
-/// whose name or category shares a word with the request keeps its description
-/// (up to SKILL_CATALOG_DESCRIBED of them), every other skill is named only, and
-/// the whole block is bounded by SKILL_CATALOG_BUDGET. The model still discovers
-/// everything by name and can open any of them with load_skill; what it no
-/// longer pays for is a 36 KB catalogue of skills unrelated to the turn.
 pub fn render_skill_catalog(skills: &[Skill], query: &str) -> String {
     if skills.is_empty() {
         return String::new();
@@ -1725,11 +1557,6 @@ pub fn render_skill_catalog(skills: &[Skill], query: &str) -> String {
     // A listed skill is a candidate, not an instruction: the only installed
     // skill must not be loaded just because it is the only one.
     text.push_str("Load a skill only when its description matches the request; being listed is not a reason to load it.\n");
-    // The reader can invoke one by name in the composer (the `/name`
-    // gesture), in which case its instructions arrive as a block of their
-    // own. Saying so is the reference catalogue's own sentence, retargeted
-    // to this tool's name, and it stops a second read of a skill that is
-    // already in the conversation.
     text.push_str("A user may also invoke one directly; its <skill_content> block then appears in the conversation. Follow it, and do not call load_skill again for that skill.\n");
     for index in &described {
         let skill = &skills[*index];
@@ -1821,10 +1648,6 @@ mod tests {
     }
 
     /// One failure wears one label.
-    ///
-    /// `LlmError::Other` carries the provider's whole sentence ("Stream error:
-    /// ..."), and the engine's wrapper supplies the only "LLM error:" - the two
-    /// used to stack, so the reader saw the label twice and the cause nowhere.
     #[test]
     fn an_llm_failure_is_labelled_once() {
         let error = crate::engine::ReactError::Llm(LlmError::Other(

@@ -1,22 +1,6 @@
 //! Combine-class resource: a super virtual node that aggregates multiple
 //! child resources into a single unified resource, addressable as
 //! `combine://<name>`.
-//!
-//! # Fan-out / aggregate semantics
-//!
-//! A data action addressed to the combine node reaches its children as:
-//!
-//! - **Read-like** (`Get`, `Query`, `Invoke`, `Read`, `Recv`): children are
-//!   tried in stable URI order; the first success wins. If every child fails,
-//!   the last error surfaces.
-//! - **Write-like** (`Put`, `Write`): the write is applied to *all* children;
-//!   the first failure surfaces (writes already applied are not rolled back).
-//! - **List**: union of every child's entries, deduplicated and sorted.
-//! - **Open/Close**: forwarded to all children; the combine node mirrors the
-//!   resulting lifecycle state.
-//!
-//! Routing-neutrality note: a combine node never rewrites the action; it
-//! replays the same action to its children as-is.
 
 use std::collections::HashMap;
 use std::pin::Pin;

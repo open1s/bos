@@ -1,10 +1,5 @@
 //! The unified message envelope: a single `ResourceAction` rkyv enum covers
 //! all five resource classes. Responses mirror it via `ResourceOutput`.
-//!
-//! `rkyv`s `Archive` derive emits a public `*Resolver` enum whose struct-variant
-//! fields it does not document, and `missing_docs` cannot be scoped to that
-//! generated item. The lint is therefore disabled for this module only; every
-//! type and function below is still documented and reviewed manually.
 #![allow(missing_docs)]
 
 use rkyv::api::high::{from_bytes, to_bytes};

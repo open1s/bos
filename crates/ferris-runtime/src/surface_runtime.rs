@@ -1,18 +1,4 @@
 //! The cordis-rs surface-provider runtime.
-//!
-//! This is the runtime adapter for surfaces, and it lives beside the other
-//! runtime adapters, not in the contract crate. Cordis is the execution host
-//! for surface providers: a provider is admitted as a Cordis Plugin, its typed
-//! contract is prepared before admission, its registration is owned by the
-//! apply generation, and its teardown runs through Fiber disposal. The surface
-//! engine in ferris-core stays the sync state machine for identity, generation
-//! and revision; it is not a second lifecycle authority.
-//!
-//! This is a different "Cordis" from [crate::cordis]: that adapter runs a
-//! JavaScript Cordis package over the Node bridge, while this one hosts Rust
-//! surface providers on cordis-core. Cordis types do not appear in this
-//! module's public API, so a host can swap the runtime without changing a
-//! contract or a document.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -80,11 +66,6 @@ impl SurfaceProviderRuntime {
     }
 
     /// Admit a provider as a Cordis Plugin and return its installation.
-    ///
-    /// The contract is validated during prepare, before Cordis creates any
-    /// lifecycle state. A provider for a surface that is already installed in
-    /// this runtime is refused: one runtime hosts one provider per surface, and
-    /// a second provider is a composition decision, not an overwrite.
     pub async fn install(
         &mut self,
         provider: Arc<dyn SurfaceProvider>,
@@ -135,9 +116,6 @@ impl SurfaceProviderRuntime {
     }
 
     /// Dispose every installed provider.
-    ///
-    /// Dropping a Fiber handle does not dispose its Fiber, so a host that
-    /// closes a workspace must call this rather than dropping the runtime.
     pub async fn shutdown(&mut self) -> Vec<Result<SurfaceDisposalReport, SurfaceError>> {
         let instances: Vec<InstanceId> = self.fibers.keys().copied().collect();
         let mut reports = Vec::with_capacity(instances.len());

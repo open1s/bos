@@ -1,14 +1,4 @@
 //! The DeepSeek Harness package shim.
-//!
-//! The real manifest fields are `name`, `version`, and the `dsh` object:
-//! `dsh.manifestVersion` (format `1`), `dsh.bundle.patch` (a
-//! `cordis.patch.yml` path or an ordered list), and `dsh.client`
-//! (`platform`, `immediately`, `inject`, `external`). The host entry
-//! exports `apply(ctx, config)` and registers tools, commands, skills, and
-//! hooks through the JavaScript host API. This shim parses the declarative
-//! fields, loads the BOS declarative surface (`tools/*.json`,
-//! `commands/*.md`, `skills/*/SKILL.md`), and refuses the JavaScript entry
-//! with a named [`Refusal`].
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -32,10 +22,6 @@ const HOST_MARKERS: &[(&str, Capability)] = &[
     ("ctx.skills.register", Capability::Skills),
     ("ctx.skills.registerProvider", Capability::Skills),
     ("ctx.on", Capability::Hooks),
-    // The LLM adapter seam: what a model-provider package registers its
-    // endpoint through. It is a host marker like the rest, so a package that
-    // calls it reports the models capability whether or not it also ships the
-    // declarative providers/*.json carrier.
     ("ctx.llm.registerAdapter", Capability::Models),
 ];
 
@@ -46,18 +32,6 @@ const CLIENT_MARKERS: &[(&str, Capability)] = &[
 
 /// Load one DeepSeek Harness package directory, deciding whether its host
 /// entry may be EXECUTED.
-///
-/// This is the one load path both trust states share, and the difference is
-/// exactly one fact: an untrusted package's entry is refused with a named
-/// [`Refusal`] and NO process is started, while a trusted package's entry runs
-/// in the bridge and every registration it makes becomes a real contribution in
-/// the same registry the declarative files feed.
-///
-/// A trusted package whose entry throws, times out, or cannot be reached
-/// yields ONE named [`Refusal`] and NOTHING registered: the load is
-/// all-or-nothing, so a half-loaded plugin is impossible. Its declarative
-/// files are still read, because they are facts about the package that do not
-/// depend on the script.
 pub fn load_with_trust(root: &Path, trust: Trust) -> Result<LoadedPackage, ExtensionError> {
     load_inner(root, trust)
 }
@@ -266,10 +240,6 @@ fn load_inner(root: &Path, trust: Trust) -> Result<LoadedPackage, ExtensionError
             capabilities.insert(*capability);
         }
         if trust.permits_execution() {
-            // A trusted package's entry runs in the bridge and every registration
-            // it makes lands in this same contribution list. A failure is ONE
-            // named refusal and contributes nothing: a half-loaded plugin is not
-            // a state this loader can produce.
             match bridge::load_entry(root, &entry, STANDARD, serde_json::json!({})) {
                 Ok(bridged) => {
                     for contribution in &bridged.contributions {
@@ -285,9 +255,6 @@ fn load_inner(root: &Path, trust: Trust) -> Result<LoadedPackage, ExtensionError
                     refusals.push(bridge::refusal_for(&id, &entry, &error));
                 }
             }
-            // The bundled client module is browser JavaScript for the DSH web
-            // renderer; this host has none, so it stays refused whether or not the
-            // host entry ran.
         } else {
             refusals.push(Refusal::new(
                 &id,
@@ -338,10 +305,6 @@ fn load_inner(root: &Path, trust: Trust) -> Result<LoadedPackage, ExtensionError
 }
 
 /// The capability a contribution delivers, for the declaration list.
-///
-/// A bridged registration and a declarative file both arrive as the same
-/// [`Contribution`] variants, so ONE mapping serves both paths: the declared
-/// capability set cannot drift from what loaded.
 fn capability_for(kind: super::ContributionKind) -> Capability {
     match kind {
         super::ContributionKind::Tool => Capability::Tools,
@@ -577,10 +540,6 @@ fn imperative_reason(kind: &str, found: &[Capability]) -> String {
                 .join(", ")
         )
     };
-    // The tail differs when the package ALSO ships a declarative carrier for
-    // the capability its script would have registered. Saying "refused" over a
-    // contribution that did load would be a false alarm the reader cannot act
-    // on, so the sentence names what actually arrived.
     let landed = if found.contains(&Capability::Models) {
         " Declarative contributions in this package were loaded, and the model providers it declares in providers/*.json are live."
     } else {

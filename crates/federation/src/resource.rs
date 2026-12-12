@@ -1,13 +1,4 @@
 //! Resource leases and the chunked stream protocol.
-//!
-//! A lease is a time-bounded, holder-bound, quota-bounded grant to move bytes
-//! over the federation transport (ADR-009, RFC section 14.1). The stream is a
-//! sequence of messages keyed by the lease, not an extra transport method:
-//! open, chunk, credit, close. Credit is the backpressure mechanism, so a slow
-//! reader never makes the sender buffer a whole artifact.
-//!
-//! Nothing here authenticates a message; the envelope around it does. This
-//! module enforces the lease, the order, the quota, and the checksum.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -46,11 +37,6 @@ static ATTEMPT_EPOCH_MS: OnceLock<u64> = OnceLock::new();
 static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(0);
 
 /// Allocate the attempt (generation) of one stream open.
-///
-/// An attempt is unique within this process and distinct across restarts: the
-/// process's first open fixes an epoch in milliseconds and every attempt is
-/// `epoch + counter`. A lease may be reused by a later stream, so the provider
-/// compares attempts exactly and a stale cancel cannot stop a newer stream.
 pub fn next_stream_attempt() -> u64 {
     let epoch = *ATTEMPT_EPOCH_MS.get_or_init(capability::unix_ms);
     epoch.wrapping_add(NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed))
@@ -187,10 +173,6 @@ impl LeaseStore {
     }
 
     /// Load a store from a persistence file, dropping leases that expired.
-    ///
-    /// A missing file is an empty store. Revoked leases are absent by
-    /// construction (revocation rewrites the file), so recovery never revives
-    /// one.
     pub fn open(path: impl Into<std::path::PathBuf>) -> std::io::Result<Self> {
         let path = path.into();
         let mut store = match std::fs::read_to_string(&path) {
@@ -248,9 +230,6 @@ impl LeaseStore {
     }
 
     /// Grant a lease. A duplicate id is refused.
-    ///
-    /// The new lease is written before this returns; a write failure rolls the
-    /// in-memory grant back and fails the call.
     pub fn grant(&mut self, lease: ResourceLease) -> Result<(), ResourceError> {
         if self.leases.contains_key(&lease.id) {
             return Err(ResourceError::Invalid {
@@ -450,9 +429,6 @@ pub fn resume_offset(requested: u64, stored: u64) -> u64 {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResourceStreamMessage {
     /// Start or resume a stream at a byte offset.
-    ///
-    /// The open carries the receiver's initial credit, so the sender may begin
-    /// without a second round trip.
     Open {
         /// The lease the stream runs under.
         lease: LeaseId,
@@ -463,9 +439,6 @@ pub enum ResourceStreamMessage {
         /// Credit the receiver grants up front.
         credit: u64,
         /// The stream's generation, unique per open (issue #347).
-        ///
-        /// A peer that predates generations sends no field and is given
-        /// attempt 0; it is then only cancellable by another attempt 0.
         #[serde(default)]
         attempt: u64,
     },
@@ -502,12 +475,6 @@ pub enum ResourceStreamMessage {
         message: String,
     },
     /// The caller abandoned the stream (issue #347).
-    ///
-    /// Appended so the wire stays additive: a peer that does not know this
-    /// variant never receives one, because the caller's drop path is
-    /// best-effort. The provider stops the producer only when `attempt` is the
-    /// live session's attempt, so a stale cancel cannot kill a newer stream on
-    /// the same lease.
     Cancel {
         /// The lease.
         lease: LeaseId,

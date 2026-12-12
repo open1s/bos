@@ -1,7 +1,4 @@
 //! The GPUI Kit shell.
-//!
-//! One view (Shell) owns the state and renders five regions plus overlays;
-//! each region lives in its own module as an impl block on Shell.
 
 pub(crate) mod audit;
 mod command_menu;
@@ -44,9 +41,6 @@ pub(crate) mod window_chrome;
 use gpui_kit::*;
 
 /// Conditional builders, missing from this GPUI revision.
-///
-/// GPUI 0.3.x removed Div::when; the shell uses it on nearly every row, so it
-/// is reintroduced here for both the plain and the stateful builder.
 pub(crate) trait DivExt: Sized {
     /// Apply the builder only when the condition holds.
     fn when(self, condition: bool, f: impl FnOnce(Self) -> Self) -> Self {
@@ -74,10 +68,6 @@ pub(crate) fn txt(text: impl Into<SharedString>, size: f32, color: u32) -> Div {
 }
 
 /// A text leaf whose matched characters carry the accent.
-///
-/// `runs` are byte ranges into `text` (see [`crate::fuzzy::runs_in`]). The
-/// leaf inherits size, colour and ellipsis from the enclosing div, so the
-/// caller keeps the measured type scale and the row keeps its one-line shape.
 pub(crate) fn marked_text(text: &str, runs: &[(usize, usize)]) -> StyledText {
     let highlights = runs.iter().map(|(start, end)| {
         (
@@ -93,25 +83,6 @@ pub(crate) fn marked_text(text: &str, runs: &[(usize, usize)]) -> StyledText {
 }
 
 /// A read-only prose leaf whose glyphs join the window's text selection.
-///
-/// The shell draws static text as `div` leaves, which paint glyphs but register
-/// no selectable run: the window selection layer can only start and extend over
-/// text that registered itself, which is why a drag that began on a prompt, a
-/// step's output or an error did nothing while the same drag over a reply body
-/// (a `TextView`) selected. The reference is a web page, where every glyph a
-/// reader can read can be selected, so the reading text opts in here.
-///
-/// `id` must stay stable across frames - the element keeps its selection handle
-/// in its own keyed state - and `order` places the run in the transcript's
-/// reading order, so a copy that spans several of these leaves joins them the
-/// way they read. Keep the two apart: a row that renumbers its id on every
-/// frame loses the handle, and a row that reuses its neighbour's order copies
-/// out of order.
-///
-/// One known seam: a `TextView` orders itself by paint order, a separate scale
-/// from this explicit one, so a selection that spans a markdown body AND one of
-/// these leaves keeps each interval exact but may place the two runs by their
-/// own orders rather than by screen position. Within one kind the order holds.
 pub(crate) fn selectable_txt(
     id: impl Into<ElementId>,
     text: impl Into<SharedString>,
@@ -131,27 +102,14 @@ pub(crate) fn glyph(text: &'static str, size: f32, color: u32) -> Div {
 }
 
 /// The bundled Lucide icon names.
-///
-/// This is the asset crate's full catalog; the component crate's enum of the
-/// same name is only the subset its own widgets use.
 pub(crate) use gpui_kit::assets::IconName;
 
 /// A line icon sized and coloured like the text around it.
-///
-/// The renderer takes its size and colour from the inherited text style, so
-/// the returned row only has to set them.
 pub(crate) fn icon(name: IconName, size: f32, color: u32) -> Div {
     div().text_size(px(size)).text_color(rgb(color)).child(name)
 }
 
 /// A raw SVG glyph, sized and coloured like a line icon.
-///
-/// The reference's workspace folder and disclosure triangle are not in the
-/// kit's Lucide catalog, and both carry a 16px viewBox of their own, so they
-/// travel as bundled SVG bytes and render through GPUI's data path.
-/// `quarter_turns` turns the drawing without moving its box: the reference
-/// rotates its caret 90 degrees when a workspace opens (`rotate(90deg)` on
-/// `.arrow`).
 pub(crate) fn asset_icon(bytes: &'static [u8], size: f32, color: u32, quarter_turns: f32) -> Div {
     let mut glyph = svg()
         .data(bytes)
@@ -189,12 +147,6 @@ pub(crate) fn hairline_all<E: Styled>(mut element: E) -> E {
 }
 
 /// The measured reveal bar a width handle shows while the pointer is on it.
-///
-/// One definition for every seam in the shell: a 2px column, 72 tall, whose
-/// solid 16px band sits between two 28px fades of the same colour - the
-/// reference's `linear-gradient(transparent 0, scrollbar-bg-l1 8px,
-/// scrollbar-bg-l1 8px, transparent)` written as three stacked layers, because
-/// gpui-pre's `Background` carries exactly two stops.
 pub(crate) fn handle_bar(debug: &'static str, opacity: f32) -> Div {
     let colour = crate::theme::scrollbar_bar();
     let faded = colour & 0xFFFFFF00;
@@ -239,18 +191,12 @@ pub(crate) fn hairline_left<E: Styled>(mut element: E) -> E {
 }
 
 /// A `.5px` border on the top only; see [`hairline_bottom`].
-///
-/// The queue dock rules its rows apart with an inset top shadow, which GPUI has
-/// no equivalent for, so the measured `.5px` goes on the row's own top edge.
 pub(crate) fn hairline_top<E: Styled>(mut element: E) -> E {
     element.style().border_widths.top = Some(px(0.5).into());
     element
 }
 
 /// A `.5px` border on every side but the bottom; see [`hairline_bottom`].
-///
-/// The queue dock's ring is `border-bottom: none`: its bottom edge tucks under
-/// the composer card, which is what keeps the panel's bottom corners square.
 pub(crate) fn hairline_no_bottom<E: Styled>(mut element: E) -> E {
     let width = Some(px(0.5).into());
     let style = element.style();
@@ -300,11 +246,6 @@ impl Startup {
 
 /// Open the window and run the application.
 /// The app-level key bindings bsh adds on top of the kit's own.
-///
-/// The files editor has no save button on its surface, so cmd-s is the whole
-/// save affordance; the binding is global because the action bubbles from the
-/// focused editor through the files body. Tests bind it too, since they never
-/// walk [`run`].
 pub(crate) fn bind_global_actions(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-s", right_panel::SaveFile, None),
@@ -316,13 +257,7 @@ pub(crate) fn bind_global_actions(cx: &mut App) {
         KeyBinding::new("cmd-t", right_panel::BrowserTab, None),
         // The launcher advertises this chord in its search field.
         KeyBinding::new("cmd-k", right_panel::FocusLauncher, None),
-        // Tab belongs to the shell while the terminal has focus. Without a
-        // binding the macOS input handler falls through to AppKit's key-view
-        // loop, so focus leaves the pane and the shell never sees the byte.
         KeyBinding::new("tab", right_panel::TerminalTab, Some("terminal")),
-        // The session menu's accelerators. The menu shows these keys, so they
-        // have to do the same thing the row does - a hint that presses nothing
-        // is a lying control.
         KeyBinding::new("alt-cmd-g", session_menu::RenameSession, None),
         KeyBinding::new("alt-cmd-f", session_menu::ForkSession, None),
         KeyBinding::new("shift-cmd-a", session_menu::ArchiveSession, None),
@@ -332,21 +267,9 @@ pub(crate) fn bind_global_actions(cx: &mut App) {
 pub(crate) fn run(startup: Startup) {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
-        // QuitMode::Default resolves to Explicit on macOS (gpui-pre app.rs:
-        // the window-close path only quits when `cfg!(not(target_os =
-        // "macos"))`), so closing the last window left the process running -
-        // no window, but a live menu bar and Dock tile. bsh is a
-        // single-window app: closing the window must exit it.
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
-            // Before init: the platform has created the shared application by
-            // now (see assets::install_dock_icon for the ordering), and the
-            // Dock tile should be ours from the first frame.
             crate::assets::install_dock_icon();
-            // Launched from a shell the process is not the frontmost app, so its
-            // window can sit fully occluded behind another one; asking to activate is
-            // what a bundled launch does for us, and a photograph of the window needs
-            // it on screen (CG reports only unoccluded windows).
             cx.activate(true);
             gpui_kit::init(cx);
             bind_global_actions(cx);
@@ -360,9 +283,6 @@ pub(crate) fn run(startup: Startup) {
                         point(px(160.0), px(160.0)),
                         size(px(1280.0), px(820.0)),
                     ))),
-                    // The reference shows its traffic lights inside the sidebar own top
-                    // strip, so the title bar is transparent and the lights are placed
-                    // where the reference measures them.
                     titlebar: Some(TitlebarOptions {
                         title: None,
                         appears_transparent: true,
@@ -377,10 +297,6 @@ pub(crate) fn run(startup: Startup) {
                 |window, cx| {
                     let browser = startup.browser.clone();
                     let shell = cx.new(|cx| shell::Shell::new(window, startup.settings, cx));
-                    // Closing the window while a turn runs used to take that
-                    // turn with it: the process exits and nothing had saved the
-                    // stream. Settle every running turn and persist every
-                    // session before the close is allowed.
                     window.on_window_should_close(cx, {
                         let shell = shell.clone();
                         move |_window, cx| {

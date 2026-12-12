@@ -1,7 +1,4 @@
 //! Security-sensitive audit trail.
-//!
-//! Records who asked for what, which policy decision applied, and the outcome.
-//! Secrets, prompts and tool output are never written here.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;

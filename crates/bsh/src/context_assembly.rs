@@ -1,18 +1,6 @@
 //! Unified context assembly for BSH (issues #332-#337).
-//!
-//! Persona, runtime facts, workspace instructions, retrieved memory and tool
-//! guidance used to be assembled across separate paths with no shared account
-//! of what reached the model. This module is the single seam that names each
-//! context source, its trust boundary, and its inclusion status, and produces
-//! the per-request diagnostics record. It is the concrete first slice of the
-//! Context Assembly Engine design in docs/context-assembly-engine.md (#337):
-//! the sources are typed and reported here today, and become independently
-//! composable providers along the migration plan without a rewrite.
 
 /// The provenance of one context source (#333).
-///
-/// The distinction survives to the assembly boundary so policy and diagnostics
-/// can tell host-authored guidance from workspace- or memory-supplied data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContextSource {
     /// The persona / agent identity (user-configurable).
@@ -37,10 +25,6 @@ pub(crate) enum ContextSource {
 }
 
 /// The trust boundary a source sits on (#333).
-///
-/// Host authority is the only source that may state policy; workspace and
-/// retrieved content are DATA the model reads, never authority to override the
-/// host's enforced controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Trust {
     /// Host-authored guidance and invariants.
@@ -97,10 +81,6 @@ impl ContextSource {
 }
 
 /// The memory lifecycle state (#334).
-///
-/// A configured, enabled memory that failed to open is distinct from one that
-/// is disabled or simply empty, so the failure is surfaced rather than silently
-/// disabling the feature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MemoryState {
     /// Switched off in configuration.
@@ -145,11 +125,6 @@ pub(crate) struct SourceStatus {
 }
 
 /// The per-request context assembly report (#336).
-///
-/// A privacy-conscious account of what actually reached the model: source
-/// inclusion/omission, memory state, retrieval hits, token estimates and a
-/// stable fingerprint for comparing equivalent requests. It carries counts and
-/// labels, never raw memory or workspace content.
 #[derive(Debug, Clone)]
 pub(crate) struct ContextAssemblyReport {
     /// Whether the persona ran in complete mode.
@@ -174,10 +149,6 @@ pub(crate) struct ContextAssemblyReport {
 }
 
 /// The typed memory recall account the report consumes (issue #346).
-///
-/// Built from the agent's [`agent::agent::agentic::MemoryRecallReport`], never
-/// from searching a rendered prompt: inclusion, hit count, skip reason and
-/// token estimate are facts of the assembly, not inferences about its text.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MemoryRecallInfo {
     /// Whether a memory block was injected.
@@ -214,10 +185,6 @@ impl MemoryRecallInfo {
 }
 
 /// The version inputs a reproducible fingerprint needs (issue #412).
-///
-/// These are identities and revisions, not raw content: a changed file digest,
-/// persona revision, memory record revision or tool-guidance version changes
-/// the composition fingerprint even when the block shape is identical.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SourceVersions {
     /// The persona's revision or digest, when it has one.
@@ -257,10 +224,6 @@ pub(crate) struct SourceVersions {
 }
 
 /// The two request identities (issue #412).
-///
-/// `composition` is a durable SHA-256 over source identities, revisions and
-/// block shape - safe to log. `content` is computed only with a caller key, so
-/// low-entropy private blocks cannot be recovered by hashing guesses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ContextFingerprint {
     /// The identity format generation (issue #422).
@@ -444,10 +407,6 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> String {
 }
 
 /// One typed context block: source, trust, text, tokens, provenance (#346).
-///
-/// The trust boundary rides WITH the block to serialization; retrieved memory
-/// and workspace instructions are untrusted data even when their text tries to
-/// sound like host policy.
 #[derive(Debug, Clone)]
 pub(crate) struct ContextBlock {
     /// Which source produced the block.
@@ -469,11 +428,6 @@ impl ContextBlock {
     /// footer is generated from the typed block, so the request text cannot
     /// drift from the snapshot.
     pub(crate) fn provider_text_with(&self, manifest: Option<&str>) -> String {
-        // Trust is a property of the BLOCK, not of the role the provider sees.
-        // Untrusted text is wrapped in an explicit envelope even though every
-        // context row now rides as a system message (issue #434): a role cannot
-        // be trusted to carry the distinction on its own, so the request marks
-        // it structurally and the host policy block states it.
         let mut text = String::new();
         if self.trust == Trust::UntrustedData {
             text.push_str(&format!(
@@ -503,11 +457,6 @@ impl ContextBlock {
 pub(crate) const CONTEXT_ENVELOPE_MARKER: &str = "<!-- bsh-context ";
 
 /// The source label a provider envelope names, when the row carries one.
-///
-/// The footer is the row's structural identity - `<!-- bsh-context
-/// source="workspace-instructions" trust="harness-policy" -->` - so a caller
-/// can tell one turn's block from another's without matching its prose. The
-/// label is one of [`ContextSource::label`].
 pub(crate) fn envelope_source(text: &str) -> Option<&str> {
     let rest = text.rsplit_once(CONTEXT_ENVELOPE_MARKER)?.1;
     let source = rest.strip_prefix("source=\"")?;
@@ -669,10 +618,6 @@ impl AssemblySnapshot {
 
     /// The blocks that ride as request messages rather than in the system
     /// prompt: the host runtime, the time context and workspace instructions.
-    ///
-    /// Persona is the system prompt; retrieved memory rides the provider
-    /// request's untrusted context channel. Both remain in the snapshot for
-    /// diagnostics and are deliberately not duplicated as system messages.
     pub(crate) fn injected_blocks(&self) -> impl Iterator<Item = &ContextBlock> {
         self.blocks.iter().filter(|block| {
             matches!(
@@ -800,9 +745,6 @@ pub(crate) fn assemble_report(
             tokens: user_input_tokens,
         },
     ];
-    // Memory tokens are accounted separately and checked against the final
-    // serialized prompt within the estimator's documented rounding limits:
-    // the join adds at most a couple of characters, worth at most one token.
     let serialized_tokens = agent::agent::context::estimate_tokens(full_prompt);
     let accounting_delta = serialized_tokens.saturating_sub(persona_tokens + recall.tokens);
     if accounting_delta > MEMORY_ACCOUNTING_TOLERANCE {

@@ -1,10 +1,4 @@
 //! Deterministic dispatch and merge of policy advice (issue #466).
-//!
-//! The coordinator iterates the immutable [`PolicySet`] snapshot in its own
-//! order, isolates failures, and merges per parameter with "first in dispatch
-//! order wins". Because the set is ordered by `(priority desc, id asc)` at
-//! build time, the outcome cannot depend on registration order, hash iteration
-//! or thread scheduling, and the same policies always produce the same merge.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -96,10 +90,6 @@ impl Merge {
     }
 
     /// Offer a suggestion; the first offer for a parameter wins.
-    ///
-    /// Suggestions are keyed by the parameter they *name*, never by the value
-    /// they carry: a mismatched pair reaches the validator, which rejects it
-    /// with a reason, instead of silently rewriting the policy's intent.
     fn offer(&mut self, suggestion: &Suggestion, policy: &str, priority: u16) {
         let slot = match suggestion.param {
             Param::Temperature => &mut self.temperature,
@@ -153,12 +143,6 @@ impl PolicyCoordinator {
     }
 
     /// Run every policy once and merge the advice.
-    ///
-    /// A panic or an over-budget policy is recorded and dropped; the round
-    /// continues, and the request keeps its own values for that parameter. The
-    /// budget is checked after the call because synchronous CPU code cannot be
-    /// preempted here - a policy that keeps exceeding it has to be turned off,
-    /// which the failure record makes visible.
     pub fn round(&self, context: &PolicyContext) -> PolicyRound {
         let started = Instant::now();
         let mut round = PolicyRound::default();

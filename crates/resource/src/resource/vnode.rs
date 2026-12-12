@@ -1,36 +1,5 @@
 //! Virtual-node resource: aggregates multiple *remote* nodes into a single
 //! addressable super node, `vnode://<name>`.
-//!
-//! Unlike [`crate::resource::combine::CombineResource`] (which owns in-process
-//! child handlers), a `VirtualNodeResource` talks to *remote* members through
-//! [`Transport`] endpoints. It is a plain `ResourceHandler`, so it can be
-//! registered in a [`crate::manager::ResourceManager`] and served —
-//! policy-gated, discoverable, and remotely invocable — to any agent with a
-//! single call; the fan-out happens server-side.
-//!
-//! # Addressing
-//!
-//! A vnode mounts each member's content under a single namespace. `List` on
-//! the base URI (`vnode://<name>`) returns the union of member List entries
-//! (the *contents*, not the member URIs). Sub-paths map the same relative path
-//! onto every member: `vnode://<name>/dir/file.txt` → each member's
-//! `path/dir/file.txt` (both `file://` and `folder://` variants — whichever
-//! exists remotely wins).
-//! The manager binds sub-paths on demand via the
-//! [`sub_handler`](crate::handler::ResourceHandler::sub_handler) hook.
-//!
-//! # Aggregation semantics
-//!
-//! | Action | Behavior |
-//! |--------|----------|
-//! | `Open` / `Close` | first target that serves the URI (deep paths bind the right scheme) |
-//! | `Status` | the vnode's own lifecycle state |
-//! | `List` (base) | the union of each member's `List` entries (member content) |
-//! | `List` (sub-path) | **union** of each matched member's `List` entries; unreachable members contribute nothing |
-//! | `Get` / `Query` / `Invoke` / `Read` / `Recv` / `Stat` | first success wins, members tried in list order |
-//! | `Put` / `Write` / `MkDir` / `Remove` / `Truncate` / `Rename` / `Lock` / `Unlock` | all-or-error: attempt all, any failure → `Err` naming failed members (no rollback) |
-//!
-//! Deliberately out of scope: quorum, rollback, event fan-in.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -141,11 +110,6 @@ impl VirtualNodeResource {
     }
 
     /// Target `(uri, transport)` pairs this handler's actions apply to.
-    ///
-    /// - Base handler (`relpath == ""`): the members themselves.
-    /// - `vnode://<name>/<sub>`: each member URI with `/<sub>` appended, in
-    ///   both `folder://` and `file://` variants (the remote's auto-bind picks
-    ///   whichever exists on disk; the other fails and is skipped).
     async fn targets(&self) -> Vec<MemberRef> {
         let members = self.shared.members.read().await;
         if self.relpath.is_empty() {

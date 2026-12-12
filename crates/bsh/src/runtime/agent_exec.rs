@@ -1,33 +1,4 @@
 //! The Host's desktop-parity executor.
-//!
-//! A `bsh tui` or `bsh host` turn runs through the very agent `caps` builds for
-//! a desktop turn - the same files, shell, skills, subagents, jobs, browser and
-//! extension surface, resolved from the same `Settings` and `Vault` - instead
-//! of the tool-less Stage-1 ReAct loop. The Host keeps ownership of the turn
-//! lifecycle; this module owns the model/tool work of exactly one accepted turn
-//! and never touches session state directly.
-//!
-//! What a turn still lacks, and why:
-//!
-//! - **Per-call approval.** `caps` bakes the run's policy into the build, and
-//!   the only approval gate the Host offers an executor arrives per turn. A
-//!   prompt per tool call needs its own contract fact so a client can show the
-//!   action, so the gate is asked once, and only for a turn whose permission is
-//!   unconfined (`danger-full-access`): that is the case where the model's
-//!   commands leave the workspace boundary entirely.
-//! - **MCP servers.** The pool is reconciled from the same settings a window
-//!   reads when the Host opens, so a terminal turn calls the tools a desktop
-//!   turn calls. A server that fails to connect is left out of the pool and
-//!   reported through the catalogue rather than failing the Host.
-//! - **Goals and review snapshots.** No client renders either yet.
-//!
-//! History is seeded into the engine's own session before the turn, the way the
-//! desktop runner seeds a resumed chat: a second turn in one session reads the
-//! first one, and every turn after it reads the whole transcript.
-//!
-//! A turn resolves the machine's default model and default preset. The Host
-//! records neither per session yet, so a session cannot yet carry its own
-//! model the way a desktop chat does.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -57,17 +28,9 @@ use crate::settings::resolve::SessionChoice;
 use crate::vault::Vault;
 
 /// How many characters of a tool call's arguments travel per fact.
-///
-/// The transcript shows the call; the model saw the whole argument document.
-/// A cap keeps a large patch from turning a journal append into a frame the
-/// transport has to refuse.
 const ARGS_CAP: usize = 4_000;
 
 /// Tokens the manual `/compact` keeps verbatim.
-///
-/// Zero is what the desktop command uses: `/compact` does not wait for
-/// context pressure, so it folds every span the agent considers safe instead
-/// of leaving a tail behind.
 const COMPACT_RETAIN: usize = 0;
 
 /// How much tool output travels per fact.
@@ -77,41 +40,21 @@ const OUTPUT_CAP: usize = 8_000;
 const SUMMARY_CAP: usize = 120;
 
 /// How much assistant text one activity frame carries.
-///
-/// Providers emit deltas at whatever granularity they stream; forwarding each
-/// one would turn a paragraph into hundreds of frames a consumer cannot use
-/// faster than it reads them. Coalescing keeps a live answer smooth without
-/// hiding that it is still arriving.
 const DELTA_CHARS: usize = 80;
 
 /// How long an operator has to answer a turn-level approval.
 const TURN_APPROVAL_SECS: u64 = 600;
 
 /// How long a Host waits for its MCP roster before it starts serving.
-///
-/// Connecting is a process spawn or an HTTP handshake, and the desktop pays the
-/// same cost when it launches. A server that has not answered by then is absent
-/// from the pool; the turn runs without its tools and the roster says so.
 const MCP_CONNECT_SECS: u64 = 10;
 
 /// The desktop agent behind a Runtime Host turn.
 pub(crate) struct AgentExecutor {
     /// The shell's settings, loaded when the Host opened.
-    ///
-    /// A write replaces the snapshot whole rather than editing it in place, so
-    /// a turn that cloned it holds the configuration of one moment and an edit
-    /// reaches the next turn instead of reshaping one in flight. The lock is a
-    /// plain `RwLock` because every read is short and none crosses an `await`.
     settings: std::sync::RwLock<Settings>,
     /// The shell's credential store; the only source of a provider key.
-    ///
-    /// Reloaded with the settings before each turn, so a key added or replaced
-    /// in the window is the key the next terminal turn uses.
     vault: std::sync::RwLock<Vault>,
     /// The MCP servers this build connected at open, shared by every turn.
-    ///
-    /// Replaced when the settings name a different roster, so a server added or
-    /// removed in the window is the roster the next terminal turn sees.
     mcp: Arc<std::sync::RwLock<crate::mcp::McpPool>>,
     /// Incremented for each background roster rebuild, so an older rebuild can
     /// never install itself over a newer one.
@@ -124,11 +67,6 @@ pub(crate) struct AgentExecutor {
     /// The browser handle a turn's browser tools drive.
     browser: Arc<crate::browser::BrowserHandle>,
     /// The settings workspace record the Host's root resolves to.
-    ///
-    /// A session that names no workspace falls back to the *active* one, which
-    /// would point the file tools at whichever project the desktop last
-    /// opened. Naming the Host's own record keeps the tools inside the
-    /// directory this Host serves.
     workspace: String,
     /// Language for the messages a client renders.
     lang: Lang,
@@ -139,28 +77,14 @@ pub(crate) struct AgentExecutor {
     /// The policy snapshot the last build compiled, for the audit page.
     policy_audit: Arc<std::sync::Mutex<Option<crate::state::PolicyAuditView>>>,
     /// Whether a turn re-reads the shell's settings from disk first.
-    ///
-    /// A real Host shares the window's configuration files, so an edit the
-    /// window writes reaches the next terminal turn without restarting the
-    /// Host. A test that assembles an executor from explicit parts keeps its
-    /// snapshot: re-reading the reader's home from a unit test would make the
-    /// test depend on the machine it runs on.
     reload_settings: bool,
 }
 
 impl AgentExecutor {
     /// Build the executor the way `bsh` itself reads its configuration.
-    ///
-    /// `workspace_root` is the directory the Host serves. It becomes (or
-    /// matches) a workspace record in the loaded settings, so the build's
-    /// effective root - the tree the file tools may touch - is the directory
-    /// the reader started the Host in.
     pub(crate) fn open(workspace_root: &Path) -> Self {
         let mut settings = Settings::load();
         let root = canonical_root(workspace_root);
-        // The workspace document follows the directory the Host serves, the
-        // way `bsh --workspace <dir>` follows it: the permission, preset and
-        // sketch a turn runs under are the ones written for this project.
         if let Ok(workspace) = crate::settings::workspace::WorkspaceSettings::load(
             &crate::settings::workspace::WorkspaceSettings::path(&root),
         ) {
@@ -182,15 +106,8 @@ impl AgentExecutor {
                 .unwrap_or_else(|| root.to_string_lossy().into_owned());
             settings.note_workspace(&name, &root.to_string_lossy())
         });
-        // The registry the desktop mutates lives on disk; the Host's copy is
-        // in memory only, so starting a Host in a fresh directory never
-        // rewrites the reader's settings file.
         let vault = Vault::new(settings.vault_path());
         let lang = Lang::from_locale(&settings.global.general.lang);
-        // The pool is the desktop's: the servers the settings name, plus the
-        // ones installed extensions declare and the trust gate releases. It is
-        // connected once, here, because a connection is a child process and
-        // every turn of this Host shares it.
         let choice = SessionChoice {
             workspace: Some(workspace.clone()),
             ..SessionChoice::default()
@@ -233,10 +150,6 @@ impl AgentExecutor {
     }
 
     /// Whether the shell's settings resolve a model this Host can call.
-    ///
-    /// A Host started from a scratch data directory has no shell configuration
-    /// to read; that is the one case where an explicit `host.toml` provider
-    /// still decides the executor.
     pub(crate) fn has_model(&self) -> bool {
         let effective = self.settings().effective();
         !effective.model.trim().is_empty() && !effective.base_url.trim().is_empty()
@@ -248,10 +161,6 @@ impl AgentExecutor {
     }
 
     /// The settings the next turn resolves.
-    ///
-    /// Every reader goes through this guard, so a write is either wholly
-    /// visible or not at all: a query never sees a half-applied edit, and a
-    /// turn never starts on a snapshot that was being replaced.
     fn settings(&self) -> std::sync::RwLockReadGuard<'_, Settings> {
         self.settings
             .read()
@@ -259,13 +168,6 @@ impl AgentExecutor {
     }
 
     /// Re-read the configuration files the window edits.
-    ///
-    /// The Host's workspace record is its own identity: if a reload no longer
-    /// names it (the registry was reset), the old snapshot stays rather than
-    /// silently switching every session to a derived workspace. MCP connections
-    /// and the vault are opened when the Host starts; a change to those still
-    /// takes a restart, because reconnecting a child process mid-turn is not a
-    /// settings read.
     fn reload_settings(&self) {
         if !self.reload_settings {
             return;
@@ -279,9 +181,6 @@ impl AgentExecutor {
             let Ok(workspace) =
                 crate::settings::workspace::WorkspaceSettings::load(&workspace_path)
             else {
-                // A half-written or unreadable workspace document is not a
-                // reason to run this turn under defaults; the previous good
-                // snapshot is safer.
                 return;
             };
             fresh.workspace = workspace;
@@ -299,9 +198,6 @@ impl AgentExecutor {
             .vault
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Vault::new(fresh.vault_path());
-        // A roster change is a tool change, not only a document change: a server
-        // added, removed or reconfigured in the window is reconnected in the
-        // background, and a stale rebuild can never overwrite a newer one.
         if mcp_roster_signature(&self.settings()) != mcp_roster_signature(&fresh) {
             let generation = self
                 .mcp_generation
@@ -354,11 +250,6 @@ impl AgentExecutor {
 
     /// Build the turn's agent: the same entry a desktop turn uses, with its
     /// subagents, jobs and browser attached.
-    ///
-    /// The session's own configuration is folded in here, the way a desktop
-    /// chat's model and preset reach its build: the permission replaces the
-    /// workspace default for THIS turn only, and the model and preset become
-    /// the session choice. Nothing about the Host's stored settings changes.
     fn build(
         &self,
         config: &SessionConfig,
@@ -397,13 +288,6 @@ impl AgentExecutor {
     }
 
     /// Open this turn's exact-change runtime for review.
-    ///
-    /// The runtime is keyed by the workspace root this Host resolved and the
-    /// session it serves, so it writes the same manifests the desktop's Review
-    /// tab reads: a turn run in a terminal is the turn a window shows.
-    ///
-    /// Failing to open one disables capture for this turn rather than failing
-    /// the send: a review is additive, and the turn still runs without it.
     fn start_review(
         &self,
         session_id: super::ids::SessionId,
@@ -427,16 +311,6 @@ impl AgentExecutor {
     }
 
     /// The workspace's durable memories, listed or recalled.
-    ///
-    /// The store is the one a turn's context assembly recalls from: the same
-    /// settings, the same workspace binding and the same kernel handle the
-    /// desktop's Memory pane opens. A record a tool wrote during a turn is the
-    /// record this lists, because the kernel shares one handle per file inside
-    /// the process; `refresh` makes a commit from another process visible.
-    ///
-    /// The open is async while this is called from the Host's synchronous
-    /// query path, so it runs on a helper thread with its own current-thread
-    /// runtime, exactly the way `caps` opens the same stores.
     fn memory_report(&self, query: Option<&str>) -> MemoryReport {
         let effective = self.settings().effective_for(&self.default_choice());
         if !effective.memory_enabled {
@@ -478,26 +352,6 @@ impl AgentExecutor {
     }
 
     /// One directory of the workspace this Host serves, or one file in it.
-    ///
-    /// The root is the Host's own workspace record - the same one a turn's
-    /// file tools run with - so the pane lists the tree a turn can touch
-    /// instead of whichever project the desktop opened last. Every path goes
-    /// through [`crate::files::resolve`], and a file is classified before it is
-    /// read, so a binary or an oversized file is refused where the desktop
-    /// pane refuses it rather than being carried to a terminal as mojibake.
-    /// The workspace's durable task board: the desktop Tasks card's records.
-    ///
-    /// The store is the platform's (`<root>/.bsh/tasks`, one JSON document per
-    /// task), the same file set the desktop board and the scheduler read, and
-    /// the projection is [`crate::extension::tasks::board`] - the desktop's own
-    /// sectioning, so a terminal section and a desktop section cannot disagree
-    /// about where a running attempt belongs. The root is the Host's own
-    /// workspace record, not whichever project the desktop opened last.
-    /// The directory record this Host serves, expanded.
-    ///
-    /// The settings name a root by workspace id, and the id this Host resolved
-    /// when it opened is the one every workspace projection reads - never
-    /// whichever project the desktop happened to open last.
     fn workspace_dir(&self) -> Option<std::path::PathBuf> {
         self.settings()
             .global
@@ -508,11 +362,6 @@ impl AgentExecutor {
     }
 
     /// The extension host's status rows, translated to the protocol roster.
-    ///
-    /// The rows are the host's own, so the terminal lists the packages the
-    /// desktop's settings list shows: same ids, same versions, same state and
-    /// the same tool names each one contributed. A host that refuses to open is
-    /// reported as `failed` with its reason, never as an empty roster.
     fn extensions_report(&self) -> ExtensionsReport {
         let Some(root) = self.workspace_dir() else {
             return ExtensionsReport {
@@ -542,13 +391,6 @@ impl AgentExecutor {
 
     /// The federation node this process runs - or the store its files hold -
     /// read the way the desktop Federation tab reads it.
-    ///
-    /// A live node is the truth while this process runs one: the desktop's own
-    /// reload prefers it for the same reason, because a peer that was just
-    /// enrolled is in the node's in-memory store before the file is written.
-    /// A Host with no live node reads the same files the CLI reads, so a
-    /// terminal started beside a headless node still lists what that node
-    /// trusts.
     fn federation_report(&self) -> FederationReport {
         let settings = self.settings();
         let profile = settings.federation_profile();
@@ -561,9 +403,6 @@ impl AgentExecutor {
             ),
             ..FederationReport::default()
         };
-        // A live node in this process owns the roster, its node id and its
-        // grants; reading the files beside it could report a peer the node has
-        // already revoked in memory.
         if let Some(runtime) = crate::federation_node::running_profile(&profile) {
             report.node = runtime.node_id().to_string();
             if let Some(name) = runtime.node_name() {
@@ -593,9 +432,6 @@ impl AgentExecutor {
             .as_ref()
             .map(PathBuf::from)
             .unwrap_or_else(|| settings.federation_dir().join("node.key"));
-        // A query must not mint an identity: a machine that has never run a
-        // node has no id to name, and reporting that is honest where writing a
-        // key would make every read a first launch.
         if identity_path.is_file()
             && let Ok(identity) = federation::NodeIdentity::load_or_create(&identity_path)
         {
@@ -626,10 +462,6 @@ impl AgentExecutor {
     }
 
     /// One session's latest sealed review, read from the workspace's store.
-    ///
-    /// The store is keyed by the workspace root this Host resolved, so a
-    /// terminal reads the changesets the desktop's Review tab reads - the same
-    /// records, because a turn captured them at the same tool boundary.
     fn review_report(&self, session: &str, change: Option<&str>) -> ReviewReport {
         let Some(root) = self.workspace_dir() else {
             return ReviewReport {
@@ -643,18 +475,6 @@ impl AgentExecutor {
     }
 
     /// The delegated child runs this Host's turns started.
-    ///
-    /// The registry is the one `caps::build_agent` hands every turn, keyed by
-    /// the conversation that delegated: the same rows the desktop's task graph
-    /// draws and its header lists. Nothing is started here - a query reads what
-    /// the `subagent` tool already wrote, so opening the pane never spawns a
-    /// child - and the transcript is deliberately left out: a header carries
-    /// the title, the state and the token counts a graph draws, while the
-    /// child's own rows would cost every answer the size of its whole run.
-    ///
-    /// A conversation the registry never saw answers an empty roster in the
-    /// `ready` state: the tool was attached and nothing was delegated, which
-    /// is a different fact from a build that cannot delegate at all.
     fn subagent_report(&self, session: Option<&str>) -> SubagentReport {
         let headers = match session {
             Some(session) => self.subagents.headers_for(session),
@@ -690,12 +510,6 @@ impl AgentExecutor {
     }
 
     /// The browser's page, as the desktop's Browser tab reads it.
-    ///
-    /// The handle here is the one the agent's browser tools used, so the page a
-    /// turn read is the page this reports: the pane and the tools cannot hold
-    /// two opinions about where the browser is or what it loaded. Nothing is
-    /// fetched here - a query reads the state the tools left behind, so opening
-    /// the pane never starts a request the reader did not ask for.
     fn browser_report(&self) -> BrowserView {
         let pane = self.browser.read(|browser| browser.pane_view());
         let mut view = BrowserView {
@@ -782,9 +596,6 @@ impl AgentExecutor {
         let meta = match std::fs::metadata(&absolute) {
             Ok(meta) => meta,
             Err(error) => {
-                // A path that is not there and a directory that cannot be read
-                // are different answers: the first is a name the reader may
-                // have mistyped, the second is a permission problem.
                 let state = if error.kind() == std::io::ErrorKind::NotFound {
                     "missing"
                 } else {
@@ -856,9 +667,6 @@ impl AgentExecutor {
             Ok(bytes) => bytes,
             Err(error) => return unreadable(error),
         };
-        // The name said text, but a NUL in the head or bytes that are not
-        // UTF-8 settle it the other way. The desktop editor refuses both for
-        // the same reason: a rope would corrupt them on the next save.
         if !crate::files::is_text(&bytes) {
             return WorkspaceReport {
                 root: root_text,
@@ -890,12 +698,6 @@ impl AgentExecutor {
 
     /// The desktop Diff tab: the working copy's changed files, or one path's
     /// comparison against the same baseline the Files tree badges use.
-    ///
-    /// The list and the patch come from the one VCS read the desktop makes, so
-    /// a terminal shows the comparison a window shows rather than a second
-    /// opinion about what changed. A path is resolved against this Host's root
-    /// before the VCS sees it, because the VCS would happily compare `../../x`
-    /// as well - and that file is not the workspace's to show.
     fn diff_report(&self, path: &str) -> WorkspaceDiffView {
         let Some(root) = self.workspace_dir() else {
             return WorkspaceDiffView {
@@ -931,9 +733,6 @@ impl AgentExecutor {
                 ..WorkspaceDiffView::default()
             };
         }
-        // No kind and no error is a root that is not a checkout at all. The
-        // desktop pane refuses the comparison for the same reason: there is
-        // no baseline to compare against.
         if vcs.is_empty() {
             return WorkspaceDiffView {
                 root: root_text,
@@ -1004,11 +803,6 @@ impl AgentExecutor {
     }
 
     /// What this Host's settings resolve to, as a client reads them.
-    ///
-    /// The rows are built from the same `Settings` a turn's build clones, so
-    /// what a terminal lists is what the next turn will use. A section name
-    /// filters the rail down to one cell; an unknown name answers with the
-    /// known ids instead of drawing an empty pane.
     fn settings_report(&self, section: Option<&str>) -> SettingsReport {
         let settings = self.settings();
         let mcp = self.mcp();
@@ -1052,18 +846,6 @@ impl AgentExecutor {
 
 /// Project the desktop board onto the wire: the four sections in board order,
 /// each with the rows the board sorted there.
-///
-/// The section names are the board's own (`running`, `queued`, `scheduled`,
-/// `history`), and an empty section still travels, so a client can state "no
-/// running task" instead of drawing nothing.
-/// The phase a client draws for one delegated run.
-///
-/// The registry records three states; a reader supervising a delegation needs
-/// the finer distinction the row's own facts support. A running run that has
-/// recorded no transcript row is still planning, one with rows is working, and
-/// one with prompts queued behind it is waiting on its current turn to settle.
-/// A settled run keeps its terminal word; a status the Host cannot classify is
-/// `idle` rather than a guess.
 fn subagent_phase(status: &str, steps: usize, pending: usize) -> &'static str {
     match status.trim() {
         "failed" => "failed",
@@ -1076,12 +858,6 @@ fn subagent_phase(status: &str, steps: usize, pending: usize) -> &'static str {
 }
 
 /// One registry job as the protocol's roster row.
-///
-/// The status word is the registry's own spelling (`running`, `succeeded`,
-/// `failed`, `killed`), so a client that compares against a literal and the
-/// registry that wrote it cannot drift. The two times are the wall-clock pair
-/// the registry records for display; the duration stays the monotonic figure,
-/// which is the one that cannot be skewed by a clock adjustment mid-run.
 fn job_row_view(job: &agent::jobs::JobSummary) -> JobRowView {
     JobRowView {
         job_id: job.id.clone(),
@@ -1101,10 +877,6 @@ fn job_row_view(job: &agent::jobs::JobSummary) -> JobRowView {
 }
 
 /// One host status row as the protocol's extension view.
-///
-/// The fallbacks are the desktop row's: a package that declares no display
-/// name is listed under its id, and the lifecycle and health strings are the
-/// host's stable spellings rather than a client's paraphrase.
 fn extension_view(status: &crate::extension::host::ExtensionStatus) -> ExtensionView {
     let name = if status.name.trim().is_empty() {
         status.id.clone()
@@ -1155,11 +927,6 @@ fn extension_view(status: &crate::extension::host::ExtensionStatus) -> Extension
 }
 
 /// One peer's trust record, translated to the contract's view.
-///
-/// The state spellings are the desktop's: the same `TrustState` maps to the same
-/// word in the Federation tab, so a terminal row and a window row cannot
-/// describe the same peer differently. Grants carry their scope because a
-/// capability name alone does not say what a trusted peer may touch.
 fn federation_peer_view(record: &federation::PeerRecord) -> FederationPeerView {
     FederationPeerView {
         node: record.node.to_string(),
@@ -1224,10 +991,6 @@ fn task_sections(board: &crate::extension::tasks::Board) -> Vec<TaskSectionView>
 }
 
 /// One task record as the expanded card reads it.
-///
-/// Every closed vocabulary goes through [`snake`], the same conversion the
-/// board rows use, so the detail and the row agree on the word for a state
-/// instead of two spellings of the same lifecycle.
 fn task_detail_report(root: &str, task: &crate::extension::tasks::Task) -> TaskDetailReport {
     TaskDetailReport {
         root: root.to_string(),
@@ -1295,10 +1058,6 @@ fn trigger_label(trigger: &crate::extension::tasks::Trigger) -> String {
 }
 
 /// The host label one board row carries.
-///
-/// `Host` is a tagged record (a peer mirror names the owning node), so it does
-/// not flatten to a bare string the way the plain enums do: matching here is
-/// what keeps a peer task reading as `peer` rather than as an object.
 fn host_label(host: &crate::extension::tasks::Host) -> String {
     match host {
         crate::extension::tasks::Host::Local => "local".to_string(),
@@ -1307,10 +1066,6 @@ fn host_label(host: &crate::extension::tasks::Host) -> String {
 }
 
 /// One record enum's snake_case spelling, taken from its own serde name.
-///
-/// Matching every variant here would be a second copy of the record format that
-/// drifts the first time a status is added; the record's serializer is the one
-/// the store, the desktop board and the scheduler already agree on.
 fn snake<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_value(value)
         .ok()
@@ -1319,20 +1074,12 @@ fn snake<T: serde::Serialize>(value: &T) -> String {
 }
 
 /// The characters a `Files` query carries for one text file.
-///
-/// A terminal pane pages through what it is given, so the Host carries the
-/// head of a file and says it was cut rather than streaming megabytes into one
-/// response frame.
 const FILE_TEXT_CHARS: usize = 64_000;
 
 /// The rows a `Files` query carries for one text file.
 const FILE_TEXT_ROWS: usize = 4_000;
 
 /// How many records one listing returns.
-///
-/// The desktop pane caps each store at the same figure, so a workspace with a
-/// long history lists what the reader can still manage rather than the whole
-/// file over one frame.
 const MEMORY_ROWS: usize = 500;
 
 /// Read the kernel on a runtime of its own: list the visible records, or run
@@ -1487,17 +1234,6 @@ fn source_label(source: agent::memory::EvidenceSource) -> &'static str {
 }
 
 /// Connect the MCP servers this build may run, on a runtime of its own.
-///
-/// The Host opens inside its async runtime and a connection blocks on a handshake
-/// or a child's first frame, so the pool is reconciled on a helper thread with a
-/// current-thread runtime rather than on the caller's. The egress gate is
-/// installed before the first handshake, the way a desktop build installs it, so
-/// a host the policy does not name opens no socket here either.
-///
-/// The gate attributes a decision to a session and a preset. A Host connects
-/// before it has a session, so the roster is opened under the workspace default
-/// and the desktop's own labels; the per-turn gate `caps` installs replaces it
-/// before a tool call, so no request the model makes asks this first one.
 fn connect_mcp(settings: &Settings, choice: &SessionChoice) -> (crate::mcp::McpPool, Vec<String>) {
     let settings = settings.clone();
     let choice = choice.clone();
@@ -1544,12 +1280,6 @@ fn connect_on_own_runtime(
 }
 
 /// The MCP roster a client may list, name-ordered.
-///
-/// A settings server is listed whether it is enabled or not, because the pane
-/// shows a switched-off row too; an extension's server is listed only when the
-/// trust gate released it, since that gate is exactly what makes the pool see
-/// it. Tools and the failure reason come from the live pool, so a client never
-/// claims a tool the turn cannot call.
 fn mcp_roster_signature(settings: &Settings) -> String {
     let mut rows: Vec<String> = settings
         .mcp_servers()
@@ -1595,18 +1325,6 @@ fn mcp_roster(settings: &Settings, pool: &crate::mcp::McpPool) -> Vec<McpServerV
 }
 
 /// The settings a turn resolves from, as the settings rail's rows.
-///
-/// The sections are the rail's cells that decide what a turn is - the model and
-/// its credential, the workspace and its confinement, the tool switches, the
-/// local search endpoint, the vault's state and the machine preferences - and
-/// every value is the EFFECTIVE one, folded exactly as `caps` folds it when it
-/// builds a turn. A reader who asks why a turn called one endpoint or ran under
-/// one permission reads the answer here without opening `settings.toml`, and a
-/// terminal and the window cannot disagree because this is the same resolution
-/// the turn uses.
-///
-/// Secrets never appear: a credential row names where the key comes from - the
-/// vault, the environment, or nothing - and never the key itself.
 fn settings_sections(
     settings: &Settings,
     vault: &Vault,
@@ -1737,9 +1455,6 @@ fn settings_sections(
                 flag(effective.parallel_tool_calls),
                 "settings",
             ),
-            // Issue #466: whether a policy may shape this workspace's requests,
-            // and how far. The row carries the stored spelling, so a terminal
-            // reads back exactly what `generation-policy` will write.
             editable_row(
                 "generation-policy",
                 "generation policy",
@@ -1761,11 +1476,6 @@ fn settings_sections(
         ],
     };
 
-    // The desktop's Agent loop cell: the one wait a model request gets, its
-    // retry budget and the shell's deadline. The dialog edits them on one page
-    // beside the tool switches, and all three live in the same `agent` block a
-    // turn reads, so the rail lists them together here instead of inventing a
-    // cell the dialog does not have.
     let agent_loop_section = SettingsSectionView {
         section: "agent-loop".to_string(),
         rows: vec![
@@ -1895,10 +1605,6 @@ fn row(label: &str, value: impl Into<String>, source: &str) -> SettingsRowView {
 
 /// One row a client may write, carrying the key [`Self::update_settings`]
 /// takes for it.
-///
-/// The key is the row's identity on the wire, not a second name a client keeps
-/// on its side: `/settings` draws this row, and the thing the reader points at
-/// is exactly what a write sends.
 fn editable_row(key: &str, label: &str, value: impl Into<String>, source: &str) -> SettingsRowView {
     SettingsRowView {
         key: Some(key.to_string()),
@@ -1922,9 +1628,6 @@ fn flag(on: bool) -> &'static str {
 }
 
 /// Whether the vault exists but cannot answer for its entries.
-///
-/// A sealed vault is not an empty one: a row must not report "not stored" for
-/// an entry this process is not allowed to look for.
 fn sealed(vault: &Vault) -> bool {
     vault.exists() && !vault.is_unlocked() && !vault.is_app_available()
 }
@@ -1956,9 +1659,6 @@ fn credential_state(
     ) {
         (_, Some(error)) => (error.message(lang), "vault"),
         (secret, None) if !secret.is_empty() => ("stored in the vault".to_string(), "vault"),
-        // With no vault holding a key the provider is expected to read one from
-        // the environment; saying so is the honest answer, because this process
-        // never looks at the variable itself.
         (_, None) => ("environment".to_string(), "env"),
     }
 }
@@ -1983,17 +1683,6 @@ impl TurnExecutor for AgentExecutor {
 
     /// Write the fields the report marks editable, then answer with the rail
     /// the next turn resolves.
-    ///
-    /// The order is deliberate: apply every edit to a COPY, write that copy to
-    /// the documents, and only then swap it into the lock. A refused value
-    /// therefore changes neither file nor live state, and a failed write leaves
-    /// the Host resolving exactly what it resolved before - the reader is told
-    /// the settings did not change instead of watching the pane report a value
-    /// that never landed.
-    ///
-    /// A key the desktop's form does not edit is refused here too, because the
-    /// Host owns what a value may be: a client cannot invent a field by naming
-    /// one, and a removed field is answered with the list that replaced it.
     fn update_settings(&self, edits: &[SettingEdit]) -> Result<SettingsReport, String> {
         if edits.is_empty() {
             return Err("no settings were named; send at least one key".to_string());
@@ -2008,9 +1697,6 @@ impl TurnExecutor for AgentExecutor {
         })?;
         next.save_for_root(&root)
             .map_err(|error| format!("settings write failed: {error}"))?;
-        // The swap happens under the same lock every reader takes, so a query
-        // that arrives mid-write sees the old document or the new one, never a
-        // blend of the two.
         *self.settings_mut() = next;
         Ok(self.settings_report(None))
     }
@@ -2032,13 +1718,6 @@ impl TurnExecutor for AgentExecutor {
     }
 
     /// One task's record, read from the store the board is read from.
-    ///
-    /// The desktop expands a Tasks row into the objective, the dependency
-    /// edges, the attempt history and the caps each attempt ran under; this
-    /// answers the same record so a terminal opens the same task rather than a
-    /// second reading of the row. An id a path cannot name is `unknown`, not
-    /// `unreadable`: it addresses no record, which is what the store would
-    /// answer if it could be asked.
     fn task_detail(&self, id: &str) -> TaskDetailReport {
         let id = id.trim();
         let Some(root) = self.workspace_dir() else {
@@ -2108,15 +1787,6 @@ impl TurnExecutor for AgentExecutor {
     }
 
     /// The background jobs this Host's turns started, newest first.
-    ///
-    /// The registry is the one `caps::build_agent` hands every turn, so a job
-    /// the model started is a job this reports - there is no second roster to
-    /// disagree with the tool's answer. Nothing is spawned here: a query reads
-    /// what the tools already wrote, which is why opening the pane is free.
-    ///
-    /// A conversation with no job answers an empty roster in the `ready` state.
-    /// That is a different fact from `unsupported`: the registry exists and
-    /// nothing was started, rather than the build being unable to start one.
     fn jobs(&self, session: Option<&str>) -> JobReport {
         let roster = match session {
             Some(session) => self.jobs.list_for_session(session),
@@ -2133,10 +1803,6 @@ impl TurnExecutor for AgentExecutor {
     }
 
     /// One job's captured tail, read from the ring the tool wrote.
-    ///
-    /// The ring is bounded, so `dropped` counts what the bound already lost
-    /// before this answer: a caller that printed the tail without saying so
-    /// would show a fragment as if it were the whole output.
     fn job_output(&self, id: &str, max_bytes: Option<usize>) -> JobOutputView {
         let id = id.trim();
         match self.jobs.output_tail(id, max_bytes) {
@@ -2156,11 +1822,6 @@ impl TurnExecutor for AgentExecutor {
     }
 
     /// Stop one background job.
-    ///
-    /// An id the roster never held and one that already settled are answered
-    /// separately: the first is a caller's mistake, the second is a job whose
-    /// outcome is already final, and a kill that claimed to stop it would be
-    /// wrong about what happened to the process.
     fn kill_job(&self, id: &str) -> Result<(), String> {
         let id = id.trim();
         if id.is_empty() {
@@ -2182,11 +1843,6 @@ impl TurnExecutor for AgentExecutor {
     }
 
     /// Whether this session's resolved model takes pictures.
-    ///
-    /// The same declaration the window's composer checks against
-    /// ([`Settings::accepts_image_for`]), resolved for this session's own model
-    /// and preset rather than the machine default: a chat pinned to a vision
-    /// model accepts an attachment the default text model would not.
     fn accepts_images(&self, config: &SessionConfig) -> Option<bool> {
         self.reload_settings();
         let choice = SessionChoice {
@@ -2202,9 +1858,6 @@ impl TurnExecutor for AgentExecutor {
     fn default_config(&self) -> SessionConfig {
         let effective = self.settings().effective_for(&self.default_choice());
         SessionConfig {
-            // A fresh session names no model and no preset: it follows the
-            // machine default and the workspace's preset state, and the first
-            // time the reader picks one it becomes the session's own fact.
             provider: None,
             model: None,
             preset: None,
@@ -2242,9 +1895,6 @@ impl TurnExecutor for AgentExecutor {
             let first = providers.remove(index);
             providers.insert(0, first);
         }
-        // The skills this build registers, name-ordered like the palette's
-        // section: the rows a terminal offers and the gestures a turn can
-        // resolve are the same set, because both read this resolution.
         let mut skills: Vec<SkillView> = settings
             .effective_for(&self.default_choice())
             .enabled_skills()
@@ -2269,9 +1919,6 @@ impl TurnExecutor for AgentExecutor {
                 .collect(),
             skills,
             mcp: mcp_roster(&settings, &self.mcp()),
-            // The folder `open` resolved for this Host, read back from the
-            // workspace record its id names: an attached client lists the tree
-            // the file tools may touch instead of guessing from its own cwd.
             workspace_root: settings
                 .global
                 .workspaces
@@ -2312,10 +1959,6 @@ impl TurnExecutor for AgentExecutor {
     }
 
     /// Write the permission into the workspace document the window also reads.
-    ///
-    /// The value is validated against the contract's vocabulary here, before
-    /// the document is touched, so a typo is refused with the modes that are
-    /// accepted and nothing is half-written.
     fn set_permission(&self, mode: &str) -> Result<(), String> {
         let mode = mode.trim();
         if !crate::runtime::contract::PERMISSION_MODES.contains(&mode) {
@@ -2340,12 +1983,6 @@ impl TurnExecutor for AgentExecutor {
 
     /// Fold this session's older history with the same summarizer a desktop
     /// `/compact` runs.
-    ///
-    /// The Host owns the journal and the projection; only an executor carries
-    /// a model, so the checkpoint text has to come from a request. Seeding the
-    /// engine with the projected transcript is what makes the fold land on the
-    /// span a client showed: a checkpoint is written from those rows, never
-    /// from an engine transcript the Host does not hold.
     async fn compact(&self, context: CompactContext) -> Result<CompactionOutput, TurnError> {
         let built = self.build(&context.config, context.session_id, None, None);
         if let Some(error) = &built.credential_error {
@@ -2357,9 +1994,6 @@ impl TurnExecutor for AgentExecutor {
             ));
         }
         let agent = built.agent;
-        // Compaction reads the same text-only bridge the window's own fold
-        // reads: tool results are display-only rows in this harness, so the
-        // summarizer is handed the conversation, not the tool traffic.
         {
             let mut session = agent.session();
             session.restore_messages(Vec::new());
@@ -2374,9 +2008,6 @@ impl TurnExecutor for AgentExecutor {
                 }
             }
         }
-        // A manual compaction does not wait for context pressure, so it
-        // retains no tail. Cancellation is by dropping this future, which is
-        // why the signal handed to the summarizer is never set.
         let signal = std::sync::atomic::AtomicBool::new(false);
         let outcome =
             agent
@@ -2386,9 +2017,6 @@ impl TurnExecutor for AgentExecutor {
                     agent::AgentError::Stopped => TurnError::new("the compaction was cancelled"),
                     other => TurnError::new(other.to_string()),
                 })?;
-        // The summarizer refuses before opening a request when no span is
-        // safe to fold. That is a refusal, not a checkpoint: reporting it as
-        // one would install a summary of rows that still exist.
         let Some(report) = outcome else {
             return Err(TurnError::new(
                 "nothing in this session's history is safe to fold into a checkpoint",
@@ -2401,15 +2029,8 @@ impl TurnExecutor for AgentExecutor {
     }
 
     async fn execute(&self, context: TurnContext) -> Result<TurnOutput, TurnError> {
-        // The steer slot is published before the first model call, so a
-        // control that arrives while the turn is streaming finds the mailbox
-        // the engine drains at its next step rather than a closed gate.
         let steer = context.steer.clone();
         let steered_progress = context.progress.clone();
-        // The turn's exact-change runtime: the file tools capture every write
-        // through it, and [`SealOnDrop`] seals the changeset when this turn
-        // ends - by an answer, a refusal or an error, the way the desktop seals
-        // at settle. A turn that wrote nothing leaves no manifest behind.
         let review = self.start_review(context.session_id);
         let _seal = review.clone().map(SealOnDrop);
         let built = self.build(
@@ -2444,24 +2065,13 @@ impl TurnExecutor for AgentExecutor {
                 "no model resolved for this turn; choose a model in bsh so the Host can run it",
             ));
         }
-        // Seed the engine's own session with the stored transcript, through the
-        // same replay a window turn uses: text, reasoning where the provider
-        // requires it, tool calls with their stored results, and a user row's
-        // images. A terminal chat is not replayed as a thinner conversation
-        // than the one the window would resume.
         crate::runtime::transcript::seed_session(&built.agent, &context.transcript);
-        // The context-pressure trigger the window runs before a turn streams.
-        // Pricing uses the same shared helper; the loop folds the span before
-        // the request streams. A failure or a no-op runs the turn unchanged.
         let auto_retain = crate::runtime::compaction::auto_retain(
             built.effective.llm_system_prompt().chars().count(),
             built.tools_schema_chars,
             &context.transcript,
             &[
                 {
-                    // The prompt row as the turn will write it: text plus the
-                    // pictures, so the images are priced with the request that
-                    // carries them.
                     let mut prompt = crate::model::ChatMessage::user(context.text.clone());
                     prompt.images = context.images.clone();
                     prompt
@@ -2472,27 +2082,11 @@ impl TurnExecutor for AgentExecutor {
             built.effective.max_tokens,
         );
 
-        // The reader's line goes through the same composition a desktop turn
-        // uses, so an @reference and plan mode read the same in a terminal as
-        // they do in a window.
         let text = crate::runtime::turn::turn_text(&context.text, context.config.plan_mode);
-        // The pictures the reader attached ride the same request block a stored
-        // row replays: the text, then one binary part per image. The window
-        // sends the same shape, so a turn typed in the terminal and a turn
-        // typed in the window are one question to the model.
         let input = crate::runtime::transcript::turn_content(&text, &context.images)
             .unwrap_or(Content::Text(text));
-        // A `/name` skill gesture resolves against the agent this turn was
-        // built with, exactly where the desktop runner resolves it: at the
-        // send, not while the reader types. The transcript keeps the line the
-        // reader wrote; only the request the model reads carries the skill's
-        // instructions.
         let (content, invoked) = crate::skill_invocation::expand(&built.agent, input);
-        // The turn's context is the desktop's, assembled by the one shared
-        // implementation: runtime facts, the working plan, workspace
-        // instructions, memory recall and extension prompts ride in front of
-        // the request exactly as they do in a window. A terminal turn is not a
-        // stripped-down turn.
+        crate::model_tune::apply_invoked_skill_tune(&built.agent, &invoked);
         let facts = crate::context::RuntimeFacts::from_effective(&built.effective);
         let turn = context
             .history
@@ -2510,9 +2104,6 @@ impl TurnExecutor for AgentExecutor {
             .map(|previous| prepared_at.saturating_sub(previous));
         let time = crate::context::TimeFacts { turn, elapsed };
         let transcript_len = context.transcript.len();
-        // The window classifies the reader's own words before the stream; the
-        // Host installs the same action verdict, with the same bounded model
-        // second opinion for an unclassified message.
         let intent_text = content.as_text().unwrap_or_default().to_string();
         let mut intent = if intent_text.trim_start().starts_with("<goal_round>") {
             react::llm::ActionIntent::Action
@@ -2534,10 +2125,6 @@ impl TurnExecutor for AgentExecutor {
             )
         });
         built.agent.set_capability_turn(format!("turn-{turn}"));
-        // The working plan lives in the agent's own store, which the
-        // `update_plan` tool writes through. Holding the same store here is
-        // what lets a turn report the plan the moment the model replaces it,
-        // so the Host journals the model's list and not a copy of a tool call.
         let plan = built.agent.plan();
         let mut observer = HostObserver {
             progress: context.progress,
@@ -2545,9 +2132,6 @@ impl TurnExecutor for AgentExecutor {
             delta: String::new(),
             thinking: String::new(),
         };
-        // The Host has no stop flag of its own: cancellation is dropping this
-        // future, which the shared loop already honours. The flag exists so the
-        // summarizer's signal has the shape it expects and never trips.
         let stop = std::sync::atomic::AtomicBool::new(false);
         let spec = TurnSpec {
             facts: &facts,
@@ -2570,9 +2154,6 @@ impl TurnExecutor for AgentExecutor {
             outcome.terminal,
             outcome.text.len()
         ));
-        // A stream failure does not erase what the model already wrote: the
-        // window keeps the partial answer and reasoning on the row, and the
-        // stored session does too.
         if let TurnTerminal::Failed(message) = &outcome.terminal {
             return Err(TurnError::new(message).with_partial(TurnOutput {
                 text: outcome.text,
@@ -2622,10 +2203,6 @@ impl TurnExecutor for AgentExecutor {
 }
 
 /// The Host's view of a shared turn: progress facts and the plan row.
-///
-/// It renders the loop's facts in the Host's vocabulary and never decides
-/// anything: the plan is read from the agent's own store, and a failed result's
-/// verdict is the same envelope test the transcript uses.
 struct HostObserver {
     /// Where tool and text activity is reported.
     progress: ProgressHandle,
@@ -2634,9 +2211,6 @@ struct HostObserver {
     /// Text that has arrived but not yet been reported as activity.
     delta: String,
     /// Reasoning that has arrived but not yet been reported as activity.
-    ///
-    /// Kept apart from the answer so the terminal can draw the thinking above
-    /// the text it precedes instead of one stream that interleaves both.
     thinking: String,
 }
 
@@ -2658,10 +2232,6 @@ impl HostObserver {
 
 impl TurnObserver for HostObserver {
     fn context_injected(&mut self, injections: &[crate::model::ContextInjection]) {
-        // The rule the shared turn core applies to the window's event is the
-        // rule here: the request's context is a fact, so the Host journals it
-        // before the first token. The desktop's own AgentEvent carries the same
-        // list in-process; the journal is what a terminal over the socket gets.
         self.progress.emit(TurnProgress::ContextInjected {
             injections: injections.to_vec(),
         });
@@ -2675,11 +2245,6 @@ impl TurnObserver for HostObserver {
     }
 
     fn reasoning(&mut self, text: &str) {
-        // The same batching as the answer: one frame per DELTA_CHARS keeps a
-        // stream from costing one IPC frame per token, and the turn's end
-        // flushes whatever is left. Without this hook the reasoning reached
-        // the window and never the terminal, so a chat opened there read a
-        // turn whose thinking had been cut out.
         self.thinking.push_str(text);
         if self.thinking.chars().count() >= DELTA_CHARS {
             self.flush();
@@ -2687,9 +2252,6 @@ impl TurnObserver for HostObserver {
     }
 
     fn tool_call(&mut self, step: u64, name: &str, args: &serde_json::Value) {
-        // The desktop transcript shows each call and its result; the Host
-        // journals the pair so any client, not only the one watching this
-        // turn, can render them.
         self.progress.emit(TurnProgress::ToolCallStarted {
             step,
             tool: name.to_string(),
@@ -2712,10 +2274,6 @@ impl TurnObserver for HostObserver {
             output: cap(output, OUTPUT_CAP),
             duration_ms,
         });
-        // A plan replacement is reported before the call's own result: the
-        // panel a client draws then already holds the steps the model just
-        // wrote, even while the call's verdict is still the last thing in the
-        // journal.
         if name == crate::runtime::PLAN_TOOL {
             self.progress.emit(TurnProgress::PlanUpdated {
                 items: self.plan.items(),
@@ -2725,11 +2283,6 @@ impl TurnObserver for HostObserver {
 }
 
 /// Seal a turn's changeset when the turn ends, however it ends.
-///
-/// A turn that failed half way still changed the files it touched: the desktop
-/// seals at settle for the same reason, because a diff is part of what the turn
-/// did and not part of whether it finished. Sealing nothing is a no-op, so the
-/// guard also covers a turn that never wrote.
 struct SealOnDrop(Arc<crate::review::store::ReviewRuntime>);
 
 impl Drop for SealOnDrop {
@@ -2739,10 +2292,6 @@ impl Drop for SealOnDrop {
 }
 
 /// Whether one tool result reports success.
-///
-/// The engine hands the model a JSON envelope whose `status` is the verdict;
-/// a result that is not that envelope is treated as text, where an `error`
-/// prefix is the only failure marker the tools emit.
 fn tool_succeeded(output: &str) -> bool {
     match serde_json::from_str::<serde_json::Value>(output) {
         Ok(value) => value
@@ -2757,10 +2306,6 @@ fn tool_succeeded(output: &str) -> bool {
 }
 
 /// A one-line description of a tool call's arguments.
-///
-/// The keys below are the ones the shell, file and search tools lead with; a
-/// call that names none of them falls back to its first string argument, and a
-/// call with no text at all describes itself as empty rather than as `null`.
 fn summarize_arguments(args: &serde_json::Value) -> String {
     const KEYS: [&str; 8] = [
         "command",
@@ -2802,10 +2347,6 @@ fn canonical_root(root: &Path) -> PathBuf {
 }
 
 /// Whether a stored workspace root names the same directory as `root`.
-///
-/// The record is compared by canonical path, not by string: a settings file
-/// written on another platform, or before a symlink resolved, still names the
-/// same directory.
 fn same_root(stored: &str, root: &Path) -> bool {
     let stored = PathBuf::from(stored);
     let stored = std::fs::canonicalize(&stored).unwrap_or(stored);
@@ -3051,9 +2592,6 @@ mod tests {
         // conversation asked the Host what it holds.
         assert_eq!(executor.subagent_report(None).runs.len(), 2);
 
-        // A conversation that delegated nothing is an empty roster, not the
-        // unsupported answer a build without the tool gives: the registry
-        // exists, so the count is a fact rather than a missing seam.
         let quiet = executor.subagent_report(Some(SessionId::new().to_string().as_str()));
         assert_eq!(quiet.state, "ready");
         assert!(quiet.runs.is_empty());
@@ -3283,11 +2821,6 @@ mod tests {
     /// The write side of the same query: a value the Settings dialog could
     /// write lands in BOTH documents the next turn reads, and a value the
     /// dialog would refuse changes neither the file nor the live resolution.
-    ///
-    /// The store is redirected to a scratch directory because a test build that
-    /// wrote the reader's settings file would be a defect, not a test - the
-    /// guard in `save_for_root` is what makes that impossible even when a test
-    /// forgets the redirect, and this test proves the redirect is enough.
     #[test]
     fn a_settings_write_lands_in_the_documents_the_next_turn_reads() {
         let store = scratch("settings-store");

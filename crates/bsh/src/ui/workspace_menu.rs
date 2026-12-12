@@ -1,9 +1,4 @@
 //! The workspace row's own menu.
-//!
-//! Measured from the reference's sidebar: a workspace row reveals two controls
-//! under the pointer - a circled plus, which opens a chat in that workspace, and
-//! an ellipsis, which opens this menu. Its cells are "Rename" with a pencil and
-//! "Delete workspace" with a trash glyph in the error colour.
 
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::*;

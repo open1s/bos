@@ -1,34 +1,5 @@
 //! Concurrent `fsync` of several files, with a fallback when a helper is
 //! refused.
-//!
-//! A segment flush syncs the `.seg` and its `.sidx` side-car. Two concurrent
-//! `fsync`s on ext4 join one journal commit; back to back they wait for two, so
-//! the pair is synced on two threads. A helper the OS refuses (thread limit,
-//! ENOMEM) must never take a flush down: the refused file is then synced on the
-//! calling thread, and both files are still durable before either rename.
-//!
-//! This is a small stand-in for `xerj-common::thread_spawn` (that crate carries
-//! the node's whole supervision machinery); only the pieces the storage port
-//! uses are here:
-//!
-//! * [`sync_files`] — the concurrent segment sync above.
-//! * [`try_spawn_unguarded`] — a detached helper thread that reports a refused
-//!   spawn instead of aborting the process, handing the un-run closure back in
-//!   [`SpawnFailure`]. The WAL fsync scheduler ([`super::wal_fsync`]) uses it
-//!   for its bounded worker pool, which is an infinite loop: the job is
-//!   dropped on failure rather than run inline.
-//! * [`warn_best_effort_degraded`] — log the refusal once per site, not once
-//!   per attempt, so a write storm does not flood the log.
-//!
-//! Upstream's `try_spawn_unguarded` bypasses the process-wide memory-watermark
-//! spawn gate; this stand-in has no gate at all, so there is nothing to
-//! bypass. Upstream also spawns through `pthread_create` so that a stack the OS
-//! will not reserve comes back as an error instead of a panic inside the child;
-//! that path needs `unsafe` (banned in this crate), so this version uses
-//! `std::thread::Builder`, whose spawn failure is already an `Err`. The one
-//! upstream failure mode not covered here is the child panicking while mapping
-//! its alternate signal stack — it surfaces as a panic on the child thread, not
-//! an abort, because this crate is built with the default `panic = "unwind"`.
 
 use std::fs::File;
 use std::io;
@@ -113,10 +84,6 @@ pub fn sync_files_with(spawner: &(impl ScopedSpawn + ?Sized), files: &[&File]) -
 }
 
 /// A thread started by [`try_spawn_unguarded`].
-///
-/// Dropping it detaches (exactly what dropping a `std::thread::JoinHandle`
-/// does); [`join`](Self::join) waits for it. The WAL fsync pool detaches on
-/// purpose: a worker outlives the `push` that started it.
 #[derive(Debug)]
 pub struct SpawnedThread {
     handle: thread::JoinHandle<()>,
@@ -124,22 +91,12 @@ pub struct SpawnedThread {
 
 impl SpawnedThread {
     /// Wait for the thread to finish.
-    ///
-    /// `Err` means a panic unwound out of the job; this crate is built with
-    /// `panic = "unwind"`, so the panic is catchable here rather than being a
-    /// process abort.
     pub fn join(self) -> thread::Result<()> {
         self.handle.join()
     }
 }
 
 /// A spawn that did not happen.
-///
-/// `job` is the closure that would have run on the thread, returned so the
-/// caller can degrade (run it inline), retry, or drop it. Dropping is the right
-/// answer for an infinite worker loop; running it is the right answer for a
-/// finite job. It is `None` only when the job had already been handed to a
-/// thread that started, which [`try_spawn_unguarded`] never reports as `Err`.
 pub struct SpawnFailure<F> {
     /// Why the thread was not started.
     pub error: io::Error,
@@ -163,19 +120,6 @@ impl<F> std::fmt::Display for SpawnFailure<F> {
 }
 
 /// Spawn a named, detached helper thread; never panic when the OS refuses.
-///
-/// On failure the error and the un-run closure come back in [`SpawnFailure`],
-/// so the caller decides what degrading means for its job.
-///
-/// The job is parked in a shared slot and taken by the new thread as its first
-/// act. That is what makes handing it back possible: `Builder::spawn` drops the
-/// closure it was given when it fails, and the slot is the only other handle,
-/// so on `Err` the job is still there to be reclaimed.
-///
-/// # Errors
-///
-/// The `Err` carries the OS error (`EAGAIN` for a thread limit, `ENOMEM`, …)
-/// and the job.
 pub fn try_spawn_unguarded<F>(name: &str, job: F) -> Result<SpawnedThread, SpawnFailure<F>>
 where
     F: FnOnce() + Send + 'static,
@@ -206,10 +150,6 @@ where
 }
 
 /// Log one degradation for `once`; return whether this call logged.
-///
-/// Hot paths (every shard arm, every pool call) must not emit a line per failed
-/// attempt, so the caller passes a `static AtomicBool` and only the first
-/// refusal is reported.
 pub fn warn_best_effort_degraded(once: &AtomicBool, name: &str, error: &io::Error) -> bool {
     if once.swap(true, Ordering::Relaxed) {
         return false;

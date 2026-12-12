@@ -1,17 +1,7 @@
 //! BOS Harness: the native desktop application.
-//!
-//! All of the work lives in the library target so the shell can be exercised
-//! without a display; this binary is only the entry point.
 
 /// Hide the console window Windows gives a console-subsystem binary when it
 /// is launched as a GUI.
-///
-/// Explorer starts a console-subsystem process with a fresh console of its
-/// own, which is the window users see behind BSH. Started from an existing
-/// terminal, the console also has the shell attached, and hiding it would hide
-/// the user's terminal - so only a one-process console is hidden. CLI
-/// invocations (the headless subcommands, `--help`) keep their console either
-/// way.
 #[cfg(windows)]
 fn hide_launch_console() {
     use std::ffi::c_void;
@@ -46,10 +36,6 @@ fn hide_launch_console() {
 
 /// Take `--federation-profile NAME` / `--federation-profile=NAME` out of the
 /// launch arguments.
-///
-/// The flag selects which federation node profile this process runs, so a
-/// second instance on one machine is a second node instead of a refusal from
-/// the first one's locked data directory.
 fn split_profile_flag(args: &[String]) -> (Vec<String>, Option<String>) {
     let mut rest = Vec::with_capacity(args.len());
     let mut profile = None;
@@ -68,18 +54,12 @@ fn split_profile_flag(args: &[String]) -> (Vec<String>, Option<String>) {
 
 fn main() {
     let (args, profile) = split_profile_flag(&std::env::args().skip(1).collect::<Vec<_>>());
-    // The engine guardian is answered first and without any other setup: it is
-    // this binary watching an engine its owner may never get to clean up. It
-    // takes no options, opens no window and logs nothing but its own failure.
     if args
         .first()
         .is_some_and(|arg| arg == bsh::ENGINE_GUARDIAN_ARG)
     {
         std::process::exit(bsh::engine_guardian_main(&args[1..]));
     }
-    // Every mode below can launch a browser engine, so every mode starts each
-    // launch watched: a guardian outlives the process that started it and
-    // stops the engine when the owner dies, however it dies.
     bsh::enable_engine_guardian();
     if let Some(name) = profile
         && !bsh::set_federation_profile(&name)
@@ -101,9 +81,6 @@ fn main() {
             hide_launch_console();
         }
     }
-    // The extension CLI is answered before any window exists. It is a
-    // developer surface with its own help, so it owns every argument after
-    // `ext`, including --help.
     if args.first().is_some_and(|arg| arg == "ext") {
         std::process::exit(bsh::extension_cli(&args[1..]));
     }
@@ -115,19 +92,12 @@ fn main() {
     {
         std::process::exit(bsh::federation_cli(&args[1..]));
     }
-    // The runtime pair is headless too, and it lives in this binary so a
-    // checkout builds one executable: `bsh host` runs a detached authority,
-    // `bsh tui` attaches to one - and starts one in its own process when the
-    // data directory has none (RFC-011/RFC-015).
     if args.first().is_some_and(|arg| arg == "host") {
         std::process::exit(bsh::runtime_host_main(&args[1..]));
     }
     if args.first().is_some_and(|arg| arg == "tui") {
         std::process::exit(bsh::runtime_tui_main(&args[1..]));
     }
-    // Writing `host.toml` is a file operation with no display, and it is the
-    // documented answer to "no model configured" on a fresh machine, so the
-    // command that does it is answered before a window can exist.
     if args.first().is_some_and(|arg| arg == "config") {
         std::process::exit(bsh::runtime_config_main(&args[1..]));
     }
@@ -151,9 +121,6 @@ fn main() {
         );
         return;
     }
-    // A bare word that is not a subcommand is a typo, not a launch. Without
-    // this check the app starts a second GUI with the default federation
-    // profile, and the only visible symptom is the data-directory lock warning.
     if let Some(command) = bsh::unknown_launch_command(&args) {
         eprintln!("bsh: unknown command '{command}'");
         if command.starts_with("federat") {

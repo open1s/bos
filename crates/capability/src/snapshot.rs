@@ -1,10 +1,4 @@
 //! Immutable composition snapshots.
-//!
-//! A snapshot answers "what did this workspace actually get, at which
-//! versions, from which providers, and under which policy" after the fact
-//! (RFC section 8.3). It is deliberately made of identifiers, versions, and
-//! origins: it can be serialized and shared without carrying a credential, a
-//! secret, or an argument.
 
 use serde::{Deserialize, Serialize};
 

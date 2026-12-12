@@ -1,8 +1,4 @@
 //! Host configuration: where durable state lives and how the executor is built.
-//!
-//! Paths come from the command line and the environment; everything else
-//! comes from `host.toml` beside the journal, so a Host is reproducible from
-//! its data directory.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -57,18 +53,10 @@ pub struct RuntimeConfig {
     /// Provider settings for the model-backed executor.
     pub provider: ReactSettings,
     /// Workspace id the sessions this Host writes are tagged with.
-    ///
-    /// The desktop's registry minted it. `None` derives one from the workspace
-    /// root, which is right for a scratch data directory (a test, a smoke run)
-    /// and wrong for a real one: a session tagged with a derived id is invisible
-    /// to the window's workspace filter.
     pub session_workspace: Option<String>,
     /// Display name recorded on a bin entry for this workspace.
     pub session_workspace_name: String,
     /// The desktop's recycle bin, when the Host should share it.
-    ///
-    /// `None` parks under `<data_dir>/trash`, which keeps a scratch run out of
-    /// the reader's real bin.
     pub session_trash_dir: Option<PathBuf>,
     /// Credentials that must never be written into a session document.
     pub session_secrets: Vec<String>,
@@ -98,12 +86,6 @@ impl Default for RuntimeConfig {
 }
 
 /// The commented template `bsh config` writes to `<data_dir>/host.toml`.
-///
-/// Every field [`FileConfig`] parses appears with its built-in default, so the
-/// file documents the whole surface and a written template changes nothing
-/// until a value is filled in. A `[agent]` with no `model`/`base_url` is still
-/// "no model configured", which is why the template names the two fields a
-/// fresh machine has to fill in instead of shipping guesses.
 pub const TEMPLATE: &str = "\
 # BSH Runtime Host configuration.
 #
@@ -200,14 +182,6 @@ impl RuntimeConfig {
     }
 
     /// Move the durable state to `dir`, keeping the settings already loaded.
-    ///
-    /// A surface that serves one workspace keeps its state in that workspace's
-    /// own directory while it still reads the `host.toml` of the shared one, so
-    /// this runs after [`RuntimeConfig::load`]: the configuration stays what the
-    /// data root describes, and only the journal, audit log, lock, endpoint
-    /// record and connection directory move. The connection directory follows
-    /// the move only when it was the default one, so a directory the reader
-    /// named still wins.
     pub fn relocate(&mut self, dir: impl Into<PathBuf>) {
         let dir = dir.into();
         let default_ipc = self.data_dir.join("ipc");
@@ -218,9 +192,6 @@ impl RuntimeConfig {
     }
 
     /// Load `<data_dir>/host.toml` when present and apply it.
-    ///
-    /// A missing file is not an error: a fresh Host starts with defaults and
-    /// the echo executor is refused unless explicitly requested.
     pub fn load(mut self) -> Result<Self, String> {
         let path = self.data_dir.join("host.toml");
         let text = match std::fs::read_to_string(&path) {
@@ -279,11 +250,6 @@ impl RuntimeConfig {
     }
 
     /// Write the commented [`TEMPLATE`] to [`RuntimeConfig::config_path`].
-    ///
-    /// The data directory is created, so this works on a machine that has never
-    /// run the app. An existing file is refused unless `force`: it is the
-    /// reader's configuration, and a second `bsh config` must not replace a
-    /// working one with the template. Returns the path written.
     pub fn write_template(&self, force: bool) -> Result<PathBuf, String> {
         let path = self.config_path();
         if path.exists() && !force {
@@ -301,9 +267,6 @@ impl RuntimeConfig {
     }
 
     /// Whether the connection directory is inside the data directory.
-    ///
-    /// The files there are the connection credentials: a queue the Host would
-    /// pick up from another user's directory could be planted by that user.
     #[must_use]
     pub fn ipc_dir_is_private(&self) -> bool {
         self.ipc_dir.starts_with(&self.data_dir)

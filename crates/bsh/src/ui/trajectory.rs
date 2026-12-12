@@ -1,16 +1,4 @@
 //! The Trajectory tab.
-//!
-//! The reference builds this tab from an event log, not from the transcript it
-//! shares with Chat: a filter toolbar (Duration / Turns / Calls plus a search
-//! field), a three-lane timeline strip, a dense list of typed events, and a
-//! detail panel for the selected one. bsh has the same raw material - the
-//! session's messages and their tool calls - so the view is built from that and
-//! nothing is invented: the lanes are drawn against one shared time axis built
-//! from each record's own start (`ToolEvent.at`, or the message timing), so a
-//! block's x is when its event started and its width is how long it took. The
-//! SUBTOOL / CONTEXT chips the reference also draws have no producer in this
-//! model (a nested call and an injected time-context message are both their
-//! harness's, not ours).
 
 use gpui_kit::*;
 
@@ -119,24 +107,12 @@ pub(crate) fn preview_images(text: &str) -> Vec<String> {
 }
 
 /// The shortest a block may be drawn, in milliseconds.
-///
-/// The header width a run row keeps before it gives up its refused Pause
-/// control: the title truncates and the status chip and the mode switch stay.
 const PANE_HEADER_ROOM: f32 = 300.0;
 
 /// The width an equal-width block draws at, in CSS pixels.
-///
-/// The reference's `[data-equal-duration=true]` is a fixed `width: 8px`,
-/// and the toggle's whole point is that every block is the same size
-/// regardless of how long the work took.
 pub(crate) const EQUAL_BLOCK_W: f32 = 8.0;
 
 /// The narrowest a time-proportional block may be drawn, in CSS pixels.
-///
-/// The time axis carries the block's real width, but an event can be shorter
-/// than the lane can resolve (and an untimed one has no duration at all). The
-/// floor keeps every block a hit target without moving its left edge, so two
-/// events that started together still line up.
 pub(crate) const MIN_BLOCK_W: f32 = 2.0;
 
 /// A block is also a control, so it needs a hit area even when the call it
@@ -151,32 +127,11 @@ pub(crate) enum BlockWidth {
     /// A flex share of the track, used by the equal-width timed reading.
     Share(f32),
     /// A time-proportional block: `x` and `width` are fractions of the lane.
-    ///
-    /// Relative geometry rather than flex weights is what makes the position
-    /// float-accurate: a flex weight competes with the 1px gaps, while a
-    /// fraction is the event's own instant on the shared axis.
     Placed { x: f32, width: f32 },
     /// A block placed by time but drawn at a FIXED pixel width.
-    ///
-    /// This is the reference's equal-width reading exactly: `left` is still the
-    /// event's instant on the axis (`--trajectory-span-left`), and only the CSS
-    /// `width` is overridden to 8px by `[data-equal-duration=true]`. Separating
-    /// the two is what keeps the idle gaps visible while every block is the
-    /// same size - packing them instead would draw a solid bar.
     PlacedFixed { x: f32, width: f32 },
 }
 /// The timeline projection a reader has chosen.
-///
-/// The reference derives this from two independent flags
-/// (`timelineMode = actualDuration ? (actualTime ? "actual" : "duration")
-/// : (actualTime ? "time" : "sequence")`), so the four readings below are its
-/// own vocabulary rather than a rotation of one control.
-///
-/// This product's `Duration` mode is the reference's name with the user's
-/// meaning: the toolbar's Duration control selects a REAL-TIME strip, where a
-/// block starts at its event's recorded start and is as wide as the work took.
-/// `Actual` reads the same way, because the toolbar sets both switches
-/// together; the distinction is kept only so the stored pair keeps parsing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Projection {
     /// No recorded clock: one unit slot per record, end to end. Order without
@@ -195,11 +150,6 @@ pub(crate) enum Projection {
 impl Projection {
     /// The projection a pair of switches selects, exactly as the reference
     /// composes its `timelineMode`.
-    ///
-    /// bsh exposes ONE control, so the pair a reader can reach is `(false, true)`
-    /// and `(true, true)`: equal width on a real clock, then the gantt. The two
-    /// clock-less readings stay reachable from a stored value and are what the
-    /// projection tests pin.
     pub(crate) fn of(actual_duration: bool, actual_time: bool) -> Self {
         match (actual_duration, actual_time) {
             (true, true) => Self::Actual,
@@ -210,9 +160,6 @@ impl Projection {
     }
 
     /// Whether a block is drawn at a fixed equal width rather than by duration.
-    ///
-    /// Only the two clock-less readings collapse the width; `Duration` and
-    /// `Actual` keep a real `end - start`.
     pub(crate) fn equal_width(self) -> bool {
         matches!(self, Self::Sequence | Self::Time)
     }
@@ -237,19 +184,6 @@ pub(crate) struct ProjectedSpan {
 }
 
 /// Project one lane's events into the reference's own projection units.
-///
-/// This is the reference's `deriveTrajectoryTimeline`: `sequence` lays one unit
-/// slot per record end to end, and every timed projection places a block at its
-/// recorded start, sized by its duration unless the projection is equal-width.
-/// No projection removes idle time: a pause is visible on the axis, which is
-/// the whole point of reading a run against a clock.
-///
-/// Duration / Actual draw through the shared pixel geometry in `ui::lane`
-/// instead; this unit-space reading remains the model of the equal-width modes
-/// and the projection tests.
-///
-/// Returns `None` when no event in the lane can be placed, which is what tells
-/// the caller to draw the lane empty rather than invent an axis.
 pub(crate) fn project_lane(
     lane: &[(usize, usize, Option<u64>, u64)],
     projection: Projection,
@@ -303,20 +237,11 @@ pub(crate) fn project_lane(
     Some((domain, spans))
 }
 /// The policy verdict behind one tool call.
-///
-/// bsh-only: the reference has no equivalent tab, because in DSH a policy
-/// question and the tool that asked it are separate records. Here every call
-/// is made THROUGH the policy seam, so a call has a decision attached even
-/// when it succeeded - which is the thing a reader actually wants to see.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PolicyVerdict {
     /// The effective permission in force for this session's tier.
     pub(crate) permission: String,
     /// The agent preset in effect, as the policy recorded it.
-    ///
-    /// A refusal carries the preset recorded at its decision; a call with no
-    /// refusal takes the fallback the caller passes (the policy the turn was
-    /// built for), because a `ToolEvent` itself stores no preset.
     pub(crate) preset: String,
     /// The action the policy was asked about, or an empty string when the call
     /// never reached the seam (a purely local read is still a `read` here).
@@ -332,10 +257,6 @@ pub(crate) struct PolicyVerdict {
 }
 
 /// What action a tool name asks the policy about.
-///
-/// This is the same classification the audit page uses to bucket a call, and
-/// it is deliberately a NAME rule rather than a per-tool table: a tool bsh has
-/// never heard of still gets a sensible action instead of a blank row.
 pub(crate) fn action_of(tool: &str) -> &'static str {
     let name = tool.to_ascii_lowercase();
     if name.contains("write") || name.contains("edit") || name.contains("patch") {
@@ -350,11 +271,6 @@ pub(crate) fn action_of(tool: &str) -> &'static str {
 }
 
 /// The verdict for one call, given the ring of recorded refusals.
-///
-/// A call with no matching refusal was ALLOWED - the ring only stores denials,
-/// because a turn makes thousands of allows and none of them is individually
-/// interesting until one is missing. Matching is by tool AND target, so two
-/// calls to the same tool against different paths are not confused.
 pub(crate) fn verdict_for(
     tool: &str,
     target: &str,
@@ -362,9 +278,6 @@ pub(crate) fn verdict_for(
     preset: &str,
     refusals: &[PolicyVerdict],
 ) -> PolicyVerdict {
-    // A refusal is recorded against the path or host verbatim, while the call
-    // carries its own arguments; a prefix match either way is what makes the
-    // join work without requiring both sides to be byte-identical.
     let refusal = refusals.iter().find(|refusal| {
         refusal.action == action_of(tool)
             && (refusal.target == target
@@ -393,16 +306,6 @@ pub(crate) fn verdict_for(
     }
 }
 /// Fold each collapsed turn to its first content row plus a summary row.
-///
-/// The reference's `collapseTurnRecords`: within a collapsed turn the
-/// FIRST content record survives, every other content record is dropped,
-/// and one synthetic row follows carrying `…` and a summary of what was
-/// hidden. A request-only or system record always survives, because it is
-/// boundary scaffolding rather than content, and a turn with nothing but
-/// its first row is left alone - there would be nothing to summarize.
-///
-/// Returns the surviving (index, opens_turn, collapsed_summary) rows in log
-/// order, where `collapsed_summary` is `Some` on the synthetic row.
 pub(crate) fn collapse_turns(
     visible: &[(usize, &Event)],
     opens: &[bool],
@@ -451,11 +354,6 @@ const TRAJ_ASYNC_EVENTS: usize = 800;
 const TRAJ_RUN_PAGE: usize = 12;
 
 /// The facts that decide what the flattened log contains.
-///
-/// Every field is something `events_for` READS, so a frame that changes none of
-/// them draws the same log. The newest message carries its text length, tool
-/// count and tool-output bytes: a stream appends text and fills a tool's output
-/// IN PLACE, and both change what the last rows say.
 #[derive(Clone, PartialEq)]
 pub(crate) struct EventsKey {
     session: String,
@@ -503,11 +401,6 @@ impl EventsKey {
 }
 
 /// The flattened log, kept between frames.
-///
-/// The flatten walks every message, and the view asks for it once per frame; the
-/// cache makes a repaint pay for the rows it paints instead of for the whole
-/// history. The key is derived from the session's shape, so no mutation site has
-/// to remember to invalidate the cache.
 #[derive(Default)]
 pub(crate) struct EventsCache {
     key: Option<EventsKey>,
@@ -521,10 +414,6 @@ pub(crate) struct EventsCache {
 
 /// The facts that decide which rows a log draws: the log itself, the search, the
 /// two fold switches and the language its fold labels are written in.
-///
-/// The log is compared by POINTER, not by value: it is an `Rc` the cache above
-/// rebuilds only when the session moved, so identity is exactly "same log" while
-/// a value comparison would walk every event.
 struct PlanKey {
     log: std::rc::Rc<Vec<Event>>,
     query: String,
@@ -544,10 +433,6 @@ impl PlanKey {
 }
 
 /// The visible rows, the turn boundaries and the fold plan, kept between frames.
-///
-/// The three passes walk the whole log, and none of them depends on the scroll
-/// position: keyed on the log and the view's own switches, a repaint reuses them
-/// instead of re-filtering and re-folding the history on every frame.
 #[derive(Default)]
 struct PlanCache {
     key: Option<PlanKey>,
@@ -670,9 +555,6 @@ impl EventsCache {
         if stale {
             #[cfg(test)]
             TRAJ_PLAN_BUILDS.with(|builds| builds.set(builds.get() + 1));
-            // The search needle is lowered ONCE per query, not once per event:
-            // the filter used to allocate four lowercase strings for every row
-            // of the log on every frame.
             let needle = key.query.trim().to_lowercase();
             let visible_refs: Vec<(usize, &Event)> = events
                 .iter()
@@ -694,10 +576,6 @@ impl EventsCache {
 }
 
 /// The event log for a session, oldest first, as a copy.
-///
-/// Callers that only read one event (a jump, a test) take this; the frame itself
-/// takes [`Shell::traj_log`], which shares the cached vector instead of copying
-/// it.
 pub(crate) fn events(shell: &Shell) -> Vec<Event> {
     shell.traj_log().as_ref().clone()
 }
@@ -712,9 +590,6 @@ pub(crate) fn tool_event(shell: &Shell, message: usize, tool: usize) -> Option<u
 
 /// Does an event answer the search field, against a needle the caller lowered
 /// once?
-///
-/// The filter runs over the whole log whenever the query or the log changes, so
-/// lowering the query per event allocated a string for every row for no reason.
 fn matches_lowered(event: &Event, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
@@ -745,16 +620,6 @@ fn traj_row_height(summary: bool) -> f32 {
 }
 
 /// The window's band, and the exact height of the rows on either side.
-///
-/// Pure so the geometry the two spacers stand in at can be pinned without a
-/// frame: the result is `(first, end, leading, trailing)` - the rows
-/// `[first, end)` are built, and `leading`/`trailing` are the summed heights
-/// of the rows before and after them, which is exactly what the spacers must
-/// occupy.
-///
-/// The same arithmetic as [traj_band], without the per-row height table: the
-/// frame used to allocate one f32 per row of the log just to sum two spacers,
-/// which a long session paid on every repaint.
 fn traj_band_of(plan: &[TrajRow], view_top: f32, view_h: f32) -> (usize, usize, f32, f32) {
     let band_top = view_top - TRAJ_OVERDRAW;
     let band_bottom = view_top + view_h + TRAJ_OVERDRAW;
@@ -835,9 +700,6 @@ pub(crate) fn traj_cells_built() -> usize {
 
 impl Shell {
     /// The trajectory log this frame draws, shared rather than copied.
-    ///
-    /// The tab, its lanes and its detail panel all read the same vector; only a
-    /// change in its shape (see [`EventsKey`]) rebuilds it.
     pub(crate) fn traj_log(&self) -> std::rc::Rc<Vec<Event>> {
         self.traj_events.borrow_mut().get(self)
     }
@@ -874,11 +736,6 @@ impl Shell {
     }
 
     /// Open a chat row's file in the right panel's editor.
-    ///
-    /// The reference turns a file step's path into a link; pressing it opens the
-    /// file in the panel rather than handing the reader a path to hunt down in
-    /// the tree. The editor tab, its highlighting and its tab strip already
-    /// exist - this only routes a click into them.
     pub(crate) fn open_in_editor(
         &mut self,
         message: usize,
@@ -895,12 +752,6 @@ impl Shell {
         else {
             return;
         };
-        // A tool is usually handed an ABSOLUTE path, and the panel's resolver
-        // confines every path to the workspace root and refuses an absolute one
-        // outright - so a file that IS inside the workspace reported "that path
-        // leaves the workspace". Turn it into the relative path the resolver
-        // wants; a path genuinely outside the root keeps its refusal, which is
-        // the confinement policy rather than a bug.
         let mut rel = std::path::PathBuf::from(path.trim_matches(['"', '\'', '`']));
         if rel.is_absolute()
             && let Some(root) = self.state.workspace_root()
@@ -922,9 +773,6 @@ impl Shell {
 
     /// Pull the next window of older messages into the log, keeping the reader
     /// where they were: the trajectory's own earlierHistory control.
-    ///
-    /// The read is scheduled on the background executor, like the transcript's
-    /// scroll path; the landing scrolls the trace back to its first row.
     pub(crate) fn load_older_in_trajectory(&mut self, cx: &mut Context<Self>) {
         self.request_older_page(cx);
     }
@@ -962,9 +810,6 @@ impl Shell {
 
     /// The inline pill: measured .kindTag, 19px tall at radius-xs, 0 5px
     /// padding, 10px at weight 650.
-    ///
-    /// The log's kind tag and the policy tab's preset value are the same
-    /// affordance, so they share one definition rather than drifting apart.
     fn traj_badge(&self, label: String, ink: u32) -> Div {
         div()
             .h(px(19.0))
@@ -989,18 +834,6 @@ impl Shell {
 
     /// The filter toolbar: the duration toggle, the collapse actions and the
     /// search field.
-    ///
-    /// Measured (TrajectoryToolbar + its CSS module): a 32px bar over a .5px
-    /// border-l2, inner padding 0 6px at gap 8. `Duration` is one `aria-pressed`
-    /// TOGGLE - 20px, 12px type, padding 0 7px, gap 4 - whose tooltip names the
-    /// OTHER state: `Use actual duration` while the strip is equal-width,
-    /// `Use equal-width operations` while it is real-time. `Turns` and
-    /// `Calls` are NOT measures: each collapses or expands every turn or call
-    /// in the table, and its glyph flips between the expand and collapse box.
-    /// They are left exactly as measured; the strip's own measure is the
-    /// Duration toggle.
-    /// The run/step design: a run navigator, a status header and progress bar,
-    /// a vertical step timeline, and the selected step's inspector.
     fn render_trajectory_runs(&self, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
         let events = self.traj_log_cached(cx);
@@ -1029,10 +862,6 @@ impl Shell {
             .enumerate()
             .filter(|(_, event)| event.turn == selected_turn)
             .collect();
-        // The CURRENT run is live while its own session streams; a history run
-        // never is, however long that session kept streaming afterwards. The
-        // session is the source of truth for the run status, while each row
-        // separately says whether its own step is still producing.
         let live = selected_turn == current_turn
             && self
                 .state
@@ -1068,13 +897,6 @@ impl Shell {
             .unwrap_or_default();
         let run_label = format!("{} #{}", lang.tr("traj.run"), selected_turn);
 
-        // The pane's own width budget, measured against the column this frame.
-        // Three columns at their designed 220 + 390 need more than the centre
-        // column has once the right panel is expanded; the side columns take a
-        // share of a narrower pane instead, and when even that cannot leave the
-        // run list a readable body the step detail floats over it (the detail
-        // already carries its own close). An unmeasured frame keeps the design
-        // width, so the first frame draws the full layout.
         let pane_w = self.conversation_w.as_f32();
         let measured = pane_w > 0.0;
         let nav_w = crate::theme::pane_side(pane_w, 220.0, 0.28, 160.0);
@@ -1102,10 +924,6 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    // The title is the only child that gives: it truncates before
-                    // any control is pushed past the pane's right edge, which is
-                    // what a narrowed pane used to do to the buttons. The spacer
-                    // after the status chip keeps the controls on the right.
                     .child(
                         txt(run_label, 22.0, theme::text())
                             .font_weight(FontWeight::SEMIBOLD)
@@ -1153,9 +971,6 @@ impl Shell {
                                 cx.notify();
                             })),
                     )
-                    // Pause is a refused control (bsh has no pause seam), so it
-                    // is the first thing a narrowed header gives up; the body is
-                    // the thing a reader needs, not a button that cannot act.
                     .when(!measured || main_w >= PANE_HEADER_ROOM, |row| {
                         row.child(
                             div()
@@ -1342,10 +1157,6 @@ impl Shell {
                 .into_any_element()
         };
 
-        // Parked beside the timeline while the pane can seat all three
-        // columns, floated over it when it cannot: the body keeps the room its
-        // run cards need, and the detail keeps its own close
-        // (traj-detail-close).
         let timeline_row = div()
             .flex_1()
             .min_h_0()
@@ -1832,17 +1643,6 @@ impl Shell {
                         button("traj-duration", duration_tip.clone(), actual, "\u{25f4}").on_click(
                             cx.listener(|this, _event, _window, cx| {
                                 this.traj_actual_duration = !this.traj_actual_duration;
-                                // The axis is the CLOCK in both readings. The
-                                // toggle changes only how WIDE a block is drawn:
-                                // OFF is the reference's equal-width bar (8px,
-                                // still placed at the instant it happened), ON is
-                                // the gantt where a block is as wide as its work.
-                                //
-                                // Both flags move together because bsh exposes ONE
-                                // control, not the reference's two: leaving the
-                                // time flag false would select `sequence`, which
-                                // has no axis at all and packs a row into a solid
-                                // bar - the exact defect this pair fixes.
                                 this.traj_actual_time = true;
                                 cx.notify();
                             }),
@@ -1942,14 +1742,6 @@ impl Shell {
     }
 
     /// The three-lane strip.
-    ///
-    /// In Duration mode it is a real time axis: every lane is drawn against ONE
-    /// domain, from the earliest event start to the latest event end, so a
-    /// block's left edge is its event's instant and its width is the work it
-    /// took. A pause is therefore empty space, and two events that started
-    /// together line up vertically across lanes. A run recorded before the
-    /// clock existed has no positions to place, so every lane falls back to
-    /// record order rather than inventing an axis.
     pub(crate) fn traj_lanes(&self, events: &[Event], cx: &mut Context<Self>) -> impl IntoElement {
         // Build every lane before drawing any: the axis is the UNION of their
         // events, so a block's x depends on lanes other than its own.
@@ -1975,45 +1767,21 @@ impl Shell {
             })
             .collect();
         let axis = TimeAxis::across(&records.iter().map(Vec::as_slice).collect::<Vec<_>>());
-        // The axis is built from the WHOLE log (merging preserves each bucket's
-        // span), but the strip draws a bounded number of blocks: past the cap a
-        // lane is density, so its element count stops following the history.
-        // The click resolves against EVERY record, not the drawn buckets, so a
-        // merged block still lands on the record under the pointer. Sharing the
-        // whole lane behind an Rc is what keeps that resolution off the paint
-        // path: the blocks are projected only when a press happens.
         let all = std::rc::Rc::new(records);
         let dense: Vec<std::borrow::Cow<'_, [LaneRecord]>> =
             all.iter().map(|lane| decimate(lane)).collect();
         let projection = self.traj_projection();
-        // EVERY timed projection is placed on the shared clock, including the
-        // equal-width ones. A block's LEFT EDGE always comes from when its
-        // event happened; only its WIDTH changes with the equal-width switch.
-        // Routing equal width away from the axis is what packed a row into a
-        // solid bar and lost the idle gaps - the reference never does that, it
-        // overrides `width` to 8px and keeps `left` from the start time.
         let real_time = projection.is_timed();
-        // Measured (TrajectoryTimeline.module.css): a 50px plot on bg-layer-2
-        // over a .5px border-l2, a 44px label column split off by a .5px
-        // border-l1, and 10px labels pinned at y 7 / 21 / 35 (a 14px pitch) and
-        // right-aligned 3px in.
         div()
             .debug_selector(|| "traj-strip".to_string())
             .flex()
             .flex_col()
             .h(px(50.0))
             .relative()
-            // Nothing in the strip may paint outside its own bounds: the
-            // lanes clamp their blocks, and this is the whole-strip backstop
-            // that also covers the earlier-history affordance.
             .overflow_hidden()
             .border_b_1()
             .border_color(rgb(theme::border_soft()))
             .bg(rgb(theme::new_session_fill()))
-            // Measured (.earlierHistory): a 28px affordance over the track's
-            // left edge, label-secondary at .72, fading left to right. It is a
-            // real control here too: it pulls the window of older messages the
-            // log is drawn from, so a long session can be read backwards.
             .child(
                 div()
                     .debug_selector(|| "traj-earlier".to_string())
@@ -2030,9 +1798,6 @@ impl Shell {
                     // gpui-pre exposes no gradient on this seam, so the wash
                     // is the plot's own fill rather than a fade.
                     .bg(rgb(theme::new_session_fill()))
-                    // The affordance turns into the shared busy mark while a
-                    // page is loading, so a slow read never looks like a dead
-                    // control.
                     .child(if self.trace.is_busy() || self.older.is_busy() {
                         div()
                             .debug_selector(|| "trace-loading".to_string())
@@ -2053,9 +1818,6 @@ impl Shell {
                     .enumerate()
                     .map(|(lane_index, (key, kind, lane_id))| {
                         let lane: &[LaneRecord] = &dense[lane_index];
-                        // The last prepaint's track width, shared by all three
-                        // lanes. Each track sets it; they are the same width
-                        // because they are the same row minus the same label.
                         let lane_width = self.traj_lane_w.clone();
                         // The track's own box, recorded by the sentinel: a
                         // press is resolved to a record by its x inside it.
@@ -2068,23 +1830,8 @@ impl Shell {
                             .min_w_0()
                             .h(px(6.0))
                             .ml(px(3.0))
-                            // The blocks are absolute children of this box, so
-                            // relative(1.0) resolves to THIS box's right edge.
-                            // No padding or border sits here on purpose: the
-                            // sentinel below measures 100% of the same box the
-                            // fractions resolve against, so a future inset would
-                            // still make 1.0 the track's own right edge.
                             .relative()
-                            // The backstop. The measured geometry already clamps
-                            // every block, but the one frame that still carries a
-                            // pre-resize width (and any arithmetic slip) must not
-                            // paint past the lane either.
                             .overflow_hidden()
-                            // The FIRST child is a full-size, out-of-flow
-                            // sentinel: its prepainted bounds ARE the track's
-                            // width, which is what the pixel floor and the
-                            // right-edge clamp are computed against. It paints
-                            // nothing and is not a hit target.
                             .child(div().absolute().top_0().left_0().w_full().h_full())
                             .on_children_prepainted(move |children, _window, _cx| {
                                 if let Some(bounds) = children.first() {
@@ -2092,10 +1839,6 @@ impl Shell {
                                     bounds_for_prepaint.set(Some(*bounds));
                                 }
                             });
-                        // A press anywhere on the lane lands on the record under
-                        // the pointer: the buckets are only the paint, the FULL
-                        // lane is what resolves the click, so a merged block
-                        // still reaches every one of its records.
                         let track = track
                             .id(SharedString::from(format!("traj-lane-track-{lane_id}")))
                             .cursor_pointer()
@@ -2119,9 +1862,6 @@ impl Shell {
                                         / width)
                                         .clamp(0.0, 1.0);
                                     let lane = &all[lane_index];
-                                    // The projection is rebuilt HERE, not per
-                                    // frame: it is arithmetic, but the log can be
-                                    // long and a click is rare.
                                     let blocks = if real_time {
                                         match axis {
                                             Some(axis) => time_lane(lane, axis),
@@ -2134,9 +1874,6 @@ impl Shell {
                                     let Some(index) = lane_hit(&blocks, fraction, floor) else {
                                         return;
                                     };
-                                    // The block IS the record: pressing it selects
-                                    // that row and opens its detail panel, which is
-                                    // the reference's own `onRecordSelect`.
                                     this.traj_select = Some(index);
                                     this.traj_tab = 0;
                                     if let Some(offset) = this.traj_offset_of_event(index, false) {
@@ -2146,9 +1883,6 @@ impl Shell {
                                 }
                             }));
                         let track = if real_time {
-                            // One common axis, absolute fractions: x is the event's
-                            // instant and width its duration, so a pause stays empty
-                            // and lanes line up vertically.
                             let blocks = match axis {
                                 Some(axis) => time_lane(lane, axis),
                                 // No clock anywhere: record order is the only honest
@@ -2178,10 +1912,6 @@ impl Shell {
                                 )
                             }))
                         } else {
-                            // Unreachable for a timed projection, which always takes
-                            // the placed path above. This is the SEQUENCE reading: no
-                            // clock, so record order is the axis and every block keeps
-                            // the same share.
                             let legacy: Vec<(usize, usize, Option<u64>, u64)> = lane
                                 .iter()
                                 .map(|record| {
@@ -2255,30 +1985,11 @@ impl Shell {
     }
 
     /// One clickable block in a timeline lane.
-    ///
-    /// Measured (TrajectoryTimeline.module.css): 8px tall at radius 1, the lane
-    /// kind's own ink at full opacity, `data-selected=false` dimming to .2 when a
-    /// range excludes it, and the block under the pointer (or the selected one)
-    /// lifting to a 2px business-primary ring. The reference also carries
-    /// `data-timeline-record-index`, which is what makes a block a way BACK to
-    /// the record it stands for rather than a picture of it.
-    /// The projection the reader's two switches select.
-    ///
-    /// The Duration control sets BOTH switches, so the mode the reader names
-    /// Duration is a real-time gantt; either timed reading is laid out by the
-    /// shared `ui::lane` geometry.
     pub(crate) fn traj_projection(&self) -> Projection {
         Projection::of(self.traj_actual_duration, self.traj_actual_time)
     }
 
     /// One clickable block in a timeline lane.
-    ///
-    /// Measured (TrajectoryTimeline.module.css): 8px tall at radius 1, the lane
-    /// kind's own ink at full opacity, `data-selected=false` dimming to .2 when a
-    /// range excludes it, and the block under the pointer (or the selected one)
-    /// lifting to a 2px business-primary ring. The reference also carries
-    /// `data-timeline-record-index`, which is what makes a block a way BACK to
-    /// the record it stands for rather than a picture of it.
     fn timeline_cell(
         &self,
         kind: Kind,
@@ -2290,9 +2001,6 @@ impl Shell {
         TRAJ_CELLS_BUILT.with(|cells| cells.set(cells.get() + 1));
         let ink = kind.ink();
         let ring = theme::accent();
-        // A fixed width is a real pixel box; a share is a flex weight. Keeping
-        // the two apart is what makes equal width mean the SAME 8px on every
-        // lane regardless of how much of the track a lane owns.
         let base = div()
             .debug_selector(move || format!("traj-cell-{}-{}", kind.key(), index))
             .h(px(6.0))
@@ -2300,39 +2008,21 @@ impl Shell {
             .rounded(px(1.0))
             .bg(rgb(ink))
             .when(selected, |block| block.border_1().border_color(rgb(ring)));
-        // The track's measured width, from the last layout pass. Without it a
-        // block can only be a fraction: it is still clipped by the track, and
-        // the next frame places it in pixels. With it, the fraction is fitted
-        // to the real track so the pixel floor and the right-edge clamp are
-        // exact rather than guessed.
         let lane_w = self.traj_lane_w.get();
         let cell = match width {
             BlockWidth::Fixed(w) => base.w(px(w)),
             BlockWidth::Share(share) => base.flex_grow(share.max(0.0001)),
-            // Time-proportional: the left edge is the event's instant and the
-            // width its span, both fractions of the common axis. The 2px floor
-            // keeps an instant (or untimed) event pressable; when that floor
-            // would cross the axis end, block_box shifts the LEFT edge left by
-            // just enough to keep the block fully visible and fully inside.
             BlockWidth::Placed { x, width } => match lane_w {
                 Some(track_w) => {
                     let block = block_box(x, width, track_w, MIN_BLOCK_W);
                     base.absolute().top_0().left(px(block.x)).w(px(block.width))
                 }
-                // First frame after the strip mounts: no measurement yet. The
-                // width is clamped to the room left on the axis (there is no
-                // track width to express the floor in) and the track clips it.
                 None => base
                     .absolute()
                     .top_0()
                     .left(relative(x.clamp(0.0, 1.0)))
                     .w(relative(width.clamp(0.0, 1.0).min(1.0 - x.clamp(0.0, 1.0)))),
             },
-            // Placed by time, sized by the equal-width rule. The width argument
-            // is ignored on purpose: 8px is the whole point of the mode, and
-            // taking it from the caller is how the two readings drift apart.
-            // The fixed width still fits the track: at the axis end the block
-            // slides left by its own width instead of hanging over the edge.
             BlockWidth::PlacedFixed { x, .. } => match lane_w {
                 Some(track_w) => {
                     let block = fixed_box(x, EQUAL_BLOCK_W, track_w);
@@ -2352,13 +2042,6 @@ impl Shell {
     }
 
     /// The synthetic row that stands in for a collapsed turn's hidden steps.
-    ///
-    /// Measured (TrajectoryTable.module.css + its renderer): the row is 20px
-    /// tall rather than the usual 30, it is a pointer with the standard hover
-    /// fill, and its content is `…` in label-tertiary at weight 600 followed
-    /// by an ellipsised summary in label-secondary at 12/16. Pressing it
-    /// expands that turn again, which is what makes the row a control and not
-    /// a label.
     fn traj_summary_row(
         &self,
         index: usize,
@@ -2388,9 +2071,6 @@ impl Shell {
             }))
             .when(self.traj_summary_hover, |row| row.bg(rgb(hover)))
             .on_click(cx.listener(move |this, _event, _window, cx| {
-                // Pressing the summary expands the turn it hides. The fold has
-                // just changed, so the summary row is gone: land on the turn's
-                // own opening row instead.
                 this.traj_turns_collapsed = false;
                 this.traj_select = None;
                 if let Some(offset) = this.traj_offset_of_event(index, false) {
@@ -2449,26 +2129,16 @@ impl Shell {
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            // The measured height is exact: a long log is a column taller than
-            // its box, and a flex child's default shrink squeezed every row to
-            // 27px once the list overflowed.
             .flex_shrink_0()
             // A new turn is parted by four pixels of air, not by a rule: the
             // reference's 2px border made a heavy grid with the row hairlines.
             .when(opens_turn, |row| row.pt(px(4.0)))
-            // Measured (table td): a 30px line, 0 8px cells, a .5px border-l1
-            // hairline under each, hover on interactive-bg-hover and
-            // interactive-bg-active for the selected line.
             .h(px(30.0))
             // A margin, not padding: padding moves the content inside the row's
             // box, so the row would still start on the same edge.
             .ml(px(indent))
             .pl(px(8.0))
             .pr(px(8.0))
-            // A hairline, not a pixel border: a 30px row with a 1px rule under it
-            // and a 2px rule at each turn read as a grid of heavy lines. The turn
-            // rule is gone entirely - the turn still reads from its rail and its
-            // first line - so the log is rows on the page, not a table.
             .cursor_pointer()
             .hover(|row| row.bg(rgb(theme::hover())))
             .when(on, |row| row.bg(rgb(theme::selected_row())))
@@ -2489,9 +2159,6 @@ impl Shell {
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    // Measured: a tool or subtool row's text and its result run in
-                    // the CODE face at 12/18 (`--ds-font-family-code`,
-                    // `toolCallNameTypeface`), because a call is written as code.
                     .when(is_call, |cell| cell.font_family(theme::CODE_FONT))
                     .child(txt(event.title.clone(), 12.0, theme::text()).line_height(px(18.0))),
             )
@@ -2533,13 +2200,6 @@ impl Shell {
             self.state.lang.tr("traj.sourceTab"),
             self.state.lang.tr("traj.policyTab"),
         ];
-        // The policy tab is bsh's own: the reference has no equivalent, because
-        // in DSH a policy question and the tool that asked it are separate
-        // records. Here every CALL is made through the policy seam, so the
-        // decision is a property of the call and can be shown beside it.
-        // The call's own argument, not its display title: the audit ring records
-        // the real path, so matching against a clipped `# tool {…}` string would
-        // never join.
         let verdict = self.state.policy_verdict_for(&event.source, &event.target);
         let body: String = match self.traj_tab {
             1 => preview_markdown(event),
@@ -2554,9 +2214,6 @@ impl Shell {
                 }
             }
         };
-        // The Preview tab is a document, not a preformatted dump: markdown,
-        // fenced code, JSON and diffs go through the same parser the transcript
-        // uses, and local markdown images get a real preview.
         let preview_state = (self.traj_tab == 1).then(|| {
             let slot = BodySlot::Row(201, event.message.wrapping_add(event.turn));
             self.body_state(slot, &body, cx)
@@ -2739,21 +2396,8 @@ impl Shell {
     }
 
     /// The Permission/Policy tab: the decision behind one call.
-    ///
-    /// bsh's own surface. It answers the three questions a reader actually has
-    /// about a call: WHICH permission was in force, WHAT the policy was asked,
-    /// and HOW it answered. A refusal adds the rule and the reason, because a
-    /// refusal without them is an unexplained wall.
     fn policy_body(&self, verdict: &PolicyVerdict, _cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
-        // The preset comes from the state's one policy fact, not from the tool
-        // name: `applied_preset` reads the policy the turn was built for (a
-        // denial keeps the preset recorded at its decision), falling back to
-        // the session-level effective preset. The row resolves the id through
-        // the same catalogue the composer chip and the settings pane use, so a
-        // named preset reads by its display name.
-        // The cell also says WHY it is empty: "none (presets are off)" is a
-        // different fact from a preset that was never chosen.
         let preset = self.state.preset_cell(&verdict.preset);
         let row = |label: String, value: String| {
             div()
@@ -2808,9 +2452,6 @@ impl Shell {
         if let Some(reason) = &verdict.reason {
             column = column.child(row(lang.tr("traj.policyReason"), reason.clone()));
         }
-        // The preset the call ran under, drawn as the drawer's own pill. It is
-        // the last fact row because it names the declaration behind every row
-        // above it, and the note below is explanation rather than data.
         column = column.child(
             div()
                 .debug_selector(|| "policy-preset".to_string())
@@ -2856,10 +2497,6 @@ impl Shell {
     }
 
     /// The rows the log draws, decided without building a single element.
-    ///
-    /// A row is `(event index, opens the turn, collapsed summary)`. The summary
-    /// form is one of the fold actions' synthetic row, the only row that is not
-    /// an event of its own.
     fn traj_plan(&self, visible: &[(usize, &Event)], opens: &[bool]) -> Vec<TrajRow> {
         if self.traj_turns_collapsed {
             collapse_turns(visible, opens, self.state.lang)
@@ -2880,14 +2517,6 @@ impl Shell {
     }
 
     /// The rows this frame builds, with one spacer before and one after.
-    ///
-    /// A log row has an exact height (30px, 20px for a collapsed-turn summary),
-    /// so the rows outside the viewport band can be replaced by two spacers of
-    /// exactly their summed height: the scroller's total height - and therefore
-    /// its thumb - stays the one the whole log would have, while the frame
-    /// builds only the band. Exact heights are why two spacers suffice here; the
-    /// transcript, whose rows are measured, keeps one per row so its child
-    /// indices still name rows.
     fn traj_window(
         &self,
         plan: &[TrajRow],
@@ -2904,9 +2533,6 @@ impl Shell {
             TRAJ_FIRST_VIEWPORT
         };
         let view_top = -f32::from(self.traj_scroll.offset().y);
-        // The band, and the exact height of the rows on either side of it. The
-        // rows' heights are derived as the band walks them, so a frame allocates
-        // no per-row height table just to sum it.
         let (first, end, leading, trailing) = traj_band_of(plan, view_top, view_h);
         let mut rows: Vec<AnyElement> = Vec::with_capacity(2 + end.saturating_sub(first));
         if leading > 0.0 {
@@ -2931,10 +2557,6 @@ impl Shell {
 
     /// Where the log puts an event, in content pixels, if the current filters
     /// draw it.
-    ///
-    /// The window keeps only the band in the element tree, so a jump from a lane
-    /// block or a collapsed summary row scrolls by this exact offset rather than
-    /// to a child index that no longer names the row.
     pub(crate) fn traj_offset_of_event(&self, event: usize, summary: bool) -> Option<f32> {
         let frame = self.traj_frame();
         let mut top = TRAJ_LIST_PAD_Y;
@@ -3013,9 +2635,6 @@ impl Shell {
         if self.traj_runs {
             return self.render_trajectory_runs(cx);
         }
-        // The log, its visible rows and its fold plan are cached together: the
-        // frame pays for what the viewport shows, not for re-filtering and
-        // re-folding the whole history on every repaint.
         let frame = self.traj_frame_cached(cx);
         let events = &frame.events;
         let detail = self
@@ -3048,9 +2667,6 @@ impl Shell {
                             .min_h_0()
                             .overflow_y_scroll()
                             .track_scroll(&self.traj_scroll)
-                            // The same eased wheel the chat uses, so the log
-                            // scrolls with the trackpad the way the reference
-                            // does instead of stepping a notch at a time.
                             .on_scroll(cx.listener(super::transcript::traj_wheel))
                             .py(px(6.0))
                             .flex()
@@ -3341,9 +2957,6 @@ mod tests {
             spans[0].width, 1_000.0,
             "a one-second call is one second wide"
         );
-        // The equal-width timed reading keeps the same axis but collapses the
-        // width to its fixed box, which is the mode the toggle switches away
-        // from rather than a difference in the axis.
         let (_, equal) =
             project_lane(&timed_lane(), Projection::Time, MINIMUM_BLOCK_MS).expect("a");
         assert_eq!(equal[2].start, spans[2].start, "same axis, same instant");
@@ -3791,12 +3404,6 @@ mod tests {
     }
 
     /// A long trajectory log paints a window, not the whole history.
-    ///
-    /// MEASURED on a debug build: 1 000 turns / 3 000 events cost ~546 ms a
-    /// frame, and every frame built one row element per event (the flatten was
-    /// ~32 ms of it, the lanes none). The window builds the band around the
-    /// viewport behind two exact-height spacers, so the frame follows the
-    /// viewport while the scroller keeps the whole log's geometry.
     #[gpui::test]
     #[cfg_attr(target_os = "linux", ignore = "font metrics differ under Xvfb")]
     fn a_long_log_paints_a_bounded_window(cx: &mut TestAppContext) {
@@ -3870,10 +3477,6 @@ mod tests {
 
     /// The strip's block count is bounded: a lane denser than the strip can
     /// resolve draws one block per bucket, not one element per event.
-    ///
-    /// The lanes are painted outside the list's window, so before the cap a
-    /// 3 600-event log built 3 600 absolutely-positioned cells on every frame
-    /// and its cost followed the history rather than the window.
     #[gpui::test]
     fn a_dense_strip_draws_a_bounded_number_of_blocks(cx: &mut TestAppContext) {
         // 1 200 turns: 1 200 input rows, 1 200 model rows and 1 200 calls.

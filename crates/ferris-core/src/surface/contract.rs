@@ -1,8 +1,4 @@
 //! What a surface provider offers, and what it promises.
-//!
-//! A contract is declared once per provider surface. It is validated before
-//! admission, and every document is checked against it at mount: a document
-//! may only reach an action the contract advertised.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,10 +11,6 @@ use crate::types::{ValidationIssue, ValidationReport};
 use super::{SURFACE_CONTRACT, SurfaceError, SurfaceId, SurfaceLimits};
 
 /// A rendering affordance level the host can ask for.
-///
-/// The same surface is usable from a full native window, a narrow dock, a
-/// terminal and another agent, so a provider declares which levels it can
-/// actually honour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Profile {

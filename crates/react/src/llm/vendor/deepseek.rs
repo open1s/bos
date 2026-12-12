@@ -31,11 +31,6 @@ impl DeepSeekVendor {
     /// Create a DeepSeek vendor with an explicit endpoint, model, and key.
     pub fn new(endpoint: String, model: String, api_key: String) -> Self {
         Self {
-            // DeepSeek's thinking mode requires every earlier turn's reasoning
-            // back once tools are in play. The engine must therefore keep the
-            // blocks across turn boundaries, and a strict Responses endpoint
-            // that returns no encrypted state still replays their plain text as
-            // `reasoning_text` items.
             inner: OpenAiVendor::new(endpoint, model, api_key)
                 .with_reasoning_replay(ReasoningReplay::Content)
                 .with_replay_text_reasoning(true),
@@ -43,9 +38,6 @@ impl DeepSeekVendor {
     }
 
     /// Replace the delegate's idle-socket guard with `timeout`.
-    ///
-    /// The wire wait and the engine's per-request ceiling are one number: see
-    /// [`OpenAiVendor::with_read_timeout`].
     #[must_use]
     pub fn with_read_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.inner = self.inner.with_read_timeout(timeout);
@@ -94,9 +86,6 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmClient<S, 
         "deepseek"
     }
     fn replays_reasoning_across_turns(&self, _model: &str) -> bool {
-        // A request that carries tools is rejected with 400 when any earlier
-        // assistant turn's `reasoning_content` / `reasoning_text` is missing,
-        // even for a turn that made no tool call.
         true
     }
 }

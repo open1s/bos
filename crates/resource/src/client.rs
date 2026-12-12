@@ -19,10 +19,6 @@ use crate::transport::{Dispatcher, Transport};
 use log::debug;
 
 /// Extract the host component of a resource URI.
-///
-/// `file://node1/path` -> `node1`, `file:///path` (no authority) -> `""`.
-/// The host is what selects a remote endpoint, so a caller can address a
-/// resource anywhere on the network without changing the calling code.
 fn uri_host(uri: &str) -> &str {
     match uri.find("://") {
         Some(i) => {

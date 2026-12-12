@@ -83,33 +83,16 @@ use std::time::{Duration, Instant};
 pub(crate) const MARKER_PREFIX: &str = "bsh-browser";
 
 /// How long a SIGTERM is waited for before SIGKILL.
-///
-/// Chromium may not exit promptly on SIGTERM, so use SIGKILL as the final
-/// escalation after the graceful wait.
 pub(crate) const TERM_GRACE: Duration = Duration::from_secs(2);
 
 /// How long an adopted engine's tree gets before the sweep forces it.
-///
-/// An orphan is not a window anyone is watching: a second of grace is enough
-/// for Chromium to close its own helpers, and a longer wait per leftover would
-/// make the first launch after a crash crawl.
 const SWEEP_GRACE: Duration = Duration::from_secs(1);
 
 /// How old a profile directory must be before a sweep takes one that no live
 /// process names for a leftover.
-///
-/// A launch in another thread creates the directory before its child reaches
-/// exec. That window must never read as "the engine died", or a concurrent
-/// launch in this process loses the profile its browser is about to open.
 pub(crate) const PROFILE_STALE: Duration = Duration::from_secs(60 * 60);
 
 /// How many kill rounds one sweep may run for a profile.
-///
-/// One round kills the orphans the table shows. Killing a root's group
-/// re-parents the helper that led a group of its own, which only the NEXT read
-/// can see as an orphan, so a second round is the normal case; the extra read
-/// after them decides whether anything still names the profile and the
-/// directory may be reclaimed.
 const SWEEP_ROUNDS: usize = 3;
 
 /// One process-table row the profile sweep needs.
@@ -182,23 +165,12 @@ pub(crate) trait ProcessTable {
     fn kill(&self, pid: u32) -> bool;
     /// One read of the whole table: every process whose command line carries
     /// `token`, with its pid, parent and command line.
-    ///
-    /// `None` means the table could not be read, which is not the same as
-    /// "nothing matched": a sweep must never treat a failed read as proof that
-    /// a profile has no engine.
     fn matching(&self, token: &str) -> Option<Vec<ProcessRow>>;
     /// Stop the pid AND the tree it owns, confirming the boundary is empty.
     fn kill_tree(&self, pid: u32, grace: Duration) -> bool;
 }
 
 /// The real process table, read through the shared cross-platform runtime.
-///
-/// Inspection uses native process APIs on every host (issue #314): /proc or
-/// ps on Unix, the toolhelp snapshot and PEB command-line read on Windows,
-/// where the old `ps`/`kill` helpers simply did not exist and the reaper
-/// silently skipped every orphan. Only pidfiles this instance's own data
-/// directory holds are ever examined, so this is not a process scan, and the
-/// marker + orphan identity checks in [`reap_orphans`] are unchanged.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SystemProcesses;
 
@@ -267,9 +239,6 @@ impl ProcessTable for SystemProcesses {
         }
         #[cfg(not(unix))]
         {
-            // Windows has no portable process enumeration here: the pidfile
-            // registry is the recovery path there, and this sweep says "cannot
-            // list" instead of guessing which profile has no engine.
             let _ = token;
             None
         }
@@ -278,25 +247,13 @@ impl ProcessTable for SystemProcesses {
     fn kill_tree(&self, pid: u32, grace: Duration) -> bool {
         #[cfg(unix)]
         {
-            // Only a pid that LEADS its group hands this code a whole
-            // boundary, and `killpg` is then exactly the tree kill: renderer,
-            // GPU, utility and the crashpad handler all go, and the group is
-            // confirmed empty before this returns true.
             if owned_group(pid).is_some() {
                 return hostkit::proc::TreeOwner::from_pid(pid).kill(grace);
             }
-            // A member's group belongs to a leader this code never identified
-            // (signalling that group could reach an unrelated process), so
-            // stop the one pid and confirm only IT.
             let _ = signal_tree(pid, libc::SIGTERM);
             if wait_pid_gone(self, pid, Instant::now() + grace) {
                 return true;
             }
-            // The member outlived the graceful stop. Force it and report the
-            // kill as delivered: a pid this process did not parent stays a
-            // zombie until its own parent reaps it, and "gone" is not something
-            // this confirmation can see. The caller's next table read is what
-            // proves nothing still names the profile.
             signal_tree(pid, libc::SIGKILL)
         }
         #[cfg(not(unix))]
@@ -307,13 +264,6 @@ impl ProcessTable for SystemProcesses {
 }
 
 /// The process group `pid` LEADS, or `None` when it leads none.
-///
-/// Chromium's tree can span more than one group - its crashpad handler
-/// detaches into a group whose id is its own pid - so a kill must be aimed at
-/// the group of the pid it was proved to own. Only a LEADER's group is such a
-/// boundary. A pid that merely belongs to a group is a member of a boundary
-/// identified somewhere else, possibly this very process's, and `killpg` on it
-/// would reach processes no check here ever covered.
 #[cfg(unix)]
 pub(crate) fn owned_group(pid: u32) -> Option<u32> {
     if pid <= 1 {
@@ -338,10 +288,6 @@ pub(crate) fn owned_group(pid: u32) -> Option<u32> {
 
 /// Signal the tree an identified pid owns: its whole process group when it
 /// leads one (`killpg`), the single pid otherwise.
-///
-/// `kill(pid)` stops the root and leaves the helpers Chromium forked behind -
-/// a renderer keeps its socket, and the detached crashpad handler keeps its
-/// own group - so the group is the smallest honest unit for a kill.
 #[cfg(unix)]
 pub(crate) fn signal_tree(pid: u32, signal: libc::c_int) -> bool {
     match owned_group(pid) {
@@ -366,9 +312,6 @@ fn wait_pid_gone(table: &SystemProcesses, pid: u32, deadline: Instant) -> bool {
 }
 
 /// One `ps -axo pid=,ppid=,command=` row.
-///
-/// The command line is the TAIL, because it is the only field that may contain
-/// spaces: a fixed split would either mangle it or drop it.
 #[cfg(unix)]
 fn parse_ps_row(line: &str) -> Option<ProcessRow> {
     let line = line.trim_start();
@@ -394,15 +337,6 @@ pub(crate) struct ProfileKill {
 }
 
 /// Stop every process that names a profile this caller OWNS.
-///
-/// A pane's shutdown cannot rely on the root's group alone: Chromium's
-/// crashpad handler detaches into a group of its own and outlives a root
-/// SIGTERM, which is the residue a closed pane used to leave in `ps`. Naming
-/// the profile is proof of ownership here - a per-launch directory under the
-/// OS temp directory is named by nothing else - which is why this may kill
-/// without the orphan test the crash sweep has to apply. Each holder is
-/// signalled through its GROUP ([`ProcessTable::kill_tree`]), and the reads
-/// repeat because a killed root re-parents the helper that led another group.
 pub(crate) fn kill_profile_holders(
     profile: &Path,
     table: &dyn ProcessTable,
@@ -412,13 +346,6 @@ pub(crate) fn kill_profile_holders(
 }
 
 /// Stop every process whose command line names `token`, through its group.
-///
-/// The profile path is the usual token (it contains the marker), and the
-/// MARKER alone is the token the crash reaper uses when the pidfile's leader
-/// is already gone: a pid and a process GROUP can both be reused or outlive
-/// their leader, but a command line that still names this launch cannot belong
-/// to anyone else, so argv is the identity that survives every numeric
-/// ambiguity (issue #462).
 pub(crate) fn kill_token_holders(
     token: &str,
     table: &dyn ProcessTable,
@@ -427,10 +354,6 @@ pub(crate) fn kill_token_holders(
     let mut kill = ProfileKill::default();
     for round in 0..=SWEEP_ROUNDS {
         let Some(rows) = table.matching(MARKER_PREFIX) else {
-            // A table that cannot be read is no evidence of a survivor where
-            // the ownership boundary is a Job Object (Windows): that job was
-            // closed with the root, so the tree is already confirmed gone.
-            // On Unix, "cannot read" is never clean.
             kill.clean = cfg!(not(unix));
             break;
         };
@@ -467,11 +390,6 @@ pub(crate) fn kill_token_holders(
 }
 
 /// The prefix every marker THIS pid launched starts with.
-///
-/// The marker's first field is the launcher's pid, and a live pid is unique, so
-/// this prefix names this process's own launches and nothing else - not another
-/// bsh instance's engines, and not a pid that happens to begin with the same
-/// digits (`bsh-browser-12-` never matches a `bsh-browser-123-…` launch).
 pub(crate) fn launcher_prefix(pid: u32) -> String {
     format!("{MARKER_PREFIX}-{pid}-")
 }
@@ -500,26 +418,11 @@ pub(crate) struct ExitReport {
 }
 
 /// Stop everything THIS process launched, and reclaim the profiles it left.
-///
-/// `Drop` reaches this work on the ordinary path, but not every exit runs
-/// `Drop`: `std::process::exit`, an unwind out of the window's frame and a pane
-/// whose handle a detached thread still holds all reach the process's end with
-/// an engine alive. The marker's first field is the launcher's pid, so the
-/// prefix is exactly this process's launches - engines, their guardians and any
-/// helper that names one of them - and each goes through its own group.
-///
-/// The profiles go too, and only once the sweep is clean: a directory nobody
-/// names any more is the leftover of a launch that is over.
 pub(crate) fn stop_launched_engines(table: &dyn ProcessTable, grace: Duration) -> ExitReport {
     stop_launched_engines_of(std::process::id(), table, grace)
 }
 
 /// Stop everything a given launcher pid started, and reclaim its profiles.
-///
-/// Split out from [`stop_launched_engines`] so a test can own a launcher pid
-/// that is provably not this process's: the boundary is the whole point of the
-/// sweep, and a test that used its own pid would be racing every other test's
-/// fake engine.
 pub(crate) fn stop_launched_engines_of(
     pid: u32,
     table: &dyn ProcessTable,
@@ -560,17 +463,6 @@ pub(crate) fn stop_launched_engines_of(
 }
 
 /// Reclaim engines that outlived every record but their own profile.
-///
-/// A launch writes a pidfile where its CALLER keeps bookkeeping, which is not
-/// necessarily a directory any later process scans (the engine tests use a
-/// scratch dir per run). The storage directory is the record that survives
-/// every caller: it is in the OS temp directory, its name is the marker, and
-/// the child's argv names it.
-///
-/// A profile is a candidate only when its name is a marker of this build. Its
-/// engine is killed only when the process table lists a process naming that
-/// exact profile as its `--user-data-dir` AND that process is an orphan - a
-/// live instance's engine has a live parent and is left alone.
 pub(crate) fn sweep_profiles(
     temp_root: &Path,
     stale_after: Duration,
@@ -591,10 +483,6 @@ pub(crate) fn sweep_profiles(
         };
         report.examined += 1;
         let profile = format!("--user-data-dir={}", path.display());
-        // Kill what names this profile, one GENERATION per table read: killing
-        // the root's group re-parents the helper that led a group of its own
-        // (Chromium's crashpad handler), and only the next read sees it as an
-        // orphan. The extra final read decides whether the profile is free.
         let mut killed = 0usize;
         let mut left = 0usize;
         let mut parented = None;
@@ -661,20 +549,11 @@ pub(crate) fn sweep_profiles(
             continue;
         }
         if killed > 0 {
-            // The boundary is confirmed empty, but a closing engine can still be
-            // flushing its profile: one removal attempt can fail "not empty"
-            // and leave megabytes behind for the next pass.
             if remove_profile(&path) {
                 report.removed += 1;
             }
             continue;
         }
-        // No process names this profile. A launch in another thread creates the
-        // directory before its child reaches exec, so a directory whose launcher
-        // is still running is not garbage yet. A launcher that is gone can never
-        // open this profile: whatever its age, its engine either never started
-        // or was reaped above, so the directory goes now. Waiting an hour for
-        // the clock leaves a stale profile behind for every crashed launch.
         if !table.alive(launcher) {
             if remove_profile(&path) {
                 report.removed += 1;
@@ -697,11 +576,6 @@ pub(crate) fn sweep_profiles(
 }
 
 /// Remove a reclaimed profile, retrying briefly.
-///
-/// A terminating engine can still be writing into its profile while the sweep
-/// runs, so one `remove_dir_all` fails "not empty". A few bounded retries cover
-/// the short flush; a longer one leaves the directory, which the next pass then
-/// collects it at once because its launcher is gone.
 pub(crate) fn remove_profile(path: &Path) -> bool {
     for _ in 0..5 {
         if let Ok(()) = std::fs::remove_dir_all(path) {
@@ -716,9 +590,6 @@ pub(crate) fn remove_profile(path: &Path) -> bool {
 }
 
 /// A marker of this build: `bsh-browser-<pid>-<nanos>-<seq>`.
-///
-/// Parsed rather than prefix-matched, so a directory a reader happens to name
-/// `bsh-browser-notes` is never a candidate.
 fn marker_parts(name: &str) -> Option<(u32, u128, u64)> {
     let rest = name.strip_prefix(MARKER_PREFIX)?.strip_prefix('-')?;
     let mut parts = rest.split('-');
@@ -738,11 +609,6 @@ fn age(path: &Path) -> Option<Duration> {
 }
 
 /// A fresh marker no other launch in this process can share.
-///
-/// The pid is in the name so two bsh instances never collide, and the
-/// nanosecond clock covers two launches from one process in one tick (the
-/// sequence number is the belt to that brace - the same trap the launch
-/// suffix hit).
 pub(crate) fn new_marker(seq: u64) -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -821,13 +687,6 @@ pub(crate) fn reap_orphans(state_dir: &Path, table: &dyn ProcessTable) -> ReapRe
             continue;
         }
         if !table.alive(pid) {
-            // The LEADER is gone, not necessarily its tree (issue #462): on
-            // Unix a process group and its members outlive their leader, so
-            // Chromium's helpers can still be running while the recorded pid
-            // names nobody. The pidfile's marker travels in every one of this
-            // launch's command lines, so the descendants are identified by
-            // ARGV - never by re-signalling a pid or a pgid the kernel may have
-            // handed to an unrelated process since.
             let leftovers = kill_token_holders(&file_marker, table, TERM_GRACE);
             if !leftovers.clean {
                 // A survivor keeps the record: it is how the next pass finds
@@ -876,10 +735,6 @@ pub(crate) fn reap_orphans(state_dir: &Path, table: &dyn ProcessTable) -> ReapRe
                 continue;
             }
         }
-        // The GROUP, not just the pid: Chromium's helpers outlive a root
-        // SIGKILL, and the group is the boundary the launcher established. The
-        // kill reports whether that boundary really emptied, so a survivor is
-        // reported instead of being forgotten.
         if !table.kill_tree(pid, TERM_GRACE) {
             report
                 .skipped
@@ -1044,10 +899,6 @@ mod tests {
     /// A real process whose argv carries `marker` when `marked` is true.
     fn spawn_sleeper(marker: &str, marked: bool) -> std::process::Child {
         let mut command = Command::new("/bin/sh");
-        // A LOOP, not a single command: `sh -c "sleep 30"` execs sleep and the
-        // extra argv word vanishes with the shell, which made this test look
-        // like the reaper refusing a marked child. The loop keeps the shell
-        // alive with its whole argv intact.
         command.arg("-c").arg("while :; do sleep 1; done");
         if marked {
             command.arg(marker);
@@ -1058,13 +909,6 @@ mod tests {
     }
 
     /// Block until the OS exposes `token` in the pid's argv.
-    ///
-    /// `Command::spawn` returns before the child's exec is always observable:
-    /// for a moment `/proc/<pid>/cmdline` is empty, and `process_info`
-    /// correctly reports that as unreadable instead of guessing. Production
-    /// never races here (the orphan was spawned by an earlier process), so the
-    /// wait belongs in the test - without it this test measures the spawn
-    /// window, not the reaper.
     fn wait_for_argv(pid: u32, token: &str) {
         let table = SystemProcesses;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1143,10 +987,6 @@ mod tests {
         let _ = unmarked.kill();
         let _ = unmarked.wait();
 
-        // The unmarked child's pidfile was deliberately NOT removed by the
-        // first pass (it was never identified as ours). Once its process is
-        // gone, the next pass sees a stale pidfile and clears it; the pass after
-        // that has nothing to examine, so nothing can be killed twice.
         let stale = reap_orphans(&dir, &table);
         assert!(stale.reaped.is_empty(), "{stale:?}");
         assert_eq!(stale.examined, 1, "{stale:?}");
@@ -1201,11 +1041,6 @@ mod tests {
     }
 
     /// The record that survives a launcher: the profile directory itself.
-    ///
-    /// This is the case a pidfile cannot cover - a scratch state directory is
-    /// never scanned again, so the child of a killed launcher used to stay
-    /// alive forever. The sweep finds it by the marker in the directory's name
-    /// and the child's argv, and reclaims the directory.
     #[test]
     fn a_leftover_profile_gives_its_orphaned_engine_up() {
         let root = scratch("sweep");
@@ -1342,10 +1177,6 @@ mod tests {
     }
 
     /// A root that leads its own group takes its WHOLE tree with it.
-    ///
-    /// The background `sleep` is a child of the root and in its group: a
-    /// root-only kill leaves it running, which is exactly the residue a
-    /// Browser pane must not produce on a machine.
     #[cfg(unix)]
     #[test]
     fn the_tree_kill_reaches_a_grandchild_in_the_same_group() {
@@ -1426,9 +1257,6 @@ mod tests {
         wait_for_argv(engine_pid, &marker_arg);
         wait_for_argv(helper_pid, &marker_arg);
 
-        // The first read is the crash: the root is an orphan, its detached
-        // helper is still parented by it. The second read is after the root's
-        // kill, when the OS has re-parented the helper and it is an orphan too.
         let table = FakeParents::with_reads(vec![
             HashMap::from([(engine_pid, Some(1)), (helper_pid, Some(engine_pid))]),
             HashMap::from([(engine_pid, Some(1)), (helper_pid, Some(1))]),
@@ -1453,9 +1281,6 @@ mod tests {
     }
 
     /// The pidfile path kills the GROUP too, not just the recorded pid.
-    ///
-    /// The record identifies the root, and the root's group is what actually
-    /// has to go: the helper in that group used to outlive a root-only kill.
     #[cfg(unix)]
     #[test]
     fn the_pidfile_reap_kills_the_engines_whole_group() {
@@ -1492,10 +1317,6 @@ mod tests {
 
     /// A pane's shutdown sweeps by PROFILE, so the group Chromium's crashpad
     /// handler detaches into cannot outlive it.
-    ///
-    /// The root below leads its own group with a child in it; the "crashpad"
-    /// helper leads a group of ITS own, which no root kill can reach. Both name
-    /// the profile, which is what makes them this launch's and nothing else's.
     #[cfg(unix)]
     #[test]
     fn a_profile_kill_takes_the_detached_group_and_reports_clean() {
@@ -1551,11 +1372,6 @@ mod tests {
 
     /// A survivor keeps the pidfile and is reported, never claimed as a reap
     /// (issue #462).
-    ///
-    /// `reap_orphans` used to remove the record and count the pid as reaped
-    /// without checking what the kill established. A pidfile that outlives a
-    /// failure is what lets the NEXT pass try again; a record deleted under a
-    /// living process is a leak nobody can find.
     #[test]
     fn a_surviving_engine_keeps_its_pidfile_and_is_not_reported_as_reaped() {
         let dir = scratch("survivor");
@@ -1589,12 +1405,6 @@ mod tests {
     }
 
     /// A leader that exits does not take its group's record with it (issue #462).
-    ///
-    /// A process GROUP outlives its leader on Unix, so `alive(pid)` false used
-    /// to mean the pidfile was simply deleted - while the engine's helpers were
-    /// still running. The record's MARKER travels in every one of the launch's
-    /// command lines, so the pass finds them by argv, never by re-signalling a
-    /// pid or pgid the kernel may have handed to someone else.
     #[cfg(unix)]
     #[test]
     fn a_group_that_outlives_its_leader_is_still_reaped() {
@@ -1614,10 +1424,6 @@ mod tests {
         command.process_group(0);
         let mut leader = command.spawn().expect("a leader");
         let leader_pid = leader.id();
-        // The leader writes its member's pid and exits at once, so by the first
-        // poll its /proc entry is a zombie that reports no argv. What the test
-        // needs from the leader is the group it led, not its command line: the
-        // member carries the marker, and the leader only has to be gone.
         let member = wait_for_pidfile(&member_pidfile);
         wait_for_argv(member, &marker);
         // The LEADER exits and is reaped; its group and its member do not.
@@ -1645,10 +1451,6 @@ mod tests {
     }
 
     /// The exit sweep stops this launcher's launches and nothing else.
-    ///
-    /// The marker's first field is the launcher's pid, which is what makes one
-    /// bsh instance's exit safe: its own engines and their profiles go, a
-    /// neighbour whose pid merely starts with the same digits keeps everything.
     #[cfg(unix)]
     #[test]
     fn the_exit_sweep_stops_only_its_own_launch_and_reclaims_its_profile() {

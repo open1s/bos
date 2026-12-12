@@ -1,11 +1,6 @@
 use thiserror::Error;
 
 /// A stable, machine-readable class for one tool failure.
-///
-/// The class is what a model and a host branch on; the `message` is what a
-/// reader reads. They are separate fields on purpose, because a host that
-/// decides "do not retry a permission failure" must not have to match prose,
-/// and because prose is allowed to change without breaking that decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolErrorCode {
     /// The arguments did not satisfy the tool contract.
@@ -55,27 +50,12 @@ impl std::fmt::Display for ToolErrorCode {
 }
 
 /// Tool execution error.
-///
-/// This is the canonical tool error for the workspace. `agent` re-exports it
-/// rather than defining its own, so a tool author only handles one type.
-///
-/// Every variant answers four questions the runtime needs: [`ToolError::code`]
-/// (what class of failure), [`ToolError::recoverable`] (can the turn recover by
-/// calling again), [`ToolError::retryable`] (may an *unchanged* retry succeed),
-/// and [`ToolError::indeterminate`] (may the world have already changed).
-/// [`ToolError::hint`] carries the correction the model should apply first. A timeout and a cancellation are distinct variants because one is
-/// a bound and the other is a request, and neither implies that a side effect
-/// did not happen.
 #[derive(Debug, Error, Clone)]
 pub enum ToolError {
     /// No tool with that name is registered.
     #[error("Tool not found: {0}")]
     NotFound(String),
     /// The tool ran but failed.
-    ///
-    /// The message is the tool's own account; it is not prefixed here, because
-    /// every wrapper that re-labels it would otherwise stack another prefix on
-    /// the same sentence.
     #[error("{0}")]
     Failed(String),
     /// More than one registered tool matches the bare name.
@@ -96,10 +76,6 @@ pub enum ToolError {
         message: String,
     },
     /// One argument field was missing or malformed.
-    ///
-    /// The field is carried as its own field, not woven into the message, so
-    /// the caller can repair exactly that argument instead of re-reading the
-    /// whole schema.
     #[error("Invalid input: field '{field}' {message}")]
     InvalidField {
         /// The offending argument name.
@@ -110,9 +86,6 @@ pub enum ToolError {
         missing: bool,
     },
     /// A policy or an authority refused the call.
-    ///
-    /// Authorization remains Runtime-controlled; this variant only reports the
-    /// refusal it was handed.
     #[error("Permission denied: {message}")]
     PermissionDenied {
         /// Why the call was refused.
@@ -125,17 +98,9 @@ pub enum ToolError {
         message: String,
     },
     /// The call did not finish in time.
-    ///
-    /// Carries the timeout's own account of itself: which call exceeded which
-    /// bound, and the output captured before the process was killed. A bare
-    /// "timed out" leaves the reader unable to tell a one-second cap from the
-    /// five-minute default, and throws away what the command had already said.
     #[error("Tool execution timed out: {0}")]
     Timeout(String),
     /// The caller or the runtime stopped the call.
-    ///
-    /// A cancellation is not a rollback: a tool that had already changed the
-    /// world keeps those changes, so the outcome stays indeterminate.
     #[error("Tool execution cancelled: {0}")]
     Cancelled(String),
     /// Something the tool depends on is not available right now.
@@ -172,24 +137,11 @@ impl ToolError {
     }
 
     /// Whether an unchanged retry may succeed.
-    ///
-    /// This is an admission, not a promise: a caller must still respect the
-    /// tool's declared idempotency. A timeout is deliberately NOT retryable,
-    /// because the operation may have started; check the outcome first.
-    ///
-    /// This is the engine's automatic-retry question. The model-facing envelope
-    /// calls it `retry_same_call`; its broader `retryable` flag means the turn
-    /// can recover by calling again after the error's `hint` is applied.
     pub fn retryable(&self) -> bool {
         matches!(self, Self::Unavailable { .. })
     }
 
     /// Whether the turn can recover by calling again, after reading the hint.
-    ///
-    /// A malformed argument is the motivating case: the call cannot succeed
-    /// unchanged, but telling a model `retryable: false` taught it to abandon
-    /// the turn instead of correcting the argument. A refusal or an unsupported
-    /// operation is not recoverable by retrying this tool at all.
     pub fn recoverable(&self) -> bool {
         !matches!(
             self,
@@ -235,10 +187,6 @@ impl ToolError {
     }
 
     /// Whether the world may already have changed despite the failure.
-    ///
-    /// True for a timeout, a cancellation, and any failure reported after the
-    /// tool body ran: in all three the side effect may have happened and must
-    /// be inspected before a retry.
     pub fn indeterminate(&self) -> bool {
         matches!(
             self,

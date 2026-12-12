@@ -1,20 +1,4 @@
 //! The CDP wire: JSON-RPC 2.0 messages and the WebSocket that carries them.
-//!
-//! # Why this is its own layer
-//!
-//! Everything above this file assumes two things and nothing else: a request
-//! with an `id` gets exactly one answer with that `id`, and a frame with no
-//! `id` is an event some other part of the engine may care about. The
-//! WebSocket's own framing (masking, fragmentation, ping/pong) is provided by
-//! `tungstenite`, which is already in this build's graph through zenoh, so
-//! adding it directly adds no package to `Cargo.lock` and no compile unit.
-//!
-//! # The error shape
-//!
-//! A CDP error is a typed value here, not a string that a caller has to parse:
-//! one refusal from Chromium (such as `-32601 method not found`) has to be
-//! told apart from a transport failure, because the first is a producer that
-//! said no and the second is a socket that died.
 
 use std::fmt;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -41,10 +25,6 @@ pub(crate) struct RpcError {
 
 impl RpcError {
     /// Whether the engine does not implement the method at all.
-    ///
-    /// This is kept apart from every other refusal because it is a fact about
-    /// the BUILD (a smaller CDP surface), not about the page, so the pane can
-    /// offer a different next step.
     pub(crate) fn unsupported(&self) -> bool {
         self.code == -32601
     }
@@ -115,10 +95,6 @@ impl Request {
 }
 
 /// Parse one text frame.
-///
-/// A frame that is neither a response nor an event is an error rather than a
-/// silent skip: every frame this client can receive is one of the two, so an
-/// unrecognised shape means the producer changed its protocol.
 pub(crate) fn decode(text: &str) -> Result<Incoming, String> {
     let value: Value = serde_json::from_str(text).map_err(|error| {
         format!(
@@ -173,11 +149,6 @@ pub(crate) fn truncate(text: &str, limit: usize) -> String {
 }
 
 /// A blocking WebSocket to one CDP endpoint.
-///
-/// Reads take a timeout so the engine's thread can do its other work (drain
-/// outgoing requests, notice a stop request) between frames. A read that times
-/// out is `Ok(None)`, not an error: the connection is healthy and simply had
-/// nothing to say.
 pub(crate) struct Socket {
     ws: WebSocket<TcpStream>,
 }
@@ -232,9 +203,6 @@ impl Socket {
     }
 
     /// Read one text frame, waiting at most `timeout`.
-    ///
-    /// `Ok(None)` means the wait expired with nothing to read. Ping frames are
-    /// answered here so a long capture does not lose the connection.
     pub(crate) fn read(&mut self, timeout: Duration) -> Result<Option<String>, String> {
         let stream = self.ws.get_mut();
         stream
@@ -290,10 +258,6 @@ impl Socket {
 }
 
 /// Decode standard base64, which is how a captured frame travels.
-///
-/// The alphabet is RFC 4648's standard one (with `+` and `/`), padding is
-/// optional, and whitespace is ignored: CDP sends one long line, but a test
-/// fixture or a wrapped capture should still decode.
 pub(crate) fn decode_base64(text: &str) -> Option<Vec<u8>> {
     fn value(byte: u8) -> Option<u32> {
         match byte {

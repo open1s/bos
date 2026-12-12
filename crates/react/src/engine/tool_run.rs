@@ -20,11 +20,6 @@ pub struct ToolCallEvent {
 pub struct ToolRunManager {
     running: Arc<DashMap<String, String>>,
     /// The name events report, when it differs from the dispatched tool.
-    ///
-    /// A proxy (see [`crate::tool::registry::Tool::proxy_target`]) dispatches
-    /// as itself and reports the tool it forwarded to, so this map is usually
-    /// shorter than `running` - an entry exists only for a call whose two names
-    /// differ.
     labels: Arc<DashMap<String, String>>,
     bus: Option<Bus>,
     agent_name: String,
@@ -83,10 +78,6 @@ impl ToolRunManager {
     }
 
     /// The name an event reports for a running call.
-    ///
-    /// A dispatcher borrows its target's name: the outside world must hear
-    /// about the tool that actually ran, while cancellation still has to
-    /// resolve to the tool the engine holds.
     pub(crate) fn label_for(&self, call_id: &str) -> Option<String> {
         self.labels
             .get(call_id)
@@ -100,9 +91,6 @@ impl ToolRunManager {
     }
 
     /// Mark `call_id` running under `dispatch` while events report `label`.
-    ///
-    /// The two differ for a proxy: the engine dispatches the dispatcher, and
-    /// the dispatcher reports the tool it forwarded to.
     pub fn register_with_label(&self, call_id: &str, dispatch: &str, label: &str) {
         self.running
             .insert(call_id.to_string(), dispatch.to_string());
@@ -116,10 +104,6 @@ impl ToolRunManager {
     }
 
     /// Mark `call_id` cancelled, returning the DISPATCHED tool name.
-    ///
-    /// The return value is what cancellation needs: the tool the engine holds.
-    /// The event reports the label instead, which a proxy fills with the tool
-    /// it forwarded to.
     pub fn cancel(&self, call_id: &str) -> Option<String> {
         let dispatch = self.running.remove(call_id).map(|(_, name)| name);
         if let Some(ref name) = dispatch {
@@ -202,10 +186,6 @@ mod tests {
     use super::*;
 
     /// A dispatch and its event label are separate facts.
-    ///
-    /// Cancellation asks the manager which TOOL the engine holds, so it must
-    /// answer the dispatcher; a reader watching the bus asks which tool ran, so
-    /// the event must answer the tool behind the dispatcher.
     #[test]
     fn an_event_labels_the_tool_a_dispatcher_ran() {
         let manager = ToolRunManager::new();

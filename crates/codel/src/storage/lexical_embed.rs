@@ -1,39 +1,9 @@
 //! Built-in lexical embedder and the chunk + embed + pool recipe
 //! `semantic_text` uses with it.
-//!
-//! Ported from three `xerj-ai` modules, merged into one module because the
-//! stored codec needs them as a unit and none of them has another consumer
-//! here:
-//!
-//! | Upstream                          | Here                          |
-//! |-----------------------------------|-------------------------------|
-//! | `xerj-ai/src/chunker.rs`          | [`Chunk`], [`TextChunker`]    |
-//! | `xerj-ai/src/local.rs`            | [`DEFAULT_DIMS`], [`local_embed`] |
-//! | `xerj-ai/src/semantic_lexical.rs` | [`SEMANTIC_CHUNK_SIZE`] … [`lexical_semantic_vectors`] |
-//!
-//! The recipe lives next to the codec so the stored-section codec can rebuild
-//! the derived vectors from the text instead of persisting them in every
-//! stored `_source`. Ingest and regeneration call these functions, so a
-//! regenerated vector is bit-identical to the ingested one; the codec only
-//! drops a vector after re-deriving it and comparing bits.
-//!
-//! The embedder is a *feature-hashing* embedder, not a neural model: word
-//! unigrams and intra-word character trigrams are hashed into a fixed number
-//! of buckets with a signed contribution, then the accumulator is
-//! L2-normalised. It is deterministic across processes and restarts, needs no
-//! ML runtime and no network.
-//!
-//! **Changing anything here changes what old stripped segments rehydrate to**,
-//! so bump `stored_codec::derived_vectors::MARKER_LEXICAL_V1` if you do. The
-//! pinned-vector tests below exist to make such a change fail loudly instead
-//! of silently: they re-encode vectors that already-written segments and
-//! already-built HNSW graphs hold.
 
 use serde::{Deserialize, Serialize};
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Chunking (upstream `xerj-ai/src/chunker.rs`)
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// A text chunk produced by [`TextChunker`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -64,14 +34,6 @@ impl Chunk {
 
 /// Splits text into overlapping chunks, breaking at sentence boundaries
 /// when possible.
-///
-/// Upstream exposes no fallible constructor or method here (`chunk` returns
-/// `Vec<Chunk>`), so nothing needed adapting beyond the module path: the
-/// `xerj_common::XerjError` import that upstream's module carried was only for
-/// an unused `Result` alias. `chunk_size`/`overlap` are asserted in [`new`],
-/// which is upstream's own guard against a programmer error.
-///
-/// [`new`]: TextChunker::new
 #[derive(Debug, Clone)]
 pub struct TextChunker {
     /// Target chunk size in characters.
@@ -95,9 +57,6 @@ impl TextChunker {
     }
 
     /// Split `text` into chunks.
-    ///
-    /// Attempts to break at sentence boundaries (`.`, `!`, `?` followed by
-    /// whitespace). Falls back to word boundaries, then character boundaries.
     pub fn chunk(&self, text: &str, parent_doc_id: Option<u64>) -> Vec<Chunk> {
         if text.is_empty() {
             return vec![];
@@ -154,26 +113,11 @@ impl TextChunker {
                 break;
             }
 
-            // Advance from the ACTUAL break, not by a fixed
-            // `chunk_size - overlap` step from the chunk start: when the break
-            // landed before `start + chunk_size` (early sentence/word
-            // boundary), the fixed step skipped the chars in
-            // `break_char..start + step` — up to `chunk_size/4` minus overlap
-            // chars (64 with the auto-embed 512/64 defaults) silently absent
-            // from every chunk and every passage vector. Starting the next
-            // chunk `overlap` chars before the previous chunk's real end
-            // guarantees contiguous coverage and exactly `overlap` shared
-            // chars. The `max(start + 1)` clamp guarantees forward progress for
-            // degenerate configs whose overlap reaches back past the early
-            // break.
             chunk_start_char = break_char
                 .saturating_sub(self.overlap)
                 .max(chunk_start_char + 1);
         }
 
-        // Coverage assertion (debug builds): every non-whitespace char of
-        // the input lies inside at least one chunk. Only whitespace may be
-        // skipped (whitespace-only chunks are intentionally dropped above).
         debug_assert!(
             {
                 let mut covered = vec![false; text.len()];
@@ -220,14 +164,9 @@ impl TextChunker {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Deterministic embedder (upstream `xerj-ai/src/local.rs`)
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Default embedding dimensionality for the built-in embedder.
-///
-/// 384 mirrors the popular `all-MiniLM-L6-v2` output size, so switching from
-/// the built-in embedder to a real proxy of that width needs no mapping change.
 pub const DEFAULT_DIMS: usize = 384;
 
 /// 64-bit FNV-1a hash — small, fast, stable across platforms.
@@ -257,10 +196,6 @@ fn add_feature(acc: &mut [f32], token: &[u8], weight: f32) {
 }
 
 /// Embed `text` into a deterministic, L2-normalised vector of length `dims`.
-///
-/// Empty / whitespace-only text (or `dims == 0`) yields an all-zero vector;
-/// cosine similarity against a zero vector is defined as 0, so this degrades
-/// gracefully rather than panicking.
 pub fn local_embed(text: &str, dims: usize) -> Vec<f32> {
     let mut acc = vec![0.0f32; dims];
     if dims == 0 {
@@ -275,10 +210,6 @@ pub fn local_embed(text: &str, dims: usize) -> Vec<f32> {
         // Whole-word unigram — the dominant lexical signal.
         add_feature(&mut acc, token.as_bytes(), 1.0);
 
-        // Intra-word character trigrams (padded so word boundaries matter),
-        // at a lower weight. These give partial credit to morphological
-        // variants (e.g. "run" / "running" share the "run" shingle), which
-        // nudges the embedding a little past exact-keyword matching.
         let padded: Vec<char> = std::iter::once('#')
             .chain(token.chars())
             .chain(std::iter::once('#'))
@@ -307,9 +238,7 @@ pub fn local_embed(text: &str, dims: usize) -> Vec<f32> {
     acc
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Chunk + embed + pool recipe (upstream `xerj-ai/src/semantic_lexical.rs`)
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Default chunk size (characters) for auto-embed-on-ingest chunking.
 /// There is no per-field chunk parameter, so this is a sensible fixed default
@@ -401,10 +330,6 @@ pub type LexicalSemanticVectors = (Vec<f32>, Option<Vec<Vec<f32>>>);
 /// pooled vector, plus the per-passage vectors when there is more than one
 /// passage. One passage is used as-is, several are mean-pooled and
 /// re-normalized. `None` for `dims == 0`.
-///
-/// Empty text is *not* `None`: like upstream, it embeds to the zero vector
-/// (`(vec![0.0; dims], None)`), which is the vector ingest writes for an empty
-/// field. Only `dims == 0` (no vector space at all) yields `None`.
 pub fn lexical_semantic_vectors(text: &str, dims: usize) -> Option<LexicalSemanticVectors> {
     if dims == 0 {
         return None;
@@ -423,9 +348,7 @@ pub fn lexical_semantic_vectors(text: &str, dims: usize) -> Option<LexicalSemant
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Tests (upstream's, plus the determinism / empty-text cases)
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -529,13 +452,6 @@ mod tests {
     /// no passage vector.
     #[test]
     fn no_text_dropped_after_early_sentence_break() {
-        // Layout (single-byte chars so byte == char offsets):
-        //   [0..390)   words, ending with '.' at 390 and ' ' at 391
-        //   [392..600) one unbroken run of 'z' (no space, no period)
-        // With chunk_size=512/overlap=64 the sentence-break search window
-        // for the first chunk is [384..512): the only break is at 392, so
-        // chunk 0 = [0..392). The fixed-step advance then started chunk 1
-        // at 448, dropping the 56 bytes [392..448) forever.
         let mut text = String::new();
         while text.len() < 385 {
             text.push_str("lorem ipsum dolor sit amet consectetur ");
@@ -648,19 +564,6 @@ mod tests {
     }
 
     /// GOLDEN VECTOR — do not "fix" this by re-recording the constants.
-    ///
-    /// The lexical backend is the default one, and it advertises itself as
-    /// `resumable: true`, so an autoindex run may resume straight across a
-    /// restart. Changing the tokenizer, the trigram padding, the feature
-    /// weights, the hash seed or the normalisation would move every vector
-    /// into a new space while that identity stayed byte-identical, and a
-    /// resumed run would mix the two spaces.
-    ///
-    /// If this test fails, the lexical vector space changed. The fix is to
-    /// bump the `lexical-feature-hash` identity version upstream and to bump
-    /// `stored_codec::derived_vectors::MARKER_LEXICAL_V1` here (so old stripped
-    /// segments fail closed instead of rehydrating into the new space), and
-    /// only then re-record the constants below.
     #[test]
     fn lexical_vector_space_is_frozen() {
         let v = local_embed(
@@ -676,10 +579,6 @@ mod tests {
             "the lexical vector space changed; see this test's doc comment"
         );
 
-        // A few exact buckets, so a failure says *what* moved rather than just
-        // that a checksum differs. Bit-exact: these are IEEE-754 f32 results
-        // of a fixed sequence of adds and one divide, so they are reproducible
-        // across platforms.
         for (index, expected) in [
             (0usize, 0.09425097f32),
             (43, 0.09425097),
@@ -715,9 +614,6 @@ mod tests {
 
     #[test]
     fn paraphrase_ranks_above_unrelated() {
-        // A paraphrase sharing vocabulary must be closer (higher cosine) than
-        // a topically-unrelated sentence — the property `semantic_text` relies
-        // on for kNN retrieval.
         let dims = DEFAULT_DIMS;
         let doc_relevant = local_embed("a hungry dog chased the ball across the green park", dims);
         let doc_unrelated = local_embed(

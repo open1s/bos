@@ -1,14 +1,5 @@
 //! The acceptance matrix: the federation's promises, exercised on more than
 //! one node at a time.
-//!
-//! Rows:
-//! - three nodes publish, resolve a remote provider, and invoke through it
-//!   (federated composition);
-//! - a node restart keeps its queued tasks (restart-safe governance);
-//! - an unreachable peer fails closed instead of hanging (fault containment).
-//!
-//! The real-transport case lives in `task_tcp_e2e.rs`; these run on the
-//! deterministic in-memory wire.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

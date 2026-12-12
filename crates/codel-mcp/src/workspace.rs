@@ -19,11 +19,6 @@ use codel::{
 use serde_json::Value;
 
 /// One phase of a workspace build, timed on drop.
-///
-/// A vector search is answered from a build that runs scans, parsing, graph
-/// assembly and a store write, and each of them can be the slow one on a given
-/// checkout. `CODEL_TIMING=1` prints each phase's wall clock to stderr so a slow
-/// build names its own cost instead of being guessed at.
 struct Phase {
     name: &'static str,
     started: std::time::Instant,
@@ -85,17 +80,9 @@ pub struct WorkspaceGraph {
     /// Declaration kind/type facts keyed by graph node id.
     pub symbol_types: BTreeMap<String, String>,
     /// Fingerprint of the inventory this graph was built or validated against.
-    ///
-    /// A later call compares the workspace's current fingerprint with this one
-    /// and keeps the graph when they match, so a second tool call costs a walk
-    /// instead of a store load.
     pub manifest_digest: String,
     /// Per-file manifest this graph was built or loaded with, when one was
     /// available.
-    ///
-    /// A patch diffs a fresh walk against it to name the files that moved, so a
-    /// graph kept warm in memory can be patched without the store generation
-    /// that produced it.
     pub file_manifest: Option<String>,
     /// Files an incremental pass replaced; None for a full build or a reuse.
     pub patched_files: Option<usize>,
@@ -116,11 +103,6 @@ impl WorkspaceGraph {
 }
 
 /// Read host context from initialize params.
-///
-/// The canonical location is
-/// `params._meta.codel = { "workspaceId": "...", "root": "..." }`.
-/// Top-level `workspaceId`/`root` are accepted for local tests and simple
-/// clients, but BSH must use the meta object.
 pub fn parse_host_context(params: &Value) -> Result<Option<HostContext>, String> {
     let container = params
         .get("_meta")
@@ -155,8 +137,6 @@ pub fn parse_host_context(params: &Value) -> Result<Option<HostContext>, String>
 }
 
 /// Read a standalone host context from environment variables.
-///
-/// Initialize metadata overrides this. Used by both stdio and HTTP launchers.
 #[must_use]
 pub fn host_from_env() -> Option<HostContext> {
     let workspace_id = std::env::var("CODEL_WORKSPACE_ID").ok()?;
@@ -178,14 +158,6 @@ pub fn load_workspace(
 }
 
 /// Fingerprint a workspace without parsing it or touching the store.
-///
-/// One walk and one pass over the entries the walk already stat'ed, so a
-/// caller can decide whether the graph it holds is still current for a reading
-/// cost of a walk instead of a store load.
-///
-/// # Errors
-///
-/// Returns the reason the root could not be opened or walked.
 pub fn manifest_digest(host: &HostContext, root: &Path) -> Result<String, String> {
     let descriptor = WorkspaceDescriptor::new(host.workspace_id, root)
         .map_err(|error| format!("workspace root rejected: {error}"))?;
@@ -199,12 +171,6 @@ pub fn manifest_digest(host: &HostContext, root: &Path) -> Result<String, String
 }
 
 /// Build the index for one root under explicit scan limits.
-///
-/// One load is one walk: the manifest digest, the store lookup and the index
-/// pass all read the same inventory, so the tree is enumerated once and the
-/// scan budget of the walk is the budget of the pass that reads the files it
-/// accepted. Splitting them into a manifest scan and an index scan spent the
-/// entry, file and time limits twice on the same files and doubled the walk.
 fn load_workspace_with_limits(
     host: &HostContext,
     root: &Path,
@@ -224,9 +190,6 @@ fn load_workspace_with_limits(
     let phase = Phase::start("manifest-digest");
     let digest = metadata_manifest_digest(&scan);
     drop(phase);
-    // An empty manifest is the digest of a walk that accepted no file at all,
-    // so it says nothing about the sources; matching it against the store would
-    // pin a workspace to a generation built the same way.
     let manifest_covers_files = scan
         .entries
         .iter()
@@ -365,9 +328,6 @@ fn load_workspace_with_limits(
     drop(phase);
     let graph = graph.map_err(|error| format!("candidate graph failed: {error}"))?;
     let stats = codel::file_statistics(&report, &candidates);
-    // The per-file manifest is what lets a later load - or a graph kept warm in
-    // memory - name the files that moved instead of re-parsing the workspace to
-    // find out.
     let file_manifest = match codel::manifest_for_pass(&report.scan, &stats, None).to_metadata() {
         Ok(text) => Some(text),
         Err(error) => {
@@ -376,9 +336,6 @@ fn load_workspace_with_limits(
         }
     };
     if let Some(store_root) = &host.store_root {
-        // A walk that accepted no file at all is a truncated or empty walk, not
-        // a workspace whose sources are gone: publishing it would replace a
-        // good generation with an empty one under the same store id.
         if !manifest_covers_files {
             eprintln!("codel-mcp: the index pass saw no files; keeping the stored generation");
         }
@@ -430,9 +387,6 @@ fn load_workspace_with_limits(
 }
 
 /// The language providers one index pass parses with.
-///
-/// Shared by the full build and the patch, so an incremental pass sees exactly
-/// the languages a full one does.
 fn providers() -> Vec<&'static dyn LanguageProvider> {
     static RUST: RustProvider = RustProvider;
     static TYPESCRIPT: TypeScriptProvider = TypeScriptProvider;
@@ -458,10 +412,6 @@ fn relation_facts(report: &SourceIndexReport) -> Vec<(PathBuf, RelationFact)> {
 }
 
 /// Every file one walk accepted, by path.
-///
-/// A pass resolves an import against this inventory rather than against the
-/// files it parsed, so a patched file can still import a file the patch left
-/// alone.
 fn file_inventory(scan: &codel::WorkspaceScanReport) -> BTreeSet<PathBuf> {
     scan.entries
         .iter()
@@ -551,10 +501,6 @@ fn resolve_edges(
 }
 
 /// One resolver's scoped edges, with its cost printed when it is worth knowing.
-///
-/// The sixteen resolvers share one phase, and a pass that patches a single file
-/// still spends most of that phase inside a few of them: naming which ones is
-/// the difference between guessing and knowing.
 fn timed_resolve(name: &str, run: impl FnOnce() -> Vec<ScopedSymbolEdge>) -> Vec<ScopedSymbolEdge> {
     let started = std::time::Instant::now();
     let edges = run();
@@ -571,9 +517,6 @@ fn symbol_types_for(
     candidates: &SymbolCandidateReport,
 ) -> BTreeMap<String, String> {
     let mut symbol_types = BTreeMap::new();
-    // One fact binds to a declaration in its own file, so the catalog is
-    // grouped by path once. Scanning the whole catalog per fact made this pass
-    // quadratic in the workspace's declaration count.
     let mut declarations_by_path: BTreeMap<&Path, Vec<&codel::SymbolRecord>> = BTreeMap::new();
     for symbol in &candidates.symbols {
         declarations_by_path
@@ -628,10 +571,6 @@ struct PatchedGraph {
 }
 
 /// Everything one patch needs.
-///
-/// The workspace it patches, the walk that named the files that moved, and the
-/// generation the patch replaces - either the stored one, or the one a caller
-/// keeps warm in memory.
 struct PatchRequest<'a> {
     host: &'a HostContext,
     root: &'a Path,
@@ -647,9 +586,6 @@ struct PatchRequest<'a> {
     previous: Option<FileManifest>,
     symbol_types: BTreeMap<String, String>,
     /// The budget the walk that named the moved files ran under.
-    ///
-    /// The subset parse reads files that walk already accepted, so it spends
-    /// the walk's byte allowance instead of opening a second budget of its own.
     budget: &'a ScanBudget,
 }
 
@@ -659,22 +595,6 @@ fn patch_stored_generation(request: PatchRequest<'_>) -> Result<Option<PatchedGr
 }
 
 /// Patch a graph held in memory with the files that moved since it was built.
-///
-/// A reader that keeps a workspace's graph warm - the tool call and the MCP
-/// server both do - used to have no use for it after an edit: the store was
-/// stale, so the load re-parsed the workspace, or loaded the whole stored
-/// generation to patch a few files and wrote the result back. Patching the
-/// graph in hand answers with one walk, the parse of the files that moved and a
-/// merge, and leaves the durable store to the next full build.
-///
-/// Returns `Ok(None)` when the tree did not move, when the graph carries no file
-/// manifest, when a SCIP index contributes edges this pass cannot regenerate,
-/// or when the change covers too much of the workspace to pay for a merge; the
-/// caller then takes the ordinary load.
-///
-/// # Errors
-///
-/// Returns the reason the walk, the parse or the merge could not run.
 pub fn patch_workspace(
     host: &HostContext,
     root: &Path,
@@ -731,16 +651,6 @@ pub fn patch_workspace(
 }
 
 /// Parse the files that moved and merge them into the base generation.
-///
-/// The walk already named the files whose size or modification time changed, so
-/// only those are parsed: the base generation keeps every other file's nodes
-/// and edges, and `codel::merge_snapshot` re-points the unchanged edges that
-/// pointed into a changed file.
-///
-/// Returns `Ok(None)` when the patch cannot be trusted - the base carries no
-/// readable per-file manifest, the change covers too much of the workspace to
-/// pay for a merge, or a SCIP index contributes edges this pass cannot
-/// regenerate - so the caller runs the full build instead.
 fn patch_generation(request: PatchRequest<'_>) -> Result<Option<PatchedGraph>, String> {
     let PatchRequest {
         host,
@@ -786,9 +696,6 @@ fn patch_generation(request: PatchRequest<'_>) -> Result<Option<PatchedGraph>, S
     let phase = Phase::start("patch-resolve");
     let candidates = build_symbol_candidates(host.workspace_id, &report)
         .map_err(|error| format!("symbol candidates failed: {error}"))?;
-    // A subset build resolves names against the workspace, not against the
-    // files it parsed, so the catalog is completed from the generation it
-    // patches.
     let extra = codel::catalog_from_snapshot(&base, host.workspace_id, &affected);
     let candidates = codel::extend_catalog(&candidates, extra);
     let relations = relation_facts(&report);
@@ -845,10 +752,6 @@ fn patch_generation(request: PatchRequest<'_>) -> Result<Option<PatchedGraph>, S
             saved.insert("symbol_types".to_owned(), types);
         }
         let phase = Phase::start("patch-save");
-        // Every document behind a file the patch did not touch is byte-identical
-        // to the one the shard already holds, so the save carries those
-        // fingerprints forward instead of encoding a few hundred thousand
-        // untouched documents.
         let unchanged: BTreeSet<PathBuf> = previous
             .files
             .keys()
@@ -876,16 +779,6 @@ fn patch_generation(request: PatchRequest<'_>) -> Result<Option<PatchedGraph>, S
 }
 
 /// Build the workspace graph from source, ignoring what the store already holds.
-///
-/// [`load_workspace`] reuses the durable graph while the content manifest still
-/// matches; a reader who asks for an index wants a real parse, so this drops the
-/// stored generations first and then takes the ordinary path - the same scan,
-/// parse and save the first build of a workspace runs.
-///
-/// # Errors
-///
-/// Returns the reason the stored generation could not be dropped, or whatever
-/// [`load_workspace`] reports.
 pub fn rebuild_workspace(host: &HostContext, root: &Path) -> Result<WorkspaceGraph, String> {
     if let Some(store_root) = &host.store_root {
         GraphStore::new(store_root, host.workspace_id)
@@ -1014,10 +907,6 @@ mod tests {
     #[test]
     fn one_walk_feeds_both_the_manifest_and_the_index_pass() {
         let (_directory, root, host) = scratch();
-        // One budget serves the whole load: the walk spends the entry and file
-        // allowance, and the pass reads the files that walk accepted under the
-        // same budget. A pass that re-checked the spent allowance would index an
-        // empty workspace here.
         let limits = ScanLimits {
             max_files: 1,
             ..ScanLimits::default()
@@ -1174,9 +1063,6 @@ mod tests {
         let good = load_workspace(&host, &root, None).expect("the good build");
         let nodes = good.graph.nodes().count();
         drop(good);
-        // `max_entries: 1` stops the walk at the root listing, so this build
-        // sees no source at all - it must not answer from, or overwrite, the
-        // generation the good build published.
         let starved = ScanLimits {
             max_entries: 1,
             ..ScanLimits::default()

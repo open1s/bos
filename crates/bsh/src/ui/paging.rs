@@ -1,13 +1,4 @@
 //! Background page flow: one read in flight and one page read ahead.
-//!
-//! A pane's paging state is small enough to be a value: the key of the read it
-//! is waiting on, one page buffered for the reader's next reach, and the key of
-//! the read-ahead. Keeping it here rather than in the shell lets the coalescing
-//! and the one-read-ahead ceiling be tested without a window.
-//!
-//! The I/O itself is not here - the shell spawns it on the background executor
-//! and lands the rows back through the entity. This module only decides whether
-//! a request starts, is dropped as a duplicate, or is already buffered.
 
 /// The session and page a read belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,10 +42,6 @@ impl<T> Default for PageFlow<T> {
 
 impl<T> PageFlow<T> {
     /// Start a foreground read, unless one is already in flight.
-    ///
-    /// A second scroll while a page is loading is the SAME request: the pane is
-    /// already going to get those rows, so the second ask is dropped rather
-    /// than queued behind the first.
     pub(crate) fn begin(&mut self, key: PageKey) -> bool {
         if self.busy.is_some() {
             return false;

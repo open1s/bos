@@ -61,9 +61,6 @@ pub enum Error {
 pub type Result<T> = core::result::Result<T, Error>;
 
 /// Serialize a value into rkyv bytes.
-///
-/// Implemented for every archived type that rkyv can serialize, so it is
-/// usually used through the [`prelude`] import.
 pub trait Serialize: RkyvArchive
 where
     for<'a> Self: rkyv::Serialize<SerializeStrategy<'a>>,
@@ -287,10 +284,6 @@ where
 }
 
 /// Deserialize a `T` from rkyv bytes.
-///
-/// The bytes are validated before any archived data is accessed, so malformed,
-/// truncated, or hostile input is rejected with [`Error::Deserialize`] instead
-/// of being interpreted as an archive.
 pub fn from_bytes<T>(bytes: &[u8]) -> Result<T>
 where
     T: RkyvArchive,

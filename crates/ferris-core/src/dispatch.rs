@@ -1,14 +1,4 @@
 //! In-process event dispatch with Cordis's five modes.
-//!
-//! The remote extension EventBus is a bounded JSON pub/sub queue for observers.
-//! This dispatcher is the in-process seam: it carries typed JSON payloads,
-//! supports registration order and prepend, and implements emit, parallel,
-//! serial, bail, and waterfall. A listener is an effect; dropping its
-//! Subscription removes it.
-//!
-//! Parallel is synchronous here. A host that needs true concurrency can call
-//! the same handlers from its own task pool; the ordering semantics remain the
-//! same.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -204,10 +194,6 @@ impl EventDispatcher {
     }
 
     /// Dispatch only parallel-observer listeners.
-    ///
-    /// This in-process adapter currently performs synchronous fan-out because
-    /// handlers are synchronous Rust closures; it does not provide async
-    /// concurrency. The mode remains isolated from ordinary emit listeners.
     pub fn parallel(&self, name: &str, payload: Value) {
         for listener in self.snapshot(name, DispatchMode::Parallel) {
             let chain = self.chain_for(&listener, 1);
@@ -216,9 +202,6 @@ impl EventDispatcher {
     }
 
     /// Dispatch serial listeners in registration order until one bails.
-    ///
-    /// Async waiting is not available in this synchronous Rust adapter, so
-    /// serial currently has the same execution timing as bail.
     pub fn serial(&self, name: &str, payload: Value) -> Option<Value> {
         self.first_value(name, DispatchMode::Serial, payload)
     }

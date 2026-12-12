@@ -17,9 +17,6 @@ fn trim_newline_suffix(s: &mut String) {
 }
 
 /// Read one newline-terminated line, refusing to buffer more than \`max\` bytes.
-///
-/// The cap is enforced while reading, so a server that never sends a newline
-/// cannot grow the buffer without bound before the caller notices.
 async fn read_capped_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     line: &mut String,
@@ -107,19 +104,12 @@ impl StdioTransport {
     }
 
     /// Spawn a server with an environment and working directory.
-    ///
-    /// Plugin-declared MCP servers resolve relative commands and args against
-    /// their own package root and may carry plugin-specific environment.
     pub async fn spawn_with(
         command: &str,
         args: &[&str],
         env: &[(&str, &str)],
         cwd: Option<&std::path::Path>,
     ) -> Result<Self, TransportError> {
-        // The manifest names a program ("npx", "uvx", "python3"), not a path.
-        // Resolve it through the host's one program search, and give the child
-        // the extended PATH, so a server installed outside a Finder launch is
-        // spawnable and its own shebang (`#!/usr/bin/env node`) resolves.
         let program = hostkit::programs::executable(command)
             .unwrap_or_else(|| std::path::PathBuf::from(command));
         let mut process = tokio::process::Command::new(program);
@@ -131,13 +121,6 @@ impl StdioTransport {
             .envs(env.iter().map(|(key, value)| (*key, *value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            // A server's diagnostics are not the protocol: its stdout carries
-            // the JSON-RPC stream, and its stderr carries whatever the server's
-            // own runtime prints - a Python logger's banners, a Node
-            // traceback. A full-screen client paints the terminal the child
-            // would inherit, so an inherited stderr writes over the frame. The
-            // child gets a null sink instead: a server that fails is seen in
-            // the protocol stream, where its errors belong.
             .stderr(Stdio::null())
             .kill_on_drop(true);
         if let Some(cwd) = cwd {

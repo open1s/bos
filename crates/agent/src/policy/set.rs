@@ -14,13 +14,6 @@ use super::egress::EgressRuleSet;
 use super::target::{Action, Decision, PolicyInput, Target, inside_root, normalize_path};
 
 /// Where one policy module came from.
-///
-/// The origin decides the DEFAULT trust and the id namespace: a built-in module
-/// ships in the binary and is trusted by construction, while a workspace file
-/// or an extension contribution is the reader's own material and must pass the
-/// host's trust gate before it is compiled. The pane lists the origin beside
-/// every module id, because "which policy refused me" is only answerable when
-/// the reader can tell their own rule from the floor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PolicyOrigin {
     /// Shipped in the binary under a `builtin:` id, trusted by default.
@@ -57,21 +50,8 @@ pub struct PolicySource {
     /// Where the module came from.
     pub origin: PolicyOrigin,
     /// Whether the host's trust gate admitted this module.
-    ///
-    /// A built-in and a workspace module are trusted by location; an extension
-    /// module is trusted only after the reader's explicit approval, which the
-    /// host records on the preset declaration. The flag is metadata at this
-    /// layer - an untrusted extension module never reaches the set - and it is
-    /// what the policy pane lists so the reader can see the gate's answer.
     pub trusted: bool,
     /// Whether this module's refusal is ADVISORY.
-    ///
-    /// The host sets it on the modules a preset contributes when the preset's
-    /// `policy_mode = advisory`. Such a refusal is recorded in the audit and
-    /// returned as a warning, and the call proceeds - the preset author asked
-    /// to be told rather than obeyed. The baseline, the session tier and the
-    /// workspace policy are never advisory: the floor still refuses, which is
-    /// what keeps advisory from widening the session.
     pub advisory: bool,
 }
 
@@ -127,10 +107,6 @@ impl PolicySource {
     }
 
     /// Mark this module's refusals as advisory.
-    ///
-    /// Only the modules a preset itself contributes may be advisory; the floor
-    /// (baseline, session tier, workspace) is never marked, so advisory can
-    /// relax the preset's own narrowing but cannot widen the session.
     pub fn advisory(mut self, advisory: bool) -> Self {
         self.advisory = advisory;
         self
@@ -143,9 +119,6 @@ impl PolicySource {
     }
 
     /// Stamp a binary-shipped module's stable `builtin:` id and origin.
-    ///
-    /// The wrapper constructors in [`super`] use it so the in-tree Rego text
-    /// keeps living beside its module while its identity is the reserved one.
     pub fn as_builtin(mut self, id: impl Into<String>) -> Self {
         self.id = id.into();
         self.origin = PolicyOrigin::Builtin;
@@ -155,8 +128,6 @@ impl PolicySource {
 }
 
 /// The data document every policy module reads.
-///
-/// It is installed once, at compile time, and never mutated per decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyData {
     /// The workspace root the baseline confines paths to.
@@ -164,74 +135,24 @@ pub struct PolicyData {
     /// The agent preset id in effect, mirrored into Rego as `data.preset`.
     pub preset: String,
     /// Whether presets are administratively OFF, so no preset contributed.
-    ///
-    /// The id above is empty in two different situations - "the reader chose no
-    /// preset" and "a master switch turned every preset off" - and the audit
-    /// has to tell them apart: the second explains why a restriction the preset
-    /// usually adds is absent. The flag is data only; no module reads it.
     pub presets_disabled: bool,
     /// Whether the settings master switch leaves heel applied, mirrored into
     /// Rego as `data.sandbox_enabled`.
-    ///
-    /// True is the ordinary state: heel confines whenever the effective
-    /// permission is not full access. False means the reader turned the sandbox
-    /// off, so the shell and the terminal run unconfined for EVERY preset. A
-    /// workspace policy can read this to REQUIRE confinement: a module that
-    /// refuses `input.action == "spawn"` while the value is false denies the
-    /// shell call before a process exists.
-    ///
-    /// Defaults to true, matching the settings file's own absent-means-on
-    /// default for a caller that builds the data directly.
     pub sandbox_enabled: bool,
     /// Whether heel ACTUALLY confines the shell and terminal this turn,
     /// mirrored into Rego as `data.sandbox_confined`.
-    ///
-    /// This is the resolved fact, not the switch: false when the master switch
-    /// is off, false when the effective permission is full access and no preset
-    /// asks for heel, and TRUE when a preset's `sandbox = "heel"` confines a
-    /// full-access session. A policy that requires confinement should read THIS
-    /// key; `data.sandbox_enabled` above answers only "is the switch on", which
-    /// is true for a released full-access turn and therefore not enough.
-    ///
-    /// Defaults to true, consistent with the unconfined-by-full-access state
-    /// not being the default for a caller that builds the data directly.
     pub sandbox_confined: bool,
     /// Resolved addresses egress may reach. An exact address or a CIDR range.
-    ///
-    /// Empty is the documented default and denies all egress.
     pub egress_allowlist: Vec<String>,
     /// Hostnames egress may reach, lower-cased. A leading "*." matches any
     /// subdomain ("*.example.com" but not "example.com").
-    ///
-    /// This is the WEAKER door and it is named as such: a hostname rule survives
-    /// a DNS rebind, because the name is what the policy saw. An address rule is
-    /// what the kernel-level tools use; a host rule exists for a policy that
-    /// names a service rather than an address.
     pub egress_hosts: Vec<String>,
     /// Destination ports egress may use. Empty means any port; a non-empty list
     /// refuses a request whose port the caller did not state.
     pub egress_ports: Vec<u16>,
     /// URL PATH prefixes egress may never reach, decided on the path itself.
-    ///
-    /// Only a transport that can SEE the path may ask this question - a plain
-    /// HTTP forward-proxy request carries the absolute URI, a CONNECT tunnel
-    /// does not - so this is a narrower door than the address and host lists
-    /// rather than a replacement for them. An entry is a literal prefix, so
-    /// `/secret/` denies that directory and everything under it. Empty means
-    /// no path rule at all.
     pub egress_deny_paths: Vec<String>,
     /// Whether the workspace declared NO egress allowlist file at all.
-    ///
-    /// The three states of `.bsh/egress-allowlist` are not the two an empty and
-    /// a non-empty rule list can express. An ABSENT file declares nothing and
-    /// leaves egress UNRESTRICTED, so a fresh workspace can reach the network
-    /// without its reader writing a file first. A file that is PRESENT and
-    /// parses to no rule is a deliberate deny-all. The lists are empty in both
-    /// cases, so the distinction is this flag, and the baseline's
-    /// `egress-unrestricted` arm is the only reader of it.
-    ///
-    /// Defaults to false, which keeps the documented deny-all floor for a
-    /// caller that builds the data directly.
     pub egress_unrestricted: bool,
     /// Whether the preset restricts reads to `preset_read_roots`.
     pub preset_read_restricted: bool,
@@ -244,25 +165,15 @@ pub struct PolicyData {
     /// Canonical absolute paths the preset always denies.
     pub preset_deny_roots: Vec<String>,
     /// Absolute GLOB patterns the preset allows to read.
-    ///
-    /// A scope entry containing `*`, `?`, `[` or `{` is a glob rather than a
-    /// literal root; the two lists are parallel, not alternatives, so a preset
-    /// that mixes `docs` and `src/**/*.rs` keeps both meanings.
     pub preset_read_globs: Vec<String>,
     /// Absolute GLOB patterns the preset allows to write.
     pub preset_write_globs: Vec<String>,
     /// Absolute GLOB patterns the preset always denies.
-    ///
-    /// A deny glob is decided BEFORE the read and write scopes, so it refuses a
-    /// path the tier and the workspace root would otherwise allow.
     pub preset_deny_globs: Vec<String>,
     /// The preset's permission ceiling, mirrored into Rego.
     pub preset_permission: String,
     /// The effective permission: the session's mode capped by the preset's
     /// ceiling, mirrored into Rego as `data.permission`.
-    ///
-    /// The capability query reads it so a read-only turn refuses the
-    /// side-effecting tools in Rego as well as in the Rust registration gate.
     pub permission: String,
     /// Whether the preset restricts egress to the preset allowlist.
     pub preset_egress_restricted: bool,
@@ -278,19 +189,12 @@ pub struct PolicyData {
 }
 
 /// Lower-case one hostname entry and drop its trailing dot.
-///
-/// DNS names are case-insensitive and "example.com." is the same name, so a
-/// policy that matched the raw text could be walked around.
 fn normalize_host_entry(host: &str) -> String {
     host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 impl PolicyData {
     /// Data for `workspace_root`, with no preset and an empty allowlist.
-    ///
-    /// An empty root stays empty: a build with no workspace has no directory
-    /// the baseline may call "inside", so its data does not silently become the
-    /// process's current directory.
     pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
         let raw = workspace_root.into();
         let workspace_root = if raw.as_os_str().is_empty() {
@@ -339,21 +243,12 @@ impl PolicyData {
     }
 
     /// Mirror the settings sandbox switch into the data document.
-    ///
-    /// True keeps heel applicable (the default); false means the reader
-    /// released the shell and the terminal for every preset, and a workspace
-    /// policy may read `data.sandbox_enabled` to refuse an unconfined spawn.
     pub fn with_sandbox_enabled(mut self, enabled: bool) -> Self {
         self.sandbox_enabled = enabled;
         self
     }
 
     /// Mirror the RESOLVED confinement into the data document.
-    ///
-    /// `confined` is the answer after the switch, the preset's `heel` arm and
-    /// the effective permission are folded together - the same fact the shell
-    /// tool and the terminal spawn from. A policy that requires confinement
-    /// reads this rather than the master switch.
     pub fn with_sandbox_confined(mut self, confined: bool) -> Self {
         self.sandbox_confined = confined;
         self
@@ -376,10 +271,6 @@ impl PolicyData {
     }
 
     /// Replace the hostname allowlist.
-    ///
-    /// Entries are lower-cased and a trailing dot is dropped, because DNS names
-    /// are case-insensitive and "example.com." is the same name: a policy that
-    /// matched the raw text could be walked around.
     pub fn with_egress_hosts<I, S>(mut self, hosts: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -434,12 +325,6 @@ impl PolicyData {
     }
 
     /// Declare that the workspace has NO egress allowlist file.
-    ///
-    /// This is the absent arm of the tri-state: egress is unrestricted unless a
-    /// preset narrows it. It is a fact about the workspace (the reader has not
-    /// created the file yet), not a widening a caller may apply over a file
-    /// that exists: a present file with no parsed rule must be handed over with
-    /// this flag false so the baseline keeps its deny-all answer.
     pub fn with_egress_unrestricted(mut self, unrestricted: bool) -> Self {
         self.egress_unrestricted = unrestricted;
         self
@@ -464,11 +349,6 @@ impl PolicyData {
     }
 
     /// Install the preset's GLOB scopes beside its literal roots.
-    ///
-    /// The two shapes are parallel: a preset may declare `read = ["docs",
-    /// "src/**/*.rs"]`, and a path matches when it is under the literal root
-    /// OR matches the glob. Deny wins over both because the scope module
-    /// decides it first.
     pub fn with_preset_globs(
         mut self,
         read_globs: Vec<String>,
@@ -495,12 +375,6 @@ impl PolicyData {
     }
 
     /// Install the preset's egress scope, classified into its three shapes.
-    ///
-    /// `restricted` is true whenever the preset DECLARED an `egress` field,
-    /// even an empty one: a declared empty list denies everything, which is not
-    /// the same as an absent field. The rules carry the preset's own addresses,
-    /// hostnames and ports; the policy intersects each of them with the
-    /// workspace list rather than replacing it.
     pub fn with_preset_egress(mut self, restricted: bool, rules: EgressRuleSet) -> Self {
         self.preset_egress_restricted = restricted;
         self.preset_egress_allowlist = rules.addresses;
@@ -515,10 +389,6 @@ impl PolicyData {
     }
 
     /// The root with a trailing separator, for one `startswith` test.
-    ///
-    /// A root of `/` stays `/`; every other root becomes `root/`. A policy
-    /// tests `startswith(concat("", [path, "/"]), data.workspace_prefix)`, which
-    /// covers the root itself and every descendant with one call.
     pub fn workspace_prefix(&self) -> String {
         let root = self.workspace_root_text();
         if root.is_empty() {
@@ -725,10 +595,6 @@ struct PolicyModule {
 }
 
 /// One module as the policy pane lists it.
-///
-/// The four facts answer "which policy refused me, and who is responsible for
-/// it": the stable id, the origin that decides whether a trust gate applies,
-/// that gate's answer, and the rule ids the module declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyModuleInfo {
     /// The stable module id (a `builtin:` id for a binary-shipped module).
@@ -744,11 +610,6 @@ pub struct PolicyModuleInfo {
 }
 
 /// The stable ids of every policy module this crate ships in the binary.
-///
-/// A `builtin:` id is reserved: a workspace file or an extension module that
-/// declares one is refused at compile time, naming both the claim and the
-/// built-in it would shadow. The host may add its own built-ins (the preset
-/// guard modules in `bsh`) under the same namespace.
 pub fn builtin_policy_ids() -> &'static [&'static str] {
     &[
         "builtin:baseline",
@@ -767,10 +628,6 @@ struct VmModule {
 }
 
 /// A compiled policy: one engine, one data document, one audit.
-///
-/// [`PolicySet::compile`] parses every source and installs the data once;
-/// every later [`PolicySet::check`] reuses that engine. See the module docs for
-/// why this is the only performance lever a JIT-less interpreter offers.
 pub struct PolicySet {
     /// The interpreter, used as the fallback and as the compiler for the RVM.
     engine: Mutex<Option<Engine>>,
@@ -787,11 +644,6 @@ pub struct PolicySet {
 
 impl PolicySet {
     /// Compile `sources` into one engine and install `data` once.
-    ///
-    /// A source that does not parse does not make this method fail: the set is
-    /// built in its failure mode and every check applies the failure asymmetry
-    /// (deny writes and egress, allow in-workspace reads). That is deliberate -
-    /// a caller cannot forget a `Result` and accidentally run with no policy.
     pub fn compile<I>(sources: I, data: PolicyData) -> Self
     where
         I: IntoIterator<Item = PolicySource>,
@@ -821,11 +673,6 @@ impl PolicySet {
                     return set;
                 }
             };
-            // The `builtin:` namespace is RESERVED. A workspace file or an
-            // extension module that declares one of these ids is refused by
-            // name: a user module must never be able to shadow the floor the
-            // binary ships, because the pane, the audit and the reader all read
-            // a built-in id as trusted.
             if module.origin != PolicyOrigin::Builtin
                 && let Some(builtin) = builtin_id_claimed(&module.id)
             {
@@ -866,9 +713,6 @@ impl PolicySet {
             set.failure = Some(PolicyError::InvalidData(error.to_string()));
             return set;
         }
-        // Compile the bytecode programs before the interpreter is moved into
-        // the set. A module the RVM compiler refuses is not an error: the
-        // interpreter remains, and the decision is the same policy either way.
         let vms = compile_vms(&mut engine, &modules, &data_value);
 
         set.engine = Mutex::new(Some(engine));
@@ -962,20 +806,9 @@ impl PolicySet {
     }
 
     /// Ask the compiled policy one question.
-    ///
-    /// Never panics. An engine error, a missing verdict or a poisoned lock all
-    /// map to the failure asymmetry: deny writes and egress, allow a read
-    /// inside the workspace root. Every decision is recorded in the audit.
     pub fn check(&self, input: &PolicyInput) -> Decision {
         let evaluated = self.evaluate(input);
         let decision = evaluated.decision;
-        // ADVISORY is applied HERE, at the one point every tool's question
-        // passes, and only to a module the host marked advisory (the preset's
-        // own contributions). The engine's verdict is unchanged and the
-        // refusal is recorded verbatim; the call simply proceeds with the
-        // refusal in its reason so a caller can surface it. The floor modules
-        // are never advisory, so nothing a preset says can widen the session,
-        // the workspace policy or the baseline.
         if decision.is_denied() && self.module_is_advisory(evaluated.module.as_deref(), &decision) {
             self.audit
                 .record_advisory(input, &decision, &self.data.permission);
@@ -990,10 +823,6 @@ impl PolicySet {
     }
 
     /// Whether the module that denied this decision is advisory.
-    ///
-    /// A missing module, an engine failure and a failure-asymmetry verdict are
-    /// all HARD: only a rule a real module supplied can be downgraded to a
-    /// warning.
     fn module_is_advisory(&self, module: Option<&str>, decision: &Decision) -> bool {
         if decision
             .rule
@@ -1030,10 +859,6 @@ impl PolicySet {
     }
 
     /// The advisory refusals in the denial ring, oldest first.
-    ///
-    /// They are recorded in the same ring as hard denials - an advisory refusal
-    /// is still a refusal a reader must be able to see - and filtered here for
-    /// the pane that reports what was waved through.
     pub fn advisories(&self) -> Vec<PolicyAuditEntry> {
         self.audit.advisories()
     }
@@ -1044,24 +869,11 @@ impl PolicySet {
     }
 
     /// Answer a question WITHOUT recording it.
-    ///
-    /// A grant candidate is the host's question, not a tool action: deriving a
-    /// sandbox spec asks the policy about paths and addresses no tool touched,
-    /// and those answers must not fill the denial ring or the allow counters a
-    /// reader is shown. Enforcement keeps using [PolicySet::check], which
-    /// audits; this is the same evaluation with the ring left alone.
-    ///
-    /// The answer is identical in every other respect - same modules, same
-    /// data, same failure asymmetry - so a spec cannot be derived from a
-    /// weaker policy than the one that gates the tools.
     pub fn probe(&self, input: &PolicyInput) -> Decision {
         self.evaluate(input).decision
     }
 
     /// Evaluate through the interpreter even when bytecode is available.
-    ///
-    /// Test-only: it exists so the two backends can be compared on the same
-    /// policy. It still records in the audit, like [`PolicySet::check`].
     #[cfg(test)]
     pub(crate) fn check_with_interpreter(&self, input: &PolicyInput) -> Decision {
         let input_value = input.to_rego_value(&self.data.workspace_root_text());
@@ -1080,9 +892,6 @@ impl PolicySet {
         }
         let input_value = input.to_rego_value(&self.data.workspace_root_text());
 
-        // Prefer the bytecode VM. It is the same compiled policy, with no JIT
-        // and no per-call compilation; the interpreter below is the fallback
-        // for a module the RVM compiler could not lower.
         if self.has_vms() {
             return self.evaluate_vms(input, input_value);
         }
@@ -1272,11 +1081,6 @@ impl std::fmt::Debug for PolicySet {
 }
 
 /// One evaluation: the verdict a caller enforces, and the module that denied.
-///
-/// The module is kept OUT of [`Decision`] so the public answer stays the same
-/// size it was before advisory mode existed (a larger `Decision` pushed the
-/// egress error types over clippy's size budget); the host uses it only to
-/// decide whether the denial was advisory.
 struct Evaluated {
     decision: Decision,
     module: Option<String>,
@@ -1335,10 +1139,6 @@ fn verdict_from_value(value: &Value) -> Result<Verdict, String> {
 }
 
 /// Lower every module to a reusable bytecode program.
-///
-/// One program per module; the VM's data document is installed once here and
-/// only the input is replaced per check. Any lowering failure returns None, so
-/// the whole set falls back to the interpreter rather than mixing evaluators.
 fn compile_vms(
     engine: &mut Engine,
     modules: &[PolicyModule],
@@ -1407,17 +1207,6 @@ fn module_for(source: &PolicySource) -> Result<PolicyModule, PolicyError> {
 }
 
 /// The id a source's module is compiled under.
-///
-/// A module may declare its own id with a `# module: <id>` header comment. That
-/// is what lets a workspace file or an extension package CLAIM an id - and the
-/// claim is checked against the reserved `builtin:` namespace in
-/// [`PolicySet::compile`], so a user module cannot shadow the binary's floor.
-/// Without the directive the host-assigned label is the id.
-/// The built-in id a non-built-in module tried to claim, when it claimed one.
-///
-/// Every id under the reserved prefix is refused, whether or not this binary
-/// currently ships it: the namespace belongs to the binary, and a future module
-/// must not collide with a name a user file could already have taken.
 fn builtin_id_claimed(id: &str) -> Option<String> {
     id.trim()
         .starts_with("builtin:")

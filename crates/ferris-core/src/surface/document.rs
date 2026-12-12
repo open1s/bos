@@ -1,9 +1,4 @@
 //! The surface document: a schema 1.1 tree plus an action binding table.
-//!
-//! Validation is the host's normative gate. A provider validates too, but the
-//! host validates again because a provider is not trusted. Every check here
-//! runs before a document reaches a renderer, and a document that fails
-//! changes nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -96,11 +91,6 @@ pub struct SurfaceDocument {
 
 impl SurfaceDocument {
     /// Lower a schema 1.0 declarative view into a surface document.
-    ///
-    /// The result keeps schema 1.0, because its controls still name
-    /// contribution ids rather than binding keys. A host that renders legacy
-    /// panels keeps using the legacy action path; a host that wants the
-    /// surface pipeline must migrate the package.
     pub fn from_ui(document: UiDocument) -> Self {
         Self {
             schema_version: document.schema_version,
@@ -205,11 +195,6 @@ impl SurfaceDocument {
     }
 
     /// Validate a document against the contract that offered it.
-    ///
-    /// This is the mount-time check: every binding must name an action the
-    /// contract declares, and its capability must be the one that action
-    /// declares. A document cannot reach a capability the contract did not
-    /// advertise, even if the producer can call it elsewhere.
     pub fn validate_against(
         &self,
         contract: &SurfaceContract,
@@ -239,11 +224,6 @@ impl SurfaceDocument {
     }
 
     /// Lower this document to the schema 1.0 view the existing renderer reads.
-    ///
-    /// Action bindings are not carried: a 1.0 control names a contribution id
-    /// directly, so a 1.1 document rendered this way keeps its binding keys in
-    /// the control but loses the table. This path is for the legacy panel
-    /// renderer, not for the surface pipeline.
     pub fn to_ui_document(&self) -> UiDocument {
         UiDocument {
             schema_version: LEGACY_SCHEMA_VERSION.to_string(),
@@ -252,10 +232,6 @@ impl SurfaceDocument {
     }
 
     /// Validate a document that arrived from another node.
-    ///
-    /// A remote frame may bind only capabilities hosted on the node that
-    /// produced it. A local capability id in a remote frame is refused, because
-    /// otherwise a peer could use the reader's click as local authority.
     pub fn validate_remote(&self, remote_provider: &str) -> ValidationReport {
         let mut report = self.validate();
         for (key, binding) in &self.bindings {

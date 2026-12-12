@@ -1,8 +1,4 @@
 //! Artifact cleanup: ask the Node that holds bytes to drop named references.
-//!
-//! The task graph owns references, never the bytes. A host installs an
-//! ArtifactStore to make deletion real; the protocol records per-artifact
-//! outcomes so a caller can reconcile rather than assume success.
 
 use async_trait::async_trait;
 use capability::{CapabilityError, NodeId};
@@ -91,9 +87,6 @@ pub struct ArtifactCleanupResponse {
 #[async_trait]
 pub trait ArtifactStore: Send + Sync {
     /// Remove one artifact on behalf of an authenticated requester.
-    ///
-    /// Returning Ok(true) means removed or already absent; Ok(false) means the
-    /// store declined; Err carries the reason.
     async fn remove(&self, requester: &NodeId, artifact: &ArtifactRef) -> Result<bool, String>;
 }
 

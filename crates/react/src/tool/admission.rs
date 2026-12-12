@@ -1,25 +1,4 @@
 //! Admission control for the tool definitions a request advertises.
-//!
-//! A request's tool array is part of every step's prompt prefix, so its size is
-//! paid again on every model call. A host can mark a definition deferred (see
-//! [`crate::tool::registry::Tool::deferred`]) and let `find_tool` reveal it on
-//! demand, but NOTHING bounded the definitions that stay in the array: a wide
-//! registry - an extension platform, a preset with every bundle on, a machine
-//! with a dozen local tools - made each request carry all of them.
-//!
-//! This module is the missing bound. It is a pure function of the definitions,
-//! the policy and the names that must never be withheld, so the request's array
-//! and `find_tool`'s catalogue can be derived from the same decision instead of
-//! from two guesses at it.
-//!
-//! Two rules keep the bound safe:
-//!
-//! - A required definition is never withheld, whatever it costs. The standing
-//!   prompt may name it, and a safety tool that silently disappears is worse
-//!   than a larger request.
-//! - Nothing is dropped silently. Every withheld definition is reported with
-//!   its size and the reason, and the caller adds the discovery search in its
-//!   place, so the model always has a way back to what was withheld.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -28,37 +7,13 @@ use crate::llm::{ActionIntent, LlmMessage, LlmTool, LlmToolKind};
 
 /// User turns a called definition may sit idle before it leaves a pressured
 /// request (issue #465).
-///
-/// The number is the working-set horizon, not a cost knob: eight user turns is
-/// longer than a conversation usually spends inside one task, so a definition
-/// that crossed it has genuinely left the working set, while a tool the
-/// conversation still uses is called again well inside it and never ages.
 pub const AGED_TOOL_IDLE_TURNS: usize = 8;
 
 /// Time a definition discovery added to a request may sit uncalled before it
 /// leaves again (issue #465).
-///
-/// This is the second half of the ageing rule, and it exists because a
-/// discovery has no call of its own to count from: the model searched for a
-/// tool, was handed its schema, and then went elsewhere. [`aged_by_idleness`]
-/// can never age such a name - it has no recorded call - so the definition rode
-/// every later step of the turn for nothing.
-///
-/// Discovery is the only place this applies. A tool the request advertised from
-/// the start (`read_file`, `bash`, the rest of the base array) keeps the older
-/// rule - no call, no ageing - because the model was given it without asking
-/// and may reach for it at any point. A tool the model ASKED for is different:
-/// the search that produced it is on the record, so a schema it then ignored
-/// for five minutes of a long turn is a schema it is not using. Recovery costs
-/// one `find_tool` call, which reveals the definition - and its bytes - again.
 pub const AGED_DISCOVERY_IDLE: Duration = Duration::from_secs(300);
 
 /// Bytes the initial advertisement leaves for a later `find_tool` reveal.
-///
-/// The initial array and the discovered definitions spend one per-turn budget;
-/// holding a slice back is what makes discovery usable instead of a way back
-/// that is always refused. Eight kilobytes is two full-size discovery results,
-/// which is more than one turn normally asks for.
 pub const DEFAULT_DISCOVERY_RESERVE: usize = 8 * 1024;
 
 /// Why a definition was withheld from the initial request.
@@ -76,10 +31,6 @@ pub enum WithheldReason {
     /// over its send-side ceiling. The tool stays registered, stays callable by
     /// name, and `find_tool` still reports it; calling it again, or a turn whose
     /// request is back under the ceiling, puts the definition back (issue #465).
-    ///
-    /// A definition discovery added and then left uncalled ages by the other
-    /// clock (see [`AGED_DISCOVERY_IDLE`]); either way the way back is the same
-    /// `find_tool` call.
     Aged,
 }
 
@@ -149,13 +100,6 @@ impl Default for AdmissionPolicy {
 }
 
 /// Which definitions a host considers core to a work turn.
-///
-/// The initial array is scoped by intent (issue #435): a conversation carries
-/// only the discovery surface, a work turn carries the host's core workspace
-/// tools, and every specialist stays one `find_tool` call away. The core set is
-/// declared by the host because only it knows which of its tools are the
-/// workspace primitives; the byte budget from issue #292 then applies to the
-/// smaller array.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InitialToolScope {
     /// Names admitted initially for a work turn.
@@ -187,19 +131,6 @@ impl InitialToolScope {
 }
 
 /// Split the candidate definitions by the turn's intent.
-///
-/// - `Action`: the host's core scope (and every provider-owned definition).
-/// - `Explanation` / `Unknown`: no execution tools; discovery is the only
-///   surface. The caller adds `find_tool`, so every withheld definition stays
-///   reachable.
-///
-/// A provider-owned tool (a hosted `web_search` / `file_search` /
-/// `computer_use`) is always kept: it is not in the local registry, so the
-/// discovery search could not restore it. Withholding one would silently remove
-/// a capability the provider itself runs.
-///
-/// The output keeps the input order; admission sorts the array afterwards, so
-/// the request prefix remains a function of the set.
 pub fn split_for_intent(
     intent: ActionIntent,
     tools: Vec<LlmTool>,
@@ -223,25 +154,9 @@ pub fn split_for_intent(
 }
 
 /// The tool whose result hands a definition to the model.
-///
-/// Everything ageing may withhold arrived through this search; the name is the
-/// contract between the two crates that agree on it.
 pub const DISCOVERY_TOOL: &str = "find_tool";
 
 /// The names the conversation was handed by a `find_tool` result.
-///
-/// This is the ageing rule's subject set (issue #465). Ageing is a decision
-/// about definitions the conversation ASKED for and then stopped using: the
-/// model searched, was handed a schema, called it, and moved on. A definition
-/// the request advertised from the start - `read_file`, `bash`, the host's core
-/// surface - is not a discovery, and withholding it would be a change to what
-/// the agent offers rather than housekeeping of what it accumulated.
-///
-/// The search's result arrives in the same envelope every tool result uses, so
-/// the definitions are read out of its `data`: a `tools` array of described
-/// definitions, or a single top-level definition for an exact-name lookup. Both
-/// shapes are exactly the ones the engine's reveal accepts, so this set is the
-/// same set the request actually gained.
 pub fn discovered_tool_names(messages: &[LlmMessage]) -> BTreeSet<String> {
     let mut searches: BTreeSet<&str> = BTreeSet::new();
     for message in messages {
@@ -289,29 +204,6 @@ pub fn discovered_tool_names(messages: &[LlmMessage]) -> BTreeSet<String> {
 }
 
 /// The discovered definitions the conversation stopped using, by idle turns.
-///
-/// A definition the model was handed by `find_tool`, called once and then left
-/// alone for many turns still rides every request afterwards, spending its bytes
-/// on every step of a conversation that has moved on (issue #465). This returns
-/// those names so the caller can withhold them while the request is over its
-/// ceiling.
-///
-/// Three properties keep it from costing a capability the model needs:
-///
-/// - Only a DISCOVERED name can age (see [`discovered_tool_names`]). A core tool
-///   the host advertises from the start never leaves the array, however long it
-///   goes uncalled: the model was given it without asking, so its idleness is
-///   not evidence that the working set moved on.
-/// - Only a name with a recorded call can age. A tool the conversation never
-///   used is a tool it may use next, so it stays. A discovery handed over and
-///   left uncalled has its own clock: [`AGED_DISCOVERY_IDLE`] (see
-///   [`aged_uncalled_discoveries`]).
-/// - Idleness is counted in user turns - the conversation's own clock - not in
-///   messages: a burst of tool results inside one turn leaves every definition
-///   of that turn in place.
-///
-/// The result is name-sorted, so the caller's withholds and the request's array
-/// stay a function of the set.
 pub fn aged_by_idleness(messages: &[LlmMessage], idle_turns: usize) -> BTreeSet<String> {
     // Index of the newest call per name; a name absent here was never called.
     let mut last_call: BTreeMap<&str, usize> = BTreeMap::new();
@@ -351,23 +243,6 @@ pub struct Discovery {
 }
 
 /// The discoveries that have sat in the request uncalled for `idle`.
-///
-/// [`aged_by_idleness`] ages a name by the distance from its last CALL, so a
-/// discovery the model never called cannot age there at all. This is the clock
-/// that case needs: the reveal itself is the record, so a definition the model
-/// asked for and then left alone for [`AGED_DISCOVERY_IDLE`] leaves the request
-/// instead of riding every step of a long turn.
-///
-/// Two properties keep it safe:
-///
-/// - Only a discovery is eligible. A definition the request advertised from the
-///   start has no reveal on the record and never appears here, so a base tool
-///   the model has not needed yet (`read_file`) is never aged by time.
-/// - A single successful call settles it. The model used the definition, so it
-///   stays for the rest of the turn whatever the clock says.
-///
-/// The result is name-sorted, so the caller's removal and the request's array
-/// stay a function of the set.
 pub fn aged_uncalled_discoveries(
     discoveries: &[Discovery],
     now: Instant,
@@ -426,13 +301,6 @@ impl Admission {
 }
 
 /// Admit the definitions a request may carry.
-///
-/// The result is deterministic: candidates are visited in name order, so the
-/// same registry always yields the same array and the provider's cached prefix
-/// cannot reshuffle because a tool was registered in a different order.
-///
-/// A definition that does not fit is skipped, and the scan continues: a single
-/// oversized specialist does not cost every smaller definition behind it.
 pub fn admit(tools: Vec<LlmTool>, policy: &AdmissionPolicy) -> Admission {
     let mut candidates = tools;
     candidates.sort_by(|a, b| a.name.cmp(&b.name));
@@ -727,9 +595,7 @@ mod tests {
         );
     }
 
-    // ---------------------------------------------------------------------
     // Idleness ageing (issue #465)
-    // ---------------------------------------------------------------------
 
     fn user(text: &str) -> LlmMessage {
         LlmMessage::User {
@@ -881,11 +747,6 @@ mod tests {
             "a call inside the horizon keeps the definition"
         );
     }
-
-    // ---------------------------------------------------------------------
-    // Discovery ageing (issue #465): the clock for a definition that was
-    // handed over and never called.
-    // ---------------------------------------------------------------------
 
     /// A definition a search handed over now. The caller states elapsed time by
     /// the `now` it inspects it at, so no case sleeps and no clock is mocked.

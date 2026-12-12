@@ -1,8 +1,4 @@
 //! The shell state: store, settings, active session and streaming bookkeeping.
-//!
-//! Framework-free: GPUI owns a value of this struct, but nothing here knows
-//! that. Every mutation the shell makes goes through a method, so the render
-//! pass only reads.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -50,21 +46,10 @@ fn note_first_output(message: &mut ChatMessage, at: u64) {
 }
 
 /// How often a streaming turn writes its tail, at most.
-///
-/// The write holds the mutable tail of the current turn - the row the turn is
-/// still appending to - so this is a few hundred bytes a second for ordinary
-/// text. A kill loses at most the tokens since the last write, while a write
-/// per delta would put disk I/O on the path every token takes.
 #[cfg(test)]
 const CHECKPOINT_EVERY: std::time::Duration = crate::runtime::turn_io::SMALL_EVERY;
 
 /// The tail size at which the write interval starts growing.
-///
-/// Above this a write is no longer a small append of a few hundred bytes: the
-/// whole in-flight row is serialized (twice - once for its checksum, once
-/// for the payload), so a structural event every second kept the UI thread
-/// inside `serde_json` for the entire turn. Measured on a 7.5 MB in-flight row:
-/// 1374 of 1374 main-thread samples in `checkpoint_turn`.
 const CHECKPOINT_LARGE_BYTES: usize = crate::runtime::turn_io::LARGE_BYTES;
 
 /// How often a large tail is written.
@@ -72,18 +57,10 @@ const CHECKPOINT_LARGE_BYTES: usize = crate::runtime::turn_io::LARGE_BYTES;
 const CHECKPOINT_LARGE_EVERY: std::time::Duration = crate::runtime::turn_io::LARGE_EVERY;
 
 /// The size at which the tail is no longer written mid-turn.
-///
-/// Writing it means serializing it twice on the UI thread; at this size that
-/// is the hang, not a safety net. The turn's terminal save still writes the
-/// final state, so a crash loses this turn's rows - not the settled log and
-/// not the workspace.
 #[cfg(test)]
 const CHECKPOINT_HUGE_BYTES: usize = crate::runtime::turn_io::HUGE_BYTES;
 
 /// The checkpoint interval a journal of `bytes` earns.
-///
-/// The policy is shared with the runtime host's log flush, so the two
-/// interfaces cannot disagree about how much a running turn writes.
 fn checkpoint_interval(bytes: usize) -> std::time::Duration {
     crate::runtime::turn_io::interval(bytes)
 }
@@ -171,11 +148,6 @@ fn turn_evidence(tools: &[crate::model::ToolEvent], checked: bool) -> TurnEviden
 }
 
 /// How strongly a turn's evidence names this plan step.
-///
-/// 2 is a named match (the step's path was edited, or the check it asks for
-/// ran); 1 is a specific edit step this turn worked; 0 is no evidence. A broad
-/// step ("implement …", "refactor …") needs its check: an edit alone must not
-/// close a step that may span turns.
 fn plan_step_match(text: &str, evidence: &TurnEvidence) -> u8 {
     let lower = text.to_lowercase();
     let generic = [
@@ -224,9 +196,6 @@ fn plan_step_match(text: &str, evidence: &TurnEvidence) -> u8 {
     if check_word {
         return if evidence.checked { 2 } else { 0 };
     }
-    // A specific step closes on an edit only when the edit NAMES it (a path or
-    // stem above); "some edit happened" is not evidence that this step ended,
-    // and a step can span turns. A broad step needs its check.
     let _ = broad;
     0
 }
@@ -242,10 +211,6 @@ fn settle_ms(message: &mut ChatMessage, at: u64) {
 }
 
 /// Format a past instant in the reader's local time.
-///
-/// `0` is the epoch, which is what a record that carries no instant reports.
-/// Reading it as a date would print 1970, so it reads as empty instead and the
-/// caller draws no stamp.
 pub(crate) fn local_stamp(at: u64) -> String {
     if at == 0 {
         return String::new();
@@ -255,9 +220,6 @@ pub(crate) fn local_stamp(at: u64) -> String {
 }
 
 /// Format a past instant as a UTC date and time.
-///
-/// Empty for `0`, the same way `local_stamp` is: an absent instant is not
-/// 1970-01-01, and a row that has no time should carry no date.
 pub(crate) fn stamp(at: u64) -> String {
     if at == 0 {
         return String::new();
@@ -283,14 +245,6 @@ pub(crate) fn stamp(at: u64) -> String {
 }
 
 /// The local calendar reading of a Unix instant: year, month, day, hour, minute.
-///
-/// LOCAL, not UTC. A message clock is read against the reader's own wall clock,
-/// while `stamp()`'s UTC reading answers a different question - when the record
-/// was written - and the two must not be confused.
-///
-/// `libc` rather than a date crate: the workspace already builds libc for its
-/// terminal, so this costs no dependency, and the only thing needed here is the
-/// host's own offset.
 #[cfg(unix)]
 fn local_parts(at: u64) -> (i32, u32, u32, u32, u32) {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -371,10 +325,6 @@ pub(crate) fn now_iso_line() -> String {
 }
 
 /// The local IANA zone name, for the time-context interpretation rule.
-///
-/// macOS and Linux point /etc/localtime into the zoneinfo tree; the path after
-/// zoneinfo/ is the zone name. Where the link is absent (or the platform has
-/// no local clock) the UTC offset is the honest fallback.
 pub(crate) fn local_zone_name() -> String {
     #[cfg(unix)]
     {
@@ -405,17 +355,8 @@ pub(crate) fn local_zone_name() -> String {
 }
 
 /// Format an instant as the reference's message clock.
-///
-/// Measured from `formatMessageClock`: `HH:MM` for today, `clock.md` plus that
-/// clock for another day in this year, and `clock.ymd` plus it otherwise. The
-/// reference keeps the day boundary in a hook that re-renders at local midnight;
-/// bsh reads the clock on each paint, so a session left open overnight moves to
-/// the dated form on its own next frame.
 pub(crate) fn clock_at(at: u64, lang: Lang) -> String {
     if at == 0 {
-        // No instant was recorded - a record that predates timing, or one a
-        // foreign client wrote without it. The empty clock draws nothing,
-        // rather than dating the row 1970.
         return String::new();
     }
     let (year, month, day, hour, minute) = local_parts(at);
@@ -459,11 +400,6 @@ pub(crate) fn age(then: u64) -> String {
 pub(crate) const TRUST_AUDIT_LIMIT: usize = 64;
 
 /// One recorded trust decision about an installed extension's commands.
-///
-/// The record names the package, the directory it was trusted at, the exact
-/// command line(s) the decision covers, when it was made and whether it was an
-/// approval. Environment VALUES never enter it: a command is the executable and
-/// its arguments, never the child's environment.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct TrustDecision {
     /// The settings id of the package.
@@ -505,17 +441,9 @@ pub(crate) enum Tab {
 }
 
 /// One message waiting for its session's running turn to finish.
-///
-/// The reference keeps these in the session's durable inbox over the Host. bsh
-/// has no such service, so a queued message lives with the shell for as long as
-/// the app runs: it is taken off the front when the turn it waited for ends and
-/// becomes the next turn's own input.
 #[derive(Clone)]
 pub(crate) struct Queued {
     /// Identity, stable for as long as the row is queued.
-    ///
-    /// A row's own edit and remove name this rather than a position, so an
-    /// action can never land on a neighbouring message.
     pub(crate) seq: u64,
     /// The text the reader submitted.
     pub(crate) text: String,
@@ -524,9 +452,6 @@ pub(crate) struct Queued {
 }
 
 /// One queued row taken off the dock to steer the running turn.
-///
-/// It travels to the agent as a ticket and waits here until the turn either
-/// takes it (the transcript records it) or ends first (the row goes back).
 #[derive(Clone)]
 pub(crate) struct Steering {
     /// The session whose running turn it was steered into.
@@ -564,30 +489,14 @@ pub(crate) struct PolicyAuditView {
     /// "bytecode" or "interpreter".
     pub(crate) evaluator: String,
     /// The effective permission the policy applies, as its data carries it.
-    ///
-    /// The audit page shows this beside the decision counts: a refusal's own
-    /// row keeps the permission in force at that decision, while this is the
-    /// one currently applied to the workspace.
     pub(crate) permission: String,
     /// The agent preset the policy was built for, as its data carries it.
-    ///
-    /// `PolicyData.preset` is `Effective.preset_id`, so this is the same value
-    /// the composer's preset chip and the audit's applied line read. The
-    /// trajectory's policy tab takes it from here rather than inferring one
-    /// from a tool name, because a `ToolEvent` carries no preset field.
     pub(crate) preset: String,
     /// Whether every preset was switched off when this policy was compiled.
-    ///
-    /// The `preset` above is empty in that case, exactly as it is when no
-    /// preset was chosen; this flag is what lets the audit say WHY a
-    /// restriction a preset usually adds was absent.
     pub(crate) presets_disabled: bool,
     /// Why the set is in its failure mode, when it is.
     pub(crate) error: Option<String>,
     /// Advisory refusals: recorded, reported, and NOT blocking.
-    ///
-    /// They live in the same denial ring; this snapshot is what the policy pane
-    /// lists as the warnings `policy_mode = advisory` produced.
     pub(crate) advisories: Vec<agent::policy::PolicyAuditEntry>,
     /// Every advisory refusal ever counted.
     pub(crate) advisories_total: u64,
@@ -615,12 +524,6 @@ pub(crate) enum PresetApply {
 }
 
 /// A preset change that is waiting for the reader's confirmation.
-///
-/// The selection path is the ONE choke point every surface (the pane, the
-/// composer chip, the editor) goes through. A change whose level rises, or
-/// whose own policy becomes advisory, parks here with its consequences named
-/// instead of taking effect silently; cancelling drops it and leaves the
-/// previous value untouched.
 #[derive(Debug, Clone)]
 pub(crate) struct PresetWidening {
     /// The preset being applied.
@@ -634,10 +537,6 @@ pub(crate) struct PresetWidening {
 }
 
 /// The subagent currently rendered by the chat/trajectory view model.
-///
-/// It owns a transient Session, exactly the model a normal conversation uses,
-/// plus the navigation facts (which run, and the parent's title). The renderers
-/// never learn that the transcript came from a child.
 pub(crate) struct SubagentView {
     /// Registry id of the run.
     pub(crate) id: String,
@@ -651,11 +550,6 @@ pub(crate) struct SubagentView {
 }
 
 /// Rebuild the in-memory run registry from the child Sessions already on disk.
-///
-/// A child is saved exactly like a parent conversation: a JSON document with
-/// its SubagentMeta and a Parquet transcript log. On startup each such Session
-/// is rehydrated, flattened back into the registry rows and restored into the
-/// menu; no separate subagent index file exists.
 fn restore_subagents(
     store: &mut Store,
     registry: &Arc<crate::subagent::SubagentRegistry>,
@@ -691,9 +585,6 @@ fn restore_subagents(
             session: meta.root_id,
             parent: meta.parent_id,
             depth: meta.depth,
-            // The backend a saved child was delegated to travels with it: a
-            // run an external Agent owns stays external after a restart, so
-            // nothing here rebuilds a local child over a remote transcript.
             backend: meta.backend,
             title,
             prompt: meta.prompt,
@@ -716,10 +607,6 @@ fn restore_subagents(
 }
 
 /// One skill the built agent carries that the settings scan did not find.
-///
-/// Extension packages load their `SKILL.md` files after the build, so the
-/// scanned catalogue is not the whole set the reader can invoke. The build
-/// records these rows on the state and the slash menu merges them by name.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct AgentSkillRow {
     /// Skill name, as the `/name` gesture types it.
@@ -764,9 +651,6 @@ pub(crate) struct PreparedSession {
 }
 
 /// The last-write stamp of the two documents that make the configuration.
-///
-/// A settings edit made by the terminal is a file write; the window notices it
-/// without parsing the documents on every frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct SettingsStamp {
     global: Option<(u64, u64)>,
@@ -820,10 +704,6 @@ pub(crate) struct AppState {
     /// instead of inside the click.
     settings_dirty: bool,
     /// Whether a turn/open re-reads the settings files the terminal also edits.
-    ///
-    /// The real window shares its configuration with a running Host; a test
-    /// assembled over an explicit store keeps its in-memory defaults, because
-    /// re-reading the developer's home would make the assertion machine-specific.
     reload_settings: bool,
     /// The settings files' last-write stamps when `settings` was last read.
     settings_stamp: SettingsStamp,
@@ -841,9 +721,6 @@ pub(crate) struct AppState {
     /// cleared by a manual turn), for the no-progress gate.
     goal_rounds: std::collections::HashSet<String>,
     /// The cross-process turn lock held by each live local turn.
-    ///
-    /// The Host writes the same lock file, so a chat cannot run in both
-    /// interfaces at once. Dropping the guard releases the OS lock.
     turn_guards: HashMap<String, hostkit::coord::FileLock>,
     /// What the goal's rounds have done since its last change: a change must be
     /// followed by a check, in this round or a later one, before completion.
@@ -852,10 +729,6 @@ pub(crate) struct AppState {
     /// current. A check in an earlier turn still covers the step it was run for.
     plan_watch: HashMap<String, PlanWatch>,
     /// The global row each running turn's mutable tail starts at.
-    ///
-    /// This is the first row the turn owns; everything from here on is what a
-    /// kill would otherwise lose, so the turn writes it to the log itself while
-    /// it runs (and to a journal when the log write cannot land).
     inflight_tails: HashMap<String, usize>,
     /// When each running turn last wrote its new rows - to the log, or to the
     /// journal when the log refused.
@@ -866,10 +739,6 @@ pub(crate) struct AppState {
     /// passed.
     turn_seen: HashMap<String, std::time::Instant>,
     /// The live background-job roster, shared by the shell tools and the header.
-    ///
-    /// It is created once per app rather than per turn, so a job a previous
-    /// turn started stays readable and killable by the next one and by the
-    /// popover.
     pub(crate) jobs: Arc<agent::jobs::JobRegistry>,
     /// Whether the session-name search field is showing.
     pub(crate) search_open: bool,
@@ -883,10 +752,6 @@ pub(crate) struct AppState {
     pub(crate) attachments: Vec<Attachment>,
 
     /// The live plan store of every session whose turn is still writing.
-    ///
-    /// The agent shares this store with its `update_plan` tool, so a running
-    /// turn's plan is read from here and the finished copy is saved onto the
-    /// session it belongs to.
     plans: HashMap<String, PlanStore>,
     /// The exact-change runtime of each session whose turn is still writing.
     review_runtimes: HashMap<String, Arc<ReviewRuntime>>,
@@ -895,11 +760,6 @@ pub(crate) struct AppState {
     /// Task/attempt ids waiting for their changeset to seal.
     review_links: HashMap<String, (String, String)>,
     /// The live goal store of every session whose turn is still running.
-    ///
-    /// The agent's `get_goal` / `update_goal` tools write through it, and the
-    /// transition the model records is settled onto the session's durable goal
-    /// when the turn ends - which is what stops a completed goal from starting
-    /// another round.
     goals: HashMap<String, GoalStore>,
     /// Child runs spawned by any turn, shared with the header and the tool.
     pub(crate) subagents: Arc<crate::subagent::SubagentRegistry>,
@@ -908,72 +768,30 @@ pub(crate) struct AppState {
     /// The last (status, transcript length, finish time) written for each run.
     persisted_subagents: HashMap<String, (crate::subagent::SubagentStatus, u64, Option<u64>)>,
     /// Messages waiting for a running session's own turn to end, oldest first.
-    ///
-    /// The reference drains one per finished turn; bsh starts the next turn from
-    /// the front of this queue, which is what keeps a submission made while the
-    /// agent runs from opening a second stream over the same transcript.
     inbox: HashMap<String, Vec<Queued>>,
     /// Identity for the next queued row; see [`Queued::seq`].
     inbox_seq: u64,
     /// The steer mailbox of each session whose turn is running.
-    ///
-    /// Attached when the turn is spawned and dropped when it ends, so a
-    /// control can only steer a LIVE turn: an idle session's queued row is an
-    /// ordinary send, not a message into a mailbox nobody drains.
     steer_mailboxes: HashMap<String, Arc<SteerMailbox>>,
     /// Questions the ask_user tool presented this turn, waiting for their
     /// ToolResult to land on the assistant row.
     pending_questions: HashMap<String, crate::model::QuestionBlock>,
     /// The agent each live turn was built with, by session id.
-    ///
-    /// A message steered into a running turn must load a `/name` gesture the
-    /// same way a fresh turn does, and the turn's own build holds the parsed
-    /// skills that resolution needs. Attached with the steer mailbox and
-    /// dropped with it, so only a live turn's agent is reachable here.
     turn_agents: HashMap<String, Arc<agent::Agent>>,
     /// Fiber activations owned by each live turn's Agent build.
-    ///
-    /// Dropping these handles runs Fiber effect cleanup and closes each
-    /// extension tool's liveness gate before the turn's Agent is released.
     turn_extension_activations: HashMap<String, crate::extension::host::ActivationList>,
     /// Messages taken off a queue to steer, by ticket.
-    ///
-    /// A message is removed from the queue the moment the reader asks for it
-    /// (the row must leave the dock now), but the turn may end before its next
-    /// step takes it. The row is kept here until one of those two happens: the
-    /// delivery event records it in the transcript, the withdrawal event puts
-    /// it back in the queue, and nothing is silently lost.
     steering: HashMap<u64, Steering>,
     /// Sessions whose `/compact` command is in flight right now, BY SESSION ID.
-    ///
-    /// A compaction is not a stream, so the streaming registry cannot answer
-    /// "is one already running"; this is the manual command's admission flag.
-    /// It is deliberately keyed by session rather than being one process-wide
-    /// flag: two conversations have independent histories and models, so a
-    /// compaction in one must neither refuse nor cancel a compaction in
-    /// another. Runtime state only - a crash leaves no lock behind because the
-    /// next launch starts with nothing in flight.
     compacting: std::collections::HashSet<String>,
     /// The streaming runtime.
     pub(crate) runner: Runner,
     /// The live MCP connections every agent build shares.
-    ///
-    /// A server is a process or an endpoint, so connecting is expensive and
-    /// must survive across turns; the pool reconciles when the settings change.
     pub(crate) mcp: crate::mcp::McpPool,
     /// The built-in browser: one document, one history, read by the pane and
     /// driven by the model's tools.
-    ///
-    /// Shell-level rather than session-level, because the pane is one surface
-    /// the reader looks at: switching sessions must not swap the page out from
-    /// under it. Each navigation still records its decision under the session
-    /// that asked, so the audit stays per-conversation.
     pub(crate) browser: Arc<crate::browser::BrowserHandle>,
     /// The bounded ring of trust decisions, oldest first.
-    ///
-    /// This crate has no extension-wide audit surface, so the trust gate keeps
-    /// its own small record beside the state it guards. Env values never enter
-    /// it: only the command line, the package and its path.
     trust_audit: std::collections::VecDeque<TrustDecision>,
     /// The launcher's automatically maintained recent rows.
     pub(crate) launcher_recent: crate::recent::RecentStore,
@@ -987,31 +805,16 @@ pub(crate) struct AppState {
     /// A transient line of feedback.
     pub(crate) notice: Option<String>,
     /// The reader message a retry control in the notice bar resends.
-    ///
-    /// Only a notice that names a recoverable failure sets this; every other
-    /// notice clears it, so a stale prompt can never be resent by a stray click.
     pub(crate) notice_retry: Option<String>,
     /// Whether the usage pill's dialog is open.
     pub(crate) stat_open: bool,
     /// Whether the context meter's panel is open.
     pub(crate) meter_open: bool,
     /// Serialized length of the tool definitions the last built agent carried.
-    ///
-    /// The meter's breakdown prices the request's tool schemas from exactly this
-    /// array, so its figure follows the agent the next turn will run.
     pub(crate) tools_schema_chars: usize,
     /// Whether the last built agent carries a complete persona.
-    ///
-    /// A complete persona replaces the harness identity, the workflow contract
-    /// and every per-tool section; the composer draws a badge from this so the
-    /// reader can attribute an off-contract turn to the configuration.
     pub(crate) persona_complete: bool,
     /// Skills the last built agent carried beyond the settings scan.
-    ///
-    /// A package's SKILL.md files are loaded after the build, so the settings
-    /// catalogue - which is what the slash menu reads - cannot see them. The
-    /// build records them here and the menu merges them, which is what makes an
-    /// active package's skill reachable from the list a reader types into.
     agent_skills: Vec<AgentSkillRow>,
     /// Bumped when `agent_skills` changes, so the menu's cached rows follow the
     /// build without comparing the whole list on a keystroke.
@@ -1024,22 +827,12 @@ pub(crate) struct AppState {
     /// list in the view can tell it is stale without comparing policies.
     pub(crate) policy_generation: u64,
     /// The policy generation each running turn's agent was built at.
-    ///
-    /// A steer joins the RUNNING agent, whose sandbox spec and tools were
-    /// baked at spawn. If the preset or permission changed after that, the
-    /// steer would ride the old build; this records the build so the queue
-    /// can hold the message for the next turn instead.
     turn_policy_generation: std::collections::HashMap<String, u64>,
     /// A widening preset change awaiting confirmation, if any.
     pub(crate) pending_preset: Option<PresetWidening>,
     /// Egress allowlist entries read for the policy pane.
     pub(crate) egress_allowlist: Vec<String>,
     /// Whether the active workspace's `.bsh/egress-allowlist` file EXISTS.
-    ///
-    /// The rule list cannot carry the tri-state: an ABSENT file leaves egress
-    /// UNRESTRICTED while a PRESENT file with no rule is a deliberate deny-all.
-    /// Cached beside the entries on the same read, so a permission row states
-    /// the network reach without touching the disk per frame.
     pub(crate) egress_allowlist_present: bool,
     /// The locale key of the standing provider-form refusal, if any.
     pub(crate) provider_refusal: Option<&'static str>,
@@ -1073,11 +866,6 @@ pub(crate) struct AppState {
     /// The session tree view option.
     pub(crate) sort: crate::store::SessionSort,
     /// The context meter's message bucket, priced up to the last message.
-    ///
-    /// The panel prices the whole transcript, and while it is open a frame
-    /// used to re-count every character of every message. Only the LAST
-    /// message can change without the window moving (a stream writes into it),
-    /// so the prefix is priced once and the tail is priced per frame.
     breakdown_cache: std::cell::RefCell<BreakdownCache>,
 }
 
@@ -1101,11 +889,6 @@ struct BreakdownCache {
 }
 
 /// Why one goal mutation was refused.
-///
-/// The reference maps every GoalError variant onto one of two direct command
-/// errors; these variants are the distinction the command needs to choose
-/// between them (a missing goal names the verb, every other rejection is the
-/// generic invalid-for-this-state message).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GoalRefusal {
     /// No current goal for an operation that requires one.
@@ -1138,9 +921,6 @@ fn goal_objective(objective: &str) -> Result<String, GoalRefusal> {
 }
 
 /// Which goal mutation a verb performed.
-///
-/// Only the edit path needs the distinction: the reference reports an edit of a
-/// completed goal as a CREATE with a fresh identity, not as an update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GoalChange {
     /// A goal was created where there was none.
@@ -1152,12 +932,6 @@ pub(crate) enum GoalChange {
 }
 
 /// The compaction record whose checkpoint the next request replays.
-///
-/// Only the NEWEST checkpoint survives on the surface: a later compaction can
-/// fold an earlier checkpoint into a fresh summary, so replaying an older one
-/// would duplicate history the model already condensed. A session whose boundary
-/// moved without a record (a hand-edited or migrated file) has no summary to
-/// replay and falls back to the plain window.
 fn replayed_checkpoint(session: &Session) -> Option<&crate::model::CompactionRecord> {
     if session.compacted == 0 {
         return None;
@@ -1166,22 +940,11 @@ fn replayed_checkpoint(session: &Session) -> Option<&crate::model::CompactionRec
 }
 
 /// The exact user-role message one compaction checkpoint replays as.
-///
-/// The framing is the shipped backend's: the preamble, a blank line, the
-/// `<compacted-summary>` tags and the model-written body. Using the agent's own
-/// renderer keeps the replay byte-identical to what the summarizer installed.
 fn replayed_checkpoint_message(record: &crate::model::CompactionRecord) -> ChatMessage {
     ChatMessage::user(agent::agent::context::render_checkpoint(&record.summary))
 }
 
 /// The transcript index a compaction marker sorts at, in the LOADED window.
-///
-/// The reference anchors it at the checkpoint event; bsh persists the GLOBAL
-/// transcript slot at commit (`after`). The window can start at `loaded_from`
-/// after a restart or a paging step, so the slot is mapped into it. A legacy
-/// record (`after == 0`) has no slot to honour, so it draws at the end - the
-/// position the reader looks at right after running the command - rather than
-/// at the very top, which is where `after`'s zero would otherwise sort it.
 pub(crate) fn compaction_marker_position(
     record: &crate::model::CompactionRecord,
     len: usize,
@@ -1195,13 +958,6 @@ pub(crate) fn compaction_marker_position(
 }
 
 /// Where the next request's stored tail starts in the loaded window.
-///
-/// `Session.compacted` is a GLOBAL transcript index. The in-memory window can
-/// start at `loaded_from` (a restart loads only the tail; paging moves the
-/// window), so treating the global index as a local slice offset would elide
-/// rows the reader still has - or keep rows that were already folded. A
-/// boundary above the window keeps the whole window; one past its end keeps
-/// nothing, leaving the checkpoint alone.
 pub(crate) fn request_start(session: &Session) -> usize {
     session
         .compacted
@@ -1210,13 +966,6 @@ pub(crate) fn request_start(session: &Session) -> usize {
 }
 
 /// The transcript slot a checkpoint event occupies.
-///
-/// The reference appends the checkpoint user/message after every event that
-/// exists at the moment it lands, so the marker belongs after the last REAL
-/// message - not after an empty assistant placeholder a live turn is about to
-/// fill. Indexing by the last row that carries text, reasoning, tools or images
-/// keeps a streaming reply BELOW the marker it follows, and puts an idle
-/// compaction at the end where the command was issued.
 fn checkpoint_slot(session: &Session) -> usize {
     crate::runtime::transcript::checkpoint_slot(session)
 }
@@ -1226,10 +975,6 @@ impl AppState {
     pub(crate) fn new() -> Self {
         let settings = Settings::load();
         let mut store = Store::open(&session_roots(&settings)).with_secrets(settings.secrets());
-        // A session whose workspace the registry no longer names is loaded and
-        // then filtered out of every sidebar row, so it is history the reader
-        // cannot reach. Attaching it to the workspace in use is the only thing
-        // that can happen to it.
         store.rehome_orphans(&settings.global.general.active_workspace);
         let mut state = Self::assemble(store, settings);
         state.reload_settings = true;
@@ -1237,15 +982,6 @@ impl AppState {
     }
 
     /// Build the state over an explicit store and the shipped defaults.
-    ///
-    /// Test-only: a scratch store is how a test keeps real session files out of
-    /// the user home, and `Settings::default()` is how it keeps that machine's
-    /// own configuration out of the assertions. Reading the real file here made
-    /// a measured copy assertion depend on the developer's language and context
-    /// budget - a green suite on one machine and a red one on the next.
-    /// `new` reads the settings first, because it needs the workspace registry
-    /// to know where the store is rooted, so it cannot come through here
-    /// without parsing the file twice.
     #[cfg(test)]
     pub(crate) fn with_store(store: Store) -> Self {
         Self::assemble(store, Settings::default())
@@ -1337,35 +1073,17 @@ impl AppState {
             turn_started: None,
             breakdown_cache: std::cell::RefCell::new(BreakdownCache::default()),
         };
-        // The registry is a fact about the launch, so it is settled before
-        // anything that depends on it reads it - a restored session is tagged
-        // with a workspace id, and the panes that show a workspace resolve that
-        // id through the registry.
         state.settings.ensure_workspace();
-        // A scratch store is a scratch home: the settings a test moves are
-        // written beside the sessions it makes, never over the user's real
-        // configuration.
         if state.store.is_scratch() {
             state.settings.save_root = Some(state.store.root().to_path_buf());
-            // A scratch home is a scratch WORKSPACE too. The first workspace a
-            // test registers comes from the process's cwd - the crate directory
-            // - and the workspace document follows the registry, so a save wrote
-            // a `.bsh/settings/settings.toml` into the checkout a reader owns.
-            // Both documents land in the scratch tree now.
             let scratch = state.store.root().to_string_lossy().to_string();
             for workspace in &mut state.settings.global.workspaces {
                 workspace.root = scratch.clone();
             }
         }
-        // The launcher's recent rows: read once, and only after a scratch
-        // store has redirected the save root, so a test cannot read or write
-        // the reader's own list.
         if let Some(path) = state.settings.launcher_recent_path() {
             state.launcher_recent = crate::recent::RecentStore::load(&path);
         }
-        // The last federation decisions, read once for the settings row: the
-        // pane must not touch the log per frame, and a launch-time read is
-        // enough to say what happened most recently.
         state.federation_recent = state
             .settings
             .federation_audit_path()
@@ -1396,19 +1114,9 @@ impl AppState {
                     .collect()
             })
             .unwrap_or_default();
-        // The vault lives beside the document this state writes, which is the
-        // scratch store for a test and the bsh data directory for the app. It
-        // starts LOCKED, whether or not the file exists.
         state.vault = crate::vault::Vault::new(state.settings.vault_path());
-        // Installed packages may contribute model providers. This is settled
-        // before anything reads the provider tree - the composer's model menu,
-        // the Models pane and every build - so a contributed endpoint is
-        // present from the first frame rather than appearing after a refresh.
         crate::caps::refresh_plugin_providers(&mut state.settings);
         state.ensure_active();
-        // A launch is also a use of the workspace it opens: seed the recent
-        // row so the launcher has the reader's own root on first run, not only
-        // after they switch away and back.
         if let Some(workspace) = state
             .settings
             .global
@@ -1431,14 +1139,7 @@ impl AppState {
                 Some(state.settings.global.general.active_workspace.clone()),
             );
         }
-        // The allowlist is read, never seeded: with no file the workspace's
-        // egress is UNRESTRICTED, and writing the starter here would flip a
-        // fresh workspace into a deny-all before its owner asked for one. The
-        // pane offers the starter as an explicit action instead.
         state.refresh_egress_allowlist();
-        // The inert authoring templates are the one thing a workspace gains
-        // without a reader action: .tpl files the reader copies. They are
-        // written only when missing, so an edit is never overwritten.
         state.ensure_workspace_templates();
         state.settings_stamp = current_settings_stamp(&state.settings);
         state.vault_stamp = file_stamp(&state.settings.vault_path());
@@ -1483,12 +1184,6 @@ impl AppState {
     }
 
     /// What one session contributes to model resolution.
-    ///
-    /// A session carries its own (provider, nickname) pair, so two chats in the
-    /// same workspace can run on different models. The pair is a reference into
-    /// the global tree and never a copy of the endpoint. A session that names
-    /// none follows the machine-wide default model; it is refused at send only
-    /// when neither names one.
     pub(crate) fn session_choice(&self, id: &str) -> crate::settings::resolve::SessionChoice {
         self.store
             .session(id)
@@ -1497,30 +1192,14 @@ impl AppState {
     }
 
     /// The values a build in the given session uses.
-    ///
-    /// The session's own choice, resolved against the global tree - one order,
-    /// read by the chip, the menu, the send gate and the agent.
     pub(crate) fn effective_in(&self, id: &str) -> crate::settings::Effective {
         self.settings.effective_for(&self.session_choice(id))
     }
 
     /// The sandbox spec the shell and the terminal share for this turn.
-    ///
-    /// The terminal pane is not a tool: it has no per-turn build, so it derives
-    /// the spec from the live policy and the session on screen instead - the
-    /// same policy, the same permission, a different tool name. Reading it here
-    /// rather than building one in the pane is what keeps the two spawn paths
-    /// on one description of what the turn may touch.
-    ///
-    /// None when no policy has been compiled yet: a pane opened before the
-    /// first build has nothing to derive from, and inventing a default would
-    /// be exactly the second source of truth this seam exists to remove.
     pub(crate) fn sandbox_spec(&self, tool: &str) -> Option<Arc<agent::sandbox::SandboxSpec>> {
         let policy = self.policy.clone()?;
         let eff = self.effective();
-        // The SAME mapping the turn's build uses, so a preset's heel/off choice
-        // reaches the pane too: heel forces confinement under full access, and
-        // off is the bare spec (only at full access).
         Some(crate::caps::sandbox_spec_for(
             &policy,
             &eff,
@@ -1530,9 +1209,6 @@ impl AppState {
     }
 
     /// The values a build for the session on screen uses.
-    ///
-    /// No session at all reads as no choice, which is also what a session that
-    /// never chose gets: an unchosen model, never a silent fallback.
     pub(crate) fn effective(&self) -> crate::settings::Effective {
         match self.active_id.as_deref() {
             Some(id) => self.effective_in(id),
@@ -1541,14 +1217,6 @@ impl AppState {
     }
 
     /// Move a legacy workspace model pair onto the session that is open.
-    ///
-    /// Settings written before the choice became session-scoped carried the
-    /// pair under the workspace's `[general]`. That document is deserialize-
-    /// only now: this reads the pair ONCE, gives it to the session on screen,
-    /// saves that session, and clears the in-memory copy so no later session
-    /// can pick it up. A session that already chose keeps its own choice.
-    ///
-    /// Returns whether a session took the pair.
     pub(crate) fn adopt_legacy_model(&mut self) -> bool {
         let pair = self.settings.workspace.general.legacy_pair();
         // Consumed either way: the pair describes the session that was open
@@ -1571,10 +1239,6 @@ impl AppState {
     }
 
     /// Whether the reference draws its hero for the active conversation.
-    ///
-    /// Measured: the hero replaces the transcript while a session exists and
-    /// has no turns, so the composer is centred and carries the hero's own
-    /// placeholder.
     pub(crate) fn hero_phase(&self) -> bool {
         self.tab == Tab::Chat
             && self
@@ -1585,11 +1249,6 @@ impl AppState {
 
     /// Create a chat in the active workspace and select it.
     /// Re-read chats another writer created or changed since the last tick.
-    ///
-    /// The Host shares this session store, so a chat the terminal created or
-    /// moved is a document here. A turn this window is running owns its row
-    /// until it settles; every other changed chat is reloaded so the sidebar
-    /// and the open transcript follow the other interface without a relaunch.
     pub(crate) fn refresh_sessions_from_disk(&mut self) -> bool {
         let (added, changed, missing) = self.store.refresh_sessions();
         let mut touched = !added.is_empty();
@@ -1603,10 +1262,6 @@ impl AppState {
             touched = true;
         }
         if !missing.is_empty() {
-            // A document another writer trashed or purged is gone from every
-            // session directory. The bin is what tells the reader it can come
-            // back; the store row goes either way so the sidebar cannot offer a
-            // chat that no longer exists.
             let binned: std::collections::HashSet<String> =
                 crate::trash::entries(&self.settings.trash_dir())
                     .into_iter()
@@ -1646,9 +1301,6 @@ impl AppState {
 
     pub(crate) fn new_session(&mut self) -> Option<String> {
         self.settings.ensure_workspace();
-        // A session is tagged with the workspace's stable id, which is the key
-        // the sidebar and the restore filter both read. Tagging it with the
-        // root would make every new session invisible to both.
         let workspace = self
             .settings
             .active_workspace()
@@ -1671,12 +1323,6 @@ impl AppState {
     }
 
     /// Reopen the session the user was last in, else the newest one here.
-    ///
-    /// The remembered id is a machine preference, so it can name a chat in a
-    /// workspace the reader has since left: the restore only accepts it while it
-    /// still belongs to the active workspace. Otherwise the newest visible chat
-    /// here wins. Several sessions may be running; this only decides which one
-    /// the window shows at launch.
     pub(crate) fn restore_session(&mut self) {
         let remembered = self
             .settings
@@ -1719,14 +1365,7 @@ impl AppState {
     }
 
     /// Reconcile the MCP pool with the servers the settings name.
-    ///
-    /// Connecting is a process spawn or an HTTP handshake, so it happens when
-    /// the configuration changes or at launch, never per frame. Servers whose
-    /// configuration is unchanged keep their live connection.
     pub(crate) fn refresh_mcp(&mut self) {
-        // The MCP HTTP path is the tool boundary's network egress. Install the
-        // same policy the turn will use BEFORE the first handshake, so a host
-        // the allowlist does not name opens no socket here either.
         let choice = self
             .active_id
             .as_deref()
@@ -1763,15 +1402,6 @@ impl AppState {
     }
 
     /// Show a session in the window.
-    ///
-    /// This is a view change, not a runtime one: another session's turn keeps
-    /// streaming, and the remembered id is a machine preference, so only the
-    /// global document is rewritten.
-    /// Release the cached History page caches of the chats the reader is not
-    /// looking at, so deep-scroll pages do not accumulate across every visited
-    /// session. The bounded transcript windows stay (a fork/branch may still
-    /// read them); a streaming session keeps its cache because its turn is
-    /// still reading and writing the log.
     fn evict_inactive_histories(&mut self, active: &str) {
         let ids: Vec<String> = self
             .store
@@ -1807,11 +1437,6 @@ impl AppState {
             self.evict_inactive_histories(id);
             self.tab = Tab::Chat;
             self.settings.global.general.active_session = id.to_string();
-            // The window follows the chat: the workspace this session belongs to
-            // becomes the active one, so `+`, the composer's workspace chip and
-            // the restore filter name the same project the transcript is running
-            // in. A turn resolves the session's own workspace regardless - this
-            // is what keeps the VIEW from pointing at another one.
             if let Some(workspace) = crate::session_access::SessionRead::new(&self.store)
                 .session(id)
                 .map(|s| s.workspace.clone())
@@ -1827,10 +1452,6 @@ impl AppState {
                 self.settings.global.general.active_workspace = workspace;
                 self.refresh_egress_allowlist();
             }
-            // Writing the whole settings file inside the click cost 32 of the
-            // 34ms a switch took (measured). Persist on the next tick instead:
-            // a crash within a few seconds reopens the previous chat, which is
-            // exactly what it showed before the click.
             self.settings_dirty = true;
         }
     }
@@ -1847,15 +1468,6 @@ impl AppState {
     }
 
     /// Move the active chat into another workspace.
-    ///
-    /// The reference's hero workspace picker reassigns the blank session it
-    /// sits under; bsh keeps the same session and moves its owning workspace,
-    /// because the chat the editor sits over already exists.
-    /// Record one launcher row and persist the list.
-    ///
-    /// The caller is the runtime, not a favorite control: opening a panel,
-    /// document or workspace is the whole gesture. A missing path (a test with
-    /// no save root) records in memory only.
     pub(crate) fn record_launcher_recent(
         &mut self,
         kind: crate::recent::RecentKind,
@@ -1888,9 +1500,6 @@ impl AppState {
 
     pub(crate) fn set_workspace(&mut self, workspace: &str) {
         self.settings.global.general.active_workspace = workspace.to_string();
-        // Re-read the new workspace's allowlist. Nothing is seeded: a missing
-        // file means the workspace is unrestricted, and the pane's explicit
-        // starter action is the only writer.
         self.refresh_egress_allowlist();
         // A workspace added before the templates existed gains them on its
         // first open; an existing edit is left alone.
@@ -1908,9 +1517,6 @@ impl AppState {
     }
 
     /// Re-read the workspace registry into the store's root map.
-    ///
-    /// Called after the registry changes: adding a workspace, deleting one. The
-    /// settings tree is the truth; the store's map only says where the files go.
     fn sync_store_roots(&mut self) {
         let pairs: Vec<(String, String)> = self
             .settings
@@ -1926,25 +1532,12 @@ impl AppState {
     pub(crate) fn adopt_workspace(&mut self, name: &str, root: &str) -> String {
         let id = self.settings.note_workspace(name, root);
         self.sync_store_roots();
-        // A live draft keeps its own copy of the registry; without this mirror
-        // the pane's next Save would hand the draft (which predates the
-        // registration) back as the committed tree. `commit_settings` also
-        // carries the registry forward, so both orders are safe.
         self.sync_workspaces_to_draft();
-        // Registration never seeds an ENFORCING file: a fresh workspace has no
-        // egress allowlist, which is the UNRESTRICTED state, and auto-writing
-        // the starter would turn that into a deny-all the reader never chose.
-        // What it does write is the three inert .tpl authoring templates, so
-        // the reader has something to copy the moment the workspace exists.
         self.ensure_templates_at(root);
         id
     }
 
     /// Copy the committed workspace registry and active id into a live draft.
-    ///
-    /// The sidebar owns the registry; a settings pane edits other fields. This
-    /// keeps the draft from resurrecting a registry that predates an adoption
-    /// on its next Save.
     pub(crate) fn sync_workspaces_to_draft(&mut self) {
         if let Some(draft) = self.draft.as_mut() {
             draft.global.workspaces = self.settings.global.workspaces.clone();
@@ -1954,10 +1547,6 @@ impl AppState {
     }
 
     /// Retitle a workspace.
-    ///
-    /// A rename is the display name alone: the id is the key every session is
-    /// tagged with and the root stays where it is, so nothing moves and no
-    /// transcript is touched.
     pub(crate) fn rename_workspace(&mut self, id: &str, name: &str) -> bool {
         let name = name.trim();
         if name.is_empty() {
@@ -1981,14 +1570,6 @@ impl AppState {
     }
 
     /// Delete a workspace from the list.
-    ///
-    /// The registry entry goes, and it takes its chats with it: leaving them
-    /// behind would hand history the reader never put there to whichever
-    /// workspace becomes active next, which reads as the chats escaping into a
-    /// neighbour. Both the workspace and every chat in it are parked first, so
-    /// the whole delete can be undone from the bin. Deleting the last workspace
-    /// leaves none, which the sidebar and the hero both handle as "no
-    /// workspace".
     #[cfg(test)]
     pub(crate) fn delete_workspace(&mut self, id: &str) -> bool {
         let Some(prepared) = self.prepare_delete_workspace(id) else {
@@ -2012,10 +1593,6 @@ impl AppState {
     }
 
     /// Collect the record, its chats and the bin path before a background park.
-    ///
-    /// Every chat's turn is stopped here, because its files are about to move
-    /// and a live turn would write a document back into the directory the
-    /// delete is emptying.
     pub(crate) fn prepare_delete_workspace(&mut self, id: &str) -> Option<PreparedWorkspace> {
         let record = self
             .settings
@@ -2055,11 +1632,6 @@ impl AppState {
     }
 
     /// Apply the registry and store changes after the park succeeded.
-    ///
-    /// The workspace's chats are already in the bin, so they are dropped from
-    /// the list here: a deleted workspace must not leave rows behind under a
-    /// neighbour's name. When the chat the shell was showing just left, the
-    /// selection moves to the first one that remains.
     pub(crate) fn finish_delete_workspace(&mut self, prepared: &PreparedWorkspace) -> bool {
         let id = prepared.record.id.as_str();
         for parked in &prepared.sessions {
@@ -2105,10 +1677,6 @@ impl AppState {
         self.settings.global.general.active_workspace = next.clone();
         self.sync_store_roots();
         if !next.is_empty() {
-            // A chat that still names the deleted workspace - one an older build
-            // left behind, or a row the park could not take - would be invisible
-            // to every row, so it follows the survivor. A delete from this build
-            // does not rely on it: its chats left with the workspace.
             self.store.rehome_orphans(&next);
         }
         let _ = self.settings.save();
@@ -2118,9 +1686,6 @@ impl AppState {
 
     /// Stop whatever one chat is running and forget the per-turn bookkeeping
     /// around it.
-    ///
-    /// Shared by a chat delete and a workspace delete, because both remove rows
-    /// that may be streaming: the turn has to stop before its files move.
     fn stop_session_turns(&mut self, id: &str) {
         if self.streams.contains_key(id) {
             self.stop(id);
@@ -2146,10 +1711,6 @@ impl AppState {
     }
 
     /// Create a chat in the named workspace and select it.
-    ///
-    /// Different from [`AppState::set_workspace`]: that one MOVES the chat under
-    /// the editor, because the hero's picker reassigns the blank session it
-    /// sits under. This one leaves every existing chat where it is.
     pub(crate) fn new_session_in(&mut self, workspace: &str) -> Option<String> {
         self.settings.global.general.active_workspace = workspace.to_string();
         self.refresh_egress_allowlist();
@@ -2158,10 +1719,6 @@ impl AppState {
     }
 
     /// Retitle a session.
-    ///
-    /// A rename is a title and nothing else: the transcript, the workspace and
-    /// the model reference stay put, and `updated_at` does not move - renaming a
-    /// conversation must not reorder the reader's list under their hand.
     pub(crate) fn rename_session(&mut self, id: &str, title: &str) {
         let title = title.trim();
         if title.is_empty() {
@@ -2203,9 +1760,6 @@ impl AppState {
     }
 
     /// Stop the turn and collect everything a background park needs.
-    ///
-    /// The in-memory removal is deliberately NOT done here: a failed park must
-    /// leave the session intact.
     pub(crate) fn prepare_delete_session(&mut self, id: &str) -> Option<PreparedSession> {
         crate::session_access::SessionRead::new(&self.store).session(id)?;
         self.stop_session_turns(id);
@@ -2259,10 +1813,6 @@ impl AppState {
     }
 
     /// Put a parked item back.
-    ///
-    /// A chat whose workspace no longer exists lands in the workspace in use - the
-    /// alternative is restoring it onto a root nobody has, which is the orphan case
-    /// the store already refuses to draw.
     pub(crate) fn restore_trashed(&mut self, path: &std::path::Path) -> bool {
         let Some(entry) = crate::trash::entries(&self.settings.trash_dir())
             .into_iter()
@@ -2294,9 +1844,6 @@ impl AppState {
                     return false;
                 }
                 self.store.insert(session);
-                // The park moved the Parquet pages into the bin, so a restore
-                // moves them back before the window is read: a chat comes out of
-                // the bin whole, whatever happened to its workspace meanwhile.
                 if !entry.envelope.log.is_empty() {
                     let parked = crate::trash::log_dir(&self.settings.trash_dir(), &entry.envelope);
                     let into = crate::history::History::dir_for(
@@ -2351,10 +1898,6 @@ impl AppState {
     }
 
     /// Delete a parked item for good.
-    ///
-    /// The bin holds a chat's pages beside its envelope and a workspace's
-    /// `.bsh` state under its root, so the purge goes through the one function
-    /// that removes both - the window's own path uses the same one.
     #[cfg(test)]
     pub(crate) fn purge_trashed(&mut self, path: &std::path::Path) -> bool {
         let Some((entry, session_dir)) = self.prepare_purge(path) else {
@@ -2364,16 +1907,6 @@ impl AppState {
         !path.exists()
     }
     /// Whether a message can be the point a branch starts from.
-    ///
-    /// Measured from the reference: branchUnavailable is set when the tail has
-    /// any later chat node, so the branch is offered on the LAST message of a
-    /// completed turn and nowhere else. A turn still streaming has no terminal
-    /// record to branch from, so its row disables the control too.
-    ///
-    /// Completion is read from the STREAM, not from a timing record: a turn that
-    /// settled before bsh measured durations is still complete, and refusing to
-    /// branch it would tie the control to a measurement rather than to the state
-    /// of the conversation.
     pub(crate) fn can_branch_at(&self, id: &str, index: usize) -> bool {
         let Some(session) = crate::session_access::SessionRead::new(&self.store).session(id) else {
             return false;
@@ -2389,12 +1922,6 @@ impl AppState {
 
     /// Branch a session at one assistant message: a new conversation holding
     /// the transcript up to and including that message.
-    ///
-    /// The reference calls this fork({ atSeq, increaseTitle: true }). The copy
-    /// is a NEW session - its own id and its own log - so pin, archive and
-    /// deletion of the original never reach it. Its title is the original's with
-    /// an incremented ordinal, which is what increaseTitle means: two branches
-    /// of one chat must not be indistinguishable in the sidebar.
     pub(crate) fn branch_session_at(&mut self, id: &str, index: usize) -> Option<String> {
         if !self.can_branch_at(id, index) {
             return None;
@@ -2431,10 +1958,6 @@ impl AppState {
     }
 
     /// The title a branch of a chat takes: the base ordinal, incremented.
-    ///
-    /// Chat becomes Chat (2), and branching either again gives Chat (3): the
-    /// highest ordinal already used in the workspace wins, so two siblings never
-    /// collide and a branch of a branch keeps counting from the same base.
     fn branch_title(&self, title: &str, workspace: &str) -> String {
         let title = title.trim();
         let base = match title.rfind(" (") {
@@ -2472,11 +1995,6 @@ impl AppState {
         format!("{base} ({})", highest + 1)
     }
     /// Branch a session: a copy of its transcript as a new conversation.
-    ///
-    /// This copies the WHOLE transcript; [`Self::branch_session_at`] is the same
-    /// operation cut at one message. The copy is a NEW session (its own id, its
-    /// own file), laid out as a sibling: pin and archive do not follow it,
-    /// because those are decisions about the original.
     pub(crate) fn fork_session(&mut self, id: &str) -> Option<String> {
         let mut forked = crate::session_access::SessionRead::new(&self.store)
             .session(id)?
@@ -2518,11 +2036,6 @@ impl AppState {
 
     /// The active workspace's filesystem root: the root the panel browses and
     /// the root the agent's own tools are confined to.
-    ///
-    /// The reference asks its remote `fileReferences` for the same tree, so the
-    /// two views agree by construction. None while no workspace is selected or
-    /// its folder has gone; a panel over none says so rather than opening on a
-    /// directory it cannot read.
     pub(crate) fn workspace_root(&self) -> Option<std::path::PathBuf> {
         let settings = &self.settings;
         settings
@@ -2541,9 +2054,6 @@ impl AppState {
                 .subagent_view_header()
                 .is_some_and(|run| run.status.is_running());
         }
-        // One lock and one lookup: this runs on the send path, per queue
-        // check, and per render, so cloning the registry's rows here made a
-        // boolean cost a transcript copy.
         if self
             .subagents
             .status(id)
@@ -2555,9 +2065,6 @@ impl AppState {
     }
 
     /// The live turn's elapsed whole seconds - the figure its running line paints.
-    ///
-    /// The pane's elapsed clock compares this against the second its last frame
-    /// painted, so the text and the repaint decision come from the same fact.
     pub(crate) fn turn_elapsed_seconds(&self) -> Option<u64> {
         Some(self.turn_started?.elapsed().as_secs())
     }
@@ -2578,12 +2085,6 @@ impl AppState {
     }
 
     /// Whether the session on screen is streaming.
-    ///
-    /// The running affordances - the composer's stop mark, the model chip's
-    /// busy dot, the command menu's stop row - describe the conversation the
-    /// reader is in, so a turn running in ANOTHER session must not paint this
-    /// one as busy. Leaving a running session used to leave every session
-    /// looking like it was running because those controls read [`Self::any_streaming`].
     pub(crate) fn active_streaming(&self) -> bool {
         self.active_id
             .as_deref()
@@ -2591,11 +2092,6 @@ impl AppState {
     }
 
     /// The background jobs of the session on screen, newest first.
-    ///
-    /// This is the reference's own scope: the header's chip and its popover
-    /// describe the conversation the reader is in, so switching sessions shows
-    /// that session's jobs and never another session's. The roster is insertion
-    /// order reversed, so the order is stable across frames.
     pub(crate) fn background_jobs(&self) -> Vec<agent::jobs::JobSummary> {
         self.active_id
             .as_deref()
@@ -2631,10 +2127,6 @@ impl AppState {
     }
 
     /// Withdraw the notice line.
-    ///
-    /// A goal state change is reported by the goal bar, so its command leaves
-    /// no line behind: keeping the previous one (often a refusal about the old
-    /// state) would contradict what the bar now shows.
     pub(crate) fn clear_notice(&mut self) {
         self.notice = None;
         self.notice_retry = None;
@@ -2661,12 +2153,6 @@ impl AppState {
     /// Stop the active session's stream.
     /// Clear a stream marker because the pump's channel ended without a
     /// terminal event (a dropped sender, not a stop or a Done).
-    ///
-    /// The marker is what `any_streaming()` reports and what keeps the shell's
-    /// elapsed clock alive, so a pump that lost its sender must not leave it
-    /// set. The ticket is the marker this pump started under: a newer turn for
-    /// the same session has a newer timestamp and is never cleared by an older
-    /// pump's tail. Returns whether this call cleared it.
     pub(crate) fn end_stream(&mut self, id: &str, ticket: Option<u64>) -> bool {
         if ticket.is_none() || self.streams.get(id) != ticket.as_ref() {
             return false;
@@ -2678,9 +2164,6 @@ impl AppState {
         if self.streams.is_empty() {
             self.turn_started = None;
         }
-        // A sender dropped by a failed task is a turn that ended without its
-        // terminal event. The journal already holds the tail, but this is the
-        // one moment it can still be folded into the log.
         if let Some(session) = crate::session_access::SessionRead::new(&self.store).session(id) {
             let _ = crate::session_access::SessionRead::new(&self.store).save(session);
         }
@@ -2703,9 +2186,6 @@ impl AppState {
         }
         self.streams.remove(id);
         self.turn_seen.remove(id);
-        // The task is aborted before it can report a withdrawal, so the rows
-        // it never answered for are put back here: an aborted turn never
-        // delivered them, and the next turn is seeded from the store.
         self.steer_mailboxes.remove(id);
         self.turn_extension_activations.remove(id);
         self.turn_agents.remove(id);
@@ -2718,10 +2198,6 @@ impl AppState {
         if let Some(session) = self.store.session_mut(id) {
             if let Some(message) = session.messages.last_mut() {
                 if message.text.is_empty() && message.error.is_none() {
-                    // A stopped turn is a cancelled turn, not an assistant
-                    // reply that happened to say an ellipsis. Marking it keeps
-                    // it out of the next request and lets the transcript say
-                    // why the turn ended.
                     message
                         .meta
                         .get_or_insert_with(crate::model::MessageMeta::default)
@@ -2738,12 +2214,6 @@ impl AppState {
     }
 
     /// Settle every running turn and persist every session.
-    ///
-    /// Runs when the window is about to close. Quitting mid-turn used to lose
-    /// the whole turn: nothing saved the stream that was in flight, and the
-    /// process exited with the turn's rows still only in memory. Each running
-    /// session is stopped (which settles its row and saves it), then every
-    /// session is saved once more so an edit outside a turn lands too.
     pub(crate) fn shutdown(&mut self) {
         let running: Vec<String> = self.streams.keys().cloned().collect();
         for id in running {
@@ -2776,9 +2246,6 @@ impl AppState {
     }
 
     /// Output rate of the streaming turn, in tokens per second.
-    ///
-    /// Only the turn in flight has a meaningful rate, so an idle session
-    /// reports none rather than a figure averaged over the past.
     pub(crate) fn tokens_per_second(&self) -> Option<u64> {
         self.turn_started?;
         let (_, completion) = self.last_usage()?;
@@ -2787,10 +2254,6 @@ impl AppState {
     }
 
     /// The model the status bar names: the last turn's, else the configured one.
-    ///
-    /// A session that switched models reports the model the newest turn ran
-    /// against; a session with no usage yet falls back to what the next turn
-    /// will be sent to, so the field is never blank while a model is set.
     #[cfg(test)]
     pub(crate) fn status_model(&self) -> Option<String> {
         let from_turn = self
@@ -2814,24 +2277,12 @@ impl AppState {
     }
 
     /// The last turn's prompt tokens as a share of the context budget.
-    ///
-    /// The reference rounds this share (`Math.round`) and caps it at 100, so a
-    /// 45.4% occupancy reads 45% in the ring and in its panel alike.
     pub(crate) fn context_percent(&self) -> Option<u64> {
         let (prompt, budget) = self.context_figures()?;
         context_share(prompt, budget)
     }
 
     /// The heuristic composition of the context the next turn would send.
-    ///
-    /// The reference's `contextBreakdown` prices its retained surface; bsh
-    /// prices the same three buckets from the effective system prompt, the tool
-    /// schemas of the last built agent and the transcript. `None` while nothing
-    /// is priced, which is when the panel falls back to the reference's single
-    /// total segment.
-    /// The subagent runs the header lists for the active conversation, newest
-    /// last. A run belongs to the session that spawned it; switching sessions
-    /// leaves it in the registry but out of this lineage.
     pub(crate) fn subagent_headers(&self) -> Vec<crate::subagent::SubagentHeader> {
         match self.active_id.as_deref() {
             Some(id) => self.subagents.headers_for(id),
@@ -2840,18 +2291,12 @@ impl AppState {
     }
 
     /// The selected child's cheap row - title, status and usage only.
-    ///
-    /// The header renders this several times a frame; it must not clone the
-    /// child's transcript to learn a title.
     pub(crate) fn subagent_view_header(&self) -> Option<crate::subagent::SubagentHeader> {
         let id = self.subagent.as_ref()?.id.as_str();
         self.subagents.header(id)
     }
 
     /// The selected child's full registry row, transcript included.
-    ///
-    /// Only the preview rebuild needs this, and it runs on the child clock (or
-    /// when the view opens), never on the render path.
     pub(crate) fn subagent_view_run(&self) -> Option<crate::subagent::SubagentRun> {
         let id = self.subagent.as_ref()?.id.as_str();
         self.subagents.run(id)
@@ -2904,15 +2349,7 @@ impl AppState {
     }
 
     /// Rebuild the Session model after a child turn appends or finishes.
-    ///
-    /// The run's revision is the change signal: the child clock calls this ten
-    /// times a second while a view is open, and most of those ticks carry no
-    /// new token. Rebuilding the whole preview Session on an unchanged revision
-    /// copied the transcript for nothing.
     pub(crate) fn refresh_subagent_preview(&mut self) {
-        // The header's revision is the change signal, read before any
-        // transcript is cloned: a tick that carries no new token (most of them)
-        // must not copy the child's history to discover that.
         let Some(header) = self.subagent_view_header() else {
             return;
         };
@@ -2947,10 +2384,6 @@ impl AppState {
     /// Write every changed child run as a normal Session: JSON document plus
     /// the same Parquet transcript log a parent conversation uses.
     pub(crate) fn persist_subagents(&mut self) {
-        // Only the cheap rows are read here: this runs on the one-second jobs
-        // clock for the whole life of the app, and cloning every child
-        // transcript each second was the cost that made an idle window copy
-        // history it never wrote.
         let headers = self.subagents.headers();
         for header in &headers {
             // The log is append-only; a partial in-place row cannot update
@@ -3031,9 +2464,6 @@ impl AppState {
         // lowers it at the same moment the context actually shrinks.
         let len = session.messages.len();
         let start = request_start(session);
-        // Everything except the last message is stable while only that message
-        // streams, so its price is kept and the tail is priced per frame. A new
-        // turn or a compaction moves `priced`, and the prefix is rebuilt once.
         let priced = len.saturating_sub(1).max(start);
         let prefix_total = {
             let mut cache = self.breakdown_cache.borrow_mut();
@@ -3098,12 +2528,6 @@ impl AppState {
     }
 
     /// Begin a turn in one session, with the prompt row's images.
-    ///
-    /// The scheduler runs a task in the session it was created in and the queue
-    /// drains into the session whose turn just ended, so neither is necessarily
-    /// the one on screen. The events fold into that session either way, so a
-    /// reader who opens it sees the turn. `None` when the session is gone, which
-    /// is what tells the caller to switch the task off.
     pub(crate) fn begin_turn_in_with_images(
         &mut self,
         session_id: &str,
@@ -3113,11 +2537,6 @@ impl AppState {
         // A terminal settings write is a file write; the next window turn uses
         // the same configuration the Host just resolved.
         self.refresh_settings_from_disk();
-        // The Host writes this same lock file. A chat already running a turn in
-        // the terminal is left alone: one transcript cannot have two writers.
-        // A second turn in the same window reuses the lock the first one holds;
-        // the composer and queue already refuse that path, and a test that
-        // folds two turns' events does not need a second OS lock.
         let turn_guard = if self.turn_guards.contains_key(session_id) {
             None
         } else {
@@ -3127,18 +2546,9 @@ impl AppState {
             };
             Some(guard)
         };
-        // The ceiling belongs to the session the turn is FOR, not to whichever
-        // chat happens to be on screen: the queue and the scheduler open turns
-        // in other sessions.
         let budget = self.effective_in(session_id).context_budget;
         let id = session_id.to_string();
-        // One clock for the turn: the trajectory places the user row at the
-        // submission and the assistant row at the same instant, so the input
-        // lane measures the wait for the reply and the model lane the reply.
         let opened = now_ms();
-        // The request starts where the last compaction left it: the elided rows
-        // stay in the transcript but leave the context, behind a one-line note
-        // that says how many there were.
         let transcript = {
             let session = crate::session_access::SessionRead::new(&self.store).session(&id)?;
             self.request_transcript(session)
@@ -3156,11 +2566,6 @@ impl AppState {
             session.messages.push(row);
             session.updated_at = now();
         }
-        // Persist the prompt BEFORE the reply row exists. The log gains the
-        // user row by an append (never a rewrite), and the document gains the
-        // title. A kill between the send and the first token then still keeps
-        // what the reader typed, and the journal below only has to carry the
-        // one row that is still changing.
         self.save_session(&id);
         let tail = {
             let session = self.store.session_mut(&id)?;
@@ -3182,16 +2587,6 @@ impl AppState {
     }
 
     /// Begin a GOAL round: the continuation of an ongoing goal.
-    ///
-    /// The difference from [`Self::begin_turn_in`] is what the transcript shows.
-    /// A goal round has no human prompt: the model receives the round
-    /// instruction as its input, and the session grows only the assistant
-    /// placeholder the stream writes into. So a running goal reads as the agent
-    /// continuing its own work rather than as somebody typing to it, which is
-    /// the same shape the reference's goal context has.
-    ///
-    /// Returns `None` when the goal is gone, settled, paused, exhausted, or the
-    /// session is already streaming.
     pub(crate) fn begin_goal_turn_in(
         &mut self,
         session_id: &str,
@@ -3230,9 +2625,6 @@ impl AppState {
             session.updated_at = now();
             session.loaded_from + session.messages.len() - 1
         };
-        // The round's advance is a document fact, so only the document is
-        // written here: writing the placeholder into the log too would make
-        // the turn's terminal save rewrite the whole log to update one row.
         if let Some(session) =
             crate::session_access::SessionRead::new(&self.store).session(session_id)
         {
@@ -3252,16 +2644,6 @@ impl AppState {
     }
 
     /// Attach the plan store a turn about to start writes through.
-    ///
-    /// The store is shared with the `update_plan` tool, so the panel can read
-    /// a running turn's plan live instead of waiting for the turn to end.
-    ///
-    /// A build starts with an EMPTY store and [`Self::finish_plan`] writes that
-    /// store back onto the session, so attaching it raw erased a plan the turn
-    /// never touched: measured, a long turn that never called `update_plan`
-    /// took the session's six items to none. The session's saved copy seeds an
-    /// empty store; a store the model already wrote is left alone, so an
-    /// explicit clear stays a clear.
     pub(crate) fn attach_plan(&mut self, id: &str, store: PlanStore) {
         if store.items().is_empty()
             && let Some(saved) = crate::session_access::SessionRead::new(&self.store)
@@ -3275,21 +2657,11 @@ impl AppState {
     }
 
     /// Attach the goal store a turn about to start writes through.
-    ///
-    /// The store is shared with the `get_goal` / `update_goal` tools; the
-    /// transition the model records is settled when the turn ends. A session
-    /// without a goal attaches nothing, which is why the tools are absent from
-    /// that turn's request.
     pub(crate) fn attach_goal(&mut self, id: &str, store: GoalStore) {
         self.goals.insert(id.to_string(), store);
     }
 
     /// The note a turn carries when it resumes work the reader stopped.
-    ///
-    /// The evidence is the transcript itself: a stopped turn keeps its rows and
-    /// tool results, so the note points at them instead of asking the model to
-    /// rebuild them. Only the immediately preceding stopped turn counts, and
-    /// only for a continuation message.
     pub(crate) fn resume_note(&self, text: &str) -> Option<&'static str> {
         if !is_continuation(text) {
             return None;
@@ -3304,9 +2676,6 @@ impl AppState {
     }
 
     /// The plan to render for one session.
-    ///
-    /// A running turn reads through its live store; otherwise the copy its
-    /// last finished turn saved is used, which is what survives a restart.
     pub(crate) fn plan_items(&self, id: &str) -> Vec<PlanItem> {
         self.plans.get(id).map(PlanStore::items).unwrap_or_else(|| {
             self.store
@@ -3317,9 +2686,6 @@ impl AppState {
     }
 
     /// Save a finished turn's plan onto its session and drop the live store.
-    ///
-    /// Also runs for a stream that ends without a terminal event (a stop),
-    /// which is why it tolerates a store that is already gone.
     pub(crate) fn finish_plan(&mut self, id: &str) {
         let Some(store) = self.plans.remove(id) else {
             return;
@@ -3332,11 +2698,6 @@ impl AppState {
     }
 
     /// Open the exact-change runtime for a turn about to start.
-    ///
-    /// The runtime is shared with the file tools for the turn's lifetime and
-    /// removed when the turn settles. A workspace with no root, or a filesystem
-    /// error, disables capture for this turn rather than failing the send: a
-    /// review is additive, and the turn still runs without it.
     pub(crate) fn begin_review(&mut self, session: &str) -> Option<Arc<ReviewRuntime>> {
         let root = self.workspace_root()?;
         match ReviewRuntime::new(&root, session) {
@@ -3389,9 +2750,6 @@ impl AppState {
     }
 
     /// Record the task attempt that produced a changeset.
-    ///
-    /// The manifest may not exist until the first tool call, so the link waits
-    /// in memory and is written when the turn seals.
     pub(crate) fn link_review_task(&mut self, change_set_id: &str, task: &str, attempt: &str) {
         self.review_links.insert(
             change_set_id.to_string(),
@@ -3433,9 +2791,6 @@ impl AppState {
     }
 
     /// Set, replace or clear one session's goal.
-    ///
-    /// Test-only: the product paths are the typed verbs (so a refusal can be
-    /// reported) and the note editor (which never clears).
     #[cfg(test)]
     pub(crate) fn set_goal(&mut self, id: &str, objective: Option<&str>) -> bool {
         let Some(objective) = objective else {
@@ -3448,9 +2803,6 @@ impl AppState {
     }
 
     /// Create and arm a goal, or replace a completed one with a fresh identity.
-    ///
-    /// An unfinished goal must be edited, paused, resumed, blocked or cleared
-    /// before another takes its place, which is the reference's create rule.
     pub(crate) fn create_goal(
         &mut self,
         id: &str,
@@ -3488,10 +2840,6 @@ impl AppState {
     /// Rewrite a goal's objective without changing its phase, activation or
     /// round count. A COMPLETED goal is replaced by a fresh one, which is the
     /// reference's rule for /goal edit <objective>.
-    ///
-    /// The identity is preserved and the revision is bumped, so a round that
-    /// started under the old objective may finish but its settlement is stale
-    /// and the edited goal is left exactly as the operator wrote it.
     pub(crate) fn edit_goal(
         &mut self,
         id: &str,
@@ -3518,9 +2866,6 @@ impl AppState {
                     return Err(GoalRefusal::Missing);
                 };
                 goal.objective = objective;
-                // Editing preserves the identity but invalidates every round
-                // that captured the previous revision: its late completion or
-                // blocker must not settle onto the rewritten goal.
                 goal.bump_revision();
                 goal.sanitize();
             }
@@ -3555,12 +2900,6 @@ impl AppState {
     }
 
     /// Pause an active goal and disarm it, keeping the durable phase.
-    ///
-    /// In-flight policy (issue #289): a round already streaming is allowed to
-    /// finish, but pausing bumps the goal revision, so that round's
-    /// completion or blocker is discarded at settlement and it can neither
-    /// re-arm nor continue the goal. Pausing is therefore effective
-    /// immediately even though the model request itself is not cancelled.
     pub(crate) fn pause_goal(&mut self, id: &str) -> Result<(), GoalRefusal> {
         {
             let Some(session) = self.store.session_mut(id) else {
@@ -3580,11 +2919,6 @@ impl AppState {
 
     /// Resume a paused, blocked or disarmed goal and arm it, provided its round
     /// cap still has room.
-    ///
-    /// Resuming bumps the revision as well: only a round started after this
-    /// call can settle, so a disarmed round's late result cannot become the
-    /// resumed goal's outcome. Resuming an active ARMED goal is refused, which is
-    /// the reference's already-active-and-armed rejection.
     pub(crate) fn resume_goal(&mut self, id: &str) -> Result<(), GoalRefusal> {
         {
             let Some(session) = self.store.session_mut(id) else {
@@ -3606,10 +2940,6 @@ impl AppState {
     /// or cancelled round leaves the goal where it is and disarms it, which is
     /// the reference driver's rule; the reader resumes explicitly.
     pub(crate) fn disarm_goal(&mut self, id: &str) -> bool {
-        // A failure callback belongs to the round that was running. If an
-        // operator has paused, edited, cleared or resumed since that round
-        // started, its fence is stale and its failure must not disarm the
-        // replacement goal.
         let round_fence = self.goals.get(id).and_then(GoalStore::fence);
         let changed = {
             let Some(session) = self.store.session_mut(id) else {
@@ -3637,10 +2967,6 @@ impl AppState {
     }
 
     /// Record a policy-owned blocker on an active goal and disarm it.
-    ///
-    /// The round driver uses this at the cap: the reference leaves a durable
-    /// blocked goal with the stable code round-limit rather than an active goal
-    /// that silently stops advancing.
     pub(crate) fn block_goal(&mut self, id: &str, code: &str, message: &str) -> bool {
         let changed = {
             let Some(session) = self.store.session_mut(id) else {
@@ -3662,19 +2988,9 @@ impl AppState {
     }
 
     /// Apply the settle transition a running turn's goal tools recorded.
-    ///
-    /// The model writes through a [`GoalStore`] on the runner thread; the
-    /// durable goal stays this store's own. Applying the recorded transition
-    /// here, at the turn's end, is what lets the goal loop see a completed or
-    /// blocked goal and stop instead of starting round n+1. A turn that
-    /// recorded nothing leaves the goal untouched (it stays active for the next
-    /// round), and the turn's store is dropped either way.
     pub(crate) fn settle_goal(&mut self, id: &str) -> Option<GoalSettle> {
         let store = self.goals.remove(id)?;
         let settle = store.take_settle()?;
-        // A completion is only honest when the goal's latest change was
-        // followed by a check - in this round or a later one; otherwise the
-        // goal blocks with the missing evidence named.
         self.record_goal_progress(id);
         let fence = store.fence()?;
         // A fresh process has no in-memory cache; the durable record, keyed by
@@ -3700,11 +3016,6 @@ impl AppState {
             }
             other => other,
         };
-        // Fence the settlement by the identity/revision the round started
-        // under. Pause, edit, clear or resume while the round was running
-        // bumps the durable revision (or replaces the identity), so a late
-        // completion or blocker is discarded here instead of mutating a goal
-        // the operator has since changed. None means "not applied".
         let changed = {
             let session = self.store.session_mut(id)?;
             let goal = session.goal.as_mut()?;
@@ -3730,12 +3041,6 @@ impl AppState {
     }
 
     /// Remove the current goal while retaining the session's history.
-    ///
-    /// A round already running keeps its store until it ends, but the durable
-    /// goal it would settle onto is gone; a goal created afterwards has a fresh
-    /// identity, so the old round's fence cannot match it and its late
-    /// completion, blocker or failure callback is discarded rather than
-    /// applied to the replacement.
     pub(crate) fn clear_goal(&mut self, id: &str) -> bool {
         self.goal_progress.remove(id);
         self.store.clear_goal_progress(id);
@@ -3752,11 +3057,6 @@ impl AppState {
 
     /// Submit the attachments a successful create or edit admitted as ONE
     /// ordinary user message ahead of the goal's next round.
-    ///
-    /// The reference submits the blocks in selection order plus the fixed text
-    /// naming their role, so later goal rounds read them from ordinary session
-    /// history. The goal record stores no attachment state. Returns false when
-    /// there is nothing to submit or the session is gone.
     pub(crate) fn append_goal_attachments(&mut self, id: &str, attachments: &[Attachment]) -> bool {
         if attachments.is_empty() {
             return false;
@@ -3820,51 +3120,20 @@ impl AppState {
     }
 
     /// The recent tail a compaction keeps verbatim, in estimated tokens.
-    ///
-    /// The manual command asks for ZERO, which is the shipped contract's own
-    /// rule: `/compact` condenses everything it safely can rather than waiting
-    /// for pressure, so the boundary walks back to the head and then forward to
-    /// the nearest tool-pairing balanced cut. The number here is the fallback
-    /// the automatic pre-send path prices a tail with.
     pub(crate) const COMPACT_RETAIN: usize = 0;
 
     /// Whether one session has older history a compaction could fold.
-    ///
-    /// The command asks this before building an agent, so "nothing to compact"
-    /// costs no request at all. The question is the SAME one the summarizer
-    /// answers - the priced, pairing-aware selection - so the gate cannot
-    /// promise a compaction the selection then refuses.
     pub(crate) fn has_compactable_history(&self, id: &str) -> bool {
         crate::session_access::SessionRead::new(&self.store)
             .session(id)
             .is_some_and(|session| {
-                // The SAME window the summarizer will be handed: a replayed
-                // checkpoint plus the rows after the boundary. Asking the whole
-                // on-screen transcript would promise a fold that the selection
-                // then refuses once every foldable row has already left context.
                 let window = self.request_transcript(session);
                 crate::caps::compactable_span(&window, Self::COMPACT_RETAIN).is_some()
             })
     }
 
     /// Mark one session's older history as folded into a checkpoint.
-    ///
-    /// The transcript is untouched: every row stays on screen. The next
-    /// request starts after the folded span and carries the checkpoint the
-    /// model wrote as its first message, so nothing has to be synthesized.
-    ///
-    /// `start` is a GLOBAL transcript index: the first message the next request
-    /// still carries, counted from the start of the log rather than from the
-    /// loaded window. The caller derives it from the same span the summarizer
-    /// was handed, so the two cannot disagree - and a restart or a page cannot
-    /// shift it.
-    ///
-    /// Returns how many messages left the context.
     pub(crate) fn mark_compacted(&mut self, id: &str, start: usize) -> usize {
-        // A fold may only replace rows the summarizer was handed. Rows between
-        // the boundary and the loaded window are on disk, not in memory; a
-        // boundary that jumped over them would discard the requests among them
-        // without a summary ever seeing them.
         if self.store.unfolded_rows(id) > 0 {
             return 0;
         }
@@ -3885,12 +3154,6 @@ impl AppState {
     }
 
     /// Record one compaction on its session.
-    ///
-    /// The transcript rows that were folded away stay on screen, so this is
-    /// what lets the reader see that a compaction happened, how much history it
-    /// condensed, and what the model was told in its place. The marker is drawn
-    /// at the checkpoint event (after the retained tail), which is the slot the
-    /// reference anchors it to; the Trajectory tab lists the same record.
     pub(crate) fn archive_checkpoint(&mut self, id: &str, report: CompactionReport) {
         {
             let Some(session) = self.store.session_mut(id) else {
@@ -3910,12 +3173,6 @@ impl AppState {
 
     /// Install one landed manual checkpoint: move the boundary, record the
     /// marker, and drop the command row the marker replaces.
-    ///
-    /// This is the reference's commit step exactly once: `mark_compacted` is the
-    /// surface replacement, `archive_checkpoint` is the visible marker, and
-    /// clearing `compact_command` is the `CompactionCommandCard` rule that the
-    /// landed item takes the command card's place. Returns 0 when the boundary
-    /// did not move, which means there is nothing to record.
     pub(crate) fn land_manual_compaction(
         &mut self,
         id: &str,
@@ -3932,26 +3189,11 @@ impl AppState {
     }
 
     /// The transcript one session's next request starts from.
-    ///
-    /// The reference replaces the shadowed surface span with ONE user-role
-    /// checkpoint message and derives the request from it, so the next model
-    /// call starts with the summary and then the retained tail. bsh keeps every
-    /// folded row on screen and rebuilds that same request here: the newest
-    /// `CompactionRecord` supplies the framed checkpoint, and the stored tail
-    /// begins at the global `session.compacted` mapped into the loaded window.
-    /// Because both halves are derived from the same durable record, the
-    /// boundary and the summary cannot drift apart across a reload or a page.
     pub(crate) fn request_transcript(&self, session: &Session) -> Vec<ChatMessage> {
         crate::runtime::transcript::request_transcript(session)
     }
 
     /// The request transcript, minus the rows a send just appended.
-    ///
-    /// `begin_turn_in_with_images` appends the prompt and its placeholder to
-    /// the stored transcript; the window handed to the runner predates them, so
-    /// a compaction that reloads older pages has to rebuild the same view. The
-    /// trailing rows are dropped by count because they are the newest rows, and
-    /// the runner passes the prompt as the turn's input rather than history.
     pub(crate) fn request_transcript_before(
         &self,
         id: &str,
@@ -3969,12 +3211,6 @@ impl AppState {
     }
 
     /// Map a summarizer span onto the stored transcript.
-    ///
-    /// `removed` is the number of messages the agent was handed and
-    /// `replayed` how many of those were a synthesized checkpoint rather than
-    /// stored rows (0 or 1). The result is the GLOBAL index of the first
-    /// message the next request keeps; with every stored row removed it is the
-    /// end of the window, so the checkpoint alone is the new context.
     pub(crate) fn compaction_boundary(session: &Session, removed: usize, replayed: usize) -> usize {
         let start = request_start(session);
         let stored = removed.saturating_sub(replayed);
@@ -3998,10 +3234,6 @@ impl AppState {
     }
 
     /// Mark the start of one `/compact` command, as the transcript row.
-    ///
-    /// The reference appends `command/run` and draws a running command card;
-    /// this is the same lifecycle step on the one row bsh persists. Returns
-    /// false when the session is gone.
     pub(crate) fn begin_compact_command(&mut self, id: &str) -> bool {
         let Some(session) = self.store.session_mut(id) else {
             return false;
@@ -4015,9 +3247,6 @@ impl AppState {
     }
 
     /// Record the text one `/compact` command ended with.
-    ///
-    /// `error` is the reference's own `kind` mapping: `error` draws the
-    /// summary in the failure colour, `success` in the quiet one.
     pub(crate) fn finish_compact_command(
         &mut self,
         id: &str,
@@ -4064,12 +3293,6 @@ impl AppState {
 
     /// Whether the next request has reached the automatic compaction threshold,
     /// and the token tail to keep if it has.
-    ///
-    /// The reference measures the latest routed request's canonical envelope
-    /// once per step and triggers above `floor(min(W * 0.8, W - O - B))`. bsh
-    /// prices the same three buckets (system prompt, tool schemas, messages)
-    /// against the configured ceiling, and returns `None` below it or when
-    /// auto-compaction is switched off with a zero budget.
     pub(crate) fn auto_compaction_retain(
         &self,
         id: &str,
@@ -4089,15 +3312,6 @@ impl AppState {
     }
 
     /// Fold one automatic compaction into its session.
-    ///
-    /// The runner reports what the summarizer removed from the request window
-    /// it was handed; this installs the same boundary on the stored transcript,
-    /// records the marker the reader sees, and clears any stale manual row. The
-    /// title the transcript draws comes from `manual` being false, which is the
-    /// reference's automatic-vs-command distinction.
-    ///
-    /// Returns the number of messages the context shed, or 0 when there was
-    /// nothing to fold.
     pub(crate) fn land_automatic_compaction(
         &mut self,
         id: &str,
@@ -4135,17 +3349,11 @@ impl AppState {
     }
 
     /// Whether one session already has a submission waiting for its turn.
-    ///
-    /// The reference's manual compaction requires an idle agent with no waking
-    /// queued work, so the command's busy gate reads this beside the stream and
-    /// compaction registries.
     pub(crate) fn has_queued(&self, id: &str) -> bool {
         self.inbox.get(id).is_some_and(|queue| !queue.is_empty())
     }
 
     /// Queue a message for a session whose turn is already running.
-    ///
-    /// Returns the row's identity, which is what its own edit and remove act on.
     pub(crate) fn enqueue(&mut self, id: &str, text: String, attachments: Vec<Attachment>) -> u64 {
         self.inbox_seq += 1;
         let seq = self.inbox_seq;
@@ -4191,9 +3399,6 @@ impl AppState {
     }
 
     /// Replace one queued message's text, which is a row's own save.
-    ///
-    /// Only the text changes, which is also the reference's rule: a row that
-    /// carries an image is not editable in place.
     pub(crate) fn edit_queued(&mut self, id: &str, seq: u64, text: String) {
         if let Some(queue) = self.inbox.get_mut(id)
             && let Some(queued) = queue.iter_mut().find(|queued| queued.seq == seq)
@@ -4203,10 +3408,6 @@ impl AppState {
     }
 
     /// Take one queued message off the dock by its identity.
-    ///
-    /// The row leaves the dock the moment the reader asks for it, so a steer
-    /// that the turn cannot honour has to be able to put it back - which is
-    /// what [`Self::restore_queued`] is for.
     pub(crate) fn take_queued(&mut self, id: &str, seq: u64) -> Option<Queued> {
         let queue = self.inbox.get_mut(id)?;
         let index = queue.iter().position(|queued| queued.seq == seq)?;
@@ -4219,9 +3420,6 @@ impl AppState {
     }
 
     /// Put a queued row back in its identity order.
-    ///
-    /// Inserting by ticket rather than appending restores the row where it
-    /// was, so a withdrawal cannot reorder the messages around it.
     pub(crate) fn restore_queued(&mut self, id: &str, queued: Queued) {
         let queue = self.inbox.entry(id.to_string()).or_default();
         let index = queue
@@ -4237,17 +3435,11 @@ impl AppState {
     }
 
     /// Attach the agent a newly spawned turn runs.
-    ///
-    /// The steer path resolves a `/name` gesture against the SAME build the
-    /// turn sent with, so a skill the reader invoked in the steer loads
-    /// exactly as it would in a fresh turn.
     pub(crate) fn attach_turn_agent(&mut self, id: &str, agent: Arc<agent::Agent>) {
         self.turn_agents.insert(id.to_string(), agent);
     }
 
     /// The agent a session's running turn was built with.
-    ///
-    /// Keep extension Fiber handles alive for the same duration as this turn.
     pub(crate) fn attach_turn_extensions(
         &mut self,
         id: &str,
@@ -4260,27 +3452,16 @@ impl AppState {
     }
 
     /// The agent a session's running turn was built with.
-    ///
-    /// None for an idle session: there is no live build to ask, and the next
-    /// turn's own build answers instead.
     pub(crate) fn turn_agent(&self, id: &str) -> Option<Arc<agent::Agent>> {
         self.turn_agents.get(id).cloned()
     }
 
     /// The steer mailbox of a session whose turn is running.
-    ///
-    /// None for an idle session: a queued row there is an ordinary send, not a
-    /// message into a mailbox nobody will drain.
     pub(crate) fn steers(&self, id: &str) -> Option<Arc<SteerMailbox>> {
         self.steer_mailboxes.get(id).cloned()
     }
 
     /// The rows this session has steered and is still waiting to have taken.
-    ///
-    /// The dock draws one disabled "Sending…" echo per row: it left the queue
-    /// when the reader pressed Send now, but the turn has not admitted it yet,
-    /// and the reference shows that pending span rather than dropping the row
-    /// out of sight.
     pub(crate) fn pending_steers(&self, id: &str) -> Vec<&Queued> {
         let mut rows: Vec<&Queued> = self
             .steering
@@ -4310,10 +3491,6 @@ impl AppState {
     }
 
     /// Put back every steering row this session never got an answer for.
-    ///
-    /// The runner reports a withdrawal BEFORE the terminal event, so an entry
-    /// still here when the turn ends means its delivery report was lost - the
-    /// row goes back rather than vanishing with the turn.
     fn restore_orphan_steers(&mut self, id: &str) {
         let orphans: Vec<u64> = self
             .steering
@@ -4330,14 +3507,6 @@ impl AppState {
 
     /// Record a steered message in the transcript at the point the turn took
     /// it.
-    ///
-    /// The running assistant row is closed at this instant, the message becomes
-    /// a STEERING user row, and a fresh assistant row takes over: tokens after
-    /// the interjection belong after it. The two assistant rows are the two
-    /// assistant turns the running loop really produced - the request history
-    /// alternates assistant, user, assistant - and the steering flag is what
-    /// keeps the rail, the trajectory and the turn count treating the whole
-    /// span as ONE turn.
     fn land_steered(&mut self, id: &str, ticket: u64) {
         let Some(steering) = self.steering.remove(&ticket) else {
             return;
@@ -4363,9 +3532,6 @@ impl AppState {
             session.updated_at = now();
         }
         self.save_session(id);
-        // The turn now writes into a NEW assistant row. The journal's base
-        // follows it: continuing to journal the closed row would overwrite
-        // the steering row on recovery.
         if let Some(session) = crate::session_access::SessionRead::new(&self.store).session(id) {
             let tail = session.loaded_from + session.messages.len() - 1;
             self.inflight_tails.insert(id.to_string(), tail);
@@ -4414,13 +3580,6 @@ impl AppState {
                 self.turn_seen.insert(id.to_string(), seen);
             }
         }
-        // An automatic compaction lands BEFORE the turn's first token: the
-        // runner summarizes the over-threshold window and reports the span it
-        // removed. The boundary and the marker are installed here, so the
-        // request already streaming carries the checkpoint and the reader sees
-        // the same "Context compacted" row a later reload restores. There is no
-        // notice: the reference draws the marker in the transcript, not a
-        // status line.
         if let AgentEvent::AutoCompacted {
             before,
             dropped,
@@ -4434,10 +3593,6 @@ impl AppState {
         if let AgentEvent::ContextInjected { injections } = &event {
             self.record_prompt_injections(id, injections);
         }
-        // An ask_user call presents its question as buttons on the assistant
-        // row: the call carries the shape, the result confirms it landed. The
-        // parse is shared with the terminal's card, so the two interfaces
-        // cannot disagree about which items count as a question.
         if let AgentEvent::ToolCall { name, args } = &event
             && name == "ask_user"
             && let Some(block) = crate::model::QuestionBlock::from_tool_args(args)
@@ -4454,9 +3609,6 @@ impl AppState {
         {
             last.question = Some(block);
         }
-        // A steered message and a withdrawn one are transcript/queue events,
-        // not stream deltas: they touch no message the turn is filling in, so
-        // they are handled before the store borrow below.
         if let AgentEvent::Steered { ticket } = &event {
             self.land_steered(id, *ticket);
             return;
@@ -4465,9 +3617,6 @@ impl AppState {
             self.restore_steer(*ticket);
             return;
         }
-        // An action turn that produced no successful tool call is reported
-        // where the reader is looking: the status row names it instead of
-        // leaving the fact in a log the reader never opens.
         if let AgentEvent::ActionMissed {
             tool_calls,
             failures,
@@ -4481,9 +3630,6 @@ impl AppState {
                     ("failures", failures.to_string()),
                 ],
             );
-            // The reader's own words, so the retry control resends the request
-            // once the environment has been fixed instead of making them retype
-            // it. The message is the last user row, not a re-serialized prompt.
             let prompt = self
                 .store
                 .session(id)
@@ -4514,9 +3660,6 @@ impl AppState {
         // One clock for the event: it stamps a call's start, the turn's first
         // output, and - on the terminal event - the turn's settled span.
         let at = now_ms();
-        // The usage that lands belongs to the model the turn was sent to. Only a
-        // Usage event reads it: resolving the settings for every streamed text
-        // delta was work the event could not use.
         let model = matches!(event, AgentEvent::Usage { .. })
             .then(|| self.effective_in(id).model)
             .unwrap_or_default();
@@ -4528,9 +3671,6 @@ impl AppState {
                 AgentEvent::Text(text) => {
                     if let Some(message) = session.messages.last_mut() {
                         message.text.push_str(&text);
-                        // The timeline, so the transcript draws the reply in the
-                        // order it arrived instead of all thinking, then all text,
-                        // then all steps.
                         message.note_content(text.len());
                         note_first_output(message, at);
                     }
@@ -4593,11 +3733,6 @@ impl AppState {
                 | AgentEvent::SteerWithdrawn { .. }
                 | AgentEvent::ActionMissed { .. }
                 | AgentEvent::ContextInjected { .. } => {}
-                // A turn that ends with nothing to show is a failure the
-                // reader must see. A reasoning model can spend every step in
-                // `reasoning_content` and never write an answer; the engine
-                // nudges once, and when even that comes back blank the turn
-                // closes on silence that reads as a hung app.
                 AgentEvent::Done => {
                     if let Some(message) = session.messages.last_mut()
                         && message.text.is_empty()
@@ -4619,9 +3754,6 @@ impl AppState {
             if self.was_goal_round(id) {
                 self.record_goal_progress(id);
             }
-            // A check counts for the step it ran under even when the turn
-            // itself was stopped or failed; only closing the step waits for a
-            // Done turn.
             self.remember_plan_check(id);
             if completed {
                 self.reconcile_plan(id);
@@ -4639,9 +3771,6 @@ impl AppState {
             self.turn_started = None;
             self.finish_review(id);
             self.refresh_policy_audit();
-            // Bound the live window like a restored one: paging trims at the
-            // same ceiling, but a session that only streams never pages. Done
-            // before the save, so the file carries the bounded window too.
             self.trim_settled_window(id);
             // Persist the audit counters before the session is written: the
             // Audit tab reads them instead of walking the log.
@@ -4656,12 +3785,6 @@ impl AppState {
     }
 
     /// Bound one settled session's window to the paging ceiling.
-    ///
-    /// `Store::trim_front` runs when a page of older rows arrives, so a restored
-    /// session is bounded by construction; a live session that streams for days
-    /// never pages and would otherwise keep every row it ever wrote. A settled
-    /// turn is the moment to drop the front: nothing in flight reads it, the log
-    /// still holds it, and paging brings it back.
     fn trim_settled_window(&mut self, id: &str) -> usize {
         if self.is_streaming(id) || self.is_compacting(id) {
             return 0;
@@ -4672,10 +3795,6 @@ impl AppState {
 
     /// Fold the rows added since the last settled turn into the session's
     /// persisted audit counters.
-    ///
-    /// Only NEW rows are walked, so the cost follows one turn, not the whole
-    /// log; the result is saved with the session and read by the Audit tab.
-    /// Whether this session's current turn is a goal round.
     pub(crate) fn was_goal_round(&self, id: &str) -> bool {
         self.goal_rounds.contains(id)
     }
@@ -4688,14 +3807,6 @@ impl AppState {
 
     /// Fold this round's change and check into the goal's progress.
     /// Mark the step this turn finished as completed when the model forgot.
-    ///
-    /// A turn that changed a file or ran the check and never called
-    /// `update_plan` leaves its in-progress step stale; the host closes that
-    /// step and advances the next pending one, so the next turn's plan block
-    /// does not describe finished work as running.
-    /// Remember that the current plan step has been checked, even on a turn
-    /// that did not complete; the reconciler may close the step on a later
-    /// Done turn.
     fn remember_plan_check(&mut self, id: &str) {
         let Some(store) = self.plans.get(id) else {
             return;
@@ -4736,9 +3847,6 @@ impl AppState {
         }
         let verified = self.round_verified(id);
         let mut evidence = turn_evidence(tools, verified);
-        // The check belongs to the step that was current when it ran, not only
-        // to the turn that ended: remember it across turns until the step
-        // changes.
         let current = items
             .iter()
             .find(|item| item.status == PlanStatus::InProgress)
@@ -4757,12 +3865,6 @@ impl AppState {
         if !evidence.edited && !evidence.checked {
             return;
         }
-        // A step is closed only by evidence that NAMES it: the turn edited the
-        // path the step mentions, ran the check it asks for, or is a specific
-        // (non-broad) step this turn worked. A broad "implement …" step needs
-        // its check, so a first edit no longer closes a multi-turn step.
-        // Only a named match closes a step. A stale explicit update is
-        // overridden by that evidence; weak evidence never overrides it.
         let _ = model_updated;
         let mut closed = false;
         let mut changed = false;
@@ -4866,11 +3968,6 @@ impl AppState {
     }
 
     /// Record the skill blocks a prompt's turn carried, for the transcript.
-    ///
-    /// The rows the turn appended are the reader's prompt and its assistant
-    /// placeholder, so the prompt is the row before the last. A GOAL round
-    /// appends only the placeholder, and its last two rows are both
-    /// assistant, so a round never labels a previous prompt.
     pub(crate) fn record_prompt_skills(&mut self, id: &str, skills: &[SkillInvocation]) {
         if skills.is_empty() {
             return;
@@ -4927,9 +4024,6 @@ impl AppState {
                         .saturating_add(120),
                 )
             };
-            // A stream with no seen stamp is a phantom (a turn that never
-            // reached its first event); it counts as stalled once the tick
-            // looks at it.
             let silent = self
                 .turn_seen
                 .get(&id)
@@ -4947,14 +4041,6 @@ impl AppState {
 
     /// Write the in-flight turn's rows so a kill cannot take them with the
     /// process.
-    ///
-    /// A turn streams into a row that changes while it runs: the answer text,
-    /// the calls it made, their results. The flush replaces that row in the
-    /// log in place, so the chat log and its trajectory are current while the
-    /// turn runs - not only when it ends. `force` is the structural events -
-    /// a tool call, its result - whose loss is a whole step rather than a
-    /// second of text; ordinary deltas are throttled by
-    /// [`CHECKPOINT_EVERY`].
     fn checkpoint_turn(&mut self, id: &str, force: bool) {
         let Some(tail) = self.inflight_tails.get(id).copied() else {
             return;
@@ -4968,19 +4054,10 @@ impl AppState {
             .session(id)
             .map(|session| tail_bytes(session, tail))
             .unwrap_or(0);
-        // A multi-megabyte in-flight row is written at the terminal save, not
-        // on the event path: the serialization is what occupied the UI thread
-        // (measured: 1374/1374 samples in this function, 606 of them in the
-        // checksum's own copy of the same rows). The log flush costs the same
-        // serialization, so it stops at the same size.
         if crate::runtime::turn_io::too_large(bytes) {
             return;
         }
         let interval = checkpoint_interval(bytes);
-        // A structural event earns an immediate write only while the tail is
-        // small. At a multi-megabyte tail the serialization itself is the cost,
-        // so even a forced write obeys the interval; the terminal save still
-        // writes the last state.
         let too_soon = self
             .journaled_at
             .get(id)
@@ -4988,10 +4065,6 @@ impl AppState {
         if too_soon && (!force || bytes >= CHECKPOINT_LARGE_BYTES) {
             return;
         }
-        // The transcript comes first: a flush replaces the row the log ends
-        // on, so the chat log and its trajectory are current while the turn
-        // runs instead of only at its end. A flush that cannot land journals
-        // the same rows, which keeps the turn durable either way.
         let read = crate::session_access::SessionRead::new(&self.store);
         if let Some(session) = read.session(id) {
             read.flush_turn(session, tail);
@@ -5009,9 +4082,6 @@ impl AppState {
                     .err()
             });
         if let Some(error) = error {
-            // A same-field edit made in the other interface is refused rather
-            // than overwritten; tell the reader instead of leaving the change
-            // silently on screen but not on disk.
             self.notice(error.to_string());
         }
     }
@@ -5078,9 +4148,6 @@ impl AppState {
             session.messages.truncate(index);
             session.updated_at = now();
         }
-        // The journal's base can now point past the transcript it described.
-        // A stale journal is worse than no journal, so tracking stops here;
-        // the save below commits what is left.
         self.inflight_tails.remove(id);
         self.journaled_at.remove(id);
         self.save_session(id);
@@ -5096,9 +4163,6 @@ impl AppState {
 
     /// Whether a tool row is open.
     /// The window of older chat rows waiting to be read, if the log has one.
-    ///
-    /// Building this is index-only; the rows are decoded by the shell on the
-    /// background executor, so the render path never touches the files.
     pub(crate) fn begin_older_read(&mut self) -> Option<crate::store::OlderRead> {
         let id = self.active_id.clone()?;
         crate::session_access::SessionAccess::new(&mut self.store)
@@ -5106,8 +4170,6 @@ impl AppState {
     }
 
     /// Apply one decoded window above the loaded chat and bound the window.
-    ///
-    /// Returns how many rows arrived; zero means the page was stale or empty.
     pub(crate) fn finish_older_read(
         &mut self,
         page: crate::store::OlderPage,
@@ -5156,10 +4218,6 @@ impl AppState {
     }
 
     /// Record the skills a built agent carries beyond the settings scan.
-    ///
-    /// Idempotent on purpose: a turn builds an agent every time, and an
-    /// unchanged set must not invalidate the slash menu's cached rows. The
-    /// generation moves only when the set actually differs.
     pub(crate) fn record_agent_skills(&mut self, rows: Vec<AgentSkillRow>) {
         if self.agent_skills != rows {
             self.agent_skills = rows;
@@ -5168,10 +4226,6 @@ impl AppState {
     }
 
     /// Record the whole skill set of one built agent, in the menu's own shape.
-    ///
-    /// The scanned skills are in here too; the menu de-duplicates by name, so
-    /// the difference that matters - a package's skills - lands with its own
-    /// description instead of a bare name.
     pub(crate) fn record_agent_skills_from(&mut self, agent: &agent::Agent) {
         let rows = agent
             .all_skills()
@@ -5210,10 +4264,6 @@ impl AppState {
 
     /// Whether a steer would join an agent built for a policy that has since
     /// been replaced.
-    ///
-    /// Only a RUNNING turn can be steered, and only a generation recorded at
-    /// its spawn is comparable; a turn with no record predates this guard and
-    /// is not blocked.
     pub(crate) fn steer_blocked(&self, id: &str) -> bool {
         self.is_streaming(id)
             && self
@@ -5225,14 +4275,6 @@ impl AppState {
 
     /// Recompile the live policy from the committed settings and the session
     /// on screen.
-    ///
-    /// A preset, a permission tier or a trusted policy is part of the policy
-    /// DATA, not only of the next turn's registration: the terminal pane, the
-    /// audit/policy pane and the sandbox spec read this document. Without a
-    /// rebake they kept the previous choice until a turn happened to rebuild,
-    /// which is why a switch looked inert until the next send. The next turn
-    /// still builds its own agent; this makes every surface that reads the
-    /// live policy agree immediately.
     pub(crate) fn rebake_policy(&mut self) {
         let eff = self.effective();
         let policy = crate::caps::policy_for_effective(&self.settings, &eff);
@@ -5240,15 +4282,6 @@ impl AppState {
     }
 
     /// The policy verdict behind one tool call of the active session.
-    ///
-    /// bsh-only: every call is made through the policy seam, so a call has a
-    /// decision attached even when it succeeded. The permission and the ring
-    /// are read together so a row cannot show one conversation's permission
-    /// beside another's refusal.
-    ///
-    /// `tool` and `target` name the call being explained, `event` the
-    /// trajectory row it belongs to is not needed here - the verdict is a
-    /// function of the call, not of where it is drawn.
     pub(crate) fn policy_verdict_for(
         &self,
         tool: &str,
@@ -5259,9 +4292,6 @@ impl AppState {
             .as_ref()
             .map(|audit| audit.permission.clone())
             .unwrap_or_default();
-        // The preset follows the same rule as the permission: there is no
-        // preset on the per-call record, so the policy the turn built answers
-        // for it, and a denial keeps the preset recorded at its decision.
         let preset = self.applied_preset();
         // The ring is scoped to THIS session, so opening another chat cannot
         // show its refusals as this one's.
@@ -5290,15 +4320,6 @@ impl AppState {
     }
 
     /// The agent preset the active session's calls run under.
-    ///
-    /// A `ToolEvent` records the tool, its arguments and its result, and has no
-    /// preset field, so the applied preset is read from the policy the turn
-    /// built - `PolicyData.preset`, which `build_policy` fills from
-    /// `Effective.preset_id` - exactly as the permission beside it is. The
-    /// snapshot is preferred, then the live set, so the drawer and the audit tab
-    /// answer from the same fact. A session whose turn has not been built in
-    /// this process has neither, and then the session-level effective preset is
-    /// the honest answer rather than an empty cell or a guess from the tool.
     pub(crate) fn applied_preset(&self) -> String {
         if let Some(audit) = self.policy_audit.as_ref() {
             return audit.preset.clone();
@@ -5323,10 +4344,6 @@ impl AppState {
     }
 
     /// The preset cell a transcript/trajectory/audit surface prints.
-    ///
-    /// An empty id prints "no preset"; while the master switch is off it prints
-    /// the REASON, so a reader comparing two runs can tell a restriction absent
-    /// because nothing was chosen from one absent because nothing applied.
     pub(crate) fn preset_cell(&self, id: &str) -> String {
         if id.trim().is_empty() && self.applied_presets_disabled() {
             return crate::i18n::tr(self.lang, "audit.policy.presetsOff").to_string();
@@ -5335,12 +4352,6 @@ impl AppState {
     }
 
     /// The label a preset id is shown under.
-    ///
-    /// One rule for every surface: the preset's declared display name when it
-    /// has one, else the id itself, so an unnamed custom preset stays
-    /// identifiable. An empty id is the built-in default, and it names that
-    /// default the way the composer's preset chip does instead of leaving the
-    /// cell blank.
     pub(crate) fn preset_label(&self, id: &str) -> String {
         let id = id.trim();
         if id.is_empty() {
@@ -5380,13 +4391,6 @@ impl AppState {
     }
 
     /// Reload the allowlist entries and the file's presence from disk.
-    ///
-    /// PRESENCE is recorded exactly as `caps::read_egress_rules` judges it: a
-    /// readable file is PRESENT (even with no rule), a permission error or a
-    /// directory at the path is PRESENT-and-empty (the deny-all floor), and only
-    /// a missing file is the ABSENT, UNRESTRICTED state. The two facts are read
-    /// together so the label and the policy cannot disagree about which state
-    /// the workspace is in.
     pub(crate) fn refresh_egress_allowlist(&mut self) {
         let read = self.egress_allowlist_path().map(std::fs::read_to_string);
         self.egress_allowlist_present = match &read {
@@ -5407,11 +4411,6 @@ impl AppState {
     }
 
     /// Write all three authoring templates into `root/.bsh`, when missing.
-    ///
-    /// They are documentation the reader copies, never a file bsh enforces;
-    /// nothing is overwritten, and a root that is not a directory is skipped.
-    /// A failed write is a warning and not a failed workspace: the templates are
-    /// an aid, and the first turn must not be refused over one.
     fn ensure_templates_at(&self, root: &str) {
         if root.trim().is_empty() {
             return;
@@ -5419,16 +4418,10 @@ impl AppState {
         if let Err(error) = crate::workspace_templates::ensure(std::path::Path::new(root)) {
             log::warn!("workspace templates could not be written to {root}: {error}");
         }
+        crate::model_tune::ensure_workspace_file(std::path::Path::new(root));
     }
 
     /// Ensure the ACTIVE workspace carries its authoring templates.
-    ///
-    /// Launch, a workspace switch and a newly added workspace all call this, so
-    /// an existing workspace gains the templates the first time it is opened.
-    ///
-    /// This never writes an ENFORCING name: `.bsh/egress-allowlist` would deny
-    /// all egress, `.bsh/policy.rego` would decide a tool policy for the reader,
-    /// and `.bsh/terminal-policy.rego` belongs to the pane that opens the gate.
     pub(crate) fn ensure_workspace_templates(&self) {
         let root = self.settings.active_workspace_root();
         self.ensure_templates_at(&root);
@@ -5457,11 +4450,6 @@ impl AppState {
     }
 
     /// Whether the active workspace's allowlist file exists on disk.
-    ///
-    /// The pane's empty state distinguishes "no file yet" from "a file that
-    /// declares nothing", because they are DIFFERENT decisions: no file means
-    /// egress is unrestricted (and the pane offers the starter), while an empty
-    /// file means deny-all (and the pane says so).
     pub(crate) fn egress_allowlist_file_exists(&self) -> bool {
         self.egress_allowlist_path()
             .map(|path| path.exists())
@@ -5469,12 +4457,6 @@ impl AppState {
     }
 
     /// Write the starter allowlist to the active workspace.
-    ///
-    /// This is the pane's explicit action and the ONLY writer of a missing
-    /// file: the reader asked for the template, so the file is written with
-    /// exactly [`crate::caps::EGRESS_ALLOWLIST_TEMPLATE`] and nothing else. It
-    /// declares no rule, so creating it turns the workspace's unrestricted
-    /// default into a deny-all - which the pane's copy states before the click.
     pub(crate) fn create_starter_egress_allowlist(&mut self) -> Result<(), String> {
         let root = self.settings.active_workspace_root();
         if root.trim().is_empty() {
@@ -5492,17 +4474,6 @@ impl AppState {
     }
 
     /// Persist the entries, keeping the file's own comments.
-    ///
-    /// `self.egress_allowlist` already carries EVERY rule the file declared -
-    /// [`AppState::refresh_egress_allowlist`] reads comments out and keeps the
-    /// rest, hostname and port shapes included - so writing that list back is
-    /// lossless and a hand-written line is never dropped by a pane edit.
-    ///
-    /// The comments are the one thing the entry list does not carry, so they are
-    /// read back and re-emitted verbatim: a seeded starter file keeps its prose
-    /// the first time the reader adds an address through the pane. A file with
-    /// no comments at all gets the plain header instead of the starter template,
-    /// because this is the pane's own write and not the seeder.
     fn save_egress_allowlist(&self) -> Result<(), String> {
         let path = self
             .egress_allowlist_path()
@@ -5539,9 +4510,6 @@ impl AppState {
     }
 
     /// Open the settings dialog on a copy of the saved settings.
-    ///
-    /// Nothing the dialog edits reaches the agent until it is committed, which
-    /// is what Cancel undoes: the copy is simply dropped.
     pub(crate) fn open_settings(&mut self) {
         // The terminal may have written the configuration since the last visit.
         self.refresh_settings_from_disk();
@@ -5557,19 +4525,8 @@ impl AppState {
     }
 
     /// Keep the draft, persist it, and LEAVE the dialog open.
-    ///
-    /// Save is a commit, not a close: a reader who just changed one row keeps
-    /// the pane, its scroll position and every other edit in view. Closing is
-    /// the close control's own action (or Cancel, which discards the draft).
     pub(crate) fn commit_settings(&mut self) -> std::io::Result<()> {
         if let Some(mut draft) = self.draft.take() {
-            // The workspace REGISTRY is the sidebar's state, not a pane field:
-            // adopting, renaming or deleting a workspace writes the committed
-            // tree only. A draft cloned before that change used to erase it on
-            // Save, and a chat in the lost workspace then built with no root -
-            // every file tool refused and the shell fell back to the launch
-            // directory. Carry the registry (and the window's active id)
-            // forward so a Save can never undo it.
             draft.global.workspaces = self.settings.global.workspaces.clone();
             draft.global.general.active_workspace =
                 self.settings.global.general.active_workspace.clone();
@@ -5581,18 +4538,11 @@ impl AppState {
                 // The MCP pane is config, and config is only real once the
                 // pool reflects it: reconcile now rather than at the next turn.
                 self.refresh_mcp();
-                // A saved preset, permission or policy is a live-policy fact:
-                // rebake now so the terminal, the audit and the sandbox spec
-                // read the committed tree without waiting for a turn.
                 self.settings_stamp = current_settings_stamp(&self.settings);
                 self.rebake_policy();
                 Ok(())
             }
             Err(error) => {
-                // A refused write keeps the dialog open, with the draft the
-                // reader had, because the refusal is something they can fix in
-                // it - closing the pane over a notice would take the only place
-                // the fix can be made away with it.
                 self.draft = Some(self.settings.clone());
                 Err(error)
             }
@@ -5600,21 +4550,10 @@ impl AppState {
     }
 
     /// Re-read the configuration files the terminal also edits.
-    ///
-    /// A settings write is a file write. The window checks the two documents'
-    /// stamps before opening the dialog and before a turn, so a model, persona,
-    /// permission or tool change made in bsh tui reaches the next window turn
-    /// without a relaunch. A dialog draft or a pending local write is never
-    /// overwritten: the reader's in-progress edit wins until it is saved or
-    /// cancelled.
     pub(crate) fn refresh_settings_from_disk(&mut self) -> bool {
         if !self.reload_settings || self.draft.is_some() || self.settings_dirty {
             return false;
         }
-        // The vault is a separate document. A key the terminal added or
-        // replaced reaches the window even when no settings row changed; an
-        // admin-unlocked vault is left alone, because replacing it would drop
-        // the unlock the reader is using to edit it.
         let vault_touched = self.sync_vault_from_disk();
         let stamp = current_settings_stamp(&self.settings);
         if stamp == self.settings_stamp {
@@ -5623,17 +4562,11 @@ impl AppState {
         let before_mcp = mcp_roster_snapshot(&self.settings);
         let mut fresh = Settings::load();
         fresh.save_root = self.settings.save_root.clone();
-        // A corrupt or half-written global document must not wipe the workspace
-        // registry: without it every session loses its root and every file tool
-        // refuses. The old registry stays until a readable document replaces it.
         if fresh.global.workspaces.is_empty() && !self.settings.global.workspaces.is_empty() {
             fresh.global.workspaces = self.settings.global.workspaces.clone();
             fresh.global.general.active_workspace =
                 self.settings.global.general.active_workspace.clone();
         }
-        // The terminal may have edited the workspace document (permission,
-        // persona, instructions). It is a separate file from the global one, so
-        // it is read separately and a broken document keeps the previous copy.
         if let Some(workspace) = fresh.active_workspace() {
             let path = crate::settings::workspace::WorkspaceSettings::path(std::path::Path::new(
                 &workspace.root,
@@ -5677,14 +4610,6 @@ impl AppState {
     }
 
     /// Commit ONE field: the permission mode the composer chip selected.
-    ///
-    /// The turn build reads the committed settings, so a chip that wrote only
-    /// the draft looked inert until something pressed Save. This copies exactly
-    /// `workspace.agent.permission` across - never providers, the theme or any
-    /// other unsaved draft field - saves, and leaves the value in both trees so
-    /// a later Save cannot resurrect the old mode. On a refused write the
-    /// in-memory value is put back, because a write that did not land must not
-    /// be shown as the mode in force.
     pub(crate) fn commit_permission(&mut self, permission: &str) -> std::io::Result<()> {
         let previous = self.settings.workspace.agent.permission.clone();
         let drafted = self
@@ -5746,15 +4671,6 @@ impl AppState {
     }
 
     /// Make one model the ACTIVE SESSION's choice.
-    ///
-    /// Session-scoped on purpose: the pair is stored on the session document,
-    /// so a model chosen in one chat leaves every sibling alone and leaves
-    /// `settings.workspace` untouched. A new session is not given a copy of
-    /// this choice: it starts with no model and asks for one.
-    ///
-    /// A (provider, nickname) pair is stored whole or not at all. A half-made
-    /// pair would resolve to nothing, so a blank half is refused here rather
-    /// than written and reported later as an unknown name.
     pub(crate) fn select_model_from(&mut self, provider: &str, nickname: &str) {
         let (provider, nickname) = (provider.trim(), nickname.trim());
         if provider.is_empty() || nickname.is_empty() {
@@ -5767,16 +4683,10 @@ impl AppState {
             session.provider = Some(provider.to_string());
             session.model = Some(nickname.to_string());
         }
-        // Saved like any other session mutation. `updated_at` deliberately does
-        // not move: choosing a model is metadata, and a choice must not reorder
-        // the reader's list under their hand.
         self.save_session(&id);
     }
 
     /// Choose the machine-wide default model, or clear it.
-    ///
-    /// The settings pane edits the DRAFT, like every other field there; Save
-    /// writes it to the document the resolver reads.
     pub(crate) fn set_default_model(
         &mut self,
         reference: Option<crate::settings::global::ModelRef>,
@@ -5786,10 +4696,6 @@ impl AppState {
 
     /// Choose the active session's model by nickname under the provider it
     /// already names, or the first provider that carries the nickname.
-    ///
-    /// The composer always passes the pair explicitly, so this is a test
-    /// convenience: it looks in the saved tree AND the draft the settings pane
-    /// edits, because a pane test seeds a provider in the draft.
     #[cfg(test)]
     pub(crate) fn select_model(&mut self, nickname: &str) {
         let chosen = self
@@ -5812,11 +4718,6 @@ impl AppState {
     }
 
     /// Set the reasoning effort the composer's menu offers.
-    ///
-    /// `None` hands the choice back to the model's own declared effort; the
-    /// literal `off` asks for NO effort on the wire (the reference's "Off turns
-    /// reasoning off and needs no value"), which `caps::build_agent` maps to an
-    /// absent field rather than the string.
     pub(crate) fn set_reasoning_effort(&mut self, level: Option<&str>) {
         let value = level
             .map(str::trim)
@@ -5829,13 +4730,6 @@ impl AppState {
         let _ = self.settings.save();
     }
     /// Save a provider into the global tree, or say why it cannot be saved.
-    ///
-    /// A refused call changes nothing, so pressing create with an id the tree
-    /// already holds no longer quietly rewrites the provider behind it.
-    ///
-    /// A new provider may start with no models: the add card asks only for the
-    /// provider's own facts, and the provider's editor adds model rows later.
-    /// Its catalogue is therefore empty until that editor is used.
     pub(crate) fn add_custom_provider(
         &mut self,
         id: &str,
@@ -5865,10 +4759,6 @@ impl AppState {
     }
 
     /// Add a shipped family provider, taking its own endpoint and protocol.
-    ///
-    /// The catalogue route of the add card lands here: an id the tree already
-    /// holds is refused, because the id is the registry key the engine
-    /// registers the vendor under and two of them cannot share it.
     pub(crate) fn add_shipped_provider(
         &mut self,
         id: &str,
@@ -5895,9 +4785,6 @@ impl AppState {
     }
 
     /// Name the vault entry a provider reads its API key from.
-    ///
-    /// This writes the DRAFT like every other provider field, so the choice is
-    /// committed by the dialog's own Save and dropped by its Cancel.
     pub(crate) fn set_provider_api_key_vault(&mut self, id: &str, entry: Option<&str>) {
         self.draft_mut().global.set_api_key_vault(id, entry);
     }
@@ -5947,10 +4834,6 @@ impl AppState {
     }
 
     /// Drop a provider from the global tree.
-    ///
-    /// Sessions that chose a model under it keep the reference and report it as
-    /// unavailable at send, rather than being quietly repointed at another
-    /// provider: the reader who chose it is the one who can correct it.
     pub(crate) fn remove_provider(&mut self, name: &str) {
         self.draft_mut().global.remove_provider(name);
         self.removing_provider = None;
@@ -5973,9 +4856,6 @@ impl AppState {
 
     /// Make one preset the default a session takes when it names none.
     /// Trust (or untrust) one preset's policy contribution.
-    ///
-    /// The write lands on the draft, so Cancel leaves the previous trust state
-    /// in place; Save persists it with the preset declaration.
     pub(crate) fn set_preset_trusted(&mut self, id: &str, trusted: bool) {
         self.draft_mut()
             .global
@@ -6021,9 +4901,6 @@ impl AppState {
     }
 
     /// Build the pending change when `target` would widen over `current`.
-    ///
-    /// A preset with no risk facts, the same preset, or one that only narrows
-    /// applies immediately: the guard exists for widening, not for every click.
     fn widening_change(
         &self,
         target: &str,
@@ -6059,10 +4936,6 @@ impl AppState {
 
     /// Put an edited declaration into the draft, or park it when it widens a
     /// preset that is currently in effect.
-    ///
-    /// Returns true when the change is parked and needs the reader's
-    /// confirmation. A preset that is not in effect cannot widen anything a
-    /// turn runs, so editing it applies immediately.
     pub(crate) fn commit_preset(
         &mut self,
         id: &str,
@@ -6094,10 +4967,6 @@ impl AppState {
     }
 
     /// Confirm the parked widening change and apply it.
-    ///
-    /// Returns whether an editor should close (the change was a saved
-    /// declaration). Nothing applies without this call, so a cancel cannot
-    /// leave a half-applied preset.
     pub(crate) fn apply_pending_preset(&mut self) -> bool {
         let Some(pending) = self.pending_preset.take() else {
             return false;
@@ -6114,17 +4983,9 @@ impl AppState {
                 self.draft_mut().global.presets.insert(id, *preset);
                 closes_editor = true;
             }
-            // The master switch is a COMMITTED setting, not a draft one: it is
-            // persisted here and the live policy is recompiled in the same
-            // call, so a confirmed widening is real before the next frame. A
-            // refused write leaves every preset enabled and says why.
             PresetApply::DisableSandbox => {
                 return match self.commit_sandbox_enabled(false) {
                     Ok(()) => {
-                        // A turn that is already streaming was built with its
-                        // own sandbox spec (it is fixed at spawn), so the switch
-                        // cannot reach it. Say so instead of letting "off"
-                        // imply the running turn was released.
                         let mut text =
                             crate::i18n::tr(self.lang, "settings.sandboxOffApplied").to_string();
                         if let Some(id) = self.active_id.clone()
@@ -6150,10 +5011,6 @@ impl AppState {
             PresetApply::DisablePresets => {
                 return match self.commit_presets_enabled(false) {
                     Ok(()) => {
-                        // A turn that is already streaming was built with the
-                        // preset's tools, ceiling and sandbox (they are fixed at
-                        // spawn), so the switch cannot reach it. Say so instead
-                        // of letting "off" imply the running turn changed.
                         let mut text =
                             crate::i18n::tr(self.lang, "settings.presetsOffApplied").to_string();
                         if let Some(id) = self.active_id.clone()
@@ -6192,14 +5049,6 @@ impl AppState {
 
     /// The confirmation turning every preset off needs, or none when nothing
     /// is lost.
-    ///
-    /// Disabling a preset is a WIDENING, so it goes through the same parked
-    /// change the preset pickers use: the facts named are exactly what the
-    /// preset IN FORCE contributes today (the permission ceiling, scopes, the
-    /// forced sandbox, egress, the tool set and its policy modules), read
-    /// against the session's own requested mode. A preset that only inherits
-    /// declarations has nothing to lose, so it yields no pending change and the
-    /// switch applies at once.
     pub(crate) fn presets_off_pending(&self) -> Option<PresetWidening> {
         if !self.draft().global.general.presets_active() {
             return None;
@@ -6226,14 +5075,6 @@ impl AppState {
 
     /// The confirmation turning the SANDBOX off needs, or none when nothing is
     /// lost.
-    ///
-    /// The switch is a widening, so it takes the same parked confirmation the
-    /// preset pickers use. Its facts are the two losses every turn would take -
-    /// the kernel filesystem confinement and the egress proxy with its
-    /// allowlist - plus, when any preset declares a heel sandbox, that those
-    /// declarations are being overridden. At full access with no heel preset the
-    /// permission has already released the shell, so nothing is lost, no gate
-    /// opens and the switch flips at once.
     pub(crate) fn sandbox_off_pending(&self) -> Option<PresetWidening> {
         if !self.draft().global.general.sandbox_active() {
             return None;
@@ -6261,11 +5102,6 @@ impl AppState {
     }
 
     /// Whether any preset on the roster declares a heel sandbox.
-    ///
-    /// The master switch overrides that arm for EVERY preset, so the
-    /// confirmation names the override when any declaration carries it - not
-    /// only the one in force. A reader who later selects another heel preset
-    /// would otherwise meet a restriction the dialog never mentioned.
     fn presets_declaring_heel(&self) -> bool {
         crate::preset_catalogue::catalogue(&self.draft().global)
             .iter()
@@ -6273,16 +5109,6 @@ impl AppState {
     }
 
     /// Commit the master sandbox switch and recompile the live policy.
-    ///
-    /// The same shape as `Self::commit_presets_enabled`, for the same reason:
-    /// the turn build reads the COMMITTED tree, so a switch written only to the
-    /// draft left the terminal, the audit and the sandbox spec on the old
-    /// setting until Save. Exactly one field is copied across, saved, and then
-    /// the live policy is rebaked - never any other unsaved draft field.
-    ///
-    /// Off is persisted as Some(false); on is written back to ABSENT, which is
-    /// how a fresh file spells an applied sandbox, so a reader who switches it
-    /// back on leaves no trace that would change the meaning of the file.
     pub(crate) fn commit_sandbox_enabled(&mut self, enabled: bool) -> std::io::Result<()> {
         let previous = self.settings.global.general.sandbox_enabled;
         let drafted = self
@@ -6313,16 +5139,6 @@ impl AppState {
     }
 
     /// Commit the master preset switch and recompile the live policy.
-    ///
-    /// The same shape as [`Self::commit_permission`], for the same reason: the
-    /// turn build reads the COMMITTED tree, so a switch written only to the
-    /// draft left the terminal, the audit and the sandbox spec on the old
-    /// policy until Save. Exactly one field is copied across, saved, and then
-    /// the live policy is rebaked - never any other unsaved draft field.
-    ///
-    /// Off is persisted as `Some(false)`; on is written back to ABSENT, which
-    /// is how a fresh file spells enabled, so a reader who turns presets back
-    /// on leaves no trace that would change the meaning of the file.
     pub(crate) fn commit_presets_enabled(&mut self, enabled: bool) -> std::io::Result<()> {
         let previous = self.settings.global.general.presets_enabled;
         let drafted = self
@@ -6359,11 +5175,6 @@ impl AppState {
             session.updated_at = now();
         }
         self.save_session(id);
-        // A preset is a live-policy fact: the terminal spec, the policy pane
-        // and the audit read the compiled document, so recompile it for the
-        // session on screen NOW rather than at some later turn. A turn that is
-        // already streaming keeps its own build; its next tool call is the only
-        // part of it a rebuild could reach, and it is not rebuilt.
         if self.active_id.as_deref() == Some(id) {
             self.rebake_policy();
             if self.is_streaming(id) {
@@ -6373,10 +5184,6 @@ impl AppState {
     }
 
     /// Whether one preset would turn the sandbox off under a narrower ceiling.
-    ///
-    /// Read from the DRAFT, because the pane edits presets before saving: a
-    /// declaration just typed must refuse in the same frame, and a saved one
-    /// must refuse identically after a restart.
     pub(crate) fn preset_sandbox_widens(&self, id: &str) -> bool {
         self.draft().preset_sandbox_widens(id)
     }
@@ -6443,16 +5250,8 @@ impl AppState {
     }
 
     /// Enable one preset for THIS session, or clear it back to the default.
-    ///
-    /// A session's own preset outlives the blank window and is what every turn
-    /// of that chat builds against; it never changes the global default. The
-    /// next turn reads it through `Session::choice`.
     pub(crate) fn select_session_preset(&mut self, id: &str, preset: &str) {
         let preset = preset.trim();
-        // Clearing is always allowed. Naming a preset whose sandbox choice the
-        // guard refused is NOT: a click must not record a selection the send
-        // gate would reject, because the reader would see a chip for a turn
-        // that can never run.
         if self.preset_sandbox_widens(preset) {
             self.notice(crate::i18n::tr(self.lang, "settings.presetSandboxWidens"));
             return;
@@ -6495,9 +5294,6 @@ impl AppState {
     }
 
     /// The trust decisions recorded this run, oldest first.
-    ///
-    /// The pane shows the state, not the log; this is the test-facing copy of
-    /// the ring. Bounded by [`TRUST_AUDIT_LIMIT`].
     #[cfg(test)]
     pub(crate) fn trust_audit(&self) -> Vec<TrustDecision> {
         self.trust_audit.iter().cloned().collect()
@@ -6527,10 +5323,6 @@ impl AppState {
     }
 
     /// The declared MCP launches of one installed package, with its stored path.
-    ///
-    /// `None` when the package is not installed, has no path, or declares no
-    /// MCP server - the three cases where a trust decision has nothing to
-    /// approve. Env values are absent from the launches by construction.
     fn declared_launches(&self, id: &str) -> Option<(String, Vec<crate::mcp::McpLaunch>)> {
         let record = self
             .draft()
@@ -6553,18 +5345,6 @@ impl AppState {
     }
 
     /// Approve one installed package's declared commands, enable it and persist.
-    ///
-    /// This is the handler the pane's Trust and enable button calls: the store
-    /// marks the package trusted AT THE PATH it is installed at, the workspace
-    /// disabled list drops it, and the decision is written immediately - a
-    /// package's commands are concrete state on disk, not a preference waiting
-    /// for the dialog's Save.
-    ///
-    /// The audit row is appended BEFORE the pool reconciles, so the approval is
-    /// recorded even if the child then fails to start. If the record cannot be
-    /// saved, the in-memory flag is reverted and no pool reconcile runs: a
-    /// decision that did not reach disk must not start a process for this
-    /// session either.
     pub(crate) fn trust_extension(&mut self, id: &str) -> bool {
         let Some((path, launches)) = self.declared_launches(id) else {
             return false;
@@ -6623,10 +5403,6 @@ impl AppState {
     }
 
     /// Record that the reader DECLINED one package's declared commands.
-    ///
-    /// Nothing is written to the setting: the package stays untrusted, which is
-    /// already the state. The audit ring keeps the refusal, because a gate that
-    /// only records approvals cannot answer "was this package ever offered?".
     pub(crate) fn decline_trust(&mut self, id: &str) -> bool {
         let Some((path, launches)) = self.declared_launches(id) else {
             return false;
@@ -6636,20 +5412,6 @@ impl AppState {
     }
 
     /// Register one market plugin in the draft extension inventory.
-    ///
-    /// Ownership: the MARKET row is what installs, so the record carries the
-    /// metadata the row already read (name, display name, description, version,
-    /// standard, source label, install target) plus the package directory and
-    /// whether that directory is BOS's managed copy. The path is authoritative:
-    /// the pane re-reads the manifest from it, so a stale cached field can never
-    /// make a package loadable or not.
-    ///
-    /// Installing is a draft write, like every other pane edit, but the caller
-    /// persists it immediately through `persist_extension_state` - an installed
-    /// package is concrete state already on disk, not a preference waiting for
-    /// Save. A package whose id is already installed is left alone, so a
-    /// repeated press cannot create a duplicate the settings validation would
-    /// reject on Save.
     pub(crate) fn install_extension(
         &mut self,
         plugin: &crate::market::MarketPlugin,
@@ -6693,17 +5455,11 @@ impl AppState {
             .disabled
             .extensions
             .retain(|disabled| disabled != &plugin.id);
-        // A package can carry directories the skill scan reads, and the
-        // settings fields it changed do not describe them: forget the cached
-        // catalogue so the next resolution sees the install.
         draft.invalidate_skills();
         true
     }
 
     /// Add one remote market index URL to the draft.
-    ///
-    /// The URL is validated and normalized first; a duplicate or malformed URL
-    /// is refused with a sentence the pane can show. Save remains the commit.
     pub(crate) fn add_market_index(&mut self, raw: &str) -> Result<String, String> {
         let url = crate::market::validate_index_url(raw)?;
         let draft = self.draft_mut();
@@ -6731,17 +5487,6 @@ impl AppState {
     }
 
     /// Remove one installed market plugin from the draft inventory.
-    ///
-    /// Only an entry that carries a package path can be uninstalled: the
-    /// built-in bundles have no directory to remove, so a stray call cannot
-    /// hide one from the pane. The workspace's disabled entry goes with it.
-    ///
-    /// Ownership: a MANAGED package (one the market downloaded into
-    /// `~/.bos/bsh/extensions`) has its directory deleted; a local package
-    /// registered in place is the reader's own directory and is never deleted.
-    /// `remove_managed` also refuses a path outside the managed root, so a
-    /// hand-edited record cannot turn `managed = true` into an arbitrary
-    /// directory delete.
     pub(crate) fn uninstall_extension(&mut self, id: &str) -> bool {
         self.uninstall_extension_in(&crate::settings::dir().join("extensions"), id)
     }
@@ -6782,34 +5527,18 @@ impl AppState {
 
     /// Commit the extension inventory and its per-workspace disabled list
     /// without committing unrelated draft settings.
-    ///
-    /// Installing, uninstalling, enabling and disabling are concrete package
-    /// actions, not preferences the reader expects to have to Save: the files
-    /// are already on disk, and a restart must find the same inventory. Only
-    /// these two fields are copied out of the draft; a provider or theme edit
-    /// still waits for the dialog's Save.
     pub(crate) fn persist_extension_state(&mut self) -> std::io::Result<()> {
         let mut next = self.settings.clone();
         next.global.extensions = self.draft().global.extensions.clone();
         next.workspace.disabled.extensions = self.draft().workspace.disabled.extensions.clone();
         next.save()?;
         self.settings = next;
-        // The pool is configuration-derived: a newly enabled MCP plugin must
-        // connect now, and a disabled one must drop its child before the next
-        // turn. Centralized here so every persistence caller gets the same pool.
         self.refresh_mcp();
         Ok(())
     }
 
     /// Commit the skills this workspace switched off, without committing any
     /// other draft edit.
-    ///
-    /// A skill's switch is a concrete per-workspace fact, not a preference the
-    /// reader expects to Save: quitting and relaunching must find the same
-    /// list. Only `workspace.disabled.skills` is copied out of the draft; a
-    /// provider, theme, market-URL or even an executor-directory edit still
-    /// waits for the dialog's Save. The write goes to the same two documents
-    /// Save writes, so a reload cannot tell which path wrote it.
     pub(crate) fn persist_disabled_skills(&mut self) -> std::io::Result<()> {
         let mut next = self.settings.clone();
         next.workspace.disabled.skills = self.draft().workspace.disabled.skills.clone();
@@ -6820,12 +5549,6 @@ impl AppState {
 
     /// Commit ONE executor directory's enabled flag, leaving every other draft
     /// edit alone.
-    ///
-    /// The saved source list is re-read and only the named entry's flag is
-    /// changed: a directory the reader added or removed in the dialog is NOT
-    /// written by moving a sibling's switch. A name that exists only in the
-    /// draft (an add nobody Saved) has no saved row to flip, so nothing is
-    /// written for it.
     pub(crate) fn persist_skill_source_enabled(&mut self, name: &str) -> std::io::Result<()> {
         let enabled = self
             .draft()
@@ -6871,18 +5594,12 @@ impl AppState {
 }
 
 /// Whether a session title matches a case-insensitive substring query.
-///
-/// An empty or whitespace-only query matches everything, so the filter stays
-/// inert while the search field is empty.
 pub(crate) fn matches(query: &str, title: &str) -> bool {
     let needle = query.trim().to_lowercase();
     needle.is_empty() || title.to_lowercase().contains(&needle)
 }
 
 /// One image attached to the next user turn.
-///
-/// bsh stores the payload already base64-encoded, because that is the form
-/// both providers want and the file is read once, at attach time.
 #[derive(Clone)]
 pub(crate) struct Attachment {
     /// The file name, shown on the composer tile and in the transcript.
@@ -6919,9 +5636,6 @@ impl Attachment {
     }
 
     /// Read an image file into an attachment.
-    ///
-    /// Returns None for anything that is not one of the image types bsh sends,
-    /// so the caller can fall back to mentioning the path as text.
     pub(crate) fn from_path(path: &std::path::Path) -> Option<Self> {
         let mime = image_mime(path)?;
         let bytes = std::fs::read(path).ok()?;
@@ -6933,19 +5647,12 @@ impl Attachment {
     }
 
     /// The data URL a STORED user row keeps for this image.
-    ///
-    /// The session row carries the same "data:<mime>;base64,<payload>" form the
-    /// provider receives, so a reopened transcript draws the picture and a later
-    /// turn replays the block without reading any file again.
     pub(crate) fn data_url(&self) -> String {
         format!("data:{};base64,{}", self.mime, self.base64)
     }
 }
 
 /// The MIME type an image path is sent as, by extension.
-///
-/// None for anything else, which is what tells the picker and the drop target
-/// to mention the path instead of attaching it.
 pub(crate) fn image_mime(path: &std::path::Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
@@ -6958,10 +5665,6 @@ pub(crate) fn image_mime(path: &std::path::Path) -> Option<&'static str> {
 }
 
 /// A 128px square PNG preview of one image payload.
-///
-/// Centre-cropped (resize_to_fill), matching the reference thumbnail's
-/// object-fit: cover. A payload the decoder rejects has no preview; the rail
-/// then draws the file name in the tile instead of a picture.
 fn preview(bytes: &[u8]) -> Option<Arc<[u8]>> {
     let decoded = image::load_from_memory(bytes).ok()?;
     let square = decoded.resize_to_fill(
@@ -6975,9 +5678,6 @@ fn preview(bytes: &[u8]) -> Option<Arc<[u8]>> {
 }
 
 /// Encode bytes as standard base64 with padding.
-///
-/// Hand-rolled rather than pulled from a crate: bsh has one call site and the
-/// workspace ships no base64 dependency, the same trade the UTC stamp made.
 pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -7003,24 +5703,9 @@ pub(crate) fn base64_encode(bytes: &[u8]) -> String {
 }
 
 /// Build the content of one user turn from its text and its attachments.
-///
-/// A turn with no attachment stays plain text. One with attachments becomes the
-/// multimodal form both vendors already map onto their own image blocks.
-/// The fixed note a turn carries when the reader resumes stopped work.
-///
-/// A stopped turn leaves the transcript, the tool results and the plan in
-/// place. Without this note the next "continue" read as a new request: the
-/// model re-inspected the workspace to rebuild what it already had. The note
-/// names the state that exists and the evidence already in the conversation;
-/// it also lets a genuinely new instruction opt out, so a restart does not
-/// turn every request into a resume.
 pub(crate) const RESUME_AFTER_STOP: &str = "[Resuming interrupted work]\nThe previous turn was stopped before it answered, so this session already holds its work and the tool results it gathered. Continue from the plan's first unfinished step (or the last thing that worked), and do not re-read a file whose result the conversation already holds unless it may have changed; do not re-run git status or git diff to rediscover the work. If this message starts something new instead, ignore this note.";
 
 /// Whether a message asks to resume the stopped work.
-///
-/// Deliberately narrow: a bare "continue" (and its common forms) is a
-/// continuation; anything with a subject stays an ordinary request, because
-/// guessing intent from a word would make the note fire on unrelated asks.
 pub(crate) fn is_continuation(text: &str) -> bool {
     let text = text
         .trim()
@@ -7043,11 +5728,6 @@ pub(crate) fn is_continuation(text: &str) -> bool {
 }
 
 /// The instruction one GOAL ROUND carries.
-///
-/// This is the reference driver's retained prompt: the JSON-quoted objective,
-/// the round number against the cap, and the working instructions. A goal round
-/// has no human sentence to answer, so the round itself is the prompt; the
-/// session's Goal.rounds is the durable half.
 pub(crate) fn goal_round_input(objective: &str, round: u32, max_rounds: u32) -> String {
     let objective = serde_json::to_string(objective)
         .unwrap_or_else(|_| format!("\"{}\"", objective.replace('"', "\\\"")));
@@ -7060,9 +5740,6 @@ pub(crate) fn turn_input(text: &str, attachments: &[Attachment]) -> react::llm::
     if attachments.is_empty() {
         return react::llm::Content::Text(text.to_string());
     }
-    // The reference's draft is sendable with an image and no words, so an
-    // empty text part is not written: some providers reject an empty block,
-    // and there is nothing in it to send.
     let mut parts = Vec::with_capacity(attachments.len() + 1);
     if !text.is_empty() {
         parts.push(react::llm::ContentPart::Text {
@@ -7080,32 +5757,14 @@ pub(crate) fn turn_input(text: &str, attachments: &[Attachment]) -> react::llm::
 }
 
 /// The data URLs a stored user row keeps for its attachments.
-///
-/// A data URL is the exact form the provider receives, so persisting it preserves
-/// the MIME type and the original base64 bytes. The transcript draws the same
-/// stored value, and [`message_content`] turns it back into the multimodal block
-/// on every later request.
 pub(crate) fn attachment_images(attachments: &[Attachment]) -> Vec<String> {
     attachments.iter().map(Attachment::data_url).collect()
 }
 
 /// The fixed text the /goal command puts before the attachments it admits.
-///
-/// The reference submits one ordinary user message carrying the admitted image
-/// and file blocks plus this exact sentence; later goal rounds read it from
-/// session history, and the goal domain stores no attachment state.
 pub(crate) const GOAL_ATTACHMENT_NOTE: &str = "Reference attachments for the goal objective.";
 
 /// The model-visible content of one stored message.
-///
-/// A stored user row with images replays as the same multimodal content its live
-/// turn sent: the text plus the data-URL blocks. An empty row contributes
-/// nothing. This is what makes the /goal attachment message readable by a later
-/// goal round instead of only visible in the transcript.
-/// The `(workspace id, root)` pairs the session store scatters sessions across.
-///
-/// The store is rooted per workspace, so a session file lives beside the
-/// workspace it belongs to; the registry is what turns an id into a path.
 fn session_roots(settings: &Settings) -> Vec<(String, String)> {
     settings
         .global
@@ -8347,11 +7006,6 @@ mod tests {
 
     /// A turn that ENDS (Done) with no text, no tools and no error is named a
     /// failure the reader can see.
-    ///
-    /// A reasoning model can spend every step in `reasoning_content` and never
-    /// write an answer; the turn used to close on silence that read as a hung
-    /// app. A stopped turn keeps its cancelled marker instead (see the test
-    /// below), so the two outcomes stay distinguishable.
     #[test]
     fn a_done_turn_with_no_answer_is_named() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -8727,9 +7381,6 @@ mod tests {
         assert!(request[0].text.ends_with("</compacted-summary>"));
         assert_eq!(request[1].text, "kept one");
 
-        // The meter prices the request, so the checkpoint it carries is in the
-        // message bucket. Leaving it out under-reported a compacted context by
-        // exactly the summary's price.
         let checkpoint =
             crate::model::ChatMessage::user(agent::agent::context::render_checkpoint(summary))
                 .priced_tokens();
@@ -8786,9 +7437,6 @@ mod tests {
             ChatMessage::assistant(),
             ChatMessage::user("c"),
         ];
-        // The assistant placeholders stay empty, so they do not count: the
-        // counting rows are 0, 2 and 4.
-        // Removing one keeps the second counting row at index 2.
         assert_eq!(super::AppState::compaction_boundary(&session, 1, 0), 2);
         assert_eq!(super::AppState::compaction_boundary(&session, 2, 0), 4);
         assert_eq!(
@@ -9610,10 +8258,6 @@ mod tests {
     }
 
     /// A settled live session is bounded like a restored one.
-    ///
-    /// Paging trims the front at `WINDOW * WINDOWS_KEPT`; a session that only
-    /// streams never pages, so a turn's end is where the ceiling is applied.
-    /// The log keeps every row, so paging can still bring the front back.
     #[test]
     fn a_settled_turn_bounds_the_live_window() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -9969,11 +8613,6 @@ mod tests {
 
     /// Several chats in one workspace can be streaming at once; which one the
     /// window shows is a view choice, and it is the only thing recorded.
-    ///
-    /// A background job is a detached shell process, not another chat's turn:
-    /// the roster is scoped to the session whose turn started it, so a job the
-    /// bash tool just started is visible while its own session is on screen and
-    /// absent under its sibling.
     #[test]
     fn sessions_run_concurrently_while_the_window_shows_one() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -10000,9 +8639,6 @@ mod tests {
             state.background_jobs().is_empty(),
             "a streaming turn is not a shell job: no process was started"
         );
-        // Start a real detached shell through the same roster and session id
-        // the turn's bash tool uses. The spawn registers the job before the
-        // tool returns, so the very next read sees it.
         use agent::tools::Tool as _;
         let tool =
             agent::tools::BashTool::new("bash").with_jobs(state.jobs.clone(), second.clone());
@@ -10050,9 +8686,6 @@ mod tests {
                 .is_empty(),
             "the workspace document holds no session identity"
         );
-        // The view preference is persisted, in the machine document only.
-        // Persisting is debounced to the next tick, so flush the pending write
-        // before reading the document a relaunch would see.
         state.flush_settings();
         let root = state.settings.save_root.clone().expect("a scratch root");
         let global = std::fs::read_to_string(root.join("settings.toml"))
@@ -10316,9 +8949,6 @@ mod tests {
             "no file: the network clause must read 'unrestricted'"
         );
 
-        // The explicit starter action is what writes the file, and what it
-        // writes parses to no rule: a deliberate deny-all, now that the file
-        // exists.
         state
             .create_starter_egress_allowlist()
             .expect("the starter is written");
@@ -10407,6 +9037,14 @@ mod tests {
             !state.egress_allowlist_present,
             "the templates do not change the workspace's egress state"
         );
+        assert!(
+            base.join(crate::model_tune::WORKSPACE_FILE).is_file(),
+            "the model tune template is missing after adoption"
+        );
+        assert!(
+            crate::model_tune::workspace_tune(&base).is_none(),
+            "the template declares no tune"
+        );
 
         // An edit survives a later ensure: it is write-if-missing, never
         // overwrite. The switch path is the one that re-ensures here.
@@ -10416,6 +9054,14 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&template).expect("still there"),
             "# edited\n"
+        );
+        let tune_file = base.join(crate::model_tune::WORKSPACE_FILE);
+        std::fs::write(&tune_file, "---\ntemperature: 0.1\n---\n").expect("the tune");
+        state.set_workspace(&id);
+        assert_eq!(
+            std::fs::read_to_string(&tune_file).expect("still there"),
+            "---\ntemperature: 0.1\n---\n",
+            "an edited MODEL.md is never replaced by the template"
         );
 
         // A workspace switch ensures the folder it lands on, not only the one it
@@ -10645,9 +9291,6 @@ mod tests {
         assert_eq!(today.len(), 5, "today is the bare HH:MM clock: {today}");
         assert!(today.contains(':'), "and it is a clock: {today}");
 
-        // Yesterday is dated when its local day differs from today's; on the
-        // rare run whose 24 hours land on the same local day the assertion has
-        // nothing to prove, so it only checks the dated branch when it applies.
         let earlier = now().saturating_sub(86_400);
         let (ty, tm, td, ..) = local_parts(now());
         let (ey, em, ed, ..) = local_parts(earlier);

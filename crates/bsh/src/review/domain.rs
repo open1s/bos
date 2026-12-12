@@ -1,8 +1,4 @@
 //! The review domain: changesets, snapshots, reviews and decisions.
-//!
-//! The types here are framework-free. The tool layer records exact snapshots
-//! through the runtime, the store persists them, and the GPUI shell only reads
-//! a prepared view model.
 
 use std::path::{Path, PathBuf};
 
@@ -65,9 +61,6 @@ impl SnapshotState {
     }
 
     /// Whether two captures hold the same content.
-    ///
-    /// The source (before/after) is provenance, not content: the same bytes
-    /// read on both sides of an unchanged write must not create a revision.
     pub(crate) fn same_content(left: &Self, right: &Self) -> bool {
         match (left, right) {
             (Self::Absent, Self::Absent) => true,

@@ -1,21 +1,4 @@
 //! The glob tool's search: which files match a path pattern.
-//!
-//! The walk and the matcher are ripgrep's own ignore crate - the engine behind
-//! rg --files - through WalkBuilder and overrides::OverrideBuilder. That buys
-//! the three facts a file search is judged on, all well tested upstream:
-//! .gitignore / .ignore / .rgignore handling, hidden-entry policy, and a walk
-//! that does not follow symlinks. The glob semantics are ripgrep's -g ones: a
-//! pattern with no separator matches the FILE NAME at any depth, one with a
-//! separator is anchored to the search base, a single star stops at a
-//! separator and a double star crosses directories. This module owns only what
-//! is specific to the tool: the one-include-pattern contract, the result bound,
-//! the directories the metadata paths never surrender, and the refusal for a
-//! pattern that cannot compile.
-//!
-//! The ripgrep crate on crates.io is a binary-only package (autolib = false,
-//! its only target is rg), so there is no library to call inside it; ignore is
-//! its reusable half, and the globset matcher underneath is already in the
-//! workspace lock.
 
 use std::path::{Path, PathBuf};
 
@@ -23,10 +6,6 @@ use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
 
 /// The most bytes one pattern may carry.
-///
-/// A path pattern is a search filter, not a program: past this the reader has
-/// pasted a file list into the field, and compiling it would cost more than the
-/// search answers.
 pub(crate) const MAX_PATTERN_BYTES: usize = 4_096;
 
 /// The most paths one call may return.
@@ -36,28 +15,13 @@ pub(crate) const MAX_RESULTS: usize = 1_000;
 pub(crate) const DEFAULT_RESULTS: usize = 100;
 
 /// The matches a call collects before it stops and reports truncation.
-///
-/// The walk must finish before the result can be sorted, so this is the memory
-/// bound on that sort: 10k relative paths is a few hundred kilobytes, where an
-/// unbounded walk over a dependency tree is not.
 const MAX_CANDIDATES: usize = 10_000;
 
 /// Entries that are never returned, even when ignored files are requested.
-///
-/// Version-control internals are unreadable to the file tools, .bsh holds the
-/// workspace policy itself, and .bos holds BOS's own state; listing any of them
-/// would hand the model names it cannot then open. BOS develops in jj, so .jj
-/// is VCS metadata here too.
 const ALWAYS_SKIP: [&str; 4] = [".git", ".jj", ".bsh", ".bos"];
 
 /// Dependency, build and cache trees the walk does not descend into by
 /// default.
-///
-/// This is the build/dependency half of zvec-grep's default exclusions. The
-/// content directories its indexing policy also skips (locales, logs, tmp,
-/// generated) are deliberately NOT here: a file search may legitimately want
-/// them, and hiding them would look like a broken pattern. An explicit search
-/// root is exempt, so globbing inside one of these stays possible.
 const DEFAULT_SKIP_DIRS: [&str; 27] = [
     "node_modules",
     "vendor",
@@ -113,11 +77,6 @@ pub(crate) struct Found {
 }
 
 /// Find the files under root whose paths match the query.
-///
-/// The base is what an anchored pattern is relative to: the workspace root for
-/// a confined build, or the search root itself when no workspace is installed.
-/// The walk never leaves the root and never follows a symlink, so a link inside
-/// the workspace cannot turn a listing into a read of the outside.
 pub(crate) fn search(root: &Path, base: &Path, query: &Query) -> Result<Found, String> {
     if query.pattern.trim().is_empty() {
         return Err("pattern must not be empty".to_string());
@@ -131,18 +90,11 @@ pub(crate) fn search(root: &Path, base: &Path, query: &Query) -> Result<Found, S
     if !root.is_dir() {
         return Err(format!("{} is not a directory", root.display()));
     }
-    // The reader's own ignore file is checked before the walk, so naming an
-    // excluded directory explicitly gets the same refusal the other file tools
-    // give instead of a silently empty result.
     if let Some(rules) = query.workspace_ignore
         && rules.is_ignored(root, true)
     {
         return Err(rules.refusal(root));
     }
-    // One include pattern is the tool's contract. Override globs read a leading
-    // ! as an exclusion (ripgrep's -g), and a lone exclusion would match
-    // nothing, so it is refused by name instead of returning a silent empty
-    // list.
     if query.pattern.starts_with('!') {
         return Err("a leading ! is an exclusion; pass the pattern to include instead".to_string());
     }
@@ -191,13 +143,6 @@ pub(crate) fn search(root: &Path, base: &Path, query: &Query) -> Result<Found, S
 }
 
 /// The ripgrep walk the glob and grep tools share.
-///
-/// One policy for both: ignore files and hidden entries are respected unless
-/// asked otherwise, symlinks are never followed, the build/dependency trees are
-/// skipped, and the VCS/policy metadata is never handed back. The reader's own
-/// .bsh/.ignore rules are applied at every depth and are NOT widened by
-/// include_ignored, which is what makes them a workspace decision rather than a
-/// search preference.
 pub(crate) fn build_walker(
     root: &Path,
     include_ignored: bool,
@@ -209,9 +154,6 @@ pub(crate) fn build_walker(
     builder
         .hidden(!include_ignored)
         .follow_links(false)
-        // A .gitignore is a fact about the directory, not about whether the
-        // directory is a git repository: a workspace that has the file and no
-        // .git still means its rules.
         .require_git(false);
     if include_ignored {
         builder
@@ -231,10 +173,6 @@ pub(crate) fn build_walker(
             } else {
                 entry.file_type().is_some_and(|kind| kind.is_dir())
             };
-            // The root is matched against its ancestors too, so an explicitly
-            // named directory inside an excluded tree is refused rather than
-            // silently walked. A descendant can use the cheaper direct match
-            // because its parent was already accepted.
             let ignored = if entry.depth() == 0 {
                 rules.is_ignored(entry.path(), is_dir)
             } else {
@@ -525,13 +463,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Manual parity check against the real ripgrep binary:
-    ///
-    ///     cargo test -p bsh --lib glob::tests::the_walk_agrees_with_rg -- --ignored
-    ///
-    /// The tool's contract is rg --files -g PATTERN: basename matching when the
-    /// pattern has no separator, one-level anchoring when it does, and `**` for
-    /// depth. --no-require-git mirrors the walk's require_git(false).
+    /// Manual parity check against the real ripgrep binary.
     #[test]
     #[ignore = "manual: needs rg on PATH"]
     fn the_walk_agrees_with_rg() {

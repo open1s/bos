@@ -1,37 +1,10 @@
 //! ES-compatible date parsing and date-math resolution for range bounds.
-//!
-//! Elasticsearch resolves range-query date bounds in three steps:
-//!
-//! 1. **Parse** the value with the field's format (default
-//!    `strict_date_optional_time||epoch_millis`, overridable per-query via the
-//!    range clause's `format` parameter).  Partial dates leave trailing
-//!    components unset.
-//! 2. **Fill** missing components.  The round-*down* parser fills every
-//!    missing field with its minimum.  The round-*up* parser mirrors ES's
-//!    `JavaDateFormatter` round-up defaults: `month → 1`, `day → 1`,
-//!    `hour → 23`, `minute → 59`, `second → 59`, `milli → 999`.  (So
-//!    `lte: "2026-02"` covers up to `2026-02-01T23:59:59.999` — the first
-//!    *day*, not the whole month.  Verified against live ES 8.13.4 and pinned
-//!    by the `500_date_range.yml` conformance tests.)
-//! 3. **Date math** — `now+1d/M` or `<anchor>||+1M/d`.  The anchor parses
-//!    with *min* fill (no implicit round-up; verified live: `gt
-//!    "2026-02-14||+1d"` behaves exactly like `gt "2026-02-14T00:00:00||+1d"`),
-//!    then each `+N<unit>` / `-N<unit>` applies calendar-aware, and `/<unit>`
-//!    rounds — down to the start of the unit, or (for round-up bounds) to the
-//!    last millisecond of the unit.
-//!
-//! Round-up applies to `lte` (include the whole covered interval) and `gt`
-//! (exclude the whole covered interval); `gte` and `lt` round down.
-//!
-//! Everything here works on UTC epoch milliseconds (ES date resolution).
 
 use chrono::{Datelike, Duration, Months, NaiveDate, NaiveDateTime, Timelike, Weekday};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Errors
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Why a bound could not be resolved as a date.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,9 +32,7 @@ pub enum DateResolveError {
     OutOfRange { instant: String, future: bool },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Parsed (possibly partial) date
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// A parsed date with per-component presence.  Missing components are filled
 /// according to the round mode when converting to an instant.
@@ -133,10 +104,6 @@ impl DateParts {
                 self.milli.unwrap_or(0),
             )
         };
-        // Three mutually exclusive ways to name a calendar day, in the
-        // precedence java.time resolves them: ISO week date (week-based
-        // year + week + day-of-week), ordinal date (year + day-of-year),
-        // then the ordinary year/month/day.
         let date = if let Some(wy) = self.week_year {
             let weekday = match self.weekday {
                 Some(d) => iso_weekday(d)?,
@@ -145,9 +112,6 @@ impl DateParts {
             };
             match self.week {
                 Some(w) => NaiveDate::from_isoywd_opt(wy, w, weekday)?,
-                // A bare `weekyear` (`xxxx`) covers the whole ISO year:
-                // round down to week 1, round up to its last week (53 when
-                // the year has one, else 52).
                 None if round_up => NaiveDate::from_isoywd_opt(wy, 53, weekday)
                     .or_else(|| NaiveDate::from_isoywd_opt(wy, 52, weekday))?,
                 None => NaiveDate::from_isoywd_opt(wy, 1, weekday)?,
@@ -166,9 +130,7 @@ impl DateParts {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Range `time_zone`
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// A range query's `time_zone`: the zone a bound without its own offset is
 /// read in, and the zone date math rounds in.  Epoch numbers are instants and
@@ -258,9 +220,7 @@ impl TimeZone {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Format compilation
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// One member of a (possibly `||`-joined) date format list.
 #[derive(Debug, Clone)]
@@ -362,12 +322,6 @@ fn format_cache() -> &'static RwLock<HashMap<String, FormatCacheEntry>> {
 }
 
 /// [`compile_formats`], memoised on the format string.
-///
-/// Ingest recompiles a field's declared `format` once per *value*: a bulk of
-/// 10k docs with one date field re-tokenises the same pattern 10k times.  The
-/// format is a property of the mapping, not of the value, so the compiled
-/// result is cached and handed out behind an `Arc`.  Compilation *failures*
-/// are cached too — a bad format is equally hot and equally deterministic.
 pub fn compile_formats_cached(format: &str) -> FormatCacheEntry {
     if let Ok(cache) = format_cache().read()
         && let Some(hit) = cache.get(format)
@@ -384,25 +338,6 @@ pub fn compile_formats_cached(format: &str) -> FormatCacheEntry {
 }
 
 /// Is `value` acceptable for a date field declaring `format`?
-///
-/// THE single ingest-time date-validation predicate.  Both ingest paths must
-/// call it and nothing else:
-///
-/// * `ignore_malformed: true` — a value that fails is dropped from the doc
-///   and listed in `_ignored`.
-/// * `ignore_malformed: false` — a value that fails rejects the whole
-///   document with `document_parsing_exception`.
-///
-/// They used to be two independent implementations, and the strict one was
-/// the *laxer* of the two: it accepted any string under any named format, so
-/// turning `ignore_malformed` off — asking for stricter handling — made the
-/// engine accept more. Sharing one predicate is what keeps that from
-/// happening again; if you are about to write a second one, don't.
-///
-/// A format string that does not compile returns `false` (fail closed): an
-/// unresolvable format is not evidence the value is fine, only that we
-/// cannot tell.  Real ES rejects such a format when the mapping is created,
-/// so no document should ever reach this with one.
 pub fn date_value_valid_with_format(value: &serde_json::Value, format: &str) -> bool {
     match compile_formats_cached(format) {
         Ok(formats) => date_value_matches_formats(value, &formats),
@@ -413,65 +348,22 @@ pub fn date_value_valid_with_format(value: &serde_json::Value, format: &str) -> 
 /// Does `value` parse as a valid date under any of the compiled `formats`?
 /// This is the ingest-time validation check (`ignore_malformed` decides
 /// whether a field that fails this gets dropped or the whole doc rejected),
-/// so it must match ES's actual acceptance rules precisely:
-///
-/// * `null` is always valid — ES treats it as "no value", not malformed
-///   input, uniformly across field types.
-/// * A JSON number is stringified and matched the same way a string would
-///   be, against every member of a `||`-joined format list — mirroring
-///   `DateFieldMapper`, which reads the value via the parser's `text()`
-///   (stringifying a numeric token) before handing it to the declared
-///   formatter. A number is valid input for ANY format whose textual form
-///   it matches, not just `epoch_millis`/`epoch_second`.
-/// * A string is valid whenever ANY member of the format list parses it —
-///   reusing `parse_with_format`, the same parser
-///   [`resolve_date_bound_str`] uses for range-query bounds, so named
-///   formats (`strict_date_time`, `date_optional_time`, ...) resolve to
-///   their real pattern instead of being matched as literal text. No
-///   whitespace trimming: ES hands the value to the formatter as-is.
+/// so it must match ES's actual acceptance rules precisely.
 pub fn date_value_matches_formats(value: &serde_json::Value, formats: &[DateFmt]) -> bool {
     match value {
         // ES treats JSON `null` as "no value" uniformly across field types
         // (not malformed input), so it's never recorded in `_ignored`.
         serde_json::Value::Null => true,
-        // ES's DateFieldMapper reads the value via the JSON parser's
-        // `text()`, which stringifies a numeric token before handing it to
-        // the declared formatter — a number is valid input for ANY format
-        // whose textual form it can match, not just epoch_millis/
-        // epoch_second. `basic_date` (`yyyyMMdd`) + the number `20240101`
-        // stringifies to "20240101" and parses cleanly; gating numeric
-        // input on epoch formats specifically (as this used to) silently
-        // dropped exactly that shape.
         serde_json::Value::Number(n) => {
             let s = n.to_string();
             formats.iter().any(|f| value_matches_format(f, &s))
         }
-        // No trim: ES does not strip leading/trailing whitespace before
-        // handing the value to the declared formatter, so a padded value
-        // that would fail there must fail here too.
         serde_json::Value::String(s) => formats.iter().any(|f| value_matches_format(f, s)),
         _ => false,
     }
 }
 
 /// Validation-only match of one value against one compiled format.
-///
-/// Strict parse first — the same one range bounds use.  If that fails and the
-/// pattern contains a *locale-dependent* text field (`MMM` month name, `E`
-/// weekday name), retry with those fields matched as opaque text.
-///
-/// This engine only knows English month names, but ES honours the mapping's
-/// `locale`, so under `format: "E, d MMM yyyy HH:mm:ss Z"` + `locale: "fr"`
-/// the value `"mer., 6 déc. 2000 02:55:00 -0800"` is perfectly valid data.
-/// Failing it would drop (or reject) documents real ES indexes — the exact
-/// class of bug this whole predicate exists to prevent.  So a month name we
-/// can't identify is treated as "unverified", NOT as "malformed": everything
-/// else in the pattern — the separators, the day, the year, the time, the
-/// offset — is still checked, so genuine garbage is still rejected.
-///
-/// Note this is deliberately different from an *unresolvable format*, which
-/// fails closed.  There we know nothing about the value; here we have checked
-/// every part of it except which language a word is in.
 fn value_matches_format(fmt: &DateFmt, value: &str) -> bool {
     if parse_with_format(fmt, value, false).is_some() {
         return true;
@@ -493,10 +385,6 @@ fn has_locale_text(toks: &[PatTok]) -> bool {
 }
 
 /// Every date format name Elasticsearch ships, lenient and `strict_` alike.
-///
-/// Exported so tests in other crates can assert the whole set resolves: a
-/// name that silently stops resolving becomes a silent data-loss bug on the
-/// `ignore_malformed: true` path, and this list is what makes that loud.
 pub const ES_NAMED_FORMATS: &[&str] = &[
     "epoch_millis",
     "epoch_second",
@@ -593,30 +481,11 @@ pub const ES_NAMED_FORMATS: &[&str] = &[
 ];
 
 /// Resolve one ES built-in named date format to its pattern.
-///
-/// This is the complete list of names Elasticsearch ships (`DateFormatters`),
-/// in the Joda spellings ES's own documentation uses.  Every name here MUST
-/// resolve: a name that falls through to being compiled as a literal pattern
-/// hits an invalid pattern letter (`b` in `basic_time`, `o` in `ordinal_date`,
-/// `t` in `time`, …) and the whole format errors out.  Because callers treat
-/// an unresolvable format as "this engine cannot validate anything for this
-/// field", a missing entry here is not a cosmetic gap — under
-/// `ignore_malformed: true` it silently drops every value of the field.
-///
-/// `strict_` and lenient names map to the same pattern.  Real ES only differs
-/// between them in how tolerant it is of missing zero-padding; this engine's
-/// pattern parser is strict for both, which is the pre-existing convention
-/// (`date` / `strict_date` already shared `yyyy-MM-dd`).
 fn builtin_format_pattern(name: &str) -> Option<&'static str> {
     // Strip the `strict_` prefix — every strict variant maps to the same
     // pattern as its lenient twin.
     let base = name.strip_prefix("strict_").unwrap_or(name);
     Some(match base {
-        // ── basic (no separators) ────────────────────────────────────────
-        // The `.SSS` fraction is bracketed wherever ES's own formatter
-        // builds it with `optionalStart()` — `strict_date_time` accepts
-        // `2021-05-01T07:10:00Z` with no millis at all.  Requiring it here
-        // would reject values real ES indexes.
         "basic_date" => "yyyyMMdd",
         "basic_date_time" => "yyyyMMdd'T'HHmmss[.SSS]XX",
         "basic_date_time_no_millis" => "yyyyMMdd'T'HHmmssXX",
@@ -683,9 +552,6 @@ fn compile_one_format(name: &str) -> Result<DateFmt, DateResolveError> {
     if let Some(pattern) = builtin_format_pattern(name) {
         return compile_pattern_in(pattern, PatternDialect::Builtin).map(DateFmt::Pattern);
     }
-    // Not a built-in name — treat the string as a user-supplied java.time
-    // pattern, exactly as ES does.  An invalid pattern letter errors here
-    // (ES: `Invalid format: [banana]: Unknown pattern letter: b`).
     compile_pattern_in(name, PatternDialect::User).map(DateFmt::Pattern)
 }
 
@@ -740,9 +606,6 @@ fn compile_pattern_in(
             push_literal(&mut toks, &lit);
             continue;
         }
-        // `[...]` optional section, java.time's optionalStart/optionalEnd.
-        // Only the built-in patterns use it; user patterns keep `[` as a
-        // literal, exactly as before.
         if c == '[' && dialect == PatternDialect::Builtin {
             let mut depth = 1usize;
             let start = i + 1;
@@ -783,9 +646,6 @@ fn compile_pattern_in(
                 'd' => PatTok::Day {
                     two_digit: run >= 2,
                 },
-                // Day-of-year: `DDD` (ordinal dates) is exactly 3 digits,
-                // `D` accepts 1-3.  Previously unimplemented, so every
-                // ordinal-date value failed to parse.
                 'D' => PatTok::DayOfYear(run.min(3)),
                 // Joda `x` = week-based year in the built-in week-date
                 // formats; `java.time` `x` = zone offset everywhere else.
@@ -832,9 +692,7 @@ fn push_literal(toks: &mut Vec<PatTok>, text: &str) {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Value parsing
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Parse a value against one compiled format.  Returns epoch-ms with the
 /// round mode applied to missing components.
@@ -943,15 +801,6 @@ fn parse_iso_partial(s: &str) -> Option<DateParts> {
 
 /// A bare year that the non-strict `date_optional_time` reads but whose
 /// instant does not fit a long count of epoch milliseconds.
-///
-/// ES's non-strict year takes one to nine digits, so `522000000` is the year
-/// 522000000, and ES 8.18 answers it with `illegal_argument_exception`
-/// (`date[...] is too far in the future to be represented in a long
-/// milliseconds variable`), not a parse error.  [`parse_iso_partial`] reads
-/// four year digits only, so this check runs in the format's own slot of a
-/// format list, after that parse fails.  A five-to-nine digit year that does
-/// fit a long, and every other format (strict ones included), returns `None`
-/// and keeps the parse error.
 fn out_of_range_year(fmt: &DateFmt, value: &str, round_up: bool) -> Option<DateResolveError> {
     if !matches!(fmt, DateFmt::IsoOptionalTime { strict: false }) {
         return None;
@@ -1065,9 +914,6 @@ fn consume_tokens(toks: &[PatTok], value: &str, text: TextMatch, st: &mut PatSta
                 } else {
                     false
                 };
-                // Adjacent numeric fields (`yyyyMMdd`) parse fixed-width,
-                // like java.time: when the next token also consumes digits,
-                // the year takes exactly its pattern width.
                 let numeric_follows = matches!(
                     toks.get(t_idx + 1),
                     Some(
@@ -1096,10 +942,6 @@ fn consume_tokens(toks: &[PatTok], value: &str, text: TextMatch, st: &mut PatSta
             }
             PatTok::MonthName => {
                 if text == TextMatch::LocaleTolerant {
-                    // Consume the word; if it isn't an English month we
-                    // can't say which month it is, only that a word is
-                    // where a month name belongs. January stands in so the
-                    // value still has to be a resolvable date overall.
                     let name = take_locale_text(value, &mut i)?;
                     parts.month = Some(month_from_name(&name).unwrap_or(1));
                 } else {
@@ -1193,10 +1035,6 @@ fn consume_tokens(toks: &[PatTok], value: &str, text: TextMatch, st: &mut PatSta
                 }
                 i += lb.len();
             }
-            // `[...]` — try the section, and simply skip it if it does not
-            // match. This is what makes a trailing `.SSS` optional in the
-            // `*_date_time` formats, where ES's own formatter builds the
-            // fraction with `optionalStart()`.
             PatTok::Optional(inner) => {
                 let mut trial = PatState {
                     i,
@@ -1326,15 +1164,10 @@ fn parse_tz(s: &str) -> Option<(i32, usize)> {
     Some((sign * (hours * 3600 + minutes * 60), i))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Date math
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Apply an ES date-math suffix (`+1M`, `-2w/d`, `/M`, chains thereof) to a
 /// base instant.  `round_up` picks the rounding direction for `/unit`.
-///
-/// Errors carry the *whole* math substring, mirroring ES's
-/// `operator not supported for date math [-5ms]`.
 pub fn apply_date_math(base_ms: i64, math: &str, round_up: bool) -> Result<i64, DateResolveError> {
     apply_date_math_in(base_ms, math, round_up, None)
 }
@@ -1386,9 +1219,6 @@ fn apply_date_math_in(
                 }
                 let unit = b[i] as char;
                 i += 1;
-                // A trailing 's' after 'm' would mean the (unsupported in
-                // date math) `ms` unit — the next loop iteration rejects the
-                // stray 's' as an operator, matching ES.
                 dt = add_unit(dt, sign * n, unit).ok_or_else(err)?;
             }
             _ => return Err(err()),
@@ -1407,13 +1237,6 @@ fn ms_to_naive(ms: i64) -> Option<NaiveDateTime> {
 /// `n` is a caller-supplied count straight out of a range bound
 /// (`"gte": "now+33333333333333H"`), so every arithmetic step here has to be
 /// fallible.
-///
-/// The `try_*` constructors are load-bearing: `Duration::hours` and its
-/// siblings **panic** when the count does not fit the underlying `TimeDelta`,
-/// and they panic *before* `checked_add_signed` ever sees the value — so the
-/// careful checking on the outside bought nothing. Found by the `date_math`
-/// fuzz target within 20 seconds of it first existing; `now+33333333333333H`
-/// panicked a search worker on an unauthenticated request.
 fn add_unit(dt: NaiveDateTime, n: i64, unit: char) -> Option<NaiveDateTime> {
     match unit {
         'y' => shift_months(dt, n.checked_mul(12)?),
@@ -1469,9 +1292,7 @@ fn round_naive(dt: NaiveDateTime, unit: char, round_up: bool) -> Option<NaiveDat
     next.checked_sub_signed(Duration::milliseconds(1))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Bound resolution (public entry)
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Format an epoch-ms instant as the canonical ISO string the engine's
 /// comparators parse back via `parse_date_ms`.
@@ -1481,19 +1302,6 @@ fn ms_to_iso(ms: i64) -> Option<String> {
 }
 
 /// Resolve one range bound string to a canonical ISO instant.
-///
-/// * `round_up` — true for `lte` / `gt` (ES rounds those bounds up).
-/// * `formats`  — the compiled explicit `format` list, or `None` for the
-///   default (`strict_date_optional_time||epoch_millis`, where the epoch half
-///   is left to the engine's numeric comparator).
-///
-/// Returns:
-/// * `Ok(Some(iso))` — the bound resolved as a date; substitute it.
-/// * `Ok(None)` — not date-shaped under the *default* format; leave the bound
-///   unchanged (keyword / numeric ranges must keep their semantics — the
-///   parser has no mapping information).
-/// * `Err(…)` — unparseable under an *explicit* format, or malformed date
-///   math (both are hard 400s in ES regardless of field type).
 pub fn resolve_date_bound_str(
     value: &str,
     round_up: bool,
@@ -1518,15 +1326,9 @@ pub fn resolve_date_bound_str_in(
         return Ok(ms_to_iso(ms));
     }
 
-    // `<anchor>||<math>` — the anchor parses with MIN fill (no implicit
-    // round-up; verified live against ES 8.13.4), then math applies with
-    // per-operator rounding.
     if let Some((anchor, math)) = v.split_once("||") {
         let anchor_ms = parse_anchor_min(anchor, formats, tz)?;
         let Some(anchor_ms) = anchor_ms else {
-            // A `||` value is unambiguously date math — unparseable anchors
-            // are hard errors (ES: failed to parse date field), even under
-            // the default format.
             return Err(DateResolveError::UnparseableValue(v.to_string()));
         };
         let ms = apply_date_math_in(anchor_ms, math, round_up, tz)?;
@@ -1546,15 +1348,10 @@ pub fn resolve_date_bound_str_in(
             }
             Err(DateResolveError::UnparseableValue(v.to_string()))
         }
-        None => {
-            // Default format: only the ISO half rewrites; anything else
-            // (bare numbers, keyword data) keeps its existing comparator
-            // semantics.
-            match parse_iso_partial(v).and_then(|p| p.to_epoch_ms_in(round_up, tz)) {
-                Some(ms) => Ok(ms_to_iso(ms)),
-                None => Ok(None),
-            }
-        }
+        None => match parse_iso_partial(v).and_then(|p| p.to_epoch_ms_in(round_up, tz)) {
+            Some(ms) => Ok(ms_to_iso(ms)),
+            None => Ok(None),
+        },
     }
 }
 
@@ -1589,10 +1386,6 @@ fn parse_anchor_min(
 }
 
 /// Resolve a numeric range bound under an *explicit* format list.
-///
-/// ES stringifies numbers when the field/query has a non-epoch date format
-/// (`gte: 1500, format: "uuuu"` parses "1500" as a year); epoch formats scale
-/// numerically.  Returns the same tri-state as [`resolve_date_bound_str`].
 pub fn resolve_date_bound_num(
     value: &serde_json::Number,
     round_up: bool,
@@ -1636,9 +1429,7 @@ pub fn resolve_date_bound_num_in(
     Err(DateResolveError::UnparseableValue(value.to_string()))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -1647,16 +1438,6 @@ mod tests {
     fn iso(v: &str, up: bool) -> String {
         resolve_date_bound_str(v, up, None).unwrap().unwrap()
     }
-
-    // ── date_value_matches_formats (ingest-time ignore_malformed check) ──────
-    // Regression coverage for a real bug found live against OpenSearch's UBI
-    // sample dashboards: a named strict format like `strict_date_time` was
-    // matched as literal text (never resolving to its actual pattern), so
-    // every valid ISO string was wrongly rejected, while a bare epoch-millis
-    // number was wrongly ACCEPTED under any format, non-epoch included —
-    // exactly backwards from real Elasticsearch/OpenSearch behavior
-    // (confirmed by replaying the same mapping + documents against a real
-    // OpenSearch 2.11.1 node).
 
     #[test]
     fn named_strict_format_accepts_matching_iso_string() {
@@ -1667,9 +1448,6 @@ mod tests {
 
     #[test]
     fn named_strict_format_rejects_bare_number() {
-        // strict_date_time has no epoch_millis in its format list, so a raw
-        // number must NOT be accepted — matching real OpenSearch, which
-        // ignores this exact value under this exact mapping.
         let formats = compile_formats("strict_date_time").unwrap();
         let v = serde_json::json!(1717527762025i64);
         assert!(!date_value_matches_formats(&v, &formats));
@@ -1677,12 +1455,6 @@ mod tests {
 
     #[test]
     fn numeric_shaped_format_accepts_a_matching_number_not_just_epoch() {
-        // Real ES's DateFieldMapper stringifies a JSON number before
-        // handing it to the declared formatter, so a number is valid input
-        // for ANY format whose textual form it matches — not just
-        // epoch_millis/epoch_second. `basic_date` is `yyyyMMdd`, so the
-        // number 20240101 must be accepted (previously silently dropped:
-        // gating numeric input on epoch formats specifically rejected it).
         let formats = compile_formats("basic_date").unwrap();
         assert!(date_value_matches_formats(
             &serde_json::json!(20240101),
@@ -1702,11 +1474,6 @@ mod tests {
 
     #[test]
     fn only_genuinely_invalid_formats_fail_closed() {
-        // Fail-closed is right, but it must apply to formats ES itself
-        // rejects — NOT to real ES named formats. `ordinal_date` used to
-        // land in the unresolvable bucket (it isn't a java.time pattern:
-        // 'o' is not a pattern letter), which silently dropped every value
-        // of any field declaring it. It must resolve now.
         for name in ES_NAMED_FORMATS {
             assert!(
                 compile_formats(name).is_ok(),
@@ -1950,30 +1717,12 @@ mod tests {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Named-format truth table
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod named_format_truth_table {
     //! One row per Elasticsearch named date format: a string ES accepts, a
     //! JSON number, and whether ES accepts that number.
-    //!
-    //! This table exists because of a specific data-loss regression. An
-    //! earlier fix made unresolvable formats fail closed — right instinct —
-    //! but 28 REAL ES formats were unresolvable, because they are not
-    //! java.time patterns (`basic_time` trips on `b`, `ordinal_date` on `o`,
-    //! `time` on `t`) and nothing mapped them to their real pattern. Under
-    //! `ignore_malformed: true` that silently dropped every value of any
-    //! field declaring one of them. The formats below are now implemented,
-    //! so they validate instead of vanishing.
-    //!
-    //! The `number_ok` column is the load-bearing one. ES's `DateFieldMapper`
-    //! stringifies a JSON number and feeds it to the declared formatter, so a
-    //! number is accepted exactly when its digits match the format's textual
-    //! shape — true for the all-digit formats (`yyyyDDD`, `HH`, `xxxx`, …),
-    //! false as soon as the format requires a separator, a `T`, or a zone
-    //! offset.
 
     use super::*;
 
@@ -2144,11 +1893,6 @@ mod named_format_truth_table {
 
     #[test]
     fn every_named_format_resolves() {
-        // THE regression check. A format that does not compile is treated
-        // as "cannot validate", which under ignore_malformed: true drops
-        // every value of the field. Any name here that stops resolving is
-        // silent data loss, so this asserts the whole shipped ES set — not
-        // just the ones the table happens to exercise.
         for name in ES_NAMED_FORMATS {
             assert!(
                 compile_formats(name).is_ok(),
@@ -2198,11 +1942,6 @@ mod named_format_truth_table {
 
     #[test]
     fn a_format_elasticsearch_itself_rejects_still_fails_closed() {
-        // Fail-closed is preserved for what it was meant for: a format
-        // string that is not a named format AND not a valid java.time
-        // pattern. ES rejects these at mapping-creation time
-        // (`Unknown pattern letter: b`), so no document can legitimately
-        // arrive under one.
         assert!(compile_formats("banana").is_err());
         for g in GARBAGE {
             assert!(!accepts("banana", &serde_json::json!(g)));
@@ -2213,11 +1952,6 @@ mod named_format_truth_table {
 
     #[test]
     fn every_newly_supported_format_would_have_failed_closed_before() {
-        // Pins the exact scope of the regression that was fixed: these are
-        // the names that are NOT java.time patterns, so before they were
-        // added to the builtin table they compiled as literal patterns and
-        // errored on their first invalid pattern letter. Each must now both
-        // resolve AND validate its canonical value.
         for r in TRUTH_TABLE {
             let is_builtin_only = builtin_format_pattern(r.format).is_some()
                 && compile_pattern_in(r.format, PatternDialect::User).is_err();
@@ -2260,9 +1994,6 @@ mod named_format_truth_table {
 
     #[test]
     fn week_and_ordinal_dates_resolve_to_the_right_instant() {
-        // Resolving is not the same as resolving CORRECTLY: check the two
-        // new calendar systems land on the day they name.
-        // 2024-001 is 1 Jan 2024; ISO week 2024-W01-1 is Mon 1 Jan 2024.
         let jan1 = resolve_date_bound_str("2024-01-01", false, None)
             .unwrap()
             .unwrap();
@@ -2367,9 +2098,6 @@ mod locale_dependent_text_fields {
 
     #[test]
     fn locale_tolerance_does_not_leak_into_range_bound_resolution() {
-        // Bound resolution needs a real month number, so it stays English-
-        // only: a French month resolves to nothing rather than silently
-        // becoming January.
         let fmt = compile_formats(FR_FORMAT).unwrap();
         assert_eq!(
             resolve_date_bound_str("mer., 6 déc. 2000 02:55:00 -0800", false, Some(&fmt)),
@@ -2429,9 +2157,6 @@ mod strict_and_lenient_agree {
 
     #[test]
     fn the_two_paths_share_one_predicate() {
-        // Whatever the answer is, it is the same answer — the property that
-        // was violated. Exercised across the whole named-format set with a
-        // spread of value shapes.
         for name in ES_NAMED_FORMATS {
             for v in [
                 serde_json::json!("2024-01-01T00:00:00.000Z"),
@@ -2454,15 +2179,6 @@ mod strict_and_lenient_agree {
 mod conformance_corpus_values {
     //! Every `(declared format, indexed value)` pair that appears in the
     //! ES-compat YAML corpus under `engine/tests/es-compat-yaml/yaml`.
-    //!
-    //! These matter more than they look. The `ignore_malformed: false` path
-    //! used to accept every string under a named or custom pattern, so it
-    //! never rejected any of these. Now that both ingest paths share one real
-    //! parser, a value here that fails to parse stops being indexed and
-    //! starts being a `document_parsing_exception` — a conformance failure
-    //! and, in production, a rejected document. Two were found this way:
-    //! `strict_date_time` was requiring the `.SSS` that ES makes optional,
-    //! and the French `MMM` month names had no locale tolerance.
 
     use super::*;
 
@@ -2650,9 +2366,6 @@ mod ignored_metadata_field_oracle {
     /// and they run before the `checked_add_signed` that was supposed to make
     /// this arithmetic total. `{"range":{"ts":{"gte":"now+33333333333333H"}}}`
     /// therefore panicked a search worker on an unauthenticated request.
-    ///
-    /// Before the fix every case below aborts the test process rather than
-    /// failing an assertion.
     #[test]
     fn an_out_of_range_date_math_offset_is_an_error_not_a_panic() {
         // The exact input libFuzzer minimised to, plus one per unit and both
@@ -2683,11 +2396,6 @@ mod ignored_metadata_field_oracle {
         assert!(apply_date_math(1_700_000_000_000, "+1H", false).is_ok());
         assert!(apply_date_math(1_700_000_000_000, "-24h/d", true).is_ok());
 
-        // …and the whole way in from a request body, which is how it is
-        // reached: `resolve_range_bound` hands any string bound straight to
-        // `resolve_date_bound_str`. The workspace builds with
-        // `panic = "abort"`, so before the fix this body did not fail a
-        // request — it took the process down.
         let body = serde_json::json!({
             "query": { "range": { "ts": { "gte": "now+33333333333333H" } } }
         });
@@ -2893,10 +2601,6 @@ mod out_of_range_year_tests {
 
     #[test]
     fn the_out_of_range_boundary_is_exact() {
-        // i64::MAX ms is 292278994-08-17T07:12:55.807Z and i64::MIN ms is
-        // -292275055-05-16T16:47:04.192Z: 1 January of the first year fits
-        // either way, of the second it does not.  (A year that fits is still
-        // unread here, a separate gap; only "not out of range" is checked.)
         let fmts = compile_formats("date_optional_time").unwrap();
         let fits = |v: &str| {
             !matches!(

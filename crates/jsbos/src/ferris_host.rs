@@ -1,10 +1,4 @@
 //! Full Ferris host binding: package store, activation and standard runtimes.
-//!
-//! This is the host surface, not the authoring harness. It installs packages
-//! into a canonical Ferris store, plans them in dependency order, activates the
-//! standard runtimes, exposes their contributions, and forwards invocations.
-//! The default build enables it; build with `--no-default-features` for the
-//! authoring-only addon.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -79,11 +73,6 @@ impl ContributionCallback for JsContributionCallback {
 }
 
 /// A Ferris package store and runtime host.
-///
-/// The host owns one canonical store rooted at `root`, installs packages into
-/// it, plans them in dependency order, and activates the standard runtimes.
-/// Contributions are exposed as JSON and invocations are forwarded to the
-/// owning runtime.
 #[napi]
 pub struct NativeFerrisHost {
   root: PathBuf,
@@ -394,9 +383,6 @@ impl NativeFerrisHost {
 
   #[napi]
   /// Register an in-process JavaScript extension as a linked package.
-  ///
-  /// The extension starts immediately and its contributions are recorded. It
-  /// is not part of the installed store or the dependency plan.
   pub async fn register_extension(
     &self,
     manifest: String,

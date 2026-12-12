@@ -1,8 +1,4 @@
 //! Prompt templates and system-prompt composition.
-//!
-//! [`PromptTemplate`] renders `{{name}}` placeholders from a variable map, and
-//! [`with_memory`] places a recalled-memory block into a system prompt without
-//! losing control of where it appears.
 
 use std::collections::BTreeMap;
 
@@ -33,18 +29,12 @@ impl PromptTemplate {
     }
 
     /// Render the placeholders from `variables`.
-    ///
-    /// See [`render_template`] for the substitution rules.
     pub fn render(&self, variables: &BTreeMap<&str, &str>) -> Result<String, TemplateError> {
         render_template(&self.template, variables)
     }
 }
 
 /// Substitute `{{name}}` placeholders in `template`.
-///
-/// Whitespace inside the braces is ignored, so `{{ name }}` and `{{name}}` are
-/// the same. An unknown name or an unclosed `{{` is an error, so a typo is
-/// reported instead of being shipped literally into a prompt.
 pub fn render_template(
     template: &str,
     variables: &BTreeMap<&str, &str>,
@@ -69,11 +59,6 @@ pub fn render_template(
 }
 
 /// Place a recalled-memory block into a system prompt.
-///
-/// When `template` contains [`MEMORY_PLACEHOLDER`], the block is substituted in
-/// place, so the caller decides where recall appears. Otherwise the block is
-/// appended after a blank line, and an empty prompt returns the block alone.
-/// A `None` or empty block removes the placeholder and leaves the rest intact.
 #[must_use]
 pub fn with_memory(template: &str, memory: Option<&str>) -> String {
     let block = memory.filter(|block| !block.is_empty()).unwrap_or("");

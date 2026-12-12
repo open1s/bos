@@ -1,10 +1,4 @@
 //! Declarative workflow contributions.
-//!
-//! A workflow is a bounded sequence of calls to the SAME extension's tools. The
-//! wrapper advertises one tool per workflow. Each step is authorized against
-//! its own resolved arguments immediately before dispatch, so scoped grants are
-//! evaluated against the resource the step will actually access. The wrapper
-//! never reaches another package.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -136,9 +130,6 @@ impl WorkflowRuntime {
                     .input_schema
                     .clone()
                     .unwrap_or_else(|| json!({"type":"object","properties":{}})),
-                // Workflow capabilities are authorized per step against the
-                // resolved arguments in execute(); an aggregate list checked
-                // against outer workflow input would authorize the wrong scope.
                 capabilities: Vec::new(),
             });
             workflows.insert(contribution.id.as_str().to_string(), workflow);
@@ -184,9 +175,6 @@ impl WorkflowRuntime {
                 &descriptor.capabilities,
                 &scope,
             )?;
-            // Progress and cancellation belong to the step actually running,
-            // not to the wrapper: threading the sender keeps a workflow's
-            // child calls streamable like any other tool call.
             let value = match progress {
                 Some(sender) => self
                     .inner
@@ -374,10 +362,6 @@ impl Runtime for WorkflowRuntime {
     }
 
     /// Deliver an observe-hook batch to the wrapped runtime.
-    ///
-    /// This wrapper sits between the factory's `LazyRuntime` and the package
-    /// runtime, so a batch it answers with the trait default never reaches a
-    /// package that also ships workflows.
     async fn hook(&self, point: &str, payload: Value) -> Result<(), ExtensionError> {
         self.inner.hook(point, payload).await
     }

@@ -1,24 +1,5 @@
 //! The ACP server: the JSON-RPC methods of [`super::protocol::v1`] answered
 //! through the BSH Runtime Host.
-//!
-//! Everything an ACP client asks for is a Runtime command, and everything the
-//! agent says is a Runtime event. This module is the state machine that keeps
-//! the two in step:
-//!
-//! - **Method → command.** `session/new` creates a Host session,
-//!   `session/prompt` sends it a message, `session/cancel` marks the turn
-//!   cancelled and asks the Host to stop it.
-//! - **Event → update.** Activity frames become `tool_call` /
-//!   `tool_call_update` notifications, and the durable envelope becomes
-//!   `agent_message_chunk`, `plan` and the rest.
-//! - **Approval → permission.** The Host asks the client for authority; the
-//!   adapter turns that into `session/request_permission` and forwards the
-//!   client's answer back as a `DecideApproval` command.
-//!
-//! The loop is single-threaded on purpose: the turn state needs no locks, and a
-//! turn is exactly one outstanding `session/prompt` request. The target of a
-//! turn is the request id, so both how a turn ends and who is waiting for it
-//! are one field.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -47,18 +28,6 @@ use super::transport::{self, Inbox, Peer};
 use super::updates;
 
 /// The longest silence a turn tolerates before this adapter stops waiting.
-///
-/// Silence, not duration: the deadline is reset by every frame the Host sends
-/// about the turn, so a long turn that keeps reporting progress is never cut
-/// off, and only a Host that says nothing at all is given up on. Without it an
-/// unanswered `session/prompt` blocks its session for the life of the
-/// connection - a second prompt is a conflict and `session/close` is refused -
-/// and the client could not tell a slow turn from a wedged Host.
-///
-/// It is a liveness guard on this connection, not a turn budget: RFC §9 puts
-/// the turn's own timeout on the client, and a client that wants a shorter wait
-/// sends `session/cancel`. Ten minutes matches the wait the same process allows
-/// when it plays the other role ([`super::client::TURN_TIMEOUT`]).
 pub(crate) const TURN_SILENCE_LIMIT: Duration = Duration::from_secs(600);
 
 /// The one outstanding turn of a session.
@@ -93,20 +62,11 @@ struct PendingPermission {
     approval: ApprovalId,
     digest: ActionDigest,
     /// The Host's own deadline for the decision.
-    ///
-    /// The Host refuses a decision after it, so an entry past it names a
-    /// decision that can no longer be taken; keeping it would grow this
-    /// connection's memory for turns the client never answers.
     expires_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// One ACP session, i.e. one Host session this connection adopted.
 /// A session whose folder this connection's Host does not serve.
-///
-/// The folder's own Host is reached when the session is loaded (see
-/// [`Workspaces`]), and from then on every command and frame of this session
-/// belongs to it. Kept per session, not per connection: one connection can hold
-/// sessions of several folders, and the id is what says which Host answers.
 struct Foreign {
     /// The folder that Host serves.
     root: PathBuf,
@@ -127,12 +87,6 @@ struct Session {
 }
 
 /// The session facts a `session/update` reports.
-///
-/// The Host journals the mode and the model as its own facts, so a change made
-/// in the window or the terminal reaches this connection as one event. Keeping
-/// the values the client already knows is what lets the adapter forward that
-/// event without echoing the one its own `session/set_mode` or
-/// `session/set_config_option` caused.
 #[derive(Debug, Default)]
 struct Told {
     /// The permission mode, which is the ACP mode.
@@ -154,12 +108,6 @@ pub(crate) struct Server<W: Write> {
     initialized: bool,
     /// The name the client gave in `initialize`, or the stand-in for one that
     /// gave none.
-    ///
-    /// It is held for the log only. Two editors run two `bsh acp` processes
-    /// against one Host and both write to the same file: without the name here,
-    /// a deleted or released session cannot be attributed to the editor that
-    /// did it, which is the difference between "this editor never asked" and
-    /// "the command this editor sent was refused".
     connected_as: String,
     /// Adapter-originated request ids, distinct from anything the client uses.
     next_request: u64,
@@ -229,11 +177,6 @@ impl<W: Write> Server<W> {
 
     /// End the turns whose Host has gone silent, and forget the permissions
     /// whose Host deadline has passed.
-    ///
-    /// Called by the connection loop on its own timer, because silence is
-    /// exactly the thing that sends nothing to wake it. Returns `false` when
-    /// the connection broke while answering, the same contract as
-    /// [`Server::step`].
     pub(crate) fn expire(&mut self) -> bool {
         let now = Instant::now();
         let silent: Vec<SessionId> = self
@@ -255,13 +198,6 @@ impl<W: Write> Server<W> {
     }
 
     /// Stop waiting on a turn the Host has left silent.
-    ///
-    /// The Host is asked to stop the execution first, so the turn this adapter
-    /// stopped waiting for is not still running in BSH; then the `session/prompt`
-    /// request is answered with an error instead of being left open forever. An
-    /// open request would block its session - a second prompt is a conflict and
-    /// `session/close` is refused - which is the deadlock this bound exists to
-    /// avoid.
     fn give_up(&mut self, session: SessionId, now: Instant) {
         let Some((silent, execution)) = self.sessions.get(&session).and_then(|entry| {
             entry
@@ -309,12 +245,6 @@ impl<W: Write> Server<W> {
     }
 
     /// Forget the permission requests whose Host deadline has passed.
-    ///
-    /// The Host stamps every approval with `expires_at` and refuses a decision
-    /// after it, so an entry past its deadline names a decision that can no
-    /// longer be taken. Dropping it is not the same as dropping the turn's
-    /// pending permissions: an answer that arrives late but in time is still
-    /// forwarded, because the deadline is the Host's and not this adapter's.
     fn forget_expired_permissions(&mut self) {
         let now = chrono::Utc::now();
         self.pending.retain(|id, pending| {
@@ -360,9 +290,6 @@ impl<W: Write> Server<W> {
             v1::method::AUTHENTICATE | v1::method::LOGOUT => {
                 self.send_error(Some(&id), unsupported_authentication())
             }
-            // Named, not silent: a client that speaks a method this adapter
-            // does not answer - a newer ACP, or one an editor only pretends to
-            // support - would otherwise look like a feature that does nothing.
             other => {
                 log::warn!(
                     "the ACP client asked for `{other}`, which this adapter does not answer"
@@ -476,16 +403,8 @@ impl<W: Write> Server<W> {
         if let Err(error) = self.check_cwd(&params.cwd) {
             return self.send_error(Some(&id), error);
         }
-        // The chat opens untitled and is named from its first prompt, which
-        // `session_prompt` sends: ACP gives `session/new` no title at all, and
-        // naming the session after its working directory made every editor's
-        // first thread read `bos` - the one row text a session list cannot
-        // tell apart.
         match self.client.create_session(untitled_title()) {
             Ok(session) => {
-                // The modes and selectors an IDE draws beside its composer, from
-                // the same facts the desktop's own pickers read: the mode list is
-                // the Host's permission vocabulary and the selector its catalogue.
                 let modes = self.adopt(session);
                 self.announce_commands(session);
                 let result = v1::SessionNewResult {
@@ -518,10 +437,6 @@ impl<W: Write> Server<W> {
     }
 
     /// Adopt an existing Host session without replaying it (`session/resume`).
-    ///
-    /// The difference from `session/load` is exactly the history: a client that
-    /// already drew the conversation - one reconnecting to a session it had
-    /// open - asks for the controls and the id, not for every row again.
     fn session_resume(&mut self, id: Id, params: Value) {
         let params: v1::SessionResumeParams = match serde_json::from_value(params) {
             Ok(params) => params,
@@ -537,14 +452,6 @@ impl<W: Write> Server<W> {
     }
 
     /// Attach one existing Host session to this connection.
-    ///
-    /// The session's own folder answers. That is this connection's Host when the
-    /// folder is the one it serves; otherwise it is the folder's own Host,
-    /// reached through [`Workspaces`] - an editor that was closed in one project
-    /// and opened in another loads the sessions it had there, and they live in
-    /// the folder that created them, not in the one the editor is now in. A
-    /// session no known folder holds is refused by id rather than adopted into a
-    /// connection that would then fail its first turn.
     fn attach(
         &mut self,
         id: Id,
@@ -572,10 +479,6 @@ impl<W: Write> Server<W> {
             },
             Err(error) => return self.send_error(Some(&id), client_error(error)),
         };
-        // The folder the turns really run in is the one that holds the session;
-        // the cwd an editor sends is the folder it has open, which is the same
-        // one unless the editor switched projects. Both are accepted there, and
-        // anything else is refused as it always was.
         let root = match home.as_ref() {
             Some(home) => home.root.clone(),
             None => self.workspace.clone(),
@@ -587,9 +490,6 @@ impl<W: Write> Server<W> {
         }
         let foreign = home.map(|home| {
             if let Some(frames) = home.frames {
-                // The reached Host's frames belong in this connection's inbox,
-                // beside the ones its own Host sends: they are told apart by the
-                // session id, which is what `event` and `activity` read.
                 transport::spawn_host_forwarder(frames, self.inbox.clone());
             }
             Foreign {
@@ -642,11 +542,6 @@ impl<W: Write> Server<W> {
     }
 
     /// List the sessions this workspace holds, newest activity first.
-    ///
-    /// The list is the Host's `ListSessions` answer, so a session an editor
-    /// created and a session the terminal created are one list. No cursor is
-    /// issued, which is why a cursor member is ignored rather than honoured: a
-    /// token this adapter never handed out names no page it could serve.
     fn session_list(&mut self, id: Id, params: Value) {
         // A request with no params at all is the first page, the same as `{}`;
         // one with a member of the wrong type is a mistake worth reporting.
@@ -662,10 +557,6 @@ impl<W: Write> Server<W> {
             log::debug!("ignoring the session/list cursor {cursor}: this agent pages nothing");
         }
         let cwd = self.workspace.display().to_string();
-        // This adapter serves one workspace, so a `cwd` naming any other
-        // directory has no sessions here: the empty page is the true answer.
-        // The comparison canonicalizes, so a symlinked or oddly-spelled path
-        // that means this workspace still lists it.
         let elsewhere = params.cwd.as_deref().is_some_and(|asked| {
             let asked = std::fs::canonicalize(asked).unwrap_or_else(|_| PathBuf::from(asked));
             asked != self.workspace
@@ -700,12 +591,6 @@ impl<W: Write> Server<W> {
     }
 
     /// Delete one session for good (`session/delete`).
-    ///
-    /// ACP deletes outright; the Host keeps a bin, and only empties it - a
-    /// purge is what makes the document and its transcript unrecoverable. An
-    /// editor cannot see that bin, so binning and purging are one command here
-    /// and the session an editor deleted is gone for every client, the way the
-    /// window's own bin-emptying takes it.
     fn session_delete(&mut self, id: Id, params: Value) {
         let params: v1::SessionIdParams = match serde_json::from_value(params) {
             Ok(params) => params,
@@ -720,9 +605,6 @@ impl<W: Write> Server<W> {
             Ok(None) => return self.send_error(Some(&id), unknown_session(&params.session_id)),
             Err(error) => return self.send_error(Some(&id), client_error(error)),
         }
-        // A session already in the bin refuses to be binned again, which is the
-        // state the purge below wants; anything else it says - a turn still in
-        // flight, most of all - is left to the purge's own answer.
         match client.trash_session(session) {
             Ok(CommandOutcome::Accepted { .. }) => {}
             Ok(CommandOutcome::Rejected { rejection, .. }) => {
@@ -747,12 +629,6 @@ impl<W: Write> Server<W> {
     }
 
     /// Release one session from this connection (`session/close`).
-    ///
-    /// Nothing is deleted: the Host keeps the session and its transcript, and
-    /// another client - or this one, through `session/load` - picks it up
-    /// unchanged. A close while a turn is in flight is refused, because the
-    /// prompt request would otherwise never be answered; `session/cancel` first
-    /// is the ordered way to stop one.
     fn session_close(&mut self, id: Id, params: Value) {
         let params: v1::SessionIdParams = match serde_json::from_value(params) {
             Ok(params) => params,
@@ -786,11 +662,6 @@ impl<W: Write> Server<W> {
     }
 
     /// Switch one session's mode, i.e. the Host's permission mode.
-    ///
-    /// The change is a `ConfigureSession` command and nothing else: the mode is
-    /// a fact the Host journals, so the window and the terminal see the mode an
-    /// editor chose, and the `current_mode_update` a client receives travels on
-    /// the Host's own `SessionConfigured` event rather than being echoed here.
     fn session_set_mode(&mut self, id: Id, params: Value) {
         let params: v1::SetSessionModeParams = match serde_json::from_value(params) {
             Ok(params) => params,
@@ -838,11 +709,6 @@ impl<W: Write> Server<W> {
     }
 
     /// Change one configuration option of a session.
-    ///
-    /// The only option this adapter publishes is the model selector, and the
-    /// change is a `ConfigureSession` command to the Host: the session's model
-    /// is a fact the Host journals and every other client of the same workspace
-    /// reads, not adapter state.
     fn session_set_config_option(&mut self, id: Id, params: Value) {
         let params: v1::SetSessionConfigOptionParams = match serde_json::from_value(params) {
             Ok(params) => params,
@@ -915,9 +781,6 @@ impl<W: Write> Server<W> {
         match client.configure_session(session, change) {
             Ok(CommandOutcome::Accepted { .. }) => {
                 log::info!("the ACP client set session {session}'s model to {value}");
-                // The Host's projection is the record of what the next turn
-                // runs; a catalogue that cannot be read back leaves the reply
-                // a truthful echo rather than no answer at all.
                 let options = self.config_options(session).unwrap_or_else(|| {
                     before[0].current_value = value.to_string();
                     before
@@ -930,9 +793,6 @@ impl<W: Write> Server<W> {
                 let update = SessionUpdate::ConfigOptionUpdate {
                     config_options: options,
                 };
-                // Remembered as already told, so the `SessionConfigured` event
-                // this command causes is recognised as this client's own choice
-                // rather than reported back to it a second time.
                 if let Some(entry) = self.sessions.get_mut(&session) {
                     entry.told.model = Some(pinned);
                 }
@@ -988,13 +848,6 @@ impl<W: Write> Server<W> {
                 heard_at: Instant::now(),
             });
         }
-        // A chat's own first prompt names it. The title is read from the words
-        // the reader typed - not from a file the client embedded, which would
-        // name the chat after a fence - here, before the text moves into the
-        // command, and sent before the turn starts: the Host answers commands in
-        // order, so a rename queued behind a running turn would reach the editor
-        // only once the answer is finished, while one sent first is drawn for
-        // the whole of it.
         let naming_source = if content.spoken.trim().is_empty() {
             content.attached.first()
         } else {
@@ -1048,12 +901,6 @@ impl<W: Write> Server<W> {
     }
 
     /// Cancel one request by the id the client sent it with (`$/cancel_request`).
-    ///
-    /// This is the protocol-wide form of `session/cancel`: the id names the
-    /// request, not the session, so a client that lost its own bookkeeping can
-    /// still stop what it is waiting on. The only request this adapter leaves
-    /// outstanding is a `session/prompt`, so the id names a turn and the turn
-    /// ends exactly as `session/cancel` ends it.
     fn cancel_request(&mut self, params: Value) {
         let Ok(params) = serde_json::from_value::<v1::CancelRequestParams>(params) else {
             log::debug!("ignoring a $/cancel_request without a request id");
@@ -1088,9 +935,6 @@ impl<W: Write> Server<W> {
         };
         // The prompt request is answered by `ExecutionCancelled`, not here.
         let Some(execution) = execution else {
-            // No execution id yet, so there is nothing a cancel could name:
-            // the flag is all this can record, and the turn ends whenever the
-            // Host ends it.
             log::debug!("the turn has no execution id yet: only recording the cancel");
             return;
         };
@@ -1169,11 +1013,6 @@ impl<W: Write> Server<W> {
             // client owns are not this connection's to report.
             return;
         }
-        // A change to the session itself is this connection's business even
-        // between turns: the window or another editor may have switched the
-        // mode or renamed the session, and a client that never heard would go
-        // on drawing the old one. Both are reported as `session/update`, and
-        // both are reported only when they say something new.
         match &envelope.payload {
             EventPayload::SessionConfigured { config, .. } => {
                 return self.session_configured(session, config);
@@ -1244,12 +1083,6 @@ impl<W: Write> Server<W> {
     }
 
     /// Report a session change another client made.
-    ///
-    /// The Host journals the session's mode and model, so a change made in the
-    /// window or the terminal reaches this connection as one event, between
-    /// turns as well as during them. What the client already told this adapter
-    /// is remembered, so the change this connection caused itself is not echoed
-    /// back as news.
     fn session_configured(&mut self, session: SessionId, config: &SessionConfig) {
         let model = (config.provider.clone(), config.model.clone());
         let (mode_changed, model_changed) = {
@@ -1270,9 +1103,6 @@ impl<W: Write> Server<W> {
                 },
             );
         }
-        // The selector's current value is the model the Host resolves for this
-        // session, so it is read the way `session/new` reads it; a Host with no
-        // catalogue publishes no selector, and then there is nothing to update.
         if model_changed && let Some(config_options) = self.config_options(session) {
             self.notify(
                 session,
@@ -1292,19 +1122,6 @@ impl<W: Write> Server<W> {
     }
 
     /// Name a chat from the prompt that opened it.
-    ///
-    /// The rename is a Host command rather than adapter bookkeeping: the title
-    /// becomes a durable fact every client reads, and this connection's own
-    /// [`Server::renamed`] turns the resulting event into `session_info_update`,
-    /// the only way a title an editor never asked for reaches it. Left to the
-    /// Host alone the editor would draw the untitled label for the life of the
-    /// thread: the Host names its session document from the same first prompt,
-    /// but journals no rename for it, and a title no event carries is one no
-    /// client hears.
-    ///
-    /// It is sent before the turn, so the name is the one the editor draws
-    /// while the answer runs, and so the Host's own first-prompt naming finds a
-    /// titled session and leaves it alone.
     fn name(&mut self, session: SessionId, title: String) {
         let client = self.host(session).clone();
         match client.rename_session(session, title.clone()) {
@@ -1409,12 +1226,6 @@ impl<W: Write> Server<W> {
     }
 
     /// Report the answer a turn's commit carries.
-    ///
-    /// A streaming executor already sent its text and reasoning as activity;
-    /// the commit is where a non-streaming executor's answer is found, and a
-    /// non-streaming executor is a real one (the echo executor, a test's).
-    /// Only what the client has not seen is sent, so the IDE never shows the
-    /// same paragraph twice.
     fn report_final(&mut self, session: SessionId, text: &str, reasoning: &str) {
         let Some((streamed_text, streamed_reasoning)) = self
             .sessions
@@ -1448,10 +1259,6 @@ impl<W: Write> Server<W> {
     }
 
     /// The id prefix one turn's tool calls are named with.
-    ///
-    /// The Host's execution id, so a `tool_call` and the `tool_call_update`
-    /// that follows it name the same call and a client can keep two turns of
-    /// one session apart without the adapter holding a table.
     fn turn_prefix(&mut self, session: SessionId, envelope: &EventEnvelope) -> String {
         let own = envelope.execution_id;
         match self
@@ -1527,12 +1334,6 @@ impl<W: Write> Server<W> {
     // --------------------------------------------------------------- helpers
 
     /// The Host a session's commands and frames belong to.
-    ///
-    /// This connection's own Host for a session of the folder it serves, and
-    /// the session's folder's Host for one reached through [`Workspaces`]. Every
-    /// per-session command goes through here, so a load that landed in another
-    /// folder keeps answering from that folder instead of half-answering from
-    /// this one.
     fn host(&self, session: SessionId) -> &RuntimeClient {
         match self
             .sessions
@@ -1546,10 +1347,6 @@ impl<W: Write> Server<W> {
 
     /// Record one freshly created Host session as this connection's, and report
     /// the modes it runs under.
-    ///
-    /// The projection is read once: its permission mode is both what the client
-    /// is told the next turn runs under and what the adapter remembers, so a
-    /// later `SessionConfigured` event can tell a change from a repeat.
     fn adopt(&mut self, session: SessionId) -> Option<v1::SessionModeState> {
         self.sessions.insert(
             session,
@@ -1587,13 +1384,6 @@ impl<W: Write> Server<W> {
     }
 
     /// Announce the slash commands this session accepts.
-    ///
-    /// ACP carries a command list as a session update rather than a result
-    /// member, and only the Host knows which skills this workspace registered,
-    /// so the list follows the session it belongs to. A Host that cannot be
-    /// asked, or a build that registered no skills, announces nothing: an empty
-    /// list would tell the client the session takes no commands at all, which
-    /// is a claim this adapter cannot make.
     fn announce_commands(&mut self, session: SessionId) {
         // The catalogue names the skills the session's own workspace registered,
         // so a session reached in another folder asks that folder's Host.
@@ -1617,10 +1407,6 @@ impl<W: Write> Server<W> {
 
     /// The configuration options one session may change, as the Host describes
     /// them.
-    ///
-    /// `None` when the Host cannot be asked or its catalogue offers no models:
-    /// an IDE then draws no selector, rather than an empty one a reader can
-    /// open and find nothing in.
     fn config_options(&self, session: SessionId) -> Option<Vec<v1::SessionConfigOption>> {
         let catalogue = match self.client.catalogue() {
             Ok(catalogue) => catalogue,
@@ -1661,13 +1447,6 @@ impl<W: Write> Server<W> {
 
     /// [`Server::check_cwd`] against `root`, the folder the session's turns run
     /// in.
-    ///
-    /// `root` is this connection's folder for a session it holds, and the
-    /// session's own folder for one reached elsewhere ([`Workspaces`]). The
-    /// editor's own folder is accepted as well: a client that switched projects
-    /// loads an old session with the cwd it has open, and refusing that would
-    /// refuse the load this adapter exists to serve - while the turns still run
-    /// in the session's folder, which is what the boundary is about.
     fn check_cwd_in(&self, root: &Path, cwd: &str) -> Result<(), RpcError> {
         if root.as_os_str().is_empty() {
             return Ok(());
@@ -1728,10 +1507,6 @@ impl<W: Write> Server<W> {
 }
 
 /// Run the agent until the client closes the connection.
-///
-/// `reader` is the peer's input (the IDE's end of the pipe), `writer` this
-/// process's output. Both are generic so a test can drive the loop over
-/// in-memory channels instead of the real stdio.
 pub(crate) fn serve<R, W>(
     data_dir: &Path,
     workspace: PathBuf,
@@ -1746,12 +1521,6 @@ where
     let asked = std::fs::canonicalize(&workspace).unwrap_or(workspace);
     let (client, frames) = RuntimeClient::connect(data_dir, client_info())
         .map_err(|error| format!("cannot reach the Runtime Host: {error}"))?;
-    // The Host is the authority on the folder it serves. This process either
-    // started one for the folder it was launched in, or attached to the Host
-    // another BSH surface already runs - and that one keeps serving its own
-    // folder whatever this launch asked for. Taking the Host's answer is what
-    // keeps `session/new` honest: the cwd an editor sends is checked against
-    // the folder the turns really run in, not against a folder nothing serves.
     let workspace = adopted_workspace(asked.clone(), host_workspace(&client));
     if workspace != asked {
         log::warn!(
@@ -1770,9 +1539,6 @@ where
     transport::spawn_peer_reader(reader, inbox.clone(), frame_limit);
     transport::spawn_host_forwarder(frames, inbox.clone());
     let mut server = Server::new(client, Peer::new(writer), workspace, workspaces, inbox);
-    // The loop also wakes on its own timer: a turn whose Host has gone silent is
-    // this connection's to end, and silence is exactly what never puts a frame
-    // in the inbox.
     let tick = expire_tick(server.turn_silence());
     loop {
         match events.recv_timeout(tick) {
@@ -1789,12 +1555,6 @@ where
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    // A deleted thread reaches this adapter only as `session/delete`, and an
-    // editor that does not send it leaves the Host's session - and its row in
-    // every other client's list - in place. Naming the client and the count on
-    // the way out is what tells "the editor deleted it and the Host kept it"
-    // apart from "the connection ended while the reader was still chatting",
-    // and, with two editors attached, which of them left the session behind.
     log::info!(
         "ACP connection closed for {}: {} session(s) of this connection remain in the Host",
         server.connected_as,
@@ -1804,20 +1564,11 @@ where
 }
 
 /// How often the connection loop looks for a turn that has gone silent.
-///
-/// A quarter of the silence bound keeps the deadline accurate to within a
-/// quarter, and the clamp keeps it from spinning on a tiny bound (a test's) or
-/// sleeping a whole bound on a large one.
 fn expire_tick(turn_silence: Duration) -> Duration {
     (turn_silence / 4).clamp(Duration::from_millis(50), Duration::from_secs(1))
 }
 
 /// The folder the Host this connection reached actually serves.
-///
-/// One Host serves one workspace, chosen when it opened, and a client that
-/// attached to a Host another process started cannot learn it any other way.
-/// The catalogue names the directory canonicalized, the same spelling a
-/// `session/new` cwd is compared against.
 fn host_workspace(client: &RuntimeClient) -> Option<PathBuf> {
     let root = PathBuf::from(client.catalogue().ok()?.workspace_root);
     if root.as_os_str().is_empty() {
@@ -1827,11 +1578,6 @@ fn host_workspace(client: &RuntimeClient) -> Option<PathBuf> {
 }
 
 /// The folder this agent serves: the Host's own, when it named one.
-///
-/// `asked` is what the launch resolved - `--workspace`, or the directory the
-/// editor started this process in. It is the answer only when the Host named
-/// nothing, which is the case of a Host that predates the field rather than one
-/// that serves another folder.
 fn adopted_workspace(asked: PathBuf, host_root: Option<PathBuf>) -> PathBuf {
     match host_root {
         Some(root) if !root.as_os_str().is_empty() => root,
@@ -1848,11 +1594,6 @@ pub(super) fn client_info() -> ClientInfo {
 }
 
 /// Refuse a session request that would put state outside the Host's own.
-///
-/// A second working directory is a boundary the Host does not police, and a
-/// system prompt is a change to a turn's instructions the reader cannot see:
-/// both are refused by name, with the field that carried them, so the client
-/// learns what this Agent will not take instead of believing it was applied.
 fn refuse_session_extras(
     additional_directories: &[String],
     system_prompt: Option<&Value>,
@@ -1881,10 +1622,6 @@ fn refuse_session_extras(
 }
 
 /// Refuse MCP servers supplied by the ACP peer.
-///
-/// The Host owns its MCP configuration, and an ACP-supplied server would be an
-/// executable configuration the reader never approved (RFC §9.3). Refused
-/// rather than dropped, so the client knows its servers are not in use.
 fn unsupported_mcp_servers() -> RpcError {
     RpcError::new(
         REFUSED,
@@ -1894,10 +1631,6 @@ fn unsupported_mcp_servers() -> RpcError {
 }
 
 /// Refuse `authenticate` and `logout`.
-///
-/// A stdio adapter runs as the local user the Host already authorized, so it
-/// advertises no login methods; a client that sends one anyway is answered
-/// with a refusal that names the reason instead of a protocol error.
 fn unsupported_authentication() -> RpcError {
     RpcError::new(
         REFUSED,
@@ -1907,21 +1640,11 @@ fn unsupported_authentication() -> RpcError {
 }
 
 /// The name a chat opens with before its first prompt names it.
-///
-/// ACP carries no title in `session/new`, and the window's untitled-chat label
-/// is the one name the Host already replaces from the first prompt
-/// ([`crate::model::Session::title_is_placeholder`]), so a chat an editor opened
-/// reads as a new chat instead of as a copy of the folder it runs in.
 fn untitled_title() -> String {
     crate::i18n::tr(crate::i18n::Lang::En, "row.newChat")
 }
 
 /// Whether a session's first prompt still owes it a name.
-///
-/// The untitled label is a placeholder, not a name, and only an untouched chat
-/// can be named by the prompt that opens it: a chat that already has turns was
-/// named - or deliberately left unnamed - by whoever made them, and retitling
-/// it after a later prompt would put words in the reader's mouth.
 fn owes_title(projection: &SessionProjection) -> bool {
     crate::model::Session::title_is_placeholder(&projection.title)
         && projection.loaded_from == 0
@@ -1932,10 +1655,6 @@ fn owes_title(projection: &SessionProjection) -> bool {
 }
 
 /// What the log calls a client that sent no `clientInfo`.
-///
-/// ACP makes the name optional, and an adapter that logged an empty string
-/// would leave "no name" and "a blank name" reading the same in the file an
-/// editor's delete is diagnosed from.
 const UNNAMED_CLIENT: &str = "an unnamed client";
 
 /// Room a `session/prompt` command envelope takes on the wire beyond the
@@ -1946,15 +1665,6 @@ const UNNAMED_CLIENT: &str = "an unnamed client";
 const PROMPT_ENVELOPE_BYTES: usize = 4096;
 
 /// The largest prompt frame this connection accepts, in bytes.
-///
-/// One prompt becomes one Host command frame, so the bound is the Host's own
-/// frame bound (announced in its handshake, `runtime.max_frame_bytes`) plus the
-/// envelope the adapter puts around the turn. Reading with the same number the
-/// prompt is measured against keeps the two honest in both directions: a frame
-/// that arrived is never refused for size afterwards, and a prompt the Host
-/// would read is never cut off here first. Measuring against the compiled
-/// default instead would refuse a picture the operator's own configuration
-/// allows, while `promptCapabilities.image` advertised the feature.
 pub(crate) fn prompt_frame_limit(client: &RuntimeClient) -> usize {
     client
         .max_frame_bytes()
@@ -1980,14 +1690,6 @@ struct PromptContent {
 
 /// The prompt as the Host's own message shape, or a refusal naming the block
 /// that cannot be carried.
-///
-/// Text, links and embedded text become the turn's words; pictures - an `image`
-/// block or a picture's embedded bytes - become the Host's attachments, which
-/// is the channel the window's own paste uses, so the Host's ceilings - how
-/// many, how large, whether the session's model reads them - still decide.
-/// Every other block kind is refused by name rather than dropped, because a
-/// prompt the reader believes carried something and did not is worse than a
-/// prompt that failed.
 fn prompt_content(
     blocks: &[v1::PromptContentBlock],
     frame_limit: usize,
@@ -2019,9 +1721,6 @@ fn prompt_content(
                         "kind": "resource_link",
                     })));
                 };
-                // A link is words once it reaches the Host: the model needs the
-                // address to open it, and the reader's own name for it, so it is
-                // written the way a markdown mention reads back.
                 let label = block
                     .title
                     .as_deref()
@@ -2052,11 +1751,6 @@ fn prompt_content(
         return Err(RpcError::new(INVALID_PARAMS, "the prompt is empty")
             .with_data(serde_json::json!({ "code": "invalid_prompt" })));
     }
-    // The whole turn travels to the Host as one command frame, and a frame past
-    // the Host's bound closes the connection instead of failing this request:
-    // a client that pasted too much would take the session down with it. The
-    // bound is measured here, before anything is sent, against the ceiling the
-    // Host itself enforces.
     let measured = text
         .len()
         .saturating_add(images.iter().map(|image| image.base64.len()).sum::<usize>())
@@ -2085,17 +1779,6 @@ fn prompt_content(
 }
 
 /// One `resource` block: the editor's own context, carried into the turn.
-///
-/// An editor sends this instead of a link only when the agent advertises
-/// `promptCapabilities.embeddedContext`, and it is the one channel for context
-/// that is not a file on disk - a terminal selection, a buffer with unsaved
-/// edits, a `zed://` reference no outside process can read. Refusing it leaves
-/// the reader's own selection out of a turn they can see it attached to.
-///
-/// Text becomes the turn's words, fenced so the content cannot end its own
-/// block; a picture's bytes become one of the Host's attachments, exactly as an
-/// `image` block does; any other binary has no Host channel and is refused by
-/// name rather than dropped.
 fn embedded_block(
     block: &v1::PromptContentBlock,
     text: &mut String,
@@ -2148,12 +1831,6 @@ fn embedded_block(
 }
 
 /// One embedded resource as the turn's words.
-///
-/// The label line names the resource the way a `resource_link` does, so a turn
-/// that carries both reads as one document; the fence is one backtick longer
-/// than any run inside the content, so a file that itself contains a fence - a
-/// markdown README, say - cannot close its own block early and spill the rest
-/// of the turn out of the quotes.
 fn attached_file(uri: &str, mime: &str, body: &str) -> String {
     let label = resource_label(uri);
     let mime = if mime.is_empty() {
@@ -2210,10 +1887,6 @@ fn image_block(
 }
 
 /// One picture as the Host's attachment.
-///
-/// The ceilings the Host applies to a message - how many pictures, how large,
-/// whether the session's model reads them - still decide; this only gives the
-/// Host the shape it takes from the window's own paste.
 fn attachment(data: &str, mime: &str, position: usize) -> Result<ImageAttachment, RpcError> {
     if !is_sent_image_mime(mime) {
         return Err(RpcError::new(
@@ -2260,10 +1933,6 @@ fn unknown_session(text: &str) -> RpcError {
 }
 
 /// A session that lives in a folder whose Host could not be reached.
-///
-/// Distinct from an unknown session: the folder does hold it, and the client can
-/// try again once the Host is up, which is a different thing to tell an editor
-/// than "no such session".
 fn unreachable_host(message: &str) -> RpcError {
     log::warn!("cannot reach the Host of the session's own workspace: {message}");
     RpcError::new(

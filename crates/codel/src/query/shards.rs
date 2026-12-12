@@ -1,31 +1,5 @@
 //! A concrete [`crate::query::planner::ExecutionPlan`] executor over codel's
 //! own shard — the reference implementation of the query-DSL contract.
-//!
-//! ## What this layer is
-//!
-//! xerj splits query execution in two: a `SegmentExecutor` per segment and a
-//! top-level fan-out that merges per-segment top-K heaps. codel's shard already
-//! has both halves of the storage side — segments in the manifest, a version
-//! map, and a delete table ([`ShardSnapshot`]). This module supplies the
-//! execution half over that storage: it resolves the live documents of one
-//! snapshot, partitions them by the segment their newest copy lives in (so the
-//! BM25 statistics and the fan-out/merge stay per-segment, exactly like the
-//! original), and runs the plan tree.
-//!
-//! ## Scoring
-//!
-//! Field text is analysed with [`crate::model::tokenize`] — the same analyzer
-//! the lexical index uses — and scored with [`Bm25Scorer`], with document
-//! frequencies computed per segment. A document is a JSON object in
-//! `_source`; a field name is a dotted path (`text`, `meta.lang`).
-//!
-//! ## Deliberately unsupported
-//!
-//! [`ExecutionPlan::VectorScan`] and [`ExecutionPlan::SemanticScan`] are
-//! refused with [`QueryError::UnsupportedPlan`]: codel's segments store text
-//! and nothing else, so there is no HNSW graph to scan and no embedding to
-//! derive. Refusing is the honest answer — silently returning no hits would
-//! read as "no document matched".
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -44,9 +18,6 @@ use crate::query::sort::SortField;
 use crate::storage::shard::{ShardSnapshot, StoredDoc};
 
 /// Runs planned queries against one published [`ShardSnapshot`].
-///
-/// Holding a snapshot means the search sees a consistent generation even while
-/// writes publish newer ones — the query never has to re-check the manifest.
 pub struct ShardSearcher {
     snapshot: Arc<ShardSnapshot>,
 }
@@ -65,11 +36,6 @@ impl ShardSearcher {
     }
 
     /// Execute `plan` and return the `from..from + size` page.
-    ///
-    /// # Errors
-    ///
-    /// [`QueryError::Storage`] when a segment cannot be read, and
-    /// [`QueryError::UnsupportedPlan`] for vector/semantic plans.
     pub fn search(
         &self,
         plan: &ExecutionPlan,
@@ -79,9 +45,6 @@ impl ShardSearcher {
     ) -> Result<SearchResult> {
         let started = Instant::now();
 
-        // Refuse plan shapes no segment of this index can answer, before
-        // scanning anything: an empty result would be indistinguishable from
-        // "nothing matched".
         reject_unsupported(plan)?;
 
         let live = self
@@ -89,9 +52,6 @@ impl ShardSearcher {
             .live_documents()
             .map_err(|error| QueryError::Storage(error.to_string()))?;
 
-        // Group by the segment holding each document's newest copy, so BM25
-        // document frequencies are segment-local and the merge sees one
-        // pre-sorted run per segment.
         let mut groups: BTreeMap<String, Vec<StoredDoc>> = BTreeMap::new();
         for doc in live {
             let segment = self
@@ -160,10 +120,6 @@ impl ShardSearcher {
 }
 
 /// One-shot convenience: plan-free execution of an already-built plan.
-///
-/// # Errors
-///
-/// As [`ShardSearcher::search`].
 pub fn search_snapshot(
     snapshot: Arc<ShardSnapshot>,
     plan: &ExecutionPlan,
@@ -173,14 +129,9 @@ pub fn search_snapshot(
     ShardSearcher::new(snapshot).search(plan, from, size, &[])
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Per-segment execution
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// One segment's live documents plus the analysis its scoring needs.
-///
-/// Tokenisation happens once per (field, document) at construction, so a plan
-/// with many terms over the same field does not re-analyse text per clause.
 struct SegmentIndex {
     docs: Vec<StoredDoc>,
     /// `field -> per-document analysed tokens`.
@@ -279,9 +230,6 @@ impl SegmentIndex {
                 ..
             } => {
                 let scorer = self.scorer(field);
-                // The planner splits on whitespace; the document side is
-                // analysed, so the query side must be too or `chunk_id_2`
-                // would never meet its own sub-tokens.
                 let query_tokens = analyse_query(tokens);
                 for (position, slot) in scores.iter_mut().enumerate() {
                     let doc_tokens = self.field_tokens(field, position);
@@ -327,11 +275,6 @@ impl SegmentIndex {
                     let mut score = 0.0_f32;
                     let mut matched = false;
                     for term in &wanted {
-                        // A term query names one indexed term. A spelling that
-                        // analyses to a single token is that token (`rust`);
-                        // anything longer (`src/gc.rs`) can only mean the whole
-                        // stored value, so it must not be split into words that
-                        // match by accident.
                         let analysed = analyse_query(std::slice::from_ref(term));
                         if analysed.len() == 1 {
                             let token = &analysed[0];
@@ -557,9 +500,7 @@ impl SegmentIndex {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Plan helpers
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Reject plans that need an index this storage engine does not have.
 fn reject_unsupported(plan: &ExecutionPlan) -> Result<()> {
@@ -636,13 +577,9 @@ fn collect_fields(plan: &ExecutionPlan, out: &mut HashSet<String>) {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Source access
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Every scalar value stored at `field` (a dotted path), rendered as text.
-///
-/// Arrays are flattened; objects contribute nothing (they are not terms).
 fn field_strings(source: &Value, field: &str) -> Vec<String> {
     let mut values = Vec::new();
     walk_path(source, &field.split('.').collect::<Vec<_>>(), &mut values);
@@ -855,10 +792,6 @@ fn number_or_zero(value: f32) -> Value {
 }
 
 /// `minimum_should_match` for a caller that has the parsed spec in hand.
-///
-/// Applies the same rule as a parsed query: an explicit spec wins; otherwise,
-/// with no `must`/`filter` and at least one `should`, one `should` must match
-/// (an empty `bool` therefore matches every document, as ES does).
 #[must_use]
 pub fn required_should(spec: Option<&MinShouldMatch>, should_count: usize, must: bool) -> usize {
     spec.and_then(|spec| spec.required(should_count))

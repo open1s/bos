@@ -1,11 +1,4 @@
 //! The xerj analysis and scoring features are available in codel.
-//!
-//! The modules are clones of `xerj-fts`'s `analyzer.rs` and `bm25.rs` plus the
-//! part of `xerj-common`'s `normalizer.rs` the analysis validator calls, so
-//! these tests exercise the upstream behaviour through codel's public API. A
-//! clone that stops compiling or stops behaving like the upstream feature is
-//! what they catch; the upstream tests themselves are compiled inside the
-//! modules.
 
 use std::sync::Arc;
 

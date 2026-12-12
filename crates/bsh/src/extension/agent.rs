@@ -1,11 +1,4 @@
 //! Agent integration: tools, commands, panels, prompts and contexts.
-//!
-//! Registration and authorization are deliberately separate. A package that
-//! can register a tool (agent.tools.register, a low-risk capability) does not
-//! therefore get the capability the tool's body needs; ExtensionTool asks the
-//! policy engine on every call, with the call's own path, host and secret as
-//! the scope. A denied call is a tool error the model can read, not a panic and
-//! not a silent no-op.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -71,17 +64,10 @@ pub(crate) struct Contributed {
     /// against the host default and hard maximum.
     pub(crate) max_concurrent_calls: usize,
     /// One-result output ceiling, measured as serialized JSON bytes.
-    ///
-    /// Runtimes enforce this before host hooks run; the Agent adapter enforces
-    /// it again on the final post-hook value, because a `tool.after`
-    /// interceptor can expand a result the runtime already approved.
     pub(crate) max_output_bytes: u64,
 }
 
 /// A revocation handle for the contributions installed into one Agent build.
-///
-/// The lease is deliberately tied to the Agent/PluginRegistry pair that
-/// received the contributions. It must not be reused with another build.
 #[derive(Clone)]
 pub(crate) struct ContributionLease {
     owner: String,
@@ -93,9 +79,6 @@ pub(crate) struct ContributionLease {
     prompts: Vec<ConditionalPrompt>,
     skill_paths: Vec<PathBuf>,
     /// The skill content this activation installed, kept for a resume.
-    ///
-    /// `skill_paths` is what a suspend removes; a resume cannot re-read the
-    /// package (it may be gone), so the parsed content travels with the lease.
     skills: Vec<agent::skills::SkillContent>,
     active: Arc<AtomicBool>,
     calls: Arc<CallTracker>,
@@ -158,11 +141,6 @@ impl ContributionLease {
     }
 
     /// Re-install the live overlay pieces after a suspend.
-    ///
-    /// Skills are part of the overlay a suspend removes, so they are part of
-    /// what a resume owes back: without them the model keeps the catalogue
-    /// entry but `load_skill` answers "not found" for a package that is active
-    /// again.
     pub(crate) fn resume_live(&self, agent: &agent::Agent) -> usize {
         self.calls.set_suspended(false);
         let mut restored = 0;
@@ -248,11 +226,6 @@ pub(crate) struct ExtensionTool {
 }
 
 /// What an extension tool declares about itself.
-///
-/// A package runs code this host did not read at build time: medium risk and a
-/// dedicated permission scope say so. The tool carries no version of its own
-/// (a package versions as a whole), so the catalogue records Unknown rather
-/// than inventing one.
 pub(crate) fn extension_tool_metadata() -> agent::tools::ToolMetadata {
     agent::tools::ToolMetadata::new()
         .with_risk("medium")
@@ -261,11 +234,6 @@ pub(crate) fn extension_tool_metadata() -> agent::tools::ToolMetadata {
 }
 
 /// The in-flight calls of one installed extension tool, keyed by call id.
-///
-/// A single shared cancellation flag cannot isolate two overlapping calls:
-/// cancelling one would cancel both, and a later call would clear the other
-/// cancellation. Each invocation owns a token here; a lease revocation
-/// signals every token and then waits for the calls to drain.
 pub(crate) struct CallTracker {
     state: std::sync::Mutex<CallState>,
     changed: tokio::sync::Notify,
@@ -300,15 +268,8 @@ impl CallTracker {
     }
 
     /// Admit one call, or return None when the lease has been revoked.
-    ///
-    /// Capacity and liveness are decided under the same lock as registration,
-    /// so a revoke cannot land between the check and the insert.
     async fn admit(&self, call_id: &str) -> Option<Arc<AtomicBool>> {
         loop {
-            // Register the waiter BEFORE checking the predicate. Notify does
-            // not store a permit for notify_waiters(), so a finish() between
-            // the check and the first poll of the future would otherwise be
-            // lost and this call could sleep while a slot is free.
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -384,10 +345,6 @@ impl CallTracker {
     }
 
     /// Take the runtime-wide-cancel gate when this is the last live call.
-    ///
-    /// While the gate is held no new call is admitted, closing the
-    /// check-then-cancel race: a call started after this decision cannot be
-    /// interrupted by a cancel aimed at an earlier call.
     fn begin_runtime_cancel(&self, call_id: &str) -> bool {
         let mut state = self
             .state
@@ -547,10 +504,6 @@ impl ExtensionTool {
     }
 
     /// Build a tool against an explicit hook dispatcher and call tracker.
-    ///
-    /// Production uses the process-wide dispatcher; tests inject a private one
-    /// so a `tool.after` interceptor registered by one case cannot observe (or
-    /// rewrite) another case's calls.
     #[allow(clippy::too_many_arguments)]
     fn with_dispatcher(
         contributed: &Contributed,
@@ -626,11 +579,6 @@ impl react::tool::registry::AsyncTool for ExtensionTool {
     /// of them used to ride in the request's tool array on every step - three
     /// installed packages are eighteen schemas, most of them unrelated to the
     /// turn.
-    ///
-    /// They stay registered and callable; the model reaches one through
-    /// `find_tool`, whose reported definition joins the next request, and the
-    /// build advertises it as soon as it withholds anything. The Tools pane still lists them, because the pane
-    /// lists capabilities (`Agent::all_tools`), not advertisement.
     fn deferred(&self) -> bool {
         true
     }
@@ -640,9 +588,6 @@ impl react::tool::registry::AsyncTool for ExtensionTool {
             // The call already finished; there is nothing to signal.
             return;
         }
-        // Take the runtime-wide cancellation gate atomically: while it is held
-        // no new call is admitted, so a call that starts after the last-call
-        // decision cannot be interrupted by a cancel aimed at this one.
         if !self.calls.begin_runtime_cancel(call_id) {
             return;
         }
@@ -768,9 +713,6 @@ impl ExtensionTool {
         let call_id = call_id
             .map(str::to_string)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        // Admission and the liveness check are one atomic transition: a revoke
-        // that won the race closes admission and this call never reaches the
-        // runtime, rather than registering after cancel_all already ran.
         let Some(token) = self.calls.admit(&call_id).await else {
             return Err(agent::tools::ToolError::Failed(
                 "extension contribution is not accepting calls".to_string(),
@@ -871,10 +813,6 @@ impl ExtensionTool {
                     .dispatch
                     .waterfall("tool.after", value.clone())
                     .unwrap_or(value);
-                // The final, post-hook representation is what the agent keeps
-                // and what the model sees, so the manifest ceiling applies
-                // here: a runtime's own pre-hook check cannot constrain an
-                // interceptor that expands the value afterwards.
                 let bytes = serde_json::to_vec(&value)
                     .map(|bytes| bytes.len())
                     .unwrap_or(0);
@@ -940,15 +878,6 @@ fn truncate(text: &str, limit: usize) -> String {
 }
 
 /// Register every contribution a package offered.
-///
-/// A duplicate tool name is reported and skipped rather than allowed to replace
-/// a built-in: the load order of two packages must not decide which body the
-/// model calls. Commands and panels share the host plugin namespace, which has
-/// the same collision rule.
-/// Whether a context's workspace globs match the open workspace.
-///
-/// An empty scope is unscoped and always matches; a scoped context with no open
-/// workspace never matches, because there is no path tree to test.
 fn context_matches(
     context: &ferris_sdk::host_runtime::declarative::TextContribution,
     workspace: Option<&std::path::Path>,
@@ -966,23 +895,9 @@ fn context_matches(
 }
 
 /// Entries one scope walk may inspect before it gives up.
-///
-/// The open workspace can be a dependency-heavy repository with hundreds of
-/// thousands of files, or the filesystem root itself, and a recursive wildcard
-/// gives a scope no natural end. These scopes are evaluated while the launch
-/// agent is built and again for every turn, so the walk is bounded: a project a
-/// context describes is far below this budget, and the glob tool's own walk has
-/// already pruned the build, dependency and hidden trees that make the count
-/// large.
 const SCOPE_WALK_BUDGET: usize = 20_000;
 
 /// Whether one scope glob matches the open workspace.
-///
-/// A literal path is one existence check. A pattern walks the glob tool's own
-/// tree - hidden, ignored and build/dependency entries never enter it - seeded
-/// by the literal directories in front of the first wildcard. A walk that cannot
-/// finish within [SCOPE_WALK_BUDGET] entries reports no match instead of
-/// freezing its caller.
 fn scope_matches(workspace: &std::path::Path, pattern: &str) -> bool {
     scope_matches_within(workspace, pattern, SCOPE_WALK_BUDGET)
 }
@@ -993,18 +908,11 @@ fn scope_matches_within(workspace: &std::path::Path, pattern: &str, budget: usiz
     if pattern.is_empty() {
         return false;
     }
-    // A package may write the scope as an absolute path, or with the workspace
-    // already in front of a relative one; both name the same tree. A scope
-    // outside the workspace can never match it.
     let relative = match std::path::Path::new(pattern).strip_prefix(workspace) {
         Ok(relative) => scope_text(relative).into_owned(),
         Err(_) if std::path::Path::new(pattern).is_absolute() => return false,
         Err(_) => pattern.to_string(),
     };
-    // Split at the first wildcard: the literal directories seed the walk, and
-    // the rest becomes the matcher, so a pattern under a literal base never
-    // scans a tree outside it and a base that is gone is one failed is_dir
-    // check rather than a walk of the workspace.
     let mut prefix = PathBuf::new();
     let mut rest: Vec<&str> = Vec::new();
     let mut wildcard = false;
@@ -1207,9 +1115,6 @@ pub(crate) fn install_with_lease(
                 contributed.extension
             );
         } else {
-            // Record both the paths a suspend removes and the content a
-            // resume puts back; the overlay is the only place the parsed
-            // form lives.
             for skill in agent.live_skills() {
                 if before.contains(&skill.skill_dir) {
                     continue;
@@ -1242,11 +1147,6 @@ pub(crate) fn install_with_lease(
 
 /// Build one task-scoped prompt contribution without appending it to the
 /// standing system prompt (issue #436).
-///
-/// The text is stored with its provenance and activation terms; the host's
-/// request assembly decides per turn whether it is relevant. A denied, empty,
-/// oversized or over-budget contribution is still recorded, with an explicit
-/// diagnostic, so the omission can be reported instead of disappearing.
 #[allow(clippy::too_many_arguments)]
 fn append_prompt(
     extension: &ExtensionId,
@@ -1333,21 +1233,6 @@ fn append_prompt(
 
 /// Lowercase task terms that make an extension contribution relevant.
 pub(crate) fn contribution_triggers(owner: &str, description: &str, id: &str) -> Vec<String> {
-    // Raw terms declared BY THIS CONTRIBUTION, plus the owning package id.
-    //
-    // The extension's display name, whole description, and every command and
-    // tool are deliberately absent. Folding that package-wide vocabulary into
-    // each contribution made a generic word in the package description
-    // ("design", "index") activate every guide and context the package ships:
-    // the task "Elasticsearch API 的设计 ... Index Lifecycle" carried the
-    // Extension DevKit's guide and workspace context into an unrelated
-    // code-search design brief. A command activates by being INVOKED (the
-    // selector reads the prompt's own commands) and a tool by being NAMED
-    // (the selector reads the prompt's own tools), so neither needs to be a
-    // lexical trigger here.
-    //
-    // Stopping, plural folding and relevance scoring live in one place - the
-    // activation selector - so no domain vocabulary is maintained here.
     let mut terms = std::collections::BTreeSet::new();
     for source in [owner, description, id] {
         for token in source.split(|character: char| !character.is_ascii_alphanumeric()) {

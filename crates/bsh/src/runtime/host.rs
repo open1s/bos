@@ -1,20 +1,4 @@
 //! Standalone Runtime Host (RFC-011 … RFC-016).
-//!
-//! The Host owns execution, session state, approvals, recovery and durable
-//! state. Clients send transport-neutral requests and receive domain outcomes;
-//! none of them can mutate state directly, and none of them can outlive the
-//! work they started.
-//!
-//! # Ownership model
-//!
-//! - One `Core` behind an `Arc`; every request path is a short critical
-//!   section over one `Mutex<Inner>`.
-//! - A mutation appends its durable event, folds it into the projections and
-//!   publishes it, in that order, while holding that one lock. A snapshot, the
-//!   head sequence and the read models are therefore mutually consistent, and
-//!   a subscriber never observes a projection that lags the event it received.
-//! - Model work runs in a spawned task the Host owns. A client disconnect
-//!   removes a subscriber, never a turn.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -54,10 +38,6 @@ use crate::runtime::session_repo::{SessionRepo, session_from_projection};
 
 /// How much live turn activity one subscription may fall behind before the
 /// transport resets it.
-///
-/// Activity is not durable, so the bound is about memory per connection, not
-/// recovery: a client that misses frames is told to drop partial text and keep
-/// showing committed state.
 const ACTIVITY_BUFFER: usize = 256;
 
 /// Ceiling on a goal objective the Host accepts, matching the desktop's goal
@@ -127,10 +107,6 @@ pub(crate) struct LiveSubscription {
 }
 
 /// One non-durable fact, fanned out to every subscription of this workspace.
-///
-/// The Host broadcasts activity rather than filtering per subscription: a
-/// workspace has one set of running turns, and a client discards the turns it
-/// does not show.
 #[derive(Debug, Clone)]
 pub(crate) struct ActivityEvent {
     /// Session whose turn reported it.
@@ -185,12 +161,6 @@ fn request_session(request: &Request) -> Option<SessionId> {
 }
 
 /// Add the live execution and approval state a stored timeline cannot carry.
-///
-/// The store owns messages, calls and configuration, but a running execution
-/// and a pending approval exist only in the Host's projection. The bounded
-/// timeline is built from the store, so without this overlay a terminal would
-/// see no running turn: quick input would race the Host and a steer would have
-/// no execution to address.
 fn with_live_state(
     inner: &Inner,
     session_id: SessionId,
@@ -244,24 +214,10 @@ struct Inner {
     /// tool fact lands on the row the turn is writing.
     turn_rows: HashMap<ExecutionId, TurnRow>,
     /// The answer text each live turn has streamed so far.
-    ///
-    /// Activity frames are broadcast, never journalled, so this is the only
-    /// copy of a reply that has not committed yet. A turn stopped before its
-    /// commit writes it into the answer row, which is why cancelling no longer
-    /// erases the words the reader already saw.
     live_text: HashMap<ExecutionId, String>,
     /// The reasoning each live turn has streamed so far.
-    ///
-    /// Held beside the answer for the same reason and for a second one: a turn
-    /// that is stopped while it is still thinking has no committed trace
-    /// either, and the row it closes should carry what the reader watched
-    /// instead of a turn that silently never thought.
     live_reasoning: HashMap<ExecutionId, String>,
     /// The live executions that are GOAL rounds instead of reader prompts.
-    ///
-    /// A round that ends badly has to stop the loop rather than spend the cap,
-    /// and only the round's own record says it was one: the stored transcript
-    /// of a round looks like any other answer.
     goal_rounds: HashSet<ExecutionId>,
     /// Steered messages by ticket, until the turn takes or hands them back.
     pending_steers: HashMap<u64, PendingSteer>,
@@ -272,9 +228,6 @@ struct Inner {
     executions: HashMap<ExecutionId, ExecutionRecord>,
     approvals: HashMap<ApprovalId, ApprovalRecord>,
     /// The cross-process turn lock held by each live Host turn.
-    ///
-    /// The window writes the same lock file, so one chat cannot have a window
-    /// turn and a terminal turn writing its transcript at once.
     turn_locks: HashMap<SessionId, hostkit::coord::FileLock>,
     /// Policy decisions the executor recorded, when it keeps them.
     policy_log: Option<Arc<std::sync::Mutex<Vec<agent::policy::PolicyAuditEntry>>>>,
@@ -307,14 +260,6 @@ impl Inner {
     }
 
     /// Put a running turn's rows on disk when the write cadence says so.
-    ///
-    /// The turn's answer row grows in place - a tool call, its result - so the
-    /// committed transcript lags the turn until it settles. A flush replaces
-    /// that row in the log, which costs the row and not the history, so the
-    /// turn is durable while it runs instead of only at its end. The cadence
-    /// rises with the row's size and stops at [`turn_io::HUGE_BYTES`]: past
-    /// that, serializing the row on the event path is itself the cost, and the
-    /// terminal save still writes the final state.
     fn flush_running_turn(&mut self, execution_id: &ExecutionId, base: usize) {
         let Some(turn) = self.turn_rows.get(execution_id).copied() else {
             return;
@@ -369,21 +314,12 @@ pub struct RuntimeHost {
 
 impl RuntimeHost {
     /// Open (or recover) the Host that owns `config.data_dir`.
-    ///
-    /// Recovery rebuilds every projection from the journal and marks executions
-    /// that never reached a terminal fact as `Interrupted` before the lifecycle
-    /// reaches `Ready`. No mutation is accepted before that.
     pub async fn open(config: RuntimeConfig) -> Result<Self, HostError> {
         let (executor, executor_label) = select_executor(&config)?;
         Self::open_with_executor(config, executor, executor_label).await
     }
 
     /// Open a Host around an executor the caller chose.
-    ///
-    /// Everything else - the instance lock, recovery, the journal and the
-    /// phase machine - is exactly [`Self::open`]. Tests use this to drive a
-    /// turn whose tool work is known; an embedding can use it to serve the
-    /// desktop's agent over its own seam.
     pub(crate) async fn open_with_executor(
         config: RuntimeConfig,
         executor: Arc<dyn TurnExecutor>,
@@ -414,11 +350,6 @@ impl RuntimeHost {
 
         let workspace_root = config.canonical_workspace();
         let workspace_id = WorkspaceId::derived(&workspace_root.display().to_string());
-        // The session store is the desktop's: same directory, same document,
-        // same Parquet transcript. A real launch passes the registry's
-        // workspace id, so the chats this Host writes sit under the window's own
-        // workspace row; a scratch launch (a test, `--echo`) derives one, which
-        // keeps its sessions out of any registry the reader owns.
         let workspace_key = config
             .session_workspace
             .clone()
@@ -432,11 +363,6 @@ impl RuntimeHost {
         } else {
             config.session_workspace_name.clone()
         };
-        // The folder this data directory serves, recorded where the directory
-        // outlives the Host: `runtime.json` goes away when the Host drains, and
-        // a session resumed after that still has to be traced back to the folder
-        // whose `.bsh/sessions` holds it. A failure here costs that lookup, not
-        // the Host, so it is logged and not fatal.
         let served = crate::runtime::workspace_record::WorkspaceRecord {
             root: workspace_root.clone(),
             name: workspace_name.clone(),
@@ -447,16 +373,6 @@ impl RuntimeHost {
                 config.data_dir.display()
             );
         }
-        // The review store under `<root>/.bsh/review` only ever gains: every turn
-        // adds captured images, and a process that died mid-capture leaves the
-        // half-written manifest nobody renames. A review no one opens again never
-        // notices, so the Host keeps it: one sweep at start - the moment this
-        // folder is served again - and one every sweep interval for as long as it
-        // runs, so a session that never ends cannot grow a store for the whole of
-        // it. Both happen on a thread of their own, off the launch path: a
-        // workspace with a long history would otherwise read every manifest of it
-        // before the first request. A plain thread, unlike a blocking pool task,
-        // needs no reactor to exist.
         let review_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let repo = SessionRepo::open(
             workspace_key,
@@ -521,9 +437,6 @@ impl RuntimeHost {
             review_stop: Arc::clone(&review_stop),
         });
         core.recover()?;
-        // Only a Host that opened serves the folder, so only that one installs
-        // the timer: the store of a folder nobody serves is not this process's
-        // to walk.
         {
             let review_workspace = workspace_root.clone();
             let review_stop = review_stop.clone();
@@ -541,10 +454,6 @@ impl RuntimeHost {
     }
 
     /// Which executor this Host runs, as its banner names it.
-    ///
-    /// The label is decided at open, where the shell settings, `host.toml` and
-    /// the echo flag are all in one place; a reader checking which
-    /// configuration a running Host took reads this rather than re-deriving it.
     #[must_use]
     pub fn executor_label(&self) -> &str {
         &self.core.executor_label
@@ -608,9 +517,6 @@ impl RuntimeHost {
     }
 
     /// Handle one application request. Transport adapters call exactly this.
-    ///
-    /// `Hello` is answered by the adapter (it owns registration and the
-    /// `Welcome` frame); a repeat here is a protocol error.
     pub(crate) fn handle_request(&self, ctx: &ConnectionContext, request: Request) -> HostReply {
         // A request that names a session makes the indexed row real first: a
         // deferred chat's transcript is built here, not in the list query.
@@ -666,11 +572,6 @@ impl RuntimeHost {
 }
 
 /// Choose the executor from the configuration, in order of explicitness.
-///
-/// The deterministic echo of a smoke run, a provider block written into
-/// `host.toml` (the Stage-1 seam, kept for a deployment that pins its own
-/// endpoint), and the shell's own agent - the desktop's whole tool surface,
-/// resolved from the same settings and vault a `bsh` window reads.
 fn select_executor(config: &RuntimeConfig) -> Result<(Arc<dyn TurnExecutor>, String), HostError> {
     if config.echo {
         return Ok((
@@ -678,11 +579,6 @@ fn select_executor(config: &RuntimeConfig) -> Result<(Arc<dyn TurnExecutor>, Str
             "echo (deterministic)".to_string(),
         ));
     }
-    // The shell's own agent is the default: it reads the settings and vault a
-    // `bsh` window reads, so a terminal turn and a window turn send one
-    // request through one tool surface. `host.toml` decides only where the
-    // shell resolves no model at all - a Host started against a scratch data
-    // directory.
     let agent = crate::runtime::agent_exec::AgentExecutor::open(&config.workspace_root);
     if agent.has_model() {
         let label = agent.describe();
@@ -728,16 +624,8 @@ impl Core {
         let _ = self.phase_tx.send_replace(HostPhase::Recovering);
         inner.projections = Projections::from_events(&events);
         inner.ledger = rebuild_ledger(&events);
-        // The journal folds runtime facts; the shared store owns the chats.
-        // Reconcile the two before recovery decides which executions are live,
-        // so a chat the window wrote while this Host was down is a session the
-        // terminal lists, and a chat only the journal knew is written down once
-        // for both.
         self.reconcile_session_store(&mut inner)?;
 
-        // Anything that never reached a terminal fact was in flight when the
-        // previous process died. Its external side effects are unknown, so it
-        // is interrupted and never retried automatically (RFC-014).
         let interrupted: Vec<(SessionId, ExecutionId)> = inner
             .projections
             .sessions()
@@ -761,9 +649,6 @@ impl Core {
             .caused_by("recovery");
             self.append_and_apply(&mut inner, draft)
                 .map_err(|error| HostError::Storage(error.to_string()))?;
-            // The row the dead process left open is closed here: recovery has
-            // no turn row to address, so the last unanswered answer row is the
-            // one it abandoned.
             inner.repo.cancel_last_turn(&session_id.to_string());
         }
 
@@ -791,24 +676,6 @@ impl Core {
     }
 
     /// Bring the journal-folded sessions and the shared store together.
-    ///
-    /// The shared store - the workspace's `.bsh/sessions` - is the authority for
-    /// which chats EXIST, and the journal is the authority for what the runtime
-    /// did. So the direction is one way: a session the store holds is installed
-    /// into the fold, replacing the journal's copy of its content while keeping
-    /// the execution and approval records the fold produced. A chat the window
-    /// edited - a rename, a new turn, a goal - is therefore what the terminal
-    /// reads.
-    ///
-    /// A session the journal folded and the store does not hold was deleted.
-    /// It used to be imported back ("the one-time migration for a Host that
-    /// predates the shared store"), which made every delete temporary and, once
-    /// the journal outlived the store, re-created the whole list on the next
-    /// launch: removing the workspace's `.bsh` produced the same chats again
-    /// the moment a Host started, and the reader saw sessions they had deleted
-    /// appear on startup. Nothing legitimate lives only in the journal - a
-    /// chat's document is written when it is created, before any turn - so a
-    /// missing document means the reader removed it, and the fold drops the row.
     fn reconcile_session_store(&self, inner: &mut Inner) -> Result<(), HostError> {
         let journal_sessions = inner.projections.sessions();
         for projection in journal_sessions {
@@ -821,9 +688,6 @@ impl Core {
             if inner.repo.session(&id).is_some() {
                 continue;
             }
-            // Dropped, never written back: the store is the list of chats the
-            // reader has, and a launch that re-creates one is a launch that
-            // undoes a delete.
             inner.projections.remove(projection.session_id);
             log::debug!("session {id}: absent from the store; dropped from the recovered fold");
         }
@@ -843,12 +707,6 @@ impl Core {
                 continue;
             };
             let existing = inner.projections.session(session_id).cloned();
-            // A turn's calls are a runtime fact, and the journal holds every
-            // one of them. A row the store wrote without them - a Host from
-            // before calls landed on the answer row, or a turn whose last
-            // calls a crash cut off - is repaired here, BEFORE the store's
-            // copy replaces the fold below: the repair then lands in both the
-            // window's trajectory and this Host's own fold.
             if let Some(journal) = existing.as_ref()
                 && crate::runtime::session_repo::backfill_tools(&mut session, journal)
                 && let Err(error) = inner.repo.save(&session)
@@ -863,19 +721,12 @@ impl Core {
             let projection = inner.repo.project(&session, &permission, version);
             inner.projections.install(projection);
         }
-        // The desktop keeps the permission on the workspace, so a restart
-        // resolves it once and every session reads the same value. A journal
-        // entry that remembered a different per-session mode is superseded by
-        // the document the window edits.
         let permission = self.executor.default_config().permission;
         inner.projections.set_permission(&permission);
         Ok(())
     }
 
     /// Append a fact, fold it into the projections, then publish it.
-    ///
-    /// Must be called while holding [`Core::inner`]: the projection fold and
-    /// the head advance have to be one step from a query's point of view.
     fn append_and_apply(
         &self,
         inner: &mut Inner,
@@ -903,17 +754,6 @@ impl Core {
 
     /// Admit the pictures one `SendMessage` carries, or say why the turn cannot
     /// carry them.
-    ///
-    /// The window's composer ceilings are enforced here as well, because the
-    /// Host is the party that decides what a session's turn may carry: a client
-    /// that never drew a limit cannot attach one picture more than the window
-    /// would, and a picture the model cannot read is refused before anything is
-    /// journalled rather than at a provider that answers 400.
-    ///
-    /// The model check is the executor's: only it has the settings that
-    /// resolved this session's model, and its `None` means it cannot say - a
-    /// Host with no settings has no declaration to read - so the turn is
-    /// accepted and the request builder decides.
     fn admit_images(
         &self,
         inner: &Inner,
@@ -948,9 +788,6 @@ impl Core {
             }
             encoded = encoded.saturating_add(image.base64.len());
         }
-        // The transport bound, checked before the frame is cut in half: one
-        // command carries one turn, and a turn's pictures are the largest
-        // command a client sends.
         if encoded > MAX_MESSAGE_IMAGE_BYTES {
             return Err(format!(
                 "the images total {encoded} encoded bytes; one message carries at most {MAX_MESSAGE_IMAGE_BYTES}"
@@ -1085,9 +922,6 @@ impl Core {
             QueryPayload::Session { session_id } => QueryResult::Session {
                 session: inner.projections.session(session_id).cloned().map(Box::new),
             },
-            // The timeline form of the same projection: a client that paints
-            // one compact row per call is served previews of the call text, so
-            // a long run opens without shipping its whole trajectory.
             QueryPayload::SessionTimeline {
                 session_id,
                 count,
@@ -1110,13 +944,6 @@ impl Core {
                     host_trace(format!("timeline {}ms", started.elapsed().as_millis()));
                     view
                 } else if count > 0 {
-                    // A page already widened by the client's own scroll wins;
-                    // rebuilding would drop the rows above it. It wins only at
-                    // the revision it was built from: a cached view older than
-                    // `current` would answer a changed chat with its old rows,
-                    // and then keep doing so on every refresh - the reader's
-                    // `/goal set`, `/rename` or `/model` would be accepted and
-                    // never appear.
                     if let Some(view) = inner.projections.cached_timeline(session_id)
                         && inner.projections.cached_timeline_version(session_id) == Some(current)
                     {
@@ -1173,9 +1000,6 @@ impl Core {
             QueryPayload::LoadOlder { session_id, count }
             | QueryPayload::LoadOlderTimeline { session_id, count } => {
                 let id = session_id.to_string();
-                // Zero asks for the Store's own window, which is the page the
-                // desktop transcript loads; a client that names a count gets
-                // that count instead.
                 let count = if count == 0 {
                     crate::store::WINDOW
                 } else {
@@ -1191,9 +1015,6 @@ impl Core {
                 let permission = self.executor.default_config().permission;
                 let projection = session.map(|session| {
                     if timeline {
-                        // The rows the load prepended, not the whole widened
-                        // window: the client holds the rows below this page
-                        // already and only prepends what it lacks.
                         with_live_state(
                             &inner,
                             session_id,
@@ -1205,9 +1026,6 @@ impl Core {
                         inner.repo.project(&session, &permission, version)
                     }
                 });
-                // A timeline page is not cached: the cached view stands for a
-                // whole window, and a refresh that read it would take a page
-                // for one. The next refresh builds its tail from the repo.
                 if !timeline && let Some(projection) = projection.clone() {
                     inner.projections.install(projection);
                 }
@@ -1228,9 +1046,6 @@ impl Core {
                     call: call.map(Box::new),
                 }
             }
-            // One stored picture: the timeline named it and the reader opened
-            // the row, so the bytes of that one picture travel here - never
-            // with the page that labels it.
             QueryPayload::Image {
                 session_id,
                 row,
@@ -1394,9 +1209,6 @@ impl Core {
                 });
                 QueryResult::Audit { view }
             }
-            // The stored trajectory log, page by page: the same Parquet rows
-            // the window's Trajectory tab reads, so a terminal shows the log
-            // beyond the message window it holds.
             QueryPayload::TrajectoryPage { session_id, page } => {
                 let (rows, pages) = inner.repo.trajectory_page(&session_id.to_string(), page);
                 QueryResult::Trajectory {
@@ -1412,15 +1224,9 @@ impl Core {
                     pages,
                 }
             }
-            // The bin is the one reader that asks for parked sessions: every
-            // other list and the snapshot skip them, so a client reconciles
-            // against the workspace it can see.
             QueryPayload::Trash => QueryResult::Sessions {
                 sessions: inner.projections.trashed(),
             },
-            // The Archived filter is the one reader that still lists a chat
-            // the sidebar hid: every other list and the snapshot skip it, so
-            // a client reconciles against the workspace it can see.
             QueryPayload::Archived => QueryResult::Sessions {
                 sessions: inner.projections.archived_with(deferred_summaries(&inner)),
             },
@@ -1442,10 +1248,6 @@ impl Core {
                 snapshot: Box::new(self.snapshot(&inner)),
             },
             QueryPayload::Catalogue => QueryResult::Catalogue {
-                // The folder this Host serves is the one its turns run in, and
-                // it is the one fact a client that attached to a Host it did not
-                // start cannot learn any other way: the executor's catalogue
-                // knows providers, not where they will be asked to work.
                 catalogue: CatalogueView {
                     workspace_root: self.config.canonical_workspace().display().to_string(),
                     ..self.executor.catalogue()
@@ -1472,14 +1274,6 @@ impl Core {
             QueryPayload::Federation => QueryResult::Federation {
                 report: self.executor.federation(),
             },
-            // The registry is the executor's, and the filter is the
-            // conversation: a terminal that opened a chat asks for that
-            // lineage, and one that asked for the Host's whole roster gets
-            // every run it holds.
-            // Jobs are the executor's live roster: it is the registry the
-            // turns wrote, so a terminal that asks for a chat's jobs lists the
-            // jobs the desktop's header chip lists. The filter is the
-            // conversation, and a query with none named reads the whole Hold.
             QueryPayload::Jobs { session_id } => {
                 let session = session_id.map(|id| id.to_string());
                 QueryResult::Jobs {
@@ -1500,15 +1294,9 @@ impl Core {
                         .review(session_id.to_string().as_str(), change.as_deref()),
                 ),
             },
-            // The browser is process-wide, so this query names no session: one
-            // browser serves every chat the Host runs, the way the desktop
-            // window's tab serves every conversation it opened.
             QueryPayload::Browser => QueryResult::Browser {
                 view: Box::new(self.executor.browser()),
             },
-            // The settings are read from the executor that runs the turns, so
-            // the rows a client lists are the values a turn will resolve from
-            // rather than a second read of the file that could drift.
             QueryPayload::Settings { section } => QueryResult::Settings {
                 report: Box::new(self.executor.settings(section.as_deref())),
             },
@@ -1518,10 +1306,6 @@ impl Core {
     }
 
     /// Re-read the shared store's new, changed and missing chats.
-    ///
-    /// A window can create, change, trash or purge a chat while this Host runs;
-    /// the next session-bearing query follows it. A chat this Host is still
-    /// running owns its row until the turn settles.
     fn refresh_discovered_sessions(&self, inner: &mut Inner) {
         let (added, changed, missing) = inner.repo.refresh_sessions();
         if added.is_empty() && changed.is_empty() && missing.is_empty() {
@@ -1541,9 +1325,6 @@ impl Core {
             {
                 continue;
             }
-            // A discovered chat is indexed, not projected: a projection is
-            // built when a client actually asks for it, so opening the
-            // terminal never pays for every chat's transcript at once.
             if inner.projections.session(session_id).is_none() {
                 inner.projections.defer(session_id);
                 continue;
@@ -1599,9 +1380,6 @@ impl Core {
             inner.projections.install(projection);
         }
         if !missing.is_empty() {
-            // A document no directory holds was trashed or purged elsewhere.
-            // The bin says which; the store row goes either way so a list can
-            // never offer a chat that no longer exists.
             let binned: std::collections::HashSet<String> = inner
                 .repo
                 .trash()
@@ -1764,11 +1542,6 @@ impl Core {
     }
 
     /// Trim one objective to the shape a goal can hold.
-    ///
-    /// A blank objective is refused rather than stored: a goal with no text
-    /// would spend rounds working toward nothing. Overlength is refused too, with
-    /// the limit and the actual count, the way the desktop's goal store reports
-    /// it - silently cutting an objective would change what the work is for.
     fn goal_objective(objective: &str) -> Result<String, Rejection> {
         let objective = objective.trim();
         if objective.is_empty() {
@@ -1788,10 +1561,6 @@ impl Core {
     }
 
     /// Validate one feedback note, trimmed and otherwise verbatim.
-    ///
-    /// `None` is a clear rather than an empty note: the desktop's own note
-    /// editor treats a blank draft as "nothing recorded", and a session with no
-    /// note must stay distinguishable from one with a blank one.
     fn feedback_note(text: &str) -> Result<Option<String>, Rejection> {
         let note = text.trim();
         if note.is_empty() {
@@ -1808,10 +1577,6 @@ impl Core {
     }
 
     /// Journal one goal fact and answer the command that asked for it.
-    ///
-    /// Every goal verb travels as the same `GoalChanged` event carrying the
-    /// whole goal, so a replay rebuilds the same state from one fact and a
-    /// client renders one shape no matter which verb moved it.
     fn commit_goal(
         &self,
         inner: &mut Inner,
@@ -1863,14 +1628,7 @@ impl Core {
                         "session title is empty",
                     ));
                 }
-                // A session is created with the configuration the executor can
-                // actually run, recorded as a durable fact: a client reading
-                // the session later sees what its first turn used, not what
-                // today's settings would have chosen.
                 let config = self.executor.default_config();
-                // The store mints the identity, so the chat exists as a
-                // document before the fact that created it is published: a
-                // client that reacts to the event can already open the chat.
                 let stored = inner.repo.create(title, &config);
                 let session_id = stored
                     .id
@@ -1909,11 +1667,6 @@ impl Core {
                     ));
                 }
                 let (title, config) = (source.title.clone(), source.config.clone());
-                // The fork is a fresh chat with the source's history, so it is
-                // created with the configuration the source's next turn used:
-                // a branch a reader continues must run like the one it branched
-                // from, not like today's defaults. The store copies the whole
-                // log, not only the window this client loaded.
                 let forked_id = inner
                     .repo
                     .fork(&session_id.to_string())
@@ -1972,11 +1725,6 @@ impl Core {
                         "message text is empty",
                     ));
                 }
-                // The composer's own ceilings, enforced here as well: a client
-                // that never drew a limit must not attach one picture more
-                // than the window would, and a picture the model cannot read
-                // is refused before anything is journalled rather than at a
-                // provider that answers 400.
                 let images = self
                     .admit_images(inner, *session_id, images.clone())
                     .map_err(|why| Self::refuse(RejectionCode::InvalidRequest, why))?;
@@ -1997,14 +1745,7 @@ impl Core {
                     .session(*session_id)
                     .map(|session| session.config.clone())
                     .unwrap_or_default();
-                // The transcript the model reads is the stored one, so a chat
-                // the window wrote and a chat the terminal wrote replay the
-                // same history. The projection is the fallback for a session
-                // the store has not adopted yet (a legacy journal row).
                 let stored = inner.repo.snapshot_of(&session_id.to_string());
-                // The request rebuilds the compacted boundary the same way the
-                // window does: a checkpoint summary replaces the folded span,
-                // then the retained tail follows.
                 let transcript = stored
                     .as_ref()
                     .map(crate::runtime::transcript::request_transcript)
@@ -2040,9 +1781,6 @@ impl Core {
                             })
                             .unwrap_or_default()
                     });
-                // Write the reader's turn and an empty answer row before the
-                // model is asked anything. The row is what a restart resumes
-                // from and what a tool fact lands on while the turn runs.
                 let store_row = match inner.repo.begin_turn(
                     &session_id.to_string(),
                     text,
@@ -2137,9 +1875,6 @@ impl Core {
             }
             CommandPayload::ConfigureSession { session_id, change } => {
                 self.require_session(inner, envelope, *session_id)?;
-                // The executor owns what a value means, so the Host asks it
-                // before it journals the change: a model this build cannot
-                // call is refused here rather than at the first turn.
                 let current = inner
                     .projections
                     .session(*session_id)
@@ -2149,10 +1884,6 @@ impl Core {
                     .executor
                     .configure(&current, change)
                     .map_err(|message| Self::refuse(RejectionCode::InvalidRequest, message))?;
-                // The window keeps the permission on the workspace, so a
-                // terminal's change is written there before it is journaled: a
-                // value this Host remembered but the next window turn did not
-                // run under would be the same drift in the other direction.
                 if let Some(permission) = change.permission.as_deref() {
                     self.executor
                         .set_permission(permission)
@@ -2168,9 +1899,6 @@ impl Core {
                 .caused_by(command_id);
                 self.append_and_apply(inner, draft)
                     .map_err(|error| self.journal_rejection(inner, &error))?;
-                // The model, preset and plan mode live on the chat document in
-                // the window too; a switch made in the terminal is a switch the
-                // next window turn reads.
                 inner.repo.configure(&session_id.to_string(), &config);
                 // The permission is one workspace value: every session this
                 // Host serves now shows and runs under it.
@@ -2188,9 +1916,6 @@ impl Core {
                         format!("session {session_id} does not exist"),
                     ));
                 };
-                // Folding a transcript a live turn is still appending to would
-                // drop messages that turn already reads, so compaction waits
-                // for the transcript to stand still.
                 let running = inner
                     .executions
                     .values()
@@ -2233,14 +1958,7 @@ impl Core {
                 objective,
             } => {
                 self.require_session(inner, envelope, *session_id)?;
-                // Validate the objective before looking at the goal, the way the
-                // desktop's goal store does: a malformed command is refused for
-                // its own shape even when a goal exists to conflict with.
                 let objective = Self::goal_objective(objective)?;
-                // The desktop's create rule: an unfinished goal must be edited,
-                // paused, resumed, blocked or cleared before another takes its
-                // place. A completed goal is work that is over, so a fresh one
-                // replaces it with a fresh identity and round count.
                 if let Some(current) = Self::current_goal(inner, *session_id)
                     && current.state != GoalState::Completed
                 {
@@ -2272,10 +1990,6 @@ impl Core {
                         "session has no goal to edit",
                     ));
                 };
-                // Editing keeps the phase and the rounds the goal already
-                // spent: the operator corrected the words, not the work. A
-                // completed goal is replaced instead, so the fresh goal starts
-                // with the whole cap.
                 let goal = if current.state == GoalState::Completed {
                     SessionGoalView::active(objective)
                 } else {
@@ -2362,9 +2076,6 @@ impl Core {
                         "session has no goal to advance",
                     ));
                 };
-                // Only an open goal takes a round. A paused or settled one is
-                // the reader's to move - the client offers resume or a fresh
-                // goal - so this command never revives it behind their back.
                 if !goal.state.is_open() {
                     return Err(Self::refuse(
                         RejectionCode::Conflict,
@@ -2374,9 +2085,6 @@ impl Core {
                         ),
                     ));
                 }
-                // The cap edge is the window's driver's: an armed goal with no
-                // rounds left is BLOCKED with the stable code instead of being
-                // left active and silently stalled.
                 if goal.rounds >= goal.max_rounds {
                     let blocked = SessionGoalView {
                         state: GoalState::Blocked,
@@ -2395,9 +2103,6 @@ impl Core {
                     );
                 }
                 let id = session_id.to_string();
-                // What the round reads is the transcript as it stands: the
-                // answer row the round opens is the turn's own, so the model is
-                // never handed its own empty placeholder as history.
                 let Some(stored) = inner.repo.snapshot_of(&id) else {
                     return Err(Self::refuse(
                         RejectionCode::NotFound,
@@ -2440,10 +2145,6 @@ impl Core {
                 let execution_id = ExecutionId::new();
                 let draft = EventDraft::new(EventPayload::TurnRequested {
                     message_id,
-                    // The round's instruction is the model's input, not a
-                    // reader's message: it is not in the transcript, and it is
-                    // not carried here either, so a client that ignores
-                    // `goal_round` still cannot draw it as somebody typing.
                     text: String::new(),
                     images: Vec::new(),
                     goal_round: true,
@@ -2503,10 +2204,6 @@ impl Core {
                     None,
                 ))
             }
-            // Parking and restoring are the same fact with one field flipped:
-            // one helper owns the requirement (a known session, not already in
-            // the state asked for, no turn in flight) so the two directions
-            // cannot drift apart.
             CommandPayload::TrashSession { session_id } => {
                 self.park(inner, envelope, command_id, payload_hash, *session_id, true)?;
                 Ok((
@@ -2560,9 +2257,6 @@ impl Core {
                 .caused_by(command_id);
                 self.append_and_apply(inner, draft)
                     .map_err(|error| self.journal_rejection(inner, &error))?;
-                // Purging is the one irreversible fact. The bin entry holds the
-                // only copy of the document and its transcript, so it has to go
-                // too - on the desktop's own purge path, not a local unlink.
                 if !inner.repo.purge_by_id(&session_id.to_string()) {
                     log::warn!("session {session_id}: no bin entry to purge");
                 }
@@ -2603,24 +2297,14 @@ impl Core {
                 ))
             }
             CommandPayload::UpdateSettings { edits } => {
-                // Settings belong to the workspace, not to a chat: a client that
-                // names a session here is asking to configure one thing with a
-                // field that belongs to another. Refusing says so instead of
-                // quietly editing every session of this workspace.
                 if envelope.target.session_id.is_some() {
                     return Err(Self::refuse(
                         RejectionCode::InvalidRequest,
                         "UpdateSettings targets the workspace; it takes no session",
                     ));
                 }
-                // The executor owns the documents a turn reads, so it owns the
-                // write: a value this Host persisted but could not apply would
-                // make the next turn disagree with the pane that wrote it.
                 match self.executor.update_settings(edits) {
                     Ok(_report) => {
-                        // A settings write can change the workspace permission
-                        // (the window's own form does), so every projection is
-                        // refreshed from the resolution the next turn uses.
                         let permission = self.executor.default_config().permission;
                         inner.projections.set_permission(&permission);
                         Ok((
@@ -2635,11 +2319,6 @@ impl Core {
     }
 
     /// Park one session in the bin (`trashed`) or take it back out.
-    ///
-    /// A session with a turn in flight is refused in both directions: parking
-    /// it would hide a running approval behind an overlay every client treats
-    /// as history, and restoring it would put a chat the reader cannot act on
-    /// back in the list.
     fn park(
         &self,
         inner: &mut Inner,
@@ -2685,9 +2364,6 @@ impl Core {
         .caused_by(command_id);
         self.append_and_apply(inner, draft)
             .map_err(|error| self.journal_rejection(inner, &error))?;
-        // The journal says which list the chat is in; the store says where the
-        // chat IS. Parking moves the document and its transcript pages into the
-        // desktop's bin, so the window's bin and the terminal's are one bin.
         let id = session_id.to_string();
         if trashed {
             if inner.repo.session(&id).is_none()
@@ -2744,10 +2420,6 @@ impl Core {
     }
 
     /// Pin one session (`pinned`) or unpin it.
-    ///
-    /// A turn in flight is allowed in both directions: the flag only decides
-    /// where the row sorts, and the desktop's star works on a streaming chat,
-    /// so refusing here would be a second rule about the same click.
     fn pin(
         &self,
         inner: &mut Inner,
@@ -2790,11 +2462,6 @@ impl Core {
     }
 
     /// Archive one session (`archived`) or return it to the list.
-    ///
-    /// A session with a turn in flight is refused in both directions, for the
-    /// reason parking refuses one: a chat hidden from the list must not be
-    /// hiding a live approval, and returning one would put a chat the reader
-    /// cannot act on back in the list.
     fn archive(
         &self,
         inner: &mut Inner,
@@ -2918,10 +2585,6 @@ impl Core {
     }
 
     /// Put one message into a live turn's next-step inbox.
-    ///
-    /// The Host mints the ticket and keeps the text until the turn reports it
-    /// taken or handed back: the ticket is what lets a progress fact name the
-    /// message without repeating it on the wire.
     fn steer_execution(
         &self,
         inner: &mut Inner,
@@ -3008,9 +2671,6 @@ impl Core {
         let access = match &envelope.payload {
             ControlPayload::DecideApproval { .. } => Access::Approve,
             ControlPayload::Steer { .. } => Access::Mutate,
-            // Stopping a process a turn started is a runtime mutation, the
-            // same class as steering a turn: it changes work this Host is
-            // already doing and grants no new authority.
             ControlPayload::KillJob { .. } => Access::Mutate,
             ControlPayload::Shutdown { .. } => Access::Shutdown,
         };
@@ -3066,9 +2726,6 @@ impl Core {
                     ));
                     Self::accepted(command_id, OperationId::new(job_id.clone()))
                 }
-                // A kill that reached no process is a conflict, not a
-                // malformed command: the id was well formed and the job it
-                // names is gone or already settled.
                 Err(error) => {
                     Self::rejected(command_id, Self::refuse(RejectionCode::Conflict, error))
                 }
@@ -3259,9 +2916,6 @@ impl Core {
 
     /// Fold one accepted session's history through the executor, then commit
     /// the checkpoint as a durable fact.
-    ///
-    /// The model call runs off the request path, so a slow summarizer never
-    /// holds the lock the Host serves every other request with.
     fn spawn_compaction(self: &Arc<Self>, work: PreparedCompaction) {
         let core = Arc::clone(self);
         let context = CompactContext {
@@ -3313,14 +2967,8 @@ impl Core {
         };
         let draft = draft.session(session_id).caused_by(command_id);
         let mut inner = self.lock();
-        // A compaction that cannot be journaled is a storage failure, not a
-        // property of the attempt: the Host fails closed like any other append
-        // the journal refuses.
         match self.append_and_apply(&mut inner, draft) {
             Ok(_) => {
-                // The checkpoint is part of the chat's own history: the
-                // window's marker and the trajectory read the record from the
-                // document, not from this journal.
                 if let Some((folded, summary)) = landed {
                     let id = session_id.to_string();
                     inner.repo.record_compaction(&id, folded as usize, &summary);
@@ -3339,10 +2987,6 @@ impl Core {
     }
 
     fn spawn_turn(self: &Arc<Self>, turn: PreparedTurn) {
-        // Tool facts are journaled by a pump, not by the executor: the
-        // executor reports them, and the Host alone decides what a durable
-        // fact is. An unbounded queue keeps a slow journal from stalling the
-        // tool loop itself.
         let (progress_tx, progress_rx) = mpsc::unbounded_channel();
         let steer = SteerHandle::default();
         let context = TurnContext {
@@ -3390,18 +3034,9 @@ impl Core {
         let handle = tokio::spawn(async move {
             let pump = core.pump_progress(session_id, execution_id, progress_rx);
             let outcome = core.executor.execute(context).await;
-            // Nothing can steer this turn any more, so its slot goes back now.
-            // The slot is the agent's mailbox, the mailbox carries the steer
-            // sink, and that sink holds a sender for this turn's progress
-            // channel: while the record keeps the mailbox, the channel stays
-            // open, the pump never finishes, and the turn sits at Running with
-            // a complete answer on screen until the reader cancels it.
             if let Some(record) = core.lock().executions.get(&execution_id) {
                 record.steer.detach();
             }
-            // The executor dropped its progress handle when it answered, so
-            // the pump drains and stops here. Waiting for it is what keeps a
-            // tool result out of the journal after the turn's terminal fact.
             let _ = pump.await;
             core.finish_turn(execution_id, session_id, outcome);
         });
@@ -3411,11 +3046,6 @@ impl Core {
     }
 
     /// Journal one turn's tool facts until the executor stops reporting.
-    ///
-    /// The pump holds the same lock every mutation does, per fact, so a
-    /// projection never sees a tool call the journal does not have. A turn
-    /// that was cancelled or interrupted stops being live, and the pump exits:
-    /// a terminal fact is never followed by tool traffic from that turn.
     fn pump_progress(
         self: &Arc<Self>,
         session_id: SessionId,
@@ -3425,10 +3055,6 @@ impl Core {
         let core = Arc::clone(self);
         tokio::spawn(async move {
             while let Some(progress) = receiver.recv().await {
-                // A steered message becomes a durable user row at the step that
-                // took it. It is handled before the generic progress mapping
-                // because it also inserts the stored row and shifts the answer
-                // row index the rest of the pump writes through.
                 if let TurnProgress::SteerTaken { ticket } = &progress {
                     let mut inner = core.lock();
                     let Some(pending) = inner.pending_steers.remove(ticket) else {
@@ -3478,21 +3104,12 @@ impl Core {
                     }
                     continue;
                 }
-                // A turn's request is assembled before its first token, and the
-                // context it was given is a fact the moment it is known. The
-                // store keeps it on the prompt row - a terminal reads its
-                // transcript from the store - and the journal hands it to every
-                // client watching, so the injected blocks appear while the turn
-                // runs rather than when it settles.
                 if let TurnProgress::ContextInjected { injections } = &progress {
                     let mut inner = core.lock();
                     let Some(record) = inner.executions.get(&execution_id) else {
                         break;
                     };
                     if !is_live(record.status) {
-                        // A settled turn's injections ride its commit; this
-                        // fact is stale, and a terminal fact is never followed
-                        // by traffic from that turn.
                         break;
                     }
                     let message_id = record.message_id;
@@ -3548,11 +3165,6 @@ impl Core {
                         output,
                         duration_ms,
                     },
-                    // The plan is durable session state, so it is journalled
-                    // like a tool call instead of broadcast as activity: a
-                    // client that reconnects reads the same list.
-                    // Handled above, before the generic mapping: it lands on the
-                    // prompt row and is journaled while the turn runs.
                     TurnProgress::SteerTaken { .. }
                     | TurnProgress::SteerWithdrawn { .. }
                     | TurnProgress::ContextInjected { .. } => {
@@ -3577,9 +3189,6 @@ impl Core {
                             })
                             .collect(),
                     },
-                    // A live answer is not a durable fact. It is broadcast
-                    // to whoever is watching and never reaches the journal:
-                    // the turn's commit carries the whole text.
                     TurnProgress::AssistantText { text } => {
                         let mut inner = core.lock();
                         if !inner
@@ -3589,10 +3198,6 @@ impl Core {
                         {
                             break;
                         }
-                        // Keep the words as they arrive. Activity is not
-                        // durable, so without this copy a turn that is stopped
-                        // before its commit leaves an empty answer row and the
-                        // reply the reader already watched stream vanishes.
                         inner
                             .live_text
                             .entry(execution_id)
@@ -3606,9 +3211,6 @@ impl Core {
                         });
                         continue;
                     }
-                    // The same for the thinking that precedes the answer: a
-                    // terminal draws it above the streamed text, and a turn
-                    // stopped mid-thought keeps the trace it showed.
                     TurnProgress::AssistantReasoning { text } => {
                         let mut inner = core.lock();
                         if !inner
@@ -3639,11 +3241,6 @@ impl Core {
                 if !is_live(record.status) {
                     break;
                 }
-                // The same tool fact lands on the stored answer row, so the
-                // window's audit page and trajectory read the calls a terminal
-                // turn made, and the flush puts them in the log while the turn
-                // still runs: the row the log ends on is replaced in place, so
-                // a long turn is durable without waiting for its end.
                 if let Some(row) = inner.turn_rows.get(&execution_id).copied() {
                     let id = row.session_id.to_string();
                     let base = row.row.saturating_sub(1);
@@ -3756,9 +3353,6 @@ impl Core {
             Err(error) => Some(error.message.clone()),
             Ok(_) => None,
         };
-        // Whether this round failed, read before the outcome is moved into the
-        // fact it journals: a round that stopped is a round the loop must not
-        // repeat.
         let round_failed = outcome.is_err();
         let partial = match &outcome {
             Err(error) => error.partial.clone(),
@@ -3771,24 +3365,12 @@ impl Core {
                     message_id: MessageId::new(),
                     text: output.text,
                     usage: output.usage,
-                    // The turn's thinking and the order it arrived in ride the
-                    // commit for the same reason the injections do: the
-                    // journal's projection is a terminal's first page, and a
-                    // commit that carried only the text made one interface draw
-                    // a turn that thought while the other drew a turn that did
-                    // not.
                     reasoning: output.reasoning,
                     parts: output
                         .parts
                         .iter()
                         .map(crate::runtime::contract::MessagePart::from)
                         .collect(),
-                    // What the request was given rides the commit: the
-                    // journal's projection is what serves a terminal's
-                    // first page, and the injected context is stored
-                    // beside the answer it opened. The same preview cut a
-                    // timeline page uses keeps a persona from bloating
-                    // every turn's fact.
                     injections: injections
                         .iter()
                         .map(crate::runtime::session_repo::injection_view)
@@ -3810,9 +3392,6 @@ impl Core {
                     record.status = status;
                     record.handle.take();
                 }
-                // Close the stored answer row: the transcript is what a later
-                // turn replays and what the window shows, so a completed or
-                // failed turn is written down whichever interface asked for it.
                 let mut stored_ok = true;
                 if let Some(row) = inner.turn_rows.remove(&execution_id) {
                     // The commit carries the whole answer, so the streamed copy
@@ -3859,17 +3438,7 @@ impl Core {
                         log::warn!("session {session_id}: the turn was not stored: {error}");
                     }
                 }
-                // The goal tools wrote through a turn-local store. Apply the
-                // transition they recorded onto the durable session, fenced by
-                // the identity/revision the turn started under, then refresh
-                // the projection a client reads.
                 if let Some((mut goal, fence)) = goal_update {
-                    // The window refuses a completion whose latest change has
-                    // no later successful check. The Host applies the same
-                    // gate over this round's stored tool facts, so a goal run
-                    // in the terminal cannot settle on an unverified
-                    // completion. Progress is keyed by the round's fence and
-                    // mirrors the window's per-goal accumulator.
                     let id = session_id.to_string();
                     let tools = inner
                         .repo
@@ -3915,13 +3484,6 @@ impl Core {
                     }
                     inner.repo.clear_goal_progress(&id);
                 }
-                // A goal round that stopped says so durably: the loop belongs
-                // to a client, so the goal's own phase is what ends it. A
-                // failed round pauses the goal - resumable, and visible in the
-                // phase a client draws - while a round that changed no file is
-                // BLOCKED with the window's `no-progress` code, because
-                // repeating a round that read the same files only pays for them
-                // twice.
                 if inner.goal_rounds.remove(&execution_id) {
                     let id = session_id.to_string();
                     let changed = stored_ok
@@ -3965,10 +3527,6 @@ impl Core {
                     let view = inner.repo.compaction_view(&id);
                     inner.projections.set_compaction(session_id, view);
                 }
-                // Audit is folded from the Store transcript, not journaled, so
-                // copy the counters onto the journal-derived projection. A full
-                // Store projection would drop the execution ids the journal
-                // supplies.
                 if let Some(session) = inner.repo.snapshot_of(&session_id.to_string()) {
                     inner.projections.set_audit(
                         session_id,
@@ -4201,24 +3759,13 @@ struct PreparedTurn {
     session_id: SessionId,
     text: String,
     /// The attached pictures this turn sends, as stored data URLs.
-    ///
-    /// The row was written with the same URLs, so the live request and a
-    /// resumed replay read one picture from one place.
     images: Vec<String>,
     history: Vec<HistoryMessage>,
     /// The stored rows the turn replays, with their tool traffic and images.
     transcript: Vec<crate::model::ChatMessage>,
     /// The configuration the session held when the turn was accepted.
-    ///
-    /// Resolved once at acceptance: a configuration change that lands while
-    /// the turn runs applies to the NEXT turn, the way a desktop chat's model
-    /// switch never rewrites a request already in flight.
     config: SessionConfig,
     /// The stored transcript row this turn's answer is filling in.
-    ///
-    /// The user row and an empty answer row are written before the model is
-    /// asked anything, so a crash mid-turn leaves the question on disk. Tool
-    /// facts land on this row while the turn runs.
     store_row: Option<usize>,
     /// The session's goal at acceptance, so the Host builds the same goal tools
     /// the window builds.
@@ -4226,10 +3773,6 @@ struct PreparedTurn {
 }
 
 /// Work one accepted command queued for the executor.
-///
-/// Only these two commands do model work, and both must answer their client
-/// before the model runs, so acceptance hands back what to spawn instead of
-/// doing it under the lock.
 enum PreparedWork {
     Turn(PreparedTurn),
     Compaction(PreparedCompaction),
@@ -4284,10 +3827,6 @@ pub(crate) struct ApprovalGate {
 }
 
 /// The executor-facing approval seam.
-///
-/// It is the only Host capability an executor holds: it can ask the operator
-/// for a decision on one concrete action and learn the verdict. It cannot
-/// decide, mutate session state, or read another session.
 pub struct ApprovalHandle {
     gate: Option<ApprovalGate>,
 }
@@ -4452,9 +3991,6 @@ fn rebuild_ledger(events: &[EventEnvelope]) -> HashMap<CommandId, LedgerEntry> {
                 ),
                 None => continue,
             },
-            // Controls are not replayed into the ledger: their payload hash
-            // cannot be recomputed from the committed fact, and a decided
-            // approval is refused by its own state on retry anyway.
             _ => continue,
         };
         ledger.insert(

@@ -1,8 +1,4 @@
 //! Typed memory failures (issue #342).
-//!
-//! A memory operation reports success only after its durable commit succeeded.
-//! Every failure mode a repository can hit has a variant here, so callers tell
-//! "persisted" from "rejected" from "failed" without parsing log lines.
 
 /// A typed memory repository failure.
 #[derive(Debug, thiserror::Error)]

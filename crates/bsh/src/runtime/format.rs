@@ -1,17 +1,6 @@
 //! Display formatting shared by every interface.
-//!
-//! These are the reference's own number spellings, moved out of the desktop's
-//! state so the terminal renders the same figure: a count grouped in threes, a
-//! scaled token count, a cache-hit percentage and a context occupancy share.
-//! They are pure functions of numbers - no session, no settings, no view - so a
-//! terminal and a window cannot drift apart on the arithmetic.
 
 /// The reference's display-ready cache-hit share, as text.
-///
-/// Its `formatCacheHitPercent` rounds to whole percent with ties up, but never
-/// lets a partial hit read as a full one: when rounding would reach 100 it
-/// widens the precision until the miss shows, so 199 of 200 reads 99.5. No
-/// prompt input at all reads as unknown rather than zero.
 pub(crate) fn cache_hit_percent(cache_read: u64, prompt: u64) -> Option<String> {
     if prompt == 0 {
         return None;
@@ -60,11 +49,6 @@ pub(crate) fn exact_tokens(tokens: u64) -> String {
 
 /// Compact token counts the way the reference's own `formatTokens` reads them:
 /// 947, 12.3K, 518K, 1.2M.
-///
-/// Under a thousand it prints the count; above that it scales to K or M, where
-/// a scaled value of 100 or more rounds to a whole number and a smaller one
-/// keeps a single decimal. The reference localizes the two suffix keys, but its
-/// own doc comment pins the shipped values to K and M.
 pub(crate) fn human_tokens(tokens: u64) -> String {
     fn scaled(value: u64, scale: u64) -> String {
         let whole = value / scale;
@@ -89,10 +73,6 @@ pub(crate) fn human_tokens(tokens: u64) -> String {
 }
 
 /// The reference's own rounding of an occupancy share, capped at 100.
-///
-/// Its `contextPressure` computes `Math.min(100, Math.round(used / window *
-/// 100))`, so a 45.4% occupancy reads 45% in the ring and in the panel alike. A
-/// missing budget or an unmeasured prompt reads as unknown rather than zero.
 pub(crate) fn context_share(prompt: u64, budget: u64) -> Option<u64> {
     (budget > 0 && prompt > 0)
         .then(|| ((prompt as f64 / budget as f64) * 100.0).round().min(100.0) as u64)

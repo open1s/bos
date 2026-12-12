@@ -1,23 +1,4 @@
 //! The queue between the model's schedule tools and the shell that owns them.
-//!
-//! # Why a queue
-//!
-//! A scheduled task is settings state: the Automation tasks pane edits it, the
-//! shell clock fires it, and both read the one `Settings` document the app
-//! keeps. An agent tool cannot hold that document - it is built from a snapshot
-//! for one turn - so a tool that wrote a task itself would either fork a second
-//! source of truth or race the pane's own save.
-//!
-//! The tool therefore ASKS: it validates the request, pushes it here and tells
-//! the model when it lands. The shell drains this queue at the turn's end and
-//! on its clock, applies each request to `GlobalSettings`, and saves once. The
-//! reader's pane, the scheduler and the model's own next `schedule_list` all
-//! then read the same list, because there is still only one.
-//!
-//! A request is applied at most once: `drain` takes the vector. A request the
-//! settings refuse (a duplicate id, a name that is too long) is logged and
-//! dropped; the model already validated the same fields, so a refusal here is
-//! a state change between the ask and the apply, not a user error.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -80,9 +61,6 @@ pub(crate) struct ScheduleQueue {
 }
 
 /// The one queue every turn's tools and the shell share.
-///
-/// A process singleton, like the federation node: the app is one process with
-/// one settings document, and a per-build queue would be a queue nobody drains.
 static QUEUE: OnceLock<Arc<ScheduleQueue>> = OnceLock::new();
 
 impl ScheduleQueue {
@@ -116,10 +94,6 @@ impl ScheduleQueue {
     }
 
     /// Mint a task id that no queued request has used.
-    ///
-    /// The timestamp keeps an id legible ("task-1762...") and the sequence keeps
-    /// two tasks created in the same second distinct; the settings refuse a
-    /// duplicate id rather than letting one task shadow another.
     pub(crate) fn next_id(&self) -> String {
         let unique = self.seq.fetch_add(1, Ordering::Relaxed);
         format!("task-{}-{unique}", unix_now())

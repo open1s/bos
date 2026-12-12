@@ -1,7 +1,4 @@
 //! rkyv codec used for the bus wire format.
-//!
-//! [`Codec`] serializes values with rkyv and [`DEFAULT_CODEC`] is the shared
-//! instance the bus uses.
 
 use rkyv::{
     Archive, Serialize,
@@ -31,17 +28,12 @@ impl Codec {
     }
 
     /// Deserialize rkyv `data` back into a `T`.
-    ///
-    /// The bytes must come from [`Codec::encode`] for the same type.
     pub fn decode<T>(&self, data: &[u8]) -> anyhow::Result<T>
     where
         T: Archive,
         T::Archived: rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<Error>>
             + for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, Error>>,
     {
-        // Validate the archive before rebuilding it. These bytes arrive from
-        // Zenoh peers; from_bytes_unchecked made a malformed payload an
-        // out-of-bounds read (and an empty one a SIGSEGV).
         rkyv::from_bytes::<T, Error>(data)
             .map_err(|e| anyhow::anyhow!("rkyv validation/deserialization failed: {}", e))
     }

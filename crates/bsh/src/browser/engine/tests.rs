@@ -1,24 +1,4 @@
 //! The engine's own tests: a real Chromium process and a real page.
-//!
-//! # Why these tests skip instead of failing
-//!
-//! The engine is an external binary that is NOT vendored (67 MB, install recipe
-//! in `docs/bsh-browser-substrate.md`). A checkout that has not installed it
-//! still has to pass `cargo test -p bsh --lib`, so a test that needs the binary
-//! returns early with a line on stderr instead of failing. Everything that can
-//! be proved without it - the wire, the base64 decoder, the snapshot parser -
-//! is a plain unit test in its own module.
-//!
-//! # What these prove
-//!
-//! 1. A live page's script-written text is the snapshot's text, its elements get
-//!    stable `data-bsh-ref` stamps, a real click and a real type reach it, and
-//!    a PNG capture is a styled page rather than a blank rectangle.
-//! 2. The browser's model is fed by the live engine: a navigation through the
-//!    shared path lands the page's own text and elements.
-//! 3. Keyboard and pointer input reach the page: Enter submits, the editing keys
-//!    edit, a chord pastes once, and a double click selects a word.
-//! 4. Dropping the engine leaves no listener and no child.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -78,9 +58,6 @@ impl Origin {
                     .and_then(|line| line.split_whitespace().nth(1))
                     .unwrap_or("/");
                 if request_path.starts_with("/pending") {
-                    // A page can have usable DOM while a subresource is still
-                    // loading. Keep that request open to prove the pane does
-                    // not wait for the window load event.
                     std::thread::sleep(Duration::from_millis(800));
                 }
                 let (content_type, response_body) = if request_path.starts_with("/pending") {
@@ -328,25 +305,8 @@ fn native_video_plays_and_keeps_frames_moving() {
     );
 
     engine.set_streaming(true);
-    // The FIRST capture on a fresh engine pays the compositor warm-up, which
-    // is ~8 ms where the display link is healthy and MEASURED 1.1-1.5 s in a
-    // software-rendered sandbox where it is not (the sibling test records the
-    // same regime and allows 10 s) - so the first-frame budget is generous and
-    // the CADENCE bar below is what actually guards the pump.
     wait_for_frame(&frames, 0, Duration::from_secs(10))
         .expect("a playing video paints a captured frame");
-    // The same load tolerance as the self-animating test below: a starved
-    // window on a shared machine is not a cadence regression, so the bar must
-    // be met in ONE window of three. A regression publishes slowly everywhere.
-    //
-    // The bar is a STALL guard, not a frame-rate SLA, because the ceiling is
-    // the ENGINE's capture cost, not the pump's: a video frame is high-
-    // entropy, and MEASURED in the software-rendered sandbox (no display
-    // link) one capture of a playing video costs ~300 ms, so even a perfect
-    // pipelined pump publishes ~4 frames per 600 ms window there - against 2
-    // for the old serial pump and ~9 where the display link is healthy and a
-    // capture costs ~10-20 ms (the FRAME_MOTION rate). The bar separates
-    // those two worlds from a pump that has stalled or reverted to serial.
     let mut best = 0;
     for _ in 0..3 {
         let marker = frames.seq();
@@ -372,14 +332,6 @@ fn native_video_plays_and_keeps_frames_moving() {
 }
 
 /// A drag over page text IS a text selection, made by the page itself.
-///
-/// MEASURED, and the reason this test exists: Chromium only runs its default
-/// selection while the held button rides each move. With `button: "none"` and
-/// `buttons: 1` - which is what the pane sent - the move reads as a hover, so
-/// nothing is selected mid-drag and nothing is selected after the release.
-/// The pane then had to synthesize a range from carets, which selected nothing
-/// wherever an endpoint was not a text node (a margin, a gap between blocks)
-/// and could not select a field's text at all.
 #[test]
 fn dragging_over_page_text_selects_it_in_the_page() {
     let origin = Origin::start(String::from(
@@ -396,10 +348,6 @@ fn dragging_over_page_text_selects_it_in_the_page() {
         .navigate_settling(&format!("http://127.0.0.1:{}/", origin.port), Settle::Idle)
         .expect("the text page loads");
     std::thread::sleep(Duration::from_millis(120));
-    // A point inside a known range of a paragraph's text, so the fixture does
-    // not depend on font metrics: the range's own box is the rendered text.
-    // `last` picks the range's RIGHT edge one pixel in, so a drag aimed at a
-    // range's end lands after its last character instead of in its middle.
     let point = |engine: &Engine, id: &str, from: usize, to: usize, last: bool| -> (f32, f32) {
         let side = if last {
             "box.right - 1"
@@ -570,14 +518,6 @@ fn dropping_the_engine_leaves_no_listener_and_no_child() {
 }
 
 /// Issue #462, end to end: a LIVE engine's close reclaims the whole tree.
-///
-/// The port closing only proves the ROOT exited, and that is not the residue
-/// the reader saw in `ps`: Chromium's crashpad handler and its helpers detach
-/// into groups of their own and outlive a root that is merely signalled. The
-/// launch's private profile is the one identity every process of the tree
-/// names, so it is what the shutdown sweeps and what a survivor is found by.
-/// The profile is also the recovery record the shutdown removes ONLY once the
-/// tree is confirmed empty, which is why its absence is the second proof.
 #[test]
 fn dropping_a_live_engine_leaves_nothing_naming_its_profile() {
     let origin = Origin::start(page());
@@ -683,10 +623,6 @@ fn the_browser_model_is_fed_by_the_live_engine() {
 /// already-warm engine a fraction of that plus the networkidle window (400 ms,
 /// and part of a TOOL's open; the pane's own Go lands on the paint settle -
 /// see `the_pane_settle_lands_before_the_tool_settle`).
-///
-/// The assertion is that the warm engine is REUSED: a second navigation keeps
-/// the same process port, so a pane that pre-warms on first show does not pay
-/// the launch on its first Go.
 #[test]
 fn a_prewarmed_engine_pays_no_launch_on_its_first_navigation() {
     let origin = Origin::start(page());
@@ -912,12 +848,6 @@ fn an_inline_link_reports_the_path_its_click_took() {
 }
 
 /// GAP I1: the everyday editing chords reach the page and PASTE inserts once.
-///
-/// The paste route, stated: the pane reads the system clipboard only because
-/// the reader pressed the chord, and hands the string to `Engine::paste`,
-/// which dispatches a `paste` event carrying that text and inserts it through
-/// `Input.insertText` ONLY when the page did not prevent default. One source
-/// of truth, one insertion.
 #[test]
 fn editing_chords_reach_the_page_and_paste_inserts_once() {
     let html = "<!doctype html><html><body><textarea id=\"ta\"></textarea>\
@@ -960,9 +890,6 @@ fn editing_chords_reach_the_page_and_paste_inserts_once() {
             .expect("a printable key dispatches");
     }
 
-    // Cmd/Ctrl+A then Cmd/Ctrl+C: the chord reaches the page's keydown handler
-    // with the right modifier, the copy event runs, and the page's selection is
-    // the text the pane puts on the system clipboard.
     engine
         .select_all(super::cdp::META, false)
         .expect("select-all dispatches");
@@ -972,11 +899,6 @@ fn editing_chords_reach_the_page_and_paste_inserts_once() {
         .expect("a selection is on the clipboard");
     assert_eq!(copied, "hello");
 
-    // Put the caret at the end and paste: the page sees one paste event with
-    // the clipboard text, and the field holds it exactly once. Chromium does not
-    // move a textarea's caret from the arrow or End keys (MEASURED), so the
-    // fixture moves it the way a page's own script would; the chord under test
-    // is the paste.
     engine
         .evaluate(
             "(function() { var t = document.getElementById('ta'); t.focus(); \
@@ -1103,14 +1025,6 @@ fn printable_keys_fire_keydown_and_insert_exactly_once() {
 }
 
 /// The pane's fired per-key sequence lands every character in a field.
-///
-/// This is the ENGINE half of the "the search box holds one character" report:
-/// the pane fires its click and each keystroke (`fire = true`, no reply read),
-/// so this proof uses the same fired path and reads the page's own value. It
-/// passed while the pane still showed one character, which is what located the
-/// defect in the FRAME source rather than in the input - see
-/// `ui::shell_tests::typing_into_a_live_page_field_keeps_every_character` for
-/// the other half, which also asserts that a frame was published.
 #[test]
 fn pane_fired_typing_lands_every_character_in_a_field() {
     let html = "<!doctype html><html><body style='margin:0;padding:0'>\
@@ -1191,11 +1105,6 @@ fn a_double_click_selects_the_word_and_a_triple_click_the_line() {
         .expect("the page should load");
     assert_eq!(navigation, Navigation::Loaded);
     std::thread::sleep(Duration::from_millis(120));
-    // A point the ENGINE's own hit testing puts inside "beta" (characters 6..10).
-    // A Range's box is not usable here: MEASURED, an inline range's rect is the
-    // paragraph's, so its centre lands in "gamma". Scanning the engine's caret
-    // hit test makes the fixture independent of font metrics while still
-    // clicking a real point.
     let point = engine
         .evaluate(
             "(function() {\
@@ -1266,9 +1175,6 @@ fn a_double_click_selects_the_word_and_a_triple_click_the_line() {
     let line = engine
         .evaluate("String(window.getSelection())")
         .expect("selection reads");
-    // Chromium's own triple click takes the whole block and keeps the block
-    // boundary's newlines in the string, so the comparison trims them. The
-    // selection is the page's, not a script's: no caller supplies a range.
     assert_eq!(
         line.as_str().unwrap_or_default().trim(),
         "alpha beta gamma",
@@ -1286,11 +1192,6 @@ fn a_double_click_selects_the_word_and_a_triple_click_the_line() {
     );
     assert_eq!(details["dbl"], 2, "the page's dblclick fired: {details}");
 
-    // Residual, stated in the substrate doc: a double click inside an <input> or
-    // <textarea> selects nothing, because Chromium keeps the click's caret
-    // internally and never exposes it (`selectionStart` stays null after a
-    // click - MEASURED), so there is no offset to expand to a word. The pane
-    // will not guess one: guessing would select the wrong word.
     eprintln!(
         "PROOF click count: details={} document={:?}",
         details["details"], word
@@ -1386,13 +1287,6 @@ fn a_release_at_the_clamped_edge_clears_the_page_drag() {
 }
 
 /// The wheel's sign and both axes, against a real page.
-///
-/// A CDP `mouseWheel` moves the VIEWPORT, so a positive `deltaY` scrolls the
-/// page down - the opposite of the window's own delta, which moves the
-/// CONTENT. The pane negates before forwarding, and this is the proof that the
-/// negation ends in the direction a hand expects. Both axes are checked
-/// because `deltaX` used to be hardcoded to zero, which made a horizontally
-/// scrolling page unreachable.
 #[test]
 fn the_wheel_scrolls_the_page_in_the_direction_cdp_names() {
     fn wait_axis(engine: &Engine, axis: &str, wanted: impl Fn(f64) -> bool) -> f64 {
@@ -1455,9 +1349,6 @@ fn the_wheel_scrolls_the_page_in_the_direction_cdp_names() {
 }
 
 /// Wait until the frame slot holds a frame NEWER than `above`, bounded.
-///
-/// The pump is a real thread on its own cadence, so a proof waits for the
-/// sequence to move instead of sleeping a guessed amount.
 fn wait_for_frame(frames: &FrameSlot, above: u64, budget: Duration) -> Option<super::Frame> {
     let deadline = std::time::Instant::now() + budget;
     while std::time::Instant::now() < deadline {
@@ -1470,10 +1361,6 @@ fn wait_for_frame(frames: &FrameSlot, above: u64, budget: Duration) -> Option<su
 }
 
 /// Wait until the frame sequence has stopped moving for `idle`.
-///
-/// A freshly navigated page renders over a few probes (layout, fonts), so the
-/// proof first waits for the sequence to go quiet and only then asserts that
-/// an unchanged page publishes nothing.
 fn wait_for_still_frames(frames: &FrameSlot, idle: Duration, budget: Duration) -> u64 {
     let deadline = std::time::Instant::now() + budget;
     let mut last_seq = frames.seq();
@@ -1496,11 +1383,6 @@ fn wait_for_still_frames(frames: &FrameSlot, idle: Duration, budget: Duration) -
 /// The pump's two measured promises, in one proof on a real page: a published
 /// frame is in the byte order the pane draws (BGRA), and an unchanged page
 /// publishes nothing while one real change is caught at the fast cadence.
-///
-/// The discrimination is the same two channels on both sides of the assert: a
-/// red page arrives `[0, 0, 255, 255]` (blue first) - which is what makes the
-/// pane's render path a plain copy - and after the page turns blue the SAME
-/// first byte is the one that moved.
 #[test]
 fn the_pump_publishes_bgra_and_only_when_the_page_changes() {
     let origin = Origin::start(String::from(
@@ -1592,15 +1474,6 @@ fn the_pane_settle_lands_before_the_tool_settle() {
 
 /// The pane publishes visible page pixels without waiting for a slow image
 /// request.
-///
-/// Two halves, and both are the pane's own order: `browser_go` navigates with
-/// `Settle::Paint` (the DOM, not the image), and the capture pump starts from
-/// the frame clock once the pane has a page. A probe issued DURING a navigation
-/// is deliberately not part of this proof: MEASURED here, `Page.captureScreenshot`
-/// queued while a page is mid-navigation can wait for the renderer for many
-/// seconds, and the pane never issues one there - its navigation is synchronous
-/// on the UI thread, so the pump's first probe lands after the document has
-/// committed.
 #[test]
 fn pane_content_does_not_wait_for_slow_subresources() {
     let origin = Origin::start(String::from(
@@ -1637,11 +1510,6 @@ fn pane_content_does_not_wait_for_slow_subresources() {
     // pane has a page, and its first probe must publish the visible content.
     let started = std::time::Instant::now();
     engine.set_streaming(true);
-    // The budget is the HOST's: MEASURED here, the first capture after a
-    // navigation whose subresource is still in flight took 1.2 s (it waits for
-    // the renderer), so a tight wall-clock bound would fail on a loaded
-    // machine. What this proof owns is that the pump publishes the page at all
-    // while the image is still pending, and that is what the budget allows.
     let deadline = started + Duration::from_secs(8);
     let mut painted = false;
     let mut above = 0;
@@ -1674,20 +1542,10 @@ fn pane_content_does_not_wait_for_slow_subresources() {
         origin.saw_path("/pending"),
         "the slow request was in flight"
     );
-    // Promptness is the NAVIGATION's promise, asserted above at 600 ms. How long
-    // one capture takes is the host's: MEASURED 8.3 ms for a still PNG page in
-    // the substrate doc, and 55 ms-1.1 s in a software-rendered sandbox where
-    // Chrome's compositor has no display link (the first probe pays the warm-up),
-    // so a wall-clock bar here would encode one machine's graphics stack rather
-    // than this pane's behaviour.
     engine.set_streaming(false);
 }
 
 /// A page that animates ON ITS OWN is published at the fast cadence.
-///
-/// The page changes without any input, so no activity stamp wakes the pump: the
-/// capture cadence alone has to keep up. A 25 ms page animation must beat the
-/// measured 8 fps of a fixed 120 ms sleep.
 #[test]
 fn a_self_animating_page_is_published_at_the_fast_cadence() {
     let origin = Origin::start(String::from(
@@ -1712,17 +1570,6 @@ fn a_self_animating_page_is_published_at_the_fast_cadence() {
     engine.set_streaming(true);
     wait_for_frame(&frames, 0, Duration::from_secs(10)).expect("a first frame");
     let first_frame = pump_started.elapsed();
-    // The bar is set by the MOTION policy, not the input one: a page that
-    // moves on its own is deliberately probed at FRAME_MOTION - half the input
-    // rate, because the owner reported a laggy window when page motion drove
-    // captures at the input rate - which publishes ~6 frames in a 400 ms
-    // window, still ~2x the old 8 fps fixed-sleep rate (3 frames/400 ms) this
-    // guard exists against. Requiring the input cadence here would re-create
-    // the lag the policy was written to prevent. A shared machine can starve
-    // the pump's own decode threads for one wall-clock window (MEASURED: 1
-    // frame in 400 ms while the build machine's load average sat at 33), so
-    // the bar must be met in ONE window of five. A real cadence regression
-    // publishes slowly in every window and still trips.
     let mut best = 0;
     let mut total = 0;
     for _ in 0..5 {
@@ -1764,10 +1611,6 @@ fn the_frame_mailbox_takes_only_a_published_newer_frame() {
 
 /// A right press is a secondary click the page can see, and a middle press is
 /// the wheel button.
-///
-/// The pane used to send `button: "left"` on every event, so a page's own
-/// `contextmenu` and `auxclick` handlers never ran: the reader's right click
-/// was a left click the page never asked for.
 #[test]
 fn a_right_press_raises_contextmenu_and_a_middle_press_its_own_button() {
     let html = "<!doctype html><html><body>\
@@ -1848,13 +1691,6 @@ fn a_right_press_raises_contextmenu_and_a_middle_press_its_own_button() {
 
 /// A click that opens a new window is shown in THIS pane, not in an invisible
 /// one.
-///
-/// MEASURED: a `target="_blank"` link - which is how most search results link -
-/// creates a SECOND page target. The engine attached to one target and never
-/// looked at the other, so the pane kept showing the old document and the click
-/// appeared dead. The pane now closes the extra target and navigates its own to
-/// the URL that was opened, which is also why `Target.setDiscoverTargets` is on
-/// from launch.
 #[test]
 fn a_click_that_opens_a_new_window_is_shown_in_the_pane() {
     let origin = Origin::start(String::from(

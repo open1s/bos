@@ -1,8 +1,4 @@
 //! Stable identities: capabilities, providers, Nodes, and workspaces.
-//!
-//! A capability id is provider-qualified. Two providers may each ship a tool
-//! called search, and they are different capabilities; a workspace view, an
-//! audit row, and a remote binding all name the pair, never a bare name.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -35,9 +31,6 @@ impl InvalidId {
 
 impl CapabilityId {
     /// Build an id from a provider and a provider-local name.
-    ///
-    /// Neither part may be empty, and a slash is reserved as the separator, so
-    /// it may appear in neither.
     pub fn new(
         provider: impl Into<ProviderId>,
         name: impl Into<String>,
@@ -151,9 +144,6 @@ impl fmt::Display for SurfaceName {
 }
 
 /// A Node's federation identity.
-///
-/// It is deliberately not a transport endpoint: a Node keeps its identity
-/// across a transport change, and a transport id is not an identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NodeId(String);
 

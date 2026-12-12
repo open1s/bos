@@ -1,35 +1,4 @@
 //! Lock-free document version tracking.
-//!
-//! Every indexed document has an entry in the version map that records the
-//! highest sequence number seen for that `doc_id` and the segment (or
-//! "in-memory" sentinel) that owns the latest version.
-//!
-//! ## Design
-//!
-//! The core data structure is a [`DashMap`], which is a concurrent hash map
-//! that shards its lock space — reads and writes on disjoint key ranges do not
-//! block each other.
-//!
-//! ### Conflict detection (optimistic concurrency)
-//!
-//! When a document arrives with `if_seq_no` / `if_primary_term` constraints
-//! (Elasticsearch's optimistic concurrency), [`VersionMap::check_and_set`]
-//! performs an atomic compare-and-swap:
-//!
-//! 1. Acquire the shard lock for the key.
-//! 2. Read the current `(seq_no, segment_id)`.
-//! 3. If the caller's expected seq_no matches, update and return `Ok(new_seq)`.
-//! 4. Otherwise return `Err(VersionConflict)`.
-//!
-//! Because `DashMap::entry` holds the shard guard for the duration of the
-//! closure, steps 2-3 are atomic with respect to other writers on the same key.
-//!
-//! ## Cleanup
-//!
-//! After a merge, call [`VersionMap::remove_segment`] to drop all entries whose
-//! `segment_id` points to one of the now-deleted segments.  The merged segment's
-//! ID is already written into the map during the merge process, so this removes
-//! only stale / duplicate references.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -41,17 +10,9 @@ use crate::storage::segment::SegmentId;
 use crate::storage::{Result, SeqNo, StorageError};
 
 /// Upper bound on the shard count of a map that exists once per shard.
-///
-/// The contention such a map sees is bounded by the write concurrency on ONE
-/// shard, and it is read-dominated, so wide striping buys nothing.
 pub const MAX_PER_INDEX_MAP_SHARDS: usize = 16;
 
 /// Shard count for a concurrent map that exists once per shard.
-///
-/// Never larger than the `dashmap` default this replaced, so no machine ends up
-/// with *more* striping than before; capped at [`MAX_PER_INDEX_MAP_SHARDS`] so a
-/// 64-core host does not pay 256-way striping on every map of every open shard.
-/// Must stay a power of two — `DashMap::with_shard_amount` panics otherwise.
 #[must_use]
 pub fn per_index_map_shards() -> usize {
     static SHARDS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -81,14 +42,6 @@ pub const IN_MEMORY_SEGMENT_ID: &str = "__memtable__";
 // ── VersionEntry ──────────────────────────────────────────────────────────────
 
 /// Per-document version record.
-///
-/// `segment_id` is `Arc<str>` rather than `String` so that `VersionMap::get`
-/// returns a cheap-to-clone view (one atomic increment) — the entry is read on
-/// every doc lookup in the search/index hot path, and the same handful of
-/// segment IDs (`__memtable__` + active segment IDs) is shared by millions of
-/// entries.  Hoisting an `Arc::from(IN_MEMORY_SEGMENT_ID)` once per ingest
-/// batch and `Arc::clone`-ing per doc replaces a per-doc `String` allocation
-/// with one atomic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VersionEntry {
     /// The latest sequence number for this document.
@@ -102,33 +55,12 @@ pub struct VersionEntry {
     /// index and incremented by every subsequent index or delete of the
     /// same `doc_id` (deletes bump it too — the tombstone carries the
     /// bumped version, matching ES delete responses).
-    ///
-    /// Physical repoints (flush moving a doc from the memtable to its
-    /// segment, merges repointing surviving docs) do NOT bump it: they
-    /// re-record the same logical write.
-    ///
-    /// Restart caveat: the map is rebuilt from segments + WAL tail on
-    /// open, so the counter restarts from the recovered history rather
-    /// than the true lifetime write count (CAS is unaffected — it
-    /// compares `seq_no`, which is durable).
     pub version: u64,
 }
 
 // ── VersionMap ───────────────────────────────────────────────────────────────
 
 /// Owned doc-id key stored in every bucket of the map (#2427).
-///
-/// 24 B, and in the common cases the id needs no heap allocation at all:
-/// - a 32-char lowercase hex id (what `xerj autoindex` and many content
-///   hash schemes write) packs into 16 raw bytes;
-/// - a lowercase hyphenated UUID packs the same way;
-/// - anything else is a `CompactString`, inline up to 24 bytes (ES auto
-///   ids are 20 chars) and heap-allocated only beyond that.
-///
-/// A `Box<str>` key (16 B) always paid a separate allocation on top of the
-/// bucket: one 48 B allocator size class for a 32-char id. The encoding is
-/// canonical (an id has exactly one form), so the derived `Hash`/`Eq` match
-/// string equality, and [`MapKey::to_id`] round-trips the exact string.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum MapKey {
     Hex32([u8; 16]),
@@ -214,11 +146,6 @@ impl MapKey {
 const DELETED_BIT: u64 = 1 << 63;
 
 /// In-map representation of a [`VersionEntry`] (#2427).
-///
-/// The tombstone flag is folded into the high bit of the version counter,
-/// so a slot is 32 B instead of the 40 B `VersionEntry` (whose `bool` pads
-/// out to a full word). Converted to/from `VersionEntry` only at the
-/// public API boundary; callers never see this type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Slot {
     seq_no: SeqNo,
@@ -272,11 +199,6 @@ impl From<VersionEntry> for Slot {
 /// Concurrent, lock-free document version map.
 pub struct VersionMap {
     /// doc_id → VersionEntry
-    ///
-    /// Buckets are `(MapKey, Slot)` = 56 B (#2427): hex, UUID and short
-    /// ids live inside the key with no separate allocation, and the
-    /// tombstone flag shares a word with the version counter. An incoming `String` is copied to its exact length,
-    /// never kept with spare capacity for the life of the index.
     inner: DashMap<MapKey, Slot>,
     /// Sum of out-of-line key bytes ([`MapKey::heap_len`]) in the map: the
     /// key heap half of
@@ -284,35 +206,11 @@ pub struct VersionMap {
     /// new key and every removal.
     key_heap: AtomicUsize,
     /// Maintained count of live (non-deleted) entries.
-    ///
-    /// `live_count()` used to iterate the whole map (`O(entries)`), which
-    /// put an ~80 ms fixed cost on EVERY search over a 1 M-doc index — the
-    /// query path calls it for the `deletes_present` gate and the shortcut
-    /// guards.  Each mutating method applies its delta from the entry state
-    /// it atomically displaced (the `DashMap` shard lock linearises
-    /// per-key updates, so concurrent writers each observe a distinct
-    /// old-value and the deltas sum exactly).  `i64` (not `u64`) so a
-    /// transiently-interleaved reader can never underflow the type;
-    /// `live_count()` clamps at 0.
     live: AtomicI64,
     /// Monotonic count of "ghost-producing" events: overwrites of an
     /// existing doc id and deletes.  Each such event leaves a physically
     /// present but superseded/tombstoned copy in the memtable or a
     /// segment until a merge purges it.
-    ///
-    /// The search fast paths (`deletes_present` gates in `search_inner` /
-    /// `fast_aggs`) used to INFER this state from
-    /// `live_count() < Σ segment doc_count + memtable doc_count` — but
-    /// that arithmetic also trips on any unrelated physical-count drift
-    /// (live-verified: two duplicate docs per merged segment flipped the
-    /// gate permanently on a pure append-only workload, forcing every
-    /// size>0 term/range/bool query into a full O(N) stored scan — the
-    /// core of the read-under-write collapse).  This counter is the
-    /// exact signal: zero ⇔ no update/delete has ever produced a ghost.
-    ///
-    /// Monotonic by design (never decremented on merge): once an index
-    /// has seen updates, the delete-aware slow paths stay on.  That is
-    /// conservative but always correct.
     ghost_events: std::sync::atomic::AtomicU64,
 }
 
@@ -324,11 +222,6 @@ struct VersionRepointChange {
 }
 
 /// Panic- and cancellation-safe group of physical version-map repoints.
-///
-/// Merge output identities are repointed before snapshot publication. Unless
-/// publication commits this transaction, drop restores only entries that
-/// still exactly match values installed by the transaction. A concurrent
-/// newer write or delete therefore always wins over rollback.
 pub struct VersionRepointTransaction {
     map: Arc<VersionMap>,
     changes: Vec<VersionRepointChange>,
@@ -434,10 +327,6 @@ impl VersionMap {
     /// Create an empty version map.
     pub fn new() -> Self {
         Self {
-            // #873 — one of these exists per open index, and dashmap's default
-            // shard array is sized from the host core count (128 shards ×
-            // 128 B on a 32-core box, resident from construction). Cap it: the
-            // concurrency this map sees is the write concurrency on ONE index.
             inner: DashMap::with_shard_amount(crate::storage::version_map::per_index_map_shards()),
             key_heap: AtomicUsize::new(0),
             live: AtomicI64::new(0),
@@ -483,15 +372,6 @@ impl VersionMap {
     }
 
     /// Unconditionally record a new version for `doc_id`.
-    ///
-    /// Used when indexing without optimistic concurrency control (most writes).
-    ///
-    /// `segment_id` accepts anything convertible to `Arc<str>` — a `&str`
-    /// allocates a fresh shared buffer, a `String` is consumed in place, and
-    /// an existing `Arc<str>` performs a single atomic increment with no
-    /// allocation.  Hot-path callers (per-doc loops in `wal_append_batch_*`)
-    /// should hoist the conversion above the loop and pass `Arc::clone` per
-    /// iteration.
     pub fn set(
         &self,
         doc_id: impl Into<String>,
@@ -502,13 +382,6 @@ impl VersionMap {
         let doc_id = doc_id.into();
         debug!(?doc_id, seq_no, "version_map::set");
         use dashmap::mapref::entry::Entry;
-        // Per-doc `_version`: a STRICTLY newer seq is a new logical write
-        // (bump); an equal seq is a physical repoint of the same write
-        // (keep); an older seq only occurs on replay/recovery re-sets of
-        // an already-superseded copy (keep — the newer write already
-        // counted itself).  Computed and written under the dashmap shard
-        // guard so racing writers on the same key each derive from the
-        // exact entry they displace.
         let (version, was_overwrite, old_was_live) = match self.inner.entry(MapKey::new(&doc_id)) {
             Entry::Occupied(mut occ) => {
                 let old_seq = occ.get().seq_no;
@@ -527,12 +400,6 @@ impl VersionMap {
                 (1, false, false)
             }
         };
-        // Overwrite or delete — a superseded/tombstoned physical copy now
-        // exists somewhere until merged away.  A same-seq_no re-set is NOT
-        // an overwrite: the flush path repoints every drained doc's entry
-        // from `__memtable__` to its segment id with the seq_no unchanged
-        // (live-verified: counting those flipped the gate ON for every
-        // flushed doc and re-disabled all fast paths under pure appends).
         if was_overwrite || deleted {
             self.ghost_events.fetch_add(1, Ordering::Relaxed);
         }
@@ -542,27 +409,6 @@ impl VersionMap {
 
     /// Record `doc_id → (seq_no, segment_id)` only if `seq_no` is >= the
     /// currently recorded seq_no (or the doc is unknown).
-    ///
-    /// Used by the merge task to repoint surviving docs at the merged
-    /// segment with their REAL per-doc seq_nos:
-    /// - `>=` (not `>`): the surviving doc's entry currently points at a
-    ///   merged-away INPUT segment with the SAME seq_no — equality must
-    ///   win or `apply_merge → remove_segment` would drop the entry (and
-    ///   the doc) entirely.
-    /// - guarded (not unconditional `set`): a doc updated concurrently
-    ///   while the merge ran has a NEWER entry pointing at the memtable /
-    ///   another segment — clobbering it with the merged copy would
-    ///   resurrect the stale version.
-    ///
-    /// Atomic per key via the dashmap entry API.
-    ///
-    /// Live/ghost accounting (RC4 W2 #14): applies the same deltas as
-    /// [`set`](Self::set) whenever it actually replaces/creates an entry.
-    /// For the historical merge-repoint caller this is a no-op delta
-    /// (same seq, live→live), so behavior is unchanged there; the
-    /// tombstone-persistence paths (flush repoint, segment-tombstone
-    /// rebuild apply) rely on the accounting being correct for
-    /// live→deleted transitions.
     pub fn set_if_latest(
         &self,
         doc_id: impl Into<String>,
@@ -581,9 +427,6 @@ impl VersionMap {
                     // Capture the displaced entry for live/ghost accounting
                     // (RC4 W2 #14).
                     let old = occ.insert(Slot::new(seq_no, segment_id.into(), deleted, version));
-                    // Mirror `set`: a same-seq repoint is NOT an overwrite
-                    // (see the flush-repoint note there); a tombstone that
-                    // REPLACES a live entry is a ghost event.
                     let is_overwrite = old.seq_no != seq_no;
                     if is_overwrite || (deleted && !old.deleted()) {
                         self.ghost_events.fetch_add(1, Ordering::Relaxed);
@@ -603,14 +446,6 @@ impl VersionMap {
     }
 
     /// Attempt an atomic compare-and-set.
-    ///
-    /// - If `expected_seq_no` is `None`, succeeds only if the document does NOT
-    ///   exist yet (create-only semantics).
-    /// - If `expected_seq_no` is `Some(n)`, succeeds only if the current seq_no
-    ///   equals `n`.
-    ///
-    /// On success, updates the entry and returns the new seq_no.
-    /// On failure, returns [`StorageError::VersionConflict`].
     pub fn check_and_set(
         &self,
         doc_id: impl Into<String>,
@@ -677,9 +512,6 @@ impl VersionMap {
     }
 
     /// Mark a document as deleted (tombstone) at `seq_no`.
-    ///
-    /// Returns `Ok(true)` if the document existed and was marked deleted.
-    /// Returns `Ok(false)` if the document was not found (idempotent delete).
     pub fn delete(
         &self,
         doc_id: &str,
@@ -691,9 +523,6 @@ impl VersionMap {
                 if entry.deleted() {
                     return Ok(false); // already deleted
                 }
-                // ES bumps `_version` on delete: the tombstone carries the
-                // bumped value (surfaced in the delete response, and a
-                // subsequent re-index continues from it).
                 let version = entry.version() + 1;
                 *entry = Slot::new(seq_no, segment_id.into(), true, version);
                 self.ghost_events.fetch_add(1, Ordering::Relaxed);
@@ -707,16 +536,6 @@ impl VersionMap {
     /// Repoint a document's entry at a new segment WITHOUT counting a new
     /// logical write.  Used by the flush path: a drained memtable doc keeps
     /// its seq_no and `_version`, only its physical home changes.
-    ///
-    /// - Entry present with the SAME `seq_no` → swap `segment_id`, keep
-    ///   `version` / `deleted` / counters untouched.
-    /// - Entry present with a DIFFERENT `seq_no` → no-op.  Covers both a
-    ///   superseded duplicate in the drained batch (an older copy of a doc
-    ///   that was overwritten in the same memtable generation) and a doc
-    ///   that was updated or deleted after the drain — clobbering either
-    ///   would resurrect a stale version (the old unconditional `set` here
-    ///   transiently did exactly that).
-    /// - No entry → record it (recovery parity with the old `set` call).
     pub fn repoint(&self, doc_id: &str, seq_no: SeqNo, segment_id: impl Into<Arc<str>>) {
         use dashmap::mapref::entry::Entry;
         match self.inner.entry(MapKey::new(doc_id)) {
@@ -749,11 +568,6 @@ impl VersionMap {
     }
 
     /// Remove all entries whose `segment_id` is in `stale_segment_ids`.
-    ///
-    /// Called after a merge to clean up references to segments that no longer
-    /// exist.  The merged segment's entries are already updated before this
-    /// call, so this only removes genuinely stale entries (e.g. for documents
-    /// that were deleted and tombstone-purged during the merge).
     pub fn remove_segment(&self, stale_segment_ids: &[SegmentId]) {
         let stale: std::collections::HashSet<&str> =
             stale_segment_ids.iter().map(String::as_str).collect();
@@ -818,9 +632,6 @@ impl VersionMap {
     }
 
     /// Live document ids, sorted by id.
-    ///
-    /// Tombstones are left out. The order is the id string, not sequence
-    /// number, so two copies of the same primary agree on the list.
     pub fn live_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self
             .inner
@@ -833,10 +644,6 @@ impl VersionMap {
     }
 
     /// Return the count of live (non-deleted) documents.
-    ///
-    /// O(1) — reads the maintained counter instead of iterating the map
-    /// (which cost ~80 ms per call at 1 M entries and was invoked on every
-    /// search request via the `deletes_present` gate).
     pub fn live_count(&self) -> usize {
         self.live.load(Ordering::Relaxed).max(0) as usize
     }
@@ -977,9 +784,6 @@ mod tests {
         );
         assert_eq!(vm.len(), 0);
         assert_eq!(vm.key_heap.load(Ordering::Relaxed), 0);
-        // Ids longer than the 24-byte inline CompactString and not packable
-        // as hex or UUID, so they hold key heap and exercise its accounting.
-        // A short id is stored inline and adds nothing to the key heap.
         const FRESH: &str = "fresh-doc-with-a-heap-allocated-key";
         const KEPT: &str = "kept-doc-with-a-heap-allocated-key";
         let empty = vm.heap_bytes();

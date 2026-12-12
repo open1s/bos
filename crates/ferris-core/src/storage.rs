@@ -1,10 +1,5 @@
 //! Per-extension storage: one namespace per id, path-contained, size-capped
 //! and separate from package code.
-//!
-//! The root is `extension-data/<id>/`. A key is a package-relative path, so a
-//! package can name `config/settings.json` but never `../another-extension`.
-//! The canonical parent is checked after creation, which catches a symlink
-//! planted inside the namespace as well as a textual traversal.
 
 use std::path::{Path, PathBuf};
 
@@ -49,9 +44,6 @@ impl ExtensionStorage {
                 source,
             })?;
         let root = data_root.join(id.as_str());
-        // Reject a namespace root that is itself a symlink before anything
-        // creates or writes through it; a planted link would escape the data
-        // root despite every key-level check.
         match std::fs::symlink_metadata(&root) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(ExtensionError::Corrupt {
@@ -133,9 +125,6 @@ impl ExtensionStorage {
             message: reason,
         })?;
         let path = self.root.join(&relative);
-        // Walk the parent one component at a time from the namespace root:
-        // creating the whole parent first would follow a symlink planted inside
-        // the namespace before the containment check could refuse it.
         let mut cursor = self.root.clone();
         if let Some(parent) = relative.parent() {
             for component in parent.components() {
@@ -292,9 +281,6 @@ impl ExtensionStorage {
             use rustix::fs::{Mode, OFlags};
             use std::io::Read as _;
 
-            // The lexical/existence check still runs (it also creates the
-            // parent directories read paths historically expected), but the
-            // actual open is anchored to the root handle with O_NOFOLLOW.
             let _ = self.path(key)?;
             let (parent, leaf) = self.anchored_parent(key, false)?;
             let fd = match rustix::fs::openat(
@@ -379,9 +365,6 @@ impl ExtensionStorage {
             });
         }
         let path = self.path(key)?;
-        // The namespace cap has to guard the write, not only the listing: a
-        // guest that never lists could otherwise grow the namespace without
-        // bound and only discover the limit when listing breaks.
         if !path.exists() && self.at_file_limit() {
             return Err(ExtensionError::Limit {
                 extension: self.id.to_string(),

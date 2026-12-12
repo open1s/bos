@@ -1,10 +1,4 @@
 //! The shipped builtin policy (issue #466, Phase 1).
-//!
-//! One fixed rule, no learning, no hidden state and no clock: given the same
-//! context it returns the same proposal. Its job in this phase is to make the
-//! pipeline observable end to end - Observe records exactly what it *would*
-//! have changed - rather than to be clever. A learned or task-driven policy is
-//! explicitly out of scope for issue #466.
 
 use react::llm::ActionIntent;
 
@@ -13,18 +7,10 @@ use super::proposal::{PolicyProposal, ProposedValue, Suggestion};
 use super::provider::GenerationPolicyProvider;
 
 /// The temperature a change-making turn samples at, absent a reader choice.
-///
-/// BSH resolves the same number as its coding default
-/// (`bsh::settings::CODING_TEMPERATURE`); the host passes it in so this crate
-/// does not have to know the shell's policy.
 pub const SHIPPED_ACTION_TEMPERATURE: f32 = 0.2;
 
 /// A turn that makes a change wants low-variance sampling; a turn that explains
 /// or chats keeps whatever the reader and the host already chose.
-///
-/// The rule reads only the classified intent, so it cannot be influenced by
-/// request content, and it advises one parameter only: a temperature rule says
-/// nothing about reasoning effort, which is a separate dimension.
 #[derive(Debug, Clone, Copy)]
 pub struct FixedRulePolicy {
     action_temperature: f32,

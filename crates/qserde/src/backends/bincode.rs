@@ -1,15 +1,10 @@
 //! Bincode backend
-//!
-//! This module is only available with the `bincode-backend` feature.
 
 use crate::error::QserdeError;
 use bincode::de::Decode;
 use bincode::enc::Encode;
 
 /// Bincode backend - compact binary format
-///
-/// This provides serialization using bincode 2.x with its native
-/// Encode/Decode traits.
 #[derive(Clone, Default)]
 pub struct BincodeBackend;
 

@@ -1,27 +1,4 @@
 //! The per-turn runtime-context snapshot, in the reference's shape.
-//!
-//! The shipped DeepSeek Harness renders its context sections into ONE user
-//! message headed by
-//! `Current runtime context. This snapshot supersedes earlier runtime-context
-//! snapshots.` (`dsh-system-prompt__lib__index.js`, `renderContextSnapshot`).
-//! BSH did not carry that message at all: its sandbox and permission facts
-//! reached the model only through tool results and refusals, so the model had to
-//! discover the ground it stood on by bumping into it.
-//!
-//! This module builds the snapshot from the SAME [`Effective`] the turn's build
-//! uses - not from a second read of the settings - and the runner injects it as
-//! the first system message of every turn. It is rebuilt on every turn, never
-//! cached: a switch flipped between turns is named on the next turn, and the
-//! turn already streaming keeps the facts it was built with.
-//!
-//! Injected context never carries the `user` role: the reader's own messages
-//! are the only user rows in a request. Harness context is system policy, so a
-//! request cannot read as "reader said X, then reader said Y" when Y was the
-//! harness (issue #434).
-//!
-//! The sandbox sentence uses the three reason strings the bash result and the
-//! audit page already print ([`crate::settings`], [`agent::tools::bash`]),
-//! so the model, the transcript and the audit read one truth.
 
 use std::path::Path;
 
@@ -36,12 +13,6 @@ pub(crate) const RUNTIME_CONTEXT_PREAMBLE: &str =
     "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.";
 
 /// The heading of the live plan block.
-///
-/// The model writes the plan with `update_plan`, but a tool call is a moment,
-/// not a state: after a compaction or a long turn the only copy of the plan was
-/// the old tool row, so the model finished work without marking the step
-/// completed. The host renders the plan store back into every turn, the same
-/// way it renders the runtime facts, and the block supersedes its predecessor.
 pub(crate) const PLAN_CONTEXT_PREAMBLE: &str =
     "Current plan. This snapshot supersedes earlier plan snapshots.";
 
@@ -49,10 +20,6 @@ pub(crate) const PLAN_CONTEXT_PREAMBLE: &str =
 pub(crate) const PLAN_CONTEXT_CHARS: usize = 2_000;
 
 /// Render the working plan the model maintains, or `None` when there is none.
-///
-/// The text is bounded twice: one step keeps its first 160 characters, and the
-/// whole block stops at [`PLAN_CONTEXT_CHARS`] with a count of what did not
-/// fit, because a 100-step plan must not become a request of its own.
 pub(crate) fn render_plan(items: &[PlanItem]) -> Option<String> {
     if items.is_empty() {
         return None;
@@ -95,11 +62,6 @@ pub(crate) fn is_plan_context_text(text: &str) -> bool {
 }
 
 /// The reference's child context, with BSH's own permission fact.
-///
-/// The reference says approval-requiring operations are rejected automatically;
-/// BSH has no approval mechanism at all, so that clause is replaced by the fact
-/// that a child cannot add a tool it was not built with. The opening, the
-/// no-widening rule and the reporting rule are the reference's.
 pub(crate) const SUBAGENT_CONTEXT: &str = "You are a delegated subagent: your permission scope was fixed when you were started and cannot be widened from inside this session, and a tool this child was not given cannot be added here. When the task needs access beyond that scope, do not retry a denied operation; state the limitation in your reply so the delegating agent can handle it.";
 
 /// The reference's time-context heading, in the same supersedes shape as the
@@ -153,9 +115,6 @@ pub(crate) fn render_time_context(facts: &TimeFacts) -> String {
 }
 
 /// The resolved facts one turn's snapshot states.
-///
-/// Stored (rather than the rendered text) so a child turn built later can
-/// render its own snapshot from the same resolution its build used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RuntimeFacts {
     /// The workspace root the turn runs in, or empty for no workspace.
@@ -175,10 +134,6 @@ pub(crate) struct RuntimeFacts {
 
 impl RuntimeFacts {
     /// Read the facts from the one resolution the build uses.
-    ///
-    /// No field is recomputed here: the sandbox reason is the same precedence
-    /// [`crate::settings::resolve::sandbox_off_reason`] applies to a bash
-    /// result, with the permission's own release as the remaining arm.
     pub(crate) fn from_effective(effective: &Effective) -> Self {
         let sandbox_reason = if effective.sandbox.heel {
             None
@@ -199,9 +154,6 @@ impl RuntimeFacts {
 
 /// The system messages a turn carries in front of its own input: the runtime
 /// snapshot, the time-context, and the framed workspace instructions.
-///
-/// All are rebuilt per turn. `instructions` is `None` when the workspace has
-/// no AGENTS.md, so nothing empty is ever sent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TurnContext {
     /// The runtime snapshot. Empty only in tests that opt out of injecting.
@@ -236,28 +188,6 @@ impl TurnContext {
     }
 
     /// Place the context at the head of the turn's request.
-    ///
-    /// The agent's session is re-seeded from the stored transcript on every
-    /// turn, and these rows go IN FRONT of that history rather than behind it:
-    /// a frame that sat after the history moved one turn's worth every time,
-    /// which diverged the request prefix at the second row and kept the
-    /// provider's prompt cache from ever carrying across turns. At the head the
-    /// prefix is stable, the frame is the first thing the model reads, and the
-    /// compaction path still cannot fold it - the runner injects only after
-    /// the checkpoint is installed.
-    ///
-    /// The check is session-wide: a block whose text already sits anywhere in
-    /// the active session log - the messages sent to the model - is NOT
-    /// injected again. A parent turn re-seeds, so its log never carries the
-    /// frame and every block lands; a follow-up turn into a LIVE session (a
-    /// child continuation) already carries the session-scoped AGENTS.md block
-    /// and the identical snapshot, so only genuinely new context (the fresh
-    /// time-context) is prepended. Duplicate session-scope injection is
-    /// therefore impossible by construction, not by caller discipline.
-    ///
-    /// A fresh block also SUPERSEDES the expired one for every per-turn slot:
-    /// the history keeps only the current snapshot, time-context and
-    /// instructions block. A slot this turn does not carry removes nothing.
     pub(crate) fn inject(&self, agent: &Agent) {
         let mut session = agent.session();
         let present: Vec<&str> = session.messages().iter().filter_map(message_text).collect();
@@ -266,9 +196,6 @@ impl TurnContext {
             if present.contains(&text) || already_injected(&injected, text) {
                 continue;
             }
-            // Host context is application-level instruction, below system
-            // policy. It rides as a developer row; a user row is reserved for
-            // the reader's own input (issue #434).
             injected.push(react::llm::LlmMessage::developer(text.to_string()));
         }
         if injected.is_empty() {
@@ -323,9 +250,6 @@ impl TurnContext {
 /// rebuilt from the same prose, so the provider request cannot drift from the
 /// assembly; the transcript retains the source/trust footer as audit metadata.
 pub(crate) fn inject_snapshot(agent: &Agent, snapshot: &crate::context_assembly::AssemblySnapshot) {
-    // Every block is named in the manifest; the manifest rides with the first
-    // request block, so persona/memory (which stay in the system prompt today)
-    // remain distinguishable at the adapter boundary (issue #411).
     let manifest = snapshot.provider_manifest();
     let has_host_runtime = snapshot
         .block(crate::context_assembly::ContextSource::HostRuntime)
@@ -358,33 +282,17 @@ pub(crate) fn inject_snapshot(agent: &Agent, snapshot: &crate::context_assembly:
         if present.contains(&text.as_str()) || already_injected(&injected, text) {
             continue;
         }
-        // Every request block is application/harness instruction: it is below
-        // system policy, so it is a developer row, not a system row. The
-        // reader's own input is the only user row in a turn.
         injected.push(react::llm::LlmMessage::developer(text.clone()));
     }
-    // No early return: even when no NEW block landed, a stale extension row
-    // from the previous turn must still be dropped (issue #436).
-    //
-    // The per-turn slots this turn fills: an earlier row of the same slot is
-    // stale and is dropped rather than kept beside the fresh one, so a long
-    // live session cannot stack one snapshot/AGENTS.md/time row per turn.
     let slots: Vec<(ContextSlot, &str)> = blocks
         .iter()
         .filter_map(|(source, text)| slot_of_source(*source).map(|slot| (slot, text.as_str())))
         .collect();
-    // Extension instructions are active for THIS turn only. A row injected on
-    // an earlier turn is dropped unless the current selection re-injects it,
-    // so a greeting never inherits the last extension task's workflow (issue
-    // #436).
     let active_extensions: std::collections::BTreeSet<&str> = blocks
         .iter()
         .filter(|(source, _)| *source == crate::context_assembly::ContextSource::Extension)
         .map(|(_, text)| text.as_str())
         .collect();
-    // The plan is a live projection: the newest block replaces the previous
-    // one instead of accumulating a row per turn, and a turn with no plan (a
-    // fresh session, or a plan the model cleared) drops the old row.
     let current_plan = blocks
         .iter()
         .find(|(source, _)| *source == crate::context_assembly::ContextSource::Plan)
@@ -407,15 +315,6 @@ pub(crate) fn inject_snapshot(agent: &Agent, snapshot: &crate::context_assembly:
 }
 
 /// Whether this turn's own injection has already placed `text`.
-///
-/// The session scan catches a block the log already carries; this catches a
-/// duplicate INSIDE one turn's batch, two blocks with byte-identical text (two
-/// contributions rendering the same body). The engine-side fold pass is no
-/// backstop here - it replaces tool-result bodies and `<skill_content>` blocks,
-/// never a plain context row - so the request would carry the body twice. The
-/// second copy says nothing the first does not, and provenance is not lost: the
-/// transcript's injection records are built from the selected blocks, not from
-/// the rows that landed.
 fn already_injected(injected: &[react::llm::LlmMessage], text: &str) -> bool {
     injected
         .iter()
@@ -424,10 +323,6 @@ fn already_injected(injected: &[react::llm::LlmMessage], text: &str) -> bool {
 }
 
 /// The text of a conversation row that carries reader or host prose.
-///
-/// Both roles are read because injected context used to be a `user` row and is
-/// now a `system` or `developer` row; dedup and replay must work across all
-/// three.
 fn message_text(message: &react::llm::LlmMessage) -> Option<&str> {
     match message {
         react::llm::LlmMessage::User { content } => content.as_text(),
@@ -438,14 +333,6 @@ fn message_text(message: &react::llm::LlmMessage) -> Option<&str> {
 }
 
 /// A context block that describes the CURRENT turn only.
-///
-/// The runtime snapshot, the time-context and the workspace instructions are
-/// state, not history: an earlier turn's copy is stale and must not ride the
-/// request beside the fresh one. Deduping them by exact text is not enough -
-/// a snapshot moves when the plan, the branch or the workspace layout moves,
-/// and the time-context moves on EVERY turn - so a live session (a child
-/// continuation, which keeps its log) used to stack one row per turn. Named by
-/// slot, the newest copy REPLACES the previous one instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContextSlot {
     /// The runtime snapshot: cwd, layout, sandbox, permission, preset.
@@ -491,10 +378,6 @@ fn context_slot(text: &str) -> Option<ContextSlot> {
 }
 
 /// Whether a history row may stay, given the blocks this turn carries.
-///
-/// A row in a per-turn slot stays only when it IS this turn's block. A slot
-/// this turn does not carry (`slots` has no entry) removes nothing: absence of
-/// a fresh render is not a removal.
 fn keep_current(slots: &[(ContextSlot, &str)], text: &str) -> bool {
     let Some(slot) = context_slot(text) else {
         return true;
@@ -506,35 +389,20 @@ fn keep_current(slots: &[(ContextSlot, &str)], text: &str) -> bool {
 }
 
 /// Whether a row carries an extension-provided context block.
-///
-/// Such a row is active for exactly the turn that selected it; the next turn's
-/// injection drops it unless the selection includes it again (issue #436).
 pub(crate) fn is_extension_context_text(text: &str) -> bool {
     text.contains("<!-- bsh-context source=\"extension\"")
 }
 
 /// Whether a user row is one of the harness's per-turn injections.
-///
-/// The child transcript is read back from the agent's own session, where legacy
-/// sessions still carry these rows as user messages; the reader's view should
-/// show the child's work, not the frame the harness put around it. New turns
-/// carry the same text as system rows, which the transcript never draws.
 pub(crate) fn is_injected_user_text(text: &str) -> bool {
     text.contains(crate::context_assembly::CONTEXT_ENVELOPE_MARKER)
         || text.starts_with(RUNTIME_CONTEXT_PREAMBLE)
         || text.starts_with(TIME_CONTEXT_PREAMBLE)
         || is_instructions_user_text(text)
-        // The engine's closing request when a turn reaches its step guard. It is
-        // a harness instruction, not something the child or its caller said, so
-        // the read-only view must not draw it as a user row.
         || text.starts_with(react::engine::STEP_GUARD_NOTE)
         // The engine's one retry when a step came back empty: also harness
         // wording, never a row the caller wrote.
         || text.starts_with(react::engine::EMPTY_ANSWER_NOTE)
-        // Corrections the engine used to append as user turns. New turns keep
-        // them out of the conversation entirely (issue #434); these checks let
-        // a restored or captured session from before that fix replay without
-        // drawing harness wording as something the reader said.
         || text.starts_with(react::engine::ACTION_NOTE)
         || text.starts_with(react::engine::ACTION_FAILED_NOTE)
         || text.starts_with(react::engine::REPEAT_FAILURE_NOTE)
@@ -542,21 +410,11 @@ pub(crate) fn is_injected_user_text(text: &str) -> bool {
 }
 
 /// Whether a user row is the framed workspace-instructions block.
-///
-/// The session-wide inject check uses it to find the session's one AGENTS.md
-/// block: an identical block is kept in place, an expired one is removed when
-/// a fresh render replaces it. Three shapes count, and the render's budget is
-/// not allowed to hide the block from this check: an over-budget render drops
-/// the reference's intro sentence, and prose matching on that sentence alone
-/// used to leave the expired block behind beside the fresh one.
 pub(crate) fn is_instructions_user_text(text: &str) -> bool {
     // The typed request names its source structurally.
     if crate::context_assembly::envelope_source(text) == Some("workspace-instructions") {
         return true;
     }
-    // The framed instructions may now sit inside an <untrusted_context>
-    // envelope (system role, explicit data boundary), so the opener is not the
-    // first byte any more.
     if !text.contains("<system-reminder>") {
         return false;
     }
@@ -578,13 +436,6 @@ const LAYOUT_DIR_ENTRIES: usize = 12;
 const LAYOUT_BYTES: usize = 900;
 
 /// One line naming the workspace's shape.
-///
-/// The reader asks for a small thing and the model starts by listing the tree:
-/// one round trip, then the real work. The listing is cheap here - two read_dir
-/// levels, not a walk - and it lets step one read the file it needs. Opening a
-/// source directory matters as much as naming it: "src/" alone still forces a
-/// list_dir before src/main.rs can be read. Nothing hidden, no .git, bounded so
-/// a huge directory cannot become the prompt.
 fn render_layout(root: &Path) -> Option<String> {
     let entries = child_names(root);
     if entries.is_empty() {
@@ -629,11 +480,6 @@ fn render_layout(root: &Path) -> Option<String> {
 }
 
 /// Names the layout never advertises.
-///
-/// The baseline deny list makes `.git`, `.bsh`, `.env`, `secrets`, `.ssh` and
-/// `.aws` unreadable, so naming them in the snapshot invites the model to
-/// spend a step on a refusal. The rest are build output that says nothing about
-/// the workspace shape.
 const LAYOUT_HIDDEN: [&str; 11] = [
     ".git",
     ".jj",
@@ -649,9 +495,6 @@ const LAYOUT_HIDDEN: [&str; 11] = [
 ];
 
 /// The visible names of one directory, sorted, as (name, is directory).
-///
-/// The repository directory is dropped: it is not a workspace fact, and every
-/// model already knows what it holds.
 fn child_names(dir: &Path) -> Vec<(String, bool)> {
     let mut names: Vec<(String, bool)> = std::fs::read_dir(dir)
         .map(|entries| {
@@ -685,9 +528,6 @@ fn render_snapshot(facts: &RuntimeFacts, child: bool) -> String {
     } else {
         format!("Current working directory: {cwd:?}.")
     });
-    // The shape of the workspace, so the first step can read the file it needs
-    // instead of spending a whole round trip on list_dir. A turn is one LLM
-    // call per step and a step costs seconds, so a free listing is not free.
     if !cwd.is_empty()
         && let Some(layout) = render_layout(Path::new(cwd))
     {
@@ -946,7 +786,9 @@ mod tests {
         std::fs::write(root.join("src").join("main.rs"), "fn main() {}").expect("file");
         let snapshot = render_snapshot(&facts(&rooted(&root)), false);
         assert!(
-            snapshot.contains("Workspace layout: Cargo.toml, src/ (main.rs)."),
+            // Building the turn's agent hands a fresh workspace its
+            // commented-out `MODEL.md` template, and the layout names it.
+            snapshot.contains("Workspace layout: Cargo.toml, MODEL.md, src/ (main.rs)."),
             "{snapshot}"
         );
         assert!(
@@ -1677,19 +1519,6 @@ mod tests {
     }
 
     /// Two blocks with byte-identical text in ONE turn land as one row.
-    ///
-    /// The session-wide check only sees rows that were already in the log, so a
-    /// batch carrying two copies of one body used to place both. The engine's
-    /// fold pass cannot merge them afterwards: it replaces tool-result bodies
-    /// and `<skill_content>` blocks, never a plain context row, so the request
-    /// carried the identical body twice for the rest of the turn. Provenance is
-    /// not lost - the transcript's injection records come from the selected
-    /// blocks, not from the rows that landed.
-    ///
-    /// The runtime block is what makes the two extension rows comparable: the
-    /// request manifest rides the first block, so without a host-runtime block
-    /// the first contribution would carry the manifest and the two texts would
-    /// differ by that footer alone.
     #[test]
     fn one_turn_never_injects_the_same_block_twice() {
         use crate::context_assembly::{

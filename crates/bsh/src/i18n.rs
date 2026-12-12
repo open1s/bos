@@ -1,8 +1,4 @@
 //! The bilingual string table.
-//!
-//! The strings live in `locales/*.yml` and are compiled in by `rust-i18n`. A
-//! key that has no translation returns itself, so a missing string shows up in
-//! the window instead of rendering blank.
 
 /// The interface language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,9 +52,6 @@ pub(crate) fn tr_with(lang: Lang, key: &'static str, provider: &str) -> String {
 }
 
 /// Translate the key and substitute every `{name}` placeholder.
-///
-/// The reference's stat and usage strings are templates (`{turns}`,
-/// `{count}`, ...), so the measured copy needs its holes filled.
 pub(crate) fn tr_args(lang: Lang, key: &'static str, args: &[(&str, String)]) -> String {
     let mut text = tr(lang, key);
     for (name, value) in args {
@@ -90,11 +83,6 @@ mod tests {
 
     /// The settings footer's save confirmation is the exact copy both
     /// languages show.
-    ///
-    /// These two keys already existed - Save wrote the success one into the
-    /// statusbar behind the dialog - so the toast reuses them rather than
-    /// adding near-duplicates. The failure string ends in a colon because the
-    /// write error is appended to it.
     #[test]
     fn the_settings_save_confirmation_carries_both_languages() {
         assert_eq!(tr(Lang::En, "settings.saved"), "Settings saved");
@@ -150,13 +138,6 @@ mod tests {
 
     /// The sandbox master switch's whole vocabulary exists in both languages,
     /// with its placeholder intact and the two losses named in both.
-    ///
-    /// This is the copy a reader consents to, so it is pinned: the switch's row,
-    /// the consequence in each state, the confirmation's three facts, the notice
-    /// after a flip, the preset card's override sentence, and the surfaces that
-    /// name the state while it is off (the terminal, the audit row and the
-    /// command's own result note). The permission MENU deliberately carries no
-    /// copy of it: its rows are the label and a short qualifier only.
     #[test]
     fn the_sandbox_switch_copy_is_localized_in_both_languages() {
         let keys = [
@@ -200,12 +181,6 @@ mod tests {
     }
 
     /// The two locale files carry exactly the same keys.
-    ///
-    /// `tr` renders a missing key as itself, so a key added to one file and
-    /// forgotten in the other is invisible to the compiler and visible only to
-    /// the reader in whichever language did not get the line. This reads the
-    /// source files, not the compiled tables, because rust-i18n offers no key
-    /// enumeration.
     #[test]
     fn the_two_locale_files_carry_the_same_keys() {
         fn keys(text: &str) -> std::collections::BTreeSet<String> {
@@ -359,9 +334,6 @@ mod tests {
             "message.turnUsage.input",
             "message.turnUsage.cacheRead",
             "message.turnUsage.output",
-            // The terminal's policy surfaces: the refused input, the compact
-            // blocked count and the policy parse error. (The output marker left
-            // with the output gate when the pane moved to libghostty.)
             "right.terminal.inputRefused",
             "right.terminal.policyBlocked",
             "right.terminal.policyError",
@@ -400,11 +372,6 @@ mod tests {
     /// asked for `settings.shortcutsDesc` where the key is
     /// `settings.shortcutsDescription`. Both were caught only by resolving the
     /// key at runtime, which is what this does for the whole General pane.
-    ///
-    /// The list is the pane's own vocabulary, including the keys built
-    /// dynamically (`appearance_row` picks a cube label by theme mode and the
-    /// permission rows go through `permission_label_key`), which is exactly the
-    /// class the compiler cannot gather. Keep it in step when a row is added.
     #[test]
     fn general_pane_keys_resolve_in_both_locales() {
         for key in [
@@ -424,9 +391,6 @@ mod tests {
             "permission.consequenceWorkspace",
             "permission.consequenceFull",
             "permission.consequenceFullShell",
-            // The composer menu's short qualifiers. Read Only reuses
-            // `permission.consequenceReadOnly`, exactly as `Mode::qualifier_key`
-            // does.
             "permission.shortWorkspace",
             "permission.shortFull",
             "permission.cardReadOnly",

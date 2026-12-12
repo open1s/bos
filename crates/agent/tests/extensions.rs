@@ -279,9 +279,6 @@ fn discovery_reads_both_standards_and_skips_other_directories() {
         ]
     );
     assert_eq!(registry.by_standard(ExtensionStandard::Codex).len(), 1);
-    // The bridge fixtures are read by DISCOVERY, which runs no entry: discovery
-    // is a filesystem walk, and executing anything during it would mean merely
-    // listing a directory runs a stranger's code.
     assert_eq!(
         registry
             .by_standard(ExtensionStandard::DeepSeekHarness)
@@ -391,11 +388,6 @@ async fn a_hook_contribution_reaches_the_agents_plugin_registry() {
 
 /// A model-provider package declares its endpoint declaratively, and the
 /// imperative adapter it ALSO ships stays refused.
-///
-/// This is the shape the real `@opencode2dsh/dsh-plugin` has: an
-/// `apply(ctx, config)` that calls `ctx.llm.registerAdapter([id], adapter)`
-/// beside the declarative carrier. The capability is reported either way,
-/// because the package asked for models and the host must say so.
 #[test]
 fn a_model_provider_package_contributes_providers_and_still_refuses_its_script() {
     let package = ExtensionRegistry::load(&fixture("dsh-provider")).expect("loads");
@@ -474,10 +466,6 @@ fn a_model_provider_package_contributes_providers_and_still_refuses_its_script()
 /// A package whose whole payload is an imperative host entry - the shape
 /// every real DSH package ships, because the DSH manifest has no field for
 /// tools or models at all - declares capabilities it cannot deliver.
-///
-/// The declaration and the delivery are two different facts. The host entry
-/// is refused, so nothing loads, and a row that printed the declaration alone
-/// would tell the reader the package can select a model it cannot.
 #[test]
 fn a_script_only_package_declares_more_than_it_delivers() {
     let package = ExtensionRegistry::load(&fixture("dsh-script-only")).expect("loads");
@@ -517,10 +505,6 @@ fn the_loaded_capabilities_follow_the_contributions() {
         extension.has_capability(Capability::Models),
         "the declarative carrier declares models"
     );
-    // The order is the enum's own `Ord` order, which follows the DECLARATION
-    // ORDER above (`Panels` is declared before `Models`). Asserting the literal
-    // pair rather than a set is what keeps a reordering of that enum from
-    // silently changing what every consumer reads.
     assert_eq!(
         extension.loaded_capabilities(),
         vec![Capability::Panels, Capability::Models],
@@ -637,13 +621,6 @@ fn the_codex_shim_reads_the_same_provider_carrier() {
     );
     let _ = std::fs::remove_dir_all(&scratch);
 }
-// ---------------------------------------------------------------------------
-// The imperative path: the DSH host-entry bridge.
-//
-// These tests exercise the ONE adapter seam both standards share. The subject
-// is not "did a string parse" but "is the tool CALLABLE", "was a process
-// started", and "did a failure leave anything half-registered".
-// ---------------------------------------------------------------------------
 
 /// The bridge needs Node. A machine without it is a supported configuration:
 /// the entry is refused by name. The tests below therefore SKIP rather than
@@ -655,13 +632,6 @@ fn bridge_ready() -> bool {
 
 /// A scratch copy of a fixture, so a test that writes (a marker file, a
 /// corrupted entry) never touches the repository.
-///
-/// The copy is taken from a CLEAN source: a fixture that records execution by
-/// writing a marker is checked before it is copied, because a marker left behind
-/// by an earlier run would make every "nothing ran" assertion below pass or fail
-/// for the wrong reason. That is not hypothetical - a previous revision of this
-/// suite trusted the source directory and a leaked marker silently inverted the
-/// trust tests until they were read again.
 fn scratch_copy(name: &str) -> PathBuf {
     let source = fixture(name);
     assert_clean_fixture(&source);
@@ -676,11 +646,6 @@ fn scratch_copy(name: &str) -> PathBuf {
 }
 
 /// Refuse to start from a dirty fixture.
-///
-/// A marker file is evidence that a plugin RAN, so one sitting in the fixture is
-/// evidence that a previous run executed something it should not have. Failing
-/// here names the contamination instead of letting it silently rewrite what the
-/// trust tests mean.
 fn assert_clean_fixture(source: &Path) {
     for entry in std::fs::read_dir(source).expect("read fixture") {
         let entry = entry.expect("entry");
@@ -711,11 +676,6 @@ fn copy_tree(from: &Path, to: &Path) {
 }
 
 /// Whether any process with this pid exists, without executing a new one.
-///
-/// `kill(pid, 0)` is the POSIX existence probe: it sends no signal and
-/// reports through `errno`. It is the cheapest honest witness that the child
-/// is gone, and it costs no second subprocess that could itself be confused
-/// with the one under test.
 #[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
     unsafe extern "C" {
@@ -734,11 +694,6 @@ fn process_alive(pid: u32) -> bool {
 
 /// A TRUSTED DSH package's host entry runs, and the tool it registers is
 /// CALLABLE through the agent's own tool registry.
-///
-/// The assertion is the CALL, not the registration: a bridge that announced a
-/// tool and could not run it would pass a registration-only test while being
-/// useless. The result value is compared field for field against what the
-/// fixture's `execute` returns.
 #[test]
 fn a_trusted_dsh_entry_registers_a_tool_that_the_agent_can_call() {
     if !bridge_ready() {
@@ -792,10 +747,6 @@ fn a_trusted_dsh_entry_registers_a_tool_that_the_agent_can_call() {
     assert_eq!(schema["properties"]["value"]["type"], "string");
     assert_eq!(schema["required"][0], "value");
 
-    // The session is what keeps the plugin's process alive, and it is shared:
-    // the registry holds a handle and this test's clone is a second one. So the
-    // child must STILL be running here - dropping one clone of two must not kill
-    // a plugin whose tools the agent is still holding.
     let pid = session
         .as_ref()
         .map(|session| {
@@ -836,12 +787,6 @@ fn a_trusted_dsh_entry_registers_a_tool_that_the_agent_can_call() {
     let _ = std::fs::remove_dir_all(&root);
 }
 /// An UNTRUSTED package's entry never runs: no process, no marker, no tool.
-///
-/// The fixture writes a marker file on the FIRST line of its module body, i.e.
-/// at import time, before `apply` is reached. So the marker is evidence of
-/// execution itself and not merely of a successful `apply`. The test asserts
-/// three separate facts: the marker is absent, the tool is absent, and the
-/// refusal is the named one that says why.
 #[test]
 fn an_untrusted_dsh_entry_is_refused_and_starts_no_process() {
     let root = scratch_copy("dsh-untrusted");
@@ -883,9 +828,6 @@ fn an_untrusted_dsh_entry_is_refused_and_starts_no_process() {
 }
 
 /// The same package, TRUSTED, runs: the marker appears and the tool exists.
-///
-/// This is the discriminating half of the test above. Without it, "the marker
-/// is absent" would pass for a fixture that never worked in the first place.
 #[test]
 fn the_same_entry_runs_once_the_reader_trusts_it() {
     if !bridge_ready() {
@@ -912,12 +854,6 @@ fn the_same_entry_runs_once_the_reader_trusts_it() {
     let _ = std::fs::remove_dir_all(&root);
 }
 /// A TRUSTED entry that throws produces ONE named refusal and no partial load.
-///
-/// The fixture registers a tool and THEN throws. If the loader kept what it had
-/// collected so far, the host would trust a plugin that never finished
-/// loading. The test asserts the tool that was registered before the throw is
-/// absent, which is the only observable that distinguishes an all-or-nothing
-/// loader from a forgiving one.
 #[test]
 fn a_trusted_entry_that_throws_leaves_a_named_refusal_and_no_partial_load() {
     if !bridge_ready() {
@@ -1020,15 +956,9 @@ fn a_bridged_session_reports_a_pid_and_reaps_it_on_unload() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
-// ---------------------------------------------------------------------------
 // The Codex standard: what its shim loads, and what it refuses by name.
-// ---------------------------------------------------------------------------
 
 /// A Codex plugin's `interface` block is captured, not dropped.
-///
-/// Measured on the 64 shipped manifests, every one carries these fields and
-/// the reference's plugin manager draws a card from them. Dropping them made
-/// the row unable to render what the package publishes about itself.
 #[test]
 fn a_codex_interface_block_is_read_into_the_substrate() {
     let package = ExtensionRegistry::load(&fixture("codex-deploy")).expect("loads");
@@ -1142,12 +1072,6 @@ fn the_codex_path_loads_declarative_parts_and_refuses_the_rest() {
 }
 /// A plugin that reaches an unimplemented host service fails LOUDLY and by
 /// name, rather than loading half of what it declares.
-///
-/// This is the shape of a real package: `@opencode2dsh/dsh-plugin` opens with
-/// `ctx.llm.registerAdapter([id], adapter)`, and a bridge that stubbed
-/// `ctx.llm` as an empty object would let the plugin believe it had published
-/// models. The refusing seam turns that into one named refusal and zero
-/// registrations.
 #[test]
 fn an_unimplemented_host_service_is_refused_by_name_and_loads_nothing() {
     if !bridge_ready() {
@@ -1189,10 +1113,6 @@ fn an_unimplemented_host_service_is_refused_by_name_and_loads_nothing() {
 /// shared fragments. Both were mishandled before: the template was dropped
 /// entirely (half the package's commands vanished) and the fragment was
 /// registered as a reader-facing command.
-///
-/// The fixture carries all three shapes - `deploy.md`, `deploy.md.tmpl` and
-/// `_conventions.md` - so one test can assert the whole rule: both deploy
-/// files reduce to ONE command named `deploy`, and `_conventions` is absent.
 #[test]
 fn a_packed_codex_command_template_is_read_and_a_fragment_is_not_a_command() {
     let registry = installed("codex-deploy");

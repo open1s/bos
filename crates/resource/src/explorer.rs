@@ -1,10 +1,6 @@
 //! Unified resource explorer: discover, describe, traverse, peek, and watch
 //! resources through a single [`ResourceClient`], without the caller (or this
 //! module) ever distinguishing local from remote.
-//!
-//! Everything here is built on the client's four verbs —
-//! `invoke`/`subscribe`/`list`/`resolve` — so a resource hosted on another
-//! machine explores exactly like a local one.
 
 use std::sync::Arc;
 
@@ -25,10 +21,6 @@ use log::debug;
 /// `folder://`, `mem://`, `proc://`, `sock://`, and `combine://`. The
 /// operand is the URI tail (`file:///tmp/x` -> `/tmp/x`, `combine://foo`
 /// -> `foo`). Returns `None` for an unrecognized scheme.
-///
-/// This is the *construction* counterpart of the seamless operation model: the
-/// caller names a resource by URI and gets a registration-ready handler, the
-/// same way they later operate it by URI.
 pub fn handler_for(uri: &str) -> Option<Box<dyn ResourceHandler>> {
     let (scheme, operand) = uri.split_once("://")?;
     Some(match scheme {
@@ -149,9 +141,6 @@ impl Explorer {
                         });
                         continue;
                     }
-                    // A child may be a file or a folder; probe both schemes so
-                    // a file under a folder binds as a file handle (peekable)
-                    // and a subdir binds as a folder handle (recurseable).
                     let operand = uri.split_once("://").map(|(_, rest)| rest).unwrap_or(uri);
                     let base = operand.trim_end_matches('/');
                     let file_uri = format!("file://{base}/{entry}");

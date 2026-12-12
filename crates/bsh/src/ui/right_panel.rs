@@ -1,20 +1,5 @@
 //! The right panel: Workspace Files, the managed terminal, the diff surface
 //! and the browser, behind one tab strip.
-//!
-//! The panel is the reference's own right column: a tab strip that carries one
-//! chip per open pane, a header of controls on its right edge, and either the
-//! Start screen's cards or the body of the pane the reader chose. Only
-//! Workspace Files is built here so far; the terminal and the browser take the
-//! same tab, so what they need is a tab chip and a body, not a second frame.
-//!
-//! Workspace Files is a browser, not a tree: one directory is listed at a time,
-//! directories lead files, and choosing a directory replaces the listing. That
-//! is the reference's own shape, and it is also the one that survives a
-//! five-thousand-file workspace without a virtual list.
-//!
-//! Everything the pane reads and writes goes through [`crate::files`], which
-//! confines every path to the workspace root. The panel never joins a path
-//! itself.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -44,28 +29,15 @@ use crate::theme;
 use gpui_libghostty::TerminalOptions;
 use notify::Watcher as _;
 
-// Save the file the panel is showing, bound to cmd-s.
-//
-// The editor surface carries no save button - the panel's body is the
-// editor, and a bar repeating the tab chip's name and one control read as
-// chrome - so the keyboard shortcut is the whole affordance, the way a
-// native document editor does it.
 actions!(
     bsh_files,
     [SaveFile, TerminalTab, BrowserTab, FocusLauncher, AddComment]
 );
 
 /// How close in time two blank-space presses must be to read as a double-click.
-///
-/// macOS tracks its own double-click interval, but the harness's synthetic
-/// clicks carry no timing, so the pane measures it: a second press inside this
-/// window, and inside [`SELF_DOUBLE_PX`] of the first, is a double-click.
 const SELF_DOUBLE_MS: u64 = 400;
 
 /// How close in space two blank-space presses must be to read as a double-click.
-///
-/// Roughly the width of a fingertip's drift between two presses of the same
-/// spot; a press on the far side of the blank area is a different intention.
 const SELF_DOUBLE_PX: f32 = 6.0;
 
 /// A tree row's exact height: the measured 13px/1.5 line box (19.5) over the
@@ -81,8 +53,6 @@ const FILES_FIRST_VIEWPORT: f32 = 600.0;
 const FILES_LIST_PAD_Y: f32 = 8.0;
 
 /// The band of the tree, and the exact height of the rows on either side.
-///
-/// Pure, so the window's arithmetic can be pinned without a frame.
 fn files_band(rows: usize, view_top: f32, view_h: f32) -> (usize, usize, f32, f32) {
     let band_top = view_top - FILES_OVERDRAW;
     let band_bottom = view_top + view_h + FILES_OVERDRAW;
@@ -133,24 +103,7 @@ pub(crate) fn files_rows_built() -> usize {
 
 /// The top-left a document-anchored overlay sits at, in the editor's own
 /// coordinates.
-///
-/// The kit reports text boxes in WINDOW space while `absolute()` places a child
-/// against its PARENT, so subtracting the element's own viewport origin is the
-/// whole conversion. Two traps live here: using `last_bounds` instead of
-/// `input_bounds` folds the editor's SCROLL into the origin (a scrolled document
-/// puts every overlay hundreds of pixels below its selection), and the offset was
-/// once added twice (once by the kit, once by the panel to the window's right),
-/// which is why the note affordance only showed while the editor happened to
-/// start at the window's left edge.
-///
-/// The point is the middle of the part of `bounds` the document SHOWS: the
-/// control sits on the text the reader marked rather than hanging off one
-/// edge, and it is pulled back inside the editor so a selection on the last
-/// line cannot push it out of the document.
 fn document_point(bounds: Bounds<Pixels>, editor: Bounds<Pixels>, size: f32) -> (f32, f32) {
-    // A long line runs past the right edge, so the horizontal middle is taken
-    // from the slice the editor actually shows; the vertical middle is the
-    // line's own, which `anchor_line` has already picked from the visible rows.
     let visible = bounds.intersect(&editor);
     let center_x = if f32::from(visible.size.width) > 0.0 {
         visible.center().x
@@ -167,14 +120,6 @@ fn document_point(bounds: Bounds<Pixels>, editor: Bounds<Pixels>, size: f32) -> 
 /// The line the note affordance rides: the middle of the part of the selection
 /// the viewport shows, as a one-based line number, or `None` when the marks are
 /// entirely outside the laid-out rows.
-///
-/// The whole-range box cannot be the answer. The kit lays out only the visible
-/// lines, so a selection whose first or last line has scrolled out arrives
-/// with a degenerate box - which made the + vanish the moment the reader
-/// scrolled, even while most of the marked text was still on screen. Picking a
-/// line that IS laid out and asking for that line's own slice keeps the
-/// control on the document: it follows the selection through the scroll, and it
-/// goes only when the marks do.
 pub(crate) fn anchor_line(
     text: &str,
     range: &std::ops::Range<usize>,
@@ -209,41 +154,19 @@ fn document_origin(bounds: Bounds<Pixels>, editor: Bounds<Pixels>) -> (f32, f32)
 }
 
 /// The editor element's own box, which is the overlay container's frame.
-///
-/// The kit keeps two boxes: `input_bounds` is the element's viewport (what the
-/// reader sees, scroll NOT folded in) and `last_bounds` is the same box after
-/// the editor's scroll offset moved it - negative once the document is scrolled,
-/// which is exactly how a scrolled mark ended up hundreds of pixels below the
-/// selection. The overlays are children of the element, so the viewport box is
-/// the one every window-space text box is converted against.
 fn viewport_box(state: &EditorState) -> Bounds<Pixels> {
     state.input_bounds()
 }
 
 /// How much room the review card needs under its anchor.
-///
-/// The card has no fixed height (a quote of up to three lines, a growing field
-/// and one action row), so the flip decision reserves the tallest it can get
-/// rather than measuring a surface that has not laid out yet. A card that does
-/// not fit below its lines opens above them, which is the shape a context menu
-/// uses for the same reason.
 const CARD_ROOM: f32 = 260.0;
 
 /// The wording the panel reports an I/O failure with.
-///
-/// The reference prints its own `fileReferences` error text beside the row
-/// that failed; bsh has no remote to quote, so it prints what the operating
-/// system said, which is the more useful half of the same idea.
 fn io_msg(error: &std::io::Error) -> String {
     error.to_string()
 }
 
 /// The editing meaning of one keystroke, for the input gate's mirror.
-///
-/// Only what changes the line the reader is typing is mirrored: printable text,
-/// Backspace, and the line editor's kill chords. Arrows, history recall and
-/// completion are deliberately absent - they are not gated, and what they do to
-/// the line is the shell's business, not the policy's.
 fn terminal_edit(keystroke: &Keystroke) -> Option<crate::terminal::Edit> {
     use crate::terminal::Edit;
     if keystroke.modifiers.platform {
@@ -277,10 +200,6 @@ fn terminal_edit(keystroke: &Keystroke) -> Option<crate::terminal::Edit> {
 }
 
 /// Whether a keystroke is the Enter the input gate decides.
-///
-/// A chord with the platform modifier belongs to the application, so it is not
-/// the shell's Enter; a Ctrl or Alt Enter is a different key for a terminal
-/// program, not a line submit.
 fn terminal_is_enter(keystroke: &Keystroke) -> bool {
     keystroke.key == "enter"
         && !keystroke.modifiers.platform
@@ -323,16 +242,6 @@ impl gpui::EntityInputHandler for Shell {
 
     /// A committed composition is the only text either surface should see; the
     /// marked preview belongs to the IME's own candidate window.
-    ///
-    /// Which surface receives it is decided by FOCUS. The page's handler exists
-    /// for two reasons: it routes non-printable commands (Backspace, arrows,
-    /// Delete) back to the key listener, which AppKit otherwise swallows, and
-    /// it receives the text of a printable key. Because the key listener ALSO
-    /// types that character (a real keydown plus char, so the page sees the
-    /// key), the echo is recognised and dropped - MEASURED: without that,
-    /// `rust` became `ruusstt`. A commit that DIFFERS from the just-typed key
-    /// supersedes it (one Backspace, then the commit), which is the route a
-    /// synthetic Unicode keystroke and a real IME conversion take.
     fn replace_text_in_range(
         &mut self,
         _range: Option<std::ops::Range<usize>>,
@@ -350,19 +259,10 @@ impl gpui::EntityInputHandler for Shell {
                     .take()
                     .filter(|(at, _)| at.elapsed() <= std::time::Duration::from_millis(300));
                 if let Some((_, typed)) = recent {
-                    // The echo of what the key listener already inserted, in
-                    // full: one character for a printable key, the whole
-                    // string for a composition that arrives as a key too.
                     if typed == text {
                         cx.notify();
                         return;
                     }
-                    // A longer commit SUPERSEDES a just-typed key, which is
-                    // the shape of a synthetic Unicode keystroke and of an
-                    // IME conversion: the character the key inserted is not
-                    // part of what the commit means. Only a one-character key
-                    // is removed, because that is the only case where the
-                    // stray character is known to be one character long.
                     if typed.chars().count() == 1 {
                         let _ = engine.press("backspace", true);
                     }
@@ -372,9 +272,6 @@ impl gpui::EntityInputHandler for Shell {
             cx.notify();
             return;
         }
-        // A committed composition is text, never a line submit: an IME does not
-        // press Enter, so the gate is not asked here, and a newline a commit
-        // happens to carry is dropped rather than run un-gated.
         let text = text.replace(['\r', '\n'], "");
         if let Some(terminal) = self.right.terminal.as_mut() {
             terminal.track(crate::terminal::Edit::Text(text.clone()));
@@ -532,13 +429,6 @@ impl RightTab {
     ];
 
     /// Whether the Start screen offers this pane as a card.
-    ///
-    /// Diff is the one pane it does not: a comparison needs a file, and the
-    /// surface has no picker of its own, so a card could only open it empty.
-    /// The pane is reached where its material is - a file row's Diff control,
-    /// a step's View diff - and from the strip, which still offers every pane
-    /// because the panel can show them all. Keeping Diff in [`Self::ALL`] is
-    /// what lets both facts share one ordered list.
     pub(crate) fn on_start_screen(self) -> bool {
         !matches!(self, RightTab::Diff)
     }
@@ -553,18 +443,11 @@ pub(crate) struct RightPanel {
     /// The pane showing, or none for the Start screen.
     pub(crate) tab: Option<RightTab>,
     /// The panes the reader has opened, in open order.
-    ///
-    /// This is the tab set, not a cache of shortcuts: every pane in it stays
-    /// behind its own tab until that tab is closed, so switching from Browser to
-    /// Files and back returns to the same surfaces rather than reopening them.
     pub(crate) open_panes: Vec<RightTab>,
     /// The extension panels the reader has opened as dedicated tabs, in open
     /// order.
     pub(crate) open_extensions: Vec<String>,
     /// The extension panel whose dedicated tab holds the body, if any.
-    ///
-    /// Mutually exclusive with `tab`: while this is set, `tab` is None, so
-    /// every built-in pane check reads false and the body draws the panel.
     pub(crate) active_extension: Option<String>,
     /// One single-panel view per open extension tab, keyed by qualified panel
     /// id. Each view is built without the picker: the tab chip names the panel.
@@ -595,11 +478,6 @@ pub(crate) struct RightPanel {
     pub(crate) memory: super::memory_pane::MemoryPane,
     /// The Tasks board's records, read once per open so a frame never touches
     /// the store.
-    ///
-    /// Shared behind an `Rc`: the three task views used to clone the whole list
-    /// out of this cell on every repaint (the tasks are owned rows, so that is a
-    /// deep copy of every task), which is the one per-frame copy a long-lived
-    /// board paid forever.
     pub(crate) tasks: std::cell::RefCell<Option<std::rc::Rc<Vec<crate::extension::tasks::Task>>>>,
     /// Task rows whose detail is expanded.
     pub(crate) expanded: std::collections::BTreeSet<String>,
@@ -610,10 +488,6 @@ pub(crate) struct RightPanel {
     /// Whether the graph fits itself to the pane (true) or keeps a manual zoom.
     pub(crate) graph_fit: bool,
     /// Whether Finder's Show All Tabs catalogue covers the body.
-    ///
-    /// The strip's overflow menu catalogs what did not fit; this is the
-    /// deliberate overview of every tab, reached from the tab context menu the
-    /// way Finder reaches View > Show All Tabs.
     pub(crate) catalog_open: bool,
 }
 
@@ -775,13 +649,6 @@ pub(crate) struct FederationPane {
     pub(crate) peer_filter: PeerFilter,
 }
 /// The workspace browser's place in the tree, and the files open beside it.
-///
-/// The pane holds three things at once: the expandable directory tree the
-/// reader walks, the directories it has listed so far, and the editor tabs
-/// they opened out of it. Keeping all three is what makes the tabs worth
-/// having - a reader can step back to the tree and open a second file without
-/// losing the first, which is what the reference's dock does and what a file
-/// browser that swaps its own body for an editor cannot do.
 pub(crate) struct FilesPane {
     /// The workspace root's own listing, from which every branch descends.
     pub(crate) roots: Vec<files::Row>,
@@ -789,12 +656,6 @@ pub(crate) struct FilesPane {
     /// order they were opened so the chevrons never reshuffle under a hand.
     pub(crate) expanded: Vec<PathBuf>,
     /// The directories the reader explicitly closed, relative to the root.
-    ///
-    /// A directory that contains a change is expanded automatically so the
-    /// reader can see it, and a watcher refresh re-runs that expansion for
-    /// every event. Without a record of the reader's own collapse, a folder
-    /// WITH changes could never be closed: the next event reopened it. These
-    /// marks are the reader's intent and win over every automatic expansion.
     pub(crate) collapsed: Vec<PathBuf>,
     /// Each expanded directory's listing, cached so a keystroke never walks
     /// the filesystem and a failed listing still shows what was there.
@@ -827,12 +688,6 @@ pub(crate) struct FilesPane {
     pub(crate) new_file_open: bool,
     /// Where and when the blank space was last pressed, so two presses close
     /// together in space and time read as a double-click.
-    ///
-    /// gpui's [`gpui::ClickEvent::click_count`] is the natural signal, but the
-    /// test harness's synthetic clicks always report a count of one, and the
-    /// gesture is worth driving from a test. So the blank handler tracks the
-    /// prior press itself: a second press within [`SELF_DOUBLE_MS`] milliseconds
-    /// and [`SELF_DOUBLE_PX`] pixels of the last one opens the field.
     pub(crate) last_blank_press: Option<(gpui::Point<gpui::Pixels>, std::time::Instant)>,
     /// The notes the reader has pinned to this workspace's files, loaded from
     /// the workspace's own `.bsh` directory and written back on every change.
@@ -862,11 +717,6 @@ pub(crate) struct FilesPane {
     pub(crate) watch: Option<notify::RecommendedWatcher>,
     pub(crate) watch_root: Option<PathBuf>,
     /// The pump that turns watcher events into refreshes.
-    ///
-    /// Held rather than detached so this pane's teardown cancels it on the
-    /// thread that owns the shell: a detached local task outliving the window
-    /// is what gpui-pre's test scheduler aborts on when the executor drops it
-    /// from another thread.
     pub(crate) watch_task: Option<gpui::Task<()>>,
     /// Closes the watcher channel before the task is cancelled, so a late
     /// event from notify's own event-loop thread finds no waker to call.
@@ -875,9 +725,6 @@ pub(crate) struct FilesPane {
     /// Latest requested VCS read, so an older subprocess cannot overwrite it.
     pub(crate) vcs_generation: u64,
     /// The tree's scroll position, so its window can follow the reader.
-    ///
-    /// A workspace with a fully expanded tree built one row element per visible
-    /// entry on every repaint, however little of it the column could show.
     pub(crate) scroll: ScrollHandle,
 }
 
@@ -1065,11 +912,6 @@ impl FilesPane {
 }
 
 /// Turn what the reader typed into a URL worth asking the policy about.
-///
-/// A bare host gets https, which is what a browser does when the scheme is
-/// omitted: "example.com" is a request the reader meant, while "file:/x" and
-/// "javascript:..." keep their scheme and are refused by the transport's own
-/// rule with a sentence naming the scheme.
 fn normalize_address(typed: &str) -> String {
     let text = typed.trim();
     if text.is_empty() {
@@ -1082,17 +924,9 @@ fn normalize_address(typed: &str) -> String {
 }
 
 /// The gap the strip puts between two chips.
-///
-/// Every width the overflow planner uses is this same figure, because the bar
-/// draws its children with this gap: a plan that forgot it would fit tabs on
-/// paper and then paint one gap past the edge it was respecting.
 pub(crate) const STRIP_GAP: f32 = 4.0;
 
 /// The width of one pane's launcher chip while that pane is not the open one.
-///
-/// A launcher is only its glyph; the label belongs to the open tab and to the
-/// catalog, so the six panes that are not up stay narrow enough to leave the
-/// documents the room they need.
 pub(crate) const STRIP_PANE_CHIP_W: f32 = 26.0;
 
 /// The width of the catalog trigger that replaces the chips that do not fit.
@@ -1102,18 +936,9 @@ pub(crate) const STRIP_OVERFLOW_W: f32 = 26.0;
 const STRIP_CONTROL_W: f32 = 26.0;
 
 /// The narrowest an open tab may get before it moves into the catalog.
-///
-/// Finder stops shrinking a tab while the file glyph, the label's first
-/// characters and the close are all still hittable; below this a tab is a
-/// button with no name, so the catalog is the better home for it.
 pub(crate) const STRIP_TAB_MIN_W: f32 = 72.0;
 
 /// The narrowest an OPEN tab without a visible close may get.
-///
-/// Only the tab on screen draws a close, exactly as the reference does, so an
-/// inactive tab does not reserve the 20px the close would take. That room goes
-/// to the label instead, which is why a strip of nine tabs can still show four
-/// readable names instead of four single letters.
 pub(crate) const STRIP_TAB_MIN_PLAIN_W: f32 = 64.0;
 
 /// The widest floor a two-word label may reserve. A single very long word is
@@ -1130,11 +955,6 @@ fn strip_chrome_w(controls: usize) -> f32 {
 }
 
 /// The width a chip label needs at the chip size, before it is clipped.
-///
-/// A CJK glyph is a full em and an ASCII one a little over half, so a
-/// per-character estimate is honest in both locales. It only picks a tab's
-/// width: the chip clips its own label, so a long name can never overrun the
-/// strip even when the estimate is a pixel or two short.
 fn chip_label_w(label: &str) -> f32 {
     label
         .chars()
@@ -1338,17 +1158,6 @@ pub(crate) struct StripPlan {
 }
 
 /// Decide which tabs the strip can show at a given width.
-///
-/// The priority is Finder's: the tab that is open first, then the documents the
-/// reader opened, and the launcher chips for panes that are not up last. That
-/// order is what keeps a wide pane from starving the documents: a document
-/// whose name no longer fits moves into the catalog before any tab is drawn
-/// narrower than legibility allows.
-///
-/// The open document is never hidden, even when the window is too narrow for
-/// its floor: a strip with no tab on screen has nothing to name the body with.
-/// That is the one branch where a width may exceed the available room, and the
-/// panel's own 320px floor keeps it out of reach in the real window.
 #[allow(dead_code)]
 pub(crate) fn plan_tab_strip(
     available: f32,
@@ -1431,13 +1240,6 @@ pub(crate) fn plan_tab_strip(
 }
 
 /// Choose which open tabs the strip can show, in order, around the active one.
-///
-/// Unlike the old launcher planner, every item here is an OPEN tab: Start (when
-/// it is the active new-tab page), the pane tabs the reader opened, the
-/// extension panels opened as dedicated tabs, and the document tabs. All of
-/// them carry labels and closes, so they are packed at the same width floor;
-/// when even the floor does not fit, the window closes around the tab on screen
-/// and the rest move into the catalog.
 fn plan_open_strip(
     available: f32,
     start: Option<(f32, f32)>,
@@ -1582,9 +1384,6 @@ fn distribute_strip_width(
 
 /// One row of the tab catalog: the tab's glyph, its label, and the check that
 /// says which one the body is showing.
-///
-/// The kit's own item draws a plain label and cannot carry the assets crate's
-/// glyphs, so the row is an element the same way the workspace menu's rows are.
 fn catalog_row(selector: String, glyph: IconName, label: String, active: bool) -> PopupMenuItem {
     PopupMenuItem::element(move |_window, _cx| {
         let selector = selector.clone();
@@ -1615,16 +1414,6 @@ fn catalog_row(selector: String, glyph: IconName, label: String, active: bool) -
 
 impl Shell {
     /// Whether the panel is the column at the window's top-left corner.
-    ///
-    /// The panel is the LAST column of the row, so it only reaches x=0 when the
-    /// sidebar is folded AND the panel is wide enough to squeeze the main
-    /// column to nothing - a maximised panel asks for exactly the row's width,
-    /// which with no sidebar is the whole window. That is the state the band is
-    /// for: the panel's tab strip shares the traffic-light strip and starts
-    /// after the lights. A plain (non-maximised) panel is capped at half its
-    /// space, so it always has the main column beside it and never owns the
-    /// corner. The zero-width main column is not rendered in this state; see
-    /// `Shell::render`.
     pub(crate) fn right_panel_owns_the_corner(&self) -> bool {
         self.right.open
             && self.sidebar_folded()
@@ -1633,17 +1422,6 @@ impl Shell {
     }
 
     /// The titlebar band the panel owns when it is the window's corner column.
-    ///
-    /// The band IS the bar: the tab strip is drawn in the same 52px the
-    /// traffic lights sit in, so the panel reads as a titlebar rather than an
-    /// empty strip with the tabs pushed below it. The bar starts after the
-    /// lights; the stretch left over - exactly the inset's width - is the
-    /// drag region, so the corner still moves the window while the lights stay
-    /// uncovered and clickable (macOS draws them over the content, and this
-    /// strip only asks for the move). Only the column that owns the corner
-    /// draws it - see [`Shell::right_panel_owns_the_corner`] - which is why a
-    /// folded panel leaves no dead hole behind: the corner goes back to the
-    /// sidebar or the main column, which own it in their own right.
     fn right_panel_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let zone = theme::traffic_light_inset();
         div()
@@ -1660,12 +1438,6 @@ impl Shell {
                     .w(px(zone.right))
                     .h_full()
                     .flex_none();
-                // This band is the window's corner. macOS moves the window from
-                // a press here (the same call AppKit's titlebar makes for a
-                // system-dragged window), with the native buttons drawn over
-                // it. On the other hosts the corner carries BSH's own buttons
-                // (window_chrome), so the press must reach them, and the move
-                // belongs to the strip's own drag instead.
                 if cfg!(target_os = "macos") {
                     band.on_mouse_down(MouseButton::Left, |_event, window, _cx| {
                         window.start_window_move();
@@ -1683,20 +1455,9 @@ impl Shell {
             return None;
         }
         let width = self.right_panel_w();
-        // The panel is the last column, so it normally sits beside the main
-        // column and away from the window's corner. The one state where it owns
-        // that corner is the maximised panel with the sidebar folded, and there
-        // its header takes the traffic-light band the sidebar gave up, through
-        // the one shared inset, like the header does with its folded left pad.
         let owns_corner = self.right_panel_owns_the_corner();
         let column = div()
             .debug_selector(|| String::from("right-panel"))
-            // The panel is a fixed column BESIDE a flex-1 main column, so a
-            // width that does not fit does not shrink the chat - the row
-            // overflows the window and the panel's right edge lands off screen,
-            // taking its controls with it. The resolved width cannot know its
-            // sibling, so the floor of a real panel is enforced here, where the
-            // flex row is the thing doing the fitting.
             .min_w(px(theme::RIGHT_PANEL_MIN))
             .w(px(width))
             .h_full()
@@ -1704,19 +1465,12 @@ impl Shell {
             .flex()
             .flex_col()
             .bg(rgb(theme::page()))
-            // One header, in one of its two placements: the band (bar and drag
-            // region sharing the traffic-light strip) when the panel owns the
-            // corner, or the plain 40px bar below it when it does not. They are
-            // alternatives, never both, so the strip is reserved exactly once.
             .when(owns_corner, |column| {
                 column.child(self.right_panel_titlebar(cx))
             })
             .when(!owns_corner, |column| {
                 column.child(self.right_panel_bar(cx, false))
             })
-            // The reference hangs the same `.5px` rule on this seam that it
-            // hangs on the sidebar's, so the panel reads as a column of the
-            // same family.
             .child(self.right_panel_body(cx));
         Some(
             div()
@@ -1783,19 +1537,8 @@ impl Shell {
 
     /// The panel's bar: the Start screen's tab, or the open pane's strip, and
     /// the controls the reference draws on every panel header.
-    ///
-    /// `band` selects the placement, but both share ONE 28px content row, so a
-    /// 28px tab chip, a 26px file chip and a 26px control share one centre
-    /// line. The plain 40px header centres that row at y=6 (the open-sidebar
-    /// state); the traffic-light band starts it at
-    /// [`theme::RIGHT_BAR_BAND_PAD`] (10) so the row's centre is the window
-    /// buttons' own centre line (24), not the 52px strip's centre (26) - a
-    /// screenshot showed the row sitting high against the lights.
     fn right_panel_bar(&self, cx: &mut Context<Self>, band: bool) -> impl IntoElement {
         let bar = div()
-            // The header, not the seam's reveal bar: that one already carries
-            // "right-panel-bar", and two elements sharing a selector made the
-            // strip's bounds unreadable (debug_bounds returned the 2x72 bar).
             .debug_selector(|| String::from("right-panel-header"))
             .flex()
             .flex_row()
@@ -1821,11 +1564,6 @@ impl Shell {
             .flex_row()
             .items_center()
             .gap(px(4.0));
-        // The strip is the set of OPEN tabs: Start when it is the active
-        // new-tab page, every pane the reader opened, every extension panel
-        // opened as a dedicated tab, and every document. The active tab stays
-        // visible; the rest are one click away, and anything that does not fit
-        // is in the catalog at the trailing edge.
         let active_pane = self.right.tab;
         let mut open_panes = self.right.open_panes.clone();
         if let Some(tab) = active_pane
@@ -1874,9 +1612,6 @@ impl Shell {
                     self.right.tab == Some(RightTab::Files) && self.files.active == Some(index);
                 let mut width = file_tab_w_with(&file.label(), close);
                 let mut floor = file_tab_floor_with(&file.label(), close);
-                // The dirty dot and the notes glyph are real children of the
-                // chip; leaving them out of the estimate is what clipped the
-                // selected file's name behind its own close.
                 if file.dirty {
                     width += 12.0;
                     floor += 12.0;
@@ -1903,9 +1638,6 @@ impl Shell {
             (None, Some(tab)) => Some(StripSlot::Pane(tab)),
             (None, None) => Some(StripSlot::Start),
         };
-        // The comment control is a document's own, and so is the preview
-        // switch: both appear with their document and share the strip's
-        // trailing budget with the other three.
         let comments = self.comments_control_shown();
         let preview = self.preview_control_shown();
         let plan = plan_open_strip(
@@ -1940,9 +1672,6 @@ impl Shell {
             };
             strip = strip.child(chip);
         }
-        // The stretch after the last chip is the panel bar's empty width, so
-        // it drags the window like the header's does (Windows takes the move
-        // from a caption region; the other hosts already have it).
         strip = strip.child(super::window_chrome::drag_grip(
             div()
                 .id("right-strip-grip")
@@ -1981,10 +1710,6 @@ impl Shell {
     }
 
     /// The Markdown tab's switch between the rendered document and its source.
-    ///
-    /// The icon names the state the press will produce (a book while the source
-    /// is up, code while the preview is), so the control reads as an action
-    /// rather than as a status light.
     fn right_preview_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.state.lang;
         let preview = self.files.active_tab().is_some_and(|tab| tab.preview);
@@ -2029,10 +1754,6 @@ impl Shell {
 
     /// The document's comment control: how many remarks are open, and the door
     /// to the drawer that lists them.
-    ///
-    /// It lives in the strip because comments belong to the document the strip
-    /// names, and it carries a dot rather than a count so a narrow panel never
-    /// has to clip the control that says whether anything is pinned.
     fn right_comments_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.state.lang;
         let open = self
@@ -2092,10 +1813,6 @@ impl Shell {
 
     /// The pixels the strip itself may use, after the padding and the three
     /// header controls have taken theirs.
-    ///
-    /// The panel owns the traffic-light band when it is the window's corner
-    /// column, and then its bar starts after the lights; the budget has to
-    /// follow that, or the plan would fit one last tab under the buttons.
     fn strip_budget(&self, band: bool, controls: usize) -> f32 {
         let bar_w = if band {
             (self.right_panel_w() - theme::traffic_light_inset().right).max(0.0)
@@ -2108,11 +1825,6 @@ impl Shell {
     }
 
     /// The Start screen's own tab: the panel's new-tab page.
-    ///
-    /// It is the one tab with no close - closing it is what the panel's collapse
-    /// control does, and a Start tab that can be closed would leave the strip
-    /// with no surface at all. Its menu still carries the document operations,
-    /// so a reader who closed the pane can clear the documents from here.
     fn start_tab_chip(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.state.lang;
         let label = lang.tr("right.start");
@@ -2133,9 +1845,6 @@ impl Shell {
             .items_center()
             .gap(px(6.0))
             .overflow_hidden()
-            // The launch mark: an accent rocket reads as "start" far more vividly
-            // than the reference's static compass, and the accent ties it to the
-            // primary action colour in both themes.
             .child(icon(IconName::Rocket, 14.0, theme::accent()).flex_none())
             .child(
                 txt(label, theme::CHIP_SIZE, theme::text())
@@ -2191,13 +1900,6 @@ impl Shell {
 
     /// The catalog behind the ellipsis: every open tab, then the actions that
     /// close them.
-    ///
-    /// This is the overflow menu Finder shows when a window cannot fit another
-    /// tab, except that it catalogs the WHOLE strip rather than only the tabs
-    /// that were left out: a reader who opens it can see where they are and
-    /// move to any tab, not just recover the hidden ones. The strip only draws
-    /// the trigger when something actually did not fit; hiding tabs behind a
-    /// control that is always there would make the strip lie about its width.
     fn tab_catalog(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.state.lang;
         let entity = cx.entity();
@@ -2356,11 +2058,6 @@ impl Shell {
     }
 
     /// The one open tab, with the close that drops the pane back to Start.
-    ///
-    /// For the Files pane the chip is also the tree's own tab: when a document
-    /// holds the body, the chip sits unselected and pressing it hands the body
-    /// back, which is how the reference's dock moves between a pane and the
-    /// documents opened out of it.
     fn right_tab_chip(
         &self,
         tab: RightTab,
@@ -2428,9 +2125,6 @@ impl Shell {
                 .min_w_0()
                 .text_ellipsis(),
             )
-            // Only the selected tab draws a close, so an inactive tab's width
-            // goes to its label instead of a hidden button. Selecting the tab
-            // brings the close back, which is the reference's own behaviour.
             .when(selected, |chip| {
                 chip.child(
                     div()
@@ -2459,9 +2153,6 @@ impl Shell {
                     }
                 }))
             })
-            // The context menu is the tab's own operations, in the order macOS
-            // Finder lists them. The pane is the tab that is up here, so
-            // "other tabs" means every document opened beside it.
             .context_menu(move |menu, _, _| {
                 let close = entity.clone();
                 let others = entity.clone();
@@ -2494,9 +2185,6 @@ impl Shell {
     }
 
     /// The label of an open extension tab: its panel's own title.
-    ///
-    /// Read from the tab's single-panel view, so the strip never pays for a
-    /// host scan; the qualified id is the fallback when the view is gone.
     fn extension_tab_label(&self, panel_id: &str, cx: &App) -> String {
         self.right
             .extension_tabs
@@ -2508,9 +2196,6 @@ impl Shell {
 
     /// One extension panel's dedicated tab: the panel's title, the puzzle
     /// glyph in the launcher's amber, and the close that drops the tab.
-    ///
-    /// Pressing an inactive chip brings its panel to the front; the panel is
-    /// the tab's whole body, so there is no picker to reopen.
     fn extension_tab_chip(
         &self,
         panel_id: String,
@@ -2645,21 +2330,12 @@ impl Shell {
             .hover(|s| s.bg(rgb(theme::hover())))
             .child(icon(mark, 14.0, theme::muted()))
             .on_click(cx.listener(move |this, _event, _window, cx| {
-                // The glyph is the contract: Maximise takes the column, Minimise
-                // gives it back, and neither one closes the panel - the
-                // collapse control beside this one does that. Both used to fold
-                // the panel, so the maximise icon was lying.
                 this.right.maximized = !this.right.maximized;
                 cx.notify();
             }))
     }
 
     /// The panel's collapse control, the reference's own right-edge control.
-    ///
-    /// The reference labels this slot with the panel-right glyph, not an X:
-    /// it collapses the whole column back behind the header's show control,
-    /// and the icon says that, so a reader looking for "where did the panel
-    /// go" finds the same shape they used to open it.
     fn right_panel_close(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .debug_selector(|| String::from("right-close"))
@@ -2685,12 +2361,6 @@ impl Shell {
 
     /// The right pane's Finder-style search bar: a field and a scope control at
     /// the top of the body, above whatever pane is showing.
-    ///
-    /// It sits in the body rather than the tab strip so the tab strip keeps its
-    /// width: a permanent field would shrink every tab and force the launcher
-    /// chips into the overflow on day one. The bar is always there, on Start as
-    /// well as on a pane, which is what makes searching for Browser, Extensions
-    /// or a document a one-step gesture.
     fn right_search_bar(&self) -> impl IntoElement {
         let field = div()
             .id("right-search-field")
@@ -2765,9 +2435,6 @@ impl Shell {
             .flex()
             .flex_col()
             .overflow_hidden();
-        // An extension tab holds the body directly: its single-panel view,
-        // with no picker wrapper. Start only shows when no extension tab is
-        // active either.
         let body = if let Some(view) = self
             .right
             .active_extension
@@ -2804,27 +2471,15 @@ impl Shell {
                 }),
             }
         };
-        // Finder's overview sits over the body, under the strip: the tab bar
-        // that opened it stays visible, so closing the catalogue is the same
-        // gesture as opening it.
         body.when(self.right.catalog_open, |body| {
             body.child(self.tab_catalog_overlay(cx))
         })
     }
 
     /// Finder's Show All Tabs: a card for every open tab, over the body.
-    ///
-    /// The strip's overflow menu is a list of what did not fit; this is the
-    /// deliberate overview, reached the way Finder reaches it - control-click a
-    /// tab and choose Show All Tabs. Cards are sized from the panel's width so
-    /// a 320px panel still gets two readable columns and a maximised one does
-    /// not stretch a name across the window.
     fn tab_catalog_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.state.lang;
         let (card_w, gap) = self.catalog_card_size();
-        // Every surface the catalogue can switch to, then every document. The
-        // category and search filters are applied to this one list, so a search
-        // narrows the category the reader already chose instead of replacing it.
         let mut entries: Vec<(CatalogEntry, String)> = Vec::new();
         if let Some(id) = &self.right.active_extension {
             entries.push((
@@ -3049,9 +2704,6 @@ impl Shell {
     fn catalog_card_size(&self) -> (f32, f32) {
         let gap = 8.0;
         let pad = 16.0;
-        // The column's own 0.5px seam rule is inside the width, so leave a
-        // pixel for it: a border-box card that lands exactly on the edge would
-        // wrap the second column on a fractional device pixel.
         let width = (self.right_panel_w() - 1.0).max(0.0);
         let columns = (((width - pad * 2.0 + gap) / 240.0).floor() as usize).clamp(2, 5);
         let card = ((width - pad * 2.0 - gap * (columns - 1) as f32) / columns as f32).min(240.0);
@@ -3157,9 +2809,6 @@ impl Shell {
     }
 
     /// The card for one open extension tab, with the close that drops it.
-    ///
-    /// Pressing the card activates the tab: the catalogue is also the way back
-    /// to a panel whose chip did not fit the strip.
     fn catalog_extension_card(
         &self,
         panel_id: String,
@@ -3343,10 +2992,6 @@ impl Shell {
         use crate::ui::task_graph::{GraphStatus, NodeKind};
         let lang = self.state.lang;
         let session = self.state.active_id.clone().unwrap_or_default();
-        // The newest prompt, cut to the header's 64 chars: taking the slice
-        // BEFORE the copy keeps a frame from duplicating a whole pasted prompt
-        // (and the second store lookup) just to throw all but its first line
-        // away.
         let title: String = self
             .state
             .store
@@ -3585,10 +3230,6 @@ impl Shell {
     fn task_graph_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
         let session = self.state.active_id.clone().unwrap_or_default();
-        // The newest prompt, cut to the header's 64 chars: taking the slice
-        // BEFORE the copy keeps a frame from duplicating a whole pasted prompt
-        // (and the second store lookup) just to throw all but its first line
-        // away.
         let title: String = self
             .state
             .store
@@ -3613,9 +3254,6 @@ impl Shell {
             crate::ui::task_graph::GraphStatus::Done
         };
         let runs = self.state.subagents.headers();
-        // Tasks live beside the session's own workspace, the same root the
-        // task tools wrote them to. The cache is refreshed on tab open and at
-        // turn end, never per frame.
         let workspace = self.task_workspace_root();
         let tasks = {
             use crate::extension::tasks::TasksStore as _;
@@ -3632,9 +3270,6 @@ impl Shell {
         // The graph fits the pane by default: a wide tree wraps into staggered
         // rows first, then scales down only if the rows are still too wide.
         let available_w = (self.right_panel_w() - 24.0).max(240.0);
-        // The inspector is part of the pane, not a popover: the main agent is
-        // selected until the reader picks a child, so the graph always leaves
-        // it its measured band.
         let available_h = (self.viewport_h - 194.0 - 104.0).max(220.0);
         let peers: Vec<crate::ui::task_graph::PeerNode> = self
             .right
@@ -3700,9 +3335,6 @@ impl Shell {
                 for (sx, sy, ex, ey) in &edges {
                     let start = (base.x + px(*sx), base.y + px(*sy));
                     let end = (base.x + px(*ex), base.y + px(*ey));
-                    // A smooth S: leave the parent straight down, travel
-                    // sideways only in the gap between levels, and enter the
-                    // child straight from above, so the line never crosses a card.
                     let gap = (end.1 - start.1).max(px(16.0));
                     let control_a = (start.0, start.1 + gap * 0.45);
                     let control_b = (end.0, end.1 - gap * 0.45);
@@ -4472,9 +4104,6 @@ impl Shell {
             }
         }
         if !any {
-            // The board has no durable records, but the session still has work
-            // units. Do not strand the reader on an empty card: show the same
-            // List projection the Tree/List control offers.
             return self.task_graph_list(cx);
         }
         div()
@@ -4976,9 +4605,6 @@ impl Shell {
     fn reload_federation_with(&mut self, announce: bool) {
         let runtime = crate::federation_node::running();
         if announce && let Some(runtime) = &runtime {
-            // A refresh also says "still here", which is what makes a peer
-            // that started late appear on the other side without waiting
-            // for the next interval.
             runtime.reannounce();
         }
         let rows = if let Some(runtime) = &runtime {
@@ -5063,9 +4689,6 @@ impl Shell {
             })
             .unwrap_or_default();
         if announce {
-            // A manifest scan, not a host start: the list is cheap enough for a
-            // tab open and a Refresh, and too expensive for the two-second
-            // discovery tick, which passes announce = false.
             self.right.federation.extension_tools =
                 crate::extension::host::declared_tool_catalogue(&self.state.settings);
         }
@@ -5130,12 +4753,6 @@ impl Shell {
     }
 
     /// The built-in Browser pane.
-    ///
-    /// It is a text view, not a rendered page, and it draws only what the
-    /// document model actually holds: the address bar, the four navigation
-    /// controls, the loading or failure line, and the extracted title, URL,
-    /// text and interactive elements. Nothing here paints a page the browser
-    /// did not read.
     fn browser_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.browser_pane.clone().unwrap_or_default();
         let mut pane = div()
@@ -5196,9 +4813,6 @@ impl Shell {
         if live {
             pane.child(self.browser_live_body(cx))
         } else {
-            // The text view is the fallback, and a render failure is said
-            // ABOVE it in the engine's own words: never a blank rectangle and
-            // never a silent downgrade.
             pane.child(
                 div()
                     .flex_1()
@@ -5484,13 +5098,6 @@ impl Shell {
     }
 
     /// One interactive element as a row.
-    ///
-    /// A link row is a real control: pressing it navigates through the same
-    /// gate the address bar uses. Every other row is a readout, because this
-    /// view cannot type into a field from the reader's side without a per-field
-    /// editor - the model does that through browser_type, and drawing a
-    /// pointer cursor on a row that does nothing would be the exact "control
-    /// that only looks wired" this crate refuses.
     fn browser_element_row(
         &self,
         element: crate::browser::ElementView,
@@ -5539,19 +5146,12 @@ impl Shell {
     }
 
     /// The terminal pane: libghostty's own surface, drawn by Ghostty.
-    ///
-    /// The pane keeps the key path because the policy gates a submitted line
-    /// before the shell sees it; everything else - the grid, the cursor, the
-    /// scrollback, selection and mouse reporting - belongs to Ghostty.
     fn terminal_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.right.terminal.is_none() {
             return self
                 .right_pane_placeholder(RightTab::Terminal)
                 .into_any_element();
         }
-        // The IME reaches a view only through the window's input handler, which
-        // is set during paint; without it a Chinese keyboard composes nothing
-        // the shell can read.
         let ime_focus = self.terminal_focus.clone();
         let ime_panel = cx.entity();
         let mut pane = div()
@@ -5568,9 +5168,6 @@ impl Shell {
             .bg(rgb(theme::page()))
             .cursor_text()
             .track_focus(&self.terminal_focus)
-            // Tab is bound in this context (see terminal_tab): without a
-            // binding, the macOS input handler hands it to AppKit's key-view
-            // loop and focus leaves the pane instead of the shell completing.
             .key_context("terminal")
             .on_action(cx.listener(|this, _: &TerminalTab, _window, cx| {
                 this.terminal_tab(cx);
@@ -5611,9 +5208,6 @@ impl Shell {
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 this.terminal_scroll(event, cx);
             }));
-        // The strip sits ABOVE the surface instead of over it: the native view
-        // is a layer of the window, so anything the pane paints underneath it
-        // would be covered.
         let running = self
             .right
             .terminal_view
@@ -5702,9 +5296,6 @@ impl Shell {
                         ),
                 );
             }
-            // No surface: the start gate refused it, Ghostty could not attach
-            // to this window, or the first spawn failed. The strip above says
-            // which, and Enter is the way back.
             None => {
                 pane = pane.child(div().flex_1().min_h(px(0.0)).w_full());
             }
@@ -5713,13 +5304,6 @@ impl Shell {
     }
 
     /// One keystroke to the shell.
-    ///
-    /// Every key but a submitted line goes straight to libghostty, which owns
-    /// the terminal's input encoding (arrows, control chords, the kitty
-    /// protocol, mouse reporting). Enter is the one gated key: the line this
-    /// pane has mirrored since the last submit is shown to the policy, and a
-    /// refusal sends Ctrl-U so the shell's line editor erases what it echoed,
-    /// instead of the carriage return.
     pub(crate) fn terminal_key(
         &mut self,
         event: &KeyDownEvent,
@@ -5728,11 +5312,6 @@ impl Shell {
     ) {
         let keystroke = &event.keystroke;
         if keystroke.modifiers.platform {
-            // Copy and paste belong to the terminal: Ghostty owns the
-            // selection and the clipboard, so it has to see those two chords.
-            // Everything else with the platform modifier stays the
-            // application's - the shell never sees Cmd-Q, and Ghostty's own
-            // Cmd-W would close the surface under the pane.
             let key = keystroke.key.as_str();
             if (key == "c" || key == "v")
                 && let Some(view) = self.right.terminal_view.clone()
@@ -5800,11 +5379,6 @@ impl Shell {
     }
 
     /// Tab belongs to the shell.
-    ///
-    /// The macOS input handler passes an unbound Tab to AppKit's key-view
-    /// loop, which moves focus out of the pane before the shell sees the byte,
-    /// so Tab is bound to this action in the pane's terminal key context and
-    /// forwarded to Ghostty as the key it is.
     pub(crate) fn terminal_tab(&mut self, cx: &mut Context<Self>) {
         let Some(view) = self.right.terminal_view.clone() else {
             return;
@@ -5814,9 +5388,6 @@ impl Shell {
     }
 
     /// A press puts the keyboard in the pane and tells Ghostty where it landed.
-    ///
-    /// Selection, word selection and copy-on-select are Ghostty's own: it sees
-    /// the press and every move that follows.
     pub(crate) fn terminal_press(
         &mut self,
         event: &MouseDownEvent,
@@ -5870,11 +5441,6 @@ impl Shell {
     }
 
     /// Enter on a dead terminal: a fresh surface for the same shell.
-    ///
-    /// The start gate is asked again by the model, so a policy that refuses the
-    /// shell refuses this too. The dead surface is dropped rather than reused:
-    /// Ghostty keeps the exited shell's last frame, and the pane's restart has
-    /// always been a turn of the page.
     fn restart_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(terminal) = self.right.terminal.as_mut() else {
             return;
@@ -5892,11 +5458,6 @@ impl Shell {
     }
 
     /// Create the pane's libghostty surface, once.
-    ///
-    /// The start gate ran when the terminal was built: a refusal or a policy
-    /// error leaves the pane with no surface at all and the status line says
-    /// why. A spawn failure is recorded on the model so the status line reports
-    /// it and Enter can try again.
     fn ensure_terminal_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(view) = self.right.terminal_view.clone() {
             // Coming back from another tab: the surface was hidden, not
@@ -5910,9 +5471,6 @@ impl Shell {
         if terminal.refused {
             return;
         }
-        // A confined turn whose backend cannot host a sandboxed shell must not
-        // start an unconfined shell silently (issue #323): wait for the
-        // reader's explicit release, which the status strip offers.
         if terminal.needs_unconfined_release() {
             let message = self.state.lang.tr("right.terminal.unconfinedRelease");
             if let Some(terminal) = self.right.terminal.as_mut() {
@@ -5956,9 +5514,6 @@ impl Shell {
     }
 
     /// Hide the surface when another pane takes the body.
-    ///
-    /// It is a layer of the window's view, so leaving it up would draw the
-    /// terminal over whatever tab replaced it.
     pub(crate) fn hide_terminal_view(&mut self, cx: &mut Context<Self>) {
         if let Some(view) = self.right.terminal_view.clone() {
             view.update(cx, |view, _| view.set_visible(false));
@@ -5966,10 +5521,6 @@ impl Shell {
     }
 
     /// What the pane says when there is no shell to draw.
-    ///
-    /// A refused start reports the policy's own copy, and a shell that failed
-    /// or exited reports the runtime reason beside it. Both are errors: a
-    /// terminal that cannot take a command is not a blank terminal.
     pub(crate) fn terminal_status_text(&self, running: bool) -> Option<(String, bool)> {
         let terminal = self.right.terminal.as_ref()?;
         let lang = self.state.lang;
@@ -5983,16 +5534,7 @@ impl Shell {
             // confinement could be described: the refusal is the whole line.
             return Some((text, true));
         }
-        // A RUNNING shell carries no chrome: the pane's status line is for what
-        // went wrong, and a standing warning band under a working shell would be
-        // prose explaining state. The sandbox answer reaches the reader two
-        // other ways instead: the shell's own BSH_SANDBOX, and this line while
-        // the pane has something to report (below).
         let mut parts: Vec<String> = Vec::new();
-        // A policy that turned the sandbox off is a standing security fact, not
-        // a transient error: say it while the shell runs, not only after exit,
-        // and name WHICH policy - the settings master switch or the preset in
-        // force, because the reader reverses them with different controls.
         match terminal.sandbox_off {
             Some(crate::terminal::SandboxOff::Settings) => {
                 parts.push(lang.tr("right.terminal.sandboxOffSettings"));
@@ -6002,14 +5544,6 @@ impl Shell {
             }
             None => {}
         }
-        // A terminal SPAWNS once and keeps that spec. A later flip of the
-        // master switch - OR a change of the session permission - does not
-        // rewrite a running process, so when the pane's spawn-time confinement
-        // class differs from the one a terminal opened NOW would get, say so
-        // instead of letting the silence read as "it changed with the switch".
-        //
-        // The class is three-valued and cheap: no fresh spec is built on a
-        // render, because deriving one probes the policy for every grant.
         let spawned = terminal_confinement(terminal.sandbox_off, terminal.sandbox_label());
         let eff = self.state.effective();
         let current = if eff.sandbox.off_by_settings || eff.sandbox.off_by_preset {
@@ -6060,17 +5594,10 @@ impl Shell {
                 text.push_str(": ");
                 text.push_str(reason);
             }
-            // A dead pane must say how to come back: Enter starts a new shell
-            // (see Terminal::restart). Without this the pane looked hung after
-            // `exit`, because nothing on screen named the way out.
             if !terminal.refused {
                 text.push_str(" \u{b7} ");
                 text.push_str(&lang.tr("right.terminal.restartHint"));
             }
-            // A pane that is already speaking says what the spec answered too:
-            // the refusal to confine, or the tier the shell actually ran under.
-            // The policy-off sentence was already added above; it is not a
-            // backend limitation and must not be dressed as one.
             if terminal.sandbox_off.is_none() {
                 if let Some(note) = terminal.sandbox_note() {
                     text.push_str(" \u{b7} ");
@@ -6097,12 +5624,6 @@ impl Shell {
 
     /// The Start screen as Finder's Applications page: the category tabs, then
     /// a grid of item cards for the panes and the open documents.
-    ///
-    /// The grid is the point. The old Start screen was a centred column of
-    /// 380px cards, so at any useful panel height a handful of panes filled it
-    /// and the rest required scrolling; square cards give three or four columns
-    /// at the same width, and the category row plus the top search field narrow
-    /// the grid without leaving the page.
     fn right_start(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.state.lang;
         let (card_w, gap) = self.start_card_size();
@@ -6142,9 +5663,6 @@ impl Shell {
             .gap(px(gap));
         let mut shown = 0usize;
         if scope != RightSearchScope::Documents {
-            // Extension panels contribute their own launcher tiles, grouped
-            // just before the Tasks tray. Read from the cached right-pane view
-            // so a render never pays for a host scan.
             let extension_tiles = self
                 .right_extension_panels
                 .as_ref()
@@ -6310,11 +5828,6 @@ impl Shell {
     }
 
     /// The launcher's automatically maintained recent rows.
-    ///
-    /// The section is filtered by the same scope and query as the grid, so a
-    /// reader searching "bos" sees the workspace as well as matching panes. The
-    /// rows are runtime records, not favorites; the only control is removing
-    /// one, which is offered behind the row's own menu.
     fn start_recent_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
         let now = agent::capability::unix_ms();
@@ -6662,10 +6175,6 @@ impl Shell {
     }
 
     /// The launcher's semantic colour and glyph for one pane.
-    ///
-    /// Colour is not decoration: it is the fast path to the right tile in a grid
-    /// the reader scans, so each family keeps one hue (files blue, terminal green,
-    /// browser violet, extensions amber, federation teal, tasks blue).
     fn start_card_meta(tab: RightTab) -> (IconName, u32) {
         const VIOLET: u32 = 0x7C5CFC;
         const AMBER: u32 = 0xE8912D;
@@ -6683,10 +6192,6 @@ impl Shell {
     }
 
     /// One Start card, as an Applications-style icon tile.
-    ///
-    /// The tile is the whole target: a 26px glyph over the pane's name, with
-    /// the shortcut underneath when one is bound. That is what lets three
-    /// columns fit in the default panel where the old 380px rows fit one.
     fn right_start_card(
         &self,
         tab: RightTab,
@@ -6697,9 +6202,6 @@ impl Shell {
         let label = lang.tr(tab.key());
         let description = lang.tr(tab.description_key());
         let (glyph, tint) = Self::start_card_meta(tab);
-        // A pane with no key binding draws no hint: the shortcut is a fact
-        // about the shell, and printing one nothing dispatches would be the
-        // exact "control that only looks wired" this crate refuses.
         let hint = match tab {
             RightTab::Files => Some("\u{2318}P"),
             RightTab::Diff => None,
@@ -6892,18 +6394,9 @@ impl Shell {
 
     /// The Workspace Files pane: one full-width surface, the tree or the
     /// document, with only the chrome that surface needs.
-    ///
-    /// Measured from the reference's own dock: an open document takes the whole
-    /// panel and the tree comes back through the Files chip. A document's
-    /// surface is the editor and nothing else - the tab chip already names the
-    /// file and cmd-s saves it, so a path bar and a save button over it would
-    /// only repeat what the reader already has.
     fn files_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pane = div()
             .debug_selector(|| String::from("files-pane"))
-            // cmd-alt-m: the keyboard path to a comment, so a reader marking
-            // code does not have to find the + first. It bubbles here from the
-            // focused editor.
             .on_action(cx.listener(|this, _: &AddComment, _window, cx| {
                 this.open_comment_card(cx);
             }))
@@ -6925,11 +6418,6 @@ impl Shell {
                     self.files.active_tab().is_none() && self.files.new_file_open,
                     |pane| pane.child(self.files_new_row(cx)),
                 )
-                // A rename is its own row rather than a tenant of the create
-                // row: arming one from a tree row has to show the field whether
-                // or not the create field happens to be open. It used to be
-                // nested inside it, so the pencil set a flag nothing drew and a
-                // rename could not be typed at all.
                 .when(
                     self.files.active_tab().is_none() && self.files.renaming.is_some(),
                     |pane| pane.child(self.files_rename_row(cx)),
@@ -6982,18 +6470,8 @@ impl Shell {
     }
 
     /// The 38px header bar, plus the rename row while one is in flight.
-    ///
-    /// The new-file field that used to sit here as a permanent strip is gone:
-    /// the reader asks for it with a double-click on the tree's blank space
-    /// (see [`Shell::blank_double_clicked`]), so the tree's own chrome is just
-    /// the path and its tools.
     fn files_header(&self, root: &Path, cx: &mut Context<Self>) -> impl IntoElement {
         let path = root.display().to_string();
-        // The header itself is the reference's measured 38px bar: path on the
-        // left, tools on the right, a .5px rule under it. The new-file and
-        // rename fields no longer ride here — the gesture that summons them
-        // lives on the tree's blank space (see [`Shell::blank_double_clicked`]),
-        // so this bar stays the measured 38px and nothing more.
         div()
             .debug_selector(|| String::from("files-header"))
             .flex_none()
@@ -7025,11 +6503,6 @@ impl Shell {
                             .text_ellipsis()
                             .whitespace_nowrap(),
                     )
-                    // A status query that failed (jj missing from the
-                    // launching app's PATH, a killed command, a broken
-                    // checkout) leaves the tree with no badges; that silence
-                    // reads as "this workspace has no changes". One chip
-                    // carries the reason.
                     .when_some(self.files.vcs.error.clone(), |bar, error| {
                         bar.child(
                             div()
@@ -7081,11 +6554,6 @@ impl Shell {
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.files.changed_only = !this.files.changed_only;
                                         if this.files.changed_only {
-                                            // Asking to see changes is an explicit
-                                            // request: it overrides a collapse for the
-                                            // folders that hold one, so the filter
-                                            // cannot hide the rows it exists to show.
-                                            // A later collapse is remembered again.
                                             this.files.collapsed.clear();
                                             this.expand_changed_dirs();
                                         }
@@ -7145,11 +6613,6 @@ impl Shell {
 
     /// The new-file field, shown only after a double-click on the tree's blank
     /// space.
-    ///
-    /// The permanent manage strip is gone: creating a file is a gesture, not
-    /// chrome that sits on screen. This row is that gesture made visible, and
-    /// it carries the same rename field below it when a rename is in flight so
-    /// both mutations share one place to type.
     fn files_new_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.state.lang;
         div()
@@ -7267,10 +6730,6 @@ impl Shell {
 
     /// The directory tree: the workspace root's entries, each expanded branch
     /// nested under its parent at 18px a level.
-    ///
-    /// Measured from the reference's own FilesBody: nested `.level` lists with
-    /// `.level .level { padding-left: 18px }`. The walk is depth-first over
-    /// cached listings only, so a keystroke never touches the filesystem.
     fn files_listing(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = div()
             .id("files-list")
@@ -7317,9 +6776,6 @@ impl Shell {
                 }
             }
         }
-        // Deleted files have no filesystem row; keep them visible under the
-        // nearest directory that still exists. Their row is a ghost: the badge
-        // opens the diff, and the row cannot be opened as a document.
         let existing: std::collections::HashSet<&Path> =
             entries.iter().map(|(_, rel, _)| rel.as_path()).collect();
         let mut ghosts: Vec<(PathBuf, usize)> = self
@@ -7360,10 +6816,6 @@ impl Shell {
         for ((path, depth), row) in ghosts.iter().zip(ghost_rows.iter_mut()) {
             entries.push((row, path.clone(), *depth));
         }
-        // Every row is exactly FILES_ROW_H tall, so the tree paints the band
-        // around the viewport and stands the rest in two spacers: a fully
-        // expanded workspace used to build one row element per visible entry on
-        // every repaint, however little of it the column could show.
         let view_h = f32::from(self.files.scroll.bounds().size.height);
         let view_h = if view_h > 0.0 {
             view_h
@@ -7381,12 +6833,6 @@ impl Shell {
         if trailing > 0.0 {
             list = list.child(files_spacer(trailing));
         }
-        // A double-click on the space below the last row asks for a new file
-        // there. gpui exposes no on_double_click, and its ClickEvent's
-        // click_count is unreliable for a synthesized press, so the pane reads
-        // the gesture itself: two presses close together in time and space.
-        // The blank div fills the pane's remaining height, so the gesture has
-        // somewhere to land that is never a row.
         list.child(
             div()
                 .id("files-blank")
@@ -7410,19 +6856,11 @@ impl Shell {
                         }
                         None => false,
                     };
-                    // A double-click consumes the press it was built from, so
-                    // the next click starts a fresh sequence rather than reading
-                    // as yet another double-click. The same reset applies when
-                    // a lone press closes the field, so the reader's next
-                    // double-click isn't mistaken for a single.
                     let consumed = is_double || this.files.new_file_open;
                     this.files.last_blank_press = if consumed { None } else { Some((here, now)) };
                     if is_double {
                         this.blank_double_clicked(window, cx);
                     } else if this.files.new_file_open {
-                        // A lone press on blank space retires the new-file
-                        // field, so the tree stays quiet when the reader is
-                        // just clearing the gesture away.
                         this.files.new_file_open = false;
                         cx.notify();
                     }
@@ -7431,13 +6869,6 @@ impl Shell {
     }
 
     /// One row of the tree, with the actions that appear on hover.
-    ///
-    /// Measured from the reference's own `.row`: `padding: 5px 10px`, a 6px
-    /// gap, and a `radius-md` rounded hover fill. The height is left to the
-    /// 13px/1.5 line box rather than pinned, so a bigger system font grows the
-    /// row instead of clipping inside it. A directory carries a chevron that
-    /// turns with its branch, and `depth` sets the 18px-per-level indent the
-    /// reference nests its lists with.
     fn files_tree_row(
         &self,
         row: &files::Row,
@@ -7454,11 +6885,6 @@ impl Shell {
         let rel_rename = rel.to_path_buf();
         let rel_delete = rel.to_path_buf();
         let rel_toggle = rel.to_path_buf();
-        // Element ids and the hover group key on the whole path: two branches
-        // can hold a file of the same name, and a duplicated id shares one
-        // element state between them - the hover fill and both action groups
-        // would light up together. The debug selector stays name-based, which
-        // is what the click tests address.
         let rel_key = rel.to_string_lossy().to_string();
         let group = SharedString::from(format!("file-{rel_key}"));
         let row_id = SharedString::from(format!("file-row-{rel_key}"));
@@ -7485,9 +6911,6 @@ impl Shell {
             .rounded(px(theme::RADIUS_SM))
             .pl(px(10.0 + 18.0 * depth as f32))
             .pr(px(10.0))
-            // Exact by construction: the tree's window places a row it does not
-            // build by this stride, so the row may not take its height from the
-            // line box.
             .h(px(FILES_ROW_H))
             .flex_none()
             .flex()
@@ -7568,9 +6991,6 @@ impl Shell {
                     .flex_row()
                     .items_center()
                     .gap(px(2.0))
-                    // A directory has nothing to compare, so the action is a file's
-                    // only. It is the pane's entry point: the Diff tab alone can
-                    // never load anything, because a comparison needs a FILE.
                     .when(!dir, |strip| {
                         strip.child(
                             div()
@@ -7660,11 +7080,6 @@ impl Shell {
     }
 
     /// One open file's chip, drawn in the panel's own tab strip.
-    ///
-    /// A chip carries the file's own name, the dirty dot when its buffer has
-    /// changes, and the close that drops it. Pressing a chip focuses that tab
-    /// rather than reopening the file, which is what makes the strip a strip
-    /// and not a list of buttons.
     fn files_tab_chip(
         &self,
         index: usize,
@@ -7672,9 +7087,6 @@ impl Shell {
         width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // The document is only "on screen" while Files holds the body: another
-        // pane can be up with the same buffer still open, and a chip painted as
-        // selected then would name a body the reader cannot see.
         let selected = self.right.tab == Some(RightTab::Files) && self.files.active == Some(index);
         let name = tab.label();
         let chip_name = name.clone();
@@ -7814,10 +7226,6 @@ impl Shell {
     }
 
     /// Show the active Markdown tab's rendered document, or its source.
-    ///
-    /// The manual switch is the strip's control: turning the preview ON puts
-    /// the source-anchored surfaces away, because a comment panel pointing at
-    /// lines cannot be read over a rendered document.
     pub(crate) fn toggle_preview(&mut self, cx: &mut Context<Self>) {
         let Some(rel) = self.files.active_tab().map(|tab| tab.rel.clone()) else {
             return;
@@ -7892,10 +7300,6 @@ impl Shell {
     }
 
     /// Re-parse a tab's document from its live buffer.
-    ///
-    /// The buffer, not the disk: a reader who edited the source and switched to
-    /// the preview expects to read what they just wrote, and the preview must
-    /// not resurrect the saved text behind their back.
     fn refresh_document(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(editor) = self
             .files
@@ -7924,21 +7328,12 @@ impl Shell {
         {
             self.set_preview(&rel, false, cx);
         }
-        // The card is the write surface and the thread panel is the reading one,
-        // so raising the card does not also open the drawer: the drawer would
-        // take the code's height for a list the reader did not ask to see.
         self.files.comment_open = true;
         cx.notify();
     }
 
     /// One mark per comment on the editor's left edge, at the line it is
     /// pinned to.
-    ///
-    /// This is the browsing half of a comment: a reader scrolling a file sees
-    /// where the remarks are without opening anything, and a press puts that
-    /// remark into the thread panel under the code instead of covering the code
-    /// it is about. Resolved remarks keep a faint mark so the history stays
-    /// findable, and the mark the reader is reading grows.
     fn note_rail(&self, rel: &Path, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(tab) = self.files.active_tab() else {
             return Vec::new();
@@ -7950,11 +7345,6 @@ impl Shell {
         if notes.is_empty() {
             return Vec::new();
         }
-        // The decoration collection already tracks every commented range through
-        // the buffer's own edits, so the ordinary path reads NO text: the ranges
-        // it holds are the line positions, in the same order the notes were
-        // synced into it. A note added without that sync (a test, a sidecar read
-        // before the first frame) falls back to measuring the buffer once.
         let ranged: Vec<(usize, std::ops::Range<usize>)> = match tab.decorations.clone() {
             Some(collection) if !tab.note_marks.is_empty() => collection
                 .get_ranges(cx)
@@ -8052,20 +7442,10 @@ impl Shell {
     }
 
     /// The comment the reader is reading, docked under the code.
-    ///
-    /// The panel is a sibling of the editor and not an overlay: a card that
-    /// covers the line it describes is the one thing a comment surface cannot
-    /// ask a reader to accept, and a docked panel keeps every control
-    /// hit-testable at the panel's narrowest width. It carries the quote, the
-    /// remark, and the three things a comment is for - ask the model, resolve
-    /// it, or delete it.
     fn note_thread(&self, rel: &Path, cx: &mut Context<Self>) -> Option<AnyElement> {
         let index = self.files.focus_note?;
         let note = self.files.notes.on(rel).get(index)?.clone();
         let lang = self.state.lang;
-        // The excerpt is cached when the note is focused and refreshed by the
-        // editor's Change event: a frame must not clone the whole file to draw
-        // a three-line quote.
         let quote = match &self.files.thread_quote {
             Some((quote_rel, quote_index, text)) if quote_rel == rel && *quote_index == index => {
                 text.clone()
@@ -8282,11 +7662,6 @@ impl Shell {
         if range.start >= range.end {
             return None;
         }
-        // The control rides a line of the selection that the viewport actually
-        // holds, so it follows the marks through a scroll instead of vanishing
-        // with them. `anchor_line` names that line; its own slice of the
-        // selection is the box to centre on, and `document_point` converts that
-        // box's window coordinates into the editor's.
         let text = state.value();
         let rows = state.visible_row_range()?;
         let line = anchor_line(text.as_ref(), &range, &rows)?;
@@ -8295,17 +7670,11 @@ impl Shell {
             .find('\n')
             .map(|at| start + at)
             .unwrap_or(text.len());
-        // The part of the selection on that line. A selection that stops at the
-        // line break leaves an empty slice there, so the line's first character
-        // becomes the anchor instead of a zero-width box.
         let from = range.start.max(start).min(line_end);
         let to = range.end.min(line_end).max(from + 1).min(text.len());
         let bounds = state
             .range_to_bounds(&(from..to))
             .or_else(|| state.range_to_bounds(&(start..(start + 1).min(text.len()))))?;
-        // The element's VIEWPORT box (before the editor's own scroll is folded
-        // into it), which is what the overlay's parent is measured from. A box
-        // with no size yet has no frame to place a control in.
         let editor = viewport_box(state);
         if f32::from(editor.size.width) <= 1.0 || f32::from(editor.size.height) <= 1.0 {
             return None;
@@ -8329,11 +7698,6 @@ impl Shell {
                 .cursor_pointer()
                 .hover(|s| s.opacity(0.85))
                 .child(icon(IconName::Plus, 12.0, theme::page()))
-                // The press routes: this is the control a reader actually presses,
-                // and doing so is what surfaced the duplicate-field crash. The
-                // harness cannot drive it - a synthetic press through the focused
-                // editor lands on the editor - so the tests call the action it
-                // fires and assert the control is on screen and on the selection.
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.open_comment_card(cx);
                 }))
@@ -8366,11 +7730,6 @@ impl Shell {
             text
         };
 
-        // The card hangs directly under the lines being commented, the way the
-        // reference puts it: `range_to_bounds` gives the selection's own box, so
-        // the card starts one gap below its bottom edge. The box is in window
-        // space, so it is converted into the editor's before it is used as a
-        // `top()` - the same conversion the + uses.
         let selection_bottom = self
             .files
             .active_tab()
@@ -8383,15 +7742,9 @@ impl Shell {
                 if height <= 1.0 {
                     return None;
                 }
-                // The BOTTOM edge, from the normalised corners: the kit's box
-                // has a negative height when the range ends on a shorter line,
-                // and adding that put the card above the lines it describes.
                 let top = selection.origin.y.min(selection.bottom_right().y);
                 let bottom = selection.origin.y.max(selection.bottom_right().y);
                 let below = f32::from(bottom - editor_box.origin.y) + 8.0;
-                // The card must not be cut by the pane it is drawn in: a
-                // selection near the bottom flips the card above itself instead
-                // of opening a surface whose buttons sit off screen.
                 Some(if below + CARD_ROOM <= height {
                     below
                 } else {
@@ -8403,17 +7756,11 @@ impl Shell {
         div()
             .debug_selector(|| String::from("files-comment-card"))
             .absolute()
-            // Over the document's text area, so it must take the pointer ahead of
-            // the editor: without this the focused input ate every press and the
-            // card's own buttons never fired.
             .occlude()
             // Beside the lines when the editor can say where they are, and at the
             // top otherwise (a tab with no editor, or before the first layout).
             .when_some(selection_bottom, |card, top| card.top(px(top)))
             .when(selection_bottom.is_none(), |card| card.top(px(20.0)))
-            // Left and right bounds instead of a fixed width: a 460px card anchored
-            // at the panel's left edge ran past the window, which put its buttons
-            // off screen - the probe put Comment at x=1850 in a 1640 window.
             .left(px(theme::RIGHT_PAD + 24.0))
             .right(px(16.0))
             .flex()
@@ -8514,11 +7861,6 @@ impl Shell {
                                         theme::page(),
                                     ))
                                     .on_click(cx.listener(move |this, _event, window, cx| {
-                                        // Comment pins the remark and asks about
-                                        // it in one press. Only the remarks that have
-                                        // not gone out yet travel, and the send goes
-                                        // through the composer's own submit path, so
-                                        // it queues behind a running turn.
                                         this.pin_note(window, cx);
                                         this.send_unsent_notes(&send_rel, window, cx);
                                         this.files.comment_open = false;
@@ -8530,11 +7872,6 @@ impl Shell {
             )
     }
     /// The drawer that lists a file's comments, in the order they were pinned.
-    ///
-    /// It is a list and not a second place to write: the card over the code is
-    /// where a comment is composed, so the drawer's job is to show what is
-    /// there, to move the reader to each remark, and to send the open ones to
-    /// the model as one review.
     fn files_notes(&self, rel: &Path, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.state.lang;
         let notes = self.files.notes.on(rel);
@@ -8735,9 +8072,6 @@ impl Shell {
                     ),
             )
             .child(
-                // A long review scrolls inside its own 168px plate instead of
-                // taking the document's height: the drawer is a roster, not the
-                // surface the reader is working on.
                 div()
                     .id("files-notes-list")
                     .debug_selector(|| String::from("files-notes-list"))
@@ -8758,11 +8092,6 @@ impl Shell {
     }
 
     /// The rendered document a Markdown tab shows instead of its source.
-    ///
-    /// The kit's markdown view is the same renderer the transcript uses, so a
-    /// document reads here exactly as it reads in a reply. It scrolls on its
-    /// own and is selectable, and it is read-only by contract: the source stays
-    /// the editable truth behind the strip's preview control.
     fn files_preview(&self, document: &Entity<TextViewState>) -> Div {
         div()
             .debug_selector(|| String::from("files-preview"))
@@ -8791,10 +8120,6 @@ impl Shell {
     }
 
     /// The rasterized picture an SVG tab previews.
-    ///
-    /// The source stays one switch away: an SVG is text, and the editor is where
-    /// it is edited, but the pane opens on the drawing because that is what a
-    /// reader opening a picture asked for.
     fn files_svg(&self, svg: &SvgPreview) -> Div {
         let caption = format!(
             "{} × {} · {}",
@@ -8831,11 +8156,6 @@ impl Shell {
 
     /// The editor over the active tab: the file's own header, then the body.
     /// Absent when no tab is open, which leaves the tree the full width.
-    ///
-    /// The surface is the editor and nothing else - the tab chip already names
-    /// the file, the dirty dot rides the chip, and cmd-s saves - so the bar
-    /// that used to repeat the path and carry a save button is gone, and the
-    /// action handler below is the whole save affordance.
     fn files_editor(&self, root: &Path, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.state.lang;
         let Some(open) = self.files.active_tab() else {
@@ -8892,34 +8212,16 @@ impl Shell {
                             .py(px(6.0))
                             .border_1()
                             .border_color(rgb(theme::border_soft()))
-                            // The kit editor draws its own bordered surface and
-                            // sizes it to the content, so a SHORT file was a short
-                            // box with the rest of the pane empty. Stretching it is
-                            // what makes the pane read as a document.
                             .child(
                                 div()
                                     .debug_selector(|| String::from("files-editor-fill"))
-                                    // The frame around this is a plain block, so a
-                                    // flex child here had nothing to grow in and
-                                    // collapsed to the editor's own content height
-                                    // (58px for a three-line file). A full height
-                                    // is the fact, not a flex share.
                                     .h_full()
                                     .min_h_0()
                                     .w_full()
                                     .flex()
                                     .flex_col()
-                                    // The parent every document-anchored overlay is
-                                    // measured against: the kit answers text boxes in
-                                    // WINDOW space, so the overlay container has to be
-                                    // the editor box for `document_point` subtraction
-                                    // to be the whole conversion.
                                     .relative()
                                     .child(Editor::new(editor).h_full().w_full())
-                                    // Pinned notes, the + that follows a selection and
-                                    // the review card come LAST so they paint over the
-                                    // document: added before the editor they were drawn
-                                    // UNDER it, and the editor swallowed their presses.
                                     .children(self.note_rail(&rel, cx))
                                     .children(self.comment_plus(cx))
                                     .when(self.files.comment_open, |fill| {
@@ -8954,9 +8256,6 @@ impl Shell {
                             }
                             pane = pane.child(stack);
                         }
-                        // The tab's path must resolve inside the root; if it no
-                        // longer does, say so rather than handing the image pane
-                        // an empty path it silently draws nothing for.
                         None => {
                             pane = pane.child(
                                 txt(
@@ -9000,15 +8299,6 @@ impl Shell {
 }
 
 /// The last press inside the page, so its release can carry the same count.
-///
-/// The count itself is the PLATFORM's (`MouseDownEvent::click_count`, which is
-/// AppKit's own `clickCount`): it is measured in window coordinates against
-/// the real double-click interval and point, so a viewport resize between the
-/// two presses cannot break it. The pane used to time the count itself in PAGE
-/// coordinates, and MEASURED, a resize that moved the page point from
-/// (500, 350) to (240, 502) between two presses reset the count to one - an
-/// ordinary double click never became a `dblclick`. The stored button keeps a
-/// right press from continuing a left press's count.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BrowserClick {
     /// The button this count belongs to.
@@ -9018,20 +8308,10 @@ pub(crate) struct BrowserClick {
 }
 
 /// The least time between two viewport overrides the pane applies.
-///
-/// A resize is a CDP round trip, so a pane drag must not send one per frame.
-/// 150 ms reflows the page at a rate the eye reads as continuous during a
-/// drag and catches the final size within one window after it stops; the
-/// override itself runs off the UI thread.
 pub(crate) const BROWSER_RESIZE_EVERY: std::time::Duration = std::time::Duration::from_millis(150);
 
 impl BrowserClick {
     /// The count a press of `button` carries, given the platform's count.
-    ///
-    /// A press of a different button starts a new sequence at one, because a
-    /// right press must not turn the page's next left click into a double. The
-    /// platform's count is bounded at three: the page's own events only name
-    /// 1, 2 and 3.
     pub(crate) fn press(
         previous: Option<&BrowserClick>,
         button: MouseButton,
@@ -9053,10 +8333,6 @@ impl BrowserClick {
 }
 
 /// The CDP button for a GPUI button, or `None` for a navigation button.
-///
-/// The pane registers the three pointer buttons; a navigation button (back or
-/// forward) has no page event, and forwarding it as a left click would put a
-/// press on the page the reader never made.
 fn pointer_button(button: MouseButton) -> Option<PointerButton> {
     match button {
         MouseButton::Left => Some(PointerButton::Left),
@@ -9067,12 +8343,6 @@ fn pointer_button(button: MouseButton) -> Option<PointerButton> {
 }
 
 /// Map a window point to PAGE coordinates inside `bounds`.
-///
-/// `clamp` is the captured-pointer case: a release that lands outside the
-/// frame is still a release the page must see, at the frame's edge, so the
-/// gesture ends where the pointer left the page rather than staying pressed
-/// forever. Without it an outside point is `None` (the press was not the
-/// page's).
 fn page_point(
     bounds: Bounds<Pixels>,
     viewport: (u32, u32),
@@ -9090,9 +8360,6 @@ fn page_point(
     } else if x < 0.0 || y < 0.0 || x > width || y > height {
         return None;
     }
-    // CDP aims input in the capture's DEVICE pixels: the CSS viewport times
-    // the window's scale. Without the scale a Retina drag lands at half the
-    // page the reader sees.
     Some((
         x * viewport.0 as f32 / width * scale,
         y * viewport.1 as f32 / height * scale,
@@ -9100,10 +8367,6 @@ fn page_point(
 }
 
 /// The CDP modifier mask for a keystroke.
-///
-/// The protocol's bits are Alt 1, Ctrl 2, Meta 4, Shift 8. The pane forwards
-/// the physical modifiers it received, which is why Cmd on macOS becomes Meta
-/// and Ctrl elsewhere becomes Ctrl without a platform branch here.
 fn chord_modifiers(modifiers: &gpui::Modifiers) -> u32 {
     let mut bits = 0;
     if modifiers.alt {
@@ -9122,24 +8385,9 @@ fn chord_modifiers(modifiers: &gpui::Modifiers) -> u32 {
 }
 
 /// How much further a mouse notch travels than a trackpad's own delta.
-///
-/// The same rule and the same number as the transcript's wheel (`MOUSE_GAIN`):
-/// a wheel sends whole LINES, one coarse detent, while a trackpad sends precise
-/// pixels that already carry momentum. Gaining the coarse one makes a notch a
-/// comfortable step; gaining the precise one would fight the hardware.
 const BROWSER_WHEEL_GAIN: f32 = 2.0;
 
 /// One wheel event's page point and deltas, in CDP's own sign.
-///
-/// GPUI hands a delta the way its own scroller consumes it: positive moves the
-/// CONTENT down, which is the reader scrolling UP. CDP's `mouseWheel` is the
-/// opposite - a positive `deltaY` scrolls the page DOWN - so forwarding the
-/// window's number unchanged scrolls every page backwards. Both axes are
-/// negated here, which is why this is a function a test can pin rather than a
-/// sign in the middle of a handler.
-///
-/// The point is CLAMPED into the frame: a wheel delivered at the pane's edge is
-/// still a wheel over the page, and CDP would otherwise aim it at nothing.
 fn page_wheel(
     bounds: Bounds<Pixels>,
     viewport: (u32, u32),
@@ -9159,11 +8407,6 @@ fn page_wheel(
 }
 
 /// The engine's name for a named (non-text) key.
-///
-/// Modifiers are deliberately NOT folded into the name: the pane has the
-/// physical mask and [`crate::browser::engine::Engine::press_with`] carries it,
-/// so Shift+Arrow extends a selection and Cmd/Ctrl+Arrow jumps a line the way
-/// they do in a browser. `None` means the key's meaning is its text.
 fn named_key(key: &str) -> Option<&'static str> {
     Some(match key {
         "enter" => "enter",
@@ -9184,17 +8427,6 @@ fn named_key(key: &str) -> Option<&'static str> {
 }
 
 /// The text a keystroke carries, when it is text the page should receive.
-///
-/// Three rules, and each is a defect without it:
-///
-/// - Control and Cmd chords are accelerators, not text. The ones the pane owns
-///   have already been delivered as chords; the rest belong to the application.
-/// - Alt is usually an accelerator too (`Option`+`f` is a menu key on many
-///   layouts), so an Option chord whose character is the key itself is not
-///   text.
-/// - Alt that PRODUCES a different character is composition - macOS `Option`+`a`
-///   is `a` with the character `å` - and dropping it means no Option-composed
-///   character can be typed into a page at all.
 fn typed_text(keystroke: &Keystroke) -> Option<&str> {
     if keystroke.modifiers.control || keystroke.modifiers.platform {
         return None;
@@ -9238,12 +8470,6 @@ fn zoom_button(
 
 /// Handle the editing chords the pane owns: Cmd/Ctrl+C, +V, +X, +A, +Z and
 /// +F.
-///
-/// Returns whether the chord belonged to the page, so the caller stops before
-/// treating the letter as text. This is the ONLY place bsh touches the
-/// clipboard: paste reads it because the reader pressed paste and hands the
-/// string to the page's own paste event, and copy/cut write the page's own
-/// selection back. Nothing is injected at any other moment.
 fn browser_shortcut(
     keystroke: &Keystroke,
     engine: &crate::browser::engine::Engine,
@@ -9321,11 +8547,6 @@ impl Shell {
     }
 
     /// Whether the terminal's native surface should be on screen this frame.
-    ///
-    /// Three facts decide it: the panel is open on the Terminal tab, and no
-    /// full-window overlay (the settings dialog, the image lightbox) is up.
-    /// The surface is a layer of the window's view, so an overlay would be
-    /// painted UNDER it if the terminal stayed visible.
     pub(crate) fn terminal_surface_wanted(&self) -> bool {
         self.right.open
             && self.right.tab == Some(RightTab::Terminal)
@@ -9335,12 +8556,6 @@ impl Shell {
 
     /// Show `tab` in the panel, taking the terminal's native layer down when
     /// the body becomes something else.
-    ///
-    /// Every open path except `open_right_tab` (which may also have to spawn
-    /// the surface) goes through this: the terminal is a layer of the window's
-    /// view, so it has to be hidden explicitly or it keeps painting over the
-    /// pane that replaced it.
-    /// Record one panel opening in the launcher's automatic recent list.
     fn record_panel_recent(&mut self, tab: RightTab) {
         let label = self.state.lang.tr(tab.key());
         let detail = self.state.lang.tr(tab.description_key());
@@ -9377,11 +8592,6 @@ impl Shell {
     }
 
     /// Bring one already-open tab to the front.
-    ///
-    /// The tab press path: unlike opening a pane for the first time, this never
-    /// spawns a terminal or pre-warms a browser; it only restores the surface
-    /// the tab owns. A hidden terminal view is a window layer, so it has to be
-    /// made visible explicitly when its tab is chosen.
     pub(crate) fn activate_pane(&mut self, tab: RightTab, cx: &mut Context<Self>) {
         self.show_right_tab(tab, cx);
         if tab == RightTab::Terminal
@@ -9393,11 +8603,6 @@ impl Shell {
     }
 
     /// Open an extension panel as its own dedicated tab in the strip.
-    ///
-    /// The launcher tile's path: the panel gets a tab labelled with its title,
-    /// exactly the way Files gets one, and the body shows the panel directly
-    /// with no picker. An already-open tab is brought to the front instead of
-    /// rebuilt, so its live card and drill-down survive the press.
     pub(crate) fn open_extension_panel_tab(
         &mut self,
         panel_id: &str,
@@ -9433,10 +8638,6 @@ impl Shell {
     }
 
     /// Bring one open extension tab to the front.
-    ///
-    /// The extension tab's press path: the built-in pane is handed back (`tab`
-    /// becomes None) and the terminal's native layer goes down, the same way
-    /// choosing any other tab leaves the surface it replaces.
     pub(crate) fn activate_extension_tab(&mut self, panel_id: &str, cx: &mut Context<Self>) {
         if !self.right.extension_tabs.contains_key(panel_id) {
             return;
@@ -9502,9 +8703,6 @@ impl Shell {
     }
 
     /// Reveal or hide the seam's bar.
-    ///
-    /// The pointer moving onto the strip turns it on, and the column's own move
-    /// turns it off again - the same pair the content column's handles use.
     pub(crate) fn hover_right_seam(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.right_hover != on {
             self.right_hover = on;
@@ -9516,10 +8714,6 @@ impl Shell {
     /// dragged preference against the space the row has left, the same way the
     /// sidebar's is.
     pub(crate) fn right_panel_w(&self) -> f32 {
-        // The panel shares the row with the sidebar and the chat, so the space
-        // it may claim is the window less the sidebar - not the window. The
-        // reference's own `rightPanel: cols.right` and `sidebar: cols.sidebar`
-        // sum to the same quantity: the share is a share of the row.
         let taken = if self.sidebar_folded() {
             0.0
         } else {
@@ -9527,19 +8721,12 @@ impl Shell {
         };
         let available = (self.viewport_w - taken).max(theme::RIGHT_PANEL_MIN);
         if self.right.maximized {
-            // Every pixel the sidebar is not using: the maximised panel is the
-            // reader saying "this is the thing I am working in", and the header
-            // still carries the control that gives the space back.
             return available;
         }
         theme::right_panel_width_at(available, self.right.user_w)
     }
 
     /// Open a pane from the Start screen or the tab strip.
-    ///
-    /// Files is the pane that has to work now; the other two take the tab and
-    /// say they are not built, which is what tells a reader pressing Terminal
-    /// that they did press it.
     pub(crate) fn open_right_tab(
         &mut self,
         tab: RightTab,
@@ -9555,9 +8742,6 @@ impl Shell {
         self.right.catalog_open = false;
         self.record_panel_recent(tab);
         if tab == RightTab::Tasks {
-            // One store read per open, never per frame. Peer delegations are
-            // read from the same reload the federation pane uses, so the tree
-            // can distinguish a peer from a local child without inventing one.
             *self.right.tasks.borrow_mut() = None;
             self.reload_federation_quiet();
         }
@@ -9570,17 +8754,7 @@ impl Shell {
         if tab == RightTab::Terminal {
             if self.right.terminal.is_none() {
                 let cwd = self.state.workspace_root().unwrap_or_default();
-                // The SAME spec the shell tool runs under, derived from the
-                // live policy and the effective permission. A native libghostty
-                // surface owns its own PTY, so the sandbox cannot join the
-                // shell: the model records that answer and the status line says
-                // it.
                 let spec = self.state.sandbox_spec("terminal");
-                // The policy that released it, in the same precedence the build
-                // applies: the settings master switch wins over a preset's arm,
-                // and a permission release sets neither. The sentence is passed
-                // BEFORE the spawn, because it overrides BSH_SANDBOX for the
-                // shell itself and not only the status line.
                 let sandbox = self.state.effective().sandbox;
                 let off = if sandbox.off_by_settings {
                     Some((
@@ -9645,27 +8819,14 @@ impl Shell {
         // Begin here, not on the worker: the press has to have an answer before
         // the request exists, or the pane looks inert for a frame or two.
         let seq = handle.mutate(|browser| browser.begin(&url));
-        // The capture on screen pictures the page this navigation replaces, so
-        // it leaves with it. Otherwise a pre-warm's `about:blank` whiteness, or
-        // the previous page, stands in for the one being loaded. The tile is
-        // released by the next render, the same way a replaced frame is.
         if let Some(previous) = self.browser_render.take() {
             self.browser_render_stale.push(previous);
         }
         self.browser_refresh_pane();
         cx.notify();
-        // The FIRST navigation from the address bar has no view yet: the render
-        // builds one from the address this call just set. Spawning the
-        // text/CDP load here would start Chromium for a page the view is about
-        // to render, and where Chromium cannot start it replaced the page with
-        // the text view - which is what made the first Enter look inert.
         if self.browser_webview.is_none() && !cfg!(test) {
             return;
         }
-        // The native view is the page: load it there and stop. The HTTP fetch
-        // below feeds the TEXT model the agent tools read; the reader's pane
-        // does not need it, and its failures would draw a banner over a page
-        // that actually loaded.
         if let Some(webview) = self.browser_webview.clone()
             && (url.starts_with("http://") || url.starts_with("https://"))
         {
@@ -9673,16 +8834,9 @@ impl Shell {
             cx.notify();
             return;
         }
-        // The GPUI background executor, not the runner's tokio runtime: this is
-        // work the window started, and it is the executor the test scheduler
-        // can drive deterministically.
         let task = cx.background_executor().spawn({
             let handle = handle.clone();
             let url = url.clone();
-            // The pane reads the frame, which is live while the tool path's
-            // idle window would run: one paint beat after the load event, and
-            // the toolbar, address bar and history buttons keep up with what
-            // is already on screen.
             async move {
                 crate::browser::load(&handle, &url, seq, crate::browser::engine::Settle::Paint)
             }
@@ -9705,11 +8859,6 @@ impl Shell {
     }
 
     /// Build the native browser view, once the Browser tab has a live window.
-    ///
-    /// The view needs a real window and a native child view, so it is built
-    /// from a deferred task rather than during paint. Headless tests keep the
-    /// text/capture path: a native view cannot be exercised there, and the
-    /// suite would be claiming coverage it does not have.
     pub(crate) fn browser_ensure_webview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if cfg!(test) || self.browser_webview.is_some() || self.browser_webview_pending {
             return;
@@ -9717,9 +8866,6 @@ impl Shell {
         if !self.right.open || !matches!(self.right.tab, Some(RightTab::Browser)) {
             return;
         }
-        // Nothing to show yet: a native view on `about:blank` would cover the
-        // pane's empty state (the globe and prompt) with a white rectangle.
-        // The view is built by the first navigation, which sets the address.
         if self
             .state
             .browser
@@ -9740,14 +8886,8 @@ impl Shell {
         if self.browser_webview.is_some() {
             return;
         }
-        // Every navigation reports its URL here, including a link click, a
-        // redirect and a history move, so the address bar follows the page
-        // without asking the view for a URL it cannot always give.
         let nav = self.browser_script.clone();
         let popups = self.browser_script.clone();
-        // A real browser UA: Wry's default is a sparse `AppleWebKit/605.1.15`
-        // with no Safari token, and sites that sniff it serve a stub (MEASURED:
-        // baidu.com answered with a document that had no body at all).
         let user_agent = if cfg!(target_os = "macos") {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
         } else if cfg!(target_os = "windows") {
@@ -9761,9 +8901,6 @@ impl Shell {
                 nav.note_navigation(url);
                 true
             })
-            // A link with `target="_blank"` (or `window.open`) asks for a NEW
-            // window. The pane has one page, so the request is denied and the
-            // URL is loaded here instead - otherwise the click did nothing.
             .with_new_window_req_handler(move |url: String, _features| {
                 popups.note_new_window(url);
                 wry::NewWindowResponse::Deny
@@ -9821,9 +8958,6 @@ impl Shell {
         }
         let visible = self.right.open
             && matches!(self.right.tab, Some(RightTab::Browser))
-            // A native child view is drawn ABOVE the GPUI tree on this
-            // backend, so an open dialog or the tab catalogue would be hidden
-            // behind the page.
             && !self.right.catalog_open
             && matches!(self.state.overlay, crate::state::Overlay::None);
         if let Some(bounds) = self.browser_bounds.get() {
@@ -9850,9 +8984,6 @@ impl Shell {
             self.browser_refresh_pane();
             cx.notify();
         }
-        // Follow a link click or a redirect from the navigation handler. This
-        // never calls `WebView::url()`: that unwraps a nil NSURL before the
-        // first commit, which aborts the process.
         let navigated = self.browser_script.take_navigation();
         if let Some(url) = navigated
             && !url.is_empty()
@@ -9868,21 +8999,7 @@ impl Shell {
     }
 
     /// Start the rendered engine when the Browser tab is first shown.
-    ///
-    /// MEASURED: launching Chromium (process + CDP handshake) takes ~1.3 s in
-    /// a debug build here. A pre-warm
-    /// moves that cost to the moment the pane appears, so the FIRST navigation
-    /// does not pay it. The engine is left with no capture pump (the pump
-    /// starts on the first painted frame), so a pane that is shown and never
-    /// used costs an idle process and nothing else; closing the pane stops it.
     pub(crate) fn browser_prewarm(&mut self, cx: &mut Context<Self>) {
-        // The pane's backend is the native view, built from a frame with a live
-        // window (`browser_ensure_webview`). Nothing is launched here: the CDP
-        // engine remains for the agent tools, which drive a page
-        // programmatically and need the protocol.
-        //
-        // The headless suite still runs on the capture path, so there it still
-        // wants the engine warm.
         if !cfg!(test) {
             return;
         }
@@ -9905,10 +9022,6 @@ impl Shell {
     }
 
     /// Go back, forward or reload through the pane's own controls.
-    ///
-    /// Back and forward restore a cached document, so they ask no policy
-    /// question and make no request; reload is a new navigation and goes
-    /// through the same gate a fresh open does.
     pub(crate) fn browser_history(&mut self, step: isize, cx: &mut Context<Self>) {
         if let Some(webview) = self.browser_webview.clone() {
             if step < 0 {
@@ -9955,11 +9068,6 @@ impl Shell {
     }
 
     /// Fill the address bar from the browser when a navigation moved it.
-    ///
-    /// Only a real change retriggers it: set_value always notifies, and a
-    /// per-frame write would both repaint the field forever and fight a reader
-    /// who is typing. The guard is the URL that was last written, not the
-    /// field's focus.
     pub(crate) fn browser_sync_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.browser_pane.as_ref() else {
             return;
@@ -9974,15 +9082,6 @@ impl Shell {
     }
 
     /// Rebuild the pane's cached view when the browser moved.
-    ///
-    /// Called from render, so it only costs an atomic read on a frame that did
-    /// not change the browser; the clone of a page's text happens once per
-    /// change, not once per frame.
-    /// The Browser pane is going away: stop the engine and forget the frame.
-    ///
-    /// A tab SWITCH only hides the pane (the pump stops, the process stays);
-    /// closing the tab is the reader saying the page is done, so the process
-    /// goes with it rather than idling behind a pane nobody can see.
     pub(crate) fn browser_pane_closed(&mut self) {
         self.right.tab = None;
         self.state.browser.stop_engine();
@@ -10015,11 +9114,6 @@ impl Shell {
 
     /// Keep the rendered page's viewport, capture rate and frame tied to what
     /// is on screen.
-    ///
-    /// This runs on the window's own clock, not per frame: a capture is a
-    /// PNG decode on the engine's pump thread, and the pane only builds a
-    /// @@RenderImage@@ from bytes that already exist. A hidden tab stops the
-    /// pump entirely, so a page nobody is looking at costs nothing.
     pub(crate) fn sync_browser(&mut self, cx: &mut Context<Self>) {
         // The native view first: it is the page the reader sees, and its size,
         // visibility and URL are what the rest of this clock is about.
@@ -10035,9 +9129,6 @@ impl Shell {
         let live = browser.engine_ready();
         let visible = self.right.open && matches!(self.right.tab, Some(RightTab::Browser));
         let mut dirty = false;
-        // The pane's cached view first: the pump's answer below depends on
-        // whether there is a page to capture, and the revision is the only
-        // thing that says the view moved.
         let revision = browser.revision();
         if self.browser_pane.is_none() || revision != self.browser_rev {
             let view = browser.read(|browser| browser.pane_view());
@@ -10047,34 +9138,16 @@ impl Shell {
         }
         if live {
             if let Some(engine) = browser.engine() {
-                // A pane with no document captures nothing. The pre-warm's
-                // `about:blank` would otherwise be probed and PNG-decoded eight
-                // times a second and published as a full-viewport texture this
-                // pane does not draw, which is work nobody asked for.
                 let has_page = self
                     .browser_pane
                     .as_ref()
                     .is_some_and(|view| frame_is_the_page(view.status));
-                // Capture only a SETTLED page. MEASURED: a capture queued while
-                // a page is still loading waits for the renderer for 0.6-1.2 s
-                // and returns a half-painted frame, while the same capture on a
-                // settled page costs 30-120 ms. The last frame stays on screen
-                // for the length of the load, which is what a reader expects.
                 let settled = self
                     .browser_pane
                     .as_ref()
                     .is_some_and(|view| matches!(view.status, crate::browser::Status::Ready));
                 engine.set_streaming(visible && has_page && settled);
                 if visible {
-                    // The viewport follows the geometry the frame is actually
-                    // drawn in, so the page reflows instead of being upscaled.
-                    // A resize is a CDP round trip, so it must not run on the
-                    // render path: the want is recorded here and applied off
-                    // the UI thread, at most one override per tick window, so
-                    // a pane drag reflows at a bounded rate and a settled pane
-                    // still catches the final size. The pump's probe publishes
-                    // the reflow on its next capture, so no dirty flag is
-                    // needed here.
                     if let Some(bounds) = self.browser_bounds.get() {
                         let width = bounds.size.width.as_f32().round().max(0.0) as u32;
                         let height = bounds.size.height.as_f32().round().max(0.0) as u32;
@@ -10114,9 +9187,6 @@ impl Shell {
             let size = (frame.width, frame.height);
             if let Some(render) = render_frame(frame) {
                 self.browser_frame_size = size;
-                // A new frame is a new `RenderImage::id`, so the atlas
-                // caches its tile separately from the one it replaces. The
-                // replaced frame is queued for release on the next render.
                 if let Some(previous) = self.browser_render.replace(std::sync::Arc::new(render)) {
                     self.browser_render_stale.push(previous);
                 }
@@ -10131,10 +9201,6 @@ impl Shell {
     /// The live page inside the pane: the frame, its pointer, its wheel and its
     /// keys, or the named reason the text view is what is on screen.
     fn browser_live_body(&self, cx: &mut Context<Self>) -> AnyElement {
-        // The native view owns the page: WKWebView/WebView2/WebKitGTK
-        // composites it, and mouse, keyboard, IME, scrolling, selection and
-        // video are the platform's own. Nothing is captured and nothing is
-        // forwarded, so the pane behaves as the engine does by definition.
         if let Some(webview) = self.browser_webview.clone() {
             return div()
                 .flex_1()
@@ -10144,21 +9210,11 @@ impl Shell {
                 .into_any_element();
         }
         let view = self.browser_pane.clone().unwrap_or_default();
-        // A capture is only the reader's page when the browser holds a
-        // document for it. The engine's pre-warm paints `about:blank`, so a
-        // frame with no document behind it is NOT a page: drawing it leaves a
-        // plain white rectangle with no globe, no prompt and no way to start -
-        // the blank pane this rule exists to prevent. `browser_go` releases
-        // the frame it replaces for the same reason, so a stale capture cannot
-        // stand in for the page being loaded either.
         let Some(render) = self
             .browser_render
             .clone()
             .filter(|_| frame_is_the_page(view.status))
         else {
-            // Never a blank rectangle: the text view states what the pane is
-            // doing (nothing yet, loading this URL, or why a load failed) and
-            // the engine's own sentence sits above it when it could not start.
             return div()
                 .flex_1()
                 .min_h_0()
@@ -10171,25 +9227,10 @@ impl Shell {
         };
         let bounds = self.browser_bounds.clone();
         let tracked = bounds.clone();
-        // Non-printable keys (Backspace, the arrows, Delete) reach AppKit's input
-        // context BEFORE gpui's key listeners, and a view with no text input
-        // handler never gets them back: MEASURED, Backspace was swallowed and a
-        // field could not be edited. This canvas installs a handler so those
-        // commands are routed back to the key listener. It does not type: a
-        // printable key's character is already sent by the listener as a real
-        // keydown plus char, and inserting it here too would double it.
         let command_focus = self.browser_focus.clone();
         let command_shell = cx.entity();
-        // The window's device scale factor, read at prepaint and carried to the
-        // engine's next resize: a capture at the screen's own scale is what
-        // draws one texture pixel per screen pixel, which is the difference
-        // between a sharp page and a blurry one.
         let scale = self.browser_scale.clone();
         let mut column = div().flex_1().min_h_0().w_full().flex().flex_col();
-        // A failed navigation keeps the page the reader was already reading
-        // and says why above it, which is the rule the text view follows.
-        // Without this the live pane swallowed every failure: the frame stayed
-        // and the sentence the pane owed the reader was never drawn.
         if let Some(failure) = view.failure.clone() {
             column = column.child(self.browser_failure(failure));
         }
@@ -10251,9 +9292,6 @@ impl Shell {
                         }),
                     )
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                        // Hover updates :hover; a held button turns the same
-                        // event into a drag. Both reach the page now, so a
-                        // reader can hover a link and select text.
                         this.browser_pointer_move(
                             event.position,
                             event.pressed_button,
@@ -10316,10 +9354,6 @@ impl Shell {
     }
 
     /// The engine's own sentence when the text view is what is drawn.
-    ///
-    /// A blank rectangle is not an acceptable state: if the rendered engine
-    /// could not start, the pane says why in the engine's own words, with the
-    /// install hint, above the text view.
     fn browser_engine_notice(&self) -> AnyElement {
         let Some(error) = self.state.browser.engine_error() else {
             return div().into_any_element();
@@ -10341,10 +9375,6 @@ impl Shell {
     }
 
     /// Map a window point inside the frame to PAGE coordinates.
-    ///
-    /// The frame is drawn scaled to the pane's geometry, so the point a reader
-    /// pressed and the point the page receives are related by the viewport
-    /// ratio. None means the press was outside the frame (a clipped edge).
     fn browser_page_point(&self, position: Point<Pixels>) -> Option<(f32, f32)> {
         let bounds = self.browser_bounds.get()?;
         let engine = self.state.browser.engine()?;
@@ -10352,9 +9382,6 @@ impl Shell {
     }
 
     /// Map a window point to the page, CLAMPED into the frame.
-    ///
-    /// This is the captured-pointer mapping: a move or release that leaves the
-    /// pane still belongs to the gesture, at the page's edge.
     fn browser_page_point_clamped(&self, position: Point<Pixels>) -> Option<(f32, f32)> {
         let bounds = self.browser_bounds.get()?;
         let engine = self.state.browser.engine()?;
@@ -10362,11 +9389,6 @@ impl Shell {
     }
 
     /// A press inside the page: focus the pane, then HOLD that button down.
-    ///
-    /// The count is the platform's and the release reuses it, so the page's
-    /// `click`/`dblclick` (and their `detail`) see one number. The button is
-    /// forwarded as it arrived: a right press is the page's `contextmenu`, a
-    /// middle press its `auxclick`.
     fn browser_pointer_down(
         &mut self,
         position: Point<Pixels>,
@@ -10377,9 +9399,6 @@ impl Shell {
         let Some(pointer) = pointer_button(button) else {
             return;
         };
-        // One gesture at a time. A second button pressed while one is held is
-        // not an event the page can express, and treating it as a new press
-        // would break the drag or selection the reader is still making.
         if self.browser_pressed.is_some() {
             return;
         }
@@ -10402,19 +9421,6 @@ impl Shell {
     }
 
     /// A move: hover when no button is held, a drag while one is.
-    ///
-    /// Hover moves are throttled to one forwarded event per ~16 ms. A forward
-    /// is fire-and-forget (no reply is waited on), but each one is still a
-    /// queued CDP command, and a page only needs enough of them to update
-    /// :hover; a drag is never throttled, because every point is part of the
-    /// selection.
-    ///
-    /// The held button rides the move, which is the whole selection mechanism:
-    /// the page runs its own default (the dragged range, the word under a
-    /// double click, a textarea's own selection) as soon as it sees a move with
-    /// that button down. The pane used to synthesize the selection from carets
-    /// instead, which failed wherever an endpoint was not text - a margin, a
-    /// gap between blocks, a field - and could not select a field's text at all.
     fn browser_pointer_move(
         &mut self,
         position: Point<Pixels>,
@@ -10446,11 +9452,6 @@ impl Shell {
     }
 
     /// A drag move that left the frame.
-    ///
-    /// The frame's own move handler stops firing at its edge (gpui routes a
-    /// move by hit test), so the window's move handler calls this with the
-    /// clamped edge point while the press is held. A move that is still inside
-    /// the frame is left to the frame, so a drag point is never sent twice.
     pub(crate) fn browser_drag_outside(&mut self, position: Point<Pixels>) {
         if self.browser_pressed.is_none() || self.browser_page_point(position).is_some() {
             return;
@@ -10469,9 +9470,6 @@ impl Shell {
     }
 
     /// The release that completes a press of `button`.
-    ///
-    /// A release of any OTHER button is not this gesture's end: releasing the
-    /// right button while the left is held leaves the left press down.
     fn browser_pointer_up(
         &mut self,
         position: Point<Pixels>,
@@ -10497,13 +9495,6 @@ impl Shell {
     }
 
     /// The release that completed a press but landed outside the frame.
-    ///
-    /// This is the captured-pointer half of the gesture: the page gets a last
-    /// drag move and a real `mouseReleased` at the frame's clamped edge, so its
-    /// selection and its drag state settle instead of staying pressed forever.
-    /// Called from the window's own mouse-up listeners; a release inside the
-    /// frame was already handled by `browser_pointer_up`, which clears the
-    /// pressed flag first.
     pub(crate) fn browser_release_outside(&mut self, position: Point<Pixels>, button: MouseButton) {
         if self.browser_pressed != Some(button) {
             return;
@@ -10524,11 +9515,6 @@ impl Shell {
     }
 
     /// Forward a wheel event.
-    ///
-    /// The page scrolls itself: the pane only maps the point and the deltas, so
-    /// a page's own wheel handler, its smooth scrolling and its nested scrollers
-    /// all behave as they do in a browser. [`page_wheel`] owns the sign
-    /// conversion and the clamp.
     fn browser_scroll(&mut self, event: &ScrollEvent, line_height: Pixels) {
         let Some(bounds) = self.browser_bounds.get() else {
             return;
@@ -10568,9 +9554,6 @@ impl Shell {
             return;
         }
         if let Some(named) = named_key(&keystroke.key) {
-            // The modifiers ride along: Shift+Tab walks backwards, Shift+Arrow
-            // extends a selection and Cmd/Ctrl+Arrow jumps a word, which all
-            // arrive as the bare key otherwise.
             let _ = engine.press_with(named, chord_modifiers(&keystroke.modifiers), true);
             return;
         }
@@ -10578,30 +9561,15 @@ impl Shell {
             return;
         };
         if text.chars().count() == 1 {
-            // One printable character: a real browser's keydown plus char, so
-            // a page listening for keydown sees the key AND the field receives
-            // exactly that character once.
             let _ = engine.type_key(text, chord_modifiers(&keystroke.modifiers), true);
             self.browser_typed = Some((std::time::Instant::now(), text.to_string()));
         } else {
-            // A composition (CJK/IME) or an input source's multi-character
-            // commit: insert it as text, the route that does not pretend to be
-            // a key this keyboard does not have.
-            //
-            // Recorded like a typed key, because the platform can deliver the
-            // same commit to the input handler as well: MEASURED, `你好` landed
-            // in the field twice before this.
             let _ = engine.insert_text(text, true);
             self.browser_typed = Some((std::time::Instant::now(), text.to_string()));
         }
     }
 
     /// Re-read the workspace policy when the file on disk changed.
-    ///
-    /// Rides the terminal clock, which is one stat per tick and no work at all
-    /// when the stamp is unchanged: a policy edit takes effect without a
-    /// restart, and a broken edit keeps the last good policy instead of
-    /// wedging the pane.
     pub(crate) fn refresh_terminal_policy(&mut self, cx: &mut Context<Self>) {
         let refreshed = match self.right.terminal.as_mut() {
             Some(terminal) => terminal.refresh_policy(),
@@ -10613,11 +9581,6 @@ impl Shell {
     }
 
     /// Keep the pane's surface in step with the window.
-    ///
-    /// Both jobs ride the terminal clock rather than the paint phase: the
-    /// palette and the shell's liveness are state, and the window must not be
-    /// mutated while it is painting. Ghostty measures its own grid from the
-    /// frame the pane's canvas hands it, so a panel resize needs nothing here.
     pub(crate) fn sync_terminal(&mut self, cx: &mut Context<Self>) {
         let Some(view) = self.right.terminal_view.clone() else {
             return;
@@ -10630,9 +9593,6 @@ impl Shell {
         if view.update(cx, |view, _| view.sync_theme(theme, font_size)) {
             cx.notify();
         }
-        // A shell that exited is noticed through Ghostty's own answer; the
-        // surface keeps the last frame, so the status line is what says the
-        // shell is gone.
         let alive = view.read(cx).is_alive();
         if alive != self.terminal_running {
             self.terminal_running = alive;
@@ -10670,10 +9630,6 @@ impl Shell {
             .round()
             .clamp(theme::RIGHT_PANEL_MIN, theme::RIGHT_PANEL_MAX);
         let width = Some(width);
-        // The width is read into the column's layout this frame, so a move must
-        // repaint: the sidebar's own drag notifies for exactly this reason, and
-        // without it the panel only followed the pointer when something else
-        // happened to schedule a frame.
         if self.right.user_w != width {
             self.right.user_w = width;
             cx.notify();
@@ -10682,22 +9638,12 @@ impl Shell {
 
     /// Release the strip: the width stands, unless it was a click.
     pub(crate) fn commit_right_panel_width(&mut self, _pointer_x: f32, cx: &mut Context<Self>) {
-        // A press that never moved is a click on the seam, not a resize: it must
-        // leave the width the reader dragged out alone. It used to clear the
-        // preference, so touching the handle threw the width away - the
-        // sidebar's own seam has always kept it.
         self.right.drag = None;
         cx.notify();
     }
 
     /// Drop the file pane's view of the workspace it was showing, and rebase
     /// the dedicated extension tabs onto the new root.
-    ///
-    /// Every path in the pane is relative, so a switch changes what each one
-    /// MEANS: an open tab is a buffer whose rel would now resolve into another
-    /// workspace's file, and saving it would write there. So the tabs go, the
-    /// cached tree goes with them, and the pane re-lists whatever workspace is
-    /// active now. The extension tabs carry a workspace too, and follow it.
     pub(crate) fn refile_workspace(&mut self, cx: &mut Context<Self>) {
         self.stop_files_watch();
         self.files.watch_generation = self.files.watch_generation.wrapping_add(1);
@@ -10733,23 +9679,12 @@ impl Shell {
     }
 
     /// Rebase the open extension tabs onto the workspace that is active now.
-    ///
-    /// A panel surface carries the workspace it was built against, so a switch
-    /// makes every dedicated tab's view stale: the Git panel would keep showing
-    /// the old root's history. Each open tab is rebuilt from the current
-    /// generation's surface; a panel the new workspace does not offer loses its
-    /// tab, and the body goes to the next open tab or Start. A tab whose surface
-    /// is unchanged keeps its view, so a refile that changes nothing does not
-    /// throw away the reader's drill-down.
     pub(crate) fn refile_extension_tabs(&mut self, cx: &mut Context<Self>) {
         if self.right.open_extensions.is_empty() {
             return;
         }
         let root = self.state.settings.active_workspace_root();
         let workspace = (!root.is_empty()).then(|| std::path::PathBuf::from(root));
-        // The same call the mount views are rebuilt from: it reopens the host
-        // when the workspace changed, so the surfaces below are the new
-        // generation's, and a later refresh takes the cheap unchanged path.
         let panels = crate::extension::panels(&self.state.settings, workspace.as_deref(), None);
         let lang = self.state.lang;
         let open = self.right.open_extensions.clone();
@@ -10800,11 +9735,6 @@ impl Shell {
     }
 
     /// Stop the workspace watcher and cancel its pump on this thread.
-    ///
-    /// Closing the channel first is what removes the waker a notify event
-    /// would otherwise call from its own event-loop thread; cancelling the
-    /// task while that waker is live is the abort the shell's own task handles
-    /// avoid. The watcher is dropped last, after no pump can reach it.
     pub(crate) fn stop_files_watch(&mut self) {
         if let Some(close) = self.files.watch_close.take() {
             close();
@@ -10886,10 +9816,6 @@ impl Shell {
     /// Expand every existing directory that contains a visible change.
     /// Returns whether the expansion changed, so a status landing can trigger
     /// one listing refresh without starting a status loop.
-    ///
-    /// A directory the reader closed is skipped: watcher refreshes and status
-    /// landings run this on every event, and reopening a closed branch each
-    /// time is what made a folder with changes impossible to collapse.
     pub(crate) fn expand_changed_dirs(&mut self) -> bool {
         let Some(root) = self.state.workspace_root() else {
             return false;
@@ -10961,10 +9887,6 @@ impl Shell {
     }
 
     /// Re-list the workspace root and every directory the reader expanded.
-    ///
-    /// A tree with N branches costs N walks, but only on an explicit refresh or
-    /// after a mutation, never on a keystroke - the listings between those
-    /// points come from `children`.
     pub(crate) fn refresh_files(&mut self, cx: &mut Context<Self>) {
         self.expand_changed_dirs();
         let Some(root) = self.state.workspace_root() else {
@@ -10977,9 +9899,6 @@ impl Shell {
             cx.notify();
             return;
         };
-        // Notes travel with the workspace, so a root change reloads them; the
-        // file reads are a single small JSON, and this runs on an explicit
-        // refresh or a mutation, never on a frame.
         self.files.notes = crate::notes::Notes::load(&root);
         match files::list(&root, self.files.hidden) {
             Ok(rows) => {
@@ -10988,9 +9907,6 @@ impl Shell {
             }
             Err(error) => self.files.error = Some(io_msg(&error)),
         }
-        // Re-walk exactly the branches that are open, leaving the rest alone:
-        // a collapsed branch's listing is stale but invisible, and paying for
-        // it would be work nobody can see.
         let expanded = self.files.expanded.clone();
         for dir in expanded {
             match files::list(&root.join(&dir), self.files.hidden) {
@@ -11025,9 +9941,6 @@ impl Shell {
     }
 
     /// Expand a directory, listing it on first open, or collapse it.
-    ///
-    /// Collapsing keeps the cached listing: reopening a branch the reader just
-    /// looked at should not cost a second walk.
     pub(crate) fn toggle_dir(&mut self, rel: &Path, cx: &mut Context<Self>) {
         if let Some(index) = self.files.expanded.iter().position(|p| p == rel) {
             self.files.expanded.remove(index);
@@ -11065,12 +9978,6 @@ impl Shell {
     }
 
     /// Send the file's open comments to the model as one review.
-    ///
-    /// This is the deliberate batch - the drawer's button, and the card's own
-    /// Comment action right after it pins the remark the reader just wrote.
-    /// Notes that already went out are skipped, so a second comment's review
-    /// asks about the new comment instead of repeating the whole file's
-    /// history at the model.
     pub(crate) fn send_review_to_chat(
         &mut self,
         rel: &Path,
@@ -11095,11 +10002,6 @@ impl Shell {
     }
 
     /// Send only the remarks this file has not sent before.
-    ///
-    /// The card's own Comment action uses this: the reader just wrote ONE
-    /// remark, and re-asking about every earlier one on the file would spend a
-    /// turn repeating a conversation the model already had. The drawer's
-    /// explicit Send is the other shape - it means the whole open review.
     pub(crate) fn send_unsent_notes(
         &mut self,
         rel: &Path,
@@ -11137,13 +10039,6 @@ impl Shell {
     }
 
     /// Deliver the given notes to the model and record that they went out.
-    ///
-    /// The request is sent as a turn of its own, not parked in the composer:
-    /// pressing Ask on a comment is a question about this file, and the
-    /// reader's draft is left exactly where it was because it is not about this
-    /// comment. A refusal (a stale model, a locked vault) is the one case that
-    /// lands in the composer instead, so the words are not lost just because
-    /// the turn could not open.
     fn send_notes(
         &mut self,
         rel: &Path,
@@ -11177,10 +10072,6 @@ impl Shell {
 
     /// The scope a comment would take right now: the selected lines and the
     /// code they cover.
-    ///
-    /// One definition for the card's label, the note that gets pinned and the
-    /// quote stored with it, so the three cannot disagree about which lines a
-    /// remark is about or what it quoted.
     pub(crate) fn note_scope(&self, cx: &App) -> (Option<usize>, Option<usize>, String) {
         let Some(editor) = self.files.active_tab().and_then(|tab| tab.editor.clone()) else {
             return (None, None, String::new());
@@ -11219,10 +10110,6 @@ impl Shell {
     }
 
     /// Scroll the document to a comment's anchor and mark its lines.
-    ///
-    /// Selecting the range is what makes the code the comment is about
-    /// obvious after the reader jumped from the drawer; it also puts the
-    /// keyboard where the reader was reading.
     pub(crate) fn reveal_comment(&mut self, rel: &Path, index: usize, cx: &mut Context<Self>) {
         let Some(note) = self.files.notes.on(rel).get(index).cloned() else {
             return;
@@ -11275,12 +10162,6 @@ impl Shell {
     }
 
     /// Re-point the editor's comment marks at a file's notes.
-    ///
-    /// The marks are a range-decoration collection, which tracks the buffer's
-    /// own edits: typing above a comment moves its tint with the code without
-    /// this being called. It is called when the NOTES change - a pin, a delete,
-    /// a resolve, a re-anchor after a save - because that is when the ranges
-    /// themselves are redefined.
     fn sync_note_marks(&mut self, rel: &Path, cx: &mut Context<Self>) {
         let Some(index) = self.files.tab_index(rel) else {
             return;
@@ -11388,18 +10269,7 @@ impl Shell {
     }
 
     /// Open a file in the editor area as a tab.
-    ///
-    /// A file already open is focused rather than reopened, so the strip never
-    /// carries the same file twice and a buffer with unsaved changes is never
-    /// thrown away by clicking its row again. The read is bounded and the
-    /// format decides the body: a text file lands in a highlighted editor, an
-    /// image lands in an image pane, and anything else says it cannot be shown
-    /// rather than dropping bytes into a buffer.
     pub(crate) fn open_file(&mut self, rel: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        // A document's body only exists on the Files tab, so opening one from
-        // anywhere else (a chat reference, a search result, the Start grid) has
-        // to bring that tab up with it. This is the invariant the strip's file
-        // chips rely on: every open file is a tab you can see and return to.
         self.show_right_tab(RightTab::Files, cx);
         if let Some(index) = self.files.tab_index(rel) {
             if self.files.active != Some(index) {
@@ -11454,9 +10324,6 @@ impl Shell {
         }
         match files::read(&root, rel) {
             Ok(bytes) => {
-                // A file with a text extension that is not really text falls
-                // back to the opaque body, so the buffer never holds bytes the
-                // editor would render as control characters.
                 if !files::is_text(&bytes) {
                     tab.kind = Kind::Opaque;
                     self.files.tabs.push(tab);
@@ -11489,9 +10356,6 @@ impl Shell {
                     window,
                     move |this, editor_source, event, _window, cx| {
                         if matches!(event, InputEvent::Change) {
-                            // The dirty mark belongs to the tab holding this exact
-                            // editor, so a second tab over another file is never
-                            // marked by the first one's keystrokes.
                             if let Some(tab) = this.files.tabs.iter_mut().find(|tab| {
                                 tab.rel == open_rel && tab.editor.as_ref() == Some(&editor_id)
                             }) && !tab.dirty
@@ -11499,9 +10363,6 @@ impl Shell {
                                 tab.dirty = true;
                                 cx.notify();
                             }
-                            // A keystroke can move the focused comment's code, so
-                            // the cached excerpt is refreshed here, once per edit,
-                            // instead of by a frame reading the file.
                             if let Some(index) = this.files.focus_note {
                                 let note = this.files.notes.on(&open_rel).get(index).cloned();
                                 if let Some(note) = note {
@@ -11517,14 +10378,8 @@ impl Shell {
                     },
                 )
                 .detach();
-                // The buffer is read once here: it seeds the Markdown preview
-                // and settles the comment anchors against the text the reader
-                // is about to see.
                 let buffer = editor.read(cx).value().to_string();
                 if files::is_svg(rel) {
-                    // Rasterized at open, from the buffer the editor holds: the
-                    // preview shows the document that was read, and a rebuild on
-                    // the next preview shows an edit.
                     match svg_preview(buffer.as_bytes(), size) {
                         Some(svg) => tab.svg = Some(svg),
                         None => {
@@ -11558,11 +10413,6 @@ impl Shell {
     }
 
     /// Focus a tab by index, which is what pressing its chip does.
-    ///
-    /// A document only has a body while Files is the pane, so a chip pressed
-    /// from another pane brings Files back with it. The reference's dock does
-    /// the same: selecting a document tab is selecting the surface that draws
-    /// it, not merely recolouring the chip.
     pub(crate) fn focus_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.files.tabs.len() {
             if self.files.active != Some(index) {
@@ -11585,12 +10435,6 @@ impl Shell {
     }
 
     /// Close a tab and leave the neighbour that was beside it active.
-    ///
-    /// Finder hands the body to the tab that takes the closed one's place -
-    /// its right neighbour, or its left when it was the last. bsh used to drop
-    /// the reader back to the tree instead, which made closing a tab feel like
-    /// closing the pane; the tree is the destination only when no document is
-    /// left.
     pub(crate) fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= self.files.tabs.len() {
             return;
@@ -11615,9 +10459,6 @@ impl Shell {
     }
 
     /// Close every document tab except the one at `keep`.
-    ///
-    /// The kept tab becomes the only tab, so it takes index 0 and the body.
-    /// Finder's "Close Other Tabs" is this action; the pane stays where it is.
     pub(crate) fn close_other_tabs(&mut self, keep: usize, cx: &mut Context<Self>) {
         if keep >= self.files.tabs.len() {
             return;
@@ -11663,9 +10504,6 @@ impl Shell {
     }
 
     /// Show the Start screen without closing the tabs that are open.
-    ///
-    /// The plus is a new-tab page, not "close the pane": every pane and document
-    /// behind it stays a tab, and choosing one brings it back.
     pub(crate) fn show_start(&mut self, cx: &mut Context<Self>) {
         self.right.tab = None;
         self.right.active_extension = None;
@@ -11728,9 +10566,6 @@ impl Shell {
     }
 
     /// Close the tab on screen: the active document, or the active pane.
-    ///
-    /// Start is the new-tab page and has no close of its own, so pressing Close
-    /// there is a no-op (the menu disables it).
     pub(crate) fn close_active_tab(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.right.active_extension.clone() {
             self.close_extension_tab(&id, cx);
@@ -11765,11 +10600,6 @@ impl Shell {
     }
 
     /// Show Finder's Show All Tabs catalogue over the panel body.
-    ///
-    /// The terminal and the browser paint on native layers above this tree, so
-    /// the terminal surface is hidden for the duration; the browser is hidden
-    /// by its own visibility rule while the catalogue is up. Both are restored
-    /// by close_tab_catalog or by the tab a card chooses.
     pub(crate) fn open_tab_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.right.tab.is_none()
             && self.right.open_panes.is_empty()
@@ -11797,9 +10627,6 @@ impl Shell {
             return;
         }
         self.right.catalog_open = false;
-        // The terminal surface is a window layer, not part of this tree; hiding
-        // it for the overview means it has to be brought back explicitly when
-        // the pane it belongs to is still the one on screen.
         if self.right.tab == Some(RightTab::Terminal)
             && let Some(view) = self.right.terminal_view.clone()
         {
@@ -11809,11 +10636,6 @@ impl Shell {
     }
 
     /// The right-pane items the top search box matches.
-    ///
-    /// The search covers the same things the pane offers: its seven surfaces
-    /// (Files, Browser, Extensions and the rest) and every document opened out
-    /// of Files. A document matches on its name or its workspace-relative path,
-    /// so a search for a directory still finds the file inside it.
     pub(crate) fn right_search_matches(&self) -> Vec<(RightSearchEntry, String)> {
         let query = self.right_search_text.trim().to_lowercase();
         let mut matches = Vec::new();
@@ -11876,10 +10698,6 @@ impl Shell {
     }
 
     /// Open the first launcher result, including when the search is empty.
-    ///
-    /// Enter in the search field requires a query (an empty Enter should do
-    /// nothing), but the footer's Open is the launcher's primary action: with
-    /// no query it opens the first pane card, which is Files.
     pub(crate) fn open_first_launcher_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.right.tab.is_some() || self.right.active_extension.is_some() {
             return;
@@ -11931,9 +10749,6 @@ impl Shell {
                 // keeps its own unsaved marker.
                 self.files.tabs[index].dirty = false;
                 self.files.error = None;
-                // The buffer is now the file, so the notes can follow an edit
-                // that moved their lines: the saved text is the authority the
-                // re-anchor reads.
                 if self.files.notes.reanchor(rel, &text) {
                     self.save_notes();
                 }
@@ -11945,10 +10760,6 @@ impl Shell {
     }
 
     /// Pin a note to the document the panel is showing.
-    ///
-    /// The note anchors to the editor's own cursor line, so a reader can place
-    /// a remark exactly where they are looking; a tab with no editor (an
-    /// image, or a file that will not open) takes a whole-file note instead.
     pub(crate) fn pin_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self
             .files
@@ -11964,11 +10775,6 @@ impl Shell {
         let Some(rel) = self.files.active_tab().map(|tab| tab.rel.clone()) else {
             return;
         };
-        // The SELECTION is the anchor: a note about three lines says three lines,
-        // the way the reference's card reports them.
-        // The scope carries the code as well as the lines: the quote is what
-        // lets the note follow its code after an edit, and what the panel shows
-        // the reader is commenting on.
         let (line, to, quote) = self.note_scope(cx);
         let shown = quote.clone();
         self.files
@@ -11979,9 +10785,6 @@ impl Shell {
         self.files.note_text.update(cx, |state, cx| {
             state.set_value(String::new(), window, cx);
         });
-        // The remark the reader just wrote is the one they want to read back:
-        // focus it in the thread panel instead of covering the code with a
-        // drawer.
         let index = self.files.notes.on(&rel).len().saturating_sub(1);
         self.files.focus_note = Some(index);
         self.files.thread_quote = Some((rel.clone(), index, shown));
@@ -12016,9 +10819,6 @@ impl Shell {
     }
 
     /// Create the file named in the New file field.
-    ///
-    /// A blank name is a no-op rather than an error, because the field is
-    /// always on screen and a reader tabbing past it should not be told off.
     pub(crate) fn create_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.state.workspace_root() else {
             return;
@@ -12051,12 +10851,6 @@ impl Shell {
     }
 
     /// Open the new-file field after a double-click on the tree's blank space.
-    ///
-    /// There is no permanent create row in the reference, and a modal dialog
-    /// would block a reader who only meant to clear the selection. So the
-    /// gesture simply reveals the inline field and hands it the keyboard: the
-    /// reader types a name and presses the button (or Enter) to make the file,
-    /// and a single click elsewhere dismisses it.
     pub(crate) fn blank_double_clicked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.files.renaming = None;
         self.files.new_file_open = true;
@@ -12185,10 +10979,6 @@ impl Shell {
 /// The glyph a file is drawn with from its name alone, which is what a tab
 /// chip needs: a tab carries a label, not a listing row.
 /// The two-letter badge a tab shows for a file type, and its colour.
-///
-/// The reference draws a coloured file-type square on each document tab (MD,
-/// RS, TS, ...). Naming the type in the tab is what makes a strip of similar
-/// names scannable; a file the languages do not name keeps the generic glyph.
 fn file_type_badge(name: &str) -> Option<(&'static str, u32)> {
     let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
     Some(match ext.as_str() {
@@ -12253,17 +11043,9 @@ fn renders_preview(rel: &Path) -> bool {
 }
 
 /// The largest raster an SVG preview pays for, on its long side.
-///
-/// A retina window needs at most ~2x the pane; 1600 covers a wide preview
-/// without paying for a poster-sized document the reader will never see at 1:1.
 const SVG_RASTER_MAX: f32 = 1600.0;
 
 /// Rasterize an SVG into the colour picture the pane paints.
-///
-/// GPUI's own `svg()` element renders an ALPHA MASK tinted with the text
-/// colour, which is right for icons and wrong for a logo; resvg (the same
-/// 0.46 crate the kit rasterizes with) gives the document's own colours. The
-/// bytes come from the editor's buffer so an edited drawing previews its edit.
 pub(crate) fn svg_preview(data: &[u8], bytes: u64) -> Option<SvgPreview> {
     let tree = resvg::usvg::Tree::from_data(data, &resvg::usvg::Options::default()).ok()?;
     let size = tree.size();
@@ -12326,17 +11108,6 @@ fn size_label(size: u64, dir: bool) -> String {
 /// belong to rather than in the panel's general body.
 impl Shell {
     /// Open a workspace file as a comparison.
-    ///
-    /// The pane is reached by OPENING A FILE, not by a separate "pick a file"
-    /// flow: a `.diff`/`.patch` opens as the patch it is, a conflicted file
-    /// opens as the merge it is, and any other file opens against its committed
-    /// text so the pane never shows a blank surface for a file the reader asked
-    /// about.
-    ///
-    /// The READ happens on the runner's runtime, not here: a large file plus the
-    /// two git subprocesses behind a real comparison are exactly the work that
-    /// would stall the window on a click. The pane is focused first so the press
-    /// has an immediate answer, then the result lands.
     pub(crate) fn open_diff(&mut self, rel: &Path, cx: &mut Context<Self>) {
         let Some(root) = self.state.workspace_root() else {
             self.diff_refused("right.files.noWorkspace", cx);
@@ -12351,10 +11122,6 @@ impl Shell {
         self.right.diff.error = None;
         cx.notify();
         let rel = rel.to_path_buf();
-        // The GPUI background executor, not the runner's tokio runtime: this is
-        // work the window started, and this executor is the one the test
-        // scheduler can drive deterministically. A tokio runtime runs on threads
-        // the harness refuses to see activity from.
         let loading = cx.background_executor().spawn({
             let root = root.clone();
             let rel = rel.clone();
@@ -12426,9 +11193,6 @@ impl Shell {
     }
 
     /// Highlight and show a comparison parsed for a workspace file.
-    ///
-    /// The language table is the editor's own, so a patch of a `.tsx` is
-    /// highlighted as one and the two surfaces cannot disagree.
     fn present_comparison(
         &mut self,
         rel: &Path,
@@ -12447,13 +11211,6 @@ impl Shell {
     }
 
     /// Open a comparison that was built rather than read from a file.
-    ///
-    /// This is the CHAT side's entry point: a step that wrote a file knows the
-    /// change it asked for, and `diff_pane::patch_for` turns that into a patch
-    /// the kit parses. The pane is the same one a `.patch` file opens, so a
-    /// request and a file are read the same way. The source is always
-    /// read-only here, because a request is not a document that can be saved
-    /// back over itself.
     pub(crate) fn open_diff_text(&mut self, label: &str, patch: &str, cx: &mut Context<Self>) {
         let files = match DiffFile::parse(patch) {
             Ok(files) if !files.is_empty() => files,
@@ -12477,10 +11234,6 @@ impl Shell {
     }
 
     /// Put a parsed comparison on screen and focus the pane.
-    ///
-    /// Every arrival - a file, a conflict, a request - ends here, so the tab,
-    /// the resolution subscription and the conflict bookkeeping cannot drift
-    /// between the paths that open one.
     fn show_comparison(
         &mut self,
         path: PathBuf,
@@ -12496,10 +11249,6 @@ impl Shell {
             state.set_mode(mode, cx);
             state
         });
-        // The pane has to know when a conflict is resolved, because the save
-        // control appears only once nothing is left unresolved. Reading it off
-        // the state is what keeps a resolution made by the kit's own commands
-        // indistinguishable from one made anywhere else.
         cx.subscribe(&state, |this, state, event: &DiffEvent, cx| {
             if matches!(event, DiffEvent::ConflictResolved(..)) {
                 let state = state.read(cx);
@@ -12533,10 +11282,6 @@ impl Shell {
     }
 
     /// Set the comparison's view mode, remembering it for the next file.
-    ///
-    /// The mode is a preference, not a per-file fact: the reference keeps one
-    /// choice for the reader, so opening the next patch shows the shape they
-    /// last asked for.
     pub(crate) fn set_diff_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
         if let Some(state) = self.right.diff.state.clone() {
             state.update(cx, |state, cx| state.set_mode(mode, cx));
@@ -12568,10 +11313,6 @@ impl Shell {
     }
 
     /// Write the merged text back over the conflicted file.
-    ///
-    /// Every conflict must be resolved first: a partially merged file is not a
-    /// merge, and writing one would leave markers on disk with the pane saying
-    /// it was done.
     pub(crate) fn save_merged(&mut self, cx: &mut Context<Self>) {
         let (Some(state), Some(rel)) =
             (self.right.diff.state.clone(), self.right.diff.path.clone())
@@ -12609,9 +11350,6 @@ impl Shell {
 
     /// The comparison surface.
     pub(crate) fn diff_pane(&self, cx: &mut Context<Self>) -> AnyElement {
-        // A turn-focused list is the pane's other subject. It is checked first
-        // because the two are mutually exclusive and a turn has no kit
-        // `DiffState` behind it - the list is built from the tool records.
         if self.right.diff.turn.is_some() {
             return self.turn_diff_pane(cx);
         }
@@ -12641,10 +11379,6 @@ impl Shell {
                         .px(px(theme::RIGHT_PAD))
                         .child(icon(IconName::GitCompareArrows, 22.0, theme::faint()))
                         .child(txt(lang.tr("diff.empty"), theme::CHIP_SIZE, theme::text()))
-                        // Name the two ways a comparison arrives. A pane that
-                        // only says it is empty is the reason this surface read
-                        // as unreachable: the reader had no way to know the tab
-                        // needs a FILE, not a setting.
                         .child(
                             div()
                                 .debug_selector(|| String::from("diff-empty-hint"))
@@ -12685,9 +11419,6 @@ impl Shell {
                     (a + file.additions(), d + file.deletions())
                 })
         };
-        // A merge can be written back, and only once nothing is left
-        // unresolved: a partially merged file is not a merge. The predicate is
-        // `DiffView`'s own so the control and the handler cannot disagree.
         let mergeable = self.right.diff.is_merge();
         let chip = |id: &'static str, label: String, on: bool| {
             let hover = label.clone();
@@ -12802,11 +11533,6 @@ impl Shell {
     }
 
     /// Open the Diff pane on one turn's changed files.
-    ///
-    /// The data is the turn's own tool records: the same grouping the closing
-    /// card draws, plus the one fact the card hides - whether a file's old side
-    /// was recorded. Nothing here reads the disk or a VCS, because a tool
-    /// request is the only before-image bsh keeps.
     pub(crate) fn open_diff_turn(&mut self, message: usize, cx: &mut Context<Self>) {
         let Some(session) = self.state.active_session() else {
             return;
@@ -12817,10 +11543,6 @@ impl Shell {
         // The tools are cloned out before the shell is written: the session is
         // borrowed from the shell, and the diff view is a field of it.
         let tools = target.tools.clone();
-        // The turn's number, one-based: the number of prompts up to and
-        // including the message the reader pressed. It names the turn in the
-        // header and in the empty state, so a reader landing on a list knows
-        // which one they are looking at.
         let ordinal = session
             .messages
             .iter()
@@ -12833,9 +11555,6 @@ impl Shell {
         let empty = files
             .is_empty()
             .then(|| diff_pane::TurnView::why_empty(&tools));
-        // The file comparison and the turn list are exclusive subjects: the
-        // turn takes the surface over, and its toolbar carries no mode or wrap
-        // control because neither applies to a recorded hunk.
         self.right.diff.state = None;
         self.right.diff.path = None;
         self.right.diff.source = None;
@@ -12856,9 +11575,6 @@ impl Shell {
     }
 
     /// Open the turn's list with one changed file already expanded.
-    ///
-    /// A changed-file row names one file, so it lands on that file's comparison
-    /// rather than on a list the reader then has to search.
     pub(crate) fn open_diff_turn_at(&mut self, message: usize, path: &str, cx: &mut Context<Self>) {
         self.open_diff_turn(message, cx);
         // The path is the card's own identity for a changed file; an index
@@ -12894,11 +11610,6 @@ impl Shell {
     }
 
     /// Resolve one file's rows and mark it open.
-    ///
-    /// The rows are resolved HERE rather than per frame because placing the
-    /// hunk reads the file as it is now; the crate's own rule forbids that on
-    /// the render path. A file with no recorded old side resolves to none, and
-    /// the row shows its basis note instead.
     fn expand_turn_file(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(file) = self
             .right
@@ -12996,9 +11707,6 @@ impl Shell {
             .flex_col()
             .overflow_y_scroll();
         if turn.files.is_empty() {
-            // An empty list has a reason, and the two reasons are different
-            // facts: a turn that wrote nothing, versus one whose writes came
-            // from a command nobody recorded file by file.
             let key = match turn.empty.unwrap_or(diff_pane::TurnEmpty::NoWrites) {
                 diff_pane::TurnEmpty::CommandsOnly => "diff.turnCommands",
                 diff_pane::TurnEmpty::NoWrites => "diff.turnEmpty",
@@ -13026,9 +11734,6 @@ impl Shell {
                 body = body.child(self.turn_file_row(index, file, cx));
             }
             if turn.commands {
-                // The list knows the recorded writes. A command in the same
-                // turn may have changed more, and saying so is the difference
-                // between a summary and a false claim of completeness.
                 body = body.child(
                     div()
                         .debug_selector(|| String::from("diff-turn-command-note"))
@@ -13187,10 +11892,6 @@ impl Shell {
             // The gutter sits on the FIRST visual line of a wrapped row, so it
             // measures from the top rather than centring across the wrap.
             .items_start()
-            // A line wider than the pane WRAPS, and the row takes the room the
-            // wrap uses. A fixed `h(18)` did not clip it: the second visual
-            // line escaped the row and painted over the next row's text, which
-            // turned a narrow turn list into overprinted glyphs.
             .min_h(px(18.0))
             .bg(rgb(fill))
             .child(
@@ -13225,23 +11926,11 @@ impl Shell {
 }
 
 /// Whether a captured frame is the page the pane should draw.
-///
-/// A frame is the reader's page only when the browser holds a document for
-/// it. The engine's pre-warm paints `about:blank` before any navigation, and
-/// an `Empty` pane must not draw that capture: the empty state (globe plus
-/// prompt) is the pane's answer to "nothing loaded yet", and a white capture
-/// drawn over it is the same rectangle as a broken pane. Every other status
-/// has a document behind the frame, including a failed one, where the frame is
-/// the page the reader already had and the failure line sits above it.
 pub(crate) fn frame_is_the_page(status: crate::browser::Status) -> bool {
     !matches!(status, crate::browser::Status::Empty)
 }
 
 /// Read, change, and save the peer store under the directory lock.
-///
-/// The UI edits the file only when no federation node is running; the lock
-/// still matters because the CLI, another instance, or a second window could
-/// be writing at the same time.
 pub(crate) fn mutate_store_file<F>(path: &Path, apply: F) -> Result<String, String>
 where
     F: FnOnce(&mut federation::PeerStore) -> Result<String, String>,
@@ -13427,11 +12116,6 @@ pub(crate) fn enroll_peer(store: &mut federation::PeerStore, raw: &str) -> Resul
 }
 
 /// Remove every peer currently in the revoked state, returning how many went.
-///
-/// The rows are collected before mutating the store because the iterator borrows
-/// it. A successful call means the reader asked for exactly the set that was
-/// revoked at that moment; a re-announcement of one of those peers starts a new
-/// relationship under Discovered.
 pub(crate) fn remove_revoked_peers(store: &mut federation::PeerStore) -> Result<usize, String> {
     let nodes: Vec<agent::capability::NodeId> = store
         .iter()
@@ -13451,9 +12135,6 @@ pub(crate) fn remove_revoked_peers(store: &mut federation::PeerStore) -> Result<
 }
 
 /// Remove every peer record, trusted included, returning how many went.
-///
-/// This is the administrative cleanup: a trusted peer is revoked implicitly
-/// by forgetting its record, exactly as the single-row Remove does.
 pub(crate) fn remove_all_peers(store: &mut federation::PeerStore) -> Result<usize, String> {
     let nodes: Vec<agent::capability::NodeId> =
         store.iter().map(|record| record.node.clone()).collect();
@@ -13554,10 +12235,6 @@ pub(crate) fn revoke_grant_action(
     Ok(format!("withdrew {capability}"))
 }
 /// Build the image the pane draws from one captured frame.
-///
-/// The buffer was decoded AND channel-swapped on the engine's pump thread, so
-/// this moves ready BGRA bytes into the GPUI image; it does not decode
-/// anything or copy a viewport on the render path.
 pub(crate) fn render_frame(frame: crate::browser::engine::Frame) -> Option<gpui_kit::RenderImage> {
     let pixels = std::sync::Arc::try_unwrap(frame.bgra).unwrap_or_else(|shared| (*shared).clone());
     let buffer = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
@@ -13569,11 +12246,6 @@ pub(crate) fn render_frame(frame: crate::browser::engine::Frame) -> Option<gpui_
 }
 
 /// How one terminal's shell is confined, at spawn time or now.
-///
-/// Three classes, because they are reversed by three different controls: a
-/// policy release (the sandbox switch or a preset), the full-access permission
-/// release, and confinement itself. Comparing the classes catches a permission
-/// change while a shell runs, which the spawn-time policy id alone does not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TerminalConfinement {
     /// A policy turned the sandbox off for this shell.

@@ -45,9 +45,6 @@ impl PyHookEvent {
 }
 
 /// Parse a hook event name, rejecting unknown ones.
-///
-/// Silently mapping a typo to `OnMessage` would fire the hook on an unrelated
-/// event, which is worse than refusing the registration.
 pub(crate) fn parse_hook_event(name: &str) -> PyResult<InnerEvent> {
     match name {
         "BeforeToolCall" => Ok(InnerEvent::BeforeToolCall),

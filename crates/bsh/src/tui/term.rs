@@ -1,9 +1,4 @@
 //! Terminal driver for the TUI client.
-//!
-//! The terminal interface owns no execution and no durable state, so its I/O
-//! surface is deliberately small: [`ratatui`] owns the frame, the alternate
-//! screen and raw mode, and crossterm - re-exported by ratatui, so the backend
-//! and the events are always the same version - owns key input.
 
 use std::io::{self, Write};
 use std::time::Duration;
@@ -73,30 +68,14 @@ pub(crate) enum Key {
     /// An Alt chord: the navigation rail's destinations, as `Alt('j')`.
     Alt(char),
     /// Text the terminal delivered as one paste, newlines and all.
-    ///
-    /// A paste is not a sequence of keystrokes: pressing Enter after every
-    /// pasted line would send the first one and lose the rest, so the whole
-    /// block lands in the composer and nothing is submitted.
     Paste(String),
     /// A left click at one cell, in the frame's own coordinates.
-    ///
-    /// The frame decides what is under the pointer - a row of the session
-    /// rail - because only the client knows what it painted where.
     Click { row: usize, column: usize },
     /// The pointer moved to one cell, in the frame's own coordinates.
-    ///
-    /// Only the frame knows what it painted under the pointer, so a move is
-    /// answered the way a click is: from the cells the last frame holds.
     Move { row: usize, column: usize },
 }
 
 /// The most text one clipboard escape carries, in bytes.
-///
-/// OSC 52 inlines the payload in the sequence the terminal parses, so a
-/// multi-megabyte selection is one enormous line to the emulator, and a
-/// terminal that caps the payload drops the selection outright instead of
-/// shortening it. Nothing a reader pastes elsewhere is worth either failure,
-/// so the copy is cut here and the caller says that it was.
 pub(crate) const COPY_LIMIT: usize = 100_000;
 
 /// What one copy put on the clipboard.
@@ -109,12 +88,6 @@ pub(crate) struct Copied {
 }
 
 /// Put `text` on the reader's clipboard through the terminal.
-///
-/// OSC 52 is the only clipboard a terminal client can reach, and it is the
-/// right one here: it asks the emulator in front of the reader - including
-/// over SSH, in tmux and behind a screen - to set the selection, so it works
-/// where a native clipboard API cannot. The sequence paints nothing, so the
-/// frame the client is drawing is untouched.
 pub(crate) fn copy(text: &str) -> io::Result<Copied> {
     let (kept, cut) = carried(text);
     let sequence = copy_sequence(kept);
@@ -128,9 +101,6 @@ pub(crate) fn copy(text: &str) -> io::Result<Copied> {
 }
 
 /// The part of `text` one copy carries, and whether anything was left behind.
-///
-/// The cut lands on a character boundary, so the base64 payload decodes back
-/// to text rather than to the escaped half of a multi-byte character.
 fn carried(text: &str) -> (&str, bool) {
     let end = text
         .char_indices()
@@ -142,9 +112,6 @@ fn carried(text: &str) -> (&str, bool) {
 }
 
 /// The OSC 52 sequence that makes `text` the clipboard's contents.
-///
-/// The payload is base64 because the protocol says so: control bytes, and the
-/// BEL that terminates the sequence, may not appear inside it.
 fn copy_sequence(text: &str) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
     format!("\x1b]52;c;{encoded}\x07")
@@ -154,19 +121,12 @@ fn copy_sequence(text: &str) -> String {
 pub(crate) struct Terminal {
     inner: DefaultTerminal,
     /// Whether this instance currently owns terminal modes that need restoring.
-    ///
-    /// Setup can fail after Ratatui has entered raw mode, and callers also
-    /// restore explicitly before returning. Tracking ownership makes both
-    /// paths safe without issuing duplicate terminal control sequences.
     active: bool,
 }
 
 impl Terminal {
     /// Enter the alternate screen and raw mode.
     pub(crate) fn new() -> io::Result<Self> {
-        // `try_init` enables raw mode, switches to the alternate screen and
-        // installs a panic hook that restores both, so a panic in this client
-        // cannot leave the user's shell without echo or a cursor.
         let inner = ratatui::try_init()?;
         let mut terminal = Self {
             inner,
@@ -193,10 +153,6 @@ impl Terminal {
     }
 
     /// Drop the last frame so the next draw repaints every cell.
-    ///
-    /// ratatui diffs against the buffer it last sent; an emulator whose screen
-    /// drifted from that buffer would keep the stale cells, because the diff
-    /// has nothing to say about them. A clear resets both sides.
     pub(crate) fn repaint(&mut self) -> io::Result<()> {
         self.inner.clear()?;
         Ok(())
@@ -205,9 +161,6 @@ impl Terminal {
     /// Wait at most `timeout` for one key; `None` means the timeout elapsed or
     /// the terminal was resized (both are "redraw, no input").
     pub(crate) fn next_key(&mut self, timeout: Duration) -> io::Result<Option<Key>> {
-        // After one event the wait is over: whatever follows is already in the
-        // queue, so polling with the full timeout again would let a flood of
-        // pointer moves hold the frame at ransom.
         let mut wait = timeout;
         loop {
             if !event::poll(wait)? {
@@ -216,10 +169,6 @@ impl Terminal {
             match event::read()? {
                 Event::Key(key) => {
                     if let Some(key) = decode(key) {
-                        // A rapid wheel burst can split an SGR mouse report in
-                        // the emulator/parser so it arrives as Escape followed
-                        // by its literal bytes (Codex #60814). Swallow that,
-                        // restore the mouse mode, and wait for a real key.
                         if key == Key::Escape && Self::swallow_sgr_report()? {
                             let _ = execute!(io::stdout(), Print(MOUSE_ON));
                             wait = Duration::ZERO;
@@ -260,9 +209,6 @@ impl Terminal {
     }
 
     /// Consume the literal bytes of a mouse report that lost its ESC framing.
-    ///
-    /// Returns true when `Escape` was really the start of such a report; a plain
-    /// Escape with no `[` behind it is left to the caller.
     fn swallow_sgr_report() -> io::Result<bool> {
         if !event::poll(Duration::from_millis(1))? {
             return Ok(false);
@@ -288,22 +234,12 @@ impl Terminal {
     }
 
     /// Hand the terminal back for the length of `run`, then take it again.
-    ///
-    /// The reader's editor is a full-screen program of its own: it needs their
-    /// screen, cooked input and the cursor the frame borrowed. So the frame is
-    /// given back, `run` happens on the reader's own terminal, and the alternate
-    /// screen is entered again afterwards. No state crosses this boundary on
-    /// purpose - the client repaints from the Host on the next frame, which is
-    /// the whole point of keeping none here.
     pub(crate) fn hand_over<T>(&mut self, run: impl FnOnce() -> T) -> io::Result<T> {
         let _ = execute!(io::stdout(), DisableBracketedPaste, Print(MOUSE_OFF));
         ratatui::try_restore()?;
         self.active = false;
         let value = run();
         self.inner = ratatui::try_init()?;
-        // The alternate screen may still hold what the program left there, and
-        // ratatui's diff would leave it standing for every cell the new frame
-        // also leaves blank. A clear resets both sides before the next draw.
         self.inner.clear()?;
         self.active = true;
         if let Err(error) = execute!(io::stdout(), Print(MOUSE_ON)) {
@@ -347,11 +283,6 @@ fn decode(key: KeyEvent) -> Option<Key> {
         // A control chord keeps its character, so Ctrl-C arrives as
         // `Ctrl('c')` rather than as a printable letter.
         KeyCode::Char(character) if control => Some(Key::Ctrl(character.to_ascii_lowercase())),
-        // An Alt chord is the navigation rail's own gesture: the composer owns
-        // the plain letters, so the destinations the rail advertises are reached
-        // with the modifier in front of them. A terminal or shell that keeps Alt
-        // for itself simply never sends one, and the rail stays reachable by
-        // pointer and by command.
         KeyCode::Char(character) if key.modifiers.contains(KeyModifiers::ALT) => {
             Some(Key::Alt(character.to_ascii_lowercase()))
         }
@@ -359,17 +290,11 @@ fn decode(key: KeyEvent) -> Option<Key> {
         // Shift-Enter is a line break, the desktop composer's own binding: a
         // prompt can carry several lines, and Enter alone still sends.
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => Some(Key::Newline),
-        // Ctrl-Enter is the explicit submit shortcut: a multiline composer can
-        // insert newlines with Shift-Enter, and an explicit chord submits
-        // without depending on single-line mode. It never inserts a newline.
         KeyCode::Enter if control => Some(Key::CtrlEnter),
         KeyCode::Enter => Some(Key::Enter),
         KeyCode::Backspace => Some(Key::Backspace),
         KeyCode::Delete => Some(Key::Delete),
         KeyCode::Esc => Some(Key::Escape),
-        // Alt/Ctrl plus an arrow is the word step every shell and editor binds,
-        // so a composer that ignored the modifier would move one character when
-        // the reader asked for one word.
         KeyCode::Left
             if key
                 .modifiers

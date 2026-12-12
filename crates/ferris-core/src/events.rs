@@ -1,10 +1,4 @@
 //! The bounded extension event bus.
-//!
-//! Commands are request/response, streams are long-lived output, and events are
-//! notifications. This module owns the third primitive only. Every subscriber
-//! gets a bounded queue: when it is full the event is dropped and counted, never
-//! buffered without limit and never allowed to block the publisher. An event
-//! that does not fit the payload ceiling is refused at construction.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,9 +23,6 @@ pub const DEFAULT_QUEUE_DEPTH: usize = 64;
 pub const MAX_EVENTS_PER_SECOND: u64 = 200;
 
 /// The largest publisher table the per-source rate limiter keeps in one second.
-///
-/// The table is swept when it fills; a new publisher beyond the sweep is
-/// refused rather than allowed to grow the map without bound.
 pub const MAX_TRACKED_PUBLISHERS: usize = 4096;
 
 /// Topics the platform itself publishes. A package may subscribe to any
@@ -359,9 +350,6 @@ impl EventBus {
     }
 
     /// Subscribe with a bounded queue.
-    ///
-    /// A poisoned subscriber map is an error, not a subscription that silently
-    /// never receives anything: the caller must know its handler is not wired.
     pub fn subscribe(
         self: &Arc<Self>,
         filter: EventFilter,
@@ -410,9 +398,6 @@ impl EventBus {
             }
         };
         if !rate.contains_key(&event.source) && rate.len() >= MAX_TRACKED_PUBLISHERS {
-            // The table only grows when distinct sources publish. Sweep the
-            // previous second's windows before refusing a new source, so an
-            // idle publisher's entry is reclaimed instead of accumulating.
             rate.retain(|_, (started, _)| *started == second);
             if rate.len() >= MAX_TRACKED_PUBLISHERS {
                 if let Ok(mut metrics) = self.metrics.lock() {

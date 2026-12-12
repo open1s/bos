@@ -1,13 +1,9 @@
 //! Serde-based backends
-//!
-//! This module is only available with the `serde-backend` feature.
 
 use crate::error::QserdeError;
 use serde::{Serialize, de::DeserializeOwned};
 
 /// Serde JSON backend
-///
-/// This provides serialization using serde_json.
 #[derive(Clone, Default)]
 pub struct SerdeJsonBackend;
 
@@ -30,9 +26,6 @@ impl SerdeJsonBackend {
 }
 
 /// Serde CBOR backend
-///
-/// This provides serialization using ciborium (via serde).
-/// Requires the `cbor-backend` feature.
 #[cfg(feature = "cbor-backend")]
 mod cbor_backend {
     use crate::error::QserdeError;

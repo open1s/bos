@@ -1,17 +1,4 @@
 //! Put a pane's shell on the terminal the sandbox opened for it.
-//!
-//! The sandbox spawn opens the pane's tty by path, so the shell is never a
-//! session leader and never owns a controlling terminal: fish refuses to run
-//! (`tcgetpgrp failed`), bash disables job control, and foreground signals have
-//! no group to reach.
-//!
-//! The helper forks first. The sandbox can leave its child as a process-group
-//! leader, and `setsid` refuses to run in one; the child therefore becomes the
-//! session leader on the tty while the parent stays as the process the pane
-//! tracks, mirrors the shell's exit status, and forwards termination signals so
-//! a killed pane never leaves a shell holding the pty.
-//!
-//! Usage: `bsh-tty-exec <tty> <program> [args...]`
 
 #[cfg(unix)]
 static CHILD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);

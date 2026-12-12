@@ -1,15 +1,4 @@
 //! Resolve an allowlisted `runtime.entry` to the program to spawn.
-//!
-//! `runtime.entry = "python3"` (or `"node"`, `"bun"`, `"sh"`) names a program,
-//! and the process-based runtimes spawn it by path with a cleared environment.
-//! A host launched without a shell would otherwise depend on a `PATH` it never
-//! inherited. [`hostkit::programs::executable`] is the one cross-platform
-//! search that answers this for every program, so no runtime keeps its own
-//! per-language table.
-//!
-//! The manifest keeps naming the program: the capability check still runs
-//! against `program:python3`, and only the executable that answers to it
-//! changes.
 
 use std::path::PathBuf;
 

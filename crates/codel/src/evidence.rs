@@ -1,23 +1,4 @@
 //! TS-03 generic query evidence: source-bound, coverage-aware, deterministic.
-//!
-//! Evidence is the language-neutral output of one native Tree-sitter query run
-//! over one parsed document. It records *what matched, where, in which
-//! snapshot, under which provider and query definition*, and never a second
-//! syntax tree, node-shaped DTO, or semantic resolution claim.
-//!
-//! # Ordering
-//!
-//! [`EvidenceBatch::sort_canonical`] defines the public ordering contract:
-//! workspace-relative path, query id, query version, pattern index, match
-//! index within the pattern, capture index, then source byte range. Hash-map
-//! iteration order never reaches a public result.
-//!
-//! # Invalidation
-//!
-//! Evidence carries the fingerprint of the exact source bytes it was produced
-//! from, the provider identity used to parse, and the query identity that
-//! produced it. A change to any of those makes prior evidence stale; nothing is
-//! relabelled as current. See [`crate::evidence_index::EvidenceIndex`].
 
 use std::path::PathBuf;
 
@@ -45,9 +26,6 @@ impl FingerprintAlgorithm {
     }
 
     /// Algorithm identity including the version of this fingerprint scheme.
-    ///
-    /// A change to bytes-to-digest semantics must bump this string so old
-    /// evidence is recognised as incompatible instead of compared as equal.
     #[must_use]
     pub const fn versioned_id(&self) -> &'static str {
         match self {
@@ -183,9 +161,6 @@ pub enum ParseCoverage {
 }
 
 /// Query execution coverage for one document/query pair.
-///
-/// Anything other than [`Self::Complete`] means the evidence produced by that
-/// execution is incomplete and must not be presented as a complete result set.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum QueryCoverage {
     /// The cursor ran to exhaustion without cancellation or limits.
@@ -248,11 +223,6 @@ impl EvidenceCoverage {
     }
 
     /// Merge another coverage into this one, preserving the worst state.
-    ///
-    /// A recovered parse always wins over a complete parse, and a more severe
-    /// query state wins over a less severe one. Merging is associative and
-    /// commutative, so aggregation across files cannot depend on completion
-    /// order.
     pub fn merge(&mut self, other: Self) {
         self.parse = match (self.parse, other.parse) {
             (Some(ParseCoverage::Recovered), _) | (_, Some(ParseCoverage::Recovered)) => {
@@ -272,9 +242,6 @@ impl EvidenceCoverage {
 }
 
 /// One generic, source-bound evidence record.
-///
-/// This is deliberately not node-shaped: it carries query/capture identity and
-/// a byte range, never a Tree-sitter node or a language-specific structure.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct EvidenceRecord {
     /// Host-supplied identity of the checkout.
@@ -389,10 +356,6 @@ impl EvidenceBatch {
     }
 
     /// Deterministic digest of the batch's evidence content.
-    ///
-    /// Repeated runs over identical source, provider, and query identities
-    /// produce the same digest; it is a serialization-independent stand-in for
-    /// byte-for-byte comparison of exported evidence.
     #[must_use]
     pub fn content_digest(&self) -> SourceFingerprint {
         let mut hasher = Sha256::new();

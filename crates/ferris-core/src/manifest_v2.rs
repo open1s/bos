@@ -1,8 +1,4 @@
 //! Manifest 2.0.
-//!
-//! The v2 envelope is host-neutral: runtime kinds, capability names and
-//! contribution kinds are strings owned by the host. The envelope parser
-//! rejects unknown top-level fields and leaves opaque payloads to the host.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -272,9 +268,6 @@ impl ManifestV2 {
     }
 
     /// Migrate a manifest 1.x document into the 2.0 envelope.
-    ///
-    /// Legacy contribution lists become generic entries with empty payloads;
-    /// the host registry supplies each kind's payload schema.
     pub fn from_legacy(legacy: &Manifest) -> Self {
         let mut contributions = Vec::new();
         let groups: [(&str, &[ContributionId]); 13] = [
@@ -356,9 +349,6 @@ impl ManifestV2 {
     }
 
     /// Convert a v2 manifest back into the internal 1.x shape.
-    ///
-    /// This is the transitional adapter: the host still runs the 1.x manifest
-    /// model until the runtime and store migrate to generic contributions.
     pub fn into_legacy(self) -> Result<Manifest, ExtensionError> {
         use crate::capability::Capability;
         use crate::manifest::{CapabilitiesSpec, Compatibility, ContributesSpec, RuntimeSpec};
@@ -463,9 +453,6 @@ impl ManifestV2 {
 }
 
 /// Load a package manifest in either 1.x or 2.0 form.
-///
-/// The 2.0 envelope is converted to the transitional host shape until the
-/// store and runtimes consume generic contributions directly.
 pub fn load_package_manifest(root: &Path) -> Result<Manifest, ExtensionError> {
     let path = root.join(MANIFEST_FILE);
     let text = std::fs::read_to_string(&path).map_err(|source| ExtensionError::Io {
@@ -503,8 +490,6 @@ pub fn migrate_package_manifest(root: &Path) -> Result<ManifestV2, ExtensionErro
 }
 
 /// Rewrite extension.toml as 2.0, keeping the original as extension.toml.v1.
-///
-/// Returns the migrated manifest path.
 pub fn write_migrated_package(root: &Path) -> Result<std::path::PathBuf, ExtensionError> {
     let migrated = migrate_package_manifest(root)?;
     let text = migrated.to_toml()?;

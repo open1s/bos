@@ -1,8 +1,4 @@
 //! HTTP transport for the MCP server.
-//!
-//! Supports POST /mcp (JSON or SSE response), GET /health, optional session
-//! headers, and optional bearer-token authentication. It is still a single
-//! process-wide session, not a multi-tenant Streamable HTTP deployment.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};

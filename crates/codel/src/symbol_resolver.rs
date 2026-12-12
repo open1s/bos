@@ -1,9 +1,4 @@
 //! Per-language symbol-scope binding over import edges.
-//!
-//! Import resolution answers "which file". This layer answers "which symbol is
-//! visible under which local name in this file", then binds type references and
-//! calls to those imported symbols. It is still candidate-only: an ambiguous or
-//! unresolved name produces no edge.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -30,15 +25,6 @@ pub struct ScopedSymbolEdge {
 }
 
 /// Everything one resolution pass resolves against, indexed once and shared.
-///
-/// A pass runs every [`SymbolResolver`] over the same files, symbol catalog and
-/// import edges, so grouping the catalog by declaring file and by spelling, and
-/// bucketing the edges by their source file, is done in [`new`](Self::new) once
-/// for the whole pass. Each resolver then reads the same immutable indexes: a
-/// resolver whose language no parsed file speaks costs no grouping work, and a
-/// per-file loop looks its imports up instead of filtering the whole edge
-/// catalog for every file. Every bucket keeps the catalog order, so the edges a
-/// resolver produces are unchanged.
 pub struct ResolverContext<'a> {
     files: &'a [SourceFileResult],
     imports_by_source: BTreeMap<&'a Path, Vec<&'a ImportEdge>>,
@@ -91,10 +77,6 @@ pub trait SymbolResolver: Send + Sync {
     fn language(&self) -> LanguageId;
 
     /// Resolve imported aliases and bind references to imported symbols.
-    ///
-    /// The pass' files, symbol catalog and import edges arrive grouped once in
-    /// [`ResolverContext`], so a resolver reads shared indexes instead of
-    /// building its own copy of them.
     fn resolve(&self, context: &ResolverContext<'_>) -> Vec<ScopedSymbolEdge>;
 }
 
@@ -1421,12 +1403,6 @@ fn named_imports(text: &str) -> Vec<(String, String)> {
 }
 
 /// Declarations grouped by declaring file and by spelling.
-///
-/// Resolution asks the same two questions for every syntax fact - "which
-/// declarations does this file own" and "which declarations carry this name" -
-/// so the catalog is grouped once per pass, in [`ResolverContext::new`], instead
-/// of being rescanned per fact or regrouped per resolver. Both groups keep the
-/// catalog order, which keeps the result deterministic.
 pub struct SymbolsByPath<'a> {
     by_path: BTreeMap<&'a Path, Vec<&'a SymbolRecord>>,
     by_name: BTreeMap<&'a str, Vec<&'a SymbolRecord>>,

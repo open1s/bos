@@ -1,40 +1,13 @@
 //! The `@` picker's candidates: one flat, ignore-aware path index per
 //! workspace.
-//!
-//! A picker on the input path cannot walk a tree per keystroke: this workspace
-//! has 9,732 files outside its build trees, and the old reference source walked
-//! the filesystem from the render function, from every arrow press and again
-//! from the Enter handler. The index is built once on a worker thread by
-//! [`scan`], swapped in by generation, and rebuilt only when the workspace
-//! changes, the card opens after [`STALE_AFTER`], or the workspace watcher
-//! reports a change.
-//!
-//! The walk is NOT a second ignore policy: [`scan`] calls
-//! [`crate::glob::build_walker`], so `.gitignore`, `.ignore`, `.rgignore`,
-//! the heavy-directory skips, the hidden-entry policy and the no-symlink policy
-//! are the file tools' own. The reader's `.bsh/.ignore` is loaded through
-//! [`crate::workspace_ignore::Rules`], the same cached rules the tools use.
-//!
-//! The index holds FOLDERS too, not only files: a directory can be matched by
-//! name (the reader types `ui` and sees `src/ui/`) and drilling into one is
-//! how a query is scoped.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// The most entries one workspace index holds.
-///
-/// A monorepo past this is already unusable in a 320px card; the cap keeps the
-/// index bounded in memory and in build time, and marks itself truncated so the
-/// status line can be honest about it.
 pub(crate) const MAX_ENTRIES: usize = 200_000;
 
 /// How long a ready index is trusted before a card that opens onto it rescans.
-///
-/// The watcher is the live path; this is the fallback for a watcher that could
-/// not start (a network volume, or an event the platform coalesced away) and
-/// for edits made outside the watched window. Short enough that reopening the
-/// card after a turn sees what the turn wrote.
 pub(crate) const STALE_AFTER: Duration = Duration::from_secs(2);
 
 /// Where the index is in its lifecycle.
@@ -108,9 +81,6 @@ pub(crate) fn scan_limited(root: &Path, max: usize) -> Result<Scan, String> {
         let Some(kind) = walked.file_type() else {
             continue;
         };
-        // A symlink to a directory is not a folder to drill into: the walk
-        // does not follow it, and indexing it as a file would offer the reader
-        // a path the file tools refuse to list.
         if kind.is_symlink() && std::fs::metadata(walked.path()).is_ok_and(|meta| meta.is_dir()) {
             continue;
         }
@@ -182,10 +152,6 @@ impl FileIndex {
     }
 
     /// Start a scan for `root` when one is needed, and return its generation.
-    ///
-    /// A build already running wins; a ready index younger than
-    /// [`STALE_AFTER`] wins; a failed scan is retried only after the same
-    /// window, so a broken volume does not spawn one worker per keystroke.
     pub(crate) fn begin_if_needed(&mut self, root: &Path) -> Option<u64> {
         let same_root = self.root.as_deref() == Some(root);
         if same_root {
@@ -234,9 +200,6 @@ impl FileIndex {
     }
 
     /// The direct children of `scope` (`""` is the root), folders first.
-    ///
-    /// This is the browse list a blank query draws, so it is sorted the way a
-    /// tree reads rather than by the index's own path order.
     pub(crate) fn children(&self, scope: &str) -> Vec<&Entry> {
         let mut rows: Vec<&Entry> = self
             .entries
@@ -468,9 +431,6 @@ mod tests {
     }
 
     /// Measure the real workspace: the numbers the fzf upgrade is judged on.
-    ///
-    /// Ignored by default because it reads this checkout rather than a fixture;
-    /// run it explicitly with `cargo test -p bsh --lib -- --ignored this_workspaces`.
     #[test]
     #[ignore = "measures this checkout; run explicitly"]
     fn this_workspaces_scan_and_rank_are_measured() {

@@ -52,9 +52,6 @@ impl SkillCache {
 
     /// Return a cached skill if present and unexpired.
     pub fn get(&self, skill_name: &str) -> Option<Arc<CachedSkill>> {
-        // Drop the read guard before removing: removing a key needs the
-        // shard's write lock, and dashmap deadlocks when both are held by the
-        // same call.
         let expired = match self.cache.get(skill_name) {
             Some(entry) => {
                 if entry.loaded_at.elapsed() < self.ttl {

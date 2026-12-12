@@ -1,12 +1,5 @@
 //! Task-scoped Skill runtime: planning, activation, context assembly and
 //! telemetry.
-//!
-//! The index answers "which Skills exist and what do they say"; this runtime
-//! answers "which Skills has THIS task selected, loaded and activated". State
-//! is keyed by a caller-supplied task id, so two concurrent tasks never share
-//! an active Skill or an instruction block. Every transition is checked
-//! against trust policy again, which means a cache hit cannot bypass a later
-//! source denial.
 
 use super::index::{
     SemanticIndex, SkillIndex, SkillLoadError, SkillPermission, SkillPlan, SkillPlanError,
@@ -132,10 +125,6 @@ pub enum RuntimeError {
 }
 
 /// One structured runtime observation.
-///
-/// Events carry names, counts and outcomes only. Prompt text and instruction
-/// bodies are never stored, which is the privacy default for the evaluation
-/// loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkillEvent {
     /// A retrieval ran for a task.
@@ -248,9 +237,6 @@ pub fn retrieval_metrics(
 }
 
 /// The production-facing Skill runtime for one host process.
-///
-/// Cheap to share behind an Arc. Each task's state is independent; finishing a
-/// task releases its loaded and active Skills.
 pub struct SkillRuntime {
     index: Arc<SkillIndex>,
     policy: TrustPolicy,
@@ -277,11 +263,6 @@ impl SkillRuntime {
     }
 
     /// Swap in a refreshed catalogue while keeping task state.
-    ///
-    /// A loaded or active Skill whose digest no longer matches the new entry
-    /// is dropped, so a package reload cannot leave an old instruction body
-    /// active under a new index entry. Task budgets are recomputed from the
-    /// survivors.
     pub fn replace_index(&mut self, index: SkillIndex) {
         for state in self.tasks.values_mut() {
             state.loaded.retain(|name, loaded| {
@@ -303,12 +284,6 @@ impl SkillRuntime {
     }
 
     /// Activate a Skill whose body the caller already holds.
-    ///
-    /// This is the host path for a registry that carries instructions in
-    /// memory (an extension overlay, a binding registration) rather than a
-    /// readable manifest. Policy, planning and budgets are the same as
-    /// [Self::activate]; only the digest-checked file read is skipped because
-    /// the caller is passing the indexed content itself.
     pub fn activate_with_body(
         &mut self,
         task: &str,
@@ -415,9 +390,6 @@ impl SkillRuntime {
     }
 
     /// Load one Skill body without activating it.
-    ///
-    /// Trust and digest checks run here, so a later activation of this cached
-    /// body still re-checks policy and cannot use the cache as a bypass.
     pub fn load(
         &mut self,
         task: &str,
@@ -571,10 +543,6 @@ impl SkillRuntime {
     }
 
     /// Assemble only the task's active, successfully loaded Skills.
-    ///
-    /// Order follows the activation plan when one exists, then name. Identical
-    /// instruction bodies are emitted once; the duplicate is reported in
-    /// [ComposedSkills::deduplicated] rather than silently merged.
     pub fn compose(&mut self, task: &str) -> Result<ComposedSkills, RuntimeError> {
         let Some(state) = self.tasks.get(task) else {
             return Ok(ComposedSkills {

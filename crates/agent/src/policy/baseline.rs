@@ -1,55 +1,4 @@
 //! The baseline policy shipped in-tree.
-//!
-//! This module is the reference example a user copies: small, readable, and
-//! written against the same [`crate::policy::PolicyInput`]
-//! document any other source sees. It answers every action, so a workspace
-//! policy can layer over it without having to restate a floor.
-//!
-//! In plain English:
-//!
-//! - **Reads** are allowed inside the workspace root and refused outside it.
-//! - **Writes** are allowed under the workspace root, except anywhere below a
-//!   `.bsh` or `.git` directory. A write outside the root is refused.
-//! - **Egress** is TRI-STATE, and the three states are distinct:
-//!   - `data.egress_unrestricted` is true when the workspace has NO allowlist
-//!     file at all. The resolved address, the hostname and the port are then
-//!     all reachable: a fresh workspace permits the network out of the box.
-//!   - a present allowlist constrains the reach: the resolved address must be
-//!     on `data.egress_allowlist` (an exact address, or a CIDR range) OR the
-//!     hostname must match `data.egress_hosts` (exact, or a `*.` subdomain
-//!     rule), AND - when `data.egress_ports` is non-empty - the destination
-//!     port must be on it.
-//!   - a present file that parses to NO rule (comments and blanks only) is a
-//!     deliberate deny-all: the non-empty lists are absent, so the last egress
-//!     arm refuses.
-//!
-//!   The port rule is evaluated BEFORE the unrestricted arm, so declaring a
-//!   port list never loses its constraint. A hostname rule is the weaker door:
-//!   it survives a DNS rebind, which is why the address list exists.
-//! - **Spawn** is allowed for the `bash` tool in two cases: when its working
-//!   directory is the workspace root, and - at the effective permission
-//!   `danger-full-access` - wherever the RELEASED shell starts. The second arm
-//!   exists because the inherited full-access shell is handed no workspace root,
-//!   so its working directory is the host's own launch directory: a path-only
-//!   rule would refuse every command at the one tier that released confinement.
-//!   `job_kill` (stopping a job this session owns) and `subagent` (delegating
-//!   to a child agent) are also spawns the baseline permits; the workspace
-//!   policy narrows them. Any other process start is refused.
-//! - **Capability** is the registration-time question. The five gated tools -
-//!   `run_in_background`, `job_output`, `job_list`, `job_kill` and
-//!   `subagent` - are offered only while `data.permission` grants side
-//!   effects; a read-only turn refuses them in Rego as well as in the Rust
-//!   matrix.
-//! - Anything else falls to a default refusal.
-//!
-//! Containment is one `startswith` against `data.workspace_prefix` (the root
-//! plus `/`, or `/` itself for a root of `/`), so the root and every
-//! descendant are covered by one comparison instead of a per-component scan.
-//!
-//! Every denying rule carries a `# rule: <id>` comment, and the verdict repeats
-//! the id in its `rule` field. The loader extracts the comments into
-//! [`crate::policy::PolicySet::rule_ids`]; the verdict's
-//! field is what a denial names.
 
 use super::set::PolicySource;
 
@@ -284,19 +233,6 @@ path_under(path, root) if {
 /// policy, so the two are intersected: an entry must satisfy the preset's own
 /// rules AND the baseline's. A declared EMPTY list denies every address, host
 /// and port, which is the preset saying "no network".
-///
-/// A rule list carries up to three shapes, classified by the host into
-/// `data.preset_egress.allowlist` (addresses/CIDRs), `.hosts` (hostnames, with a
-/// leading `*.`) and `.ports`. The two dimensions compose the way the baseline
-/// composes them:
-///
-/// - the PORT dimension is a constraint on both doors, so a declared port list
-///   refuses any other port;
-/// - the ADDRESS and HOSTNAME rules are two doors and either admits, because a
-///   reader who names both an address and a name means "these are what I allow".
-///
-/// A dimension the preset did not declare is not a constraint, so a preset that
-/// names only a host does not silently also require a port.
 pub const PRESET_EGRESS_REGO: &str = r#"package policy.preset_egress
 
 # Two named refusals so a reader learns WHICH dimension of the preset refused:
@@ -417,19 +353,6 @@ pub fn preset_egress_source() -> PolicySource {
 }
 
 /// The session-permission module, generated for the EFFECTIVE level.
-///
-/// The session tier is a policy fact, not only a Rust registration decision: a
-/// read-only session denies writes, egress and every spawn in the same
-/// intersection as the baseline and the preset modules, so a tool that reaches
-/// the policy directly is still refused. The level is embedded as a literal
-/// because it is the resolved `min(session, preset ceiling)` value; the
-/// generator normalises anything it does not know to `read-only`, so a typo
-/// fails closed.
-///
-/// `{level}` is replaced by [`session_permission_source`]. The template itself
-/// is fail-closed: a level that is neither of the two writable tiers (including
-/// the unprefixed placeholder) is treated as read-only, so a module used without
-/// generation denies instead of silently allowing.
 pub const SESSION_PERMISSION_REGO: &str = r#"package policy.session_permission
 
 # The session tier, generated for the effective permission "{level}".
@@ -461,9 +384,6 @@ session_read_only if {
 
 /// The session tier as a source, generated for `permission`.
 pub fn session_permission_source(permission: &str) -> PolicySource {
-    // Only the three known tiers reach the module. An unknown value becomes
-    // read-only here for the same reason the resolution normalises it there:
-    // a typo must not select an allowing arm.
     let level = match permission.trim() {
         "danger-full-access" => "danger-full-access",
         "workspace-write" => "workspace-write",

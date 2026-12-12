@@ -1,19 +1,10 @@
 //! Replaying a stored transcript into an agent session.
-//!
-//! A turn reads the conversation before it, and both interfaces must replay the
-//! SAME rows: text, reasoning where the provider needs it, tool calls with their
-//! stored results, and a user row's images. The window's runner and the Host's
-//! executor therefore share this module; a second replay would let the two
-//! surfaces ask the model different questions about one conversation.
 
 use agent::Agent;
 
 use crate::model::{ChatMessage, Role};
 
 /// The transcript slot a checkpoint event occupies.
-///
-/// The marker follows the last real row, not an empty answer placeholder, so a
-/// streaming reply stays below the checkpoint it follows.
 pub(crate) fn checkpoint_slot(session: &crate::model::Session) -> usize {
     session
         .messages
@@ -28,9 +19,6 @@ pub(crate) fn checkpoint_slot(session: &crate::model::Session) -> usize {
 }
 
 /// Where the next request's stored tail starts in the loaded window.
-///
-/// `Session.compacted` is a GLOBAL transcript index; the window can start at
-/// `loaded_from`, so the boundary is mapped into the loaded rows.
 pub(crate) fn request_start(session: &crate::model::Session) -> usize {
     session
         .compacted
@@ -39,11 +27,6 @@ pub(crate) fn request_start(session: &crate::model::Session) -> usize {
 }
 
 /// The transcript one session's next request starts from.
-///
-/// The newest checkpoint replaces the folded span with one user-role summary,
-/// then the retained tail follows. The window and the Host both build the
-/// request here, so a compaction run in either interface shortens the next
-/// turn in both.
 pub(crate) fn request_transcript(
     session: &crate::model::Session,
 ) -> Vec<crate::model::ChatMessage> {
@@ -65,10 +48,6 @@ pub(crate) fn request_transcript(
 
 /// The multimodal content one user turn sends, or `None` when it carries
 /// nothing the model can read.
-///
-/// A stored row replays as the same block its live turn sent, which is how a
-/// goal attachment message stays readable by a later round. Parsing is done
-/// here, once, so a second caller cannot disagree about a data URL.
 pub(crate) fn turn_content(text: &str, images: &[String]) -> Option<react::llm::Content> {
     if images.is_empty() {
         return (!text.is_empty()).then(|| react::llm::Content::Text(text.to_string()));
@@ -107,22 +86,12 @@ pub(crate) fn parse_data_url(url: &str) -> Option<(&str, &str)> {
 }
 
 /// Re-seed the agent session from the stored transcript.
-///
-/// The stored history replays in the model's own order: text, then each tool
-/// call with its result. The runtime snapshot and workspace instructions are
-/// injected by the caller after compaction, immediately before the stream, so
-/// the fresh context is never folded into the checkpoint it was meant to
-/// supersede.
 pub(crate) fn seed_session(agent: &Agent, transcript: &[ChatMessage]) {
     let commands = crate::extension::cached_commands();
     seed_session_with(agent, transcript, &commands);
 }
 
 /// The same seed against an explicit command list.
-///
-/// Split out so the replay of a `/command` annotation is testable without a
-/// live extension host: the production path is [seed_session], which reads the
-/// host's current list once per seed.
 pub(crate) fn seed_session_with(
     agent: &Agent,
     transcript: &[ChatMessage],
@@ -138,11 +107,6 @@ pub(crate) fn seed_session_with(
                 }
             }
             Role::Assistant => {
-                // Reasoning is replayed only to a provider that requires it
-                // (DeepSeek rejects a tool-carrying request whose earlier turns
-                // lost their chain of thought). Every other provider keeps the
-                // turn-local rule: the transcript still shows the block to the
-                // reader, but the request must not carry it.
                 if agent.replays_reasoning_across_turns() && !message.reasoning.trim().is_empty() {
                     session.push(react::llm::LlmMessage::AssistantReasoning {
                         content: message.reasoning.clone(),
@@ -152,13 +116,6 @@ pub(crate) fn seed_session_with(
                 if !message.text.is_empty() {
                     session.add_assistant(message.text.clone());
                 }
-                // The tool traffic replays too. Dropping it used to make every
-                // turn re-do the last turn's reads - the model re-read the same
-                // files each turn because the results it already held were gone
-                // - and it moved the request prefix, so the provider's prompt
-                // cache never carried across turns. The stored outputs are the
-                // capped ones the request sent; the ids are seed-local and only
-                // need to pair call with result inside this history.
                 for (call_index, event) in message.tools.iter().enumerate() {
                     let call_id = format!("seed-{row_index}-{call_index}");
                     let args: serde_json::Value =

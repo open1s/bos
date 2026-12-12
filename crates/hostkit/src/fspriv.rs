@@ -1,10 +1,4 @@
 //! Private secret files: owner-only on every host (issue #299).
-//!
-//! Unix keeps the historical mode 0600. Windows applies a PROTECTED DACL
-//! granting access only to the current user, on creation AND on replacement,
-//! because an inherited parent DACL is not a privacy guarantee. Every path
-//! fails closed: if the private policy cannot be established, the write
-//! errors instead of silently storing the secret world-readable.
 
 #[cfg(any(unix, test))]
 use std::fs;
@@ -13,9 +7,6 @@ use std::io;
 use std::path::Path;
 
 /// Open options for a private file: mode 0600 at creation on Unix.
-///
-/// On Windows the options are plain; the caller MUST follow creation with
-/// [private_permissions] (or use [write_private], which does both).
 pub fn private_open_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.create(true).write(true).truncate(true);
@@ -28,9 +19,6 @@ pub fn private_open_options() -> OpenOptions {
 }
 
 /// Apply the owner-only policy to an existing file.
-///
-/// Unix: chmod 0600. Windows: a protected DACL with a single access-allowed
-/// ACE for the current user. Errors are returned, never swallowed.
 pub fn private_permissions(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -44,15 +32,7 @@ pub fn private_permissions(path: &Path) -> io::Result<()> {
 }
 
 /// Atomically write a secret file with the owner-only policy.
-///
-/// The bytes land in a sibling temp file that is private FROM CREATION,
-/// are fsynced, then renamed over the target; the target is hardened again
-/// after the rename so a pre-existing world-readable file cannot survive the
-/// replacement. A failure at any stage leaves the previous file intact.
 pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    // One commit kernel for every durable write (issues #338/#339/#341/#342):
-    // the staged pipeline, the typed stage errors and the temp cleanup live in
-    // the durable module; this wrapper keeps the historical io::Result surface.
     crate::durable::commit(
         path,
         bytes,

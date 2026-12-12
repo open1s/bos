@@ -1,28 +1,4 @@
 //! The one policy-gated HTTP GET.
-//!
-//! A page fetch is an egress decision followed by a request, never a request
-//! that happens to be checked. The fetch function asks the gate about the
-//! resolved
-//! address BEFORE the client is built, so a refused URL opens no socket, sends
-//! no bytes and leaves no half-made connection - and the refusal names the
-//! policy rule that produced it.
-//!
-//! The gate is not re-implemented here: the same EgressGate a shell or MCP
-//! transport installs is the one asked, and PolicyResolver is installed in the
-//! client as well, so the name-to-address step inside the client is gated too.
-//! The explicit check first is what makes the refusal REPORTABLE: ureq answers
-//! a denied resolution with a bare HostNotFound, while the gate still remembers
-//! the denial it cached.
-//!
-//! Redirects are followed here rather than by the client. Each hop is a new
-//! URL, so each hop is a new decision: a redirect to a host the policy refuses
-//! is refused with its own rule, and cannot ride the first hop's approval. The
-//! client is configured with zero redirects for the same reason - a client that
-//! followed one itself would decide without the policy.
-//!
-//! What this does NOT do is guaranteed by construction: it reads a body and
-//! returns it. It runs no script, keeps no cookie jar, resolves no URL against
-//! a page's own JavaScript and performs no download.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,10 +44,6 @@ pub struct FetchedPage {
 }
 
 /// Why a fetch did not produce a page.
-///
-/// The variants are separated because the reader's next move differs: a scheme
-/// refusal is the caller's bug, a policy refusal is the workspace's allowlist,
-/// a resolution failure is DNS, and a connection failure is the remote end.
 #[derive(Debug, Clone)]
 pub enum FetchError {
     /// The URL is not http or https, or has no host.
@@ -93,10 +65,6 @@ pub enum FetchError {
 
 impl FetchError {
     /// The refusal prose for a policy denial, in the policy's own locale.
-    ///
-    /// The rule id travels with it as a stable, language-neutral fact; the
-    /// prose is the policy's, so a shell and a tool cannot word one decision
-    /// two ways.
     pub fn refusal(&self, gate: &EgressGate) -> Option<String> {
         match self {
             FetchError::Refused(denial) => Some(gate.policy().refusal(&denial.decision)),
@@ -127,10 +95,6 @@ impl std::fmt::Display for FetchError {
 impl std::error::Error for FetchError {}
 
 /// The scheme and authority a URL names, refusing anything but http(s).
-///
-/// This is the browser's own rule and the transport's floor: a URL with another
-/// scheme is refused here, before a gate is even asked, because a policy about
-/// hosts has nothing to say about a file: or javascript: target.
 pub fn http_host(url: &str) -> Result<(String, u16), FetchError> {
     let uri: ureq::http::Uri = url
         .trim()
@@ -148,9 +112,6 @@ pub fn http_host(url: &str) -> Result<(String, u16), FetchError> {
 }
 
 /// Fetch a URL through a gate, following redirects one decision at a time.
-///
-/// Blocking: the caller decides which thread pays for it. Returns the last
-/// hop's page, so a caller that shows a URL shows where the reader ended up.
 pub fn fetch(
     gate: &Arc<EgressGate>,
     url: &str,
@@ -241,10 +202,6 @@ pub fn fetch(
 }
 
 /// Map a client failure onto the reason a reader can act on.
-///
-/// A resolution failure is where the gate's cache is consulted: ureq reports a
-/// denied resolution as HostNotFound with no detail, while the gate still holds
-/// the decision and the rule that produced it.
 fn classify(error: ureq::Error, gate: &EgressGate, host: &str, port: u16) -> FetchError {
     if let Some(denial) = gate.denial(host, port) {
         return FetchError::Refused(denial);
@@ -274,11 +231,6 @@ fn classify(error: ureq::Error, gate: &EgressGate, host: &str, port: u16) -> Fet
 }
 
 /// Resolve a redirect Location against its base, the way a browser resolves it.
-///
-/// Deliberately small and predictable: an absolute URL wins, a double-slash URL
-/// keeps the base scheme, an absolute path replaces the path, and anything else
-/// is relative to the base's directory. Dot segments are folded so the URL a
-/// reader sees is the URL that was asked for.
 pub fn join(base: &str, location: &str) -> String {
     let location = location.trim();
     let lower = location.to_ascii_lowercase();
@@ -307,9 +259,6 @@ pub fn join(base: &str, location: &str) -> String {
         Some(index) => &path[..=index],
         None => "/",
     };
-    // The dot segments are resolved against the COMBINED path, so ".." can climb
-    // out of the base's directory: folding only the location made "../up" land
-    // inside "/docs/" instead of beside it.
     let mut target = String::with_capacity(directory.len() + location.len());
     target.push_str(directory);
     target.push_str(location);
@@ -379,10 +328,6 @@ mod tests {
     }
 
     /// A refused connect names the deciding rule, not the client's error.
-    ///
-    /// The gate is built over a resolver that answers a fixed address and a
-    /// policy that refuses everything, so the assertion is about the ORDER: the
-    /// decision is recorded and reported before any request exists.
     #[test]
     fn a_refusal_is_the_policy_denial_not_a_client_error() {
         struct Fixed(std::net::SocketAddr);

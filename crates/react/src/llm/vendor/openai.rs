@@ -25,12 +25,6 @@ use crate::llm::{
 
 /// How a Chat Completions provider expects reasoning to be replayed inside
 /// the turn that produced it.
-///
-/// The wire differs by vendor: the OpenAI-compatible default sends
-/// `reasoning_content` (DeepSeek, NVIDIA NIM and custom gateways all read it
-/// back), OpenAI's own chat API emits no reasoning field so it never sees one,
-/// and OpenRouter preserves the structured `reasoning` / `reasoning_details`
-/// pair its models emit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReasoningReplay {
     /// Do not send reasoning on the chat wire; the explicit opt-out for a
@@ -49,9 +43,6 @@ const OBSERVED_CONTENT: u8 = 1;
 const OBSERVED_DETAILS: u8 = 2;
 
 /// Record the dialect an endpoint has emitted.
-///
-/// `fetch_max` keeps the richer dialect: a later `reasoning_content` chunk does
-/// not downgrade an endpoint that has already shown `reasoning_details`.
 fn remember_reasoning_field(slot: &AtomicU8, replay: ReasoningReplay) {
     let level = match replay {
         ReasoningReplay::None => return,
@@ -63,11 +54,6 @@ fn remember_reasoning_field(slot: &AtomicU8, replay: ReasoningReplay) {
 
 /// The field a Chat Completions provider reads as an explicit "reasoning off"
 /// switch.
-///
-/// Replay and the off switch are separate provider facts. DeepSeek's
-/// `reasoning_content` and its `thinking` switch belong to one API, but another
-/// endpoint may read `reasoning_content` back without understanding that
-/// switch, so a vendor enables the two independently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ReasoningOff {
     /// The vendor has no portable off field; an explicit off just omits effort.
@@ -80,11 +66,6 @@ enum ReasoningOff {
 }
 
 /// An OpenAI-compatible vendor client.
-///
-/// One endpoint, three wires: the request's [`ApiMode`] dispatches Chat to
-/// `/chat/completions`, Responses to `/responses`, and Anthropic Messages to
-/// the Messages vendor at the same endpoint and key — so a custom gateway
-/// speaks whichever protocol its provider configuration names.
 pub struct OpenAiVendor {
     client: Arc<Client>,
     endpoint: Arc<String>,
@@ -142,9 +123,6 @@ async fn flush_reasoning_state(
 }
 
 /// Log one streamed response's timing and token usage.
-///
-/// The streaming path used to log nothing after the request, so the turn's
-/// first-token latency and billed tokens were invisible.
 fn log_stream_result(
     started: std::time::Instant,
     first_token: Option<std::time::Duration>,
@@ -175,17 +153,11 @@ fn log_stream_result(
 }
 
 /// Log one request: a one-line summary at INFO, the full payload at TRACE.
-///
-/// The full JSON used to be an INFO line, which put every file body, every
-/// skill and every base64 image into the log for every step.
 fn log_request(request: &OpenAiRequest) {
     let Ok(json) = serde_json::to_string(request) else {
         return;
     };
     if log::log_enabled!(log::Level::Trace) {
-        // The full payload used to ride every TRACE step, which put a whole
-        // turn into the log for every request. Bodies are opt-in; the head
-        // keeps a bounded fingerprint either way.
         if crate::llm::vendor::wire_bodies_enabled() {
             log::trace!("Req: {json}");
         } else {
@@ -337,12 +309,6 @@ impl OpenAiVendor {
             model,
             api_key: Arc::new(api_key),
             parallel_tool_calls: true,
-            // Every OpenAI-compatible chat endpoint treats reasoning as
-            // turn-local by default: the engine clears earlier turns, and a
-            // vendor that never emits a reasoning field never sees this one on
-            // the wire. A provider that needs the blocks back across turns
-            // reports it through `replays_reasoning_across_turns`; one with a
-            // stricter schema opts out with `ReasoningReplay::None`.
             reasoning_replay: ReasoningReplay::Content,
             reasoning_off: ReasoningOff::None,
             fixed_reasoning_replay: false,
@@ -354,12 +320,6 @@ impl OpenAiVendor {
     }
 
     /// Emit the assistant row collected from one reasoning/text/tool group.
-    ///
-    /// The chat wire has no standalone reasoning message, so the text and the
-    /// tool call of one model response become one assistant row and carry the
-    /// reasoning field the vendor understands. Only the current turn reaches
-    /// this path unless the provider requires pass-back (DeepSeek), in which
-    /// case the engine keeps earlier turns and the seed supplies their text.
     fn flush_chat_assistant(
         messages: &mut Vec<OpenAiMessageJson>,
         pending_text: &mut Option<String>,
@@ -373,9 +333,6 @@ impl OpenAiVendor {
             return;
         }
         let needs_reasoning = tool_calls.is_some() || after_tool;
-        // An assistant row replayed for a reasoning-only step still needs a
-        // content value some gateways accept; an empty string is safer than a
-        // null when there is no tool call to carry the message.
         let text = pending_text.take().unwrap_or_default();
         let mut message = OpenAiMessageJson {
             role: "assistant",
@@ -399,10 +356,6 @@ impl OpenAiVendor {
                 }
             }
         }
-        // DeepSeek refuses a chat request when a tool-making assistant message,
-        // or one that follows a tool result, carries no `reasoning_content`.
-        // A space is the placeholder its own gateway fix landed on; a real
-        // block from the turn always wins.
         if fill_missing
             && replay == ReasoningReplay::Content
             && needs_reasoning
@@ -414,21 +367,11 @@ impl OpenAiVendor {
     }
 
     /// Whether this endpoint's protocol accepts the `developer` role.
-    ///
-    /// OpenAI's own APIs do; many OpenAI-compatible gateways only accept the
-    /// legacy `system` role, so the adapter degrades to a marked system row
-    /// rather than sending a role those endpoints reject.
     fn supports_developer_role(&self) -> bool {
         self.endpoint.contains("api.openai.com") || self.endpoint.contains("openai.azure.com")
     }
 
     /// The reasoning dialect this request serializes.
-    ///
-    /// A known vendor fixes it (DeepSeek content, OpenRouter details, or None
-    /// for an explicit opt-out). The generic OpenAI-compatible client follows
-    /// what the endpoint emitted, so a custom gateway that streams
-    /// `reasoning` rather than `reasoning_content` gets its own dialect back;
-    /// before the first reasoning chunk it defaults to `reasoning_content`.
     fn chat_reasoning_replay(&self) -> ReasoningReplay {
         if self.fixed_reasoning_replay {
             return self.reasoning_replay;
@@ -452,11 +395,6 @@ impl OpenAiVendor {
     }
 
     /// Replay history reasoning as plain `reasoning_text` input items.
-    ///
-    /// This is for a strict Responses endpoint that requires the chain of
-    /// thought back but returns no encrypted reasoning state (DeepSeek). An
-    /// endpoint that implements `encrypted_content` keeps replaying the item
-    /// verbatim instead.
     #[must_use]
     pub fn with_replay_text_reasoning(mut self, replay: bool) -> Self {
         self.replay_text_reasoning = replay;
@@ -467,10 +405,6 @@ impl OpenAiVendor {
     /// it. Cross-turn replay is a separate provider fact: the engine clears
     /// reasoning at the start of every turn unless
     /// [`LlmClient::replays_reasoning_across_turns`] says otherwise.
-    ///
-    /// The matching provider off switch follows the replay dialect: DeepSeek's
-    /// `reasoning_content` comes with `thinking`, OpenRouter's structured
-    /// reasoning with `reasoning`.
     #[must_use]
     pub fn with_reasoning_replay(mut self, replay: ReasoningReplay) -> Self {
         self.reasoning_replay = replay;
@@ -484,12 +418,6 @@ impl OpenAiVendor {
     }
 
     /// Replace the idle-socket guard with `timeout`.
-    ///
-    /// The engine bounds one LLM call with the host's per-request timeout and
-    /// the wire has to obey the same number: a guard shorter than that ceiling
-    /// turns a slow-but-working provider into `LLM error: Request timed out`
-    /// before the engine ever gives up, which is the failure this seam exists
-    /// to remove.
     #[must_use]
     pub fn with_read_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.client = Arc::new(crate::llm::vendor::http_client(timeout));
@@ -519,9 +447,6 @@ impl OpenAiVendor {
     }
 
     /// The wire payload this configured vendor builds for `request`.
-    ///
-    /// `wire_preview` always builds a default vendor, so a test that has to
-    /// observe a non-default replay policy goes through this instance.
     #[cfg(test)]
     pub(crate) fn request_preview<S: ReactSession, C: ReactContext>(
         &self,
@@ -552,10 +477,6 @@ impl OpenAiVendor {
                 .map(<[crate::llm::LlmMessage]>::to_vec)
                 .unwrap_or_default()
         };
-        // Host context rows are system sections, not conversation turns. They
-        // are folded into the ONE leading system message so a request can never
-        // read as a second user instruction (issue #434), and so providers that
-        // accept only a leading system message keep working.
         let mut history_system = String::new();
         let replay_chat = self.chat_reasoning_replay();
         let mut pending_text: Option<String> = None;
@@ -586,11 +507,6 @@ impl OpenAiVendor {
                 }
                 let json_msg = match message {
                     crate::llm::LlmMessage::System { content } => {
-                        // An untrusted context envelope stays its own system
-                        // message: merging it into the host policy section would
-                        // make data look like host instructions even though the
-                        // block is marked. Host-owned system rows still fold
-                        // into the single leading policy message.
                         if content.contains("<untrusted_context") {
                             OpenAiMessageJson {
                                 role: "system",
@@ -607,10 +523,6 @@ impl OpenAiVendor {
                         }
                     }
                     crate::llm::LlmMessage::Developer { content } => {
-                        // The developer role is an OpenAI-family capability.
-                        // Compatible gateways that only accept `system` keep
-                        // the instruction and its [developer] marker instead of
-                        // failing the whole turn.
                         if self.supports_developer_role() {
                             OpenAiMessageJson {
                                 role: "developer",
@@ -635,10 +547,6 @@ impl OpenAiVendor {
                             ..Default::default()
                         }
                     }
-                    // Reasoning is turn-local by default. Only a vendor whose
-                    // wire has a field for it (DeepSeek, OpenRouter) receives
-                    // it, and it is attached to the assistant row that follows
-                    // rather than sent as its own message.
                     crate::llm::LlmMessage::AssistantReasoning {
                         content,
                         provider_state,
@@ -770,9 +678,6 @@ impl OpenAiVendor {
             }
 
             if let Some(skills) = context.skills() {
-                // The catalogue is ranked against THIS request and bounded; see
-                // render_skill_catalog. Listing every skill's description cost a
-                // measured 36 KB of a 41 KB prompt on every step.
                 extra_system_prompt.push_str(&crate::llm::render_skill_catalog(
                     skills,
                     req.input.as_text().unwrap_or_default(),
@@ -820,14 +725,8 @@ impl OpenAiVendor {
             },
         );
 
-        // A zero is "the reader named no cap", not a cap of zero: the vendor
-        // substitutes its own default so the wire never carries a value no
-        // endpoint accepts, and the engine reads the same number back.
         let max_tokens = crate::llm::vendor::effective_completion_cap(req.max_tokens);
         let parallel_tool_calls = tools.as_ref().map(|_| self.parallel_tool_calls);
-        // "Off" reaches the engine as `ReasoningEffort::None`. Each vendor
-        // disables it with its own field; an adapter with no off switch omits
-        // the effort instead of sending a value the endpoint would reject.
         let explicit_off = req.reasoning_effort == Some(crate::llm::ReasoningEffort::None);
         let reasoning_effort = req
             .reasoning_effort
@@ -876,10 +775,6 @@ impl OpenAiVendor {
 
 impl OpenAiVendor {
     /// The Messages vendor for the same endpoint, model and key.
-    ///
-    /// Built per call so the delegate shares this vendor's HTTP client and
-    /// never keeps a second connection pool; the endpoint normalization
-    /// (a trailing `/v1` is respected) is the Messages vendor's own.
     fn messages_delegate(&self) -> super::anthropic::AnthropicVendor {
         super::anthropic::AnthropicVendor::new(
             self.client.clone(),
@@ -890,9 +785,6 @@ impl OpenAiVendor {
     }
 
     /// The wire path a model list is read from.
-    ///
-    /// The endpoint may or may not carry a trailing slash, and a doubled
-    /// slash is what some gateways reject, so the suffix is stripped first.
     pub fn models_url(&self) -> String {
         let endpoint = self.endpoint.as_str();
         let endpoint = endpoint.strip_suffix('/').unwrap_or(endpoint);
@@ -900,11 +792,6 @@ impl OpenAiVendor {
     }
 
     /// Ask the provider which model identifiers it offers.
-    ///
-    /// This is the wire call behind a model picker. A provider that does not
-    /// implement GET /models answers with an HTTP failure, which surfaces as
-    /// [LlmError::Http] rather than an empty list, so a caller never paints an
-    /// empty catalog over a refusal.
     pub async fn fetch_model_ids(&self) -> Result<Vec<String>, LlmError> {
         let url = self.models_url();
         let builder = self
@@ -952,10 +839,6 @@ struct ModelListBody {
 }
 
 /// Read the model identifiers out of a GET /models body.
-///
-/// A malformed body is a [LlmError::Parse], never an empty list: a caller
-/// painting a picker has to tell "the provider lists nothing" from "this is
-/// not a model list at all".
 fn parse_model_ids(body: &str) -> Result<Vec<String>, LlmError> {
     let parsed: ModelListBody =
         serde_json::from_str(body).map_err(|e| LlmError::Parse(e.to_string()))?;
@@ -1065,9 +948,6 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmClient<S, 
             }
         }
 
-        // A custom gateway may speak OpenRouter's dialect rather than
-        // DeepSeek's. Remember which field it used so the next request of this
-        // turn replays the reasoning in the same one.
         if !self.fixed_reasoning_replay {
             for choice in &body.choices {
                 let message = &choice.message;
@@ -1092,9 +972,6 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmClient<S, 
         let resp = LlmResponse::OpenAI(body);
 
         if log::log_enabled!(log::Level::Info) {
-            // The whole response used to be serialized into this INFO line:
-            // a full transcript with base64 images in one log row, for every
-            // blocking call. The body is a TRACE head like the request's.
             info!("Resp: complete");
         }
         if log::log_enabled!(log::Level::Trace) {
@@ -1181,9 +1058,6 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmClient<S, 
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            // `stream_options` is a standard OpenAI field, but an older
-            // compatible gateway can refuse the whole request over it. Usage
-            // reporting is worth one retry, not a broken turn.
             if status == reqwest::StatusCode::BAD_REQUEST
                 && body.contains("stream_options")
                 && openai_req.stream_options.take().is_some()
@@ -1237,17 +1111,8 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmClient<S, 
             let mut byte_stream = response.bytes_stream();
             let mut extractor = OpenAIExtractor::new(JsonExtractor::default());
             let mut acc = StreamToolCallAccumulator::new();
-            // Drops wire markup a gateway leaves in `content` even though it
-            // parsed the structured tool calls (measured: `<｜DSML｜ calls>`
-            // reached the transcript as prose).
             let mut special = crate::llm::vendor::SpecialTokenFilter::default();
-            // The same markup leaks into the reasoning channel, and a model
-            // that reads its own transcript would re-learn it there. A separate
-            // filter keeps the two streams' held tails independent.
             let mut special_reasoning = crate::llm::vendor::SpecialTokenFilter::default();
-            // OpenRouter streams structured reasoning blocks alongside the
-            // plain text; collect them and close the block once, before the
-            // visible answer or a tool call, so replay sees one block.
             let mut reasoning_details: Option<serde_json::Value> = None;
             let mut reasoning_open = false;
             // A transport chunk may split a multi-byte character; keep the
@@ -1265,10 +1130,6 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmClient<S, 
                         if let Some(chats) = extractor.push(&text) {
                             for chat in chats {
                                 for choice in chat.choices {
-                                    // A custom gateway may speak either
-                                    // dialect. Remember the field it chose so
-                                    // the next step replays the reasoning the
-                                    // same way; details win over plain content.
                                     if choice
                                         .delta
                                         .reasoning_details
@@ -1444,9 +1305,6 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmClient<S, 
                                     }))
                                     .await;
                             }
-                            // The Done signal ends the stream, so a held
-                            // partial span is flushed here too: it is the
-                            // model's last words, not a marker.
                             let text_tail = special.finish();
                             if !text_tail.is_empty() {
                                 let _ = tx.send(Ok(StreamToken::Text(text_tail))).await;
@@ -1586,12 +1444,6 @@ impl OpenAiClient {
     }
 
     /// Choose how this client replays the live turn's reasoning.
-    ///
-    /// The default is `ReasoningReplay::Content`; a custom gateway whose schema
-    /// rejects `reasoning_content` opts out with `ReasoningReplay::None`.
-    /// Cross-turn replay is a separate provider fact: the engine clears earlier
-    /// turns unless [`LlmClient::replays_reasoning_across_turns`] says
-    /// otherwise.
     #[must_use]
     pub fn with_reasoning_replay(mut self, replay: ReasoningReplay) -> Self {
         self.inner = self.inner.with_reasoning_replay(replay);

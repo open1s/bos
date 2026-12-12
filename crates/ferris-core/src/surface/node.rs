@@ -1,20 +1,10 @@
 //! The schema 1.1 surface node vocabulary.
-//!
-//! Schema 1.1 is a strict superset of the declarative schema 1.0: the same
-//! component kinds, plus a stable optional node id, a slot node that composes
-//! another surface, and a surface tab that can hold a slot.
-//!
-//! A schema 1.0 document lowers into this tree losslessly, without ids, so a
-//! host can keep reading shipped panel files while the surface path lands.
 
 use serde::{Deserialize, Serialize};
 
 use crate::ui::{ButtonStyle, NotificationLevel, Tone, UiListItem, UiOption, UiTreeNode};
 
 /// A node in a surface document.
-///
-/// Interactive nodes must carry an id. The id is the host key for focus,
-/// selection, scroll and input-method state, and the address a patch uses.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum SurfaceNode {
@@ -368,9 +358,6 @@ impl SurfaceNode {
     }
 
     /// The children of a container, section or row.
-    ///
-    /// A tab body is a child too, but it is reached through the tab because
-    /// the host draws one body at a time. Validation walks both lists.
     pub fn container_children(&self) -> Option<&[SurfaceNode]> {
         match self {
             Self::Container { children, .. }
@@ -404,12 +391,6 @@ fn default_true() -> bool {
 
 impl From<crate::ui::UiNode> for SurfaceNode {
     /// Lower a schema 1.0 node into schema 1.1.
-    ///
-    /// A schema 1.0 document has no node ids. Interactive nodes get a
-    /// deterministic, unique id from a preorder counter, which is stable for
-    /// identical input and never collides inside one document. The ids are an
-    /// implementation detail of the compatibility path: a 1.0 producer never
-    /// addresses them, and a host that renders the tree treats them as opaque.
     fn from(node: crate::ui::UiNode) -> Self {
         let mut counter = 0usize;
         surface_from_ui(node, &mut counter)
@@ -559,9 +540,6 @@ fn surface_from_ui(node: crate::ui::UiNode, counter: &mut usize) -> SurfaceNode 
             level,
             text,
         },
-        // The surface transport has no badge, fill or rail of its own: a
-        // badge degrades to toned text, a fill to zero space, and a timeline
-        // to a list whose rows keep their chips.
         UiNode::Badge { text, tone, .. } => SurfaceNode::Text {
             id: None,
             text,
@@ -589,11 +567,6 @@ fn surface_from_ui(node: crate::ui::UiNode, counter: &mut usize) -> SurfaceNode 
 
 impl SurfaceNode {
     /// Lower this tree to the schema 1.0 vocabulary for the existing renderer.
-    ///
-    /// Node ids are dropped (1.0 nodes have none) and a slot lowers to its
-    /// fallback, or an empty container when it has none. The host renderer
-    /// reads the surface document directly for ownership; this lowering exists
-    /// for a renderer that only knows the 1.0 node kinds.
     pub fn to_ui_node(&self) -> crate::ui::UiNode {
         let mut value = serde_json::to_value(self).expect("a surface node serializes");
         lower_slots(&mut value);

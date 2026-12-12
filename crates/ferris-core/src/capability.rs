@@ -1,12 +1,5 @@
 //! Capability vocabulary and the host policy that turns a declaration into a
 //! decision.
-//!
-//! A manifest declaring a capability is a REQUEST. The only grant is either a
-//! default rule for a trust level or an explicit record in
-//! `extension-state/grants.toml`. Every tool call that needs a sensitive
-//! capability asks this module first, and every answer is written to the audit
-//! log, so "the extension said it needed this" and "the host allowed this" are
-//! two different facts that can always be compared.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -33,9 +26,6 @@ pub fn unix_now() -> u64 {
 }
 
 /// A capability an extension can request.
-///
-/// The strings are the manifest vocabulary and the audit vocabulary; adding a
-/// variant is a change to the public extension standard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Capability {
     /// Read files inside the workspace.
@@ -295,9 +285,6 @@ impl fmt::Display for GrantScope {
             Self::DomainMethod(domain, method) => write!(formatter, "domain:{domain}:{method}"),
             Self::Program(program) => write!(formatter, "program:{program}"),
             Self::ProgramArgs(program, args) => {
-                // A comma inside one argument would be re-split on reload and
-                // silently change what the grant allows; the JSON form is
-                // unambiguous and the parser still reads the legacy join.
                 if args
                     .iter()
                     .any(|argument| argument.contains(',') || argument.starts_with('['))
@@ -572,12 +559,6 @@ pub struct CallScope {
 }
 
 /// Lexically normalize a path without touching the filesystem.
-///
-/// A scope is a lease on a prefix, so the comparison has to happen on a path
-/// that no `..` component can lengthen: `/ws/sub/../../etc` must not look like
-/// it still sits under `/ws/sub`. Canonicalization would also resolve symlinks,
-/// which a grant deliberately does not do (a lease names a location, not the
-/// inode behind it), so this walks components instead.
 pub fn write_grant_atomic(path: &Path, bytes: &[u8]) -> Result<(), ExtensionError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -661,10 +642,6 @@ fn normalize_scope_path(path: &Path) -> PathBuf {
 }
 
 /// Derive the scope of one tool call from its arguments.
-///
-/// The standard fixes three argument names the policy reads: `path`, `url` and
-/// `secret`. A relative path resolves against the open workspace, and every
-/// path is normalized first, so a scoped grant cannot be escaped with `..`.
 pub fn call_scope(arguments: &Value, workspace: Option<&Path>) -> CallScope {
     let mut scope = CallScope {
         workspace: workspace.map(Path::to_path_buf),
@@ -683,10 +660,6 @@ pub fn call_scope(arguments: &Value, workspace: Option<&Path>) -> CallScope {
         scope.path = Some(normalize_scope_path(&resolved));
     }
     if let Some(raw) = arguments.get("url").and_then(Value::as_str) {
-        // Parse with the transport's own URL parser. Manual `://`/`@`/`:`
-        // splitting disagrees with reqwest on backslashes, userinfo and IPv6,
-        // so the policy could authorize a different host than the one the
-        // request actually reached.
         if let Ok(parsed) = reqwest::Url::parse(raw)
             && matches!(parsed.scheme(), "http" | "https")
             && let Some(host) = parsed.host_str()
@@ -705,10 +678,6 @@ pub fn call_scope(arguments: &Value, workspace: Option<&Path>) -> CallScope {
 }
 
 /// Authorize every capability a tool descriptor declares, in order.
-///
-/// One shared seam for the agent tool wrapper, host-initiated calls (language
-/// diagnostics, integrations) and panel actions, so a surface cannot dispatch a
-/// tool while skipping the per-call check the standard requires.
 pub fn authorize_each(
     policy: &PolicyEngine,
     extension: &str,
@@ -889,13 +858,6 @@ impl PolicyEngine {
     }
 
     /// Re-read the grant document.
-    ///
-    /// `bsh ext grant` opens its own engine over the same file, so a host
-    /// that was already open keeps the snapshot it loaded at startup and
-    /// never sees that grant. Reloading under the same lock `grant` takes
-    /// keeps the two writers from interleaving: a grant this engine writes
-    /// is on disk before it is in memory, and a reload reads the whole
-    /// document, so neither path can resurrect a revoked capability.
     pub fn reload_grants(&self) -> Result<(), ExtensionError> {
         let mut store = self.grants.lock().map_err(|_| ExtensionError::Corrupt {
             path: PathBuf::new(),
@@ -944,11 +906,6 @@ impl PolicyEngine {
     }
 
     /// Evaluate without writing an audit entry.
-    ///
-    /// Status rows ask this question for every declared capability on every
-    /// rebuild; recording those as decisions would fill the audit log with rows
-    /// for operations that never happened. A real authorization still uses
-    /// evaluate().
     pub fn preview(
         &self,
         extension: &str,
@@ -969,10 +926,6 @@ impl PolicyEngine {
         scope: &CallScope,
     ) -> Result<(), ExtensionError> {
         for capability in required {
-            // A process grant can name the executable or its argument vector;
-            // the load-time scope has neither, so the per-spawn check is the
-            // one that enforces it. Requiring the grant to exist here keeps a
-            // missing grant a load error.
             if *capability == Capability::ProcessExecute
                 && scope.program.is_none()
                 && self.grants_for(extension).contains_key(capability.as_str())
@@ -1005,9 +958,6 @@ impl PolicyEngine {
                     let reason = format!(
                         "more than {MAX_NETWORK_CALLS_PER_SECOND} network calls in one second"
                     );
-                    // The policy decision was "allow"; the meter then refused.
-                    // Record the final outcome, so the audit cannot claim a
-                    // request went out when rate limiting stopped it.
                     let denial = Decision::Deny {
                         reason: reason.clone(),
                     };
@@ -1063,9 +1013,6 @@ impl PolicyEngine {
     ) -> Decision {
         let store = match self.grants.lock() {
             Ok(store) => store,
-            // A grant store we cannot read is not "no grant": falling through
-            // to the trust defaults would silently widen a call after a panic
-            // in another thread.
             Err(_) => {
                 return Decision::Deny {
                     reason: "grant store is unavailable (lock poisoned); refusing a                              trust-default decision"
@@ -1094,9 +1041,6 @@ impl PolicyEngine {
             TrustLevel::Verified if capability.risk() <= Risk::Medium => Decision::Allow {
                 scope: default_scope(capability, scope),
             },
-            // The standard's table allows agent.skills.provide at every trust
-            // level even though it is a medium-risk capability; it is the one
-            // documented medium exception to the low-risk default.
             TrustLevel::Community | TrustLevel::Local | TrustLevel::Unknown
                 if capability.risk() == Risk::Low
                     || capability == Capability::AgentSkillsProvide =>
@@ -1600,9 +1544,6 @@ mod tests {
     #[test]
     fn a_failed_grant_persist_does_not_change_the_in_memory_store() {
         let scratch = Scratch::new("grant-persist");
-        // A file where the grants directory should be makes create_dir_all
-        // fail on every platform (a directory at the file path is renamed away
-        // on Windows, so it would not fail there).
         let blocked = scratch.0.join("blocked");
         std::fs::write(&blocked, b"not a directory").expect("blocking file");
         let path = blocked.join("grants.toml");

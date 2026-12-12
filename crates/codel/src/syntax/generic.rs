@@ -1,9 +1,4 @@
 //! Generic Tree-sitter provider for additional grammars.
-//!
-//! Each grammar reuses one native parse path and a conservative structural
-//! walker. The walker recognizes declaration, call, and import node families by
-//! grammar node-kind names; it does not define a second AST. Language-specific
-//! providers remain preferred where their queries are more precise.
 
 use std::{ops::ControlFlow, sync::Arc};
 

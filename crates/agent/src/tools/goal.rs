@@ -1,11 +1,5 @@
 //! The get_goal / update_goal tools and the shared store a host settles onto
 //! its durable session goal.
-//!
-//! The durable goal domain lives in [crate::goal]; this module is the model's
-//! view of it. A host seeds a [GoalStore] with the session's goal before a
-//! turn, hands the tools clones of it, and applies [GoalStore::take_settle]
-//! when the turn ends. Until that settle the store is a snapshot plus one
-//! recorded request - never a second source of truth for the durable phase.
 
 use std::sync::{Arc, Mutex};
 
@@ -15,10 +9,6 @@ use serde_json::{Value, json};
 use crate::goal::{Goal, GoalFence, MODEL_REPORTED};
 
 /// A settle transition the model asked for during a turn.
-///
-/// The host applies it to the durable goal when the turn ends, which is what
-/// lets a completion stop the automatic round loop instead of leaving an
-/// active goal that can only reach the round cap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GoalSettle {
     /// The whole objective is achieved.
@@ -33,12 +23,6 @@ pub enum GoalSettle {
 }
 
 /// Shared, cheaply cloneable handle to the goal of one running turn.
-///
-/// The host seeds it from the session's durable goal and keeps one clone for
-/// the tools the agent carries; when the turn ends it takes the recorded
-/// transition and settles it onto [crate::goal::Goal]. A lock poisoned by a
-/// panicking writer leaves the store untouched, so a failed call never panics
-/// the turn.
 #[derive(Debug, Clone)]
 pub struct GoalStore {
     inner: Arc<Mutex<GoalStoreInner>>,
@@ -122,9 +106,6 @@ impl GoalStore {
     }
 
     /// Take the transition the model recorded, if any.
-    ///
-    /// The host calls this once when the turn ends; taking it keeps one turn
-    /// from settling twice (a second take reads None).
     pub fn take_settle(&self) -> Option<GoalSettle> {
         self.inner
             .lock()
@@ -220,11 +201,6 @@ struct UpdateGoalInput {
 }
 
 /// The update_goal tool: the model settles the goal it is pursuing.
-///
-/// Only the two settlings an automatic continuation may make are offered -
-/// complete and blocked. Edit, pause and resume are operator decisions that the
-/// /goal command and the goal bar own, exactly as the reference documents for
-/// its own tool package.
 pub struct UpdateGoalTool {
     /// The turn's goal handle.
     store: GoalStore,

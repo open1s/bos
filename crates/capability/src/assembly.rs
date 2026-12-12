@@ -1,9 +1,4 @@
 //! The Assembly service: task intent to an approved, reproducible Workspace plan.
-//!
-//! Model output is only a recommendation. This service discovers candidates,
-//! ranks them deterministically, records why each was selected or rejected, and
-//! requires host policy again at approval time. It never grants a permission:
-//! activation is a separate operation through WorkspaceLifecycle.
 
 use std::collections::BTreeSet;
 
@@ -156,9 +151,6 @@ pub struct AssemblyPlan {
 
 impl AssemblyPlan {
     /// Hand the plan to the lifecycle coordinator and activate it.
-    ///
-    /// A failure returns no lifecycle: the coordinator has already rolled back
-    /// the providers it activated, so no partially active Workspace escapes.
     pub async fn activate(
         &self,
         providers: &[Arc<dyn CapabilityProvider>],
@@ -461,8 +453,6 @@ impl<'a> AssemblyEngine<'a> {
     }
 
     /// Re-validate host policy, detect drift, and produce the locked plan.
-    ///
-    /// The model has no path here that skips validation.
     pub fn approve(
         &self,
         proposal: &AssemblyProposal,

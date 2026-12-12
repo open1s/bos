@@ -9,19 +9,9 @@ use zenoh::sample::Sample;
 
 /// Consecutive undecodable payloads one receive loop tolerates before it gives
 /// up on the topic.
-///
-/// A single payload that fails rkyv validation is normal on a shared key-space:
-/// another language binding with a different archive layout, a stale schema or
-/// any peer can write one. Skipping it keeps the subscription alive, while a
-/// topic that never decodes again is reported instead of spinning forever.
 pub const MAX_CONSECUTIVE_DECODE_FAILURES: usize = 64;
 
 /// What one receive attempt produced.
-///
-/// A payload that failed to decode and a closed subscription used to be the
-/// same `None`, which made the first malformed sample end every driving loop
-/// and silently stop delivery for the life of the process. This keeps the two
-/// apart so a caller can skip a bad sample and keep receiving.
 pub enum RecvOutcome<T> {
     /// The payload decoded as `T`.
     Payload(T),
@@ -88,12 +78,6 @@ where
     }
 
     /// Receive the next message, reporting whether its payload decoded.
-    ///
-    /// Unlike [`recv`](Self::recv), a payload that fails rkyv validation comes
-    /// back as [`RecvOutcome::Malformed`] and the subscription stays usable, so
-    /// a driving loop can skip the sample instead of ending. Payload integrity
-    /// is still the sender's responsibility: `Codec::decode` validates the
-    /// archive before rebuilding it.
     pub async fn recv_outcome(&mut self) -> RecvOutcome<T> {
         let Some(subscriber) = self.subscriber.as_mut() else {
             return RecvOutcome::Closed;
@@ -112,12 +96,6 @@ where
     }
 
     /// Receive the next message that decodes as `T`.
-    ///
-    /// A payload that does not decode is skipped - up to
-    /// [`MAX_CONSECUTIVE_DECODE_FAILURES`] in a row - so one malformed sample
-    /// no longer end the loop that drives this subscriber. `None` means the
-    /// subscriber is not initialized, the subscription closed, or the topic
-    /// produced nothing decodable that many times in a row.
     pub async fn recv(&mut self) -> Option<T> {
         let mut consecutive_failures = 0usize;
 
@@ -142,13 +120,6 @@ where
     }
 
     /// Spawn a task that invokes `handler` for every decoded message.
-    ///
-    /// Undecodable payloads are skipped, up to
-    /// [`MAX_CONSECUTIVE_DECODE_FAILURES`] in a row. When the subscription
-    /// ends, either because Zenoh closed the channel or because the topic
-    /// stopped decoding, the task resolves to `Err` naming the topic and the
-    /// cause; the handle used to resolve to `Ok(())`, so a caller checking
-    /// only the handle saw success. Await it with [`join`](Self::join).
     pub async fn run<F>(&mut self, handler: F) -> Result<(), ZenohError>
     where
         F: Fn(T) + std::marker::Send + 'static,
@@ -188,10 +159,6 @@ where
     }
 
     /// Await the delivery task started by [`run`](Self::run).
-    ///
-    /// Returns `None` when no task was started. A task that stopped because the
-    /// subscription ended, or because the topic never decoded again, reports
-    /// `Err` with the reason.
     pub async fn join(&mut self) -> Option<Result<(), String>> {
         let topic = self.topic.clone();
         let handle = self.handle.take()?;

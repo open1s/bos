@@ -1,53 +1,7 @@
 //! The built-in browser: an honest text view of a page, and the API a model
 //! drives it with.
-//!
-//! # What this is
-//!
-//! A page is fetched through the workspace policy, then reduced to the four
-//! facts a reader or a model can act on: the title, the final URL, the readable
-//! text, and the interactive elements. Every interactive element carries a
-//! short ref (e1, e2, ...) that the pane draws and the tools accept, so a model
-//! never invents a CSS selector and never has to guess which control it saw.
-//!
-//! This is NOT a rendered page and says so everywhere. No layout engine, no
-//! CSS, no script: a page whose content is built by JavaScript shows its
-//! no-script text, buttons that only act through a handler refuse with a
-//! sentence saying so, and a form can be submitted only as a GET. Those are
-//! properties of the view, not bugs to be discovered later.
-//!
-//! # One source of truth
-//!
-//! The browser's whole state - document, history, focus, failure - lives in one
-//! Browser inside one BrowserHandle. The pane renders it and the tools mutate
-//! it, so the model and the reader are looking at the same document at all
-//! times; there is no second copy to drift.
-//!
-//! # Refs
-//!
-//! Element refs are MONOTONIC, not per page: the first element of the first page
-//! is e1 and the next page's elements start where the previous page's stopped.
-//! That is what makes staleness detectable without a token the model has to echo
-//! back. A ref that is not on the current document is either an old page's ref
-//! or a mistyped one, and both get the same actionable answer: the page changed,
-//! take a fresh snapshot. A per-page numbering would collide - e3 would mean one
-//! element on this page and another on the next, which is exactly the silent
-//! wrong action a model must never get.
-//!
-//! # Gated by the turn egress policy
-//!
-//! Every navigation - rendered engine or text view - asks the turn's egress
-//! policy BEFORE a request (issue #329), the same gate the shell tool and the
-//! MCP transport ask. A refused host names the rule and opens no socket, so a
-//! confined tier (Read Only refuses local egress) cannot be bypassed through
-//! the browser. Every tool result states its reach as a fact
-//! (`"network": "policy-gated"` when a turn gate is installed, `"direct"`
-//! otherwise), so a reader or a model never has to infer it.
 
 #![allow(dead_code)]
-// The model-facing tool surface below (`attach`, `Tools`, the `web_*` helpers)
-// is retired: the pane keeps the browser and its engine, but no browser tool is
-// attached to an agent any more. The surface is kept until the pane's move to
-// the script bridge is finished; removing it now would entangle that refactor.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -57,10 +11,6 @@ use agent::tools::AsyncFunctionTool;
 use agent::{Agent, ToolError};
 
 /// The rendered engine: an external Chrome/Chromium process spoken to over CDP.
-///
-/// The model below is the ONE surface; this module only changes who produces a
-/// document. A build with no binary installed falls back to the text view and
-/// the pane says why.
 pub(crate) mod engine;
 /// The native view's script channel, used when the pane runs on one.
 pub(crate) mod script;
@@ -107,10 +57,6 @@ impl Failure {
     }
 
     /// What to do next, appended to every tool error.
-    ///
-    /// A policy refusal gets no advice about widening the policy: the tool
-    /// speaks to a model, and "edit the allowlist" is instruction for the
-    /// reader, not a next step for the caller.
     pub(crate) fn next_step(&self) -> &'static str {
         match self.kind {
             "policy" => {
@@ -167,14 +113,6 @@ impl Failure {
     }
 
     /// The failure for an engine that could not do what was asked.
-    ///
-    /// The engine's own sentence travels unchanged, with its install hint, so
-    /// the pane and the tool error say the same thing - EXCEPT when the PAGE
-    /// refused to load. `Page.navigate` answers with Chromium's own `net::ERR_*`
-    /// text for a name that does not resolve or a port that is closed, and the
-    /// engine is healthy there: the failure takes the navigation vocabulary
-    /// this pane already has for a direct fetch, and the engine's "restart the
-    /// engine" advice is not appended to a failure that did not happen.
     pub(crate) fn from_engine(error: &engine::EngineError, url: &str) -> Self {
         if let Some((kind, message)) = page_load_failure(error) {
             return Self {
@@ -194,10 +132,6 @@ impl Failure {
 }
 
 /// A navigation Chromium refused, in the pane's transport vocabulary.
-///
-/// Returns the cause and the engine's raw sentence. None keeps the failure the
-/// engine's own (a dead connection, a missing CDP method), where its message
-/// and hint are the right advice.
 fn page_load_failure(error: &engine::EngineError) -> Option<(&'static str, String)> {
     let engine::EngineError::Rpc { method, error: rpc } = error else {
         return None;
@@ -348,10 +282,6 @@ pub(crate) struct Document {
 
 impl Document {
     /// Re-mint every ref against next_id.
-    ///
-    /// A restored history entry goes through this, so a ref belongs to the
-    /// document on screen and to nothing else: going back to a page you have
-    /// seen does not resurrect the refs you held before.
     fn remint(&mut self, next_id: &mut u64) {
         for element in &mut self.elements {
             element.id = *next_id;
@@ -592,10 +522,6 @@ impl Browser {
 
     /// Follow a navigation the NATIVE view made: a link click, a redirect, a
     /// history move.
-    ///
-    /// The address, the status and the failure follow the page on screen. The
-    /// document is NOT re-read: the native view renders it, and the text model
-    /// is only what the agent tools read.
     pub(crate) fn follow(&mut self, url: &str) {
         self.address = url.to_string();
         self.status = Status::Ready;
@@ -604,10 +530,6 @@ impl Browser {
     }
 
     /// Settle a navigation that produced a page.
-    ///
-    /// Returns false when a newer navigation replaced this one while it was in
-    /// flight; the caller then reports the replacement rather than pretending
-    /// its own page is on screen.
     pub(crate) fn land(&mut self, seq: u64, page: FetchedPage) -> bool {
         if self.pending.as_ref().map(|pending| pending.seq) != Some(seq) {
             return false;
@@ -640,10 +562,6 @@ impl Browser {
     }
 
     /// Settle a page read from the live engine.
-    ///
-    /// Same contract as `land`: a navigation that a newer one replaced settles
-    /// nothing, and the caller reports the replacement rather than a page the
-    /// reader did not ask for.
     pub(crate) fn land_page(&mut self, seq: u64, page: engine::Page) -> bool {
         if self.pending.as_ref().map(|pending| pending.seq) != Some(seq) {
             return false;
@@ -658,10 +576,6 @@ impl Browser {
     }
 
     /// Put a live page on screen.
-    ///
-    /// A page whose URL moved is a NEW history entry, exactly as a navigation
-    /// is; a page re-read at the same URL (a reload, a snapshot, a click that
-    /// only ran script) replaces the entry under the cursor.
     pub(crate) fn adopt(&mut self, doc: Document, focused: Option<u64>) {
         let moved = self
             .doc
@@ -712,10 +626,6 @@ impl Browser {
     }
 
     /// Move the history cursor one entry, for a page the ENGINE moved to.
-    ///
-    /// The document on screen is re-read from the live page immediately after,
-    /// so this only decides which slot on the pane's own stack the live page
-    /// belongs to; it never restores stale markup.
     pub(crate) fn move_history(&mut self, step: isize) -> Result<(), String> {
         if step < 0 {
             if !self.can_back() {
@@ -738,11 +648,6 @@ impl Browser {
     }
 
     /// Settle a navigation that failed.
-    ///
-    /// A failed navigation does NOT clear the document already on screen: a
-    /// reader who mistypes an address keeps the page they were reading, and the
-    /// pane shows the failure over it. The failure is what the address bar's
-    /// next attempt replaces.
     pub(crate) fn fail(&mut self, seq: u64, failure: Failure) -> bool {
         if self.pending.as_ref().map(|pending| pending.seq) != Some(seq) {
             return false;
@@ -929,23 +834,12 @@ enum EngineState {
 
 /// The shared browser: one state, one revision counter, and the engine that
 /// produces its documents.
-///
-/// The revision is what lets the pane repaint when a TOOL changed the page -
-/// the tool runs on the turn's runtime and cannot notify a window, so the shell
-/// compares this counter on its own clock instead of holding the lock every
-/// frame. Frames are separate from the revision: a capture moves eight times a
-/// second and does not change the document, so it has its own sequence.
 pub(crate) struct BrowserHandle {
     state: Mutex<Browser>,
     revision: AtomicU64,
     engine: Mutex<EngineState>,
     frames: Arc<engine::FrameSlot>,
     /// Whether this handle may start an engine at all.
-    ///
-    /// A TEST build defaults this off, so the unit tests of the text view keep
-    /// pinning the text producer even on a machine with Chromium installed; the
-    /// engine's own tests and the shipped binary turn it on. A test that wants
-    /// the engine uses `BrowserHandle::live`.
     engine_disabled: bool,
     /// Single flight for the launch itself. HELD across `Engine::launch_in`,
     /// which is MEASURED at 0.18-2.3 s (V8 plus the system font scan, warm
@@ -955,15 +849,8 @@ pub(crate) struct BrowserHandle {
     /// first one wrote.
     launch_flight: Mutex<()>,
     /// Where an engine started by this handle keeps its pidfile.
-    ///
-    /// None is production (the harness data directory). The engine's own tests
-    /// point it at a scratch path so crash bookkeeping never touches `~/.bos`.
     engine_state_dir: Option<std::path::PathBuf>,
     /// The native view's script channel, once the pane built one.
-    ///
-    /// Some means the PANE is a native view: the tools then drive the page
-    /// through it instead of starting Chromium, so one page serves the reader
-    /// and the agent at the same time.
     script: Mutex<Option<Arc<dyn script::ScriptRunner>>>,
     /// The turn's egress gate (issue #329). Every navigation asks it before a
     /// request, so a host the workspace policy refuses is unreachable through
@@ -1092,21 +979,10 @@ impl BrowserHandle {
     }
 
     /// The live engine, starting one on first use.
-    ///
-    /// `BSH_BROWSER_ENGINE=off` keeps the process from being started at all,
-    /// which is what a machine without the binary wants and what a test that
-    /// must not spawn anything sets.
     pub(crate) fn ensure_engine(&self) -> Result<Arc<engine::Engine>, engine::EngineError> {
-        // The state-only answer first, under a lock that is never held for a
-        // launch: a reader on the UI thread must never wait out a launch here.
-        // MEASURED on this machine, a cold launch froze every render that asked
-        // `engine_ready` for the whole 2.2 s the engine took to start.
         if let Some(answer) = self.engine_state() {
             return answer;
         }
-        // One launch at a time. A second caller waits here and then re-reads
-        // the state the first one wrote, so one handle never starts two
-        // engines.
         let _flight = self
             .launch_flight
             .lock()
@@ -1179,10 +1055,6 @@ impl BrowserHandle {
     }
 
     /// Stop the engine, if one is running, and allow a later open to retry.
-    ///
-    /// The flight is taken first so a stop waits out an in-flight launch and
-    /// then clears it, exactly as the old single-lock shape did - while every
-    /// reader of the state lock stays wait-free either way.
     pub(crate) fn stop_engine(&self) {
         let _flight = self
             .launch_flight
@@ -1200,11 +1072,6 @@ impl BrowserHandle {
 }
 
 /// Fetch a URL and settle the result into the browser.
-///
-/// One place performs a navigation, so the pane's own Go control and every tool
-/// take the same path. Every navigation asks the turn egress policy before a
-/// request (issue #329), the same gate the shell tool and the MCP transport
-/// ask.
 #[cfg(test)]
 pub(crate) fn navigate(handle: &BrowserHandle, url: &str) -> Result<(), Failure> {
     navigate_in(handle, url)
@@ -1218,25 +1085,12 @@ pub(crate) fn navigate_in(handle: &BrowserHandle, url: &str) -> Result<(), Failu
 }
 
 /// Fetch and settle a navigation that has ALREADY begun.
-///
-/// The pane begins the load on the frame that accepted the click, so the
-/// loading state paints before the request exists; the fetch then settles the
-/// same sequence number. A tool that navigates does both in one call.
-///
-/// `settle` is the caller's need, not a tuning knob: a TOOL reads the page's
-/// text and waits the full networkidle window ([`Settle::Idle`]); the PANE
-/// reads the frame, which is live while that window would run, and lands its
-/// state on one paint beat ([`Settle::Paint`]). The model's document is the
-/// same either way - every tool re-reads the live page before it acts.
 pub(crate) fn load(
     handle: &BrowserHandle,
     url: &str,
     seq: u64,
     settle: engine::Settle,
 ) -> Result<(), Failure> {
-    // The scheme rule is the model's, not the engine's: a file: or javascript:
-    // URL is refused with the text view's own "scheme" failure before a
-    // producer is chosen, so the two paths cannot disagree about it.
     if let Err(FetchError::Scheme(attempted)) = agent::policy::http_host(url) {
         let failure = Failure {
             kind: "scheme",
@@ -1256,10 +1110,6 @@ pub(crate) fn load(
             })
         };
     }
-    // The turn's egress policy decides reachability BEFORE any request
-    // (issue #329): a refused host names the rule and opens no socket, in the
-    // rendered engine and the text view alike. The same gate the shell and the
-    // MCP transport ask, so the permission tier cannot be bypassed here.
     if let Ok((host, port)) = agent::policy::http_host(url) {
         let gate = handle.egress.lock().ok().and_then(|slot| slot.clone());
         if let Some(gate) = gate
@@ -1362,9 +1212,6 @@ fn document_from_page(page: engine::Page, next_id: &mut u64) -> Document {
             input_type: item.input_type,
         })
         .collect();
-    // Never go backwards: a document with no stamped elements reports
-    // max_id = start - 1, and a shrunk range must not hand a live ref to a
-    // later page.
     *next_id = (*next_id).max(page.max_id.saturating_add(1));
     Document {
         url: page.url,
@@ -1382,9 +1229,6 @@ fn document_from_page(page: engine::Page, next_id: &mut u64) -> Document {
 
 /// Settle a fetch into the browser, reporting a superseded load as its own
 /// failure rather than showing a page the caller did not ask for.
-///
-/// Named for the fetch it settles: the model-level `load` takes a
-/// [`Settle`](engine::Settle) choice, and that name would shadow this one.
 fn settle_fetch(
     handle: &BrowserHandle,
     seq: u64,
@@ -1419,16 +1263,6 @@ fn settle_fetch(
 }
 
 /// Fetch one URL for the text view.
-///
-/// The text view is what the pane shows when the rendered engine cannot start.
-/// The navigation that reaches it has already asked the turn egress policy in
-/// [`load`]; this fetch is the transport. The shell tool and the MCP transport remain the paths the
-/// workspace allowlist governs.
-///
-/// Blocking, because its caller is: the navigation runs on a worker. The one
-/// process-wide runtime and client below carry every call, so a page reuses
-/// the connection and TLS session the previous page left instead of paying a
-/// handshake (and a runtime build) per navigation.
 fn fetch_direct(url: &str) -> Result<FetchedPage, FetchError> {
     let limits = direct_limits();
     let client = direct_client()?;
@@ -1456,9 +1290,6 @@ fn fetch_direct(url: &str) -> Result<FetchedPage, FetchError> {
             .unwrap_or_default()
             .to_string();
         let final_url = response.url().to_string();
-        // Read to one byte past the cap and stop: `text()` would download and
-        // UTF-8 decode the whole response, so a 500 MB page would cost 500 MB
-        // of RAM and an endless one would never return.
         let mut bytes = Vec::with_capacity(limits.max_body.min(64 * 1024));
         while bytes.len() <= limits.max_body {
             let Some(chunk) = response
@@ -1484,25 +1315,11 @@ fn fetch_direct(url: &str) -> Result<FetchedPage, FetchError> {
 }
 
 /// How much a direct fetch may read, and how far it may follow.
-///
-/// One client serves every page (that is what keeps the connection warm), and
-/// a client fixes its timeout and redirect budget when it is built, so these
-/// limits are the path's own shape rather than a per-call knob. They are the
-/// values the gated fetch used; the text view has one size.
 fn direct_limits() -> FetchLimits {
     FetchLimits::default()
 }
 
 /// The direct path's async stack, built once for the process.
-///
-/// A navigation runs on a worker thread, and this is the one stack it blocks
-/// on. Building a runtime (and a client) per navigation is a fixed cost paid on
-/// the path that must be quickest when the engine is missing - measured at
-/// about 0.17 ms per call here, before a byte moves - and it also discarded the
-/// connection pool, so every page paid a fresh DNS lookup and TLS handshake.
-/// Two navigations (the pane's and a tool's) may block on this runtime at the
-/// same time, so it is multi-threaded with a single worker: each caller parks
-/// its own thread while the worker drives the I/O.
 fn direct_runtime() -> Result<&'static tokio::runtime::Runtime, FetchError> {
     static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     RUNTIME
@@ -1524,18 +1341,9 @@ fn direct_client() -> Result<&'static reqwest::Client, FetchError> {
     CLIENT
         .get_or_init(|| {
             let limits = direct_limits();
-            let builder = reqwest::Client::builder()
-                .timeout(limits.timeout)
-                // The client follows the hops itself; there is no policy to ask
-                // at each one, which was the only reason the gated path walked
-                // them.
-                .redirect(reqwest::redirect::Policy::limited(usize::from(
-                    limits.max_redirects,
-                )));
-            // The local HTTP fixtures must reach their listener directly. A
-            // developer or CI proxy can otherwise intercept 127.0.0.1 and
-            // return a successful-looking error page, making the browser land
-            // an empty document. Production keeps reqwest's normal proxy rules.
+            let builder = reqwest::Client::builder().timeout(limits.timeout).redirect(
+                reqwest::redirect::Policy::limited(usize::from(limits.max_redirects)),
+            );
             #[cfg(test)]
             let builder = builder.no_proxy();
             builder
@@ -1547,10 +1355,6 @@ fn direct_client() -> Result<&'static reqwest::Client, FetchError> {
 }
 
 /// A body as text, cut on a character boundary.
-///
-/// The cap counts BYTES, so a truncated body can end inside a multi-byte
-/// character. Dropping that partial tail is what keeps the cut from rendering
-/// as U+FFFD, which reads as page content instead of as the end of the page.
 fn decode_body(bytes: &[u8]) -> String {
     let end = match std::str::from_utf8(bytes) {
         Ok(_) => bytes.len(),
@@ -1583,11 +1387,6 @@ pub(crate) struct Tools {
 
 impl Tools {
     /// The honest confinement facts every result carries.
-    ///
-    /// The audit reads these from the RESULT, so a browser call states its own
-    /// reach instead of inheriting the shell tool's. There is no process
-    /// sandbox behind this pane - the request is the app's own client - but the
-    /// turn egress policy gates every navigation (issue #329).
     fn facts(&self) -> serde_json::Value {
         let gated = self
             .browser
@@ -1647,10 +1446,6 @@ impl Tools {
 }
 
 /// The snapshot payload, without the confinement facts.
-///
-/// Free so the live-engine helpers below can answer with the same object the
-/// text path does: the payload shape is the surface, and it does not depend on
-/// which producer filled it.
 fn snapshot_payload(
     handle: &BrowserHandle,
     action: &'static str,
@@ -1670,11 +1465,6 @@ fn snapshot_payload(
 }
 
 /// What the request seam refused, in the policy's own words.
-///
-/// The document pre-flight cannot see a subresource: an image, a script or a
-/// stylesheet the policy refused is reported here, with its rule, so a page
-/// that loaded with a piece missing says which piece and why.
-/// The tool error an engine failure becomes: what happened, then the hint.
 fn engine_error(error: &engine::EngineError) -> ToolError {
     ToolError::Failed(format!("{} {}", error.message(), error.hint()))
 }
@@ -1722,14 +1512,6 @@ fn settle_live(handle: &BrowserHandle) -> Result<(), ToolError> {
     });
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// The native view path
-//
-// These run the SAME scripts the engine does, through the pane's view, so a
-// tool sees one page whichever backend serves it: the snapshot, its refs and
-// the payloads are shared, and only the transport differs.
-// ---------------------------------------------------------------------------
 
 /// Evaluate JavaScript against the native view and read its JSON answer.
 fn web_eval(bridge: &dyn script::ScriptRunner, js: String) -> Result<serde_json::Value, ToolError> {
@@ -1948,9 +1730,6 @@ fn web_type(
             "{reference} is not on this page. Call browser_snapshot.",
         )));
     }
-    // Read first, THEN record the focus: the read replaces the document with
-    // the page's own `focused`, which would otherwise clear the field this
-    // call just focused, and `browser_press Enter` is the documented next step.
     web_read_page(handle, bridge, false)?;
     if let Some(id) = parse_ref(reference) {
         handle.mutate(|browser| browser.focused = Some(id));
@@ -2042,10 +1821,6 @@ fn web_press(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    // A submit starts a navigation ASYNCHRONOUSLY, so the URL can still be the
-    // old one immediately after the key event. Give it a moment: MEASURED,
-    // Baidu answered `rsv_enter=1` a fraction of a second later, and reading
-    // too early reported the focus instead of the page it had already left.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while href == before && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -2106,9 +1881,6 @@ pub(crate) fn click_live(
                 "focused": reference,
                 "kind": kind,
                 "label": label,
-                // "pointer" is a synthesized mouse event at the element's real
-                // box; "script" is the DOM's own click(), used only when the
-                // element genuinely has no box to hit.
                 "via": via,
                 "next": "Call browser_type with this ref and the text to enter, then browser_press Enter if it is inside a form."
             }))
@@ -2273,10 +2045,6 @@ pub(crate) fn close_live(handle: &BrowserHandle) {
 }
 
 /// Kill engine children a previous crash left behind, before this launch.
-///
-/// The engine also reaps at its own launch; doing it here covers the case
-/// where the next session never opens the browser pane. The reaper only kills
-/// a pid it can prove is an orphan whose argv carries this build's marker.
 pub(crate) fn reap_orphans() {
     let state_dir = engine::cdp::client::default_state_dir();
     let report = engine::reap::reap_orphans(&state_dir, &engine::reap::SystemProcesses);
@@ -2296,9 +2064,6 @@ pub(crate) fn reap_orphans() {
             report.cleared
         );
     }
-    // The registry above only covers launches that wrote their pidfile here.
-    // The temp profile directory covers every launch: it is the record that
-    // survives a caller's scratch state directory.
     let swept = engine::reap::sweep_profiles(
         &std::env::temp_dir(),
         engine::reap::PROFILE_STALE,
@@ -2314,31 +2079,16 @@ pub(crate) fn reap_orphans() {
 }
 
 /// Start a guardian for every engine this process launches from now on.
-///
-/// The binary calls this once, before it dispatches a mode, so every surface -
-/// the window, `bsh host`, `bsh tui` - starts its engines watched.
 pub(crate) fn enable_engine_guardian() {
     engine::guardian::enable();
 }
 
 /// Run the hidden guardian mode of this binary and return its exit code.
-///
-/// A guardian outlives its owner by design, so it writes nothing to the
-/// session's logs and replies only on its own stdout, which the launch reads
-/// once before it trusts the watcher.
 pub(crate) fn engine_guardian(args: &[String]) -> i32 {
     engine::guardian::run(args)
 }
 
 /// Stop every engine THIS process launched, at the moment it exits.
-///
-/// `Drop` normally does this, but not every exit runs `Drop`: `std::process::exit`
-/// from a subcommand path, an unwind out of the window's frame and a pane whose
-/// handle a detached thread still holds all reach the end of the process with an
-/// engine alive. The marker's first field is the launcher's pid, so the prefix
-/// names exactly the launches this process made - never another bsh instance's
-/// browser, never the reader's own Chromium - and the sweep stops each one
-/// through its own group, guardians included, then reclaims the profiles.
 pub(crate) fn stop_engines_at_exit() {
     let stopped = engine::reap::stop_launched_engines(
         &engine::reap::SystemProcesses,
@@ -2397,15 +2147,7 @@ fn focused_payload(focused: &str) -> serde_json::Value {
     })
 }
 /// Register the browser's tools on an agent.
-///
-/// Every navigation they perform goes through navigate, so the pane and the
-/// model cannot drift: one path produces both documents. Every navigation asks
-/// the turn egress policy first (see the module note), so a host the policy
-/// refuses is unreachable here too.
 pub(crate) fn attach(agent: &mut Agent, tools: Tools) {
-    // The browser is a FAMILY of nine tools and only some turns drive a page.
-    // They stay registered and callable; `find_tool` selects one, which keeps
-    // nine schemas out of every step that never opens a browser.
     let mut add = |tool: AsyncFunctionTool| {
         let tool = tool.with_deferred(true);
         if let Err(error) = agent.try_add_async_tool(Arc::new(tool)) {
@@ -2730,9 +2472,6 @@ pub(crate) fn attach(agent: &mut Agent, tools: Tools) {
             move |_args| {
                 let tools = tools.clone();
                 async move {
-                    // The page target and the process go with the document: an
-                    // engine nobody can see is a process the reader never asked
-                    // for.
                     close_live(&tools.browser);
                     tools.browser.mutate(|browser| browser.close());
                     let mut value = serde_json::json!({
@@ -2748,10 +2487,6 @@ pub(crate) fn attach(agent: &mut Agent, tools: Tools) {
 }
 
 /// What activating or pressing on a ref decided to do.
-///
-/// The decision and the request are separate because the fetch is blocking: the
-/// browser is locked only long enough to decide, then the caller performs the
-/// navigation outside the lock.
 #[derive(Debug)]
 pub(crate) enum Action {
     /// The activation opens this URL; the caller fetches it.
@@ -2762,11 +2497,6 @@ pub(crate) enum Action {
 
 impl Browser {
     /// Activate the element a ref names.
-    ///
-    /// A link or a form control answers with the URL to fetch; a field takes
-    /// focus and answers with what to do next. Anything the view cannot do -
-    /// a link with no target, a button outside a form, a script-only control -
-    /// answers with a sentence naming the reason and the next step.
     pub(crate) fn activate(&mut self, reference: &str) -> Result<Action, String> {
         let id = self.resolve(reference)?;
         let element = self
@@ -2801,10 +2531,6 @@ impl Browser {
 
 impl Browser {
     /// Replace the value of the field a ref names.
-    ///
-    /// A select takes the option whose label matches exactly or by prefix; the
-    /// failure lists the options so the caller does not have to guess. A
-    /// password field stores the text and never returns it.
     pub(crate) fn type_into(
         &mut self,
         reference: &str,
@@ -2931,10 +2657,6 @@ impl Browser {
 }
 
 /// Build the URL a GET submission of the element's form would request.
-///
-/// Only GET is buildable in this view: a POST body would be a request this
-/// client has no page-level permission to invent, so a POST form refuses rather
-/// than silently becoming a GET.
 fn submit_url(browser: &Browser, element: &Element) -> Result<String, String> {
     let doc = browser
         .doc
@@ -3023,11 +2745,6 @@ fn resolve_href(base: &str, href: &str) -> String {
 }
 
 /// Everything the pane draws, read once per change.
-///
-/// The pane holds this instead of the lock: a document's text is up to 4000
-/// characters, and cloning it per frame would put an allocation on the render
-/// path for a page that did not change. It is rebuilt only when the browser's
-/// revision moves.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PaneView {
     /// Empty, loading, ready or failed.
@@ -3059,10 +2776,6 @@ impl Browser {
 }
 
 /// Parse a fetched body into a document.
-///
-/// This is a bounded, forgiving HTML reader: it walks tags, keeps the readable
-/// text and records the elements a reader can act on. It is not a DOM and does
-/// not pretend to be - an unclosed tag costs a paragraph break, never a page.
 pub(crate) fn parse_document(url: &str, html: &str, next_id: &mut u64) -> Document {
     let max_id = next_id.saturating_sub(1);
     let mut parser = Parser {
@@ -3584,10 +3297,6 @@ impl<'a> Parser<'a> {
     fn push_text(&mut self, text: &str) {
         let chars = text.chars().count();
         self.total_chars = self.total_chars.saturating_add(chars);
-        // A single chunk can be larger than the store bound (a page with no
-        // tags in its body), so the stored copy takes the part that fits
-        // instead of being dropped whole. What did not fit is counted, so the
-        // snapshot can still say how much text the page held.
         let room = STORE_TEXT_CAP.saturating_sub(self.doc.text.chars().count());
         let kept = chars.min(room);
         if kept > 0 {
@@ -3817,10 +3526,6 @@ mod tests {
                     .to_string();
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if path == "/endless" {
-                    // More bytes than the cap, promised by Content-Length and
-                    // sent for as long as the socket takes them, and then NO
-                    // EOF: only a client that stops at its own cap can return
-                    // from this page.
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {ENDLESS_BYTES}\r\nConnection: close\r\n\r\n"
                     );
@@ -3969,11 +3674,6 @@ mod tests {
     }
 
     /// The direct fetch stops at the byte cap and cuts on a character boundary.
-    ///
-    /// The page promises 4 MiB and never sends EOF, so a fetch that waits for
-    /// the whole body cannot return. Every character is three bytes and the
-    /// prefix is 48, so a cut at the 2 MiB cap lands two bytes inside a
-    /// character: the tail must be dropped, not turned into U+FFFD.
     #[test]
     fn the_direct_fetch_stops_at_the_byte_cap_and_cuts_on_a_character() {
         let site = site();
@@ -4005,9 +3705,6 @@ mod tests {
     }
 
     /// The fetch works from a tokio blocking task, which is where a tool runs it.
-    ///
-    /// `browser_open` reaches this path through `spawn_blocking`, so the shared
-    /// runtime must be enterable from a blocking task of ANOTHER runtime.
     #[test]
     fn the_direct_fetch_runs_from_a_blocking_task() {
         let site = site();
@@ -4184,11 +3881,6 @@ mod tests {
     }
 
     /// A page Chromium could not load takes the pane's transport vocabulary.
-    ///
-    /// `Page.navigate` answers with `net::ERR_*` when the PAGE cannot load and
-    /// the engine is healthy. Reporting that as an engine failure put "the
-    /// text view is still usable / reopen the tab to start a new engine" in
-    /// front of a reader whose only problem was a typo in a host name.
     #[test]
     fn a_navigation_chromium_refused_is_a_load_failure() {
         use crate::browser::engine::EngineError;
@@ -4240,19 +3932,9 @@ mod tests {
     }
 
     /// The TOOL path, driven through an injected runner.
-    ///
-    /// The pane's native view cannot exist in the headless harness, so the
-    /// runner seam is what makes this coverage real: `EngineRunner` answers the
-    /// SAME `Eval`/`Load` commands the view answers, so `load`, `snapshot_live`,
-    /// `type_live` and `click_live` below run their real code - the JavaScript
-    /// snapshot, the ref stamps, the payloads - against a live page.
     #[test]
     fn the_tools_drive_a_page_through_an_injected_runner() {
         use std::io::{Read as _, Write as _};
-        // The Google-driven cases run on the macOS host: the shared Linux
-        // runner's Chrome under Xvfb is load-flaky, and a failed launch can
-        // poison the process for the GPUI tests running beside it (the
-        // release gate already skips browser::engine::tests for this reason).
         if std::env::var_os("CI").is_some() {
             eprintln!("SKIP: the Chrome tool-runner case runs on the macOS host");
             return;

@@ -1,19 +1,9 @@
 //! The launcher's automatically maintained recent list.
-//!
-//! The Runtime records what the reader opens; the reader never has to mark a
-//! favorite. One small JSON file beside the settings document survives a
-//! restart, and the launcher renders it under a stable name. An entry is
-//! identified by its kind and id, so opening the same panel or file twice moves
-//! the existing row to the front instead of duplicating it.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// Shorten a path under the reader's home to a leading tilde.
-///
-/// The launcher's recent rows show a path the reader can recognise; an
-/// absolute home path is noise in a narrow panel. This is display only - the
-/// row's id stays the workspace-relative path it opens.
 pub(crate) fn display_path(path: &str) -> String {
     let Some(home) = std::env::var_os("HOME") else {
         return path.to_string();

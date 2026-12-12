@@ -2,20 +2,6 @@
 #![warn(missing_docs)]
 
 //! Host-independent code intelligence primitives for the BOS workspace.
-//!
-//! codel is an engine crate, not a BSH or Ferris subsystem. It must not
-//! depend on BSH, Ferris, GPUI, or a host runtime. Host-specific integration
-//! belongs in a separate adapter crate or in the host that embeds this engine.
-//!
-//! Code intelligence operates on source files as data. The engine must not
-//! execute workspace code, build scripts, tests, package-manager scripts, or
-//! other project-controlled commands as part of indexing. Filesystem
-//! confinement and resource limits are required before workspace scanning.
-//!
-//! A workspace ID identifies one logical checkout (including one Git worktree),
-//! not its Git repository. The ID is separate from its canonical filesystem
-//! root. Callers that need identity to survive restarts must persist the ID in
-//! host-managed metadata and supply it again when opening the workspace.
 
 pub mod analysis;
 pub mod bm25;
@@ -36,9 +22,6 @@ pub mod leiden;
 pub mod lexical;
 pub mod model;
 pub mod module_graph;
-// The query DSL is cloned from `xerj-query` and the storage engine from
-// `xerj-storage`. Their public items carry upstream's documentation, which does
-// not cover every struct field; that gap is upstream's, not a codel regression.
 pub mod normalizer;
 #[allow(missing_docs)]
 pub mod query;

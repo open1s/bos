@@ -132,11 +132,6 @@ fn make_llm_provider() -> LlmProvider {
 }
 
 /// A vendor that records the persona the engine hands it.
-///
-/// The persona is the system prompt in this architecture: the engine passes it
-/// on every request and the vendor turns it into the request's first system
-/// message. Recording it here proves the configured prompt is what the request
-/// actually carries, not a value the agent merely holds.
 struct PersonaCapturingLlm(Arc<std::sync::Mutex<Option<String>>>);
 
 #[async_trait]
@@ -403,9 +398,7 @@ fn retrieval_text_scopes_to_text_parts() {
     assert_eq!(image_only.retrieval_text(), None);
 }
 
-// =========================================================================
 // AgentConfig Tests
-// =========================================================================
 
 #[test]
 fn test_agent_config_default() {
@@ -426,9 +419,7 @@ fn test_agent_config_default() {
     assert!(config.rate_limit.is_none());
 }
 
-// =========================================================================
 // LlmProvider Tests
-// =========================================================================
 
 #[test]
 fn test_llm_provider_new() {
@@ -448,9 +439,7 @@ fn test_llm_provider_as_dyn() {
     let _dyn: Box<dyn LlmClient<AgentSession, AgentReactContext>> = provider.as_dyn();
 }
 
-// =========================================================================
 // Agent Creation Tests
-// =========================================================================
 
 #[test]
 fn test_agent_new_with_config_and_llm() {
@@ -479,9 +468,7 @@ fn test_agent_new_with_custom_config() {
     assert_eq!(agent.config().max_steps, 5);
 }
 
-// =========================================================================
 // Agent Tool Registration Tests
-// =========================================================================
 
 #[test]
 fn test_agent_add_tool() {
@@ -530,9 +517,7 @@ fn test_agent_add_multiple_tools() {
     assert!(registry.get("tool2").is_some());
 }
 
-// =========================================================================
 // Agent Hook Registration Tests
-// =========================================================================
 
 struct TestHook {
     called: std::sync::Arc<std::sync::Mutex<bool>>,
@@ -585,9 +570,7 @@ fn test_agent_add_multiple_hooks() {
     assert_eq!(hooks.get_hooks(&HookEvent::AfterToolCall).len(), 1);
 }
 
-// =========================================================================
 // Agent Session Tests
-// =========================================================================
 
 #[test]
 fn test_agent_session_state_empty() {
@@ -631,9 +614,7 @@ fn test_agent_add_multiple_messages() {
     assert_eq!(state.message_log.len(), 2);
 }
 
-// =========================================================================
 // Agent Clone Tests
-// =========================================================================
 
 #[test]
 fn test_agent_clone() {
@@ -646,9 +627,7 @@ fn test_agent_clone() {
     assert_eq!(cloned.config().model, agent.config().model);
 }
 
-// =========================================================================
 // Agent Debug Tests
-// =========================================================================
 
 #[test]
 fn test_agent_debug() {
@@ -661,9 +640,7 @@ fn test_agent_debug() {
     assert!(debug_str.contains("agent"));
 }
 
-// =========================================================================
 // Agent Plugin Tests
-// =========================================================================
 
 struct TestPlugin;
 
@@ -683,18 +660,14 @@ fn test_agent_add_plugin() {
     agent.add_plugin(plugin);
 }
 
-// =========================================================================
 // LlmProvider Default Tests
-// =========================================================================
 
 #[test]
 fn test_llm_provider_default() {
     let _provider = LlmProvider::default();
 }
 
-// =========================================================================
 // Metrics Recording Tests
-// =========================================================================
 
 #[test]
 fn test_metrics_record_call() {
@@ -862,9 +835,7 @@ fn test_last_stream_tool_calls_initial() {
     assert_eq!(agent.last_stream_tool_calls(), 0);
 }
 
-// =========================================================================
 // Observer -> MetricsCollector wiring tests (the production LLM path)
-// =========================================================================
 
 #[tokio::test]
 async fn react_records_real_rate_limit_waits() {
@@ -878,9 +849,6 @@ async fn react_records_real_rate_limit_waits() {
     let provider = make_llm_provider();
     let agent = Agent::new(config, Arc::new(provider));
 
-    // The first run consumes the single rate-limit slot; the second run
-    // blocks in `ReActResilience::acquire` until the window slides, and that
-    // sleep must reach the collector.
     let _ = agent.react("first run".to_string()).await;
     let _ = agent.react("second run".to_string()).await;
 
@@ -974,9 +942,7 @@ async fn retry_backoff_reaches_the_metrics() {
     );
 }
 
-// =========================================================================
 // Per-run metric deltas on a cached engine
-// =========================================================================
 
 #[tokio::test]
 async fn react_records_per_run_token_deltas() {
@@ -1081,12 +1047,6 @@ async fn react_records_per_run_tool_deltas() {
 
 /// The request's tool array is NAME-SORTED, whatever order the tools were
 /// registered in.
-///
-/// The registry is a concurrent map, and a shell rebuilds its agent every
-/// turn: a fresh map walks in a fresh order, so the schemas used to arrive in
-/// a different arrangement on every turn start. The tool array is part of the
-/// provider's cached prompt prefix, so that reshuffle re-keyed the cache and
-/// every turn re-prefilled the whole request.
 #[test]
 fn prepare_context_lists_tools_in_name_order() {
     let provider = {
@@ -1150,12 +1110,6 @@ impl react::tool::registry::AsyncTool for LiveEchoTool {
 }
 
 /// A package's tool reaches the model only through the request's tool array.
-///
-/// The live overlay is what BSH's extension platform registers into, and the
-/// engine executes those tools either way - so a missing array entry is silent:
-/// the tool exists, runs when called, and is never called, because the model
-/// was never told it exists. The array, not the engine registry, is the
-/// contract with the model.
 #[test]
 fn prepare_context_advertises_live_extension_tools() {
     let agent = Agent::new(AgentConfig::default(), Arc::new(make_llm_provider()));
@@ -1210,12 +1164,6 @@ fn prepare_context_advertises_a_live_tool_once() {
 }
 
 /// A duplicated name executes as the tool whose definition the model was shown.
-///
-/// `prepare_context` publishes the build registry's entry when both sets carry
-/// a name, so the call has to land there too. The engine kept the last
-/// registration instead, which ran a package's tool under the built-in's
-/// schema and description (issue #465). Both overlay kinds are covered: their
-/// registrations are two separate passes in the engine build.
 #[tokio::test]
 async fn a_live_tool_does_not_take_over_a_built_in_name() {
     let mut ran_for = Vec::new();
@@ -1288,11 +1236,6 @@ async fn a_live_tool_does_not_take_over_a_built_in_name() {
 }
 
 /// A live tool's removal and replacement reach the catalogue.
-///
-/// The catalogue is derived once per turn and cached, so an overlay change has
-/// to invalidate it: a package that unloads (or upgrades) would otherwise keep
-/// advertising a tool its next `find_tool` cannot resolve, or keep the old
-/// schema after the definition changed.
 #[test]
 fn a_live_tool_removal_and_replacement_reach_the_catalogue() {
     let agent = Agent::new(AgentConfig::default(), Arc::new(make_llm_provider()));
@@ -1475,9 +1418,7 @@ fn nothing_is_deferred_by_default() {
     );
 }
 
-// =========================================================================
 // Initial tool-schema budget (issue #292)
-// =========================================================================
 
 /// Register `count` tools whose definitions are each about `bytes` long.
 fn register_sized_tools(agent: &mut Agent, count: usize, bytes: usize) {
@@ -1514,9 +1455,6 @@ fn a_large_registry_cannot_exceed_the_initial_schema_budget() {
         admission.has_withheld(),
         "the rest of the registry is withheld, not silently shipped"
     );
-    // `find_tool` is admitted in place of the withheld definitions, so the
-    // accounting is over the REGISTRY: every registered definition is either
-    // advertised or reported, and the search is the extra entry.
     let advertised: std::collections::HashSet<&str> = admission
         .tools
         .iter()
@@ -1663,9 +1601,7 @@ fn the_admitted_array_is_stable_across_registration_order() {
     );
 }
 
-// =========================================================================
 // Intent-aware initial tool admission (issue #435)
-// =========================================================================
 
 /// An agent carrying a core/specialist mix, scoped the way BSH scopes one.
 fn scoped_agent(names: &[&'static str]) -> Agent {
@@ -2167,15 +2103,10 @@ fn intent_scope_cuts_the_serialized_request_bytes() {
     );
 }
 
-// =========================================================================
 // Idleness ageing of the tool array (issue #465)
-// =========================================================================
 
 /// An agent whose session is already over its send-side ceiling, carrying one
 /// tool the conversation used long ago and one it used on its latest turn.
-///
-/// The budget is 10k tokens, so the ceiling is 10k - 6k = 4k and the seeded
-/// history (twenty turns of 1k ASCII bytes each) is well past it.
 fn pressed_agent(budget: usize) -> Agent {
     pressed_agent_with(budget, true)
 }
@@ -2195,9 +2126,6 @@ fn pressed_agent_with(budget: usize, discover: bool) -> Agent {
     }
     {
         let mut session = agent.session_mut();
-        // `read_file` arrived through the search: ageing is scoped to what
-        // `find_tool` handed over, so the history has to carry the search that
-        // did (issue #465).
         if discover {
             session.push(react::llm::LlmMessage::user("find the reader"));
             session.push(react::llm::LlmMessage::AssistantToolCall {
@@ -2455,12 +2383,6 @@ fn a_required_definition_is_never_aged() {
 }
 
 /// The array a turn starts with is the array it keeps.
-///
-/// The history moves on every step and a mid-turn fold moves it back under the
-/// ceiling, so a decision taken per derivation would restore and re-withhold
-/// the same definitions inside one turn, invalidating the provider's cached
-/// prefix each time. The decision is taken once per turn; the NEXT turn
-/// re-takes it, which is this test's second half.
 #[tokio::test]
 async fn the_ageing_decision_is_taken_once_per_turn() {
     let mut agent = pressed_agent(10_000);
@@ -2499,9 +2421,7 @@ async fn the_ageing_decision_is_taken_once_per_turn() {
     );
 }
 
-// =========================================================================
 // Action-first turns (issue #293)
-// =========================================================================
 
 /// Reader turns recorded by the scripted mock, one list per model call.
 type SeenTurns = Arc<std::sync::Mutex<Vec<Vec<String>>>>;
@@ -2597,10 +2517,6 @@ impl LlmClient<AgentSession, AgentReactContext> for ActionLlm {
 }
 
 /// An agent with the scripted model and, when asked, one workspace-shaped tool.
-///
-/// Returns the per-call user turns and the per-call typed requests, so a test
-/// can assert both what the reader said and which host guidance rode on the
-/// request (never on the conversation, issue #434).
 fn action_agent(script: Vec<Step>, with_tool: bool) -> (Agent, SeenTurns, SeenRequests) {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2669,10 +2585,6 @@ fn action_failed_notes(requests: &SeenRequests) -> usize {
 }
 
 /// How many host-guidance notes with this purpose the turn's requests carried.
-///
-/// The mock records the typed request at every call, so this reads the requests
-/// the provider would serialize - not the post-run transcript. The note is host
-/// guidance, never a user message (issue #434).
 fn action_notes(requests: &SeenRequests, purpose: &str) -> usize {
     requests
         .lock()
@@ -3212,9 +3124,7 @@ async fn a_failed_action_attempt_is_sent_back_to_report_the_failure() {
     );
 }
 
-// =========================================================================
 // Transient read-only tool retry
-// =========================================================================
 
 /// A read-only tool that fails once with a transient error.
 fn flaky_tool(
@@ -3296,9 +3206,7 @@ async fn a_declared_write_tool_is_not_retried() {
     );
 }
 
-// =========================================================================
 // Deferred tools end to end
-// =========================================================================
 
 /// An MCP-shaped async tool that records that it ran.
 struct CountingMcpTool {
@@ -3485,10 +3393,6 @@ async fn a_withheld_mcp_tool_is_found_and_run_through_the_agent() {
 /// A definition withheld by the BYTE BUDGET is reachable the same way a
 /// deferred one is: the search the budget admitted reports it, the reported
 /// schema joins the next request, and the direct call runs.
-///
-/// The fixture's first withheld name is an assumption about the registry's
-/// sizes; the test asserts it, so a change in the definition size fails here
-/// with the reason instead of turning this into a green no-op.
 #[tokio::test]
 async fn a_budget_withheld_tool_is_found_and_run_after_the_initial_set_is_bounded() {
     let direct = "sized_03";
@@ -3867,12 +3771,6 @@ fn tool_chars(tool: &react::llm::LlmTool) -> usize {
 }
 
 /// Withholding an MCP namespace must pay for the pair that replaces it.
-///
-/// The whole reason for deferral is prompt bytes: the advertised array is part
-/// of every step's cached prefix. This pins the arithmetic in both directions -
-/// what leaves, and what the discovery search plus its prompt paragraph
-/// costs - so a future change that makes it expensive, or the filter
-/// ineffective, fails here rather than in a bill.
 #[test]
 fn withholding_an_mcp_namespace_pays_for_the_discovery_pair() {
     let mut agent = Agent::new(AgentConfig::default(), Arc::new(make_llm_provider()));
@@ -4078,11 +3976,6 @@ impl LlmClient<AgentSession, AgentReactContext> for LoaderLlm {
 }
 
 /// A build whose ONLY skill comes from a package still gets `load_skill`.
-///
-/// The catalogue names the package's skill, so a build with no base skills used
-/// to advertise one it could not open: the loader was gated on the pre-extension
-/// set and never registered. A catalogue entry the loader cannot resolve is
-/// worse than no entry - the model has been told the skill exists.
 #[tokio::test]
 async fn a_package_only_skill_is_loadable_by_the_model() {
     let saw_instructions = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4258,9 +4151,7 @@ fn add_mcp_tool_registers_marks_and_lists() {
     assert!(dup.is_err(), "re-attaching the same tool must fail");
 }
 
-// =========================================================================
 // Auto-remember Tests
-// =========================================================================
 
 #[test]
 fn auto_remember_is_off_by_default() {
@@ -4595,7 +4486,6 @@ async fn the_loader_refuses_a_skill_reserved_from_the_model() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-// ============================================================================
 // Working-plan (update_plan) Tests
 
 /// The plan store is shared: a `PlanTool` built from `agent.plan()` is
@@ -4650,9 +4540,7 @@ fn cloned_agent_shares_the_plan() {
     assert_eq!(agent.plan_items().len(), 1);
 }
 
-// =========================================================================
 // Multi-provider failover tests (the ordered fallback chain)
-// =========================================================================
 
 /// Mock LLM that always fails, standing in for a dead endpoint.
 struct DeadLlm;
@@ -5129,10 +5017,6 @@ fn the_provider_request_describes_the_exact_call() {
 }
 
 /// The configured sampling numbers are the ones the typed request describes.
-///
-/// The adapter serializes this snapshot, so a value that stops here is a value
-/// the model never sees: the whole point of setting a temperature or an output
-/// cap is that every request carries it.
 #[test]
 fn the_provider_request_carries_the_configured_sampling() {
     let agent = Agent::new(
@@ -5153,10 +5037,6 @@ fn the_provider_request_carries_the_configured_sampling() {
 }
 
 /// A vendor that records the temperature every request carries.
-///
-/// The generation-policy seam sits in front of the provider, so the temperature
-/// this vendor sees is the one the model would have received: recording it here
-/// proves Observe cannot change a call in either direction.
 struct TemperatureCapturingLlm(Arc<std::sync::Mutex<Vec<Option<f32>>>>);
 
 #[async_trait]
@@ -5300,10 +5180,7 @@ async fn adaptive_generation_policy_writes_the_advice_the_provider_receives() {
     );
 
     let decision = agent.generation_policy_decision().expect("a decision");
-    assert_eq!(
-        decision.mode,
-        crate::agent::generation::Mode::Adaptive
-    );
+    assert_eq!(decision.mode, crate::agent::generation::Mode::Adaptive);
     assert!(decision.applied);
     let applied = decision
         .changes
@@ -5866,12 +5743,6 @@ async fn the_compaction_request_carries_the_pinned_instruction() {
 }
 
 /// A foldable span under the floor folds NOTHING and pays no summarizer call.
-///
-/// The automatic trigger prices the whole request while only messages fold, so
-/// a shell with a large fixed overhead used to reach here every turn with a
-/// span of a few hundred tokens - each visit a full completion that a verbose
-/// checkpoint then refused as NotSmaller. The floor returns the honest
-/// "nothing worth folding" before any request is made.
 #[tokio::test]
 async fn compact_now_skips_a_span_that_cannot_pay_for_its_own_call() {
     let (agent, seen) = agent_with_script(Ok("checkpoint".to_string()), 0);
@@ -6064,9 +5935,7 @@ async fn compact_now_refuses_an_empty_summary() {
     );
 }
 
-// =========================================================================
 // Steering: a host message taken at the RUNNING turn's next step
-// =========================================================================
 
 /// A provider error keeps its own text and is classified as a provider
 /// failure, never as a "useless summary": the reader has to see whether the
@@ -6129,10 +5998,6 @@ async fn compact_now_classifies_a_missing_credential() {
 /// compaction still lands.
 #[tokio::test]
 async fn compact_now_bounds_a_span_larger_than_the_request_budget() {
-    // The budget must leave room for the request's fixed overhead - the
-    // system prompt and the compaction instruction together price at roughly
-    // 1900 tokens - otherwise the digest budget collapses to zero and the
-    // span is sent unbounded, which is the opposite of what this test pins.
     const BUDGET: usize = 4_000;
     let (agent, seen) = agent_with_script(Ok("brief checkpoint".to_string()), BUDGET);
     {
@@ -6270,10 +6135,6 @@ impl AgentHook for SteerOnFirstStep {
 
 /// A steer pushed while step one is in flight is appended as a USER TURN
 /// before step two's request, and the sink reports the ticket at that point.
-///
-/// The assertion is on the session the mock is handed - which is what the
-/// vendor turns into the wire request - not on a flag: call one must not carry
-/// the message, call two must.
 #[tokio::test]
 async fn a_steered_message_enters_the_next_request_as_a_user_turn() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
@@ -6356,9 +6217,6 @@ struct SteerAfterLastStep {
 #[async_trait]
 impl AgentHook for SteerAfterLastStep {
     async fn on_event(&self, _event: HookEvent, _context: &HookContext) -> HookDecision {
-        // OnComplete is raised once by the engine's final answer and once by
-        // the Agent wrapper's own completion; only the first is the race under
-        // test.
         if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
             self.mailbox.push(SteerMessage {
                 content: Content::Text("too late".to_string()),
@@ -6374,10 +6232,6 @@ async fn a_steer_the_turn_never_takes_is_withdrawn() {
     let provider = make_llm_provider();
     let agent = Agent::new(AgentConfig::default(), Arc::new(provider));
     let mailbox = agent.steers().clone();
-    // OnComplete fires as the turn COMMITS its final answer - after the
-    // next-step check has already passed - so this models a steer landing in
-    // the closing instant. A hook earlier in the step would extend the turn
-    // instead (see the extension test below).
     agent.hooks().register(
         HookEvent::OnComplete,
         Arc::new(SteerAfterLastStep {
@@ -6457,10 +6311,6 @@ impl LlmClient<AgentSession, AgentReactContext> for PlainAnswerLlm {
 /// A steer that lands while a NO-TOOL answer streams keeps the turn open: the
 /// next step carries it, the model answers inside the SAME turn, and the turn
 /// only ends after that answer.
-///
-/// This is the reference's rule - its loop checks `inbox.nextStep.length`
-/// before closing a turn - and the observable is the mock's session at call
-/// two, not a flag.
 #[tokio::test]
 async fn a_steer_extends_a_turn_whose_step_made_no_tool_call() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
@@ -6636,14 +6486,6 @@ fn extension_prompt_section_removal_rejects_substring_matches() {
         "base persona\n\nextension section with suffix"
     );
 }
-
-// =========================================================================
-// Long-horizon reliability regression harness (issue #415)
-// =========================================================================
-//
-// A bounded, deterministic smoke subset: no provider credentials, no network,
-// no stochastic model. The corpus version is bumped when a scenario's expected
-// baseline changes, so a silent relaxation of the harness is visible in review.
 
 /// The checked-in scenario corpus (issue #415).
 const RELIABILITY_CORPUS: &str = include_str!("reliability_corpus.json");
@@ -7024,9 +6866,7 @@ async fn reliability_horizon_extended_long_history() {
     assert!(restored.contains("CONSTRAINT: keep the public API stable"));
 }
 
-// =========================================================================
 // Tool schema lifecycle (issue #465)
-// =========================================================================
 
 /// A tool that counts its own `json_schema()` calls, so a test can tell
 /// "materialized once at registration" from "re-materialized per derivation".

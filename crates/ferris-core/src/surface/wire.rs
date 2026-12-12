@@ -1,11 +1,4 @@
 //! The transport envelope for surface frames, patches and actions.
-//!
-//! The framework does not own a transport. This module defines the bounded,
-//! versioned message a bus or a federation transport carries, so both ends
-//! agree on size, version and refusal before a frame reaches an engine.
-//!
-//! A remote message is untrusted: the receiving host validates the frame and
-//! the bindings again. The envelope only proves what kind of message it is.
 
 use serde::{Deserialize, Serialize};
 

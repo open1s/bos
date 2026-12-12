@@ -1,15 +1,4 @@
 //! The Anthropic Messages API vendor client.
-//!
-//! Wire contract: POST {endpoint}/v1/messages with the x-api-key and
-//! anthropic-version headers, a required max_tokens field, the system prompt at
-//! the top level rather than as a message role, tools shaped as name /
-//! description / input_schema, and images as base64 source blocks.
-//!
-//! Streaming is Server-Sent Events whose frames carry an event: line beside the
-//! data: one, and whose tool arguments arrive as a JSON string split across
-//! input_json_delta fragments - so they are accumulated per content block and
-//! parsed only at content_block_stop, never per fragment. The full contract is
-//! written down in crates/bsh/docs/anthropic-vendor-plan.md.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -34,16 +23,9 @@ use crate::llm::{
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// Token cap used when a request carries none.
-///
-/// The Messages API requires the field, so a request without one is sent with
-/// this cap rather than with a null the provider would reject.
 pub const DEFAULT_MAX_TOKENS: u32 = 4096;
 
 /// One message in an Anthropic conversation.
-///
-/// The content is a list of typed blocks (text, image, tool_use, tool_result),
-/// which is why it is carried as a JSON value: only this protocol has those
-/// block names.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnthropicMessage {
     /// Either user or assistant.
@@ -104,10 +86,6 @@ pub struct AnthropicThinking {
 }
 
 /// Splits an Anthropic SSE byte stream into complete data frames.
-///
-/// Anthropic frames carry an event: line beside the data: one, and a frame can
-/// be split across transport chunks, so bytes are buffered until a blank line
-/// closes a frame and only then parsed.
 #[derive(Default)]
 pub struct AnthropicSseDecoder {
     buf: String,
@@ -119,9 +97,6 @@ impl AnthropicSseDecoder {
         self.buf.push_str(chunk);
         let mut out = Vec::new();
         let mut consumed = 0;
-        // Scan each complete frame in place and drain the consumed prefix
-        // once: draining per frame re-copies the rest of the buffer for every
-        // frame, which is quadratic when a chunk arrives with many frames.
         while let Some(relative) = self.buf[consumed..].find("\n\n") {
             let end = consumed + relative;
             for line in self.buf[consumed..end].lines() {
@@ -153,9 +128,6 @@ struct PendingTool {
 }
 
 /// Accumulates streamed tool-input fragments per content block.
-///
-/// This is the protocol's one real trap: input_json_delta carries a fragment of
-/// a JSON string, so the arguments are only valid once the block closes.
 #[derive(Default)]
 pub struct AnthropicBlockAccumulator {
     pending: HashMap<u64, PendingTool>,
@@ -233,9 +205,6 @@ impl AnthropicVendor {
     }
 
     /// The Messages endpoint URL.
-    ///
-    /// An endpoint that already ends in /v1 is respected, so both
-    /// <https://api.anthropic.com> and <https://api.anthropic.com/v1> work.
     pub fn messages_url(&self) -> String {
         let base = self.endpoint.trim_end_matches('/');
         if base.ends_with("/v1") {
@@ -246,10 +215,6 @@ impl AnthropicVendor {
     }
 
     /// Append blocks to the last message when the role repeats.
-    ///
-    /// Anthropic expects one assistant message carrying the thinking block
-    /// together with its tool_use blocks; splitting them into consecutive
-    /// messages breaks the reasoning/tool continuity the protocol requires.
     fn push_blocks(messages: &mut Vec<AnthropicMessage>, role: &str, content: Value) {
         let blocks = match content {
             Value::Array(blocks) => blocks,
@@ -314,9 +279,6 @@ impl AnthropicVendor {
         let mut system_parts: Vec<String> = Vec::new();
         let typed = request.provider_request.as_ref();
         if let Some(provider) = typed {
-            // The typed system prompt plus this call's host guidance: Anthropic
-            // has a top-level system section, so guidance stays out of the
-            // message list (issue #434).
             system_parts.extend(provider.wire_system_prompt());
         } else if let Some(persona) = persona
             && !persona.is_empty()
@@ -336,9 +298,6 @@ impl AnthropicVendor {
             for message in &history {
                 match message {
                     LlmMessage::System { content } => system_parts.push(content.clone()),
-                    // Anthropic has no developer role. Keep the instruction in
-                    // the system channel but name its weaker origin so it is
-                    // not mistaken for the authored policy.
                     LlmMessage::Developer { content } => {
                         system_parts.push(format!("[developer]\n{content}"))
                     }
@@ -435,9 +394,6 @@ impl AnthropicVendor {
             })
             .unwrap_or_default();
 
-        // Extended thinking is opt-in on this wire. The reader's effort level
-        // selects a budget; the completion cap must stay above it, so a small
-        // configured cap is raised rather than sending a body Anthropic rejects.
         let thinking = request.reasoning_effort.map(|effort| match effort {
             ReasoningEffort::None => AnthropicThinking {
                 kind: "disabled".to_string(),
@@ -479,9 +435,6 @@ impl AnthropicVendor {
                 Some(system_parts.join("\n"))
             },
             messages,
-            // Messages accepts 0.0..=1.0 only, and extended thinking requires
-            // the provider's default, so the reader's number is either bounded
-            // to the accepted range or omitted.
             temperature: if thinking_on {
                 None
             } else {
@@ -525,11 +478,6 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmClient<S, 
         while let Some(item) = stream.next().await {
             match item? {
                 StreamToken::Text(chunk) => text.push_str(&chunk),
-                // The blocking path must not throw away what the streamed path
-                // preserves: each reasoning block and its signature are what a
-                // tool loop replays to Anthropic. A state closes the block whose
-                // text arrived before it; a state with no text is its own block
-                // (redacted thinking), so several blocks keep their boundaries.
                 StreamToken::ReasoningContent(chunk) => reasoning_text.push_str(&chunk),
                 StreamToken::ReasoningState(state) => {
                     reasoning_blocks.push((std::mem::take(&mut reasoning_text), Some(state)));
@@ -566,10 +514,6 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmClient<S, 
         } else {
             json!({ "role": "assistant", "content": content, "tool_calls": tool_calls })
         };
-        // A single block keeps the original response fields, so existing
-        // consumers see the same message they did before. Several blocks must
-        // never be joined into one reasoning_content under one signature: the
-        // block array carries each text beside its own opaque state instead.
         if reasoning_blocks.len() == 1 {
             let (block_text, state) = &reasoning_blocks[0];
             if !block_text.is_empty() {

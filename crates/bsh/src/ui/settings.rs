@@ -1,9 +1,4 @@
 //! The settings dialog.
-//!
-//! Shaped after the DeepSeek Harness reference: a vertical rail of sections, a
-//! scrolling pane whose header states what the section covers, and one
-//! Cancel/Save pair at the foot. Everything edits a draft, so nothing reaches
-//! the agent until Save; Cancel drops the draft.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputContentType, InputState, Textarea, TextareaState};
@@ -52,25 +47,6 @@ pub(crate) const SECTIONS: [&str; 18] = [
 ];
 
 /// The rail's cells: the reference's five, plus the Vault and Web search.
-///
-/// DSH registers five `settings.section`s and sorts them by `order`: account
-/// (-10), general (0), models (10), plugins (15, "Extensions") and
-/// agent-presets (20). Everything else this crate's `SECTIONS` carries is a
-/// card, a tab or a sidebar panel in the reference, so it is not a rail cell
-/// here either. See `docs/ui-mirror/reference/dsh-settings-rail.md`.
-///
-/// Three BSH additions. The Vault sits after Account, the surface it is
-/// administered from. Web search sits after Models, because that is where a
-/// reader looks for the thing the model calls: the reference only reaches its
-/// own Web search page through the plugins pane's built-in inventory, which is
-/// a list of what is installed rather than a place to find a tool's settings -
-/// and this pane owns a credential and a request shape, not just a switch.
-///
-/// The Agent loop is the third, for the same reason: its rows are the live
-/// behaviour of a turn - tool dispatch, the persona contract, and the one wait
-/// a model request gets - and the reference reaches its own page only through
-/// that same inventory. A behaviour setting buried in a list of what is
-/// installed is a setting most readers never find.
 pub(crate) const NAV: [&str; 8] = [
     "account",
     "vault",
@@ -83,10 +59,6 @@ pub(crate) const NAV: [&str; 8] = [
 ];
 
 /// The host the shortcut row's key labels are drawn for.
-///
-/// gpui 0.3.10 removed `Display` from `KeybindingKeystroke`: a keystroke is now
-/// formatted by `unparse`, which takes the operating system explicitly, so the
-/// shell answers that question from the process it is running in.
 fn host_operating_system() -> gpui_kit::OperatingSystem {
     match std::env::consts::OS {
         "macos" => gpui_kit::OperatingSystem::Mac,
@@ -157,10 +129,6 @@ fn nav_meta(index: usize) -> (IconName, &'static str) {
 
 pub(crate) fn section_index(id: &str) -> Option<usize> {
     SECTIONS.iter().position(|key| {
-        // A pane the rail does not carry is reached by its short id, so the
-        // global-level prefix is part of the id and not of the name: the
-        // workspaces pane is `settings.global.workspaces` in the file and
-        // `workspaces` to the cell that opens it.
         let trimmed = key
             .strip_prefix("settings.global.")
             .or_else(|| key.strip_prefix("settings."))
@@ -170,10 +138,6 @@ pub(crate) fn section_index(id: &str) -> Option<usize> {
 }
 
 /// Whether a tool or skill row matches the pane's filter query.
-///
-/// The row draws the name, the category badge and the one-line description, so
-/// all three answer to the field: searching `skill` or `run commands` finds the
-/// row whose badge or summary says so, not only one whose name happens to.
 fn cap_matches(query: &str, cap: &crate::caps::CapInfo) -> bool {
     crate::state::matches(query, &cap.name)
         || crate::state::matches(query, &cap.category)
@@ -181,10 +145,6 @@ fn cap_matches(query: &str, cap: &crate::caps::CapInfo) -> bool {
 }
 
 /// The text fields the panes edit.
-///
-/// The connection fields are not here any more: an endpoint belongs to a
-/// provider node in the tree, and the provider form carries its own fields on
-/// `Shell`, because one provider form is open at a time.
 pub(crate) struct SettingsInputs {
     system_prompt: Entity<InputState>,
     budget: Entity<InputState>,
@@ -282,10 +242,6 @@ impl SettingsInputs {
             window,
             cx,
         );
-        // The STORED value, like the temperature above: blank means "no cap
-        // of my own", which is what lets the model's declared cap (and then
-        // the coding default) decide. Showing the resolved number here would
-        // copy the model's own cap into this workspace on the next save.
         set(
             &self.max_tokens,
             settings
@@ -312,13 +268,6 @@ impl SettingsInputs {
     }
 
     /// Write the fields back into the draft.
-    ///
-    /// The two sampling fields REFUSE text they cannot read rather than
-    /// silently keeping the old number: the returned keys are the reasons, in
-    /// field order, and an empty list is a save that read every field. The
-    /// caller stops the commit on the first one and shows it, so "I changed the
-    /// temperature and nothing happened" cannot again be the reader's only
-    /// clue.
     pub(crate) fn read(&self, settings: &mut Settings, cx: &App) -> Vec<&'static str> {
         let mut refused = Vec::new();
         settings.workspace.agent.system_prompt = self.system_prompt.read(cx).value().to_string();
@@ -336,10 +285,6 @@ impl SettingsInputs {
         if temperature.is_empty() {
             settings.workspace.agent.temperature = None;
         } else {
-            // "NaN" parses as a float but cannot be serialized onto the wire,
-            // and a number outside 0 to 2 is not a sampling value the engine
-            // honours, so neither is stored and neither is silently clamped:
-            // the save says what the field needs.
             match temperature.parse::<f32>() {
                 Ok(parsed) if parsed.is_finite() && (0.0..=2.0).contains(&parsed) => {
                     settings.workspace.agent.temperature = Some(parsed);
@@ -362,9 +307,6 @@ impl SettingsInputs {
             settings.workspace.agent.max_tokens = None;
         } else {
             match parse_capacity(&tokens) {
-                // Zero is not an output cap. Storing "none" is the same fact
-                // the request will carry; storing 0 would reach an endpoint as
-                // `max_tokens: 0`, which every provider rejects.
                 Some(0) => settings.workspace.agent.max_tokens = None,
                 Some(parsed) if parsed <= u32::MAX as usize => {
                     settings.workspace.agent.max_tokens = Some(parsed as u32);
@@ -381,9 +323,6 @@ impl SettingsInputs {
             base
         };
         let results = self.web_search_results.read(cx).value().trim().to_string();
-        // An empty or unparseable count keeps the stored one: a cleared field
-        // is "no opinion", not "one result", and the shipped default is what a
-        // reader who clears it expects to come back.
         if let Ok(parsed) = results.parse::<usize>() {
             settings.global.web_search.results_per_search =
                 parsed.clamp(1, crate::web::MAX_RESULTS);
@@ -393,9 +332,6 @@ impl SettingsInputs {
 }
 
 /// The Vault pane's text fields.
-///
-/// The passphrase and the entry value are masked; the confirm field exists so a
-/// create is typed twice, because a vault sealed under a typo has no recovery.
 pub(crate) struct VaultInputs {
     /// The admin passphrase, masked.
     pub(crate) passphrase: Entity<InputState>,
@@ -439,11 +375,6 @@ impl VaultInputs {
 
 /// The name a provider is shown under: the name the tree carries, else the
 /// shipped family's own name, else its id.
-///
-/// Never the base URL. `built_in` answers `(name, base URL, protocol)`, and two
-/// sites here took its SECOND element as the label, so the Models card printed
-/// `https://integrate.api.nvidia.com/v1` where the provider's name belongs and
-/// the display-name field opened pre-filled with the endpoint.
 pub(crate) fn provider_label(id: &str, name: Option<&str>) -> String {
     if let Some(named) = name.map(str::trim).filter(|named| !named.is_empty()) {
         return named.to_string();
@@ -454,10 +385,6 @@ pub(crate) fn provider_label(id: &str, name: Option<&str>) -> String {
 }
 
 /// The default-model control's text: the chosen model, or the no-default word.
-///
-/// One function, so the closed control and any test describe the same fact; the
-/// provider is part of the label because two providers can carry a nickname
-/// that reads alike.
 fn default_model_label(settings: &crate::settings::Settings, lang: Lang) -> String {
     match &settings.global.default_model {
         Some(reference) => format!(
@@ -479,10 +406,6 @@ struct DefaultModelGroup {
 }
 
 /// The provider groups one query leaves, labels already resolved.
-///
-/// Empty groups are dropped, so a heading never heads nothing. The filter is a
-/// case-insensitive substring over the visible label - provider and model name
-/// together - because that is what the reader sees and types.
 fn default_model_matches(
     settings: &crate::settings::Settings,
     query: &str,
@@ -534,9 +457,6 @@ fn provider_display(settings: &crate::settings::Settings, id: &str) -> String {
 }
 
 /// The label of the provider's API-key source control.
-///
-/// A chosen entry names itself, so the row states where the credential comes
-/// from; with no choice the control is the affordance that opens the vault.
 pub(crate) fn vault_source_label(lang: Lang, entry: Option<&str>) -> String {
     match entry.map(str::trim).filter(|entry| !entry.is_empty()) {
         Some(entry) => tr_args(lang, "settings.vaultSource", &[("name", entry.to_string())]),
@@ -546,19 +466,12 @@ pub(crate) fn vault_source_label(lang: Lang, entry: Option<&str>) -> String {
 
 /// Load a provider into the open editor: the tree carries the values, and the
 /// text engines are what the reader sees.
-///
-/// The provider id is fixed, because it is the key the tree is filed under and
-/// the prefix the engine registers the vendor with; the display name is the
-/// part a reader may edit.
 pub(crate) fn load_provider_into_form(
     shell: &mut Shell,
     id: &str,
     window: &mut Window,
     cx: &mut Context<Shell>,
 ) {
-    // The draft is the document the panes edit, so a provider seeded into
-    // it is the one the form opens, and the file it is saved to never has to
-    // be read back for a value the form already holds.
     let Some(provider) = shell.state.draft().global.providers.get(id).cloned() else {
         return;
     };
@@ -624,10 +537,6 @@ fn set(input: &Entity<InputState>, value: String, window: &mut Window, cx: &mut 
 /// Switch the interface language.
 fn language_action(shell: &mut Shell, key: &str, cx: &mut Context<Shell>) {
     let lang = if key == "zh" { Lang::Zh } else { Lang::En };
-    // The preview follows the click; the file follows Save. Writing the
-    // committed tree and saving it here would persist every OTHER field from
-    // the copy the reader has not applied yet, which is how a pending
-    // permission change got overwritten by a language pick.
     shell.state.lang = lang;
     shell.state.draft_mut().global.general.lang = lang.locale().to_string();
     cx.notify();
@@ -641,9 +550,6 @@ fn theme_action(shell: &mut Shell, key: &str, cx: &mut Context<Shell>) {
 }
 
 /// Step the conversation font size and remember it.
-///
-/// The reference stepper accepts 10..22 px and moves the conversation text by
-/// the step, so the shell re-renders instead of only storing the number.
 fn font_size_action(shell: &mut Shell, delta: i32, cx: &mut Context<Shell>) {
     let current = shell.state.draft().global.general.content_font_size as i32;
     let next = (current + delta).clamp(
@@ -659,13 +565,6 @@ fn font_size_action(shell: &mut Shell, delta: i32, cx: &mut Context<Shell>) {
 
 /// One option of the General permission select: the label and the same
 /// one-line consequence the composer menu shows.
-///
-/// The network clause reads the WORKSPACE floor only: this row picks a default
-/// for future sessions, whose preset is not chosen yet, so no preset reach can
-/// be stated here without inventing one. The SHELL release is not invented: it
-/// is the committed heel switch, which applies to those future sessions too. A
-/// row that claimed "writes and commands stay in this workspace" while heel is
-/// off would describe a confinement the session does not get.
 fn permission_option_text(
     lang: Lang,
     permission: &str,
@@ -686,21 +585,11 @@ fn permission_option_text(
 }
 
 /// Choose the default permission mode for new sessions.
-///
-/// The reference's trinary, measured verbatim in
-/// `dsh-client-ui-permission-presets`: `read-only`, `workspace-write` and
-/// `danger-full-access`. Full access goes through `request_permission` rather
-/// than landing here, so the risk gate cannot be skipped from the pane either.
 pub(crate) fn permission_action(shell: &mut Shell, key: &str, cx: &mut Context<Shell>) {
     shell.request_permission(key, cx);
 }
 
 /// The ONE sentence a widening preset gate draws.
-///
-/// The facts are the same consequences the audit and the tool results name -
-/// the released shell uses the bash tool's own reason - joined inside one
-/// sentence. No level number appears, so the reader does not need the
-/// authorization table to understand what they are confirming.
 pub(crate) fn widening_sentence(
     lang: Lang,
     name: &str,
@@ -720,11 +609,6 @@ pub(crate) fn widening_sentence(
 }
 
 /// The sentence the master preset switch draws before it turns everything off.
-///
-/// Its facts are the restrictions the preset IN FORCE contributes, so the
-/// reader confirms a concrete loss rather than a level number: the ceiling that
-/// capped the mode, the paths, the forced sandbox, the network reach, the tool
-/// set and the policy modules.
 pub(crate) fn presets_off_sentence(
     lang: Lang,
     facts: &[crate::preset_catalogue::RiskFact],
@@ -738,11 +622,6 @@ pub(crate) fn presets_off_sentence(
 }
 
 /// The sentence the master SANDBOX switch draws before it turns heel off.
-///
-/// Its facts are the two losses every turn would take - the kernel filesystem
-/// confinement and the egress proxy with its allowlist - plus, when a preset
-/// declares a heel sandbox, that those declarations are overridden. Nothing here
-/// mentions a preset being switched off, because presets keep applying.
 pub(crate) fn sandbox_off_sentence(
     lang: Lang,
     facts: &[crate::preset_catalogue::RiskFact],
@@ -756,10 +635,6 @@ pub(crate) fn sandbox_off_sentence(
 }
 
 /// The Use-in-this-chat label, and whether that action is available at all.
-///
-/// The reasons are ordered by what the reader can act on first: the master
-/// switch (nothing below it applies while it is off), then a sandbox the guard
-/// refused, then an untrusted required policy, then the two normal states.
 pub(crate) fn preset_use_action(
     lang: Lang,
     in_chat: bool,
@@ -788,9 +663,6 @@ fn clause_separator(lang: Lang) -> &'static str {
 }
 
 /// One consequence, in the reader's words.
-///
-/// Shared by the preset-widening sentence and the presets-off sentence so the
-/// same fact can never be described two ways.
 fn fact_clause(lang: Lang, fact: crate::preset_catalogue::RiskFact) -> String {
     use crate::preset_catalogue::RiskFact;
     match fact {
@@ -833,63 +705,35 @@ fn preference_action(
 }
 
 /// Show or hide the coding view, and save it at once.
-///
-/// Measured: `DeveloperToolsRow` writes through the controller rather than into a
-/// draft, and reports `developerTools.error` inline when the write fails, so a
-/// refusal is visible on the row instead of looking like it worked.
 fn developer_tools_action(shell: &mut Shell, on: bool, cx: &mut Context<Shell>) {
-    // Draft only. Saving here persisted the committed tree, so the toggle the
-    // reader had just flipped was the one field the write did NOT carry - the
-    // file kept its old value while the pane showed the new one.
     shell.state.draft_mut().global.general.developer_tools = on;
     shell.developer_tools_failed = false;
     cx.notify();
 }
 
 /// Flip the master preset switch from the Agent presets pane.
-///
-/// Turning presets OFF is a widening, so it takes the same parked confirmation
-/// a wider preset change takes, with the lost facts named; turning them back ON
-/// only restores restrictions, so it applies at once.
 fn presets_enabled_action(shell: &mut Shell, on: bool, cx: &mut Context<Shell>) {
     shell.request_presets_enabled(on, cx);
 }
 
 /// Flip the master SANDBOX switch from the Agent presets pane.
-///
-/// Turning the sandbox OFF is a widening - two losses and, when a preset asks
-/// for heel, its confinement - so it takes the same parked confirmation a wider
-/// preset change takes. Turning it back ON only restores confinement, so it
-/// applies at once.
 fn sandbox_enabled_action(shell: &mut Shell, on: bool, cx: &mut Context<Shell>) {
     shell.request_sandbox_enabled(on, cx);
 }
 
 /// Offer or withdraw the web-search tool.
-///
-/// The switch is the workspace half of the decision; the pane below carries
-/// what every search request asks, and the build registers the local tool.
 fn web_tools_action(shell: &mut Shell, on: bool, cx: &mut Context<Shell>) {
     shell.state.draft_mut().workspace.agent.web_tools_enabled = on;
     cx.notify();
 }
 
 /// Which HTTP verb the local search request is sent with.
-///
-/// The value is stored as written ("post" | "get"); an unknown spelling reads
-/// and saves as POST, which is what the tool itself falls back to, so the pane
-/// and the request cannot disagree about what the field means.
 fn web_search_method_action(shell: &mut Shell, key: &str, cx: &mut Context<Shell>) {
     shell.state.draft_mut().global.web_search.method = key.to_string();
     cx.notify();
 }
 
 /// The document that owns the persona in force, as the persona row names it.
-///
-/// The complete switch edits this owner (see `Shell::set_persona_complete`), so
-/// the row names it instead of leaving a silent preset edit to look like a
-/// workspace edit. The persona in force is the preset's when the preset ships
-/// one (a blank persona is no persona), otherwise the workspace's.
 pub(crate) fn persona_owner_label(
     effective: &crate::settings::Effective,
     global: &crate::settings::global::GlobalSettings,
@@ -912,12 +756,6 @@ fn memory_action(shell: &mut Shell, on: bool, cx: &mut Context<Shell>) {
 }
 
 /// Turn governed knowledge capture on or off.
-///
-/// Capture commits through the memory store, so with Memory off there is
-/// nowhere for a record to land. The switch is dimmed then, and the press
-/// answers with the reason instead of storing a preference that cannot take
-/// effect - a stored flag with no effect is exactly the lying control the
-/// pane refuses to draw.
 fn memory_capture_action(shell: &mut Shell, on: bool, cx: &mut Context<Shell>) {
     if !shell.state.draft().workspace.agent.memory_enabled {
         let notice = tr(shell.state.lang, "settings.memoryCaptureNeedsMemory").to_string();
@@ -930,19 +768,6 @@ fn memory_capture_action(shell: &mut Shell, on: bool, cx: &mut Context<Shell>) {
 }
 
 /// Choose the generation-policy round's mode (issue #466).
-///
-/// A mode, not a switch, so the row offers the three names the builder reads:
-/// `off` runs nothing and is the shipped value, `observe` records the advice a
-/// policy would apply without touching the request, and `adaptive` writes the
-/// validated advice back.
-///
-/// The pick is stored CANONICALLY. `edit::apply` accepts the switch words a
-/// terminal types (`on`, `enabled`, `disabled`) and a hand-edited file may
-/// carry them, but the value that lands in the draft is the mode's own name -
-/// the file the builder reads then spells one of three modes, and a word that
-/// names none stays visible as `off` instead of being stored as a fourth value.
-/// Like every other row in this pane the pick lands on the draft; the pane's
-/// save is what commits it.
 pub(crate) fn generation_policy_action(shell: &mut Shell, key: &str, cx: &mut Context<Shell>) {
     let Some(mode) = crate::settings::workspace::generation_policy_mode(key) else {
         return;
@@ -956,12 +781,6 @@ pub(crate) fn generation_policy_action(shell: &mut Shell, key: &str, cx: &mut Co
 }
 
 /// How much of a tool call the transcript shows.
-///
-/// The reference's own modes, measured from its `TranscriptViewPolicy`
-/// (`compact | standard | detailed | verbose`, with `normal` and `expanded`
-/// kept as legacy spellings) and applied by `derivePresentationPolicy`, which
-/// decides completed-turn folding, step grouping, whether a live process step is
-/// shown and whether a settled reasoning block keeps its preview.
 fn transcript_action(shell: &mut Shell, key: &str, cx: &mut Context<Shell>) {
     preference_action(
         shell,
@@ -1002,9 +821,6 @@ fn performance_usage_action(shell: &mut Shell, key: &str, cx: &mut Context<Shell
 }
 
 /// The one reveal path the account pane's button and the header action share.
-///
-/// The failure is recorded on the shell as well as shown as a notice, because
-/// the header action prints the reference's own inline error beside the button.
 pub(crate) fn reveal_config_shared(shell: &mut Shell, cx: &mut Context<Shell>) {
     let lang = shell.state.lang;
     match crate::settings::reveal_config() {
@@ -1077,11 +893,6 @@ impl Field {
 }
 
 /// One button of the permission risk gate.
-///
-/// The reference draws both gate buttons from one component whose two
-/// minimum widths are measured (`.modalAction` is 72 for the cancel, and
-/// `.confirmAction` is 136 for the confirm), so the width travels with the
-/// label and the enablement rather than as three more positional arguments.
 struct GateButton {
     /// The control id, stable for the click tests.
     id: &'static str,
@@ -1107,9 +918,6 @@ enum SkillsControl {
 }
 
 /// Which focused skills write a switch performs when it flips.
-///
-/// Both writes copy exactly one fact out of the draft, so they cannot commit
-/// an unrelated edit the reader has not Saved.
 #[derive(Clone)]
 enum SkillWrite {
     /// The workspace's per-skill off list.
@@ -1120,10 +928,6 @@ enum SkillWrite {
 
 /// Which skills the browse-all list shows: All, the enabled ones, or the
 /// switched-off ones.
-///
-/// Pane state, not a setting. The reference stores no such preference, and a
-/// filter that survived a reopen would hide half the catalogue behind a choice
-/// the reader made once and forgot - so every open of the tab starts on All.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum SkillFilter {
     /// Every discovered skill, on or off.
@@ -1146,9 +950,6 @@ impl SkillFilter {
     }
 
     /// The label the segment draws.
-    ///
-    /// Enabled and Disabled reuse the pane's existing state words - the same two
-    /// the source rows carry - so the filter and the rows cannot drift apart.
     pub(crate) fn label_key(self) -> &'static str {
         match self {
             Self::All => "settings.skillsFilterAll",
@@ -1175,9 +976,6 @@ fn skill_matches(query: &str, skill: &DiscoveredSkill) -> bool {
 }
 
 /// The browse rows: the search AND the state filter, in catalogue order.
-///
-/// One function for the list and its empty state, so what the pane draws and
-/// what it says about drawing nothing cannot disagree.
 pub(crate) fn browse_skills<'a>(
     skills: &'a [DiscoveredSkill],
     query: &str,
@@ -1190,10 +988,6 @@ pub(crate) fn browse_skills<'a>(
 }
 
 /// The three counts the filter shows, in All / Enabled / Disabled order.
-///
-/// Every count applies the current SEARCH but NOT the current state choice:
-/// pressing Disabled must still report how many are enabled, or the control
-/// would read "All 123 / Enabled 0 / Disabled 3" and the way back would vanish.
 pub(crate) fn skill_filter_counts(skills: &[DiscoveredSkill], query: &str) -> [usize; 3] {
     let mut counts = [0usize; 3];
     for skill in skills.iter().filter(|skill| skill_matches(query, skill)) {
@@ -1204,15 +998,7 @@ pub(crate) fn skill_filter_counts(skills: &[DiscoveredSkill], query: &str) -> [u
 }
 
 /// The tint a source card's initial is drawn in, derived from the source name.
-///
-/// Six executor cards have to be distinguishable at a glance, and a colour
-/// chosen per name - rather than a seventh table mapping names to colours - is
-/// the one form that cannot fall out of step when a custom directory is added:
-/// any name at all gets a stable tint.
 fn source_tint(name: &str) -> u32 {
-    // A small, fixed palette rather than a hue wheel: the cards sit on a white
-    // pane and a saturated random hue would fight the accent the pane already
-    // uses for "on".
     const TINTS: [u32; 6] = [
         0x4176E6, // the accent blue
         0x2E9E6B, // green
@@ -1227,19 +1013,11 @@ fn source_tint(name: &str) -> u32 {
 
 /// One option of a [`SelectRow`]: the value the setting stores and the label
 /// the reference shows for it.
-///
-/// The pair is named because the option list outlives the call that built it -
-/// the kit's menu builder is static, so the list is owned before it is
-/// captured.
 type RowOption = (&'static str, String);
 
 /// Everything one General-pane select row needs: the control's own id and its
 /// two copy keys, the current value, the offered options and the write a pick
 /// performs.
-///
-/// The reference's own PreferenceRow is one component over one prop record, so
-/// the rows are data here too; a positional call with seven arguments was both
-/// hard to read and one over clippy's argument limit.
 struct SelectRow {
     /// The control id, stable for the click tests.
     id: &'static str,
@@ -1257,11 +1035,6 @@ struct SelectRow {
 }
 
 /// The package whose trust confirmation is open.
-///
-/// Captured when the button is pressed so the dialog names exactly what the
-/// row showed: the package, its source and the command lines that would run.
-/// The launches are [`crate::mcp::McpLaunch`], which carries env KEYS and
-/// never values.
 #[derive(Clone)]
 pub(crate) struct TrustConfirm {
     /// The settings id, which the confirm handler trusts.
@@ -1363,23 +1136,10 @@ impl Shell {
         let lang = self.state.lang;
         let section = self.state.settings_section;
         let generation = self.state.policy_generation;
-        // Build only the cache the OPEN pane draws. The old code built the
-        // agent and then built it again for the preview before every pane, so
-        // the first visit to Account paid two full builds. The Tools pane now
-        // pays one preview build, the plugin inventory one normal build, and
-        // every other pane pays none.
-        //
-        // The preview is TOOLS ONLY. Registering the reader's scanned skills
-        // was 2.2 s of the 2.3 s a first Tools visit paid on this machine's 121
-        // skills, and the pane lists skills from the resolution it holds, so
-        // the build skips them and the click stays a frame's work.
         let tools_tab = section == 4 || (section == 17 && self.extensions_tab == 5);
         if tools_tab && (!self.caps_ready || self.caps_generation != generation) {
             let built =
                 crate::caps::preview_build(self.state.draft(), &self.state.vault, &self.state.mcp);
-            // The pane's list is a PREVIEW that keeps a switched-off tool and
-            // skill on screen - its row is the only control that can switch it
-            // back on.
             self.caps = crate::caps::capabilities(&built.agent);
             self.state.set_tools_schema(built.tools_schema_chars);
             self.state.set_persona_complete(built.persona_complete);
@@ -1612,15 +1372,6 @@ impl Shell {
             _ => self.section_policy(cx),
         };
 
-        // Measured (SettingsRoot.module.css): a 54px header row holding the section
-        // title and the close control, then the scrolling options box on 0/24/24
-        // padding. The save bar is the section form's own footer - 16px of top
-        // padding, an 8px gap and ONE 13px Save on the label-primary fill; the
-        // reference has no modal-wide Cancel, because the close control is what
-        // discards the draft.
-        // The Plugins page carries Refresh and a filled Add plugin in the
-        // header's top-right, before the config and close controls. They belong
-        // to the list tab only: the other tabs have their own toolbars.
         let nav_section = NAV
             .iter()
             .filter_map(|id| section_index(id))
@@ -1680,12 +1431,6 @@ impl Shell {
                     })),
             );
 
-        // The confirmation of a Save sits in the footer ABOVE the control that
-        // caused it. The status line an earlier round wrote lives in the
-        // statusbar, which this dialog covers with its scrim and its own
-        // opaque panel, so a reader never saw it. Growing the footer upward
-        // leaves the Save where it was: the bar is anchored at the panel's
-        // foot, and the confirmation only takes space from the scroller.
         let mut footer = div().pt(px(16.0)).flex().flex_col().gap(px(8.0));
         if section == 0 {
             footer = footer.child(self.account_security_note());
@@ -1765,9 +1510,6 @@ impl Shell {
                             } else {
                                 txt(tr(lang, hint), 12.0, theme::faint()).into_any_element()
                             })
-                            // The reference puts a small info glyph beside the
-                            // Plugins page subtitle; its tooltip is the same
-                            // sentence, which is the only help copy here.
                             .when(section == 13 && self.plugins_tab == 0, |row| {
                                 row.child(
                                     div()
@@ -1785,17 +1527,8 @@ impl Shell {
                     .children(hero)
                     .children(content),
             )
-            // The save bar is pinned under the scrolling box, not carried in it.
-            // Carried in it, the dialog's ONE primary action scrolled away with
-            // the section: in General at the reference window size it laid out at
-            // y=1214 in a 900-tall window - off screen - so the reader had to
-            // scroll to find the only control that commits, and nothing reachable
-            // by keyboard could replace it.
             .child(div().flex_none().px(px(28.0)).pb(px(24.0)).child(footer));
 
-        // Measured (SettingsRoot.module.css): 800 wide and as tall as
-        // min(800, viewport - 48) - the mask's own 24px inset on each side - on
-        // radius-panel (28) with the prominent elevation and no border.
         let panel_max = if section == 12 { 1140.0 } else { 920.0 };
         let panel_w = (view_width - 48.0).clamp(320.0, panel_max);
         let panel_h = (view_height - 48.0).clamp(240.0, 800.0);
@@ -1806,10 +1539,6 @@ impl Shell {
             .left(px(0.0))
             .right(px(0.0))
             .bottom(px(0.0))
-            // The dialog floats over the conversation, so it must own the
-            // pointer and the wheel: without this a scroll over the scrim (or
-            // over a pane section that does not scroll) reached the transcript
-            // behind and moved the page instead of the dialog.
             .occlude()
             .on_scroll(cx.listener(|_this, _event, _window, cx| {
                 cx.stop_propagation();
@@ -1847,13 +1576,6 @@ impl Shell {
     }
 
     /// The save confirmation, drawn in the footer just above the Save control.
-    ///
-    /// A `Role::Status` whose accessible label is the same text the reader
-    /// sees, so the confirmation reaches assistive technology as a status
-    /// message rather than as anonymous decoration. It has no handler and takes
-    /// no focus, so the next Save press reaches the button under the pointer.
-    /// The wash is the diff tint's own success/error pair, which stays legible
-    /// over the page in both palettes.
     fn settings_toast_pill(&self, toast: &SettingsToast) -> Stateful<Div> {
         let (glyph, ink, wash) = if toast.failed {
             (IconName::TriangleAlert, theme::error(), theme::diff_del())
@@ -1898,10 +1620,6 @@ impl Shell {
                 .items_center()
                 .gap(px(8.0))
                 .border_color(rgb(theme::border_soft()))
-                // The label keeps its natural width and the control
-                // wraps instead. With the label as the flexible child a wide
-                // control - the four API-protocol chips - squeezed it to zero
-                // width, and the text then wrapped one character per line.
                 .child(
                     txt(tr(self.state.lang, label), 13.0, theme::text())
                         .font_weight(FontWeight::MEDIUM)
@@ -1923,18 +1641,10 @@ impl Shell {
 
     /// The persona row the Agent loop pane owns: one always-visible switch
     /// whose help line states what "complete" does to the prompt.
-    ///
-    /// It is drawn in ONE pane. The row used to be repeated in General, which
-    /// gave one flag two controls and two places to look; a behaviour of the
-    /// turn belongs where the rest of that behaviour is configured.
     fn persona_help_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let effective = self.state.effective();
         let on = effective.persona_complete;
         let enabled = !effective.llm_system_prompt().trim().is_empty();
-        // WHO owns the flag is a reader-facing fact: the switch edits the
-        // preset that supplies the persona in force, or the workspace when the
-        // workspace supplies it. The pill names that document, so a press that
-        // quietly edits a preset cannot look like a workspace edit.
         let owner = persona_owner_label(&effective, &self.state.settings.global, self.state.lang);
         let control = div()
             .flex()
@@ -2146,11 +1856,6 @@ impl Shell {
     }
 
     /// An editable text field, with an optional hint line under its label.
-    ///
-    /// The hint is the reference field row's own `12px label-tertiary` line:
-    /// a number whose meaning is not obvious (a blank temperature, a retry
-    /// budget) explains itself where it is edited, not in a section note far
-    /// above it.
     fn input_row(
         &self,
         label: &'static str,
@@ -2224,9 +1929,6 @@ impl Shell {
                         })),
                 );
         }
-        // Measured (settings-form/fields.module.css): a 6px-gap column with 12/0
-        // padding and a .5px border-l2 rule under it, a 13px/500 label, and a
-        // 34px control on the border-l4 hairline (radius 12) over the layer-3 fill.
         hairline_bottom(
             div()
                 .py(px(12.0))
@@ -2253,12 +1955,6 @@ impl Shell {
     }
 
     /// Account: identity, paths, the file and the local-only promise.
-    ///
-    /// No Workspace row. bsh holds several workspaces at once - the sidebar
-    /// lists them and the General pane's own Workspaces group is where one is
-    /// chosen - so a single row here could only ever name whichever happened to
-    /// be active, which reads as a setting that is not one. The identity and the
-    /// two paths that really are this build's are all that stay.
     fn section_account(
         &self,
         cx: &mut Context<Self>,
@@ -2539,10 +2235,6 @@ impl Shell {
                             .w(px(62.0))
                             .h(px(62.0))
                             .rounded(px(999.0))
-                            // In dark the tile is glass, not a coin: a 5%
-                            // white wash that is almost invisible on the
-                            // banner, so only the 29px glyph reads. Light
-                            // keeps the tinted disc.
                             .bg(if theme::is_dark() {
                                 linear_gradient(
                                     140.0,
@@ -2741,9 +2433,6 @@ impl Shell {
     fn document_action(&self, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
         let failed = self.config_open_failed;
-        // The wrapper carries its own selector: the button below owns the
-        // `settings-open-config` id, and two elements answering the same
-        // selector would make the click test ambiguous.
         let mut action = div()
             .debug_selector(|| "settings-open-config-action".to_string())
             .flex()
@@ -2786,11 +2475,6 @@ impl Shell {
     }
 
     /// The reference's shared settings-row anatomy.
-    ///
-    /// Measured from `PreferenceRow.module.css`: `padding:16px 0` over a .5px
-    /// border-l2 rule, an 8px gap, a text block whose title is 14/22
-    /// label-primary over a 12/18 label-tertiary description and which carries a
-    /// 48px right pad, and whatever control the row owns.
     fn preference_row(
         &self,
         title: &'static str,
@@ -2866,14 +2550,7 @@ impl Shell {
                     .when(checked, |thumb| thumb.ml(px(16.0))),
             )
             .on_click(cx.listener(move |this, _event, _window, cx| {
-                // A switch can sit inside a row that has its own click (the
-                // installed row opens its disclosure); the toggle is the
-                // control the press meant, so it must not also toggle the row.
                 cx.stop_propagation();
-                // Always run the action, even when the switch is disabled: the
-                // action owns the refusal (the persona switch answers "write a
-                // persona first"), so a press is never silent. Only the persona
-                // switch is ever disabled; every other caller passes enabled.
                 action(this, !checked, cx);
             }))
             .into_any_element()
@@ -2889,11 +2566,6 @@ impl Shell {
 
     /// A select row whose value line may show a resolved string instead of the
     /// current option's label.
-    ///
-    /// `shown` exists for the permission row: its value is the SAME resolved
-    /// string the composer chip draws (the effective mode plus the ceiling
-    /// annotation), while `current` stays the request - the option the menu
-    /// checks and the write a pick performs. Every other row passes `None`.
     fn select_row_with_value(
         &self,
         row: SelectRow,
@@ -3135,9 +2807,6 @@ impl Shell {
                 last,
             ),
         };
-        // Which node this window runs. Not a control: two instances share
-        // settings.toml, so the profile is chosen at launch, and a field here
-        // would only change the machine default the second window also reads.
         let profile = self.state.settings.federation_profile();
         if profile != crate::federation::DEFAULT_PROFILE {
             text.push_str(" · ");
@@ -3156,13 +2825,6 @@ impl Shell {
     }
     /// The General permission row's value line and the selector naming the
     /// effective mode it reports.
-    ///
-    /// One resolution feeds both: the text is the composer chip's own formatter
-    /// (effective mode plus the ceiling annotation), so the two panes cannot
-    /// answer "what may this session do" differently, and the selector mirrors
-    /// the chip's `permission-chip-{effective}` so a test can prove the pane drew
-    /// the effective mode rather than the request. The row still edits the
-    /// REQUEST (`permission_action`), which is what the setting stores.
     pub(crate) fn permission_row_display(&self) -> (String, String) {
         let resolution = self.state.effective().permission;
         let selector = format!("set-perm-{}", resolution.effective);
@@ -3173,26 +2835,12 @@ impl Shell {
     }
 
     /// General: the reference's own rows in its own order.
-    ///
-    /// Measured from `dsh-client-ui-settings-general`'s `settings.general.item`
-    /// registrations, sorted by order: permission (-20), language (0), appearance
-    /// (10), font-size (11), transcript-view (12), developer-tools (15),
-    /// shortcuts (16), link-opening (17), composer-enter (20), performance-usage
-    /// (30), current-version (100). `session-log-deepseek` (90) is host-gated in
-    /// the reference and renders nothing there, so it is not drawn here either.
-    /// The one row the reference does NOT carry in General is the free-text
-    /// section note, which its `GeneralSection` omits; the shell-only settings
-    /// moved to the Shell card see `section_shell`.
     fn section_general(
         &mut self,
         cx: &mut Context<Self>,
     ) -> (&'static str, &'static str, Vec<AnyElement>) {
         let lang = self.state.lang;
         let draft = self.state.draft().clone();
-        // The REQUEST is what the setting stores and what the menu's checkmark
-        // follows; the row's value line reads the effective mode below, so the
-        // pane and the composer chip answer "what may this session do" from one
-        // resolution instead of two.
         let permission = draft.workspace.agent.permission.clone();
         let (permission_value, permission_selector) = self.permission_row_display();
         let language = if self.state.lang == Lang::Zh {
@@ -3206,9 +2854,6 @@ impl Shell {
         let performance = draft.global.general.performance_usage.clone();
         let developer_tools = draft.global.general.developer_tools;
         let failed = self.developer_tools_failed;
-        // The value-encoded selector mirrors the chip's own, so a test can prove
-        // the row laid out reporting the effective mode; a kit Button carries no
-        // debug selector of its own.
         let network = super::permission::NetworkFacts::for_workspace(&self.state);
         // The COMMITTED heel switch is a fact about every future session, so
         // the permission options must state the release it resolves to.
@@ -3258,11 +2903,6 @@ impl Shell {
             .into_any_element();
         let mut rows = vec![
             permission_row,
-            // The one sandbox switch lives at the top of Agent presets, where
-            // a reader looks for "what confines every chat". General keeps a
-            // pointer that reports the COMMITTED value and opens that pane; a
-            // second switch here would be a second mirror of one committed
-            // fact, and the two could disagree.
             self.sandbox_pointer_row(self.state.settings.global.general.sandbox_active(), cx),
             self.select_row(
                 SelectRow {
@@ -3440,11 +3080,6 @@ impl Shell {
 
     /// Models: the endpoint and the system prompt.
     /// Policy: the latest audit and the egress allowlist.
-    ///
-    /// BSH has no reference pane for this, so it follows the settings chrome
-    /// rather than a measured DSH sheet. The audit is a snapshot refreshed by
-    /// its own control; the allowlist edits the workspace file and applies on
-    /// the next turn.
     fn section_policy(
         &self,
         cx: &mut Context<Self>,
@@ -3599,10 +3234,6 @@ impl Shell {
             .mb(px(6.0))
             .into_any_element(),
         );
-        // The empty list has TWO different meanings and the pane must not make
-        // them read alike: no file at all leaves egress UNRESTRICTED (and offers
-        // the starter), while a file the reader created and left empty is a
-        // deliberate DENY ALL.
         if self.state.egress_allowlist.is_empty() {
             let exists = self.state.egress_allowlist_file_exists();
             rows.push(
@@ -3690,10 +3321,6 @@ impl Shell {
                 .into_any_element(),
         );
 
-        // The two file-level actions. "Create starter allowlist" is offered only
-        // while the file is absent, so a reader who already has one is never
-        // invited to replace it; "Open file" reveals whatever path the workspace
-        // resolves to, creating nothing.
         let file_exists = self.state.egress_allowlist_file_exists();
         let mut file_actions = div().flex().items_center().gap(px(8.0)).mt(px(8.0));
         if !file_exists {
@@ -3784,9 +3411,6 @@ impl Shell {
             ),
         }
 
-        // Advisory refusals: a policy_mode = advisory preset's own rules were
-        // refused, recorded, and the calls went ahead. This is the visible
-        // warning, beside the audit that carries the row.
         rows.push(
             self.plugins_section_header("policy-advisory-header", "settings.policyAdvisoryHeader"),
         );
@@ -3849,9 +3473,6 @@ impl Shell {
             .get(id)
             .cloned()
             .unwrap_or_default();
-        // The full annotated template, not a pretty-print of only the set
-        // fields: an unset field stays a commented example, so editing cannot
-        // silently turn "inherit" into a value.
         let text = preset.to_toml_template();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -3881,9 +3502,6 @@ impl Shell {
         }
         match toml::from_str::<PresetFile>(&text) {
             Ok(file) => {
-                // The same load check the settings file applies: an unparsable
-                // glob or an out-of-range level names the field here too, and
-                // nothing reaches the draft.
                 if let Err(error) =
                     crate::settings::global::GlobalSettings::validate_preset(&id, &file.preset)
                 {
@@ -3891,9 +3509,6 @@ impl Shell {
                     cx.notify();
                     return;
                 }
-                // A declaration that widens a preset IN EFFECT is parked for
-                // the risk confirmation; cancelling leaves the previous
-                // declaration in the draft.
                 if self.state.commit_preset(&id, file.preset) {
                     cx.notify();
                     return;
@@ -3934,9 +3549,6 @@ impl Shell {
 
     /// Flip the master preset switch, opening the widening gate when it turns
     /// presets OFF.
-    ///
-    /// Nothing is written while the dialog is open: [`Self::set_presets_enabled`]
-    /// runs on Confirm only, so Cancel leaves every preset enabled.
     pub(crate) fn request_presets_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
         if !on && let Some(pending) = self.state.presets_off_pending() {
             self.state.pending_preset = Some(pending);
@@ -3947,12 +3559,6 @@ impl Shell {
     }
 
     /// Commit the master preset switch and report a refused write.
-    ///
-    /// The write goes through [`AppState::commit_presets_enabled`], which saves
-    /// exactly this field and rebakes the live policy, so the cards, the chip,
-    /// the terminal and the audit change in the same frame. Turning presets
-    /// back on names the preset that returned, because a restore that silently
-    /// landed somewhere else would be a second fallback.
     pub(crate) fn set_presets_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
         let lang = self.state.lang;
         match self.state.commit_presets_enabled(on) {
@@ -3988,12 +3594,6 @@ impl Shell {
 
     /// Flip the master sandbox switch, opening the widening gate when it turns
     /// heel OFF.
-    ///
-    /// Nothing is written while the dialog is open: [`Self::set_sandbox_enabled`]
-    /// runs on Confirm only, so Cancel leaves the sandbox on. A switch that
-    /// costs nothing - full access with no heel preset, where the permission
-    /// already released the shell - has no facts to confirm and flips at once,
-    /// which is what keeps the gate about a real loss.
     pub(crate) fn request_sandbox_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
         if !on && let Some(pending) = self.state.sandbox_off_pending() {
             self.state.pending_preset = Some(pending);
@@ -4004,12 +3604,6 @@ impl Shell {
     }
 
     /// Commit the master sandbox switch and report a refused write.
-    ///
-    /// The write goes through [`AppState::commit_sandbox_enabled`], which saves
-    /// exactly this field and rebakes the live policy, so the preset cards, the
-    /// composer and the terminal change in the same frame. A turn that is
-    /// already streaming keeps the spec it was spawned with, and the notice says
-    /// so rather than letting "off" imply the running turn was released.
     pub(crate) fn set_sandbox_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
         let lang = self.state.lang;
         match self.state.commit_sandbox_enabled(on) {
@@ -4040,16 +3634,6 @@ impl Shell {
     }
 
     /// The heel master switch, at the TOP of the Agent presets pane.
-    ///
-    /// One line: what the switch does, what it means in the state it is in, and
-    /// the switch itself. It sits on a tinted, bordered band while the preset
-    /// master below it is a plain row, because the two govern different facts:
-    /// this one confines the shell and terminal for EVERY preset, and the one
-    /// below decides whether presets apply at all. The consequence names both
-    /// losses while it is off and says presets still apply, so the cost is on
-    /// the row rather than only inside the confirmation.
-    /// The one master-row style both preset masters wear: a tinted, bordered
-    /// line with the title and its consequence before the switch.
     fn master_row<F>(
         &self,
         spec: MasterRow,
@@ -4124,11 +3708,6 @@ impl Shell {
     }
 
     /// General's pointer to the ONE sandbox switch, which lives in Agent presets.
-    ///
-    /// The row reports the committed value and opens that pane. It is
-    /// deliberately not a second switch: two controls for one committed fact can
-    /// disagree, and the reader who looks for the heel master switch finds it
-    /// where the preset masters are.
     fn sandbox_pointer_row(&self, on: bool, cx: &mut Context<Shell>) -> AnyElement {
         let lang = self.state.lang;
         let text = tr(
@@ -4162,11 +3741,6 @@ impl Shell {
     }
 
     /// The Apply presets consequence, derived from the sandbox master state.
-    ///
-    /// The sandbox is one of the things a preset can cap, so it belongs in the
-    /// sentence exactly while the heel master switch leaves preset sandbox arms
-    /// applicable. With that switch off no preset confines the shell, so a
-    /// sentence that still claimed a sandbox cap would be false.
     pub(crate) fn presets_apply_consequence(lang: Lang, sandbox_on: bool) -> String {
         tr(
             lang,
@@ -4179,12 +3753,6 @@ impl Shell {
     }
 
     /// The master preset switch, below the heel switch.
-    ///
-    /// One row: what the switch does, what it means right now, and the switch
-    /// itself (the same measured control every other row uses). The consequence
-    /// line changes with the state, and the "on" sentence asks the SAME sandbox
-    /// master state the switch above it writes: it names the sandbox only while
-    /// a preset can actually apply one.
     fn presets_enabled_row(&self, on: bool, cx: &mut Context<Shell>) -> AnyElement {
         let lang = self.state.lang;
         let sandbox_on = self.state.settings.global.general.sandbox_active();
@@ -4214,14 +3782,6 @@ impl Shell {
     }
 
     /// Agent presets: the declarative agent a preset file names.
-    ///
-    /// DSH-shaped: a Built-in grid of cards and a Custom section. Each card
-    /// names the mode, its description, its built-in tag and id, with Mode
-    /// details, trust and Use in this chat in the footer. Two master switches
-    /// lead the pane: the heel switch, which confines shell and terminal for
-    /// every preset, then the preset switch, which decides whether the
-    /// declarations apply at all. Every control below still lists and edits the
-    /// declarations while the preset switch is off.
     fn section_agent_presets(
         &self,
         cx: &mut Context<Shell>,
@@ -4232,10 +3792,6 @@ impl Shell {
         let active = draft.global.default_preset.clone();
         let chat = self.state.active_session_preset();
         let has_chat = self.state.active_id.is_some();
-        // The RESOLVED facts, read once for the whole pane: the session tier is
-        // the workspace's permission (the same input resolve.rs folds), and the
-        // workspace egress state comes from the live policy's data document,
-        // never a per-frame disk read.
         let session_permission = draft.workspace.agent.permission.clone();
         let workspace_reach =
             crate::preset_catalogue::workspace_reach(self.state.policy.as_deref());
@@ -4284,34 +3840,15 @@ impl Shell {
                     .into_any_element(),
             );
         }
-        rows.push(
-            // The HEEL master leads: it confines the shell and terminal for
-            // every preset below, so it is the switch a reader looking for
-            // "stop the sandbox" must meet first. It is a committed setting and
-            // owns its own save, so it is read from the committed tree.
-            self.sandbox_master_row(sandbox_on, cx),
-        );
-        rows.push(
-            // The preset master follows: it decides whether anything below it
-            // applies at all, and its sentence reads the sandbox state above so
-            // it never claims a cap that is not in force.
-            self.presets_enabled_row(presets_on, cx),
-        );
+        rows.push(self.sandbox_master_row(sandbox_on, cx));
+        rows.push(self.presets_enabled_row(presets_on, cx));
         rows.push(
             txt(tr(lang, "settings.presetScopeHint"), 12.0, theme::muted())
                 .mb(px(10.0))
                 .into_any_element(),
         );
 
-        // The no-preset choice is a compact row, not a mode card: it inherits
-        // rather than naming a preset. Its hint states the ACTUAL default - a
-        // card that says "no default" beside another card wearing the default
-        // badge is a pane contradicting itself.
         let no_in_chat = chat.is_none() && has_chat;
-        // With presets off, the row still STATES the retained default but
-        // cannot change it: clearing the selection while nothing applies would
-        // make turning presets back on fall back to the built-in default, which
-        // is the restore this switch promises.
         let default_inert = !presets_on;
         // The default row's own Use control follows the same rule: the master
         // switch first, then "already in this chat", then the action.
@@ -4423,9 +3960,6 @@ impl Shell {
                     "read-only" => tr(lang, "settings.presetReadOnlyHint").to_string(),
                     _ => tr(lang, "settings.presetCustomHint").to_string(),
                 });
-            // The resolved scope knows the session tier and the workspace
-            // egress state; the card shows THIS, not the declaration. Both the
-            // declaration and the resolution come from the catalogue entry.
             let resolved = crate::preset_catalogue::ResolvedPresetScope::from_catalogue(
                 &entry,
                 &session_permission,
@@ -4512,11 +4046,6 @@ impl Shell {
             let editor_input = editor.text.clone();
             let error = self.preset_editor_error.clone();
             let delete_id = editor_id.clone();
-            // A card, not a floating field: the editor owns a surface, a fixed
-            // code well and a footer, so its height is bounded instead of
-            // growing over whatever follows. The inner editor is the kit's, so
-            // its white/dark editor_background is framed by the well rather
-            // than replaced.
             let block = div()
                 .debug_selector(|| "preset-editor".to_string())
                 .id("preset-editor")
@@ -4654,11 +4183,6 @@ impl Shell {
                                 })),
                         ),
                 );
-            // Focus mode: while a buffer is open the roster yields the pane to
-            // it, so the code well and its Cancel/Save are on screen without
-            // scrolling. Both master switches stay: the sandbox one governs the
-            // editor's own declarations, and the preset one says whether they
-            // apply. Cancel/Save brings the roster straight back.
             rows.truncate(2);
             rows.push(block.into_any_element());
         }
@@ -4752,11 +4276,6 @@ impl Shell {
                 _ => theme::muted(),
             }
         };
-        // The one mode decision, read from the RESOLVED permission and sandbox:
-        // the card states what the turn would actually get, never the
-        // declaration. A preset that caps the session says so; a full-access
-        // session whose preset keeps the shell confined says that instead of
-        // claiming "no confinement".
         let permission_resolution = crate::settings::resolve::PermissionResolution::resolve(
             &session_permission,
             permission.as_deref(),
@@ -4774,9 +4293,6 @@ impl Shell {
             &permission_resolution,
             &sandbox_resolution,
         );
-        // The advanced Access row keeps the resolved tier plus its declared
-        // ceiling; it is the same fact the mode line states, in the one place a
-        // reader who asked for details finds it.
         let permission_text = match permission.as_deref() {
             Some(ceiling) if ceiling != resolved.permission => format!(
                 "{} · {}: {}",
@@ -4786,9 +4302,6 @@ impl Shell {
             ),
             _ => super::permission::Mode::from_permission(&resolved.permission).label(lang),
         };
-        // A resolved path scope, not the declaration: \"the workspace\" is a
-        // real answer (nothing was declared), and a read-only tier shows no
-        // writes even when the preset granted them.
         let scope_value = |reach: &crate::preset_catalogue::ScopeReach| match reach {
             crate::preset_catalogue::ScopeReach::Workspace => {
                 tr(lang, "settings.presetAllPaths").to_string()
@@ -4799,13 +4312,6 @@ impl Shell {
             crate::preset_catalogue::ScopeReach::Entries(items) => items.join(", "),
         };
         let egress_text = resolved_egress_text(&resolved.egress, lang);
-        // The sandbox text is an ADVANCED fact now, with two exceptions that
-        // stay on the card because they change what the preset actually gets:
-        // a refusal (which keeps the preset unusable) and the master switch
-        // overriding a declared heel.
-        // Asked of the RESOLUTION, not of the declaration and the switch
-        // separately: the same predicate the confirmation gate and the policy
-        // use answers whether the arm is actually being overridden today.
         let sandbox_overridden = sandbox_resolution.overrides_preset();
         let sandbox_text = preset_sandbox_text(sandbox, sandbox_widens, sandbox_overridden, lang);
         let sandbox_ink = if sandbox_widens {
@@ -4849,9 +4355,6 @@ impl Shell {
                 ))
             })
             .child(div().flex_1())
-            // The level is a DETAIL, not the label: the readable grade is the
-            // first word of the mode line below, and "L2" stays on the card for
-            // a reader who already knows the table.
             .child({
                 let level_slot = slot.clone();
                 div()
@@ -4893,11 +4396,6 @@ impl Shell {
                     cx.notify();
                 })),
         );
-        // The Advanced control sits in the FOOTER, not inside the expanded
-        // block: the block begins below the card's last visible row, so a
-        // control at its top is still clipped at the reference window height
-        // (the harness clicks it as a silent no-op). Gated on details_open so
-        // the collapsed card keeps its two-line footer.
         if details_open {
             let advanced_toggle = id.clone();
             let advanced_slot = slot.clone();
@@ -4977,11 +4475,6 @@ impl Shell {
         if has_chat {
             let picked = id.clone();
             let use_slot = slot.clone();
-            // Three independent reasons a preset cannot be used here: the
-            // master switch is off, an untrusted required policy, or a sandbox
-            // widening the guard refused. One helper decides the word, so the
-            // card, the composer chip and a test cannot describe the same
-            // refusal differently.
             let (label, usable) =
                 preset_use_action(lang, in_chat, blocked, sandbox_widens, presets_on);
             let ink = if usable {
@@ -5056,9 +4549,6 @@ impl Shell {
             .border_1()
             .border_color(rgb(edge))
             .when(is_default, |element| element.bg(rgb(theme::selected_row())))
-            // Inert, not hidden: the declaration still loads, validates and can
-            // be edited, but selecting it would promise a preset the build will
-            // not apply while the master switch is off.
             .when(!presets_on, |element| element.opacity(0.55))
             .when(presets_on, |element| {
                 element
@@ -5070,11 +4560,6 @@ impl Shell {
                     }))
             })
             .child(header)
-            // One line of mode: the readable grade and the RESOLVED
-            // consequence. It takes the one line the old description held, so
-            // the card is no taller and its footer controls stay reachable.
-            // The debug selector carries the resolved tier, so a test can prove
-            // the collapsed card names the mode the build obeys.
             .child({
                 let mode_slot = slot.clone();
                 let effective = super::permission::Mode::from_permission(&resolved.permission);
@@ -5114,9 +4599,6 @@ impl Shell {
                     .child(txt(value, 11.0, theme::text()).flex_1().min_w_0())
                     .into_any_element()
             };
-            // The Security row lists the SAME module ids the policy pane does,
-            // so a built-in name here is the stable `builtin:` one and never a
-            // display alias that could be mistaken for a user module.
             let mut policy_sources = vec!["builtin:baseline".to_string()];
             let scope_active = resolved.read != crate::preset_catalogue::ScopeReach::Workspace
                 || resolved.write != crate::preset_catalogue::ScopeReach::Workspace
@@ -5178,9 +4660,6 @@ impl Shell {
             } else {
                 plugins.join(", ")
             };
-            // The Mode details frame. The Advanced CONTROL lives in the footer
-            // (the only row guaranteed on screen); this block carries the
-            // visible summary and, when open, the advanced fields.
             let mut details = div()
                 .debug_selector(move || format!("preset-config-{details_slot}"))
                 .mt(px(12.0))
@@ -5225,9 +4704,6 @@ impl Shell {
                             tr(lang, "settings.presetSandboxLabel").to_string(),
                             sandbox_text,
                         ))
-                        // The RESOLVED path scopes: the preset's entries after the
-                        // session tier and the workspace root. A read-only session
-                        // says "none" for writes even when the file grants them.
                         .child(row(
                             tr(lang, "settings.presetPathsLabel").to_string(),
                             format!(
@@ -5240,9 +4716,6 @@ impl Shell {
                                 resolved.deny.join(", ")
                             ),
                         ))
-                        // The network row keeps the declaration's own words and
-                        // appends the reach that is ACTUALLY in force after the
-                        // workspace allowlist is folded in.
                         .child(row(
                             tr(lang, "settings.presetNetworkLabel").to_string(),
                             format!(
@@ -5316,13 +4789,6 @@ impl Shell {
     }
 
     /// The Models pane, in the reference's own three parts.
-    ///
-    /// Measured from `ModelsSection.module.css`: a `rows` list of provider cards
-    /// 8px apart with 12px above it, and one add block below. Each card is a
-    /// `rowCard` whose head is the provider's identity - its name, the `Custom`
-    /// tag for a hand-declared route, and the API-key dot - beside its Edit and
-    /// Delete actions, with the editor opening inside the same card. The add
-    /// block shows its Add button, or the add card while that is open, never both.
     fn section_models(
         &self,
         cx: &mut Context<Self>,
@@ -5337,10 +4803,6 @@ impl Shell {
             .enumerate()
             .map(|(index, (id, provider))| self.provider_card(id, provider, index, cx))
             .collect();
-        // Contributed providers follow the reader's own, in their own read-only
-        // shape: the package owns the endpoint and its models, so offering Edit
-        // and Delete here would be two controls that cannot honour what they
-        // look like they do.
         cards.extend(
             self.state
                 .draft()
@@ -5381,11 +4843,6 @@ impl Shell {
     }
 
     /// The machine-wide default model: what a session uses until it picks one.
-    ///
-    /// One settings row (title, hint, a 36px select on the right). The list is
-    /// drawn only while the picker is open and is FILTERED by what the reader
-    /// types: a machine with several providers has dozens of models, so finding
-    /// one is typing a fragment rather than scanning a list.
     fn default_model_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
         let draft = self.state.draft();
@@ -5611,10 +5068,6 @@ impl Shell {
     /// One provider card: the reference's row head, modernised to the pane's
     /// white-surface language, and the editor under it while this provider is
     /// the one being edited.
-    ///
-    /// Measured for this round: a 14px radius over the soft hairline, 16px of
-    /// padding, an 8px rhythm between the head and the editor, the identity at
-    /// 16/600, and Edit/Delete as the Extensions pane's quiet 12px links.
     fn provider_card(
         &self,
         id: &str,
@@ -5651,10 +5104,6 @@ impl Shell {
                 .into_any_element(),
             );
         }
-        // The dot answers "is a credential configured", which now means a
-        // vault source: a named entry, or the conventional entry a migration
-        // filed. A locked vault is not a missing key, so a named choice counts
-        // regardless of the lock state.
         let in_vault = self.state.vault.contains(&crate::vault::provider_key(id))
             || provider.api_key_vault.is_some();
         if in_vault {
@@ -5725,12 +5174,6 @@ impl Shell {
 
     /// One contributed provider, in the read-only shape the Models pane gives a
     /// package's endpoint.
-    ///
-    /// The card mirrors the reader's own - same head, same model list - and
-    /// replaces the Edit/Delete pair with the two facts that are actually true
-    /// here: which package owns the route, and that the package manages it. An
-    /// endpoint a reload rebuilds from disk must not offer controls that would
-    /// write into a document it does not live in.
     fn plugin_provider_card(
         &self,
         id: &str,
@@ -5773,9 +5216,6 @@ impl Shell {
                 )
                 .into_any_element(),
             );
-        // The credential dot answers the same question it does on the reader's
-        // own card, from the provider's own declaration: a keyless lane is not
-        // a missing key.
         if self.state.draft().global.provider_requires_key(id) {
             let in_vault = self.state.vault.contains(&crate::vault::provider_key(id));
             if in_vault {
@@ -5800,9 +5240,6 @@ impl Shell {
             12.0,
             theme::faint(),
         ));
-        // The models the package serves. Read-only rows: they are the catalogue
-        // the selector draws, and the package is the only thing that can change
-        // it.
         let mut models: Vec<String> = provider
             .models
             .values()
@@ -5846,9 +5283,6 @@ impl Shell {
         // The measured editor field order: the credential, then the fold that
         // holds the endpoint, the protocol and the display name.
         body.push(self.provider_api_key_field(id, cx));
-        // The fold is the Extensions pane's 56px disclosure row, not a bare
-        // text line: the tinted glyph, the title, its description and the
-        // trailing chevron carry the same metrics as a list row.
         let open = self.models_advanced_open;
         body.push(
             self.plugin_list_row(PluginListRow {
@@ -5890,9 +5324,6 @@ impl Shell {
             );
         }
         body.extend(self.model_list_rows(id, cx));
-        // A refusal is drawn, not only computed: the backend already named what
-        // is wrong, and a pane that hides it leaves the reader guessing at why
-        // the apply did nothing.
         if let Some(key) = self.state.provider_refusal {
             body.push(
                 div()
@@ -5902,9 +5333,6 @@ impl Shell {
             );
         }
         let owned = id.to_string();
-        // The pair under the editor: Apply is the pane's one filled action and
-        // Cancel is the outlined one, both at the 34px control height and the
-        // radius the fields use.
         let apply = div()
             .id(SharedString::from("models-apply"))
             .debug_selector(|| "models-apply".to_string())
@@ -5967,12 +5395,6 @@ impl Shell {
             .into_any_element()
     }
     /// The API key row, including the vault chooser that names the source.
-    ///
-    /// The plaintext field is the source whenever it is non-empty, matching the
-    /// resolver's order. When the vault is unlocked the row offers its entries;
-    /// a chosen entry `disables` the plaintext field and names itself, while a
-    /// locked vault keeps the field editable, names any saved choice, and hints
-    /// that unlocking would offer the menu.
     fn provider_api_key_field(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
         let selected = self
@@ -5986,9 +5408,6 @@ impl Shell {
             .filter(|entry| !entry.is_empty())
             .map(str::to_string);
         let unlocked = self.state.vault.is_app_available();
-        // No plaintext field exists: the vault entry is the only source. The
-        // app access key keeps the chooser available even while the Vault pane
-        // is locked; without that key the row explains how to grant access.
         let mut column = div().flex().flex_col().gap(px(6.0));
         if unlocked {
             column = column.child(self.provider_vault_chooser(id, selected.as_deref(), cx));
@@ -6136,12 +5555,6 @@ impl Shell {
             .into_any_element()
     }
     /// The add card's API key row, with the same vault chooser as the editor.
-    ///
-    /// The provider this card creates does not exist yet, so the choice is
-    /// pending on the shell until Create lands it on the new provider. The
-    /// chooser is offered only while the vault is unlocked, exactly as in the
-    /// editor; with the vault unlocked a chosen entry disables the plaintext
-    /// field, while a locked vault keeps it editable.
     fn add_api_key_field(&self, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
         let selected = self
@@ -6276,10 +5689,6 @@ impl Shell {
             .into_any_element()
     }
     /// Commit the editor: the connection it holds, then every model leaf.
-    ///
-    /// The rows are read on the click, not on a keystroke, so a half-typed
-    /// row never reaches the tree; and the provider id is not editable,
-    /// because it is the registry key the wire model carries.
     pub(crate) fn apply_provider_edit(
         &mut self,
         id: &str,
@@ -6288,9 +5697,6 @@ impl Shell {
     ) {
         let base_url = self.add_base_url.read(cx).value().trim().to_string();
         let name = self.add_display.read(cx).value().trim().to_string();
-        // The name is a required, user-typed field: an edit that clears it is
-        // refused before anything is written, so a provider never loses the
-        // name the card shows.
         if name.is_empty() {
             self.state.provider_refusal =
                 Some(crate::settings::provider::ProviderRefusal::NameEmpty.key());
@@ -6371,10 +5777,6 @@ impl Shell {
                     this.fetch_models(&owned, cx);
                 }
             }));
-        // The section header: 'Models' at 14/600 beside its two quiet actions,
-        // then the catalogue's own meta line under it, 2px apart - the
-        // reference's modelCatalogHeading column with the toolbar on the
-        // title's line.
         let heading = div()
             .flex()
             .flex_col()
@@ -6390,9 +5792,6 @@ impl Shell {
                         txt(lang.tr("settings.models"), 14.0, theme::text())
                             .font_weight(FontWeight::SEMIBOLD),
                     )
-                    // Restore defaults leads the toolbar, and the fetch follows
-                    // it, which is the order the reference's own catalog
-                    // toolbar names.
                     .child(
                         div()
                             .flex()
@@ -6431,15 +5830,6 @@ impl Shell {
             rows.push(self.model_row(id, index, cx));
         }
         rows.extend(self.fetch_rows(id, cx));
-        // The add row is one 34px field beside the soft "+ Add model" pill:
-        // the reference's own add control appends a row, while this form lands
-        // the typed id directly, so it keeps the one field the press reads.
-        // The optional display name is offered once an id has been typed, so
-        // the row is not a pair of empty inputs at rest.
-        //
-        // The editor's own engines, not the add card's: this form adds a model
-        // to the provider already open, which is a different fact from the one
-        // the custom route types for a provider that does not exist yet.
         let new_id_selector = SharedString::from("model-new-id");
         let new_name_selector = SharedString::from("model-new-name");
         let typed_id = self.new_model_id.read(cx).value().trim().to_string();
@@ -6465,10 +5855,6 @@ impl Shell {
                     let named = this.new_model_name.read(cx).value().trim().to_string();
                     let outcome = this.state.add_model(&owned, &typed, &named, &typed, "");
                     this.state.provider_refusal = outcome.err().map(|refusal| refusal.key());
-                    // A row that landed leaves the field empty, so the next
-                    // press adds a second model rather than re-adding this
-                    // one. A refusal keeps the text, because the reader has
-                    // to correct what they typed.
                     if outcome.is_ok() {
                         this.new_model_id.update(cx, |state, cx| {
                             state.set_value(String::new(), window, cx);
@@ -6536,9 +5922,6 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The draft, not the saved tree: every write in this pane lands in the
-        // draft, so rebuilding the rows from `settings` re-echoes the copy the
-        // reader has not applied yet and drops the row they just added.
         let provider = self.state.draft().global.providers.get(id).cloned();
         let Some(provider) = provider else {
             self.model_rows.clear();
@@ -6573,11 +5956,6 @@ impl Shell {
 
     /// The endpoint model picker: what a successful fetch returned, which of
     /// it is ticked, and the adopt control that turns the ticks into rows.
-    ///
-    /// A refusal is a sentence rather than an empty list, because an empty list
-    /// says the provider has nothing where a refused call says the ask never
-    /// landed. Nothing is held open between panes: closing the provider editor
-    /// drops the fetched list along with it.
     fn fetch_rows(&self, id: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows: Vec<AnyElement> = Vec::new();
         if self.models_fetch_needs_base_url {
@@ -6606,9 +5984,6 @@ impl Shell {
             return rows;
         };
         let lang = self.state.lang;
-        // The search narrows what the provider returned, so a row's index is its
-        // position in the filtered list: the pane never renumbers a list a
-        // filter has already cut down.
         let query = self.state.picker_query.trim().to_ascii_lowercase();
         let shown: Vec<String> = fetched
             .iter()
@@ -6702,9 +6077,6 @@ impl Shell {
     /// One model row in the Extensions pane's row language: a 56px line
     /// holding the two 34px fields, the chevron and the quiet trash, with the
     /// declared input types under it while it is open.
-    ///
-    /// The row is its own hover surface and each field carries one soft
-    /// hairline; the card-inside-a-card border the old row drew is gone.
     fn model_row(&self, id: &str, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
         let Some(row) = self.model_rows.get(index) else {
@@ -6870,13 +6242,6 @@ impl Shell {
     }
 
     /// The measured editor field: a label, and the control under it.
-    ///
-    /// The label argument is a locale KEY, not the copy: every caller names the
-    /// field it draws (`settings.apiKey`, `settings.customRoute`, ...), and
-    /// the pane is the one place that knows the current language. Translating
-    /// here is what makes those arguments keys; without it the key itself is
-    /// drawn, which is how the provider card showed `settings.provider`
-    /// instead of "Provider".
     fn editor_field(&self, label: &'static str, control: AnyElement) -> AnyElement {
         let lang = self.state.lang;
         div()
@@ -7050,9 +6415,6 @@ impl Shell {
     }
     /// The full-width soft add control, and the card it swaps for once it is
     /// open.
-    ///
-    /// The control carries no border: the new-session fill is the surface, the
-    /// same quiet affordance the Extensions pane adds rows with.
     pub(crate) fn add_provider_block(&self, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
         if !self.models_add_open {
@@ -7084,10 +6446,6 @@ impl Shell {
                             };
                             this.models_add_open = true;
                             this.add_key_vault = None;
-                            // No field is carried over from a previous form:
-                            // the card starts empty, so Create always requires
-                            // fresh user input and an editor's values never
-                            // leak into a create.
                             set_value(&this.add_display, String::new(), window, cx);
                             set_value(&this.add_route, String::new(), window, cx);
                             set_value(&this.add_base_url, String::new(), window, cx);
@@ -7174,13 +6532,6 @@ impl Shell {
 
     /// The catalogue route: the reference's `Provider` label and its `select`,
     /// then the key field and the create action.
-    ///
-    /// The reference's chooser is a `select.input.selectInput`, so what the
-    /// reader sees is one closed box naming the provider id beside a chevron,
-    /// and the rest of the catalogue is drawn only while it is open. The rows
-    /// this replaced claimed a place on screen the reference gives to the
-    /// editor, and they read as a set of choices to make rather than the one
-    /// value a select holds, which is what the provider id is.
     fn catalogue_pick(&self, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
         let addable = self.state.draft().global.addable_providers();
@@ -7262,9 +6613,6 @@ impl Shell {
             }
             boxed = boxed.child(options.into_any_element());
         }
-        // The name is a required, user-typed field on both routes, so the
-        // catalogue route asks for it before the API key rather than deriving
-        // it from the provider id.
         let named = self.add_display.read(cx).value().trim().to_string();
         let mut column = div()
             .flex()
@@ -7293,10 +6641,6 @@ impl Shell {
         let base_url = self.add_base_url.read(cx).value().trim().to_string();
         let taken = self.state.draft().global.providers.contains_key(&route);
         let address = crate::settings::provider::base_url_refusal(&base_url);
-        // No model field here. A provider is created with provider facts alone
-        // and starts with an empty catalogue; the provider's own editor draws
-        // the "Add model" row that fills it. The duplicate-id sentence below is
-        // about the PROVIDER id, so it stays directly under that field.
         let mut column = div().flex().flex_col().gap(px(14.0));
         column = column.child(self.editor_field(
             "settings.customRoute",
@@ -7416,9 +6760,6 @@ impl Shell {
         let route = self.models_add_route;
         let base_url = self.add_base_url.read(cx).value().trim().to_string();
         let named = self.add_display.read(cx).value().trim().to_string();
-        // The provider name is a required user input on both routes, never
-        // derived from the id: an empty field creates nothing, and the add
-        // card already draws the reason beside its Create action.
         if named.is_empty() {
             cx.notify();
             return;
@@ -7426,9 +6767,6 @@ impl Shell {
         let vault_entry = self.add_key_vault.clone();
         let outcome = match route {
             ModelsAddRoute::Catalogue => self.state.add_shipped_provider(id),
-            // A custom provider is created with no models. Its editor's own
-            // "Add model" row fills the catalogue afterwards, so creation no
-            // longer depends on a model id typed into the add card.
             ModelsAddRoute::Custom => self.state.add_custom_provider(id, &named, &base_url, &[]),
         };
         self.state.provider_refusal = outcome.err().map(|refusal| refusal.key());
@@ -7436,9 +6774,6 @@ impl Shell {
             if let Some(entry) = vault_entry.as_deref() {
                 self.state.set_provider_api_key_vault(id, Some(entry));
             }
-            // The catalogue route takes its endpoint from the shipped family;
-            // the name is still the reader's own text, so it lands after the
-            // family does. The custom route already wrote it in one call.
             if route == ModelsAddRoute::Catalogue {
                 self.state.set_provider_name(id, &named);
             } else {
@@ -7450,9 +6785,6 @@ impl Shell {
                     .unwrap_or_else(|| crate::settings::provider::DEFAULT_PROTOCOL.to_string());
                 self.state.draft_mut().global.set_family_protocol(id, &mode);
             }
-            // Adding a provider no longer selects it for anything: a model is
-            // chosen per chat from the composer, and the workspace document
-            // holds no selection. The card closes on its own write.
             self.models_add_open = false;
             self.catalogue_choice = None;
             self.catalogue_open = false;
@@ -7463,11 +6795,6 @@ impl Shell {
     }
 
     /// A taken id hands the typed connection to the provider that owns it.
-    ///
-    /// The add card and the editor share the same text engines, so the values
-    /// the reader typed travel into the editor instead of being discarded;
-    /// nothing is committed until the editor's own Apply. A protocol the reader
-    /// picked on the card travels the same way, as one draft write.
     pub(crate) fn edit_taken_provider(
         &mut self,
         id: &str,
@@ -7500,16 +6827,6 @@ impl Shell {
     ) -> (&'static str, &'static str, Vec<AnyElement>) {
         let lang = self.state.lang;
         let web = self.state.draft().workspace.agent.web_tools_enabled;
-        // The tool's master switch leads the pane. The capability list below is
-        // name-keyed and can withdraw this one tool, but it cannot say what the
-        // search endpoint, the method, the budget or the key are - so the row
-        // carries the workspace switch AND the door into the pane that owns
-        // them. Without that door the only way in was Extensions > Built-in
-        // plugin settings, which is an inventory rather than the place a reader
-        // looks for a tool's own settings.
-        // The section's hint is drawn under the title by the pane header, so it is
-        // NOT repeated as the first row: the sentence appeared twice, once above
-        // the list and once at the top of it.
         let mut rows: Vec<AnyElement> = vec![
             hairline_bottom(
                 div()
@@ -7542,9 +6859,6 @@ impl Shell {
                         )
                         .on_click(cx.listener(
                             move |this, _event, _window, cx| {
-                                // The same write the built-in row makes, so the tool's
-                                // switch and the pane its settings live in cannot
-                                // disagree about where that pane is.
                                 if let Some(section) = target {
                                     this.state.settings_section = section;
                                     cx.notify();
@@ -7556,9 +6870,6 @@ impl Shell {
             )
             .into_any_element(),
         ];
-        // The filter sits where the list starts: it narrows the rows below it
-        // and leaves the tool's own master switch above it alone, the same
-        // shape the Installed tab gives its inventory.
         let query = self.tools_search.read(cx).value().to_string();
         rows.push(
             div()
@@ -7573,18 +6884,7 @@ impl Shell {
                 .child(Input::new(&self.tools_search).appearance(false))
                 .into_any_element(),
         );
-        // The rows come from two sources that cannot disagree about a name:
-        // the launched build's registry supplies the tools (and any skill a
-        // PACKAGE declares), and the resolved catalogue supplies the scanned
-        // skills. Reading the catalogue is what keeps a switched-off skill on
-        // screen without a build that registers every manifest - that build
-        // measured 2.2 s of the 2.3 s the pane paid on its first click.
         let effective = self.state.draft().effective();
-        // A skill the PRESET excludes is not a capability of this build, and the
-        // row's switch cannot say so - it writes the reader's own disabled list -
-        // so the row is not listed: this pane promises what the model can call.
-        // The reader's own switch is a different fact, and a switched-off skill
-        // keeps its row because that row is the only way back on.
         let allowed: std::collections::HashSet<&str> = effective
             .enabled_skills()
             .map(|skill| skill.name.as_str())
@@ -7703,9 +7003,6 @@ impl Shell {
                     .child(txt(description, 12.0, theme::faint()).flex_1())
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         if is_skill {
-                            // The Tools pane lists the same skills, so its
-                            // switch is the same immediate write: one fact,
-                            // one door, whichever pane draws it.
                             this.toggle_skill(&name, cx);
                         } else {
                             this.state.toggle_tool_off(&name);
@@ -7734,12 +7031,6 @@ impl Shell {
     }
 
     /// Web search: the local tool the model calls.
-    ///
-    /// One switch (the same workspace fact the Tools pane carries), the
-    /// endpoint and budget the search asks, and the key the vault holds. The
-    /// key writes on its own press, not with the dialog's Save: it goes to the
-    /// vault, and a secret staged into a draft would be one accidental save
-    /// away from a settings file.
     fn section_web_search(
         &mut self,
         cx: &mut Context<Self>,
@@ -7925,10 +7216,6 @@ impl Shell {
     }
 
     /// Agent loop: what a turn is bounded by.
-    ///
-    /// There is no step ceiling any more. A turn ends when the model stops
-    /// asking for tools, and the reader can stop it from the composer, so a
-    /// number that cut a healthy turn off had no place here.
     fn section_agent_loop(
         &self,
         cx: &mut Context<Shell>,
@@ -7951,9 +7238,6 @@ impl Shell {
                 Field::Temperature,
                 cx,
             ),
-            // The reply cap sits with the sampling number it is read beside:
-            // both describe one request's answer. Blank means "no cap of my
-            // own", so the model's declared cap, then the engine's, decides.
             self.input_row(
                 "settings.maxOutputTokens",
                 Some("settings.maxOutputTokensHint"),
@@ -7977,9 +7261,6 @@ impl Shell {
             ),
             {
                 let on = self.state.draft().workspace.agent.memory_enabled;
-                // The reference's General pane has no memory row, so this one
-                // carries the title alone: there is no measured description to
-                // quote and inventing one would be our copy, not its.
                 self.preference_row(
                     "settings.memoryTitle",
                     None,
@@ -8005,10 +7286,6 @@ impl Shell {
             },
             {
                 let on = self.state.draft().workspace.agent.parallel_tool_calls;
-                // The row's own long-standing hint describes the switch in
-                // BSH's words. The reference's sentence is an upper BOUND on
-                // a number; this control is a switch, so quoting it would
-                // describe a different setting.
                 self.preference_row(
                     "settings.parallelToolCalls",
                     Some("settings.parallelToolCallsHint"),
@@ -8025,11 +7302,6 @@ impl Shell {
                 )
             },
             {
-                // Issue #466's round is a MODE rather than a switch, so it is a
-                // select row: the three names the builder reads, one of them
-                // drawn. It sits below the switches because the persona control
-                // above it must keep its slot inside the pane's fold at the
-                // reference window size.
                 let current = crate::settings::workspace::generation_policy_mode(
                     &self.state.draft().workspace.agent.generation_policy,
                 )
@@ -8052,12 +7324,6 @@ impl Shell {
                 )
             },
         ];
-        // The persona contract shapes the request, so it sits with the numbers
-        // above it and the switches follow. It takes the slot right after the
-        // reply cap, before the retry budget, so the primary behaviour control
-        // stays above the pane's fold at the reference window size: the request
-        // fields and their hint lines put it 33px past the visible box when it
-        // sat below the retries row, where a click was silently a no-op.
         rows.splice(3..3, self.persona_help_rows(cx));
         ("settings.agent-loop", "settings.agentLoopHint", rows)
     }
@@ -8193,12 +7459,6 @@ impl Shell {
     }
 
     /// The declarative extension panels the installed packages offer.
-    ///
-    /// The host owns the tree; this pane owns only the selected revision and
-    /// the loading/error state. Actions are routed back to the owning runtime
-    /// with the revision they were rendered from.
-    /// The Extensions pane's sub-tabs: installed inventory, MCP, skills, theme,
-    /// market, and the Tools and skills list.
     fn extensions_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
         let mut strip = div()
@@ -8505,11 +7765,6 @@ impl Shell {
                     .into_any_element(),
             );
         }
-        // The Market tab's filter is a row of its own, directly above the list
-        // it narrows. In the pane header's subtitle row it read as page chrome
-        // and squeezed the subtitle, while the entries it filters sat a hero and
-        // a provider row away; a filter belongs with the list. The clear control
-        // rides in the field (see `extension_market_search_field`).
         rows.push(
             div()
                 .mb(px(8.0))
@@ -8517,9 +7772,6 @@ impl Shell {
                 .child(self.extension_market_search_field(cx))
                 .into_any_element(),
         );
-        // The field narrows the provider's own list by the three facts a row
-        // shows - id, name and description - and an empty query keeps every
-        // entry.
         let entries: Vec<_> = self
             .extension_market
             .clone()
@@ -8557,9 +7809,6 @@ impl Shell {
                 .unwrap_or_default();
             let active = status.map(|status| status.version.clone());
             let choices = crate::extension::market::version_choices(&group, &installed_versions);
-            // The row seeds itself from the host: the installed version wins
-            // while the provider still offers it, so the row states what runs
-            // rather than what happens to be newest.
             let chosen = crate::extension::market::resolve_version(
                 self.extension_market_versions.get(&id).map(String::as_str),
                 active.as_deref(),
@@ -8583,9 +7832,6 @@ impl Shell {
                 // debugger) can tell which choice the row is showing.
                 let selector = format!("extension-market-version-{id}-{chosen}");
                 let debug = selector.clone();
-                // The dropdown trait lives on the kit's Button, not on a bare
-                // div; the wrapper carries the debug selector a Button has no
-                // hook for.
                 let trigger = Button::new(SharedString::from(selector))
                     .ghost()
                     .h(px(24.0))
@@ -9316,9 +8562,6 @@ impl Shell {
             rows.push(div().mb(px(10.0)).child(section).into_any_element());
         }
         rows.push(div().mb(px(10.0)).child(refresh).into_any_element());
-        // The surface inspector: what the extension host mounted, its
-        // generation and revision, and why a panel was refused. It is read from
-        // the same host the renderer uses, so it cannot disagree with the pane.
         let surface_rows = crate::extension::host::surface_rows();
         if !surface_rows.is_empty() {
             let mut list = div().flex().flex_col().gap(px(4.0));
@@ -9350,12 +8593,6 @@ impl Shell {
     }
 
     /// The reference own Automation tasks page.
-    ///
-    /// The reference renders it as a sidebar PANEL whose id is `schedules`;
-    /// bsh reaches it from the same sidebar row through its settings rail, the
-    /// way its plugins page already does. The rows come from the DRAFT, so the
-    /// pane own Save is what persists a task, and the shell scheduler is what
-    /// runs one when it comes due.
     fn section_automation(
         &self,
         cx: &mut Context<Self>,
@@ -9740,23 +8977,11 @@ impl Shell {
     }
 
     /// Confirm a preset change that would widen what a preset permits.
-    ///
-    /// ONE sentence and TWO buttons. The sentence names the consequences in the
-    /// same facts the audit and the tool results use (the released shell's own
-    /// reason included), but never a level number: a reader should not need the
-    /// authorization table to understand what they are confirming. Nothing is
-    /// written while the dialog is open, so Cancel leaves the previous preset
-    /// exactly as it was.
     pub(crate) fn render_preset_confirm(&self, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
         let Some(pending) = self.state.pending_preset.as_ref() else {
             return div().into_any_element();
         };
-        // One gate, three sentences: a wider preset ADDS permissions, the
-        // master PRESET switch takes every preset restriction away, and the
-        // master SANDBOX switch takes one restriction (heel) away while the
-        // presets keep applying - so the three confirmations must not share
-        // wording that would describe the wrong direction.
         let (title, description, confirm_label) = match pending.apply {
             crate::state::PresetApply::DisableSandbox => (
                 tr(lang, "settings.sandboxOffTitle"),
@@ -9908,14 +9133,6 @@ impl Shell {
     }
 
     /// The full-access confirmation, drawn over the settings dialog.
-    ///
-    /// ONE sentence and TWO buttons. The sentence names the consequence the
-    /// mode actually carries - writes leave the workspace, commands run
-    /// unconfined, and the sandbox's network allowlist no longer applies - and
-    /// the buttons are the strict pair: Cancel keeps the current mode, Enable
-    /// is the only write. There is no second dialog and no separate
-    /// acknowledgement step; the mode cannot be written until this dialog is
-    /// confirmed.
     pub(crate) fn render_permission_confirm(&self, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
         div()
@@ -10000,10 +9217,6 @@ impl Shell {
     }
 
     /// One button of the risk gate, at its measured minimum width.
-    ///
-    /// The reference draws its two gate buttons from one component with two
-    /// measured minimum widths (72 for cancel, 136 for the confirm), so the
-    /// width travels with the label rather than as its own argument.
     fn gate_button(&self, gate: GateButton, cx: &mut Context<Self>) -> AnyElement {
         let GateButton {
             id,
@@ -10216,10 +9429,6 @@ impl Shell {
     }
 
     /// The trust confirmation, drawn over the settings dialog.
-    ///
-    /// It names the package, its source label and the exact command line(s) the
-    /// package declares, then asks for approval. The environment is listed by
-    /// KEY only: the loader never puts a value on this surface.
     pub(crate) fn render_trust_confirm(&self, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
         let Some(confirm) = self.trust_confirm.as_ref() else {
@@ -10343,9 +9552,6 @@ impl Shell {
             .right(px(0.0))
             .bottom(px(0.0))
             .bg(rgba(0x0F1115CC))
-            // A modal must swallow the press: without this a click on the
-            // dialog can also reach the row underneath and collapse the
-            // disclosure the dialog is guarding.
             .occlude()
             .flex()
             .items_center()
@@ -10353,9 +9559,6 @@ impl Shell {
             .child(
                 div()
                     .debug_selector(|| String::from("trust-confirm-dialog"))
-                    // The dialog floats over the list, so it must take the pointer
-                    // ahead of the rows: without this a press on Cancel fell
-                    // through to the row underneath and closed the disclosure.
                     .occlude()
                     .w(px(520.0))
                     .p(px(18.0))
@@ -10428,17 +9631,6 @@ impl Shell {
             .into_any_element()
     }
     /// The Extensions pane, in the reference's own shape.
-    ///
-    /// Measured from `dsh-client-ui-plugins`: a tab strip (Plugin list / MCP /
-    /// Plugin Market), then the ACTIVE tab's body. The Plugin list tab is a
-    /// full-width search over a vertical settings list: Built-in plugin settings
-    /// (navigation rows into the panes that own each built-in), Experimental
-    /// plugins (the real developer-tools toggle), and Installed plugins (the
-    /// global inventory joined with each package's manifest metadata). Rows are
-    /// 56px with a tinted 24px square, no card borders and an 8px gap.
-    ///
-    /// The MCP tab is this crate's server management (`mcp_rows`), drawn in the
-    /// same pane rather than on a page of its own.
     fn section_builtin_plugins(
         &mut self,
         cx: &mut Context<Self>,
@@ -10465,9 +9657,6 @@ impl Shell {
                 .into_any_element(),
         );
 
-        // ---- Built-in plugin settings: navigation into the panes that own
-        // each one. A pane this deployment does not have (Subagent) is omitted
-        // rather than drawn as a row that links nowhere.
         let builtin = self.builtin_setting_rows(cx);
         if !builtin.is_empty() {
             rows.push(self.plugins_section_header(
@@ -10478,9 +9667,6 @@ impl Shell {
             rows.push(div().mb(px(18.0)).into_any_element());
         }
 
-        // ---- Experimental plugins: only a toggle that really exists. The
-        // Show coding view preference is the one experimental switch this
-        // deployment carries; no voice-input package exists here.
         rows.push(self.plugins_section_header(
             "experimental-plugins-header",
             "settings.pluginsExperimental",
@@ -10488,11 +9674,6 @@ impl Shell {
         rows.push(self.experimental_setting_row(cx));
         rows.push(div().mb(px(18.0)).into_any_element());
 
-        // ---- Installed plugins: the global inventory joined with the package
-        // metadata read from each directory. The section is omitted when a
-        // search excludes every installed row; an EMPTY inventory still draws
-        // its header and the empty state, because that is the state the reader
-        // can act on by opening the market.
         let query = self.state.plugin_query.clone();
         let all = self.installed_plugins();
         let inventory_nonempty = !all.is_empty();
@@ -10613,11 +9794,6 @@ impl Shell {
     }
 
     /// The full-width search field every Extensions tab opens with.
-    ///
-    /// One style for the list, MCP, Skills and Market panes, so they cannot
-    /// drift into four different search boxes. A caller that wants a clear
-    /// affordance adds it to the field it passes in, because whether a clear
-    /// control exists is the field's behaviour, not the box's look.
     fn search_box(&self, field: impl IntoElement) -> Div {
         div()
             .w_full()
@@ -10660,12 +9836,6 @@ impl Shell {
     }
 
     /// The market filter's clear control.
-    ///
-    /// bsh draws its own instead of using the kit's `cleanable` one: measured in
-    /// the harness, a click inside the field never reached the kit's suffix
-    /// button - every offset targeted the input itself - so that control would
-    /// only look wired. This one hands focus back to the field, the way the
-    /// kit's does, so typing continues after a clear.
     fn extension_market_clear(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         div()
             .id("extension-market-clear")
@@ -10733,9 +9903,6 @@ impl Shell {
 
     /// One 56px list row: icon, a title (with an optional pill), a one-line
     /// description, an optional muted metadata suffix, and a trailing control.
-    ///
-    /// No card border: rows are separated by whitespace and the hover fill is
-    /// the row surface, exactly the reference's vertical list.
     fn plugin_list_row(&self, row: PluginListRow) -> Stateful<Div> {
         let PluginListRow {
             selector,
@@ -10836,14 +10003,6 @@ impl Shell {
     }
 
     /// The built-in settings rows, mapped onto the panes that actually exist.
-    ///
-    /// The reference names Subagent, Web search, Agent loop and Shell. Web
-    /// search has its own pane here (the local tool, its endpoint, key and
-    /// budget), Agent loop and Shell have theirs, and Subagent has no pane in
-    /// this deployment, so that row is omitted rather than linked nowhere.
-    /// Tools and skills joins them with Policy: it is the inventory the Web
-    /// search row's switch sits in, and without a row here that pane had no
-    /// entry at all - only the `--settings=tools` deep link reached it.
     fn builtin_setting_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let lang = self.state.lang;
         let mut rows = Vec::new();
@@ -10972,9 +10131,6 @@ impl Shell {
             } else {
                 tr_args(lang, "settings.pluginsProblemTooltip", &[("kinds", kinds)])
             };
-            // "Problem" promises the package itself is broken. A readable
-            // package that merely declares one unsupported part is PARTIAL:
-            // Canva's MCP server still works while its app connector does not.
             pills.push(self.plugin_pill(
                 format!("installed-problem-{id}"),
                 tr(lang, plugin.problem_label_key()),
@@ -11003,9 +10159,6 @@ impl Shell {
         if !plugin.version.is_empty() {
             meta_parts.push(format!("v{}", plugin.version));
         }
-        // The package name is the reference's row title. Here the display name
-        // is the title (the newer directive), so the id rides the muted suffix
-        // and the row still says which package it is.
         if !plugin.name.is_empty() && plugin.name != plugin.title() {
             meta_parts.push(plugin.name.clone());
         }
@@ -11065,9 +10218,6 @@ impl Shell {
             .p(px(10.0))
             .rounded(px(8.0))
             .bg(rgb(theme::new_session_fill()));
-        // The approval block comes first: an untrusted package's reason to open
-        // this disclosure is the decision, and the metadata below can run past
-        // the scroller's visible height on a long row.
         if !plugin.mcp_launches.is_empty() {
             lines = lines.child(self.installed_trust_section(plugin, cx));
         }
@@ -11183,10 +10333,6 @@ impl Shell {
 
     /// The MCP declaration of one package, with the approval control when the
     /// package is not trusted yet.
-    ///
-    /// Only the command line, its working directory and the env KEYS are
-    /// drawn: the launches cannot carry an env value, so this block cannot
-    /// either.
     fn installed_trust_section(
         &self,
         plugin: &crate::installed::InstalledPlugin,
@@ -11341,10 +10487,6 @@ impl Shell {
     }
 
     /// The installed inventory joined with package metadata, in file order.
-    ///
-    /// Enablement comes from the workspace disabled list, the same list the
-    /// agent build reads, so the row switch and the running agent cannot
-    /// disagree. The cache behind the metadata is keyed by (path, mtime).
     pub(crate) fn installed_plugins(&mut self) -> Vec<crate::installed::InstalledPlugin> {
         let records = self.state.draft().global.extensions.clone();
         let mut plugins = Vec::with_capacity(records.len());
@@ -11356,14 +10498,6 @@ impl Shell {
     }
 
     /// Switch one installed package on or off and persist immediately.
-    ///
-    /// This is the market card's own path: the draft disabled list is written
-    /// and `persist_extension_state` saves the inventory and that list without
-    /// waiting for the dialog's Save, so a restart finds the same answer.
-    ///
-    /// Toggling never grants trust: an untrusted package that declares MCP
-    /// servers stays unspawnable, because `mcp::extension_servers` requires the
-    /// record's own approval as well as this list.
     pub(crate) fn toggle_installed_extension(&mut self, id: &str, cx: &mut Context<Self>) {
         self.state.toggle_plugin_off(id);
         self.persist_market_change(cx);
@@ -11376,9 +10510,6 @@ impl Shell {
     }
 
     /// Dismiss the confirmation without approving anything.
-    ///
-    /// The refusal is audited, because "offered and declined" is a different
-    /// fact from "never seen"; the setting is untouched.
     pub(crate) fn cancel_trust_extension(&mut self, cx: &mut Context<Self>) {
         if let Some(confirm) = self.trust_confirm.take() {
             self.state.decline_trust(&confirm.id);
@@ -11388,10 +10519,6 @@ impl Shell {
     }
 
     /// Approve the package the dialog names: trust it, enable it and persist.
-    ///
-    /// This is the one path that turns the Needs trust state into a runnable
-    /// server: `AppState::trust_extension` writes the record and reconciles the
-    /// pool, so the press is the decision.
     pub(crate) fn confirm_trust_extension(&mut self, cx: &mut Context<Self>) {
         let Some(confirm) = self.trust_confirm.clone() else {
             return;
@@ -11429,10 +10556,6 @@ impl Shell {
     }
 
     /// Reload the local packages and every configured remote index.
-    ///
-    /// Called from the tab's first selection and the refresh control, never from
-    /// render: local discovery walks package directories, and each remote URL is
-    /// fetched on the shell's tokio runtime and merged when it answers.
     pub(crate) fn refresh_market(&mut self, cx: &mut Context<Self>) {
         // A second press while a catalog is in flight would duplicate the
         // same request; the in-flight chip already says work is happening.
@@ -11593,11 +10716,6 @@ impl Shell {
     }
 
     /// Download and register one remote plugin.
-    ///
-    /// The package manager runs on a blocking task because it is a subprocess;
-    /// the UI stays live and the card switches to its installed state when the
-    /// answer arrives. A failed download is shown on the pane, never silently
-    /// treated as installed.
     pub(crate) fn install_remote_market(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(plugin) = self.market.get(index).cloned() else {
             return;
@@ -11673,11 +10791,6 @@ impl Shell {
     }
 
     /// The remote-index source editor, as a compact disclosure.
-    ///
-    /// Closed by default: the built-in catalogs are always active, so the pane
-    /// spends its first screen on the catalog instead of configuration. Opening
-    /// it reveals the built-in providers (not removable), the custom URLs, and
-    /// the add field.
     fn market_sources(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let lang = self.state.lang;
         let sources = self.state.draft().global.market_indexes.clone();
@@ -11850,10 +10963,6 @@ impl Shell {
 
     /// The Plugin Market tab: local Codex and DSH packages plus remote indexes,
     /// with their install state.
-    ///
-    /// Install and uninstall edit the draft inventory; enable/disable edits the
-    /// workspace's disabled list. All three are the same draft writes the plugin
-    /// list uses, so Save remains the one commit and Cancel discards them.
     fn market_rows(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let lang = self.state.lang;
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -12112,10 +11221,6 @@ impl Shell {
     }
 
     /// Enable or disable one INSTALLED market plugin in the draft.
-    ///
-    /// The switch is not drawn on an uninstalled row; this guard is the same
-    /// rule on the handler side so no stale click can write an enable state
-    /// for a package that is not in the inventory.
     pub(crate) fn toggle_market_plugin(&mut self, id: &str, cx: &mut Context<Self>) {
         let installed = self
             .state
@@ -12217,9 +11322,6 @@ impl Shell {
                 theme::accent(),
                 None,
             ));
-            // An installed row is the exception where the state is spelled
-            // out: the switch is at the far right and the reader is comparing
-            // installed packages against installable ones.
             pills.push(self.plugin_pill(
                 format!(
                     "market-status-{}-{index}",
@@ -12273,11 +11375,6 @@ impl Shell {
         if !plugin.source_label.is_empty() {
             meta_parts.push(plugin.source_label.clone());
         }
-        // The chips say what the host LOADED, not what the package declares:
-        // a DSH package declares its tools and models in a JavaScript host
-        // entry, so the declaration names capabilities that never arrived. The
-        // refusal pill beside the row is what tells the reader the rest was
-        // declined, and this line must not contradict it.
         if !plugin.loaded_capabilities.is_empty() {
             meta_parts.push(
                 plugin
@@ -12394,19 +11491,10 @@ impl Shell {
             }
         }
         self.state.draft_mut().global.set_skill_sources(sources);
-        // An executor directory is concrete configuration, not a preference
-        // waiting for Save: the same restart that loses a skill would lose the
-        // directory that holds it. Only this directory's flag is written.
         self.write_skill_state(cx, SkillWrite::Source(name.to_string()));
     }
 
     /// Flip one skill's switch and write it immediately.
-    ///
-    /// The switch is the WHOLE interaction here - there is no Apply beside it
-    /// and no sentence telling the reader to Save - so the decision has to
-    /// survive a restart on its own. Toggling the same skill again removes it
-    /// from the list and rewrites the file, which is what makes a second press
-    /// an undo rather than another draft change.
     pub(crate) fn toggle_skill(&mut self, name: &str, cx: &mut Context<Self>) {
         self.state.toggle_skill_off(name);
         self.write_skill_state(cx, SkillWrite::Disabled);
@@ -12423,11 +11511,6 @@ impl Shell {
     }
 
     /// Drop one source from the DRAFT.
-    ///
-    /// The framework directory is not removable: it is the one this build owns
-    /// and writes, and a list without it would leave nothing to discover a
-    /// first-run skill in. The refusal is silent to the click because the
-    /// control is not drawn for that row, so there is no press to answer.
     pub(crate) fn remove_source(&mut self, name: &str, cx: &mut Context<Self>) {
         let mut sources = self.state.draft().global.skill_sources();
         sources.retain(|source| source.name != name || source.path == "~/.bos/skills");
@@ -12436,11 +11519,6 @@ impl Shell {
     }
 
     /// Add the custom directory the form holds to the DRAFT.
-    ///
-    /// An empty path adds nothing: a source with no directory has nothing to
-    /// scan and would draw an empty card the reader cannot interpret. The name
-    /// is optional and falls back to the path's last segment, which is what a
-    /// reader who typed only a path expects to see.
     pub(crate) fn add_source(&mut self, cx: &mut Context<Self>) {
         let path = self.skill_add_path.read(cx).value().trim().to_string();
         if path.is_empty() {
@@ -12469,32 +11547,8 @@ impl Shell {
     }
 
     /// The Skills tab: where skills come from and which ones are on.
-    ///
-    /// It lives here rather than on a rail cell of its own because the rail is
-    /// the reference's five measured `settings.section` registrations plus the
-    /// Vault, and a seventh cell would be a deviation with nothing behind it.
-    /// The reference's own plugin pane is already the place a "what is installed
-    /// and what is on" question is answered, and its tab strip is this strip, so
-    /// Skills is the third REAL tab beside Plugin list and MCP.
-    ///
-    /// Shape, top to bottom: the shared search row, the All / Enabled /
-    /// Disabled filter under it, the two disclosure rows (browse all, executor
-    /// dirs), then one 56px row per SOURCE - a coloured initial, the executor
-    /// name, its state pill, the path and the count. The same row shape carries
-    /// the browse-all list and the dir manager, so the whole tab reads as one
-    /// list instead of cards above a table.
-    ///
-    /// The state filter narrows the BROWSE list only. A source row stands for a
-    /// directory, and "is this skill on" says nothing about a directory that
-    /// holds a dozen of them, so filtering the sources by it would hide a
-    /// directory because one skill inside it is off. The search still narrows
-    /// both, which is the axis the two lists share.
     fn skills_rows(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let lang = self.state.lang;
-        // The catalogue is DISCOVERED against the draft, so a toggle the reader
-        // has not saved yet already changes the counts they see. Building it here
-        // rather than reading a cached list is what keeps the pane and the agent
-        // from disagreeing about what "on" means.
         let effective = self.state.draft().effective();
         let resolved = effective.skill_sources.clone();
         let skills = effective.skills.clone();
@@ -12502,9 +11556,6 @@ impl Shell {
         let counts = skill_filter_counts(&skills, &query);
         let mut rows: Vec<AnyElement> = Vec::new();
 
-        // A switch writes immediately, so a refused write must be visible in
-        // the pane that offered it: the row would otherwise read "off" while
-        // the file still said "on", which is the bug this persistence closes.
         if let Some(error) = &self.skills_save_error {
             rows.push(
                 div()
@@ -12524,9 +11575,6 @@ impl Shell {
                 .mb(px(10.0))
                 .into_any_element(),
         );
-        // The state filter sits directly under the search it composes with, and
-        // its counts are read from the same catalogue the list is drawn from -
-        // so a toggle, a keystroke and the numbers move in one frame.
         rows.push(self.skills_filter(counts, cx));
         rows.push(self.skills_controls(&resolved, skills.len(), cx));
 
@@ -12563,14 +11611,6 @@ impl Shell {
     }
 
     /// The All / Enabled / Disabled filter under the search field.
-    ///
-    /// A segmented control in the pane's own language - the same 28px cells the
-    /// MCP transport choice draws: no card, no border, the accent fill for the
-    /// chosen one - because the filter is one view of one list, not a second
-    /// surface. Each cell carries its count; those counts are computed from the
-    /// CURRENT search, so typing narrows them in the same frame it narrows the
-    /// list, and they ignore which segment is chosen so the other two stay
-    /// readable while one is pressed.
     fn skills_filter(&self, counts: [usize; 3], cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
         let mut segments = div()
@@ -12734,9 +11774,6 @@ impl Shell {
             .unwrap_or_default();
         let on = source.enabled;
         let missing = !source.exists;
-        // A normal row is quiet: the switch already says on. Only the two
-        // EXCEPTIONAL states get a pill, so six healthy sources do not repeat
-        // "Enabled" six times.
         let mut pills = Vec::new();
         if missing {
             pills.push(self.plugin_pill(
@@ -12801,9 +11838,6 @@ impl Shell {
     /// state filter keep, as the same 56px row. The top-level search field and
     /// the segment above it both narrow this list, so there is no second search
     /// box inside the disclosure.
-    ///
-    /// The rows are keyed by NAME rather than position: an id that moved when a
-    /// filter hid a row would point the next press at a different skill.
     fn skills_browse(
         &mut self,
         skills: &[DiscoveredSkill],
@@ -12815,9 +11849,6 @@ impl Shell {
         let mut rows: Vec<AnyElement> = Vec::new();
         let listed = browse_skills(skills, query, filter);
         if listed.is_empty() {
-            // Distinguish an empty catalogue from a filter that hid everything:
-            // "no skills in the enabled directories" would be a lie while a
-            // switched-off skill sits one segment away.
             let key = if skills.is_empty() {
                 "settings.skillsNone"
             } else {
@@ -13044,11 +12075,6 @@ impl Shell {
     }
 
     /// The tab strip the Extensions pane opens with.
-    ///
-    /// "Plugin list", "MCP", "Skills" and "Plugin Market" are REAL tabs: each
-    /// sets the pane's tab, and the same pane draws that tab's body under the
-    /// strip. The market opens against the local Codex/DSH sources (nothing is
-    /// fetched) and loads once on its first selection.
     fn plugin_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
         let pane = section_index("plugins");
@@ -13111,9 +12137,6 @@ impl Shell {
     }
 
     /// Whether the DRAFT leaves a plugin installed.
-    ///
-    /// The pane reads this rather than the installed inventory, so a plugin
-    /// switched off reads off here with no second state to keep in sync.
     pub(crate) fn plugin_enabled(&self, name: &str) -> bool {
         !self
             .state
@@ -13217,11 +12240,6 @@ impl Shell {
                 headers: parse_headers(&self.mcp_headers.read(cx).value()),
             }
         } else {
-            // The command field takes the line as it is written on a shell
-            // prompt, so a leading `NAME=value` prefix becomes the child's
-            // environment and the rest is the program and its arguments. What
-            // is saved is the split form: the file then says exactly what the
-            // child is launched with, and no shell is involved in running it.
             let (inline_env, command, inline_args) =
                 split_command_line(self.mcp_command.read(cx).value().trim());
             let mut args = inline_args;
@@ -13330,13 +12348,6 @@ impl Shell {
     }
 
     /// One cell of the app's segmented control.
-    ///
-    /// One definition for both segmented controls the settings dialog draws -
-    /// the MCP transport/scope choice and the Skills state filter - so they
-    /// cannot drift into two heights or two fills. 28 tall, 10px inline padding,
-    /// radius 6, filled with the accent while chosen and the hover wash
-    /// otherwise. The caller adds the cell's content, because a label with a
-    /// trailing count is still one choice.
     fn segment_cell(
         id: &'static str,
         selected: bool,
@@ -13387,9 +12398,6 @@ impl Shell {
     /// One MCP server as a 56px list row, the same row the Plugin list draws:
     /// tinted transport square, name, scope pill, transport summary, the live
     /// status in its own colour and the enable switch at the far right.
-    ///
-    /// Pressing the row opens the disclosure with the exact tool names and the
-    /// Edit/Delete actions, so the resting list stays one line per server.
     fn mcp_row(&self, index: usize, server: &McpServer, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
         let name = server.name.clone();
@@ -13401,10 +12409,6 @@ impl Shell {
                 && committed.signature() == server.signature()
                 && committed.enabled == server.enabled
         });
-        // The row carries a SHORT status pill beside the name; the full reason
-        // lives in the disclosure. A long error in the row's meta truncated
-        // itself under the switch in the live pane, which made a failed server
-        // unreadable rather than urgent.
         let scope_label = lang.tr(scope.label_key());
         let failure = self.state.mcp.error(&server.name).map(str::to_string);
         let (status_key, ink, meta) = if !server.enabled {
@@ -13714,9 +12718,6 @@ impl Shell {
     /// The MCP tab's body in the Plugin list's own shape: a full-width search
     /// row with the primary Add action, then one 56px row per server, then the
     /// open form.
-    ///
-    /// It is a tab of the Extensions pane, so it carries no page title of its
-    /// own - the strip above it says which tab the reader is on.
     fn mcp_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let lang = self.state.lang;
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -13790,11 +12791,6 @@ impl Shell {
     }
 
     /// The MCP view's fallback render arm.
-    ///
-    /// The `--settings=mcp` deep link is mapped in `open_settings_at` onto the
-    /// Extensions section plus the MCP tab, because that is where the tab strip
-    /// lives. This arm still draws the same body for any stale section index, so
-    /// a caller cannot fall through to a blank pane.
     fn section_mcp(
         &mut self,
         cx: &mut Context<Self>,
@@ -13963,9 +12959,6 @@ impl Shell {
     }
 
     /// Context: the send-side ceiling.
-    ///
-    /// The reply's own cap lives with the sampling number in the Agent loop
-    /// pane: it bounds one answer, not the window history is folded into.
     fn section_context(
         &self,
         cx: &mut Context<Shell>,
@@ -13981,11 +12974,6 @@ impl Shell {
     }
 
     /// Vault: the admin-key store, locked or unlocked.
-    ///
-    /// The locked state explains what the file is and asks for the one secret
-    /// that opens it; a create asks twice, because a vault sealed under a typo
-    /// has no recovery. The unlocked state lists names and dates, reveals one
-    /// value inline on press, deletes with a confirmation and adds a row.
     fn section_vault(
         &mut self,
         cx: &mut Context<Self>,
@@ -14063,10 +13051,6 @@ impl Shell {
     }
 
     /// The strength note under a create's two passphrase fields.
-    ///
-    /// It is a note, not a gate: the only hard rule is the confirmation match,
-    /// because refusing a passphrase the reader chose is a policy this shell is
-    /// not entitled to make. The note still tells them what a good one is.
     fn vault_strength_note(&self, cx: &mut Context<Self>) -> AnyElement {
         let passphrase = self.vault_inputs.passphrase.read(cx).value().to_string();
         let length = passphrase.chars().count();
@@ -14200,9 +13184,6 @@ impl Shell {
 
     /// One entry: its name and date, a masked or revealed value, and its
     /// controls.
-    ///
-    /// The value is resolved only for the row the reader revealed, so an
-    /// ordinary repaint does not copy every secret out of the vault.
     fn vault_entry_row(&self, name: &str, created: u64, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
         let revealed = self.vault_revealed.as_deref() == Some(name);
@@ -14490,11 +13471,6 @@ impl Shell {
     }
 
     /// Write the Web search pane's key to the vault.
-    ///
-    /// One fixed entry ([`crate::vault::WEB_SEARCH_KEY`]), written the moment
-    /// the reader presses Save rather than staged into the draft: a secret that
-    /// rode the dialog's Save would land in a settings file. An empty field is
-    /// refused with the pane it belongs to.
     fn web_search_key_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = zeroize::Zeroizing::new(
             self.settings_inputs
@@ -14524,9 +13500,6 @@ impl Shell {
     }
 
     /// Copy one entry's value to the clipboard.
-    ///
-    /// get, not resolve, so a locked or absent entry says why instead of the
-    /// copied notice over an empty pasteboard.
     fn vault_copy(&mut self, name: &str, cx: &mut Context<Self>) {
         match self.state.vault.get(name) {
             Ok(secret) => {
@@ -14567,10 +13540,6 @@ impl Shell {
     }
 
     /// Run a key derivation off the view thread.
-    ///
-    /// Argon2 at 64 MiB / 3 passes is deliberately expensive, so an unlock or a
-    /// create moves the vault to the shell's runtime, derives there, and hands
-    /// it back. The pane says why it is waiting rather than freezing.
     fn run_vault_op(
         &mut self,
         op: impl FnOnce(&mut crate::vault::Vault) -> Result<(), crate::vault::VaultError>
@@ -14615,9 +13584,6 @@ impl Shell {
     }
 
     /// Choose the vault entry a provider reads its API key from.
-    ///
-    /// The id goes into the DRAFT and never the value; the settings tree holds
-    /// only the id, and the secret stays in the vault.
     pub(crate) fn choose_provider_vault_key(
         &mut self,
         id: &str,
@@ -14630,9 +13596,6 @@ impl Shell {
     }
 
     /// Choose the vault entry the add card will land on its new provider.
-    ///
-    /// The provider does not exist until Create, so the choice is pending on
-    /// the shell rather than written to the draft. Clear drops it again.
     pub(crate) fn choose_add_vault_key(
         &mut self,
         entry: Option<&str>,
@@ -14735,23 +13698,6 @@ impl Shell {
 }
 
 /// The preset's network policy in human terms, for the Details pane.
-///
-/// The three states the `egress` field can be in are the three a reader has to
-/// be able to tell apart:
-///
-/// - absent inherits the workspace allowlist, so the preset's reach is whatever
-///   the workspace declared;
-/// - a declared EMPTY list denies all local egress;
-/// - a declared non-empty list is intersected with the workspace allowlist, so
-///   the entries shown are the preset's own reach, never a widening.
-///
-/// The entries are classified through [`EgressRuleSet`], the same parser the
-/// workspace file and the policy read through, so a hostname entry is shown as a
-/// hostname and a bare port as a port rather than being re-summarised by hand.
-/// Web search is named only when the preset grants it, so a reader does not
-/// read \"Deny all\" as \"no search either\" - but since the tool became local,
-/// a grant beside a deny-all would be a lie, so the shipped read-only preset
-/// declines it explicitly.
 fn preset_network_text(
     egress: &Option<Vec<String>>,
     web_search: Option<bool>,
@@ -14786,9 +13732,6 @@ fn preset_network_text(
     }
 }
 /// One policy module's pane line: its stable id, origin and trust state.
-///
-/// The wording lives here rather than inline so the probe that pins it in both
-/// locales reads the same function the pane renders.
 pub(crate) fn policy_module_head(lang: Lang, module: &agent::policy::PolicyModuleInfo) -> String {
     let origin = match module.origin {
         agent::policy::PolicyOrigin::Builtin => tr(lang, "settings.policyModuleBuiltin"),
@@ -14804,10 +13747,6 @@ pub(crate) fn policy_module_head(lang: Lang, module: &agent::policy::PolicyModul
 }
 
 /// The network reach actually in force, in the language the pane draws.
-///
-/// It is the resolution of the preset's egress against the workspace state, so
-/// a card never prints "inherit the workspace allowlist" when the workspace has
-/// no file (unrestricted) or an empty one (deny all).
 fn resolved_egress_text(reach: &crate::preset_catalogue::EgressReach, lang: Lang) -> String {
     use crate::preset_catalogue::EgressReach;
     match reach {
@@ -14829,12 +13768,6 @@ fn resolved_egress_text(reach: &crate::preset_catalogue::EgressReach, lang: Lang
 }
 
 /// The preset card sandbox line, in the language the pane draws.
-///
-/// Three states are separate from the plain declarations: a `none` the guard
-/// rejects is not "off" (the shell stays confined) and not "inherit" (the
-/// preset did ask for off), so it names the rule; and a declared `heel` that
-/// the settings master switch overrides is neither applied nor inherited, so it
-/// says so on the card where the declaration was made.
 pub(crate) fn preset_sandbox_text(
     sandbox: Option<crate::settings::global::SandboxChoice>,
     widens: bool,
@@ -14861,13 +13794,6 @@ pub(crate) fn preset_sandbox_text(
 }
 
 /// Format a unix timestamp as 'YYYY-MM-DD HH:MM UTC'.
-///
-/// The vault stores plain unix seconds and the pane shows a readable date; the
-/// civil-date arithmetic is Howard Hinnant's days-from-civil inverse, so one
-/// label does not pull a calendar crate into the shell.
-///
-/// `0` is an entry that recorded no creation instant: it reads as empty, so the
-/// row drops its date rather than claiming 1970.
 fn vault_stamp(created: u64) -> String {
     if created == 0 {
         return String::new();
@@ -14936,10 +13862,6 @@ mod capacity_tests {
 }
 
 /// The preset Details network line, in both locales and in human terms.
-///
-/// The three states a reader has to tell apart are exactly the three the
-/// `egress` field can be in, and the probe pins the EXACT strings both
-/// dictionaries carry so a rewrite of one locale cannot silently drop a state.
 #[cfg(test)]
 mod network_tests {
     use super::preset_network_text;
@@ -15074,10 +13996,6 @@ mod label_tests {
 
     /// A provider is named by its own name, its shipped family, or its id — and
     /// never by its endpoint.
-    ///
-    /// `built_in` answers `(name, base URL, protocol)`; two call sites read the
-    /// second element, so the Models card showed
-    /// `https://integrate.api.nvidia.com/v1` where the provider's name belongs.
     #[test]
     fn a_provider_is_named_by_its_name_not_its_endpoint() {
         use crate::ui::settings::provider_label;
@@ -15259,9 +14177,6 @@ mod federation_tests {
 
 #[cfg(test)]
 mod default_model_tests {
-    // NO glob import: this file imports gpui, which re-exports a "test"
-    // attribute macro. A glob here would shadow the builtin #[test] and the
-    // expansion would recurse until the parser dies.
     use super::{default_model_label, default_model_matches};
     use crate::i18n::Lang;
 

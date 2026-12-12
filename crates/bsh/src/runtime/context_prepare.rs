@@ -1,17 +1,4 @@
 //! One turn's context assembly, shared by both interfaces.
-//!
-//! A desktop turn and a terminal turn read the same runtime facts, the same
-//! working plan, the same workspace instructions, the same memory recall and
-//! the same extension prompts, or the two surfaces disagree about what the
-//! model was told. The assembly therefore lives here: the runner and the Host
-//! executor both call [prepare], and the blocks it injects come from one typed
-//! snapshot rather than a separately rendered copy.
-//!
-//! The call is one pipeline: it builds the snapshot, injects it at the
-//! head of the request, records the provider-request manifest, and reports the
-//! same diagnostics a reader can inspect. The display-only injection rows are
-//! returned so an interface that draws them (the window) can; an interface that
-//! does not (the terminal) simply drops them - the request is identical.
 
 use agent::Agent;
 use react::llm::Content;
@@ -21,9 +8,6 @@ use crate::context_assembly::MemoryState;
 use crate::model::ContextInjection;
 
 /// The live plan block for one turn, when the agent has a plan.
-///
-/// Built from the agent's own store (the `update_plan` tool writes through the
-/// same one), so the block is the plan the panel shows and not a second copy.
 pub(crate) fn plan_context_block(agent: &Agent) -> Option<crate::context_assembly::ContextBlock> {
     let plan = crate::context::render_plan(&agent.plan_items())?;
     Some(crate::context_assembly::ContextBlock {
@@ -36,19 +20,6 @@ pub(crate) fn plan_context_block(agent: &Agent) -> Option<crate::context_assembl
 }
 
 /// Build, inject and report one turn's context.
-///
-/// - agent: this turn's build, whose own prompt assembly supplies the persona.
-/// - input: the request being sent, after the turn's skill expansion.
-/// - facts: the one resolution the build used.
-/// - time: the turn number and the span since the previous preparation.
-/// - memory_state: what the build resolved for memory.
-/// - persona_complete: whether the configuration asked for a complete persona
-///   (diagnostics only; the harness layers are always composed).
-/// - session: the session the turn belongs to, for the snapshot version.
-/// - transcript_len: the rows the turn replays, for the snapshot version.
-///
-/// Returns the display-only injection rows. The provider request itself has
-/// already been injected into `agent` when this returns.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare(
     agent: &Agent,
@@ -60,33 +31,15 @@ pub(crate) async fn prepare(
     session: &str,
     transcript_len: usize,
 ) -> Vec<ContextInjection> {
-    // The turn's own context is rendered HERE, on the caller's blocking
-    // path: the snapshot is pure, but instruction discovery stats the
-    // workspace, and a send path must not do file I/O on the UI thread.
-    // It is injected after the checkpoint so the fresh snapshot cannot be
-    // summarized into the history it supersedes.
     let context = crate::context::TurnContext::from_facts_at(facts, false, time);
-    // The typed snapshot is built below, from the same facts, and its
-    // request blocks are what get injected: no separately rendered
-    // copy can drift from the assembled types (issue #411).
-    // The display-only rows: the persona the build composed, the runtime
-    // snapshot and the workspace instructions this turn carried. A caller
-    // that draws a transcript records them; the request itself does not
-    // depend on that.
     {
         let mut injections: Vec<crate::model::ContextInjection> = Vec::new();
-        // The TYPED assembly (issue #346): the exact system prompt plus
-        // the recall account it was built from. Diagnostics read the
-        // account, never search the rendered text.
         let assembly = agent.assemble_prompt(input).await;
         // Retrieved memory is not part of the system prompt: it rides
         // the provider request's untrusted context channel.
         let persona = assembly.base_prompt.clone();
         let recall = crate::context_assembly::MemoryRecallInfo::from_agent(&assembly.memory);
 
-        // The immutable snapshot is the source of truth: one typed
-        // block per source, each carrying its trust boundary and
-        // provenance to serialization (issue #346).
         let mut blocks = vec![crate::context_assembly::ContextBlock {
             source: crate::context_assembly::ContextSource::Persona,
             trust: crate::context_assembly::ContextSource::Persona.trust(),
@@ -103,9 +56,6 @@ pub(crate) async fn prepare(
                 provenance: Some("runtime-context".to_string()),
             });
         }
-        // The working plan is host state the model maintains, so it
-        // rides the request like the runtime facts: after a compaction
-        // or a long turn the old tool row may be all the model has.
         if let Some(block) = plan_context_block(agent) {
             blocks.push(block);
         }
@@ -132,11 +82,6 @@ pub(crate) async fn prepare(
         {
             blocks.push(block);
         }
-        // Extension instructions are task-scoped (issue #436): an
-        // installed package is not a request for its workflow guide.
-        // The same selection feeds the blocks, the manifest omissions
-        // and the report, so the request and diagnostics cannot
-        // disagree about what was included and why.
         let task_text = input.as_text().unwrap_or_default();
         let tool_names = agent.capability_tool_names();
         let extension_plan = crate::extension::activation::activate(
@@ -162,9 +107,6 @@ pub(crate) async fn prepare(
                 injections.push(crate::model::ContextInjection {
                     kind: "extension".to_string(),
                     content: text,
-                    // Name the contribution, not only the package: two
-                    // contributions of one extension must not draw two
-                    // indistinguishable rows (issue #436 review).
                     source: format!("{}@{}#{}", active.owner, active.version, prompt.id),
                 });
                 log::debug!(
@@ -211,9 +153,6 @@ pub(crate) async fn prepare(
         let content_key_id = std::env::var("BSH_CONTEXT_CONTENT_KEY_ID")
             .ok()
             .filter(|value| !value.is_empty());
-        // The persona is private text, so its version input is a keyed
-        // digest when a key is configured, and a coarse length label
-        // otherwise: the log never carries an unkeyed persona hash.
         let persona_version = match content_key.as_deref() {
             Some(key) => crate::context_assembly::keyed_digest(key, &assembly.base_prompt),
             None => format!(
@@ -304,16 +243,9 @@ pub(crate) async fn prepare(
                 .map(|key| (key, content_key_id.as_deref())),
         )
         .with_omissions(extension_omissions);
-        // Inject from the immutable snapshot, after the checkpoint and
-        // before the first request. The same snapshot becomes the
-        // typed request the engine attaches to every provider call
-        // (issue #421).
         crate::context::inject_snapshot(agent, &snapshot);
         agent.set_provider_request(Some(snapshot.typed_provider_request()));
 
-        // Per-request assembly diagnostics (issues #336/#346): counts,
-        // labels and token estimates derived from the typed assembly,
-        // never raw memory or workspace content.
         let mut report = crate::context_assembly::assemble_report(
             persona_complete,
             &assembly.base_prompt,

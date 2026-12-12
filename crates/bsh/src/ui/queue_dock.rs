@@ -1,19 +1,4 @@
 //! The reference's queue dock: the messages waiting for a running turn.
-//!
-//! Measured from QueueDock.module.css and QueueDock.js in
-//! dsh-client-ui-conversation: a panel 64px narrower than the composer card,
-//! rounded on its top corners only and tucked under the card's edge, holding a
-//! 36-tall count header - drawn only when more than one message waits - over
-//! rows that preview the message beside the actions that rewrite it.
-//!
-//! The reference's rows are its session's durable inbox, echoed by a
-//! "Sending…" row only for a local submission the Host has not admitted yet.
-//! bsh has no admission round-trip, so that phase does not exist here. A
-//! STEERED message does have a pending span - it leaves this queue when the
-//! reader presses Send now and the running turn takes it at its next step - and
-//! the reference shows that span in the CONVERSATION (its pending steering
-//! bubble), not here. The transcript draws it, so one message never appears in
-//! two places; when the turn ends before taking it, the row comes back here.
 
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::tooltip::Tooltip;
@@ -26,10 +11,6 @@ use crate::state::Queued;
 use crate::theme;
 
 /// The reference's own preview rule, measured from `previewOf`.
-///
-/// Text blocks join with a space, runs of whitespace collapse to one, and the
-/// first 200 characters survive; anything longer gets an ellipsis. The budget
-/// counts characters rather than bytes, which is what its `Array.from` is for.
 pub(crate) fn preview(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let chars: Vec<char> = flat.chars().collect();
@@ -46,15 +27,6 @@ pub(crate) fn preview(text: &str) -> String {
 }
 
 /// One 28px round action hit box, in the reference's own shape.
-///
-/// The kit hands out `on_click` on a stateful element only, so every action
-/// carries its own identity: the row's seq keeps two rows apart and the name
-/// keeps the two or three actions inside one row apart.
-///
-/// The label is both the accessible name and the hover tip, which is the
-/// reference's own pairing (`aria-label` = the tooltip label on every queue
-/// path button). GPUI needs a role as well as a label for a div to reach
-/// AccessKit, so these are buttons, not anonymous click targets.
 fn action_box(name: &'static str, seq: u64, label: SharedString) -> Stateful<Div> {
     div()
         .debug_selector(move || format!("{name}-{seq}"))
@@ -90,16 +62,8 @@ fn action_disabled(
 
 impl Shell {
     /// The queue dock above the composer, or nothing while no message waits.
-    ///
-    /// One waiting message draws its row directly; a longer queue collapses
-    /// behind the count header, which is the reference's own default and its
-    /// `hidden` list.
     pub(crate) fn queue_dock(&self, cx: &mut Context<Self>) -> Option<Div> {
         let id = self.state.active_id.clone()?;
-        // Only the DURABLE queue is listed. A steered message has left it: the
-        // reference moves the row to the next-step inbox and shows the pending
-        // steering bubble in the conversation instead, so echoing it here too
-        // would show one message in two places.
         let items = self.state.inbox(&id);
         if items.is_empty() {
             return None;
@@ -175,9 +139,6 @@ impl Shell {
                         .children(rows),
                 )
             });
-        // The reference lifts the panel with the menu fill and rings it at
-        // border-l1 with the bottom edge left open, because the card covers it.
-        // A GPUI shadow carries no ring, so the stroke is a 0.5px hairline.
         Some(hairline_no_bottom(panel).border_color(rgb(theme::border_soft())))
     }
 
@@ -233,10 +194,6 @@ impl Shell {
                 .border_color(rgb(theme::border())),
             );
         } else {
-            // The queue is a summary surface, not a message row: it never
-            // prints an image's file name. Words lead; an attachment adds the
-            // reference's own "Image" label, plus a count when several ride
-            // the same queued message.
             let image_label = self.state.lang.tr("settings.inputImage");
             let summary = match (item.text.is_empty(), item.attachments.len()) {
                 (true, 0) => String::new(),
@@ -316,10 +273,6 @@ impl Shell {
             } else {
                 action_disabled(IconName::Pencil, "queue-edit", seq, edit_label)
             };
-            // Steer: send this one message into the running turn now. The
-            // reference calls it Steer and draws it last; the affordance is the
-            // send button's own arrow, so the row reads as "send", not as a
-            // second edit-like action.
             let steer_session = session.clone();
             let steer = action_box("queue-steer", seq, lang.tr("queue.sendNow").into())
                 .w(px(theme::QUEUE_STEER))

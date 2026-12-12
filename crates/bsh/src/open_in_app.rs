@@ -1,13 +1,4 @@
 //! Opening the active workspace in an installed application.
-//!
-//! The reference's Session header carries ONE split button, not a button beside
-//! a menu: the main half opens the workspace in the remembered application and
-//! the chevron lists every catalog application the machine actually has, with
-//! the one the control would use marked "({app} default)" in its own wording.
-//! The catalog and its order are the reference's own
-//! (`dsh-host-open-in-app`'s `OPEN_IN_APP_CATALOG`): file managers, editors and
-//! IDEs, Git GUIs, then terminals - so the menu order is a property of the
-//! product rather than of this shell, and a new application is a row here.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -51,26 +42,11 @@ impl App {
     }
 
     /// The application's icon, as the warm-up cache holds it.
-    ///
-    /// The reference serves the icon from the host's catalog; bsh asks AppKit
-    /// for the same bundle icon and hands GPUI PNG bytes, because GPUI's
-    /// decoder reads PNG and not `.icns`. None means GPUI draws the reference's
-    /// own fallback glyph instead of an application image.
-    ///
-    /// This is a pure read by design. Decoding asks AppKit for the bundle image
-    /// and re-encodes it, which measured 0.2-3 s per application - Finder alone
-    /// took 3.0 s while the icon service cold-started - so a caller on the
-    /// render or click path must never pay it. [`App::warm`] fills the cache
-    /// from a background task instead.
     pub(crate) fn cached_icon(&self) -> Option<Arc<gpui_kit::Image>> {
         icons().lock().ok()?.get(self.id).cloned().flatten()
     }
 
     /// Decode this application's icon into the process cache.
-    ///
-    /// Idempotent, and the only place an icon is decoded: the first menu open
-    /// used to run this for every installed application on the UI thread, so a
-    /// six-application catalog stalled the click for 4.4 seconds.
     pub(crate) fn warm(&self) -> Option<Arc<gpui_kit::Image>> {
         #[cfg(target_os = "macos")]
         {
@@ -90,9 +66,6 @@ impl App {
     }
 
     /// The bundle whose icon stands for this application.
-    ///
-    /// The file manager's launch is the shell's open verb, so it carries no
-    /// bundle of its own; the OS still draws its icon from Finder.app.
     #[cfg(target_os = "macos")]
     fn icon_bundle(&self) -> Option<PathBuf> {
         match &self.bundle {
@@ -106,10 +79,6 @@ impl App {
 }
 
 /// Decoded icons by catalog id, filled by the launch warm-up and read by the views.
-///
-/// One process-wide map rather than a field on each `App`, so a decoded PNG is
-/// never held twice. The lock only guards a lookup or an insert and is released
-/// around the decode itself, so a cold read never waits behind AppKit.
 type IconCache = Mutex<HashMap<&'static str, Option<Arc<gpui_kit::Image>>>>;
 static ICONS: OnceLock<IconCache> = OnceLock::new();
 
@@ -308,10 +277,6 @@ const CATALOG: [Entry; 28] = [
 ];
 
 /// The catalog the shell can resolve on this platform.
-///
-/// The reference declares a per-platform catalog; bsh resolves bundles under
-/// the macOS application roots, so the only entry a non-macOS build can launch
-/// is the file manager the shell's own open verb drives.
 #[cfg(not(target_os = "macos"))]
 const CATALOG: [Entry; 1] = [Entry {
     id: "filemanager",
@@ -320,9 +285,6 @@ const CATALOG: [Entry; 1] = [Entry {
 }];
 
 /// The directories macOS installs applications into, the system one first.
-///
-/// The reference probes `/Applications` and then `~/Applications`, which is
-/// also the precedence a bundle name installed in both takes.
 fn application_roots() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -339,20 +301,12 @@ fn application_roots() -> Vec<PathBuf> {
 }
 
 /// The installed applications, in menu order.
-///
-/// Probed once per process: a bundle directory does not appear or disappear
-/// mid-run often enough to justify a disk read on the render path, and the
-/// reference reads its own catalog once per page for the same reason.
 pub(crate) fn installed() -> &'static [App] {
     static INSTALLED: OnceLock<Vec<App>> = OnceLock::new();
     INSTALLED.get_or_init(|| installed_in(&application_roots()))
 }
 
 /// The catalog's installed rows, in menu order.
-///
-/// Off macOS the catalog is the file manager alone and every row is the
-/// shell's own open verb, so the closure can never filter and the roots have
-/// nothing to answer for. The platform split is the reason, not a leftover.
 #[cfg_attr(
     not(target_os = "macos"),
     allow(unused_variables, clippy::unnecessary_filter_map)
@@ -421,9 +375,6 @@ pub(crate) fn open(app: &App, path: &str) -> std::io::Result<()> {
 }
 
 /// How many bundle icons have been decoded in this process.
-///
-/// Test-only, and the proof that the view path reads the cache instead of
-/// paying AppKit on a click: a menu open must not move this counter.
 #[cfg(all(test, target_os = "macos"))]
 static ICON_DECODES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -434,11 +385,6 @@ pub(crate) fn icon_decodes() -> usize {
 }
 
 /// Decode an application bundle's icon into the PNG bytes GPUI draws.
-///
-/// AppKit is asked for the bundle icon the Finder and the Dock show, which is
-/// the same artwork the reference's host serves from its catalog's
-/// `app-bundle` icon claim; the returned NSImage is then rasterised and
-/// re-encoded, because GPUI's decoder reads PNG and not `.icns`.
 #[cfg(target_os = "macos")]
 fn load_icon(bundle: &std::path::Path) -> Option<Arc<gpui_kit::Image>> {
     use gpui_kit::{Image, ImageFormat};
@@ -458,11 +404,6 @@ fn load_icon(bundle: &std::path::Path) -> Option<Arc<gpui_kit::Image>> {
     let png = unsafe {
         bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
     }?;
-    // The bundle's largest representation is 1024px while the control draws 13
-    // or 14, so the icon is downscaled once here: six 4 MB textures behind a
-    // 24px menu would waste exactly what the cache exists to hold.
-    // `thumbnail` averages the source down rather than point-sampling it,
-    // which is what keeps an application icon recognisable at 13px.
     let decoded = image::load_from_memory(&png.to_vec()).ok()?;
     let mut bytes = Vec::new();
     decoded
@@ -657,11 +598,6 @@ mod tests {
 
     /// The view path is a pure cache read: a cold entry draws the fallback
     /// glyph instead of paying AppKit on a click.
-    ///
-    /// This is the regression guard for the first-click stall: the menu rows and
-    /// the header's main half call `cached_icon`, and only the launch warm-up
-    /// may decode. Measured before the split: 4.4 s for the six installed
-    /// applications, Finder alone 3.0 s.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_cold_read_never_decodes_an_icon() {

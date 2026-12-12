@@ -1,17 +1,4 @@
 //! The navigation rail: the concept's first column.
-//!
-//! The mock's left column is navigation, not a list of chats: a `Workspace`
-//! section naming every destination the workspace has, a `Panels` section for
-//! the documents that open over it, and the workspace version and ready state
-//! at the foot.
-//!
-//! Each destination is a name the client already answers to - the same command
-//! a reader can type - so the rail is a face on the client's own vocabulary
-//! rather than a second navigation system beside it. Sessions remain available
-//! through the conversations destination and its keyboard shortcuts.
-//!
-//! Like [`super::board`], this is data in and rows out, so a frame can be
-//! checked without a terminal.
 
 use super::app::{cells, truncate};
 use super::skin::Tone;
@@ -90,12 +77,6 @@ pub(crate) const PANELS: [Item; 3] = [
 ];
 
 /// One row of the command palette.
-///
-/// The palette is the rail made typeable: a frame narrower than two columns has
-/// no rail to walk, so its destinations have to be reachable by name. Each row
-/// carries the line it runs, which is the same line a reader could have typed -
-/// one navigation path with two faces, the way the rail itself is a face on the
-/// commands rather than a second system beside them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Entry {
     /// The name the row leads with, and what the filter ranks.
@@ -106,11 +87,6 @@ pub(crate) struct Entry {
 }
 
 /// The argument-free actions the rail has no row for.
-///
-/// A command that needs an argument is left out rather than listed and then
-/// answered with its own usage line: the palette says where a reader can go
-/// from here, and a row that only refuses is noise in a list this short. The
-/// order is the order a reader reaches for them.
 const ACTIONS: [Entry; 19] = [
     Entry {
         name: "New conversation",
@@ -227,9 +203,6 @@ pub(crate) struct Nav {
 
 /// The rows the rail paints on a column `width` cells wide and `rows` tall,
 /// with the name each row carries.
-///
-/// Exactly `rows` rows come back, and version and status occupy its last two
-/// rows. Sections that do not fit are omitted before destinations.
 pub(crate) fn lines(nav: &Nav, width: usize, rows: usize) -> (Vec<Row>, Vec<Option<Hit>>) {
     if nav.collapsed {
         return compact_lines(nav, width, rows);
@@ -292,9 +265,6 @@ pub(crate) fn lines(nav: &Nav, width: usize, rows: usize) -> (Vec<Row>, Vec<Opti
         }
         painted.push((session_row(title, *open, width), Some(Hit::Session(index))));
     }
-    // New Session stands one clear row below the last session: the empty row
-    // is what tells starting a chat apart from opening one, so the gap is
-    // twice the pitch the session rows use.
     if painted.len() + 2 < foot {
         painted.push((blank(width), None));
         painted.push((

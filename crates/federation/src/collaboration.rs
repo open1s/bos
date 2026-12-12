@@ -1,10 +1,4 @@
 //! Durable task-graph orchestration above delegation.
-//!
-//! Delegation is the primitive: one bounded request to one Node. This module
-//! adds the layer above it — a dependency graph, deterministic ready order,
-//! bounded parallel execution, persisted transitions, and restart recovery.
-//! A task graph belongs to one Node; it never merges another Node's authority
-//! or state, and a failed dependency cancels only the work that depended on it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -128,19 +122,6 @@ pub struct AcceptanceReport {
 }
 
 /// Evaluate TaskNode.acceptance against a result.
-///
-/// The vocabulary is deliberately small and deterministic, so a task is never
-/// marked complete by an opaque string nobody evaluates:
-///
-/// - non_empty: the result's text is not blank
-/// - json_object: the result is a JSON object
-/// - json_array: the result is a JSON array
-/// - `contains:<text>`: the result's text contains the text
-/// - `equals:<text>`: the result's text equals the text
-/// - `sha256:<hex>`: the result's text hashes to the hex digest
-///
-/// Anything else is rejected as malformed. A criterion that cannot be evaluated
-/// must never read as success.
 pub fn evaluate_acceptance(criterion: &str, result: &Value) -> AcceptanceReport {
     let criterion = criterion.trim();
     let text = result
@@ -648,9 +629,6 @@ impl TaskGraph {
     }
 
     /// Drop artifact references whose retention window has elapsed.
-    ///
-    /// Results are kept; only the reference (not the host's stored bytes) is
-    /// removed. An artifact with no retention and no task default is kept.
     pub fn prune_artifacts(&mut self, now_ms: u64) -> usize {
         self.take_expired_artifacts(now_ms).len()
     }
@@ -674,9 +652,6 @@ impl TaskGraph {
     }
 
     /// Remove and return the artifact references whose retention elapsed.
-    ///
-    /// A caller that has a peer artifact store can send these to
-    /// `FederationNode::cleanup_artifacts` instead of dropping them silently.
     pub fn take_expired_artifacts(&mut self, now_ms: u64) -> Vec<ArtifactRef> {
         let mut removed = Vec::new();
         for task in self.tasks.values_mut() {
@@ -938,11 +913,6 @@ impl ReceiptAuditor {
 }
 
 /// A task executor that delegates each task through a FederationNode.
-///
-/// The executor submits the task as a delegation, polls its authoritative
-/// status, and maps a terminal record back to a task outcome. A structured
-/// result contract asks the target to run one capability; a prose contract
-/// leaves the task queued, and the poll eventually times out.
 pub struct DelegationExecutor {
     node: Arc<crate::service::FederationNode>,
     target: capability::NodeId,
@@ -1290,9 +1260,6 @@ impl Orchestrator {
     }
 
     /// Run ready tasks with bounded concurrency until the graph is quiescent.
-    ///
-    /// A task failure marks its pending dependents cancelled; a panic in one
-    /// executor becomes a failed task rather than aborting the graph.
     pub async fn run(
         &mut self,
         executor: Arc<dyn TaskExecutor>,
@@ -1322,9 +1289,6 @@ impl Orchestrator {
             };
             match joined {
                 Ok((id, Ok(result))) => {
-                    // A successful executor return is not completion: when the
-                    // task names an acceptance criterion, evaluate it first and
-                    // keep the output even when it is rejected.
                     let task = self.graph.tasks.get(&id).cloned();
                     let evaluated = task
                         .as_ref()

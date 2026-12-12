@@ -17,12 +17,6 @@ pub struct BashToolConfig {
     /// Workspace root; when set, commands are validated against it.
     pub workspace_root: Option<String>,
     /// The directory commands START in, independent of validation.
-    ///
-    /// `workspace_root` doubles as the confinement switch, and a host that
-    /// releases confinement passes none - which used to drop the shell into the
-    /// app's launch directory instead of the project the reader is working in.
-    /// This field carries the working directory on its own, so an unconfined
-    /// shell still starts at the workspace root.
     #[serde(default)]
     pub cwd: Option<String>,
     /// Optional allowlist of command names.
@@ -97,31 +91,14 @@ impl std::fmt::Debug for BashPolicy {
 }
 
 /// A [`Tool`] that runs shell commands via `sh -c`.
-///
-/// With a [`BashPolicy`] the tool is gated as a **spawn**, not per syscall:
-/// the working directory must be the workspace root, and the command is scanned
-/// for obvious outside write targets (redirections and the arguments of common
-/// writing commands). That scan is a guard rail, not a sandbox - a command can
-/// still write through an interpreter, a variable or an unlisted tool - so the
-/// spawn gate is the boundary this tool can honestly promise.
 pub struct BashTool {
     name: String,
     config: BashToolConfig,
     validator: Option<WorkspaceValidator>,
     policy: Option<BashPolicy>,
     /// When set, the command runs inside the sandbox this spec describes.
-    ///
-    /// The spec is the ONE seam the tool and the terminal share: it is built
-    /// from the effective permission and the regorus policy, so the grants a
-    /// command gets are the policy's answers rather than a constant. heel is
-    /// the one sandbox implementation and enforces them.
     sandbox: Option<Arc<SandboxSpec>>,
     /// A caller-supplied reason the child is unconfined.
-    ///
-    /// A PRESET that turned the sandbox off sets this, and so does the settings
-    /// master switch ([SANDBOX_SETTINGS_OFF_REASON]), which wins over the
-    /// preset's arm. When it is unset the result still carries a reason:
-    /// [`SANDBOX_RELEASED_REASON`], so `sandbox: "none"` is never left bare.
     sandbox_reason: Option<String>,
     /// The roster a run_in_background call registers in, when the shell wires
     /// one. Without it the flag is refused rather than silently run foreground.
@@ -130,9 +107,6 @@ pub struct BashTool {
     /// roster scopes a reader to.
     job_session: String,
     /// Whether the turn's capability decision grants `run_in_background`.
-    ///
-    /// A denied flag is absent from the advertised schema and refused at call
-    /// time rather than silently run in the foreground.
     background: bool,
 }
 
@@ -153,10 +127,6 @@ impl BashTool {
     }
 
     /// Grant or withhold the `run_in_background` capability for this turn.
-    ///
-    /// The registration gate passes its policy/preset decision here. When
-    /// withheld, the parameter is not advertised and a call that sends it is
-    /// refused before any process or job exists.
     pub fn with_background(mut self, enabled: bool) -> Self {
         self.background = enabled;
         self
@@ -181,32 +151,18 @@ impl BashTool {
     }
 
     /// Confine the child to `root` with the default Workspace Write spec.
-    ///
-    /// This is the policy-free constructor: the grants are the ones a default
-    /// Workspace Write turn gets (the root writable, its build caches writable
-    /// and executable, the toolchain readable and executable) without asking a
-    /// policy. A caller that has a compiled policy should pass the derived spec
-    /// with [BashTool::with_sandbox_spec] instead, so the policy decides.
     pub fn with_sandbox(mut self, root: impl Into<PathBuf>) -> Self {
         self.sandbox = Some(Arc::new(SandboxSpec::workspace_write(root)));
         self
     }
 
     /// Confine the child with a spec derived from the turn's policy.
-    ///
-    /// This is what the shell wire-up uses, and the same value is handed to the
-    /// terminal's spawn path, so the two cannot disagree about what the turn
-    /// may touch.
     pub fn with_sandbox_spec(mut self, spec: Arc<SandboxSpec>) -> Self {
         self.sandbox = Some(spec);
         self
     }
 
     /// Record a more specific reason this command is unconfined.
-    ///
-    /// A build sets this when a POLICY (a preset) turned the sandbox off. An
-    /// unset reason is not left absent: the result falls back to
-    /// [`SANDBOX_RELEASED_REASON`], so `sandbox: "none"` always says why.
     pub fn with_sandbox_reason(mut self, reason: impl Into<String>) -> Self {
         self.sandbox_reason = Some(reason.into());
         self
@@ -236,12 +192,6 @@ impl BashTool {
     }
 
     /// Refuse a command whose literal network endpoints the policy denies.
-    ///
-    /// Every resolved address must be allowed, exactly as the egress gate
-    /// requires: a name that resolves to one allowlisted and one unknown address
-    /// is refused, because the client could pick the unknown one. A name that
-    /// does not resolve is asked as a NAME, so a hostname rule can still admit
-    /// it (an ssh alias, a host only the command's own resolver knows).
     fn check_network(&self, policy: &BashPolicy, command: &str) -> Result<(), ToolError> {
         use std::net::ToSocketAddrs as _;
         for (host, port) in network_targets(command) {
@@ -265,14 +215,6 @@ impl BashTool {
     }
 
     /// What the command's network could reach, as the spec enforces it.
-    ///
-    /// There are FOUR states, not three. `unconfined` is the one that used to
-    /// hide behind `unrestricted`: with no sandbox there is no proxy and no
-    /// per-connection policy question, so a workspace `.bsh/egress-allowlist`
-    /// was never consulted. Calling that "unrestricted" let a reader conclude
-    /// the allowlist had been read and passed. `unrestricted` now means only
-    /// the confined, allow-all-proxy state (no file declared), which is a real
-    /// policy answer.
     fn network_label(&self) -> &'static str {
         use crate::sandbox::Egress;
         match self.sandbox.as_deref() {
@@ -287,11 +229,6 @@ impl BashTool {
     }
 
     /// Start one shell invocation under this tool's spec, with its output piped.
-    ///
-    /// Every spawn - foreground, background, confined, released - goes through
-    /// here, so there is one place that decides what a command runs inside. With
-    /// no spec the command is bare; with one, the spec's backend starts it and
-    /// the spec's grants are what the kernel enforces.
     fn spawn_command(&self, command: &str, cwd: &Path) -> Result<SandboxedChild, ToolError> {
         let spec = match self.sandbox.as_deref() {
             Some(spec) => spec.clone(),
@@ -303,12 +240,6 @@ impl BashTool {
     }
 
     /// Spawn a command without waiting for it, registering it in the roster.
-    ///
-    /// The policy checks have already run in `run` before this is reached, so a
-    /// refused spawn never creates a job or a process. The child is placed in
-    /// its own process group so a kill reaches the shell and every command it
-    /// started, and its stdin is closed so a command that reads it sees EOF
-    /// instead of hanging forever.
     fn spawn_background(&self, command: &str, cwd: &Path) -> Result<Value, ToolError> {
         let Some(jobs) = self.jobs.clone() else {
             return Err(ToolError::Failed(
@@ -329,9 +260,6 @@ impl BashTool {
         }
         let waiter_jobs = jobs.clone();
         let waiter_id = id.clone();
-        // The child moves into the waiter: it carries the sandbox that started
-        // it, and dropping that sandbox kills every process it owns. Detaching
-        // the job must not detach the confinement.
         std::thread::spawn(move || {
             let status = match child.wait() {
                 Ok(status) if status.success() => JobStatus::Succeeded { code: 0 },
@@ -340,11 +268,6 @@ impl BashTool {
                 },
                 Err(_) => JobStatus::Failed { code: -1 },
             };
-            // Record the outcome, then wait for the readers that were already
-            // draining before this thread looked at the exit status. The
-            // registry publishes the settled status itself when the last
-            // reader releases; a process the command left holding a pipe open
-            // is bounded by the drain grace, so the job still settles.
             waiter_jobs.finish(&waiter_id, status);
             waiter_jobs.settle_after_writers(&waiter_id, crate::jobs::DRAIN_GRACE);
         });
@@ -381,109 +304,41 @@ pub struct BashExecutionResult {
     /// Whether the process exited successfully.
     pub success: bool,
     /// The backend that ran the command: "heel" or "none".
-    ///
-    /// A reader can tell a refusal the sandbox made from a command that simply
-    /// failed, and a test can prove which boundary was actually in force.
     pub sandbox: String,
     /// Why this command ran WITHOUT the sandbox.
-    ///
-    /// `sandbox: "none"` is never left bare, and the three arms are told apart:
-    /// the settings master switch carries [`SANDBOX_SETTINGS_OFF_REASON`] (it
-    /// wins over a preset's `heel`), a preset's explicit choice carries
-    /// [`PRESET_SANDBOX_OFF_REASON`], and every other unconfined run carries
-    /// [`SANDBOX_RELEASED_REASON`]. The distinction matters because each arm is
-    /// revoked by a different control: the switch, another preset, or the
-    /// session permission.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox_reason: Option<String>,
     /// What the command's network could reach: "deny-all", "allowlist",
     /// "unrestricted" or "unconfined".
-    ///
-    /// Reported beside the backend because a reader asking "did this touch the
-    /// network" needs the answer the sandbox enforced, not an inference from the
-    /// command line. The last two are DIFFERENT facts: `unrestricted` is a
-    /// confined heel shell running its allow-all proxy (no egress file was
-    /// declared), while `unconfined` means no sandbox proxy existed at all -
-    /// so a workspace `.bsh/egress-allowlist` was never consulted, and no
-    /// allowlist answer can be inferred from this field.
     pub network: String,
     /// Why a failed command was refused by the KERNEL even though its egress was
     /// UNRESTRICTED.
-    ///
-    /// The sandbox profile denies every direct socket and only grants the
-    /// localhost proxy, so a client that ignores the proxy environment (ICMP,
-    /// raw sockets, a TCP client with no proxy support) fails with EPERM/EACCES
-    /// while the policy itself allows the network. That reads exactly like a
-    /// policy refusal, which it is not, so the result names the condition and a
-    /// UI can explain it. The value is a stable id, not prose: the localized
-    /// copy lives in the shell's string table.
-    ///
-    /// Present only when the command failed with a network-syscall error under
-    /// an unrestricted, confined (heel) egress; absent otherwise, so an older
-    /// record and a success are indistinguishable from "no diagnostic".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network_diagnostic: Option<String>,
 }
 
 /// The result's stable id for "a direct socket was refused because only the
 /// proxy is granted".
-///
-/// A code rather than an English sentence: the shell renders it through its own
-/// locale table, and the persisted result stays language-neutral.
 pub const UNPROXIED_DIRECT_SOCKET: &str = "unproxied-direct-socket";
 
 /// The network value for a command that ran WITHOUT a sandbox proxy.
-///
-/// Distinct from `"unrestricted"` on purpose. `unrestricted` is a confined
-/// heel shell with no egress file, where the allow-all proxy still exists and
-/// still refuses ICMP and host-local destinations. `unconfined` means the
-/// shell had no sandbox at all: there was no proxy and no per-connection
-/// policy question, so a workspace `.bsh/egress-allowlist` was never
-/// consulted. The two must not read alike, or a reader concludes the allowlist
-/// was checked and passed.
 pub const NETWORK_UNCONFINED: &str = "unconfined";
 
 /// The network value for a confined heel shell with no egress file declared.
-///
-/// Kept as a constant beside its counterpart so the diagnostic can require
-/// exactly this state and never accept [`NETWORK_UNCONFINED`] as its premise.
 pub const NETWORK_UNRESTRICTED: &str = "unrestricted";
 
 /// The reason a bash result carries when a preset turned the sandbox off.
-///
-/// Plain English rather than an id: the result is read by the model and by the
-/// audit's raw record, and the condition is a policy decision the reader must
-/// be able to see without translating it. The shell's audit detail resolves the
-/// same sentence through its locale table, so both readings agree.
 pub const PRESET_SANDBOX_OFF_REASON: &str = "a preset turned the sandbox off";
 
 /// The reason a bash result carries when the reader switched the sandbox off in
 /// the settings.
-///
-/// The third arm, and the one that WINS over a preset's `sandbox = "heel"`: the
-/// master switch is a machine preference, so it applies whatever the preset in
-/// force asks for. Distinct from both other reasons on purpose - a reader who
-/// sees `sandbox: "none"` must be able to tell the settings switch from a
-/// preset's own widening and from the permission tier's release, because only
-/// the first is one control that turns confinement off everywhere.
 pub const SANDBOX_SETTINGS_OFF_REASON: &str = "the sandbox is turned off in settings";
 
 /// The reason a bash result carries when the full-access permission released
 /// the sandbox (no preset asked for it).
-///
-/// Distinct from [`PRESET_SANDBOX_OFF_REASON`] and
-/// [`SANDBOX_SETTINGS_OFF_REASON`] on purpose: a reader who sees
-/// `sandbox: "none"` must be able to tell a policy choice from the permission
-/// tier that governs every tool in the turn.
 pub const SANDBOX_RELEASED_REASON: &str = "the full-access permission released the sandbox";
 
 /// Remove ANSI control sequences from captured output.
-///
-/// The model reads these streams as text, not as a terminal: a cargo fmt diff
-/// arrives full of SGR colour codes that cost tokens and obscure the diff. The
-/// stripper covers CSI (ESC [ ... final), charset designation (ESC ( B) and
-/// single-character escapes; it is deliberately small because it runs on every
-/// captured command.
 fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -508,9 +363,6 @@ fn strip_ansi(text: &str) -> String {
                 chars.next();
             }
             Some(']') => {
-                // OSC (an operating-system command such as a window title or a
-                // hyperlink): the sequence ends at BEL or at ST (ESC ). Left
-                // alone it leaks the title text into the model's tool result.
                 chars.next();
                 while let Some(next) = chars.next() {
                     if next == '\u{7}' {
@@ -532,20 +384,6 @@ fn strip_ansi(text: &str) -> String {
 }
 
 /// Whether a failed command needs the unproxied-socket explanation.
-///
-/// Fires only when ALL of these hold, so it can never claim a policy refusal:
-///
-/// - the command did not succeed;
-/// - it ran under heel (the confined backend; a full-access command has no
-///   sandbox to blame);
-/// - its egress was UNRESTRICTED (an allowlist or deny-all is a different
-///   story, and those are already explained by the policy);
-/// - its streams carry a network syscall name (sendto, connect, socket) beside
-///   the kernel's EPERM/EACCES wording. A command that merely prints
-///   "Operation not permitted" without a network call does not match.
-///
-/// The scan is bounded: the diagnostic answers a failed command, and a
-/// megabyte of output must not turn one check into a full lowercase copy of it.
 fn unproxied_direct_socket(
     sandbox: &str,
     network: &str,
@@ -577,13 +415,6 @@ fn unproxied_direct_socket(
 }
 
 /// Read one child pipe to the end on its own thread into a shared buffer.
-///
-/// Both pipes are drained while the process is waited for: a command whose
-/// output fills a pipe buffer would otherwise block before it could exit, and a
-/// timeout could never fire. The bytes land in a shared buffer rather than in
-/// the thread's return value, so a caller whose bounded wait expires (a process
-/// the command left behind still holds the pipe open) keeps everything read up
-/// to the drain bound.
 fn drain_pipe<R: std::io::Read + Send + 'static>(
     mut pipe: R,
     sink: Arc<Mutex<Vec<u8>>>,
@@ -607,14 +438,6 @@ fn drain_pipe<R: std::io::Read + Send + 'static>(
 }
 
 /// Wait up to grace for a pipe reader to reach EOF, reporting whether it did.
-///
-/// The wait is the foreground ordering guarantee: the capture is complete only
-/// once the reader has seen EOF, which is why the result is built after it and
-/// never before. It is bounded because a command can leave a process behind
-/// that keeps a pipe open; the caller then keeps everything appended before the
-/// bound instead of holding the turn open. No extra thread is parked on the
-/// abandoned reader, which would otherwise outlive the call by the holder's
-/// whole lifetime.
 fn wait_for_drain(done: Option<&AtomicBool>, grace: std::time::Duration) -> bool {
     let Some(done) = done else {
         return true;
@@ -642,10 +465,6 @@ fn take_capture(sink: &Mutex<Vec<u8>>) -> Vec<u8> {
 }
 
 /// How much of a timed-out command's output the timeout error carries.
-///
-/// The error travels to the model and the transcript, so one pathological
-/// command must not be able to turn a single failure into megabytes; the first
-/// bytes are also the ones that say what the command had started to do.
 const TIMEOUT_EXCERPT: usize = 512;
 
 /// The first [TIMEOUT_EXCERPT] characters of a captured stream, marked when the
@@ -660,12 +479,6 @@ fn timeout_excerpt(bytes: &[u8]) -> String {
 }
 
 /// Feed one child pipe into a job's bounded ring until the pipe closes.
-///
-/// The writer slot is claimed here, in the spawning thread, BEFORE the reader
-/// starts: a waiter that reaps the child can therefore never publish the
-/// settled status in the window where the reader has not started yet. The slot
-/// is released only after the pipe reaches EOF, which is the signal that
-/// publishes a deferred settlement.
 fn pipe_to_jobs<R: Read + Send + 'static>(mut pipe: R, jobs: Arc<JobRegistry>, id: String) {
     let claimed = jobs.claim_writer(&id);
     std::thread::spawn(move || {
@@ -690,9 +503,6 @@ impl Tool for BashTool {
     }
 
     fn description(&self) -> String {
-        // The description names the dialect actually available on this host,
-        // not an assumed sh: Windows resolves Git Bash / WSL or refuses
-        // (issue #311).
         let dialect = crate::shell_backend::resolve()
             .map(|runtime| runtime.dialect().to_string())
             .unwrap_or_else(|_| "no POSIX shell installed".to_string());
@@ -717,11 +527,6 @@ impl Tool for BashTool {
     }
 
     /// The arguments the model must send.
-    ///
-    /// Without this the tool was advertised with an empty parameter schema, so a
-    /// model had no way to know `command` was required and called it with `{}` -
-    /// which the tool then refused. The schema is what makes the call possible,
-    /// not merely a hint.
     fn json_schema(&self) -> Value {
         let mut schema = serde_json::json!({
             "type": "object",
@@ -792,20 +597,12 @@ impl Tool for BashTool {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
         if let Some(policy) = &self.policy {
-            // The boundary is the spawn: the shell starts only in the
-            // workspace, and the command's obvious write targets are checked
-            // against the same policy before a process exists.
             policy.check(&self.name, Action::Spawn, Target::path(cwd.clone()))?;
             for target in write_targets(command, &cwd) {
                 policy.check(&self.name, Action::Write, Target::path(target))?;
             }
         }
 
-        // The second tier, from the spec rather than from the policy: a target
-        // the derived spec marks as forbidden is refused even when the policy
-        // tier's own answer was reached another way. This is the ONLY tier that
-        // denies .git and .bsh writes - heel has no way to carve a deny out of
-        // the workspace grant - so the refusal names the rule that decided it.
         if let Some(spec) = self.sandbox.as_deref() {
             for target in write_targets(command, &cwd) {
                 if let Some(denial) = spec.denies_write(&target) {
@@ -818,11 +615,6 @@ impl Tool for BashTool {
             }
         }
 
-        // The network tier: every endpoint the command literally names is put to
-        // the policy BEFORE a process exists, so a refused connection is a
-        // refusal with a rule rather than a failed command. This is the same
-        // egress question the proxy asks per connection; here it is asked about
-        // a command line, before the kernel tier sees the connection.
         if let Some(policy) = &self.policy {
             self.check_network(policy, command)?;
         }
@@ -841,10 +633,6 @@ impl Tool for BashTool {
             }
         }
 
-        // The spawn gate above is the whole policy boundary for this call. A
-        // background run inherits the turn's principal and is checked here at
-        // spawn time; per-syscall enforcement inside it is the existing
-        // sandbox/lexical boundary, not a new one.
         let background = input
             .get("run_in_background")
             .and_then(|value| value.as_bool())
@@ -901,21 +689,11 @@ impl Tool for BashTool {
             }
         }
         let status = child.wait().map_err(|e| ToolError::Failed(e.to_string()))?;
-        // The result is formed only after the readers reach EOF, so a reader
-        // never sees a stdout/stderr pair that is missing bytes the command
-        // wrote. A reader still alive after the process ended means something
-        // the command left behind holds the pipe; the bound keeps a timeout
-        // from waiting on that process, and the capture so far is kept.
         wait_for_drain(stdout_done.as_deref(), crate::jobs::DRAIN_GRACE);
         wait_for_drain(stderr_done.as_deref(), crate::jobs::DRAIN_GRACE);
         let stdout = take_capture(&stdout_sink);
         let stderr = take_capture(&stderr_sink);
         if timed_out {
-            // A timeout is not a blank failure: it names the command, the bound
-            // it exceeded and the bytes captured before the kill, so a reader
-            // can tell what ran and what it managed to say. The kill above
-            // reaches the whole process group, so the readers reached EOF and
-            // the capture is everything the command wrote before its bound.
             return Err(ToolError::Timeout(format!(
                 "'{}' exceeded its {}s bound and was killed; partial stdout {:?}, partial stderr {:?}",
                 timeout_excerpt(command.as_bytes()),
@@ -957,13 +735,6 @@ const WRITE_COMMANDS: &[&str] = &[
 ];
 
 /// The commands whose arguments name a network endpoint.
-///
-/// Only these are scanned. A URL in some other command's argument is not a
-/// connection - refusing "echo https://example.com" would be a false refusal -
-/// and a command that reaches the network through its own configuration (a
-/// package manager's index, a git remote named in .git/config) names no host
-/// here at all. Those are left to the kernel and to the sandbox's proxy, which
-/// see the connection itself rather than a guess about a command line.
 const NETWORK_COMMANDS: &[&str] = &[
     "curl", "wget", "nc", "ncat", "netcat", "ssh", "scp", "sftp", "telnet", "rsync", "ping",
 ];
@@ -973,11 +744,6 @@ const GIT_NETWORK_SUBCOMMANDS: &[&str] =
     &["clone", "fetch", "pull", "push", "ls-remote", "submodule"];
 
 /// The endpoints a command line literally names, best effort.
-///
-/// A URL with a scheme yields its host and port (443 or 80 by scheme); an ssh
-/// or rsync destination (`user@host:path`) yields its host and port 22. A
-/// host named only inside a config file is not visible here, which is why this
-/// tier is a guard rail: the sandbox's proxy is the enforcement.
 fn network_targets(command: &str) -> Vec<(String, u16)> {
     let tokens = shell_tokens(command);
     let mut targets: Vec<(String, u16)> = Vec::new();
@@ -1042,9 +808,6 @@ fn endpoint_in(token: &str) -> Option<(String, u16)> {
         let (host, port) = split_host_port(authority, default_port)?;
         return Some((host, port));
     }
-    // An ssh/rsync destination: [user@]host:path. A bare "word:word" is a
-    // local path far more often than a host, so the ssh form needs a user or a
-    // dotted name; anything else is left to the sandbox, which sees the socket.
     let (user_host, path) = token.split_once(':')?;
     if path.is_empty() || path.starts_with("//") || user_host.is_empty() {
         return None;
@@ -1080,10 +843,6 @@ fn split_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> 
 }
 
 /// Split a shell line into words and the operators the scan cares about.
-///
-/// This is a lexer, not a shell: it handles quotes and backslash so a quoted
-/// destination is one token, and it keeps redirection and pipeline operators
-/// separate. It does not expand variables, substitutions or globs.
 fn shell_tokens(command: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -1160,12 +919,6 @@ fn push_target(targets: &mut Vec<PathBuf>, token: &str, cwd: &Path) {
 }
 
 /// The paths a command obviously writes to, best effort.
-///
-/// Redirections are checked wherever they appear. The first word of the command
-/// is checked against a small list of writing commands: for `cp`, `mv`, `ln`
-/// and `install` only the destination is taken, for the others every path
-/// argument. Quoting is honoured; variable expansion and interpreters are not,
-/// which is why the spawn gate - not this scan - is the promised boundary.
 fn write_targets(command: &str, cwd: &Path) -> Vec<PathBuf> {
     let tokens = shell_tokens(command);
     let mut targets = Vec::new();
@@ -1443,9 +1196,6 @@ mod tests {
             "the release says why: {result}"
         );
 
-        // The release is the SPAWN, not a release of the policy's write
-        // confinement: a command that names a write outside the workspace is
-        // still refused, and no file appears.
         let error = tool
             .run(&serde_json::json!({
                 "command": format!("echo hi > {}", outside.display())
@@ -1565,23 +1315,10 @@ mod tests {
     }
 
     /// A settled status is a promise that the capture is complete.
-    ///
-    /// The command writes to both pipes and exits immediately, so the waiter
-    /// can observe the exit while a pipe reader is still being scheduled. A
-    /// reader that trusts the status must never see a finished job whose
-    /// output is missing a byte the command wrote; the round number is reported
-    /// because the race only shows on some of the fifty spawns.
     #[test]
     fn a_settled_job_has_all_the_output_its_command_wrote() {
         const ROUNDS: usize = 50;
         for round in 0..ROUNDS {
-            // Two shapes of the same ordering violation. An even round writes
-            // and exits at once, leaving the last bytes buffered in the pipes
-            // when the waiter reaps the child (the flush race the flake
-            // reports). An odd round writes, sleeps briefly, and exits while a
-            // child it started still holds the pipes and is about to write
-            // (the drained-late race): the status must not settle while any
-            // writer can still append.
             let command = if round % 2 == 0 {
                 "printf first; printf last; printf err 1>&2; exit 3"
             } else {
@@ -1613,11 +1350,6 @@ mod tests {
     }
 
     /// A killed job keeps every byte it wrote before the signal.
-    ///
-    /// The command announces itself, then waits: the marker file proves the
-    /// write reached the pipe before the kill, so a Killed status with a
-    /// capture that does not hold it is the ordering bug. The stop must also
-    /// not wait for the rest of the command.
     #[test]
     fn a_killed_job_keeps_the_output_it_wrote_before_the_kill() {
         let dir = tempfile::tempdir().expect("a scratch workspace");
@@ -1659,10 +1391,6 @@ mod tests {
     }
 
     /// A command can exit while a process it started still holds its pipes.
-    ///
-    /// The job must settle with the bytes the command wrote, within the drain
-    /// bound, and the capture must not change afterwards: the late writer's
-    /// output belongs to no settled job and is refused.
     #[test]
     fn a_job_whose_pipe_outlives_its_process_settles_with_what_it_wrote() {
         let registry = Arc::new(crate::jobs::JobRegistry::new());
@@ -1699,9 +1427,6 @@ mod tests {
     }
 
     /// A 200 KB command fills the ring before the status settles.
-    ///
-    /// The ring holds the tail, so "complete" at settle means exactly the last
-    /// cap bytes were appended; a short ring is the drain lagging the exit.
     #[test]
     fn a_large_output_job_settles_with_a_full_ring() {
         let written = 200_000usize;
@@ -1737,10 +1462,6 @@ mod tests {
     }
 
     /// A timeout settles even when the command left a process holding the pipe.
-    ///
-    /// Killing the shell leaves its background child alive with the inherited
-    /// pipes, so an unbounded join would hold the turn open for that child's
-    /// whole life. The call must report its timeout at the drain bound instead.
     #[test]
     fn a_timed_out_command_settles_without_waiting_for_a_leftover_holder() {
         let dir = tempfile::tempdir().expect("a scratch workspace");
@@ -2007,9 +1728,7 @@ mod tests {
         );
     }
 
-    // =====================================================================
     // The sandbox seam: one spec, two callers, measured observables.
-    // =====================================================================
 
     /// A compiled policy for one root and permission, plus an egress allowlist.
     fn sandbox_policy(
@@ -2064,9 +1783,6 @@ mod tests {
 
     /// A shell tool confined by a spec derived from the policy.
     fn sandboxed_tool(root: &std::path::Path, permission: &str, egress: &[&str]) -> BashTool {
-        // One spelling, as the shell wires it: the policy compares the spawn's
-        // cwd against its own root, so a symlinked temp root must not be given
-        // two names.
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let policy = sandbox_policy(&root, permission, egress);
         let spec = std::sync::Arc::new(crate::sandbox::SandboxSpec::for_policy(
@@ -2185,11 +1901,6 @@ mod tests {
             !dir.path().join("ran-root.txt").exists(),
             "a payload written into the workspace was executed: {payload}"
         );
-        // The outer shell's own exit code is masked by the trailing echo, so the
-        // named refusal is the kernel's, not the shell's. macOS says "Operation
-        // not permitted" and Linux says "Permission denied" for the same
-        // refusal, so the assertion is on the kind of error rather than one
-        // kernel's wording.
         let stderr = payload["stderr"]
             .as_str()
             .unwrap_or_default()
@@ -2381,9 +2092,6 @@ mod tests {
             "no spec means no proxy: this is not the allow-all PROXY state"
         );
 
-        // The distinction that matters: a policy that DECLARES an allowlist,
-        // paired with an unconfined spec, must not report `allowlist` or
-        // `unrestricted`. Nothing enforced it, so the result says so.
         let dir = sandbox_workspace();
         let root = dir.path().canonicalize().expect("a canonical root");
         let policy = sandbox_policy(&root, "workspace-write", &["203.0.113.7"]);
@@ -2415,10 +2123,6 @@ mod tests {
     }
 
     /// A non-loopback address of this host.
-    ///
-    /// heel's proxy refuses to forward to a host-local address, so a loopback
-    /// listener cannot prove an allow case; a listener on the host's LAN
-    /// address can, because that is not loopback or link-local.
     fn host_lan_address() -> Option<String> {
         // macOS names interfaces; Linux asks the kernel for the first address a
         // non-loopback interface carries.
@@ -2628,9 +2332,6 @@ mod tests {
     fn an_unrestricted_heel_sandbox_explains_a_kernel_refused_ping() {
         let dir = sandbox_workspace();
         let tool = sandboxed_unrestricted_tool(dir.path(), "workspace-write");
-        // BOUNDED probe: the test is about the sandbox's prompt refusal, not
-        // about how long a host that silently drops ICMP makes ping wait. The
-        // wait cap is milliseconds on macOS and seconds elsewhere.
         let ping = if cfg!(target_os = "macos") {
             "ping -c 1 -W 2000 1.1.1.1"
         } else {

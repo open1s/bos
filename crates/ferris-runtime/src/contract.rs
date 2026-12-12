@@ -1,9 +1,4 @@
 //! Runtime-neutral invocation contract.
-//!
-//! The manager never knows whether a package is Rust, a declared file tree or a
-//! process. It knows a runtime can list its tools and answer a call, and it
-//! passes the extension id and a correlation id so every runtime reports the
-//! same diagnostics. Concrete runtimes live in this module's children.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -215,9 +210,6 @@ pub struct CallContext {
     /// The workspace open for this call, used for scoped authorization.
     pub workspace: Option<PathBuf>,
     /// The session whose turn invoked the call, when one exists.
-    ///
-    /// A tool that acts on a turn (a task, a delegation) needs the session it
-    /// belongs to; a workspace alone cannot name it.
     pub session: Option<String>,
     /// The call's wall-clock ceiling.
     pub timeout_ms: u64,
@@ -298,11 +290,6 @@ pub trait Runtime: Send + Sync {
     }
 
     /// Whether this handle has been terminally shut down.
-    ///
-    /// A shut-down runtime refuses every call and cannot be reactivated, so a
-    /// holder that kept the handle across a host rebuild (a mounted panel, a
-    /// cached tool) can tell that it is stale before paying for a call. The
-    /// default is `false`: only a wrapper that owns a shutdown flag answers.
     fn is_shutdown(&self) -> bool {
         false
     }
@@ -336,9 +323,6 @@ pub trait Runtime: Send + Sync {
     }
 
     /// Invoke one tool and forward runtime progress notifications.
-    ///
-    /// A runtime that cannot stream ignores the sender and returns the same
-    /// result as call_tool_result.
     async fn call_tool_progress(
         &self,
         name: &str,
@@ -371,10 +355,6 @@ pub trait Runtime: Send + Sync {
     }
 
     /// Deliver one observe hook batch to this runtime.
-    ///
-    /// The payload is `{"point": "...", "batch": [...]}`; a runtime that does
-    /// not implement hooks refuses, and the host logs that refusal rather than
-    /// pretending the package was attached.
     async fn hook(&self, point: &str, _payload: Value) -> Result<(), ExtensionError> {
         Err(ExtensionError::UnsupportedRuntime {
             kind: format!("{} hook {point}", self.kind()),
@@ -382,22 +362,12 @@ pub trait Runtime: Send + Sync {
     }
 
     /// The typed services this runtime publishes (issue #302).
-    ///
-    /// Only a first-party (Rust) runtime can supply a typed service value; a
-    /// guest runtime returns none. The host publishes each through the
-    /// activation's provide_service, which enforces the manifest declaration.
     fn provided_services(&self) -> Vec<ProvidedService> {
         Vec::new()
     }
 }
 
 /// A typed service a first-party runtime publishes (issue #302).
-///
-/// The publication is a closure that captures the concrete-typed value, so the
-/// registry keys it by the value's real TypeId and a consumer can acquire it
-/// back as that same type (a type-erased value here would lose the TypeId).
-/// The name/contract/version/scope must match a provides declaration in the
-/// extension's manifest; the host enforces that before publishing.
 pub struct ProvidedService {
     /// Stable service name.
     pub name: String,
@@ -550,10 +520,6 @@ pub fn render_template(template: &str, arguments: &Value) -> String {
 }
 
 /// Load the tool descriptors for every tool a manifest declares.
-///
-/// The file name is the full contribution id, so 'git.status' is
-/// 'tools/git.status.json'. The full id is used rather than its last segment
-/// because two contributions in one package may share a leaf name.
 pub fn load_tool_descriptors(
     root: &Path,
     manifest: &Manifest,
@@ -616,17 +582,8 @@ pub fn load_tool_descriptors(
 }
 
 /// A runtime wrapper that runs activation once, on first use.
-///
-/// The host builds an agent synchronously, while activation may need async I/O
-/// (a wasm compile, a process handshake). Wrapping every runtime in this cell
-/// keeps the build path synchronous and still gives the runtime one activation
-/// per process rather than one per call.
 pub struct LazyRuntime {
     /// The extension the wrapped runtime serves, named in its errors.
-    ///
-    /// Without it every activation or shutdown failure reported by a wrapped
-    /// runtime was attributed to `lazy`, which is the adapter and not a
-    /// package, so the message could not name the one thing a reader can act on.
     id: String,
     inner: Arc<dyn Runtime>,
     /// Whether the inner runtime is currently activated. A plain bool under an
@@ -642,10 +599,6 @@ pub struct LazyRuntime {
 
 impl LazyRuntime {
     /// Wrap one runtime, naming the extension it serves.
-    ///
-    /// The id is what a life-cycle failure reports, so a shutdown or a failed
-    /// activation reads as `extension <id> runtime error: ...` instead of
-    /// naming the adapter.
     pub fn new(id: impl Into<String>, inner: Arc<dyn Runtime>) -> Self {
         Self {
             id: id.into(),
@@ -658,11 +611,6 @@ impl LazyRuntime {
     }
 
     /// Activate once, with a bounded exponential backoff between retries.
-    ///
-    /// The first attempt is immediate. After a failure the next attempt waits
-    /// 50 ms, then 100 ms, then 200 ms, capped at 400 ms, so a package whose
-    /// startup dependency is briefly unavailable recovers without a hot loop and
-    /// without unbounded delay.
     async fn ensure(&self) -> Result<(), ExtensionError> {
         if self.shutdown.load(Ordering::SeqCst) {
             return Err(ExtensionError::Runtime {
@@ -717,13 +665,6 @@ impl Runtime for LazyRuntime {
     }
 
     /// Forward the runtime's materialized skills directory.
-    ///
-    /// A runtime that materializes skills at activation (Cordis does: the
-    /// package registers them from `apply(ctx)` and the runtime writes each as a
-    /// `SKILL.md`) advertises the directory here. Dropping the forward made
-    /// `skills_dir()` answer the trait default `None` for every package the
-    /// factory wraps, so the host fell back to the file-based `skills/` form and
-    /// a runtime-registered skill never reached the agent.
     fn skills_dir(&self) -> Option<PathBuf> {
         self.inner.skills_dir()
     }
@@ -824,10 +765,6 @@ impl Runtime for LazyRuntime {
     }
 
     /// Deliver an observe-hook batch to the wrapped runtime.
-    ///
-    /// The host's only hook path is a factory-wrapped runtime, so this method
-    /// is the difference between a package that declared `http.exchange`
-    /// receiving its batches and one that silently receives nothing.
     async fn hook(&self, point: &str, payload: Value) -> Result<(), ExtensionError> {
         let _lifecycle = self.lifecycle.read().await;
         self.ensure().await?;
@@ -1101,12 +1038,6 @@ tools = ["echo", "greet"]
     }
 
     /// The wrapper must forward every seam the host drives.
-    ///
-    /// The host only sees factory-wrapped runtimes, so a method the wrapper
-    /// answers with the trait default is a method no package can receive: the
-    /// observe worker got "not implemented" for every batch and a package that
-    /// declared `http.exchange` captured nothing while its panel and tools
-    /// worked.
     #[tokio::test]
     async fn a_lazy_wrapper_forwards_hooks_and_declarative_contributions() {
         let inner = Arc::new(Forwarding {
@@ -1129,10 +1060,6 @@ tools = ["echo", "greet"]
     }
 
     /// A shut-down wrapper is terminal and names its extension.
-    ///
-    /// A mounted panel keeps this handle across a host rebuild, so the message
-    /// it shows is the whole diagnosis: `lazy` is the adapter and names
-    /// nothing a reader can act on, while the package id does.
     #[tokio::test]
     async fn a_shut_down_lazy_wrapper_names_its_extension_and_never_revives() {
         let inner = Arc::new(CountingRuntime {

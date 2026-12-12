@@ -1,8 +1,4 @@
 //! Host-neutral construction of the standard runtimes.
-//!
-//! The host supplies ports and gets back the legacy runtime plus its tool and
-//! declarative contribution projections. This keeps every concrete runtime
-//! constructor out of the host adapter.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -114,9 +110,6 @@ pub fn build(
                 ports.trust,
                 Arc::clone(&ports.events),
             )?;
-            // An on-demand server is not started during host construction. Its
-            // tools and contributions are discovered when the agent build
-            // activates it, not when the store is merely scanned.
             let (tools, contributions) = if manifest.runtime.startup == StartupPolicy::OnDemand {
                 (Vec::new(), DeclarativeContributions::default())
             } else {

@@ -1,42 +1,4 @@
 //! The Host that serves a workspace this connection was not started in.
-//!
-//! An ACP client is started per folder, and so is the Host: `bsh acp` resolves
-//! the folder it was launched in, and the Host it talks to serves that folder
-//! and no other ([`crate::runtime::embed`] starts one, or the launch attaches to
-//! the one already running for it). A session, however, belongs to the folder
-//! that created it - its document lives in that folder's `.bsh/sessions`, its
-//! store is that folder's - so the editor's *current* folder is the wrong place
-//! to look for a session the reader left behind when they switched projects.
-//!
-//! This module is the answer to that mismatch: a session names a folder, and a
-//! folder's Host is reached on demand, whichever folder the process happens to
-//! serve. The scenario it exists for, end to end:
-//!
-//! 1. the editor opens folder `a` and creates session `s`; `bsh acp` for `a`
-//!    starts the Host for `a`, which writes `s` into `a/.bsh/sessions`;
-//! 2. the editor is closed and opened again in folder `b`; ACP asks the `b`
-//!    connection to `session/load` `s` - the session the editor had open;
-//! 3. `b`'s Host has never heard of `s`. The load is answered by `a`'s Host
-//!    instead: it is started (or attached to) for `a` on the way, and this
-//!    connection's frames and commands for `s` go there from then on.
-//!
-//! One connection therefore speaks for several Hosts, and which one a frame or
-//! a command belongs to is decided by the session id - the Host is looked up per
-//! session, never per connection. Everything else stays as it was: the folder
-//! the process serves is still the one `session/new` creates in and the one an
-//! ACP `cwd` is checked against.
-//!
-//! **Which folders are searched.** A Host's own durable records name them: the
-//! workspace data directories under the machine's data root carry the root they
-//! serve ([`crate::runtime::workspace_record`]), and the window's settings
-//! registry names the folders it registered. A folder in neither has never been
-//! served on this machine, so no session of it can exist.
-//!
-//! **Cost.** A session of the folder this process serves - the ordinary case -
-//! never reaches this module: [`Server`](super::server::Server) keeps its own
-//! connection for those and calls [`Workspaces::home`] only when that folder
-//! does not hold the session. Nothing is started for a load that turns out to
-//! be unknown everywhere.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
@@ -58,26 +20,12 @@ pub(crate) struct Home {
 }
 
 /// The way a connection reaches the folders it was not started in.
-///
-/// A trait rather than a concrete type so the adapter can be handed something
-/// that answers "no folder serves this session" - which is exactly what a
-/// connection started for the folder it serves needs most of the time, and what
-/// every test in [`super::server`] gets.
 pub(crate) trait Workspaces {
     /// The Host that serves `session`'s folder, opened or attached on the way.
-    ///
-    /// `Ok(None)` means no folder known to this machine holds the session;
-    /// `Err` means one does and its Host could not be reached, and the message
-    /// says why.
     fn home(&mut self, session: SessionId) -> Result<Option<Home>, String>;
 }
 
 /// The answer for a connection that serves one folder and nothing else.
-///
-/// A session outside that folder is unknown to it, which is the behaviour
-/// before this module existed and still the right one when the caller has no
-/// business opening a second Host - the adapter's own tests, which have one
-/// folder and one Host and no launch behind them.
 #[cfg(test)]
 pub(crate) struct Local;
 
@@ -119,12 +67,6 @@ impl WorkspaceHosts {
     }
 
     /// The folder whose `.bsh/sessions` holds `session`.
-    ///
-    /// The list read at startup is tried first, then re-read once: an editor
-    /// that created the folder's first session after this connection started -
-    /// the ordinary case, since the `bsh acp` launch and the session it loads
-    /// are seconds apart at most - is in the records by then, and a created
-    /// session is only visible once the Host that created it has written it.
     fn holder(&mut self, session: SessionId) -> Option<PathBuf> {
         for pass in 0..2 {
             if let Some(root) = self.roots.iter().find(|root| holds(root, session)) {
@@ -159,9 +101,6 @@ impl Workspaces for WorkspaceHosts {
                 frames: None,
             }));
         }
-        // The folder's own configuration, built exactly as `bsh acp` in that
-        // folder builds it: one data directory per folder, so this cannot reach
-        // a Host that serves anything else.
         let config = crate::runtime::cli::workspace_config_under(&self.base, &root)?;
         let data_dir = config.data_dir.clone();
         match Authority::open(config).map_err(|error| {
@@ -197,12 +136,6 @@ impl Workspaces for WorkspaceHosts {
 
 impl Drop for WorkspaceHosts {
     /// Stop the Hosts this connection started.
-    ///
-    /// An embedded Host lives as long as its owner's process, and this process
-    /// is the owner of the ones it started: leaving them running would keep a
-    /// Host - and its executor, and its data directory lock - alive after the
-    /// editor that caused it was closed, so the next launch in that folder
-    /// would attach to a Host nobody drains.
     fn drop(&mut self) {
         for host in self.started.drain(..) {
             host.stop();
@@ -223,9 +156,6 @@ mod tests {
     use crate::runtime::workspace_record::WorkspaceRecord;
 
     /// A folder this machine has served, holding one session document.
-    ///
-    /// The record is what a Host writes on the way up and what a later lookup
-    /// reads, so it is written here rather than by starting a Host.
     fn served_folder(base: &Path, name: &str, session: SessionId) -> PathBuf {
         let root = base.join(name);
         let sessions = crate::store::sessions_dir(&root);

@@ -1,27 +1,4 @@
 //! The lane strip's geometry.
-//!
-//! The trajectory lanes (Input / Model / Tools) share ONE time axis, built from
-//! the union of every lane's events, so a block's left edge is the instant its
-//! event started and its width is how long it took. Both are fractions of the
-//! lane width, which is what lets the renderer place a block without knowing the
-//! measured track width at layout time; the tests multiply the fractions by the
-//! measured track to pin the pixel geometry.
-//!
-//! A record is never dropped: an event without a start is placed at the nearest
-//! known instant in its lane, and an event without a duration keeps the
-//! renderer's two-pixel floor. Those two fallbacks are the only cases where the
-//! geometry is an approximation, and they are marked where they are applied.
-//! Against a very long log, adjacent records merge into one block that spans
-//! them ("decimate"): the strip is 50px tall, so past a few hundred blocks it
-//! can only paint density, and one element per record made every frame cost the
-//! whole history.
-//!
-//! A fraction alone cannot tell whether the pixel floor still fits before the
-//! end of the track, so the renderer measures the track once per layout pass and
-//! asks [`block_box`] for the final pixel box. That box obeys one invariant for
-//! every block: `x + width <= track_w`. A floor that would cross the end shifts
-//! the block left instead of growing past it, so a block on the very last
-//! instant is still visible and still inside.
 
 /// One event as the lane strip needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,9 +14,6 @@ pub(crate) struct LaneRecord {
 }
 
 /// The time domain every lane is drawn against.
-///
-/// Built from the union of all lanes, never from one lane alone: that is what
-/// makes two events that started together line up vertically across lanes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TimeAxis {
     /// The earliest recorded start across every lane.
@@ -50,9 +24,6 @@ pub(crate) struct TimeAxis {
 
 impl TimeAxis {
     /// The union of every lane's clock, or `None` when no event has a start.
-    ///
-    /// `None` is not an empty strip: the caller falls back to record order, so a
-    /// log recorded before timestamps existed still draws every event.
     pub(crate) fn across(lanes: &[&[LaneRecord]]) -> Option<Self> {
         let mut start: Option<u64> = None;
         let mut end: Option<u64> = None;
@@ -73,10 +44,6 @@ impl TimeAxis {
     }
 
     /// The axis length in milliseconds.
-    ///
-    /// Floored at one so a run where every event shares an instant still has a
-    /// divisor; every block then sits at zero and the renderer's minimum width
-    /// keeps it visible.
     pub(crate) fn span_ms(self) -> u64 {
         self.end.saturating_sub(self.start).max(1)
     }
@@ -106,13 +73,6 @@ pub(crate) struct LaneBlock {
 }
 
 /// Place one lane on the shared axis.
-///
-/// Every record produces exactly one block, in log order, so the caller can
-/// pair each block with the row it stands for. A missing START is placed at the
-/// nearest known instant in the lane - the previous timed event, else the next
-/// one, else the axis start - because dropping the row would hide a real event.
-/// A missing DURATION contributes zero width here; the renderer raises that to
-/// its two-pixel floor so the block stays a control.
 pub(crate) fn time_lane(lane: &[LaneRecord], axis: TimeAxis) -> Vec<LaneBlock> {
     // The first timed event at or after each slot, so an untimed record with no
     // preceding clock still lands beside its neighbours rather than at zero.
@@ -144,10 +104,6 @@ pub(crate) fn time_lane(lane: &[LaneRecord], axis: TimeAxis) -> Vec<LaneBlock> {
                 index: record.index,
                 turn: record.turn,
                 x,
-                // An event with no start was placed by approximation, so its
-                // duration can reach past the axis end. Clamping the WIDTH (never
-                // the left edge) keeps it inside the lane without moving the
-                // position the fallback chose.
                 width: if x + width > 1.0 {
                     (1.0 - x).max(0.0)
                 } else {
@@ -159,21 +115,9 @@ pub(crate) fn time_lane(lane: &[LaneRecord], axis: TimeAxis) -> Vec<LaneBlock> {
 }
 
 /// The most blocks one lane draws.
-///
-/// The strip is 50px tall and a few hundred pixels wide, so a lane cannot show
-/// more than this many distinct marks; every element past the cap was a div the
-/// reader could not tell apart from its neighbour, paid on every repaint.
 pub(crate) const MAX_LANE_BLOCKS: usize = 480;
 
 /// Merge adjacent records until a lane fits MAX_LANE_BLOCKS.
-///
-/// Each output record stands for a contiguous slice of the input: it keeps the
-/// slice's FIRST index, the earliest start and the end of the latest finisher,
-/// so the merged block spans exactly the instants its records did and the lane
-/// still covers the same axis. Merging is a PAINT decision only: the lane
-/// resolves a press against the full projection ([lane_hit]), so every record in
-/// a merged block is still reachable. A lane at or under the cap is returned
-/// unchanged, which is every ordinary session.
 pub(crate) fn decimate(lane: &[LaneRecord]) -> std::borrow::Cow<'_, [LaneRecord]> {
     if lane.len() <= MAX_LANE_BLOCKS {
         return std::borrow::Cow::Borrowed(lane);
@@ -208,14 +152,6 @@ pub(crate) fn decimate(lane: &[LaneRecord]) -> std::borrow::Cow<'_, [LaneRecord]
 }
 
 /// The record a press at `fraction` selects from one lane's blocks.
-///
-/// The strip paints decimated buckets, but a press must reach every record, so
-/// the caller passes the FULL projection. Blocks overlap when events overlap; a
-/// later block is a later child and paints over the earlier one, so the last
-/// match wins. A press in a gap (an idle stretch, or between two tiny blocks)
-/// lands on the nearest block rather than on nothing, and `floor` is the
-/// renderer's pixel floor as a fraction, so a zero-duration block is still
-/// pressable.
 pub(crate) fn lane_hit(blocks: &[LaneBlock], fraction: f32, floor: f32) -> Option<usize> {
     let fraction = fraction.clamp(0.0, 1.0);
     let inside = blocks.iter().rev().find(|block| {
@@ -231,10 +167,6 @@ pub(crate) fn lane_hit(blocks: &[LaneBlock], fraction: f32, floor: f32) -> Optio
 }
 
 /// One block's final pixel box inside a lane track.
-///
-/// Both fields are pixels from the track's content left edge. The renderer
-/// draws the block at this origin and width, so the box's own invariant is the
-/// painted one: `x + width <= track_w` for every block, in every mode.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BlockBox {
     /// The block's left edge, in pixels from the track's content left edge.
@@ -244,15 +176,6 @@ pub(crate) struct BlockBox {
 }
 
 /// Fit one block's pixel box inside a track of `track_w` pixels.
-///
-/// `x` and `width` are fractions of the track; `floor` is the minimum
-/// drawn width in pixels (the renderer's two-pixel floor). The width is first
-/// clamped to the room left before the axis end, then raised to the floor, so
-/// the only way it can still reach past the end is the floor itself. That last
-/// pixel is recovered by shifting the block LEFT, never by letting it paint
-/// over the track edge: a block standing on the very last instant stays fully
-/// visible. A width larger than the track (a floor on a track narrower than
-/// two pixels) is fitted to the track instead.
 pub(crate) fn block_box(x: f32, width: f32, track_w: f32, floor: f32) -> BlockBox {
     let track_w = track_w.max(0.0);
     let x = x.clamp(0.0, 1.0);
@@ -263,10 +186,6 @@ pub(crate) fn block_box(x: f32, width: f32, track_w: f32, floor: f32) -> BlockBo
 }
 
 /// Fit a block that is PLACED by time but drawn at a fixed pixel width.
-///
-/// The equal-width readings keep the event's instant as the left edge and
-/// override only the width. The fixed width still has to fit: an 8px block on
-/// the last instant is shifted left by 8px rather than hanging over the track.
 pub(crate) fn fixed_box(x: f32, width: f32, track_w: f32) -> BlockBox {
     let track_w = track_w.max(0.0);
     fit_box(x.clamp(0.0, 1.0) * track_w, width, track_w)
@@ -283,10 +202,6 @@ fn fit_box(x: f32, width: f32, track_w: f32) -> BlockBox {
 }
 
 /// Equal shares, one slot per record, for the modes that are not a clock.
-///
-/// This is the fallback for a Duration strip whose session carries no start
-/// timestamps at all: every event still draws, in record order, instead of the
-/// strip going blank.
 pub(crate) fn equal_lane(lane: &[LaneRecord]) -> Vec<LaneBlock> {
     let count = lane.len();
     if count == 0 {

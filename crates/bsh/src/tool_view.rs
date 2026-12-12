@@ -1,19 +1,4 @@
 //! Declarative model-facing projections for the built-in tools.
-//!
-//! The runtime, the audit log and the UI keep a tool's whole payload. The model
-//! is sent only the part that can change its next call, because a host path, a
-//! duration or a status word the envelope already carries costs tokens on every
-//! turn and teaches the model nothing.
-//!
-//! A projection is declared here as data, not as code: [Field] selects a
-//! dot-path of the payload, renames it, and can elide it when its value carries
-//! no information ([Keep]). Nothing is synthesized: a path that is absent
-//! contributes no key, so a view can never invent a fact.
-//!
-//! [wrap] is the one adapter the host installs: a tool with a declared view is
-//! wrapped so the engine's model_view seam returns the projection, while every
-//! other trait method (including run) is forwarded unchanged. A tool with no
-//! view, and every extension or MCP tool, is handed back as-is.
 
 use std::sync::Arc;
 
@@ -32,10 +17,6 @@ pub(crate) struct Field {
 }
 
 /// The per-field elision rule of one projection.
-///
-/// Elision is a property of the field's VALUE, not of its presence: a path that
-/// is missing always emits nothing, while a present value is kept only when the
-/// rule says it carries a fact.
 #[derive(Clone, Copy)]
 pub(crate) enum Keep {
     /// Emit the value whatever it is.
@@ -51,10 +32,6 @@ pub(crate) enum Keep {
 }
 
 /// Build a projection by selecting fields from a payload.
-///
-/// A missing path emits nothing. The result is always an object; it is empty
-/// only when no selected field was present and kept, which the gate test rules
-/// out for every built-in view.
 pub(crate) fn project(payload: &Value, fields: &[Field]) -> Value {
     let mut object = Map::new();
     for field in fields {
@@ -111,17 +88,11 @@ macro_rules! projection {
     };
 }
 
-// The shell. A failed command is an error envelope, which carries no data, so
-// the view describes a command that ran: its output and, when the call ran
-// unconfined, why.
 projection!(view_bash {
     "stdout" => "stdout": Keep::NonEmpty,
     "stderr" => "stderr": Keep::NonEmpty,
     "exit_code" => "exit_code": Keep::NonZero,
     "sandbox_reason" => "sandbox_reason": Keep::NonEmpty,
-    // Audit reads these two from the stored result. A confined call is the
-    // norm and says nothing to the model; an unconfined one is exactly the
-    // fact the audit exists to show.
     "sandbox" => "sandbox": Keep::Not("heel"),
     "network" => "network": Keep::Not("deny-all"),
 });
@@ -212,11 +183,6 @@ projection!(view_grep {
     "hint" => "hint": Keep::NonEmpty,
 });
 
-// Code intelligence. One view covers every action: a search returns hits, an
-// inspect returns the explained node and its neighbour lists (or the tree/ast/
-// compare shape), the diagnostics return their own rows, an export returns the
-// serialized graph, and a missing key is simply absent. workspaceId and root are
-// host identity, not answers.
 projection!(view_codel {
     "path" => "path": Keep::Always,
     "hits" => "hits": Keep::Always,
@@ -302,9 +268,6 @@ projection!(view_job_kill {
     "status" => "status": Keep::Always,
 });
 
-// Automation tasks. applies is the one sentence that says the change lands
-// when the turn ends, so it survives; session_id names the only session the
-// task can run in, which a later call may need to match.
 projection!(view_schedule_create {
     "id" => "id": Keep::Always,
     "name" => "name": Keep::Always,
@@ -396,9 +359,25 @@ projection!(view_subagent_result {
     "note" => "note": Keep::NonEmpty,
 });
 
+// A message sent: the address it went to, the state of the exchange, and - when
+// the send waited - the answer, which is the field the turn acts on.
 projection!(view_send_message {
+    "to" => "to": Keep::Always,
     "subagent_id" => "subagent_id": Keep::Always,
     "status" => "status": Keep::Always,
+    "reply" => "reply": Keep::NonEmpty,
+    "task" => "task": Keep::NonEmpty,
+    "state" => "state": Keep::NonEmpty,
+    "error" => "error": Keep::NonEmpty,
+    "note" => "note": Keep::NonEmpty,
+});
+
+projection!(view_messages {
+    "address" => "address": Keep::Always,
+    "messages" => "messages": Keep::Always,
+    "roster" => "roster": Keep::Always,
+    "peers" => "peers": Keep::Always,
+    "peer_mail" => "peer_mail": Keep::Always,
     "note" => "note": Keep::NonEmpty,
 });
 
@@ -457,6 +436,10 @@ projection!(view_federation_peers {
 projection!(view_federation_delegation {
     "target" => "target": Keep::Always,
     "delegation" => "delegation": Keep::Always,
+    // A mail answer settles a peer-owned task, so its id and the objective it
+    // carried are what the next call names.
+    "task" => "task": Keep::NonEmpty,
+    "objective" => "objective": Keep::NonEmpty,
     "state" => "state": Keep::Always,
     "terminal" => "terminal": Keep::Always,
     "executable" => "executable": Keep::Always,
@@ -485,21 +468,11 @@ projection!(view_federation_cleanup {
 });
 
 /// The identity view for mcp_gateway.
-///
-/// The gateway is a pass-through: an action=list result is bsh's own tool
-/// catalogue, while an action=call result is an arbitrary third-party MCP
-/// payload whose shape bsh does not own. Projecting it here would drop data a
-/// server chose to send, so the payload is forwarded whole.
 fn view_mcp_gateway(payload: &Value) -> Value {
     payload.clone()
 }
 
 /// The identity view for federation_capabilities.
-///
-/// This family member is declared but its dispatch arm is not implemented in
-/// this build (the family's execute match refuses the name), so its payload
-/// shape cannot be confirmed from a producer. An identity view keeps whatever
-/// a later implementation returns instead of dropping every field of it.
 fn view_federation_capabilities(payload: &Value) -> Value {
     payload.clone()
 }
@@ -530,6 +503,7 @@ pub(crate) const VIEW_TOOLS: &[&str] = &[
     "job_output",
     "list_dir",
     "mcp_gateway",
+    "messages",
     "patch_surface",
     "present_surface",
     "read_file",
@@ -558,13 +532,7 @@ pub(crate) const VIEW_TOOLS: &[&str] = &[
 ];
 
 /// The one table mapping a built-in tool name to its model-facing view.
-///
-/// None means the tool declares no view; the engine then sends its payload
-/// unchanged, which is the safe answer for a tool this host does not own.
 pub(crate) fn view_for(name: &str) -> Option<fn(&Value) -> Value> {
-    // The declared roster is the gate: a name outside it has no view even if
-    // the match below somehow grew an arm for it, so the table cannot expand
-    // by accident.
     if !VIEW_TOOLS.contains(&name) {
         return None;
     }
@@ -592,6 +560,7 @@ pub(crate) fn view_for(name: &str) -> Option<fn(&Value) -> Value> {
         "job_output" => view_job_output,
         "list_dir" => view_list_dir,
         "mcp_gateway" => view_mcp_gateway,
+        "messages" => view_messages,
         "patch_surface" => view_patch_surface,
         "present_surface" => view_present_surface,
         "read_file" => view_read_file,
@@ -622,11 +591,6 @@ pub(crate) fn view_for(name: &str) -> Option<fn(&Value) -> Value> {
 }
 
 /// Wrap one built-in tool so its result payload reads through [view_for].
-///
-/// A tool with no declared view is returned unchanged, so an unrecognized tool
-/// keeps its current behavior at no cost. Every method except model_view is
-/// forwarded to the wrapped tool: this adapter changes what the MODEL reads,
-/// never what any other reader or the tool itself does.
 pub(crate) fn wrap(tool: Arc<dyn agent::tools::Tool>) -> Arc<dyn agent::tools::Tool> {
     match view_for(tool.name()) {
         Some(view) => Arc::new(ViewedTool { inner: tool, view }),
@@ -697,10 +661,6 @@ impl Tool for ViewedTool {
 }
 
 /// Wrap an asynchronous built-in with its declared view.
-///
-/// The async builtins register through a different agent seam than the bundled
-/// ones, so the adapter exists in both flavors. A tool with no view, including
-/// every extension or MCP tool, is returned unchanged.
 pub(crate) fn wrap_async(tool: Arc<dyn AsyncTool>) -> Arc<dyn AsyncTool> {
     match view_for(tool.name()) {
         Some(view) => Arc::new(ViewedAsyncTool { inner: tool, view }),
@@ -807,7 +767,7 @@ mod tests {
     use serde_json::json;
 
     /// The full built-in roster, in the order the metadata table declares it.
-    const BUILTINS: [&str; 48] = [
+    const BUILTINS: [&str; 49] = [
         "patch",
         "ask_user",
         "bash",
@@ -831,6 +791,7 @@ mod tests {
         "job_output",
         "list_dir",
         "mcp_gateway",
+        "messages",
         "patch_surface",
         "present_surface",
         "read_file",

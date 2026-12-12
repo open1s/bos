@@ -145,9 +145,6 @@ pub enum StreamTokenWrapper {
 impl StreamTokenWrapper {
     /// Wrap an owned [`StreamToken`](react::llm::StreamToken), moving its
     /// buffers instead of copying them.
-    ///
-    /// Streaming runs this once per token, so the move matters: the borrowed
-    /// [`StreamTokenWrapper::new`] has to clone the text.
     pub fn from_token(token: react::llm::StreamToken) -> Self {
         match token {
             react::llm::StreamToken::Text(s) => StreamTokenWrapper::Text(s),
@@ -495,10 +492,6 @@ impl PluginRegistry {
     }
 
     /// Run `on_stream_token` over a list the caller snapshotted.
-    ///
-    /// A stream token arrives per chunk; cloning the plugin vector for each
-    /// one would allocate on the streaming hot path, so the stream snapshots
-    /// the list once and calls this instead.
     pub(crate) async fn on_stream_token_with(
         plugins: &[Arc<dyn AgentPlugin>],
         mut token: StreamTokenWrapper,

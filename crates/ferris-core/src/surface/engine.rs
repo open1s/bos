@@ -1,9 +1,4 @@
 //! Instance ownership: identity, generation, revision and refusal rules.
-//!
-//! The engine is the sync state machine for one surface instance. It is not a
-//! second runtime: the execution lifecycle of a provider belongs to the
-//! runtime that hosts it (cordis-rs), and this engine holds only what a
-//! renderer needs to decide whether a frame, patch or action is current.
 
 use std::collections::BTreeMap;
 use std::fmt;

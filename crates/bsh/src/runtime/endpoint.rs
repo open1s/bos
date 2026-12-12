@@ -1,10 +1,4 @@
 //! Endpoint discovery record (RFC-015).
-//!
-//! A client finds the Host through `<data_dir>/runtime.json`, then validates
-//! the Host's identity against `Welcome.instance_id` before trusting the
-//! connection. The record is a hint, never an authority: the directory it names
-//! is owner-only and the Host re-derives the caller's identity from the
-//! connection file's owner.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -137,9 +131,6 @@ impl Endpoint {
     }
 }
 
-// A Host always runs under the user's default umask for these paths; on Unix
-// the connection directory and the record inherit the data directory's 0700
-// mode.
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

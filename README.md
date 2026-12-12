@@ -398,7 +398,8 @@ process. In Zed, `settings.json`:
 A chat opened from the editor is the same session the window and `bsh tui`
 list: it is named by its first prompt, its approvals arrive as permission
 requests, its model is selectable through the session's model option, and the
-Host's automatic context (runtime snapshot, `AGENTS.md`, plan, memory recall)
+Host's automatic context (runtime snapshot, `AGENTS.md`, `MODEL.md`, plan, memory
+recall)
 rides every editor turn. Deleting it in the editor sends `session/delete` and
 removes it here too.
 

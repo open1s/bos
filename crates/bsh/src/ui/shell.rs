@@ -19,32 +19,15 @@ use crate::store::{OlderPage, TracePage};
 const TAIL_EPSILON: f32 = 24.0;
 
 /// How long a message row shows the copy check before returning to the glyph.
-///
-/// Measured: the reference's `onCopy` sets `copied` for 1000ms
-/// (`window.setTimeout(() => setCopied(false), 1e3)`).
 const COPY_FLASH: std::time::Duration = std::time::Duration::from_millis(1_000);
 
 /// How long the settings footer's save confirmation stays on screen.
-///
-/// Save is a commit that KEEPS the dialog open, so a press that worked and a
-/// press that did nothing look identical unless something says otherwise. The
-/// confirmation is drawn in the panel's own footer, with a bounded lifetime
-/// driven by the app clock (the copy flash's own pattern), so it disappears on
-/// its own rather than becoming furniture.
 const SETTINGS_TOAST: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// How long a FAILED save's confirmation stays on screen.
-///
-/// Longer than the success case because the text carries the write error the
-/// reader may have to act on; still bounded, so it cannot park a stale failure
-/// over a dialog that has since been fixed.
 const SETTINGS_TOAST_FAILED: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// How far a drag must travel before it counts as a selection rather than a click.
-///
-/// Below this the press was a click - on a control, on a link, on plain text -
-/// and copying whatever selection happened to be left on screen would be a
-/// surprise rather than a service.
 pub(crate) const SELECTION_DRAG_PX: f32 = 3.0;
 
 // Bodies parsed since the process started, for the cache test.
@@ -60,18 +43,6 @@ pub(crate) fn bodies_parsed() -> usize {
 }
 
 /// Which painted body a parsed markdown state belongs to.
-///
-/// A body is identified by the SLOT it is painted in, not by its bytes. The
-/// cache used to key on a hash of the text, which meant a streaming body got a
-/// new key on every delta: the entry never matched, so each frame built a fresh
-/// [TextViewState] and re-parsed the whole body. A slot key makes a growing body
-/// hit one entry, so the kit's own append path runs - parse only the tail block,
-/// splice only the appended blocks into the list, keep every measured height -
-/// instead of re-parsing and re-measuring everything the reader can see.
-///
-/// The trade: two rows that happen to carry identical text now parse twice
-/// instead of sharing one state. Bodies are identified by where they are
-/// painted, and a row is a cheap thing to keep a parse for.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum BodySlot {
     /// A message-level body: the kind tag (`BODY`, `THINK`, `COMPACTION`) and
@@ -105,17 +76,9 @@ pub(crate) enum BodySlot {
 type BodyStates = std::collections::BTreeMap<BodySlot, (String, u64, Entity<TextViewState>)>;
 
 /// How many parsed markdown bodies the shell keeps, in age order.
-///
-/// One screen of rows plus a screen of history: enough that scrolling and
-/// paging never reparse, small enough that a long chat cannot accumulate a
-/// parsed copy of every message it ever showed.
 const BODY_STATES_MAX: usize = 48;
 
 /// One open body's eased scroll.
-///
-/// The transcript owns its offset through `chat_smooth` and `chat_last_offset`;
-/// a body needs the same three facts per slot, so it can clamp against its own
-/// `max_offset` and hand the surplus to the transcript.
 pub(crate) struct BodyScroll {
     /// The body's scroller: the range it can move in, and where it paints.
     handle: ScrollHandle,
@@ -133,22 +96,11 @@ pub(crate) struct BodyScroll {
 type BodyScrolls = std::collections::BTreeMap<BodySlot, BodyScroll>;
 
 /// Whether a pointer gesture travelled far enough to be a SELECTION drag.
-///
-/// Copy-on-selection copies on the release of a drag, and a click must not: the
-/// transcript is full of controls, and re-copying a stale selection because the
-/// reader clicked a tool row would be a surprise. Split out from the handler so
-/// the threshold is testable without synthesising a text selection, which the
-/// headless harness cannot produce.
 pub(crate) fn selection_drag(dx: f32, dy: f32) -> bool {
     (dx * dx + dy * dy).sqrt() >= SELECTION_DRAG_PX
 }
 
 /// The MIME type and file extension one clipboard image format is sent as.
-///
-/// The set is the same four the picker accepts, because it is what the
-/// providers decode. A pasteboard format outside it (macOS copies and
-/// screenshots commonly hand over TIFF) is normalized to PNG by
-/// `normalized_clipboard_image` instead of being refused.
 fn clipboard_image_mime(format: gpui_kit::ImageFormat) -> Option<(&'static str, &'static str)> {
     match format {
         gpui_kit::ImageFormat::Png => Some(("image/png", "png")),
@@ -160,16 +112,6 @@ fn clipboard_image_mime(format: gpui_kit::ImageFormat) -> Option<(&'static str, 
 }
 
 /// One clipboard image in a form a provider decodes.
-///
-/// The four provider formats pass through untouched. Any other format gpui can
-/// read from the pasteboard is decoded once and re-encoded as PNG: macOS puts
-/// TIFF on the clipboard for a Preview copy, a PixPin copy and some screenshot
-/// tools, and refusing those made an ordinary Cmd-V report "Unsupported or
-/// malformed image data" instead of attaching the picture.
-///
-/// `None` means the payload is not a decodable raster image (an SVG, or bytes
-/// the decoder rejects), which the caller reports through
-/// `composer.imageUnsupported`.
 fn normalized_clipboard_image(
     format: gpui_kit::ImageFormat,
     bytes: &[u8],
@@ -188,12 +130,6 @@ fn normalized_clipboard_image(
 }
 
 /// The row text one classified compaction failure earns.
-///
-/// One generic sentence used to hide every cause: a provider 400, an empty
-/// answer and a summary that would grow the context all landed on the same
-/// key. Each class now names itself, and a provider failure keeps the provider's
-/// own message so the reader can act on it (an oversized request reads as an
-/// oversized request, not as a useless summary).
 pub(crate) fn compact_failure_text(
     lang: crate::i18n::Lang,
     failure: &agent::agent::context::CompactionFailure,
@@ -257,11 +193,6 @@ pub(crate) struct PresetEditor {
 }
 
 /// The confirmation a footer Save leaves beside the Save control.
-///
-/// A save keeps the dialog open, and the status line it used to write lives in
-/// the statusbar BEHIND this dialog's scrim and panel - which is why the reader
-/// never saw the "saved" message. This is drawn INSIDE the panel, so it cannot
-/// be hidden by the conversation underneath.
 pub(crate) struct SettingsToast {
     /// What the reader reads; the failure variant carries the write error.
     pub(crate) text: String,
@@ -274,10 +205,6 @@ pub(crate) struct SettingsToast {
 }
 
 /// What became of one submission.
-///
-/// The attachments ride back on a refusal because only the caller knows where
-/// they belong: the composer's chip row, or the queue row that must not lose
-/// them.
 enum Submit {
     /// Queued behind a running turn, or the turn opened.
     Accepted,
@@ -286,11 +213,6 @@ enum Submit {
 }
 
 /// One foreground task the shell owns, plus how to detach its waker.
-///
-/// Keeping the `Task` makes the future cancellable by the shell's `Drop`;
-/// the optional closer closes the channel it awaits, because cancelling a
-/// `Task` only SCHEDULES the future's drop and a Tokio worker could still call
-/// the waker in between.
 struct ForegroundTask {
     task: Task<()>,
     close: Option<Box<dyn Fn()>>,
@@ -322,11 +244,6 @@ pub(crate) struct Shell {
     /// All shell state.
     pub(crate) state: AppState,
     /// Foreground tasks this shell OWNS, so dropping it cancels them.
-    ///
-    /// A task awaiting a channel the Tokio runtime feeds has a waker the runtime
-    /// calls from a worker thread. A detached one outlives this entity, and a
-    /// wake after the test scheduler has finished panics inside the waker; see
-    /// [Shell::keep_task]. Keeping the handles makes the waker this shell's.
     foreground_tasks: Vec<ForegroundTask>,
     /// The host.runs service this shell installed, if any.
     pub(crate) task_runs: Option<Arc<crate::ui::task_runs::TaskRuns>>,
@@ -356,10 +273,6 @@ pub(crate) struct Shell {
     /// runs when the phase (hero, conversation, plan mode) actually flips.
     placeholder_key: &'static str,
     /// The field width and language the placeholder was fitted to.
-    ///
-    /// Fitting shapes text, so it reruns only when the card or the locale
-    /// changes - `set_placeholder` always notifies, and a per-frame call would
-    /// put a repaint in every frame.
     placeholder_fit: Option<(u32, crate::i18n::Lang)>,
     /// Whether the to-do panel's list is expanded. The reference starts it
     /// collapsed and keeps the state per mounted panel, not per session.
@@ -412,25 +325,12 @@ pub(crate) struct Shell {
     /// navigate never rewrites the field the reader is typing in.
     pub(crate) browser_shown_url: String,
     /// The browser revision browser_pane was built from.
-    ///
-    /// A tool can move the page from the turn's runtime, which cannot notify a
-    /// window, so the pane compares this counter instead of holding the
-    /// browser's lock every frame.
     pub(crate) browser_rev: u64,
     /// The frame sequence the pane last turned into an image.
     pub(crate) browser_frame_seq: u64,
     /// The live page's newest frame, decoded off the render path.
     pub(crate) browser_render: Option<std::sync::Arc<gpui_kit::RenderImage>>,
     /// Replaced frames whose sprite-atlas entry still has to be released.
-    ///
-    /// GPUI caches one atlas tile per `RenderImage::id`, and
-    /// `RenderImage::new` mints a FRESH id each call - so every captured frame
-    /// is a cache miss that uploads a new tile, and the previous frame's tile
-    /// stays in the atlas until `Window::drop_image` removes it. Without this,
-    /// a live page would keep a full-viewport texture (1.9 MB at 800x600) for
-    /// every frame it ever published. It is a queue rather than one slot because
-    /// a frame can be replaced more than once between two renders; the render
-    /// pass drains it, since only it holds the `Window`.
     pub(crate) browser_render_stale: Vec<std::sync::Arc<gpui_kit::RenderImage>>,
     /// The pixel size of the frame that is drawn.
     pub(crate) browser_frame_size: (u32, u32),
@@ -442,9 +342,6 @@ pub(crate) struct Shell {
     /// pixel. Read where the bounds are read, applied with them.
     pub(crate) browser_scale: std::rc::Rc<std::cell::Cell<f32>>,
     /// When the last hover move was forwarded to the page.
-    ///
-    /// A forward is fire-and-forget, but each one is a queued CDP command, so
-    /// the pane still throttles hover to ~60 Hz; a drag is never throttled.
     pub(crate) browser_last_move: Option<std::time::Instant>,
     /// The viewport the pane wants applied, once a geometry tick saw a
     /// different one. Applied OFF the UI thread at
@@ -459,49 +356,20 @@ pub(crate) struct Shell {
     /// keys only while the reader is actually in the page.
     pub(crate) browser_focus: FocusHandle,
     /// Which button of a press that started INSIDE the page frame is still down.
-    ///
-    /// The window, not the frame, owns the rest of that gesture: a drag that
-    /// leaves the pane keeps sending moves, and the release is delivered even
-    /// when the pointer is outside the frame (see `browser_drag_outside` /
-    /// `browser_release_outside`). Without the flag the page kept its drag
-    /// state after a release over the sidebar or outside the window. The button
-    /// is part of the flag so a right release cannot end a left drag.
     pub(crate) browser_pressed: Option<MouseButton>,
     /// The last press, so its release can carry the platform's click count.
     pub(crate) browser_click: Option<super::right_panel::BrowserClick>,
     /// The chord the held gesture was made with.
-    ///
-    /// Part of the gesture state like the button and the click count: a drag
-    /// or release that leaves the frame is delivered by the window's own
-    /// listeners, which have no page event to read the chord from, and
-    /// Shift+drag outside the pane must still EXTEND rather than replace.
     pub(crate) browser_modifiers: gpui_kit::Modifiers,
     /// The native browser view: WKWebView on macOS, WebView2 on Windows,
     /// WebKitGTK on Linux (X11 only).
-    ///
-    /// It replaces the CDP capture pipeline for the PANE: the platform
-    /// composites the page, so scrolling, text selection, IME and video are the
-    /// platform's own rather than something forwarded frame by frame. Built
-    /// lazily, the first time the Browser tab is shown, because a native view
-    /// needs a live window.
     pub(crate) browser_webview: Option<gpui_kit::Entity<gpui_webview::WebView>>,
     /// A build is already deferred for a later frame, so render asks once.
     pub(crate) browser_webview_pending: bool,
     /// The native view's script channel: the agent tools queue commands here
     /// and this pane's clock runs them on the UI thread.
-    ///
-    /// It also carries the view's own navigation reports, which are the ONLY
-    /// safe source of the page URL: `WebView::url()` unwraps a nil `NSURL` and
-    /// ABORTS the process before a navigation commits (MEASURED).
     pub(crate) browser_script: std::sync::Arc<crate::browser::script::ScriptBridge>,
     /// The last text the page received as a KEY.
-    ///
-    /// The page's input handler sees the same text again after the key listener
-    /// inserted it (MEASURED: without recognising the echo every typed
-    /// character doubled). It is the whole STRING, not one character, because a
-    /// composition commits several at once - and an IME commit that also
-    /// arrived as a key doubled the same way (MEASURED: `你好` landed twice).
-    /// A commit that differs from a one-character key supersedes it.
     pub(crate) browser_typed: Option<(std::time::Instant, String)>,
     /// The preset card whose config details are expanded, if any.
     pub(crate) preset_details: Option<String>,
@@ -515,29 +383,16 @@ pub(crate) struct Shell {
     /// The Trajectory tab's own search field.
     pub(crate) traj_search: Entity<InputState>,
     /// Whether the timeline draws each block at its ACTUAL duration.
-    ///
-    /// The reference keeps this as an independent boolean, not as one value of
-    /// a measure rotation: off draws every block at a fixed equal width (the
-    /// `Duration` button reads `Use actual duration`), on draws it as wide as
-    /// the work took (`Use equal-width operations`). Persisted like the other
-    /// view preferences, because the reference stores it in localStorage.
     pub(crate) traj_actual_duration: bool,
     /// Whether the timeline places blocks at their REAL timestamps rather than
     /// in sequence. The reference ships this switch hidden; bsh keeps the same
     /// four projections the pair produces (sequence / time / duration / actual).
     pub(crate) traj_actual_time: bool,
     /// Whether every turn in the trajectory table is folded to its summary row.
-    ///
-    /// The reference's `Turns` toolbar action is a collapse-all switch, not a
-    /// strip measure: it folds each turn to one line and its glyph flips from
-    /// the collapse box to the expand box.
     pub(crate) traj_turns_collapsed: bool,
     /// Whether every assistant step in the trajectory table is folded.
     pub(crate) traj_calls_collapsed: bool,
     /// Whether the pointer is over a collapsed-turn summary row.
-    ///
-    /// The kit's hover is a listener rather than a style closure here, so the
-    /// state is recorded and the fill applied on the next frame.
     pub(crate) traj_summary_hover: bool,
     /// The selected trajectory event (an index into the rendered log).
     /// Whether Trajectory opens on the run/step design instead of the timeline.
@@ -554,16 +409,6 @@ pub(crate) struct Shell {
     pub(crate) traj_query: String,
     /// The trajectory lane track's width as of the last prepaint, in logical
     /// pixels.
-    ///
-    /// The blocks are placed by fractions of the shared time axis, but their
-    /// two-pixel floor and the right-edge clamp need the track's real width:
-    /// `1.0` of the axis has to land on the track's own right edge, and a
-    /// floor at that edge must shift left rather than paint over it. The track
-    /// measures itself once per layout pass (its first child is a full-size
-    /// sentinel) and the next frame's render reads the width. `None` is the
-    /// first frame after the strip mounts; a block then falls back to the
-    /// relative box, which is still clipped by the track, and the measured
-    /// box lands on the next frame.
     pub(crate) traj_lane_w: std::rc::Rc<std::cell::Cell<Option<f32>>>,
     /// The Audit tab's own search field.
     /// Whether Audit opens on the flat event table instead of the turn list.
@@ -666,10 +511,6 @@ pub(crate) struct Shell {
     /// The base URL the add card is typed for.
     pub(crate) add_base_url: Entity<InputState>,
     /// The vault entry the add card chose for the provider it will create.
-    ///
-    /// A pending choice, not a draft field: the provider does not exist until
-    /// Create, at which point this id lands on it. Choosing an entry clears the
-    /// plaintext field, so a created provider never carries both sources.
     pub(crate) add_key_vault: Option<String>,
     /// The protocol the add card's segments picked for the provider it will
     /// create. `None` means the reader never chose, and the create falls back
@@ -679,9 +520,6 @@ pub(crate) struct Shell {
     /// one text engine per row so a keystroke repaints its own row.
     pub(crate) model_rows: Vec<ModelRowEditor>,
     /// The model id the open provider editor is adding.
-    ///
-    /// The editor's own field: a model row is added to the provider already
-    /// open, and the add-provider card no longer asks for a model at all.
     pub(crate) new_model_id: Entity<InputState>,
     /// The display name the editor's new model row will take.
     pub(crate) new_model_name: Entity<InputState>,
@@ -690,10 +528,6 @@ pub(crate) struct Shell {
     /// The third-party provider the add card picked from the catalogue.
     pub(crate) catalogue_choice: Option<String>,
     /// Whether the catalogue's provider select has its options open.
-    ///
-    /// The reference's chooser is a `select`: one closed box naming the
-    /// provider id, and the list of the rest is drawn only while the reader
-    /// has it open, so a click anywhere else closes it again.
     pub(crate) catalogue_open: bool,
     /// The transcript scroll position, so the turn rail can jump within it.
     pub(crate) transcript_scroll: ScrollHandle,
@@ -703,9 +537,6 @@ pub(crate) struct Shell {
     /// The rail's turn indices, kept until the session's turn shape changes.
     pub(crate) turn_index_cache: std::cell::RefCell<TurnIndexCache>,
     /// The flattened trajectory log, kept until the session's shape changes.
-    ///
-    /// The tab, its lanes and its detail panel all read the same log; the cache
-    /// makes a repaint pay for the rows it paints instead of for the flatten.
     pub(crate) traj_events: std::cell::RefCell<super::trajectory::EventsCache>,
     /// The measured height of every transcript row, so offscreen rows cost a
     /// spacer instead of a full message element on every frame.
@@ -717,22 +548,8 @@ pub(crate) struct Shell {
     /// The stored image the reader opened, drawn above the whole shell.
     pub(crate) image_lightbox: Option<super::transcript::CachedTranscriptImage>,
     /// Parsed markdown bodies, one state entity per text, reused across frames.
-    ///
-    /// A `TextView` built from TEXT hands the state that text every frame, and
-    /// the state decides whether to reparse by comparing the ALLOCATION it was
-    /// given - a fresh clone is always "new", so every visible row re-parsed
-    /// and re-laid-out its whole body on every frame. Holding the state here
-    /// and handing it to `TextView::new` keeps an unchanged body parsed, and a
-    /// streamed one takes the append path.
-    ///
-    /// Keyed by (kind, content hash) and capped by age: two bodies with the same
-    /// text share one parse, and a body that scrolls away is evicted.
     pub(crate) body_states: std::cell::RefCell<BodyStates>,
     /// The open bodies' eased scrolls, by the same slot the body cache uses.
-    ///
-    /// Separate from `body_states` because a plain-text body never creates a
-    /// parsed state, and because a scroll must outlive a frame in which the
-    /// body was culled: the slot, not the paint, is its identity.
     pub(crate) body_scrolls: std::cell::RefCell<BodyScrolls>,
     /// The optional per-frame diagnostic, opened once at assembly when the
     /// owner asked for it with BSH_FRAME_TRACE. None on every ordinary launch,
@@ -742,11 +559,6 @@ pub(crate) struct Shell {
     pub(crate) frame_no: u64,
     /// The elapsed seconds the LAST frame painted under the live turn's
     /// running line, if it painted one.
-    ///
-    /// The pane's only clock exists to advance that one label, so it compares
-    /// the second it would paint against this value and repaints only when they
-    /// differ. A frame that draws the label records it here; a tick that finds
-    /// the same second owes no frame at all.
     elapsed_painted: Option<u64>,
     /// The transcript content height as of the last frame. Following the tail
     /// compares against it, so content that grew this frame still counts as
@@ -759,11 +571,6 @@ pub(crate) struct Shell {
     pub(crate) following_tail: bool,
     /// A transcript child the audit's jump asked for, and the Chat frames left
     /// to wait before asking.
-    ///
-    /// The request cannot be made while the Audit tab is mounted: it lands on a
-    /// scroller that is not in the tree and is dropped with the unmounted
-    /// element. It waits for one mounted Chat frame so the rows have bounds,
-    /// then the next frame's prepaint applies it.
     pub(crate) audit_jump_to: Option<(usize, u8)>,
     /// The reasoning disclosures the reader has opened, keyed by the message
     /// row and the Thinking segment within it: a turn that thinks, calls a
@@ -790,15 +597,8 @@ pub(crate) struct Shell {
     /// When the task-resume scan last ran; it parses task files on the UI thread.
     task_resume_checked: Option<std::time::Instant>,
     /// The compaction markers the reader has expanded, by record index.
-    ///
-    /// Scoped like the reasoning disclosures: a session switch closes them,
-    /// because the indices name rows in the transcript that just changed.
     pub(crate) compaction_open: std::collections::HashSet<usize>,
     /// The offsets the eased scroll last settled on.
-    ///
-    /// The kit's scroller applies a wheel delta on its own, and it does so before
-    /// this shell's listener sees the event - so the handler reads how far it
-    /// jumped and takes that back, letting the easing own the whole motion.
     pub(crate) chat_last_offset: f32,
     pub(crate) traj_last_offset: f32,
     /// The chat transcript's eased scroll, and the trajectory tab's.
@@ -826,15 +626,8 @@ pub(crate) struct Shell {
     /// The change whose prepared diff is selected, if any.
     pub(crate) review_selected: Option<String>,
     /// The Review tab's change list, so its window can follow the reader.
-    ///
-    /// The list is windowed by exact row heights: a changeset that touched
-    /// hundreds of files used to build a row element for every one of them on
-    /// every repaint, although the column can show a dozen.
     pub(crate) review_scroll: ScrollHandle,
     /// The selected change's prepared diff, built on click rather than per frame.
-    ///
-    /// Shared behind an `Rc`: a diff can hold 1 200 code lines, so handing it to
-    /// the frame by value copied the whole hunk list on every repaint.
     pub(crate) review_diff:
         std::cell::RefCell<Option<(String, std::rc::Rc<crate::review::domain::FileDiff>)>>,
     /// The sidebar tree's scroll position, so the wheel, the keys and a test can
@@ -851,16 +644,8 @@ pub(crate) struct Shell {
     /// The turn whose mark the pointer is over, which opens its preview card.
     pub(crate) rail_hover: Option<usize>,
     /// The message whose copy control last copied, for the check mark.
-    ///
-    /// The reference swaps the copy glyph for a check for one second and then
-    /// back; this is that state, keyed by message index so the row that copied
-    /// is the one that says so.
     pub(crate) copied_message: Option<usize>,
     /// Where the pointer went down inside the transcript, for copy-on-selection.
-    ///
-    /// A drag that ends more than SELECTION_DRAG_PX away takes the window's
-    /// text selection to the clipboard; a plain click must not, or every click
-    /// would re-copy whatever selection was left over.
     pub(crate) selection_start: Option<Point<Pixels>>,
     /// The changed-files cards whose fold the reader has opened, by message
     /// index. Scoped like the other disclosures: a session switch closes them,
@@ -873,10 +658,6 @@ pub(crate) struct Shell {
     pub(crate) changes_hover: Option<ChangesHover>,
     /// The changed file whose preview has cleared that delay, the path it
     /// explains, and the rows the card draws for it.
-    ///
-    /// Held already RESOLVED, because resolving it costs a git subprocess: the
-    /// rows are computed once when the delay passes and re-read every frame
-    /// after that.
     pub(crate) changes_preview:
         Option<(usize, usize, String, Vec<crate::ui::diff_pane::PreviewLine>)>,
     /// One changed-file summary per message, keyed on the steps it was built
@@ -916,19 +697,12 @@ pub(crate) struct Shell {
     /// The installed-plugin disclosures that are open, by settings id.
     pub(crate) installed_open: std::collections::BTreeSet<String>,
     /// The resolved installed-package view, cached by (path, mtime).
-    ///
-    /// The list asks it for metadata every frame; the first ask parses the
-    /// package and later frames compare mtimes, so a render never re-reads a
-    /// manifest it already holds. Cleared on save and on install/uninstall.
     pub(crate) installed_cache: crate::installed::InstalledCache,
     /// Which tab of the Extensions pane is showing: 0 = Plugin list,
     /// 1 = MCP, 2 = Skills, 3 = Plugin Market. The management surfaces live IN
     /// that pane, beside the list.
     pub(crate) plugins_tab: usize,
     /// The local market's discovered rows, empty until the tab is first opened.
-    ///
-    /// Discovery walks the Codex plugin caches and the DSH profile manifests, so
-    /// it runs from the tab click (and the refresh control), never from render.
     pub(crate) market: Vec<crate::market::MarketPlugin>,
     /// Whether a discovery pass has run, so a tab switch does not rescan.
     pub(crate) market_loaded: bool,
@@ -957,16 +731,8 @@ pub(crate) struct Shell {
     /// the catalog gets the pane; the header still names the built-in count.
     pub(crate) market_sources_open: bool,
     /// Why the last immediate skills write failed, if it did.
-    ///
-    /// The Skills switches do not wait for the dialog's Save, so a refused
-    /// write is the only place a reader can learn that the switch did not
-    /// reach disk: it is drawn in the pane rather than swallowed.
     pub(crate) skills_save_error: Option<String>,
     /// Why the Web search pane's key write was refused, if it was.
-    ///
-    /// The key goes to the vault on its own press rather than with the dialog's
-    /// Save, so a locked vault or a missing entry is reported where the control
-    /// is instead of looking like a key that was stored.
     pub(crate) web_search_key_error: Option<&'static str>,
     /// The Skills pane's own sub-view: whether the browse-all list and the
     /// executor-dirs list are open. Both are disclosures over the card grid, so
@@ -974,10 +740,6 @@ pub(crate) struct Shell {
     pub(crate) skills_browse_open: bool,
     pub(crate) skills_dirs_open: bool,
     /// Which of All / Enabled / Disabled the browse-all list shows.
-    ///
-    /// View state, not a setting: it is reset when the Settings dialog opens and
-    /// when the Skills tab is pressed, so it can never quietly hide a skill on
-    /// the next visit. See `SkillFilter`.
     pub(crate) skill_filter: SkillFilter,
     /// The skill-name filter on the browse-all list.
     pub(crate) skill_search: Entity<InputState>,
@@ -1005,11 +767,6 @@ pub(crate) struct Shell {
     /// chat transcript.
     pub(crate) trace: PageFlow<TracePage>,
     /// Whether the log has no page past the ones already loaded.
-    ///
-    /// The trace asks for a page whenever the reader's wheel reaches the top,
-    /// and an exhausted log answers empty; without this latch a reader parked
-    /// at the top re-opened the Parquet index once per frame forever. A turn
-    /// ending is the only event that can grow the log, so that clears it.
     trace_done: bool,
     /// The histories this shell has already checked for one-time compaction.
     /// A history is opened once per selection, and the rewrite is asked for
@@ -1123,10 +880,6 @@ pub(crate) struct Shell {
     /// The market entry currently being installed, as its id and version.
     pub(crate) extension_market_installing: Option<(String, String)>,
     /// The market version the reader picked per extension id.
-    ///
-    /// View state, not a setting: the row still seeds itself from the installed
-    /// version - or the newest offered - whenever the pick is gone from the
-    /// provider's list.
     pub(crate) extension_market_versions: std::collections::HashMap<String, String>,
     /// Editable Git URL for the extension market.
     pub(crate) extension_market_url_input: Entity<InputState>,
@@ -1185,10 +938,6 @@ pub(crate) enum ModelsAddRoute {
 }
 
 /// One model row inside the open provider editor.
-///
-/// A row knows the nickname it is filed under in the tree, the leaf in effect
-/// and the two text engines the reference's inputs read, so a keystroke can
-/// repaint that row alone.
 pub(crate) struct ModelRowEditor {
     /// The nickname this row is filed under in the provider's model map.
     pub(crate) key: String,
@@ -1232,11 +981,6 @@ pub(crate) struct SideDrag {
 }
 
 /// The changed-file row the pointer is over.
-///
-/// The reference's hover card opens after a 500ms delay on its anchor, so the
-/// row itself is not enough state: the card has to know WHEN the pointer
-/// arrived to know whether the delay has passed, and where the pointer is so the
-/// card can hang off it.
 #[derive(Clone, Copy)]
 pub(crate) struct ChangesHover {
     /// The message whose card the row belongs to.
@@ -1248,11 +992,6 @@ pub(crate) struct ChangesHover {
 }
 
 /// The rail's turn indices, kept until the session's turn shape changes.
-///
-/// The rail, the transcript's hover preview and the audit jump all want the same
-/// vector, and each call walked every message; a long session therefore paid
-/// that walk several times per frame. Messages are append-only, so the shape the
-/// cache is keyed on is the session and its message count.
 #[derive(Default)]
 pub(crate) struct TurnIndexCache {
     key: Option<(String, usize)>,
@@ -1285,13 +1024,6 @@ impl TurnIndexCache {
 }
 
 /// One message's changed-file summary, and the steps it was built from.
-///
-/// A turn appends steps while it streams, so the entry is keyed on how many
-/// steps the message has, how many argument bytes they carry and how much
-/// output has landed. The output is part of the key because sed's diff exists
-/// only after the result arrives; without it the card stayed empty for a live
-/// turn. The sum is cheap to compute and enough to notice a step or a result
-/// filling in, so no frame re-parses every visible write.
 #[derive(Default)]
 pub(crate) struct ChangesCache {
     entries: std::collections::HashMap<usize, (usize, Vec<super::transcript::ChangedFile>)>,
@@ -1331,9 +1063,6 @@ impl ChangesCache {
 
 impl Shell {
     /// Build the view, wiring the composer's input events.
-    ///
-    /// `open_settings` opens the settings dialog as the window appears on the
-    /// given rail index, which is what the `--settings` flag asks for.
     pub(crate) fn new(
         window: &mut Window,
         open_settings: Option<usize>,
@@ -1345,14 +1074,6 @@ impl Shell {
     }
 
     /// Decode the open-in-app icons away from every interaction.
-    ///
-    /// The header's split control draws the preferred application's icon and its
-    /// menu draws one per installed application. A decode is 0.2-3 s of AppKit
-    /// work (measured: 4.4 s for the six applications installed here), so the
-    /// views only read the cache - see `open_in_app::App::cached_icon` - and this
-    /// task fills it at launch. The control paints its fallback glyph first and
-    /// repaints as each icon lands, which is the one visible cost of never
-    /// stalling a click.
     fn warm_application_icons(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             for app in crate::open_in_app::installed() {
@@ -1378,9 +1099,6 @@ impl Shell {
         mut state: AppState,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Existing tests start from the pre-launcher layout: the panel closed.
-        // The launcher has its own tests, which open it explicitly; production
-        // follows the stored preference instead.
         state.settings.global.general.launcher_on_start = false;
         let mut shell = Self::assemble(window, open_settings, state, cx);
         // The existing trajectory tests exercise the measured timeline; the run
@@ -1398,15 +1116,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         state.restore_session();
-        // Recovery ran when the store opened, before any window existed, so this
-        // is its one surface: a turn's journal that could not be trusted is
-        // named here instead of the launch claiming a clean start.
         if let Some(text) = crate::store::recovery_notice(state.store.recovery_report()) {
             state.notice(text);
         }
-        // Extension providers and presets are runtime state: refresh them from
-        // the open extension host after the settings tree has loaded, so a
-        // contributed model/preset is selectable without a relaunch.
         crate::caps::refresh_plugin_providers(&mut state.settings);
         // An extension theme is runtime state too: resolve the stored id against
         // the host's themes, and fall back to the kit palette when it is gone.
@@ -1480,22 +1192,13 @@ impl Shell {
                 cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(panels, state.lang))
             })
         };
-        // A workspace file written before the model became session-scoped
-        // still names one. It is handed to the session that is now open, once,
-        // so an upgrade does not strand the reader on "Select model".
         state.adopt_legacy_model();
         // MCP servers are committed configuration, so the live connections are
         // reconciled once at launch rather than on a render path.
         state.refresh_mcp();
-        // Measured: the reference reads its stored content width
-        // (dsh.conversation.contentWidth) on every width publish, so a window
-        // reopens on the column the reader dragged.
         let chat_user_w = state.settings.global.general.content_width;
         let sidebar_user_w = state.settings.global.general.sidebar_width;
         let viewport_w = window.viewport_size().width.as_f32();
-        // The meter's tools bucket follows the tool array a request carries, so
-        // it is seeded from the same registry the next turn will send: without
-        // this the bucket reads zero until the first turn runs.
         let choice = state
             .active_id
             .as_deref()
@@ -1525,10 +1228,6 @@ impl Shell {
             "composer.placeholder"
         };
         let placeholder = placeholder_key;
-        // Measured: the composer is a soft-wrapping editor that grows with its
-        // content behind a 336px ceiling, and Enter submits while Shift+Enter
-        // opens a line - which is the kit's own rule once the field is multi
-        // line and `submit_on_enter` holds.
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder(crate::i18n::tr(lang, placeholder))
@@ -1595,9 +1294,6 @@ impl Shell {
                 "right.federation.knowledgePayloadPlaceholder",
             ))
         });
-        // The three caps the node applies to the remote work it accepts. They
-        // are loaded, not placeheld: a value the reader cannot see would make
-        // the field look empty while a task was refused by it.
         let federation_task_steps = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
             input.set_value(
@@ -1724,15 +1420,7 @@ impl Shell {
                  cx: &mut Context<Shell>| match event {
                     InputEvent::Change => {
                         this.composer_value = this.composer.read(cx).value().to_string();
-                        // A completed mention typed by hand becomes a chip the
-                        // moment it is finished, so the draft reads the way the
-                        // reference's does while the reader is still in it. The
-                        // rewrite is skipped when nothing changed, which keeps it
-                        // off the typing path for ordinary prose.
                         this.chip_open_draft(window, cx);
-                        // The overlay follows the draft: a LEADING `/` opens the
-                        // slash palette, a mid-draft `/` token shows the command
-                        // source, and an `@` token the reference source.
                         this.slash.sync(
                             this.composer_value.as_str(),
                             &this.state,
@@ -1750,12 +1438,6 @@ impl Shell {
                         shift: false,
                         ..
                     } => {
-                        // Cmd/Ctrl+Enter steers every waiting message into the
-                        // running turn - the reference's accelerated submit -
-                        // under its own gate: a running turn, a non-empty
-                        // queue, an empty composer and no command card. When
-                        // the gate does not hold, the same chord is the
-                        // ordinary submit it was before steering existed.
                         if *secondary && this.steer_all_queued(cx) {
                             return;
                         }
@@ -2023,9 +1705,6 @@ impl Shell {
                 },
             ),
         ];
-        // One text engine per provider form field. They wake the pane through
-        // an `InputEvent::Change` subscription, so a disabled state an id already
-        // taken produces repaints as the reader types.
         let add_route = cx.new(|cx| InputState::new(window, cx));
         let add_display = cx.new(|cx| InputState::new(window, cx));
         let add_base_url = cx.new(|cx| InputState::new(window, cx));
@@ -2113,9 +1792,6 @@ impl Shell {
              event: &InputEvent,
              _window: &mut Window,
              cx: &mut Context<Shell>| {
-                // Enter commits, and a blur deliberately does not cancel - the
-                // same reason the session field does not (the menu that opened
-                // it takes focus back in the frame it closes).
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.commit_workspace_rename(cx);
                 }
@@ -2129,19 +1805,11 @@ impl Shell {
              event: &InputEvent,
              _window: &mut Window,
              cx: &mut Context<Shell>| {
-                // Enter commits. A blur does NOT cancel: the field opens from a menu
-                // item, and the menu's close (or the composer taking focus back)
-                // blurs it in the same frame, which made the rename vanish the
-                // instant it appeared. The field closes when the reader commits it
-                // or opens another session.
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.commit_session_rename(cx);
                 }
             },
         ));
-        // The browser's address bar: Enter (or the Go control) is the one way a
-        // reader starts a navigation, and it takes the same policy path a tool
-        // call does.
         subs.push(cx.subscribe_in(
             &browser_url,
             window,
@@ -2170,20 +1838,11 @@ impl Shell {
                 }
             },
         ));
-        // The palette's keys are intercepted ABOVE the kit's input: the input
-        // binds up, down, tab and escape in its own key context, so a raw key
-        // listener on an ancestor never sees them. An interceptor runs before
-        // action dispatch, which is the only seam that can claim those keys
-        // while the card is open, and it is gated on the card being open and the
-        // composer holding focus.
         let palette = cx.weak_entity();
         subs.push(cx.intercept_keystrokes(move |event, window, cx| {
             let Some(shell) = palette.upgrade() else {
                 return;
             };
-            // The lightbox is modal over the whole shell: Escape dismisses it
-            // wherever focus sits, and every other key is swallowed so editing
-            // cannot continue behind the overlay.
             if shell.read(cx).image_lightbox.is_some() {
                 if event.keystroke.key.as_str() == "escape" {
                     shell.update(cx, |this, cx| {
@@ -2197,9 +1856,6 @@ impl Shell {
             if !shell.read(cx).composer_focused(window, cx) {
                 return;
             }
-            // The plus card is a listbox too: while it is open the arrows move
-            // its highlight and Escape closes it, exactly as they do for the
-            // slash palette. Without this the card answered no key at all.
             if !shell.read(cx).slash.open && shell.read(cx).command_menu.trigger.is_some() {
                 let key = event.keystroke.key.as_str();
                 if matches!(key, "escape") {
@@ -2313,9 +1969,6 @@ impl Shell {
             skill_add_name,
             traj_search,
             traj_actual_duration: false,
-            // ON the clock from the start: equal width is about how WIDE a
-            // block is drawn, never about whether it has a position. A false
-            // time flag selects `sequence`, which packs a lane into a solid bar.
             traj_actual_time: true,
             traj_turns_collapsed: false,
             traj_calls_collapsed: false,
@@ -2540,9 +2193,6 @@ impl Shell {
             models_selected: std::collections::BTreeSet::new(),
             _subs: subs,
         };
-        // The host.runs seam: extensions start runs through this service, and
-        // this shell's pump turns each command into a real turn. Installed
-        // once per shell; dropping the shell withdraws this exact service.
         crate::extension::runs::install_runs_service(task_runs.clone());
         shell.task_runs = Some(task_runs.clone());
         let pump = cx.spawn(async move |this, cx| {
@@ -2585,9 +2235,6 @@ impl Shell {
             }
         });
         shell.keep_task(pump);
-        // A process that just started holds no runs: mark the local attempts
-        // that died with the previous one. This runs before any turn opens, so
-        // it can never mistake a live run for a dead one.
         let mut roots: std::collections::BTreeSet<std::path::PathBuf> =
             std::collections::BTreeSet::new();
         let active = shell.state.settings.active_workspace_root();
@@ -2610,17 +2257,11 @@ impl Shell {
             }
         }
         crate::theme::apply(&shell.state.settings.global.general.theme_mode, window, cx);
-        // Follow a live host appearance switch, which is what makes the System
-        // option mean anything: the copied palette tokens would otherwise go
-        // stale the moment macOS changed.
         shell
             ._subs
             .push(cx.observe_window_appearance(window, |this, window, cx| {
                 this.appearance_changed(window, cx);
             }));
-        // The terminal clock: Ghostty draws and scrolls on its own, so the pane
-        // only re-reads the surface's liveness and the palette here. A quiet
-        // terminal costs one compare, which is why the cadence can be fine.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -2641,9 +2282,6 @@ impl Shell {
         })
         .detach();
 
-        // Federation discovery tick: announcements arrive on the runtime's
-        // background task, so the pane has to notice them. It runs only while
-        // the Federation pane is on screen, and only re-renders on a change.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -2684,9 +2322,6 @@ impl Shell {
         })
         .detach();
 
-        // The jobs clock: the reference re-renders its elapsed figures once a
-        // second while the panel is open over a live job, and bsh needs the same
-        // cadence to expire an armed stop inside its measured window.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -2703,10 +2338,6 @@ impl Shell {
             }
         })
         .detach();
-        // A child turn streams outside the parent's event channel, so the
-        // subagent rows and the selected transcript need their own fast clock.
-        // It is idle-cheap: the update is a lock check and a notify only while
-        // a child is actually running.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -2724,9 +2355,6 @@ impl Shell {
                         if this.state.subagent.is_some() {
                             this.state.refresh_subagent_preview();
                         }
-                        // A running child has nothing to drain, and the snapshot
-                        // clones every transcript: ask the cheap flag first so a
-                        // tick that only watches a live run pays no clone.
                         if this.state.subagents.any_pending() {
                             this.drain_subagent_prompts(cx);
                         }
@@ -2739,12 +2367,6 @@ impl Shell {
             }
         })
         .detach();
-        // The browser's frame clock. Captures arrive on the engine's own pump,
-        // so the pane compares the frame sequence instead of decoding on the
-        // render path; an idle browser costs one atomic read per tick. This
-        // poll remains the fallback for what no frame announces: a tool that
-        // moved the document from the turn's runtime, and the pane's own
-        // resize want.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -2756,12 +2378,6 @@ impl Shell {
             }
         })
         .detach();
-        // A published frame wakes that clock NOW. MEASURED on the real shell
-        // with the pane open over an animated page: the 120 ms poll alone
-        // painted the page at 8 frames a second while the pump published
-        // thirty, so two of every three frames were skipped. The channel is
-        // bounded to one and the pump's send is a try, so a burst collapses
-        // into the one sync that reads the newest frame anyway.
         let (frame_wake, frame_arrived) = async_channel::bounded::<()>(1);
         shell.state.browser.frames().set_wake(frame_wake);
         cx.spawn(async move |this, cx| {
@@ -2790,9 +2406,6 @@ impl Shell {
                         // schedule: an accepted delegation is claimed by this tick.
                         this.settle_observed_tasks();
                         this.check_peer_delegation_cancels();
-                        // Parsing every workspace's task files is a disk +
-                        // serde walk on the UI thread; a resume that waits a
-                        // few more seconds is cheap, a hitch every 5s is not.
                         let due = this.task_resume_checked.is_none_or(|last| {
                             last.elapsed() >= std::time::Duration::from_secs(30)
                         });
@@ -2818,13 +2431,6 @@ impl Shell {
             }
         })
         .detach();
-        // The launch build already produced the committed capability and
-        // plugin lists. Seed them so the first Tools or plugin visit does not
-        // pay for a second identical build; a draft that disables tools or
-        // skills needs the preview and falls back to it. That preview is now
-        // tools-and-package-skills only (the scanned skills come from the
-        // catalogue), so the visit costs a frame, not the seconds the full
-        // build took.
         shell.caps = crate::caps::capabilities(&built.agent);
         shell.caps_generation = shell.state.policy_generation;
         shell.caps_ready = shell.state.settings.workspace.disabled.tools.is_empty()
@@ -2853,15 +2459,6 @@ impl Shell {
     }
 
     /// React to the host appearance changing.
-    ///
-    /// Only the System mode follows it; a pinned Light or Dark keeps the palette
-    /// the user chose, so this is the gate the option promises.
-    /// Fetch the endpoint model list through the react vendor seam.
-    ///
-    /// The reference gates this on a base URL, so an empty one is a hint and
-    /// not a request. The HTTP call runs on the shell tokio runtime because
-    /// the gpui executor has no reactor, and only the answer comes back to the
-    /// view; a refusal is reported rather than painted as an empty list.
     pub(crate) fn fetch_models(&mut self, provider: &str, cx: &mut Context<Self>) {
         let Some(node) = self.state.settings.global.providers.get(provider).cloned() else {
             return;
@@ -2878,9 +2475,6 @@ impl Shell {
             .find(|leaf| !leaf.model.trim().is_empty())
             .map(|leaf| leaf.model.trim().to_string())
             .unwrap_or_default();
-        // The vault is the only credential source, so the fetch resolves the
-        // same entry the agent build will: the chosen id, else the conventional
-        // provider:<id>:api_key entry.
         let (api_key, _) = crate::caps::provider_credential(
             provider,
             node.api_key_vault.as_deref(),
@@ -2925,9 +2519,6 @@ impl Shell {
     }
 
     /// Add every ticked fetched model to the active provider catalog.
-    ///
-    /// The catalog itself refuses blanks and repeats, so adding twice is
-    /// harmless; the picker closes because the reference dialog does.
     pub(crate) fn add_selected_models(
         &mut self,
         provider: &str,
@@ -2980,10 +2571,6 @@ impl Shell {
     }
 
     /// Whether the active session's model takes images.
-    ///
-    /// The picker, a paste and a drop ask this one question of the same choice
-    /// the next turn resolves, so no intake path can attach an image the send
-    /// would then refuse.
     fn accepts_images(&self) -> bool {
         let choice = self
             .state
@@ -3007,11 +2594,6 @@ impl Shell {
     }
 
     /// Queue one attachment for the next turn, or say why it cannot be queued.
-    ///
-    /// The ceilings are the reference's shipped defaults: the model must accept
-    /// images, a message carries at most `maxImagesPerMessage`, and one image
-    /// at most `maxImageBytes`. `bytes` is the encoded size, checked before
-    /// the payload is held rather than at the provider.
     fn push_attachment(
         &mut self,
         attachment: crate::state::Attachment,
@@ -3058,9 +2640,6 @@ impl Shell {
 
     /// Take one list of picked or dropped paths: an image attaches, anything
     /// else becomes an @mention in the draft.
-    ///
-    /// The file picker and the window drop target share this, so the two
-    /// intake paths cannot disagree about what an attachment is.
     fn intake_paths(
         &mut self,
         paths: &[std::path::PathBuf],
@@ -3098,9 +2677,6 @@ impl Shell {
 
     /// Take a paste: an image attaches, a copied file attaches or is mentioned,
     /// and text falls through to the field.
-    ///
-    /// Returns whether the paste was consumed; false lets the kit insert the
-    /// clipboard's text exactly as it did before.
     pub(crate) fn paste_clipboard(
         &mut self,
         item: &gpui_kit::ClipboardItem,
@@ -3145,9 +2721,6 @@ impl Shell {
         }
         self.mention(&mention, window, cx);
         cx.notify();
-        // A clipboard that also carries text keeps the kit's own insertion:
-        // the reference pastes the text AND takes the files, and consuming the
-        // paste here would silently eat a copied caption.
         let has_text = item.entries().iter().any(|entry| {
             matches!(entry, gpui_kit::ClipboardEntry::String(text) if !text.text.is_empty())
         });
@@ -3165,9 +2738,6 @@ impl Shell {
     }
 
     /// Ask for a folder and add it as a workspace.
-    ///
-    /// A folder that is already a workspace is selected instead of added
-    /// twice, so the button is safe to press on a root the user already has.
     pub(crate) fn add_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prompt: SharedString = self.state.lang.tr("side.addWorkspace").into();
         let paths = cx.prompt_for_paths(PathPromptOptions {
@@ -3192,10 +2762,6 @@ impl Shell {
     }
 
     /// Register a directory as a workspace and switch to it.
-    ///
-    /// The half of [`Shell::add_workspace`] that does not need a dialog, so the
-    /// hero's "Add workspace..." row and the sidebar's button land in the same
-    /// place - and so a test can drive it without a picker.
     pub(crate) fn adopt_workspace(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
         let root = path.to_string_lossy().to_string();
         let name = path
@@ -3213,10 +2779,6 @@ impl Shell {
         let id = existing.unwrap_or_else(|| self.state.adopt_workspace(&name, &root));
         self.state.settings.global.general.active_workspace = id;
         let _ = self.state.settings.save();
-        // The newly active workspace's own facts: re-read its egress file (the
-        // permission chip states its reach) and make sure its authoring
-        // templates are there - including when the folder was already
-        // registered and no adoption wrote them.
         self.state.refresh_egress_allowlist();
         self.state.ensure_workspace_templates();
         // A new workspace means a new tree and new notes, and the open file
@@ -3241,10 +2803,6 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.open_settings(window, cx);
-        // The MCP view is a TAB of the Extensions pane, not a rail cell of its
-        // own. Landing on the old section index drew the MCP body with no tab
-        // strip and no selected rail row, which is not the pane the reader sees
-        // after two clicks. Map the deep link onto Extensions + the MCP tab.
         let mut section = section;
         if Some(section) == super::settings::section_index("mcp") {
             self.plugins_tab = 1;
@@ -3273,9 +2831,6 @@ impl Shell {
         self.preset_editor_error = None;
         self.preset_details = None;
         self.preset_advanced = None;
-        // The Skills filter is view state, not a preference: every open starts
-        // from All, so a reader never lands on a pane that hides half the
-        // catalogue behind a choice they made on an earlier visit.
         self.skill_filter = SkillFilter::All;
         // A write failure belongs to the visit that saw it, like the filter.
         self.skills_save_error = None;
@@ -3283,9 +2838,6 @@ impl Shell {
         // A confirmation names the save that produced it, so a fresh visit
         // starts with none: the toast never outlives the action it reports.
         self.settings_toast = None;
-        // The dialog opens on a fresh read of the installed packages: a package
-        // may have been installed, removed or upgraded by another process since
-        // the cache was filled, and this is a user action, not a render.
         self.installed_cache.clear();
         let draft = self.state.draft().clone();
         self.settings_inputs.sync(&draft, window, cx);
@@ -3293,12 +2845,6 @@ impl Shell {
     }
 
     /// Close the settings dialog, discarding everything it edited.
-    ///
-    /// The draft is what holds the edits, so dropping it is most of the work.
-    /// Two preferences are also PREVIEWED while the dialog is open - the
-    /// interface language and the palette - and those live outside the draft,
-    /// so they are put back from the committed settings here. Without this a
-    /// cancelled dialog kept the language it had merely been trying on.
     pub(crate) fn cancel_settings(&mut self, cx: &mut Context<Self>) {
         self.state.cancel_settings();
         self.preset_editor = None;
@@ -3317,10 +2863,6 @@ impl Shell {
     }
 
     /// Re-read every extension surface a running build can change.
-    ///
-    /// Status rows were refreshed on install/enable/disable, but the composer
-    /// palette and the mounted panels were captured once in `Shell::new`, so a
-    /// package installed from the Market needed a relaunch to appear in them.
     pub(crate) fn refresh_extension_surfaces(&mut self, cx: &mut Context<Self>) {
         use ferris_sdk::ui::PanelLocation;
         let root = self.state.settings.active_workspace_root();
@@ -3331,9 +2873,6 @@ impl Shell {
         ));
         self.extension_commands = crate::extension::cached_commands();
         let themes = crate::extension::themes(&self.state.settings, workspace.as_deref());
-        // The selected extension theme is runtime state on the same list: a
-        // package that contributed the active theme must take effect now, not
-        // only on the next launch.
         match self
             .state
             .settings
@@ -3380,27 +2919,11 @@ impl Shell {
     }
 
     /// Keep the dialog's settings, persist them, and rebuild the capability list.
-    ///
-    /// The dialog stays open: Save is a commit, not a close. The draft is taken
-    /// by the commit, so a second Save starts from the committed document plus
-    /// the field values - never from `Settings::default()`, which would wipe
-    /// every pane the fields do not cover.
     pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
-        // The dialog's fields are the draft's source of truth only while a
-        // draft exists. A save from a panel control (the diff-mode toggle, a
-        // launcher switch) runs with no dialog open and has already written the
-        // committed tree itself, so the inputs must not be read: that would
-        // resurrect text from a visit the reader cancelled - or let abandoned
-        // text refuse a save it has nothing to do with.
         let dialog_open = self.state.draft.is_some();
         if let Some(mut draft) = self.state.draft.clone() {
             let refused = self.settings_inputs.read(&mut draft, cx);
             self.state.draft = Some(draft);
-            // A field the save could not read stops the commit and says why.
-            // The draft is kept, so the reader fixes that one field and presses
-            // Save again; committing the rest while the typed number
-            // disappeared is exactly what made "I set it and nothing changed"
-            // invisible.
             if let Some(&key) = refused.first() {
                 self.toast_settings(crate::i18n::tr(self.state.lang, key).to_string(), true, cx);
                 cx.notify();
@@ -3424,10 +2947,6 @@ impl Shell {
                 // Extensions observe configuration changes through the bus; a
                 // saved document is exactly that event.
                 self.publish_config_changed();
-                // The confirmation is drawn in THIS panel's footer. The status
-                // line the older round wrote lives in the statusbar, which the
-                // dialog's own scrim and panel cover - so a save that worked
-                // looked like a save that did nothing.
                 self.toast_settings(
                     crate::i18n::tr(self.state.lang, "settings.saved").to_string(),
                     false,
@@ -3435,18 +2954,9 @@ impl Shell {
                 );
             }
             Err(error) => {
-                // A panel control's refused write leaves no draft behind: with
-                // no dialog open there is nothing for the fields to feed, and a
-                // draft a refused write restored would make the NEXT panel save
-                // read a cancelled visit's text.
                 if !dialog_open {
                     self.state.draft = None;
                 }
-                // The inline error beside the developer-tools row and the
-                // footer confirmation say the same thing, so a file that could
-                // not be written is visible where the reader was looking. The
-                // confirmation carries the error itself: a silent failure
-                // would be worse than no confirmation at all.
                 self.developer_tools_failed = true;
                 self.toast_settings(
                     format!(
@@ -3462,12 +2972,6 @@ impl Shell {
     }
 
     /// Show the footer's save confirmation, replacing the one already there.
-    ///
-    /// One field and one generation: a second save REFRESHES the confirmation
-    /// (it does not add a second), and the earlier save's timer compares the
-    /// generation before clearing, so a stale timer cannot take the newer
-    /// message down. The lifetime is the app's own clock - the copy flash's
-    /// pattern - so a test drives it with `advance_clock` rather than sleeping.
     fn toast_settings(&mut self, text: String, failed: bool, cx: &mut Context<Self>) {
         self.settings_toast_seq = self.settings_toast_seq.wrapping_add(1);
         let seq = self.settings_toast_seq;
@@ -3512,14 +3016,6 @@ impl Shell {
     }
 
     /// Install this app as the `bsh` command on PATH - the account menu's item.
-    ///
-    /// The window is the only place a reader can ask for this, and the answer
-    /// says which directory received the link: a directory the shell already
-    /// searches is a plain success, while `~/.local/bin` costs a PATH line and a
-    /// reader who is not told so would find `bsh` "missing" in the next terminal.
-    /// Windows has no such directory to fall back on, so there the install adds
-    /// the entry to the user PATH itself - present for the next terminal, not
-    /// the one already open, which is what that third notice says.
     pub(crate) fn install_cli(&mut self, cx: &mut Context<Self>) {
         let lang = self.state.lang;
         match crate::cli_install::install() {
@@ -3543,11 +3039,6 @@ impl Shell {
     }
 
     /// Open the active workspace's egress allowlist in the platform browser.
-    ///
-    /// The same reveal seam the settings file uses, on the workspace file the
-    /// Policy pane edits. A workspace with no root has no file to open, which
-    /// the notice says rather than silently doing nothing. Absent file and all,
-    /// the reveal shows the containing directory, so the reader can create it.
     pub(crate) fn open_egress_allowlist(&mut self, cx: &mut Context<Self>) {
         let lang = self.state.lang;
         match self.state.egress_allowlist_file() {
@@ -3564,9 +3055,6 @@ impl Shell {
 
     /// The claim hint for a command token that fills the draft, which is the
     /// reference's `hint.<command>` placeholder.
-    ///
-    /// It shows only while the token is the WHOLE input, so typing the argument
-    /// returns the placeholder to the ordinary one.
     fn claim_hint(&self) -> Option<&'static str> {
         let text = self.composer_value.trim();
         if text == "/plan" {
@@ -3766,10 +3254,6 @@ impl Shell {
                 question.answered = Some(option.clone());
             }
         }
-        // An answer to a question the running turn asked is input for that
-        // turn, not a new reader message waiting behind it. Steer it into the
-        // live step so the model receives it at once; only an idle session (or
-        // a turn that cannot accept a steer) falls back to an ordinary send.
         if let Some(id) = self.state.active_id.clone()
             && self.state.is_streaming(&id)
             && self.state.steers(&id).is_some()
@@ -3833,17 +3317,6 @@ impl Shell {
 
     /// Send words the reader did not type into the composer, as a turn of its
     /// own.
-    ///
-    /// A file comment is a request about the file: parking it in the composer
-    /// would overwrite whatever the reader was drafting, and asking them to
-    /// press send afterwards makes the comment a two-step gesture. So it goes
-    /// through the same submission path the composer uses - queued behind a
-    /// running turn, opened when the session is idle, announced to the
-    /// extension bus - and the draft is left alone.
-    ///
-    /// A refusal (a stale model, a locked vault) falls back to the composer, so
-    /// the words the reader just wrote are never lost to a gate they can fix.
-    /// Returns whether a turn or a queue row took the text.
     pub(crate) fn deliver_request(
         &mut self,
         text: String,
@@ -3893,21 +3366,10 @@ impl Shell {
     }
 
     /// Tell the reader when a leading `/name` token names no enabled skill.
-    ///
-    /// The palette only offers enabled skills, so a hand-typed gesture is the
-    /// one path that can name a skill the turn cannot load - a switched-off
-    /// source, or a name that is not installed at all. The request still goes
-    /// out (the token is ordinary text then), but the reader is told why
-    /// nothing loaded instead of watching the model discuss a name it cannot
-    /// read.
     pub(crate) fn warn_unresolved_skill(&mut self, text: &str) {
         let Some(name) = crate::skill_invocation::leading_skill_name(text) else {
             return;
         };
-        // Use the same merged catalogue the slash palette offers. A package's
-        // SKILL.md is loaded by the agent build, not by the settings scan, so
-        // checking only `enabled_skills()` reports a live extension skill as
-        // missing even though the palette lists it and the turn can load it.
         let known = super::slash_palette::slash_skills(&self.state)
             .iter()
             .any(|skill| skill.name == name);
@@ -3920,14 +3382,6 @@ impl Shell {
 
     /// Tell the reader when a leading `/name` token has the qualified-command
     /// shape but no loaded extension answers for it.
-    ///
-    /// The palette only offers loaded commands, so a hand-typed name is the one
-    /// path that can name a command this turn cannot compose - a switched-off
-    /// package or a typo. The request still goes out (the line is ordinary text
-    /// then), but the reader is told why no template was attached instead of
-    /// watching the model answer a `/ns__local` it cannot read. A token without
-    /// `__` is not reported: that is prose or a skill, and the skill has its own
-    /// notice.
     pub(crate) fn warn_unresolved_command(&mut self, text: &str) {
         let Some(name) = crate::command_invocation::unavailable(&self.extension_commands, text)
         else {
@@ -3939,13 +3393,6 @@ impl Shell {
     }
 
     /// The text one submission sends to the model.
-    ///
-    /// The draft keeps the reader's own line, `/name` annotation included. This
-    /// is where an extension command's TEMPLATE joins it: the command's
-    /// instructions head the request, the reader's words follow the divider,
-    /// and the plan and reference guidance `turn_text` owns still ride in front
-    /// of both. A draft whose leading token names no loaded command is sent as
-    /// written, so ordinary prose pays one lookup and nothing else.
     fn request_text(&self, text: &str, plan: bool) -> String {
         let composed = crate::command_invocation::compose(&self.extension_commands, text)
             .unwrap_or_else(|| text.to_string());
@@ -3962,22 +3409,12 @@ impl Shell {
 
     /// Put one message into the session: queue it behind a running turn, or
     /// open a turn when the session is idle.
-    ///
-    /// The composer and a queue row's Send now both come through here, so
-    /// pressing the arrow on an idle session behaves exactly as if the reader
-    /// had submitted the text. On refusal the attachments come back, because
-    /// the caller knows where they belong: the composer's chip row, or the
-    /// queue row that must not lose them.
     fn submit(
         &mut self,
         text: String,
         attachments: Vec<crate::state::Attachment>,
         cx: &mut Context<Self>,
     ) -> Submit {
-        // A leading /name that resolves to no enabled skill is worth saying
-        // out loud: the palette only offers enabled ones, so a hand-typed
-        // gesture naming a switched-off or missing skill would otherwise
-        // travel as prose and look like the skill simply did nothing.
         self.warn_unresolved_skill(&text);
         self.warn_unresolved_command(&text);
         // A typed answer settles the open question card just like a click.
@@ -3988,19 +3425,8 @@ impl Shell {
         } else {
             false
         };
-        // Measured: the reference queues a submission while its session is
-        // already running instead of opening a second turn over the same
-        // transcript, which is what its queue dock lists.
         if let Some(id) = self.state.active_id.clone() {
-            // A running turn is the reference's ordinary queue case. A manual
-            // compaction is the second: its own prompts are "accepted and start
-            // after it finishes", so a submission made while the summarizer
-            // works must wait rather than open a turn under it.
             if self.state.is_streaming(&id) || self.state.is_compacting(&id) {
-                // A typed answer to the question the running turn asked is
-                // input for that turn, not a row behind it. Steer it into the
-                // live step exactly like a clicked option; other submissions
-                // keep the normal queue behaviour.
                 if answered_question
                     && self.state.is_streaming(&id)
                     && self.state.steers(&id).is_some()
@@ -4014,17 +3440,9 @@ impl Shell {
                 return Submit::Accepted;
             }
         }
-        // Plan mode and any @reference guidance travel on the REQUEST, not on
-        // the transcript: the reader's line stays what they typed. The goal is
-        // NOT put on an ordinary request - the reference keeps goal state out of
-        // model context and sends it only in a goal round's prompt.
         let plan = self.state.active_plan_mode();
         let request = self.request_text(&text, plan);
         let input = crate::state::turn_input(&request, &attachments);
-        // The transcript row keeps the reader's own words and the ORIGINAL image
-        // bytes. The filename marker was only a stand-in for a renderer this
-        // shell did not have; the durable data URLs now drive both the picture
-        // and the next request's binary blocks.
         let images = crate::state::attachment_images(&attachments);
         // The session on screen is the one this send opens a turn in, so its
         // own model choice is what the gate and the build resolve.
@@ -4041,9 +3459,6 @@ impl Shell {
             self.state.notice(why);
             return Submit::Refused(attachments);
         }
-        // A credential the vault was meant to supply but cannot, because the
-        // vault is locked, is refused here - before a turn opens - rather than
-        // handed to the provider as an empty key.
         if let Some(error) =
             crate::caps::credential_error(&self.state.settings, &self.state.vault, &choice)
         {
@@ -4069,12 +3484,6 @@ impl Shell {
 
     /// Send one waiting message to the running turn now - the reference's
     /// Steer.
-    ///
-    /// The message leaves the dock and goes into the turn's next-step mailbox;
-    /// the turn appends it as a user row at the step that takes it and reports
-    /// the ticket back, so the transcript shows where the reader interjected.
-    /// A session with no running turn has nothing to steer into, so the row is
-    /// submitted normally instead: "send now" is then just a send.
     pub(crate) fn steer_now(&mut self, id: &str, seq: u64, cx: &mut Context<Self>) {
         if !self.state.is_streaming(id) {
             let Some(queued) = self.state.take_queued(id, seq) else {
@@ -4087,19 +3496,12 @@ impl Shell {
             cx.notify();
             return;
         }
-        // The running agent was built before a preset/permission switch, so a
-        // steer would ride the OLD permission, sandbox and tool set. Keep the
-        // row queued: it drains into a fresh build when this turn ends.
         if self.state.steer_blocked(id) {
             let why = crate::i18n::tr(self.state.lang, "queue.settingsChanged");
             self.state.notice(why);
             cx.notify();
             return;
         }
-        // No mailbox means the turn is between the store and the runner: keep
-        // the row queued rather than dropping it into nothing, and say so - a
-        // press that silently did nothing read as a broken control, especially
-        // while a goal round was opening.
         let Some(mailbox) = self.state.steers(id) else {
             let why = crate::i18n::tr(self.state.lang, "queue.steerStarting");
             self.state.notice(why);
@@ -4114,10 +3516,6 @@ impl Shell {
         let plan = self.state.plan_mode(id);
         let request = self.request_text(&queued.text, plan);
         let input = crate::state::turn_input(&request, &queued.attachments);
-        // A message into a running turn is still the reader's own request, so a
-        // `/name` gesture in it loads that skill the way a fresh turn would.
-        // The turn's build answers: it is the only one whose skills the engine
-        // running the next step actually holds.
         let input = match self.state.turn_agent(id) {
             Some(agent) => crate::skill_invocation::expand(&agent, input).0,
             None => input,
@@ -4141,18 +3539,10 @@ impl Shell {
 
     /// Steer every waiting message, oldest first. True when there was anything
     /// to steer.
-    ///
-    /// The reference's gate: the chord steers only while a turn runs, a queue
-    /// waits, the composer holds no draft and no command card is open;
-    /// otherwise the same chord is the ordinary accelerated submit it was
-    /// before steering existed.
     pub(crate) fn steer_all_queued(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(id) = self.state.active_id.clone() else {
             return false;
         };
-        // A child run owns the composer while it is selected, so the chord must
-        // not reach past it into the parent session's queue - the reference's
-        // own `steeringAvailable` term.
         if self.state.subagent.is_some()
             || !self.state.is_streaming(&id)
             || !self.state.has_queued(&id)
@@ -4178,15 +3568,6 @@ impl Shell {
     }
 
     /// Whether the accelerated chord would steer right now.
-    ///
-    /// Exactly the condition the composer's placeholder states, so the promise
-    /// and the key agree: a running turn with a message waiting behind it.
-    /// End turns whose runner went silent past every timeout it could be in.
-    ///
-    /// A 24/7 window must not sit on a dead task's stale "running" marker. The
-    /// watchdog folds an Error into the session (which clears the stream and
-    /// marks the placeholder), disarms a goal round that can never finish, and
-    /// drains whatever waited behind it.
     pub(crate) fn expire_stalled_turns(&mut self, cx: &mut Context<Self>) {
         let ended = self.state.expire_stalled_turns(std::time::Instant::now());
         for id in &ended {
@@ -4208,15 +3589,6 @@ impl Shell {
     }
 
     /// Continue the selected child run with a follow-up prompt.
-    ///
-    /// A child behaves like any other agent:
-    ///
-    /// - while its turn still streams, the prompt is QUEUED and starts as the
-    ///   next child turn when the current one settles, the way the main
-    ///   composer queues behind a running session;
-    /// - when no live process is left (a restart, or a run the store restored),
-    ///   the child is REBUILT from its saved transcript and the prompt runs
-    ///   there. The reader's message never jumps into the parent conversation.
     fn send_to_subagent(
         &mut self,
         id: String,
@@ -4229,10 +3601,6 @@ impl Shell {
                 .notice(crate::i18n::tr(self.state.lang, "subagents.unavailable").to_string());
             return;
         };
-        // A child another process owns is answered over its own connection
-        // (RFC ACP-16), not by rebuilding a local child over rows BSH only
-        // mirrors. Nothing creates such a run yet, but a restored save can
-        // name one, and the composer must not pretend otherwise.
         if !run.hosted_locally() {
             self.state
                 .notice(crate::i18n::tr(self.state.lang, "subagents.external").to_string());
@@ -4249,9 +3617,6 @@ impl Shell {
             cx.notify();
             return;
         }
-        // A follow-up is another child turn, so it asks the same spawn
-        // question the tool asks. The check runs before the run is mutated: a
-        // denial leaves the child exactly as it was.
         let eff = self.state.effective_in(&run.session);
         let policy = crate::caps::policy_for_effective(&self.state.settings, &eff);
         if let Err(refusal) =
@@ -4279,12 +3644,6 @@ impl Shell {
 
     /// The live child behind a run, rebuilt from its saved transcript when the
     /// process that ran it is gone.
-    ///
-    /// A rebuilt child is the same agent the parent turn delegated to: the
-    /// session's model and tools, the focused-child persona, and the delegation
-    /// tool where the capability gate allows it. The stored rows are replayed
-    /// into it before the next turn, so the child answers with its own history
-    /// rather than a stranger's.
     fn child_agent_for(
         &mut self,
         run: &crate::subagent::SubagentRun,
@@ -4299,9 +3658,6 @@ impl Shell {
         } else {
             self.state.session_choice(&run.session)
         };
-        // A model the trees no longer define is refused where the reader can
-        // see it, exactly as the parent send path refuses it, instead of
-        // rebuilding a child against a name nobody chose.
         if let Some(key) = self.state.settings.refusal_for(&choice) {
             return Err(crate::i18n::tr(self.state.lang, key));
         }
@@ -4317,9 +3673,6 @@ impl Shell {
             self.state.subagents.clone(),
         )
         .map_err(|error| error.message(self.state.lang))?;
-        // The saved child Session is what the child itself saw. A row restored
-        // from disk carries the same history in the registry, so either source
-        // replays the same conversation.
         let history = self
             .state
             .store
@@ -4333,11 +3686,6 @@ impl Shell {
     }
 
     /// Start one child turn that answers the reader's prompt.
-    ///
-    /// The run has already been reopened by the caller (an idle send, or the
-    /// queue drain). The engine awaits a Tokio timer for its LLM timeout and
-    /// GPUI's executor has no reactor, so the stream runs on the runner's
-    /// runtime and only the result is awaited from the UI task.
     fn spawn_child_turn(
         &mut self,
         id: &str,
@@ -4346,11 +3694,6 @@ impl Shell {
         eff: crate::settings::Effective,
         cx: &mut Context<Self>,
     ) {
-        // A child is a model too: the reader's `/command` annotation composes
-        // its template at the ONE place the child's model input is built. The
-        // run's own row keeps the annotation (the caller reopened it with the
-        // raw prompt), and `caps::child_transcript` projects a finished turn's
-        // model-facing row back to the same line.
         let prompt = match crate::command_invocation::compose(&self.extension_commands, &prompt) {
             Some(composed) => composed,
             None => prompt,
@@ -4361,10 +3704,6 @@ impl Shell {
         let registry = self.state.subagents.clone();
         let stream_registry = self.state.subagents.clone();
         let stream_id = id.clone();
-        // A follow-up is a child turn too, so it carries a freshly rendered
-        // snapshot and the delegation context, from the resolution the spawn
-        // check used. The facts are pure; the render (and its instruction
-        // stat/read) happens on the runner's own task.
         let facts = crate::context::RuntimeFacts::from_effective(&eff);
         let handle = self.state.runner.spawn_task(async move {
             let turn_context = crate::context::TurnContext::from_facts(&facts, true);
@@ -4383,10 +3722,6 @@ impl Shell {
             let transcript = crate::caps::child_transcript(&guard);
             (result, usage, transcript)
         });
-        // A follow-up turn is a child turn too: register its task so
-        // `interrupt_agent` (and a second stop) can abort THIS turn rather
-        // than reporting that the resumed child has no live process. A normal
-        // settle drops the handle in finish/fail.
         self.state.subagents.set_handle(&id, handle.abort_handle());
         let task = cx.spawn(async move |this, cx| {
             let outcome = handle.await;
@@ -4399,10 +3734,6 @@ impl Shell {
                         registry.fail(&id, error, Some(usage), transcript);
                     }
                     Err(error) => {
-                        // Aborted (a stop) or panicked. A stop has already
-                        // settled the run and kept its rows; overwriting it
-                        // here would flip a turn the reader just reopened back
-                        // to failed and wipe the transcript a resume needs.
                         if registry
                             .status(&id)
                             .is_some_and(|status| status.is_running())
@@ -4429,19 +3760,7 @@ impl Shell {
     }
 
     /// Start the prompt a child accepted while its last turn still streamed.
-    ///
-    /// A child is a normal agent, so a mid-turn submission waits behind the
-    /// turn instead of being refused. The child clock calls this, which is what
-    /// makes a prompt queued against a run the MODEL spawned (a run with no UI
-    /// task behind it) start the same way.
-    ///
-    /// A refusal - the spawn policy or a missing credential - drops the waiting
-    /// prompt after saying why. Retrying it on every tick would spam the notice
-    /// line and never make progress.
     pub(crate) fn drain_subagent_prompts(&mut self, cx: &mut Context<Self>) {
-        // The cheap rows answer "anything waiting?" without cloning a
-        // transcript; only a run that actually has a prompt to start pays for
-        // its full row.
         for header in self.state.subagents.headers() {
             if header.status.is_running() || header.pending == 0 {
                 continue;
@@ -4482,24 +3801,6 @@ impl Shell {
 
     /// Condense the active session's older history into a model-written
     /// checkpoint, the way the reference's `/compact` does.
-    ///
-    /// The work is an auxiliary model request, not a turn: no tool is offered,
-    /// nothing is appended to the transcript, and the reader can keep typing -
-    /// a prompt sent meanwhile queues exactly as it does during a turn. The
-    /// request runs on the runner's Tokio runtime, because the engine awaits a
-    /// Tokio timer for its timeout and GPUI's executor has no reactor.
-    ///
-    /// Everything that can refuse does so before the request is built: no
-    /// session, a streaming turn, no chosen model, no credential, or nothing
-    /// old enough to fold. The checkpoint is installed only after the summary
-    /// returns, so a failed or stopped request leaves the session untouched.
-    /// Move the plus card's highlight with the arrow keys.
-    ///
-    /// Escape is NOT handled here: it dismisses the card through
-    /// [Shell::dismiss_command_card], which also removes the trigger token from
-    /// the draft. The kit's textarea consumes arrows in its own key context, so
-    /// the card is driven from the same app-level interceptor the slash palette
-    /// uses.
     pub(crate) fn command_card_key(&mut self, key: &str, cx: &mut Context<Self>) {
         if self.command_menu.trigger.is_none() {
             return;
@@ -4521,15 +3822,6 @@ impl Shell {
     }
 
     /// Rebuild the workspace's code index, the Index row's handler.
-    ///
-    /// The `codel` tool builds this graph on first use and then reuses it while
-    /// the sources still match the stored manifest, which is `codel_index`'s
-    /// `rebuild`: the stored generation is dropped first, so this genuinely
-    /// parses the workspace instead of answering from what is already there.
-    ///
-    /// The parse is blocking work over every source file, so it runs on the
-    /// background executor and only the answer is applied here: the notice row
-    /// says what the build found, or why it could not run.
     pub(crate) fn index_codel(&mut self, cx: &mut Context<Self>) {
         let lang = self.state.lang;
         let Some(root) = self.state.workspace_root() else {
@@ -4580,18 +3872,9 @@ impl Shell {
     }
 
     /// Compact ONE named session.
-    ///
-    /// The admission flag is per session, so a caller may start this for a
-    /// session that is not active - and two different sessions run their
-    /// summarizer requests concurrently. The command keeps its own card and
-    /// boundary per session; only the transient notice is shared.
     pub(crate) fn compact_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
         let lang = self.state.lang;
         let id = session_id.to_string();
-        // Admission first, the reference's own order: compactNow "requires an
-        // idle agent with no waking queued work", so a stream, another
-        // compaction, or a prompt already waiting behind this session all
-        // report busy before the selection runs.
         if self.state.is_streaming(&id)
             || self.state.is_compacting(&id)
             || self.state.has_queued(&id)
@@ -4599,11 +3882,6 @@ impl Shell {
             self.refuse_compact(&id, lang.tr("slash.compactBusy"), true, cx);
             return;
         }
-        // A restart leaves only the tail window in memory. The summarizer may
-        // only fold rows it was handed, so page the unfolded history down to
-        // the compaction boundary first: an older request must not sit behind a
-        // boundary the fold jumps over unseen. A log that cannot supply the
-        // rows refuses the command instead of folding across the gap.
         self.state.store.load_unfolded(&id);
         if self.state.store.unfolded_rows(&id) > 0 {
             self.refuse_compact(&id, lang.tr("slash.compactHistoryUnavailable"), true, cx);
@@ -4613,11 +3891,6 @@ impl Shell {
             self.refuse_compact(&id, lang.tr("slash.nothingToCompact"), false, cx);
             return;
         }
-        // The same gate a turn passes: compaction is a model call, so it needs
-        // a chosen, credentialed model. Refusing here costs no request. The
-        // reference's summarizer throws when no provider/model resolves, and
-        // `compactNow` classifies that as a summary failure, so the command
-        // reports the same text rather than inventing a fourth outcome.
         let choice = self.state.session_choice(&id);
         if self.state.settings.refusal_for(&choice).is_some() {
             self.refuse_compact(&id, lang.tr("slash.compactNoModel"), true, cx);
@@ -4651,15 +3924,7 @@ impl Shell {
         let agent = built.agent;
         // Drop Fiber handles before the temporary summarizer Agent at scope exit.
         let _extension_activations = built.extension_activations;
-        // The manual command condenses everything safe, which is the
-        // contract's own rule for `/compact`: it does not wait for pressure,
-        // so it retains no minimum tail beyond a balanced cut.
         let retain = AppState::COMPACT_RETAIN;
-        // The transcript the summarizer will carry, and the boundary that span
-        // ends at. Both come from one reading of the NEXT REQUEST's window: a
-        // replayed checkpoint plus the rows after `session.compacted`. Asking
-        // the whole on-screen transcript would fold rows that left the context
-        // long ago and land the boundary before the current one.
         let (messages, start, replayed) = {
             let Some(session) = self.state.store.session(&id) else {
                 self.state.notice(lang.tr("slash.nothingToCompact"));
@@ -4677,12 +3942,6 @@ impl Shell {
             let start = AppState::compaction_boundary(session, removed.len(), replayed);
             (messages, start, replayed)
         };
-        // The agent must carry the same history the boundary was computed from,
-        // or the summarizer would fold a different span than the one installed.
-        // This bridge is text-only: images in the span are not shown to the
-        // summarizer and tool calls/results are display-only rows, so the
-        // reference's image-offload and tool-pairing protections have no seam
-        // here. Reported rather than faked.
         agent
             .session()
             .restore_messages(crate::caps::agent_messages(&messages));
@@ -4700,20 +3959,7 @@ impl Shell {
         let task = cx.spawn(async move |this, cx| {
             let outcome = handle.await;
             let _ = this.update(cx, |this, cx| {
-                // The shipped taxonomy also distinguishes `changed`, `commit`
-                // and `persistence`. bsh cannot produce them: the summary is
-                // installed and saved in one synchronous step after the request
-                // returns, there is no second writer that could rewrite the
-                // selected span while it is summarized, and `save_session`
-                // discards its error. Reporting one of those strings would be
-                // inventing a failure the reader could never act on, so only
-                // the reachable classes appear: `busy` (the gates above),
-                // `cancelled` (the unreachable stop arm), and the classified
-                // summarizer failure the agent now carries.
                 let (text, error, landed) = match outcome {
-                    // The command reports the SHADOWED span's price, which is
-                    // what the shipped command's `shadowedTokenCount` names,
-                    // not the net difference after the checkpoint is inserted.
                     Ok(Ok(Some(report))) => (
                         crate::i18n::tr_args(
                             lang,
@@ -4725,9 +3971,6 @@ impl Shell {
                         ),
                         false,
                         Some(crate::model::CompactionReport {
-                            // A replayed checkpoint is a synthetic head, not a
-                            // transcript row, so it does not inflate the count
-                            // the marker reports.
                             items: report.replaced.saturating_sub(replayed),
                             tokens: report.before_tokens,
                             summary: report.summary,
@@ -4735,10 +3978,6 @@ impl Shell {
                         }),
                     ),
                     Ok(Ok(None)) => (lang.tr("slash.nothingToCompact"), false, None),
-                    // Cancellation is unreachable today - the command exposes no
-                    // stop control and the signal is never set - but the arm is
-                    // here so a future cancel seam cannot be misreported as a
-                    // summary failure.
                     Ok(Err(agent::AgentError::Stopped)) => {
                         (lang.tr("slash.compactCancelled"), true, None)
                     }
@@ -4754,16 +3993,10 @@ impl Shell {
                     ),
                 };
                 if let Some(report) = landed {
-                    // A landed checkpoint replaces the command row, which is
-                    // the reference's `CompactionCommandCard` rule; the marker
-                    // above the boundary is what the reader keeps instead.
                     if this.state.land_manual_compaction(&id, start, report) == 0 {
                         let text = lang.tr("slash.nothingToCompact");
                         this.state.finish_compact_command(&id, text.clone(), false);
                     }
-                    // A landed checkpoint rewrites the message rows in place, and
-                    // a body's slot names a row: the offsets that were right for
-                    // the old shape would paint the new rows where those were.
                     this.clear_body_scrolls();
                 } else {
                     this.state.finish_compact_command(&id, text.clone(), error);
@@ -4780,9 +4013,6 @@ impl Shell {
     }
 
     /// Report one `/compact` outcome that never opened a request.
-    ///
-    /// The reference returns these from the command handler, so they are
-    /// `command/done` rows: the transcript keeps the card and the outcome text.
     fn refuse_compact(
         &mut self,
         id: &str,
@@ -4798,11 +4028,6 @@ impl Shell {
     }
 
     /// The typed `/compact` line: the command takes NO arguments.
-    ///
-    /// The shipped handler refuses a non-empty trimmed input with its usage
-    /// line and `kind: "error"`; a bare invocation is the ordinary command.
-    /// Routing it here means `/compact` is a command even while the slash card
-    /// is closed, instead of being sent to the model as prose.
     pub(crate) fn compact_command_line(&mut self, args: &str, cx: &mut Context<Self>) {
         if !args.trim().is_empty() {
             let Some(id) = self.state.active_id.clone() else {
@@ -4824,9 +4049,6 @@ impl Shell {
     }
 
     /// Spawn a turn whose transcript and budget the state has already opened.
-    ///
-    /// The composer, the scheduler and the queue all reach a turn this way, so
-    /// the agent they run is built and accounted for identically.
     pub(crate) fn spawn_turn(
         &mut self,
         id: String,
@@ -4835,14 +4057,7 @@ impl Shell {
         budget: usize,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        // The vault is the ONLY source for a provider credential: the entry
-        // (or provider:<id>:api_key) the session's selected provider names is
-        // resolved here, at build time, so the secret never has to be written
-        // into the settings file.
         let choice = self.state.session_choice(&id);
-        // No turn opens against a model nobody chose. The composer gates this
-        // before it opens a turn; this is the same gate for the queue and the
-        // scheduler, whose session may have lost its model in between.
         if let Some(key) = self.state.settings.refusal_for(&choice) {
             let why = crate::i18n::tr(self.state.lang, key);
             self.state
@@ -4851,9 +4066,6 @@ impl Shell {
             return None;
         }
         let goal = self.state.goal(&id);
-        // Exact-change capture is per turn. It is additive: a workspace that
-        // cannot open the store still runs the turn, and the Review tab simply
-        // has no new snapshot.
         let review = self.state.begin_review(&id);
         let change_set = review.as_ref().map(|runtime| runtime.change_set_id());
         let built = crate::caps::build_agent_for_session_with_subagents_jobs_and_review(
@@ -4870,12 +4082,6 @@ impl Shell {
             review,
         );
         if let Some(error) = &built.credential_error {
-            // No turn opens without a credential: a locked vault names itself
-            // instead of sending the request unauthenticated. The turn marker
-            // must be released here too: a `begin_turn_in` that opened a
-            // stream and a placeholder, then failed before attaching a
-            // mailbox, leaves a session that reads as RUNNING with no turn -
-            // every send and every Send now click on it became a silent no-op.
             let why = error.message(self.state.lang);
             self.state.abandon_review(&id);
             self.state
@@ -4892,18 +4098,8 @@ impl Shell {
         // The turn's build is the authoritative skill set: an extension that
         // was switched on since the last turn lands in the menu here.
         self.state.record_agent_skills_from(&built.agent);
-        // The turn's context facts come from the build's OWN resolution, so the
-        // facts the model reads are the facts the tools enforce. The snapshot
-        // is cheap and pure; the runner renders it (and runs instruction
-        // discovery) inside its own task, off the UI thread.
         let facts = crate::context::RuntimeFacts::from_effective(&built.effective);
-        // The agent below is built for THIS policy generation. A steer that
-        // arrives after the reader changes the preset or permission would join
-        // this baked build, so the queue compares against this record.
         self.state.record_turn_generation(&id);
-        // The turn is opening: announce it before the agent runs, so a package
-        // that declared `turn.start` sees the reader's input and the model the
-        // turn was resolved against.
         crate::extension::hooks::observe(
             "turn.start",
             serde_json::json!({
@@ -4917,9 +4113,6 @@ impl Shell {
                     .unwrap_or(0),
             }),
         );
-        // A goal rides the turn's build: the model tools write through this
-        // store, and the pump settles the recorded transition when the turn
-        // ends, before it decides whether to continue.
         let goal_store = built.goal.clone();
         let memory_state = built.memory_state.clone();
         let memory_capture = built.memory_capture.clone();
@@ -4927,13 +4120,9 @@ impl Shell {
         self.state
             .attach_turn_extensions(&id, built.extension_activations);
         let agent = built.agent;
-        // The reader's `/name` gesture loads that skill into THIS turn - the
-        // reference's pre-step listener - and the block is recorded on the
-        // prompt row so the transcript shows what the model actually
-        // received. A skill the settings switched off was never registered,
-        // so nothing loads for it.
         let (input, invoked) = crate::skill_invocation::expand(&agent, input);
         self.state.record_prompt_skills(&id, &invoked);
+        crate::model_tune::apply_invoked_skill_tune(&agent, &invoked);
         // The agent shares this store with its `update_plan` tool, so the
         // to-do panel reads the running plan through it.
         self.state.attach_plan(&id, agent.plan());
@@ -4942,18 +4131,10 @@ impl Shell {
         if let Some(store) = goal_store {
             self.state.attach_goal(&id, store);
         }
-        // The queue dock steers into this turn through the agent's own
-        // mailbox. It is attached here, at the one turn-opening path, and
-        // dropped when the turn ends - so only a live turn can be steered.
         self.state.attach_steers(&id, agent.steers().clone());
         // A steer resolves its own `/name` gestures against THIS build, so the
         // turn's agent is kept beside the mailbox and dropped with it.
         self.state.attach_turn_agent(&id, agent.clone());
-        // The automatic trigger prices the request the turn is about to send:
-        // the history window plus the rows `begin_turn_in` just appended (the
-        // user prompt and its empty assistant placeholder). Above the workspace
-        // ceiling the runner condenses the oldest balanced span before the turn
-        // streams, which is the reference's pressure listener.
         let auto_retain = {
             // The two rows begin_turn_in appended, borrowed rather than cloned:
             // this runs on every send.
@@ -4966,12 +4147,6 @@ impl Shell {
             self.state
                 .auto_compaction_retain(&id, &transcript, appended, budget)
         };
-        // The automatic fold may only replace rows its summarizer saw. A
-        // restart loads just the tail window, so page the unfolded history in
-        // and rebuild the window the runner will seed; the reader's request
-        // must be inside the span rather than behind a boundary the fold would
-        // jump over. A log that cannot supply the rows skips the fold and runs
-        // the turn on the un-compacted history.
         let (transcript, auto_retain) = match auto_retain {
             Some(retain) => {
                 self.state.store.load_unfolded(&id);
@@ -5018,10 +4193,6 @@ impl Shell {
     }
 
     /// Start the next queued message once a session's turn has ended.
-    ///
-    /// The reference drains its inbox as each turn finishes, so a reader who
-    /// submits while the agent runs gets a second turn rather than a second
-    /// stream writing over the same transcript.
     pub(crate) fn drain_inbox(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.state.is_streaming(id) {
             return;
@@ -5054,11 +4225,6 @@ impl Shell {
     }
 
     /// Apply the automation-task changes the model's tools queued.
-    ///
-    /// The tools cannot write settings themselves - a turn is built from a
-    /// snapshot - so they queue a request and the shell owns the write. One
-    /// save covers the batch, and the pane, the clock and the model's next
-    /// `schedule_list` then read the same list.
     pub(crate) fn apply_schedule_requests(&mut self, cx: &mut Context<Self>) {
         let requests = crate::schedule::ScheduleQueue::global().drain();
         if requests.is_empty() {
@@ -5085,17 +4251,7 @@ impl Shell {
     }
 
     /// Start every automation task that has come due.
-    ///
-    /// The reference runs a task in the session it was created in, so its events
-    /// fold into that session and the reader sees the turn when they open it. The
-    /// tasks come from the SAVED settings, which is what the pane own Save
-    /// writes; a session that is gone switches its task off rather than firing
-    /// into nothing, and a task whose session is already streaming is skipped for
-    /// this tick.
     pub(crate) fn check_schedules(&mut self, cx: &mut Context<Self>) {
-        // A turn may have queued task changes through the model's tools; they
-        // land before this tick decides what is due, so a task created in the
-        // turn that just ended can fire on the same tick.
         self.apply_schedule_requests(cx);
         let now = crate::settings::unix_now();
         let due = self.state.settings.global.due_schedules(now);
@@ -5130,11 +4286,6 @@ impl Shell {
     }
 
     /// Fire the due task records of the active workspace.
-    ///
-    /// Only the turn executor exists on this host, so a due subagent, job or
-    /// delegation task waits rather than inventing a run. A due turn task is
-    /// handed to the runs service (the same seam extensions use), its record
-    /// is marked Running with the run id, and a watcher settles it.
     pub(crate) fn check_task_schedules(&mut self, cx: &mut Context<Self>) {
         let Some(service) = self.task_runs.clone() else {
             return;
@@ -5253,9 +4404,6 @@ impl Shell {
     }
 
     /// Poll a scheduled run until it settles, then settle its record.
-    ///
-    /// The wait is bounded: ten minutes is the largest deadline a task budget
-    /// can carry, so a watcher cannot outlive the run it watches by much.
     fn watch_task_run(
         &mut self,
         service: Arc<crate::ui::task_runs::TaskRuns>,
@@ -5643,10 +4791,6 @@ impl Shell {
     }
 
     /// Stop a peer delegation's turn when the owner cancels the record.
-    ///
-    /// The peer keeps the session-to-delegation map; a cancelled record means
-    /// the origin no longer wants the work, so the turn is stopped. The
-    /// terminal event's settlement is a no-op on an already-cancelled record.
     pub(crate) fn check_peer_delegation_cancels(&mut self) {
         let Some(runtime) = crate::federation_node::running() else {
             return;
@@ -5676,10 +4820,6 @@ impl Shell {
     }
 
     /// Claim the peer tasks due on this node and run each as a background turn.
-    ///
-    /// The node records tasks other peers asked this one to own; this shell is
-    /// what actually runs them. Each task gets its own background session, so
-    /// remote work never lands in the reader's open chat.
     pub(crate) fn check_peer_tasks(&mut self, cx: &mut Context<Self>) {
         let Some(runtime) = crate::federation_node::running() else {
             return;
@@ -5738,10 +4878,6 @@ impl Shell {
     }
 
     /// Pull the owner's state for non-terminal peer mirrors.
-    ///
-    /// The tick marks the check time and hands the RPC to the runner's runtime;
-    /// the answer lands in the store, and the board reads it on its next open.
-    /// A failed pull marks the mirror Unknown, so the board says so.
     pub(crate) fn refresh_peer_mirrors(&mut self) {
         use crate::extension::tasks::{FileTasksStore, Host, TaskStatus, TasksStore};
         let now_ms = crate::settings::unix_now().saturating_mul(1_000);
@@ -5878,12 +5014,6 @@ impl Shell {
 
     /// Deliver the settled results of armed tasks, one trigger turn per
     /// session per tick.
-    ///
-    /// Arming happens when a join returns with work still running. Delivery
-    /// clears the arming in the same write, so a result ships at most once
-    /// even across restarts. A session that cannot open a turn (no model, or
-    /// gone) drops the arming rather than retrying forever; the board still
-    /// shows the result.
     pub(crate) fn check_task_resumes(&mut self, cx: &mut Context<Self>) {
         use crate::extension::runs::RunsService as _;
         use crate::extension::tasks::{FileTasksStore, TasksStore};
@@ -5979,29 +5109,11 @@ impl Shell {
     }
 
     /// Own a foreground task so THIS shell's drop cancels it.
-    ///
-    /// A detached task outlives the entity: its waker survives the window, so a
-    /// Tokio worker that wakes it after the test scheduler has finished hits
-    /// gpui-pre's "test is not deterministic" assertion INSIDE the waker, and
-    /// async-task converts that panic into `abort()` - the full-suite SIGABRT
-    /// reproduced in
-    /// `ui::shell_tests::a_finished_subagent_returns_the_prompt_to_the_parent`.
-    /// Holding the handle makes the waker this shell's to cancel: dropping the
-    /// shell drops the `Task`, which cancels the future and removes the waker,
-    /// so a late runtime send finds nobody to wake.
-    ///
-    /// Finished handles are pruned on every push, so a long session keeps only
-    /// the few tasks that are actually pending.
     fn keep_task(&mut self, task: Task<()>) {
         self.keep_task_closing(task, None);
     }
 
     /// Own a task and, when it awaits a Tokio-fed channel, the way to close it.
-    ///
-    /// The closer runs in `Drop` before the task handles are cancelled, so the
-    /// waker is detached from the runtime's senders synchronously. Finished
-    /// entries are pruned on every push, so a long session does not accumulate
-    /// one box per turn.
     fn keep_task_closing(&mut self, task: Task<()>, close: Option<Box<dyn Fn()>>) {
         self.foreground_tasks.retain(|entry| !entry.task.is_ready());
         self.foreground_tasks.push(ForegroundTask { task, close });
@@ -6016,11 +5128,6 @@ impl Shell {
     }
 
     /// The elapsed seconds the frame would paint under the live turn, if any.
-    ///
-    /// The running line is drawn only for the assistant row still being written
-    /// (the last message, live, with no text and no error), and only on the
-    /// Chat tab. The pane's clock derives its work from this value, so a turn
-    /// whose text is already arriving costs the clock no frames at all.
     fn painted_elapsed_seconds(&self) -> Option<u64> {
         if self.state.tab != crate::state::Tab::Chat {
             return None;
@@ -6040,11 +5147,6 @@ impl Shell {
     }
 
     /// Notify with the cause recorded for the optional frame trace.
-    ///
-    /// With the trace off this is exactly a notify: one Option match. The
-    /// source names the requests the shell emits on its own clock, which are
-    /// the ones a flicker report has to tell apart; a click or any other path
-    /// stays "unknown" rather than inheriting a stale reason.
     fn frame_notify(&mut self, source: &'static str, cx: &mut Context<Self>) {
         if let Some(trace) = self.frame_trace.as_mut() {
             trace.mark(source);
@@ -6053,10 +5155,6 @@ impl Shell {
     }
 
     /// Fold one batch's stream-event count into the frame trace.
-    ///
-    /// With the trace off this is a single `Option` match per batch, and no
-    /// per-event bookkeeping: the count is only kept when someone asked for the
-    /// file. It is what turns "one draw per delta?" into a measured line.
     fn count_stream_deltas(&mut self, deltas: usize) {
         if deltas == 0 {
             return;
@@ -6072,28 +5170,13 @@ impl Shell {
     const STREAM_COALESCE_MS: u64 = 16;
 
     /// Forward runner events into the state until the turn ends.
-    ///
-    /// Both spawned tasks are OWNED by the shell (see [Self::keep_task]). That
-    /// is the fix for the cross-test abort: the event task awaits a channel the
-    /// Tokio runtime feeds, so its waker is called from a worker thread. As a
-    /// detached task it outlived the window and the test scheduler; as an owned
-    /// one, dropping the shell cancels it and the late wake has no target.
     fn pump(
         &mut self,
         id: String,
         rx: async_channel::Receiver<AgentEvent>,
         cx: &mut Context<Self>,
     ) {
-        // The closer detaches this receiver's waker before the entity can die,
-        // or a Tokio send that completes after the test body would wake a task
-        // the test scheduler has already finished.
         let closer = Self::channel_closer(&rx);
-        // The elapsed clock. The running line is the one thing in the pane that
-        // moves without a state change, so this task exists to advance IT and
-        // nothing else: it wakes on the second boundary that line would cross
-        // and repaints only when the second differs from the one the last frame
-        // painted. Notifying unconditionally repainted an idle, silent turn at
-        // the display's cadence and kept doing it after the stream was gone.
         let clock = cx.spawn(async move |this, cx| {
             loop {
                 let wait = this
@@ -6124,9 +5207,6 @@ impl Shell {
                                     1_000 - millis
                                 })
                             }
-                            // No running line on screen: nothing to advance. Keep
-                            // watching for a session switch that puts one back; the
-                            // frame that draws it records the second itself.
                             None => std::time::Duration::from_millis(250),
                         })
                     })
@@ -6140,25 +5220,11 @@ impl Shell {
         });
         self.keep_task(clock);
 
-        // The stream marker this pump owns. A channel that closes without a
-        // terminal event must clear that marker - otherwise `any_streaming()`
-        // stays true and the clock repaints the pane forever - but it must not
-        // clear a NEWER turn the queue started for the same session. Matching
-        // the marker's timestamp does both.
         let stream_ticket = self.state.streams.get(&id).copied();
         let events = cx.spawn(async move |this, cx| {
             let mut saw_terminal = false;
-            // Whether the NEXT batch should hold a coalescing window. Set only
-            // when events are still queued after a batch: a fast stream keeps
-            // producing, so it is folded; an idle channel means the next event
-            // is a fresh start and lands without delay.
             let mut coalesce_next = false;
             while let Ok(first) = rx.recv().await {
-                // Coalesce everything that has already arrived. A delta that
-                // wakes this task with more queued behind it is ONE transcript
-                // relayout and ONE draw, not one per event: the state mutation is
-                // the cost, and repeating it per event inside the same frame
-                // bought nothing a single pass does not.
                 let mut batch = vec![first];
                 loop {
                     match rx.try_recv() {
@@ -6167,13 +5233,6 @@ impl Shell {
                         Err(async_channel::TryRecvError::Closed) => break,
                     }
                 }
-                // A byte-by-byte stream can wake this task once per token, and
-                // each wake would be its own relayout and draw. When the last
-                // batch left events still queued, the stream is outrunning the
-                // pane: hold a short window so the fast tokens accumulate into
-                // one batch and the refresh rate is bounded by the window, not
-                // the token rate. The first batch and any terminal event are
-                // never held, so a reply's first token and its end stay prompt.
                 if coalesce_next
                     && !batch
                         .iter()
@@ -6195,9 +5254,6 @@ impl Shell {
                 let mut deltas = 0usize;
                 let _ = this.update(cx, |shell, cx| {
                     for event in batch {
-                        // Events behind the terminal one belong to the next
-                        // turn, exactly as they did when this loop applied one
-                        // event per wake and broke on the terminal.
                         if terminal.is_some() {
                             break;
                         }
@@ -6222,10 +5278,6 @@ impl Shell {
                         }
                     }
                     shell.count_stream_deltas(deltas);
-                    // The turn is over, so its plan is the session's own now and
-                    // whatever waited behind it can start. Doing this in the same
-                    // update as the deltas means the settled frame is the only
-                    // frame the batch asks for.
                     if let Some(failed) = terminal {
                         crate::extension::hooks::observe(
                             "turn.end",
@@ -6268,9 +5320,6 @@ impl Shell {
                         shell.settle_task_run(&session_id, failed);
                         shell.settle_peer_task(&session_id, failed);
                         shell.settle_peer_delegation(&session_id, failed);
-                        // A goal the model settled during the turn takes
-                        // effect BEFORE the loop decides to continue: a
-                        // completed or blocked goal must not start round n+1.
                         shell.state.settle_goal(&session_id);
                         // A task the model created during this turn lands now,
                         // before the composer returns to the reader.
@@ -6285,9 +5334,6 @@ impl Shell {
                         if failed {
                             shell.disarm_goal_on_error(&session_id, cx);
                         } else {
-                            // A goal round that changed no file is a research
-                            // round, not progress: block it instead of asking
-                            // the model to read the same files again.
                             let open = shell.state.goal(&session_id).is_some_and(|goal| {
                                 goal.state.is_open() && goal.activation.is_armed()
                             });
@@ -6312,30 +5358,18 @@ impl Shell {
                         cx,
                     );
                 });
-                // Events still queued means the stream is fast: coalesce the
-                // next batch. An empty channel means the next event is a fresh
-                // start, so it is applied (and drawn) without a holding window.
                 coalesce_next = !rx.is_empty();
                 if terminal.is_some() {
                     saw_terminal = true;
                     break;
                 }
             }
-            // A stream that ends without a terminal event (a stop, or a sender
-            // dropped by a failed task) still has to release its store, or the
-            // saved plan would never catch up, and the queue behind it still
-            // belongs to the reader. It also has to end the STREAM: the turn is
-            // not running any more, and leaving the marker would keep the
-            // elapsed clock and the composer's Running state alive forever.
             let _ = this.update(cx, |shell, cx| {
                 if !saw_terminal && shell.state.end_stream(&id, stream_ticket) {
                     shell.frame_notify("stream-ended", cx);
                 }
                 shell.state.finish_plan(&id);
                 shell.state.finish_review(&id);
-                // A stop still settles what the model already recorded: a
-                // completion committed before the reader stopped the round is
-                // not thrown away.
                 shell.state.settle_goal(&id);
                 shell.apply_schedule_requests(cx);
                 shell.state.persist_subagents();
@@ -6374,12 +5408,6 @@ impl Shell {
     }
 
     /// The composer card's width for this frame.
-    ///
-    /// The card is the chat width plus the measured 32, but never more than the
-    /// seat the conversation column actually has - the reference's
-    /// `width:100%;max-width:chat + 32` inside a 16px-a-side seat. Every
-    /// consumer of the card (the stack, the queue dock, the to-do panel, the
-    /// hero) derives from this, so they cannot disagree about the narrow case.
     pub(crate) fn composer_w(&self) -> f32 {
         crate::theme::composer_width_at(self.conversation_w.as_f32(), self.chat_w())
     }
@@ -6391,11 +5419,6 @@ impl Shell {
     }
 
     /// Ask for the one-time legacy compaction, off the UI thread.
-    ///
-    /// A history is checked once per session selection: opening it is the cheap
-    /// manifest path, and only a log that predates the index (or carries a
-    /// scattered tail) is rewritten. The rewrite builds a sibling directory and
-    /// swaps it by rename, so no frame waits on it.
     pub(crate) fn maybe_compact_history(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.state.active_id.clone() else {
             return;
@@ -6416,16 +5439,10 @@ impl Shell {
                 .spawn(async move { crate::history::compact_directory(&target) })
                 .await;
             let _ = this.update(cx, |this, cx| match result {
-                // Another window finished the rewrite first. The cached index
-                // still names the files its swap removed, so it is dropped
-                // just the same, without a repaint to announce nothing new.
                 Ok(crate::history::Compaction::Noop) => {
                     this.state.store.forget_history(&dir);
                 }
                 Ok(crate::history::Compaction::Rewritten { .. }) => {
-                    // The swap moved the whole directory, so the cached index
-                    // points at files that are gone: the next page read must
-                    // open the sealed one.
                     this.state.store.forget_history(&dir);
                     cx.notify();
                 }
@@ -6438,15 +5455,6 @@ impl Shell {
     }
 
     /// Ask for the first trajectory page, or the next older one.
-    ///
-    /// The trace tab reads its tool rows from the Parquet log rather than from
-    /// the messages in memory, so a long run is scrollable without being
-    /// resident. The index snapshot is taken here; the decode runs on the
-    /// background executor and comes back through the entity. A page read ahead
-    /// is applied without touching the disk, and a request while one is loading
-    /// is the same request, so it is dropped.
-    ///
-    /// Returns whether a read started or a buffered page was applied.
     pub(crate) fn request_trace_page(&mut self, cx: &mut Context<Self>) -> bool {
         if self.trace_done {
             return false;
@@ -6503,9 +5511,6 @@ impl Shell {
             return false;
         }
         if let Some(failure) = page.failure() {
-            // A page the log could not serve is reported through the notice
-            // seam instead of reading as the top of the trace. The flow is not
-            // latched done, so the next reach asks again.
             let text = failure.to_string();
             self.state.notice(text);
             cx.notify();
@@ -6516,10 +5521,6 @@ impl Shell {
             return false;
         }
         let added = page.rows.len();
-        // Each page is OLDER than the last, so it is prepended: the trace reads
-        // oldest to newest. The newest rows fall off the bottom once the loaded
-        // window is several pages wide, so a deep scroll cannot grow without
-        // bound; they are still in the Parquet log.
         let mut rows = page.rows;
         rows.extend(std::mem::take(&mut self.trace_rows));
         const TRACE_MAX_ROWS: usize = 4 * crate::history::PAGE;
@@ -6533,10 +5534,6 @@ impl Shell {
     }
 
     /// Read the next trajectory page ahead of the reader.
-    ///
-    /// At most one is in flight and one is buffered; a log that has no page
-    /// left latches the flow done so a reader parked at the top does not ask
-    /// again on every frame.
     pub(crate) fn start_trace_ahead(&mut self, cx: &mut Context<Self>) {
         if self.trace_done || self.trace.has_ahead() {
             return;
@@ -6575,10 +5572,6 @@ impl Shell {
     }
 
     /// Jump to a turn from the rail.
-    ///
-    /// The newest mark is the way back to the live end: it re-engages the tail, so
-    /// the chat follows again from anywhere. Every other mark leaves the tail,
-    /// because a jump up the transcript must not be undone by the next frame.
     pub(crate) fn jump_to_turn(&mut self, row: usize, newest: bool) {
         if newest {
             self.following_tail = true;
@@ -6589,11 +5582,6 @@ impl Shell {
     }
 
     /// Put one transcript row at the top of the viewport.
-    ///
-    /// The jump is arithmetic, not a child index: culled rows share one spacer
-    /// per run, so the scroller's children no longer name rows. The row tops
-    /// come from the same cached heights the plan placed the rows with, so the
-    /// two always agree.
     pub(crate) fn scroll_transcript_to_row(&mut self, row: usize) {
         let Some(session) = self.state.active_session() else {
             return;
@@ -6601,14 +5589,7 @@ impl Shell {
         let rows = 1 + session.messages.len();
         let top = self.transcript_layout.borrow().row_top(rows, row);
         self.following_tail = false;
-        // The jump request lands at PREPAINT, after this frame's tail decision.
-        // With `tail_max` cleared, the growth check cannot mistake the still-at-the-end
-        // offset for a reader who is following and pin the transcript back down.
         self.tail_max = None;
-        // The wheel handler reads the scroller's own move and takes it back to
-        // `chat_last_offset` before easing, so a PROGRAMMATIC move must record
-        // itself as the last offset (and aim the easing at it). Without this the
-        // next scroll event undid every jump on the frame it painted.
         let max = f32::from(self.transcript_scroll.max_offset().y);
         let target = (-top).clamp(-max, 0.0);
         self.transcript_scroll
@@ -6619,11 +5600,6 @@ impl Shell {
     }
 
     /// Re-aim a pending rail jump once its target row has been measured.
-    ///
-    /// Culled rows are placed by the average height, so the first jump is an
-    /// estimate; the frame that builds the target row records its true height,
-    /// and this settles the offset on the measured top. Runs on the frame tick,
-    /// after the previous frame's layout, so the render stays immutable.
     pub(crate) fn settle_pending_jump(&mut self) {
         let Some((rows, row)) = self.pending_jump else {
             return;
@@ -6651,21 +5627,12 @@ impl Shell {
 
     /// Page in the window of messages above the transcript when the reader
     /// reaches its top.
-    ///
-    /// This is the memory half of the paged history: a session keeps only the
-    /// last windows of its Parquet log in memory, and the older ones arrive as
-    /// the reader scrolls to them. The read is SCHEDULED here, never performed
-    /// here, so a slow disk cannot stall the frame. The anchor is applied on a
-    /// later frame, so the message they were looking at stays where it was.
     pub(crate) fn page_older_at_the_top(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(anchor) = self.older_anchor.take() {
             self.scroll_transcript_to_row(anchor);
             cx.notify();
             return false;
         }
-        // Both logs are paged per session: a session switch starts them over.
-        // The in-flight page, if any, lands into the flow of the session that
-        // asked for it and is dropped when the flow no longer names it.
         if self.state.active_id != self.trace_session {
             self.trace_session = self.state.active_id.clone();
             self.trace_pages = 0;
@@ -6675,9 +5642,6 @@ impl Shell {
             self.older.reset();
         }
         if self.state.tab == crate::state::Tab::Trajectory {
-            // Trajectory events are projected from ChatMessage records. Page
-            // those same records here; loading the separate tool-only Parquet
-            // projection does not change the data this tab renders.
             let at_top = f32::from(self.traj_scroll.offset().y) > -crate::theme::PAGE_TRIGGER;
             return at_top && self.request_older_page(cx);
         }
@@ -6701,11 +5665,6 @@ impl Shell {
     }
 
     /// Ask for the window of older messages above the transcript.
-    ///
-    /// A page already read ahead is applied without touching the disk; a page
-    /// still loading coalesces this ask; otherwise the read is scheduled on the
-    /// background executor. The index snapshot is O(1) and the rows come back
-    /// through the entity, so the render path never blocks on the files.
     pub(crate) fn request_older_page(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(read) = self.state.begin_older_read() else {
             return false;
@@ -6763,9 +5722,6 @@ impl Shell {
             return false;
         }
         if let Some(failure) = page.failure() {
-            // A window the log could not serve is reported instead of looking
-            // like the start of the conversation; the paging floor is
-            // untouched, so the reader can ask again.
             let text = failure.to_string();
             self.state.notice(text);
             cx.notify();
@@ -6791,10 +5747,6 @@ impl Shell {
     }
 
     /// Read the window before the loaded one, ahead of the reader.
-    ///
-    /// At most one is in flight and one is buffered, and a log at its first row
-    /// has nothing to ask for. This is what makes the next scroll instant
-    /// without turning every reach into an eager whole-log load.
     pub(crate) fn start_older_ahead(&mut self, cx: &mut Context<Self>) {
         if self.older.has_ahead() {
             return;
@@ -6828,10 +5780,6 @@ impl Shell {
     }
 
     /// The left inset the transcript keeps, narrower than the right band.
-    ///
-    /// The chat is not centred: the right edge stays where the turn rail and
-    /// the composer expect it, and the left edge moves out, because the empty
-    /// strip beside the text was the widest thing on a wide window.
     pub(crate) fn chat_left_inset(&self) -> f32 {
         crate::theme::chat_left_inset(self.conversation_w.as_f32(), self.chat_w())
     }
@@ -6891,9 +5839,6 @@ impl Shell {
         };
         if drag.moved {
             self.state.draft_mut().global.general.content_width = self.chat_user_w;
-            // The width was just written to the draft, so persisting `settings`
-            // would store the copy from before the drag. The commit is what
-            // moves the draft into the document and writes it.
             let _ = self.state.commit_settings();
             // The drag kept the previous width's row heights so it could stay
             // cheap; now that the width is settled, measure them exactly once.
@@ -6942,9 +5887,6 @@ impl Shell {
         });
         if armed {
             self.jobs_arm = None;
-            // The stop is the roster's own kill: it marks the job and signals
-            // the whole process group. A job that already settled reports
-            // false, which is the reference's failed phase.
             if !self.state.jobs.kill(id) {
                 self.jobs_arm = Some(super::header::JobArm {
                     id: id.to_string(),
@@ -6979,9 +5921,6 @@ impl Shell {
     /// which is the only state in which the trigger, and so the popover, can be
     /// drawn.
     pub(crate) fn tick_jobs(&mut self, at: std::time::Instant, cx: &mut Context<Self>) {
-        // The roster's version is what makes a settlement repaint once. A
-        // running job also needs the tick for its elapsed figure; a settled
-        // roster with nothing expanded is idle-cheap.
         let version = self.state.jobs.version();
         let live = self.state.has_running_jobs();
         let changed = version != self.jobs_counts_version;
@@ -6989,26 +5928,14 @@ impl Shell {
             self.refresh_jobs_snapshot();
             self.prune_job_output_cache();
         }
-        // One lock and a count: this runs on the one-second jobs clock, and
-        // cloning every child row to answer a boolean was the cost the cheap
-        // counter removes.
         let subagents = self.state.subagents.running_count() > 0;
         if self.state.subagent.is_some() {
             self.state.refresh_subagent_preview();
         }
         self.state.persist_subagents();
         let expired = self.expire_job_arm(at);
-        // A tool can navigate the browser from the turn's runtime, which cannot
-        // notify this window; one atomic read per second turns that into a
-        // repaint without holding the browser's lock on the render path.
         let browser_moved = self.state.browser.revision() != self.browser_rev;
-        // The Host shares this session store: a chat created or changed in a
-        // terminal is a document here, and one signature check per tick is what
-        // makes the sidebar and the open transcript follow it without a relaunch.
         let discovered = self.state.refresh_sessions_from_disk();
-        // The terminal shares the configuration files too: a settings write there
-        // is applied to the window's next turn, and the view repaints when it
-        // changes the language or another rendered preference.
         let settings_moved = self.state.refresh_settings_from_disk();
         if live || changed || subagents || expired || browser_moved || discovered || settings_moved
         {
@@ -7156,9 +6083,6 @@ impl Shell {
             // Same as the content width: the value lives in the draft now, so
             // only a commit writes it where the next launch reads it.
             let _ = self.state.commit_settings();
-            // A wider or narrower sidebar changes the conversation column and
-            // with it the transcript's width, so the rows are measured once
-            // here, after the drag rather than on every pointer move.
             self.transcript_layout.get_mut().request_remeasure();
         }
         cx.notify();
@@ -7210,10 +6134,6 @@ impl Shell {
     }
 
     /// Attach a task attempt to the changeset its turn produced.
-    ///
-    /// The scheduler saves the attempt before it starts the run, so the link is
-    /// written after the turn has opened and is idempotent: a retry or a restart
-    /// that finds the same run keeps the first changeset.
     fn link_task_change(&mut self, task_id: &str, run: &str, change_set: &str) {
         use crate::extension::tasks::{FileTasksStore, TasksStore};
         for root in self.task_roots() {
@@ -7254,9 +6174,6 @@ impl Shell {
     }
 
     /// Settle local records whose child run or job has finished.
-    ///
-    /// A join is the tool's way to wait, but the durable record must not depend
-    /// on one: the tick closes it from the registries the shell already holds.
     pub(crate) fn settle_observed_tasks(&mut self) {
         use crate::extension::runs::RunState;
         use crate::extension::tasks::{FileTasksStore, Host, TaskStatus, TasksStore, Tier};
@@ -7300,9 +6217,6 @@ impl Shell {
                     }
                     Tier::Job => {
                         if let Some(job) = self.state.jobs.job(&run) {
-                            // The job's captured tail is the attempt's result:
-                            // without it the record reports a state nobody can
-                            // read anything back from.
                             let output = self
                                 .state
                                 .jobs
@@ -7423,9 +6337,6 @@ impl Shell {
     }
 
     /// Put a session's title into the rename field, in place on its row.
-    ///
-    /// The reference renames inline, so the row the reader pointed at is where
-    /// the field appears; nothing opens over the conversation.
     pub(crate) fn begin_session_rename(
         &mut self,
         id: &str,
@@ -7438,9 +6349,6 @@ impl Shell {
         self.renaming_session = Some(id.to_string());
         let field = self.session_rename.clone();
         field.update(cx, |state, cx| state.set_value(title, window, cx));
-        // Focus AFTER this frame: when the menu item was the door, the menu's own
-        // close handed focus back to whatever held it and our field blurred in the
-        // same dispatch, so the rename vanished as it appeared.
         window.defer(cx, move |window, cx| {
             field.update(cx, |state, cx| {
                 state.focus_handle(cx).focus(window, cx);
@@ -7451,21 +6359,6 @@ impl Shell {
 
     /// Apply the rename; a blank field leaves the title alone.
     /// Ease the transcript towards its wheel target, one frame at a time.
-    ///
-    /// Returns whether another frame is needed. The target is set by
-    /// [`Shell::wheel_chat`], so a wheel event only decides WHERE to go; the
-    /// motion happens here, which is what makes it smooth instead of a jump.
-    /// Keep the row the reader is reading where it is on screen.
-    ///
-    /// The transcript measures the rows it built and estimates the rest; when a
-    /// measured height above the reader's row replaces an estimate, the
-    /// arithmetic that places every row below it moves too, so the text under
-    /// the pointer shifted by tens of pixels on top of the wheel's own motion -
-    /// the flicker a scroll report is about. The layout reports how far the
-    /// anchored row moved; taking that out of the offset is this function's
-    /// whole job. It is skipped at the tail, where the pin owns the offset, and
-    /// when the correction would leave the scroller's range, where applying it
-    /// would only move the text the other way.
     pub(crate) fn settle_anchor(&mut self) {
         if self.following_tail {
             return;
@@ -7505,9 +6398,6 @@ impl Shell {
                 animating = animating || self.traj_smooth.animating();
             }
         }
-        // Bodies ease the same way, and clamp their own targets: a re-wrapped
-        // body or a shorter output lowers `max`, and a target left outside the
-        // range would never settle, so the ease would ask for frames forever.
         {
             let mut scrolls = self.body_scrolls.borrow_mut();
             for entry in scrolls.values_mut() {
@@ -7531,9 +6421,6 @@ impl Shell {
                 if (clamped - painted).abs() > 0.5 {
                     entry.handle.set_offset(point(px(0.0), px(clamped)));
                 }
-                // Record where it was painted: a wheel's own jump is measured
-                // against this so the ease starts from the text, not from the
-                // scroller's one-step jump.
                 entry.last = f32::from(entry.handle.offset().y);
                 animating = animating || entry.smooth.animating();
             }
@@ -7543,13 +6430,6 @@ impl Shell {
 
     /// Take a wheel delta aimed at a chat body: the body moves what fits and the
     /// transcript takes the surplus in the same event.
-    ///
-    /// GPUI applies the scroller's own delta before a listener runs, so that jump
-    /// is taken back first and the body eases from where it was painted. The split
-    /// is computed against the body's TARGET, not the painted offset: an ease in
-    /// flight has already booked its room, and a fast wheel must chain instead of
-    /// being absorbed into the animation - which is what strands the wheel at a
-    /// body's end.
     pub(crate) fn scroll_body(&mut self, slot: BodySlot, dy: f32, cx: &mut Context<Self>) {
         if dy == 0.0 {
             return;
@@ -7587,16 +6467,7 @@ impl Shell {
     }
 
     /// Take a wheel delta meant for the chat transcript.
-    ///
-    /// Two things happen, and both matter. The tail-follow is switched OFF: the
-    /// shell re-pins the transcript to the newest message every frame while it is
-    /// on, so a reader could not scroll up at all until they used the rail. And the
-    /// delta becomes a TARGET the frame loop eases towards, instead of an instant
-    /// jump.
     pub(crate) fn wheel_chat(&mut self, delta: f32, cx: &mut Context<Self>) {
-        // The reader took the wheel: a pending rail re-aim must not yank them
-        // back to the jump target, and the pinned mark gives way to the
-        // turn-at-top rule again.
         self.pending_jump = None;
         self.rail_pinned = None;
         if delta == 0.0 {
@@ -7731,9 +6602,6 @@ impl Shell {
     }
 
     /// Delete a chat, out of the menu that asked for it.
-    ///
-    /// The park moves the transcript on a background executor; the row is only
-    /// removed after that succeeds, so a failed park leaves the chat intact.
     pub(crate) fn delete_session(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.renaming_session.as_deref() == Some(id) {
             self.renaming_session = None;
@@ -7809,10 +6677,6 @@ impl Shell {
     }
 
     /// Copy one message's text and mark that row as copied for a moment.
-    ///
-    /// The clipboard write is the whole action; the check mark is the
-    /// reference's one-second confirmation, and it is cleared by a timer rather
-    /// than by the next repaint so a still frame keeps showing it.
     pub(crate) fn copy_message(&mut self, index: usize, text: &str, cx: &mut Context<Self>) {
         if text.is_empty() {
             return;
@@ -7833,10 +6697,6 @@ impl Shell {
     }
 
     /// Branch the conversation at one assistant message and open the branch.
-    ///
-    /// The new session holds the transcript up to that message, which is the
-    /// reference's `fork({ atSeq })`. The composer takes focus because a branch
-    /// exists to be continued from where it was cut.
     pub(crate) fn branch_into_session(
         &mut self,
         id: &str,
@@ -7847,11 +6707,6 @@ impl Shell {
         let Some(forked) = self.state.branch_session_at(id, index) else {
             return;
         };
-        // The branch renders the rows the reader is already looking at, so its
-        // measured heights are the source's. Adopting them here keeps the first
-        // frame after the click a PAINT: without it the new session is a cache
-        // miss and every row of a long chat is rebuilt, which is the stall this
-        // button used to pay.
         self.transcript_layout.get_mut().adopt(id, &forked);
         self.state.select(&forked);
         self.composer
@@ -7863,14 +6718,6 @@ impl Shell {
     }
 
     /// The parsed body for one slot, reused while its text matches.
-    ///
-    /// The identity is the SLOT, not the text: see [BodySlot]. A streaming body
-    /// occupies one slot for the whole turn, so a growing text hits the same
-    /// entry and [TextViewState::set_text] takes its append path - the parsed
-    /// document and every measured block height survive, and only the new tail
-    /// is parsed. The stored text is compared on every hit, so a body whose whole
-    /// text was replaced (a session switch reusing an index) is reparsed rather
-    /// than painted stale.
     pub(crate) fn body_state(
         &self,
         slot: BodySlot,
@@ -7881,9 +6728,6 @@ impl Shell {
         let mut states = self.body_states.borrow_mut();
         if let Some((snapshot, used, state)) = states.get_mut(&slot) {
             if snapshot != text {
-                // Reuse the snapshot's allocation, then hand the new text
-                // straight to the kit: it recognises a prefix and appends only
-                // the delta instead of re-parsing the whole body.
                 snapshot.clear();
                 snapshot.push_str(text);
                 state.update(cx, |state, cx| state.set_text(text, cx));
@@ -7895,14 +6739,6 @@ impl Shell {
         BODIES_PARSED.with(|parsed| parsed.set(parsed.get() + 1));
         let state = cx.new(|cx| TextViewState::markdown(text, cx));
         states.insert(slot, (text.to_string(), frame, state.clone()));
-        // Bound the cache: drop the body that has gone longest without a paint,
-        // never one THIS frame painted. A row can carry more bodies than the cap
-        // (a long answer is a hundred timeline segments), and evicting a body
-        // from the current frame re-creates it next frame: every TextViewState
-        // identity then churns, and the window selection - which hangs a drag
-        // off those identities - cancels the gesture at the frame boundary, so
-        // the whole answer selects nothing. The cap is therefore a budget across
-        // frames: within one, the working set is what it is.
         if states.len() > BODY_STATES_MAX {
             let oldest = states
                 .iter()
@@ -7917,11 +6753,6 @@ impl Shell {
     }
 
     /// The eased scroll for one painted body, reused across frames.
-    ///
-    /// Created on first paint: the wheel handler needs a `ScrollHandle` to clamp
-    /// against, and a body that never rendered can never be wheeled. The entry is
-    /// stamped so the body cache's own age rule evicts it, and the session-change
-    /// hook drops the whole map outright.
     pub(crate) fn body_scroll(&self, slot: BodySlot) -> ScrollHandle {
         let frame = self.frame_no;
         let mut scrolls = self.body_scrolls.borrow_mut();
@@ -7953,22 +6784,12 @@ impl Shell {
     }
 
     /// Drop every body's scroll state.
-    ///
-    /// `BodySlot` names a row, not a body: a new session's step 3 is not the old
-    /// one's, and a landed checkpoint renumbers the rows in place. An offset that
-    /// survived either would paint the wrong body where the reader left the other.
     pub(crate) fn clear_body_scrolls(&mut self) {
         self.body_scrolls.borrow_mut().clear();
     }
 
     /// Take the window's current text selection to the clipboard, if a drag
     /// left one.
-    ///
-    /// This is copy-on-selection: the reference is a web page, where selecting a
-    /// reply and pressing the platform copy key is the reader's own gesture. A
-    /// native text view gets the same result by copying when the drag ends, so
-    /// the text is on the clipboard without a second keystroke. A selection that
-    /// is empty (a click on plain text, a click on a control) writes nothing.
     pub(crate) fn copy_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let text = gpui_kit::base::TextSelection::selected_text(window, cx)
             .trim()
@@ -8026,10 +6847,6 @@ impl Shell {
     }
 
     /// Keep the active mark in the rail's view unless the pointer is on it.
-    ///
-    /// `TurnNavigatorRail` scrolls to the active index only when it changes and
-    /// skips the follow while the pointer is inside the frame, so a reader
-    /// choosing a mark is never fighting the scroll.
     pub(crate) fn follow_rail(&mut self) {
         let turns = self.turn_indices();
         let active = self.rail_pinned.or_else(|| self.visible_turn(&turns));
@@ -8045,10 +6862,6 @@ impl Shell {
     }
 
     /// Keep one rail mark inside the frame, centred when it is out of view.
-    ///
-    /// The marks sit on a uniform pitch and the frame only builds the marks it
-    /// can show, so the target is arithmetic; there is no child index to scroll
-    /// to any more.
     fn rail_scroll_to(&self, ordinal: usize) {
         let pitch = crate::theme::TURN_PITCH;
         let inset = crate::theme::TURN_RAIL_INSET;
@@ -8069,10 +6882,6 @@ impl Shell {
 
 impl Shell {
     /// The stored image the reader opened, over the whole shell.
-    ///
-    /// The source is the cached image itself, so this overlay adds no decode or
-    /// upload. A backdrop press or the close control dismisses it; the image
-    /// stops its own press so a click on the picture does not close it.
     fn render_image_lightbox(
         &self,
         viewport_w: f32,
@@ -8149,19 +6958,11 @@ impl Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
-        // The file watcher's pump is a local task fed by notify's own thread.
-        // Close its channel and cancel it here, while the shell's thread still
-        // owns it, so the executor never drops it from another thread.
         self.stop_files_watch();
         if let Some(service) = &self.task_runs {
             let service: Arc<dyn crate::extension::runs::RunsService> = service.clone();
             crate::extension::runs::clear_runs_service_if(&service);
         }
-        // Close the channels FIRST, then cancel the tasks. Closing is
-        // synchronous and wakes the awaiting task on this thread (allowed by
-        // gpui-pre's scheduler), clearing the listener the Tokio senders would
-        // otherwise call from a worker. Cancelling a `Task` only schedules the
-        // drop of its future, so it cannot close this window on its own.
         for entry in self.foreground_tasks.drain(..) {
             if let Some(close) = entry.close {
                 close();
@@ -8177,43 +6978,16 @@ impl Render for Shell {
         while let Ok(event) = self.state.federation_events.try_recv() {
             crate::federation_audit::push_recent(&mut self.state.federation_recent, event);
         }
-        // The terminal is a native layer ABOVE everything GPUI paints, so its
-        // presence is derived from the state that owns it rather than trusting
-        // each path that switches tabs or opens a dialog to take it down: a
-        // frame that shows another pane, or an overlay, must not leave the
-        // surface drawing over it.
         if let Some(view) = self.right.terminal_view.clone() {
             let wanted = self.terminal_surface_wanted();
             view.update(cx, |view, _| view.set_visible(wanted));
         }
-        // Release the atlas tiles of browser frames this pane has replaced.
-        // `paint_image` caches a tile per `RenderImage::id` and every captured
-        // frame carries a new one, so a replaced frame's tile would otherwise
-        // stay resident in the sprite atlas for the life of the window. The
-        // render pass owns the release because it is the only place with the
-        // `Window`.
-        // The Browser tab's native view is built from a frame with a live
-        // window; until then the pane draws its own placeholder.
         self.browser_ensure_webview(window, cx);
         for stale in self.browser_render_stale.drain(..) {
             let _ = window.drop_image(stale);
         }
-        // The markdown bodies' cache ages by frame: every body this frame paints
-        // is stamped, and the least recently painted is evicted when the cache
-        // fills.
         self.frame_no = self.frame_no.wrapping_add(1);
-        // What the running line paints this frame, recorded for the elapsed
-        // clock: it may repaint only when this second differs from the one on
-        // screen. A derived cache, never a reason to notify from render.
         self.elapsed_painted = self.painted_elapsed_seconds();
-        // The off-by-default frame trace: one bounded line per painted frame.
-        // The None match is the whole cost of an ordinary launch - the facts
-        // are only built when an owner asked for the file.
-        //
-        // The frame clock is the trailing canvas this frame appends: it records
-        // how long the frame took at the end of its paint, which the NEXT line
-        // reports as `frame_ms`. Reading the cell before the record below is
-        // what attributes the PREVIOUS frame's work to this line.
         let frame_clock = self
             .frame_trace
             .as_ref()
@@ -8238,9 +7012,6 @@ impl Render for Shell {
                 max,
                 content: max + view,
                 rows: session.map_or(0, |session| session.messages.len() + 1),
-                // The reasoning body a live turn is filling in. That is the one
-                // markdown document whose size grows while the reader watches,
-                // so it is the size a flicker report is about.
                 body: if streaming {
                     session
                         .and_then(|session| session.messages.last())
@@ -8251,19 +7022,10 @@ impl Render for Shell {
                 frame_ms: previous_frame_ms,
             });
         }
-        // The browser pane's view is rebuilt only when the browser moved, which
-        // includes a TOOL navigation: the turn's runtime cannot notify a
-        // window, so the revision is compared here and on the job clock.
         self.browser_refresh_pane();
         self.browser_sync_address(window, cx);
-        // The chip counts are cached per roster version, and the expanded job
-        // rows read their output here: an unchanged ring costs two integers
-        // instead of a 64 KiB copy.
         self.refresh_jobs_snapshot();
         self.refresh_job_output_cache();
-        // The advisory ring is the one policy fact a tool call can grow without
-        // a settings edit. Two atomic loads per frame keep the pane's visible
-        // warning exact; the bounded snapshot is rebuilt only when it moved.
         if let Some(policy) = &self.state.policy {
             let stale = self
                 .state
@@ -8272,9 +7034,6 @@ impl Render for Shell {
                 .is_none_or(|view| view.advisories_total != policy.advisories_total());
             if stale {
                 self.state.refresh_policy_audit();
-                // Make the warning visible where the reader is looking, not
-                // only in the Policy pane: a refusal that did not stop the call
-                // must still be announced once.
                 if let Some(entry) = self
                     .state
                     .policy_audit
@@ -8291,19 +7050,8 @@ impl Render for Shell {
                 }
             }
         }
-        // The rail's container is the conversation column, which is the window
-        // less the sidebar (`@container (width <= 900px)` hides the frame).
-        // The frame's width is what the reference's auto-collapse measures, so
-        // record it before the fold is resolved. The height caps the slash
-        // palette's list, so it is recorded from the same measurement.
         self.viewport_w = window.viewport_size().width.as_f32();
         self.viewport_h = window.viewport_size().height.as_f32();
-        // The composer's placeholder names the current mode: plan mode asks for
-        // a task to plan, a blank session asks what to build, a conversation
-        // asks for the next message. It is fitted to the field's own width, so
-        // a narrow card ellipsises the text instead of cutting it; both the
-        // phase and the fitted width are cached, because `set_placeholder`
-        // always notifies and must not run per frame.
         let placeholder = match self.claim_hint() {
             Some(claim) => claim,
             // The reference's own order: a steerable queue outranks plan mode,
@@ -8313,9 +7061,6 @@ impl Render for Shell {
             None if self.state.hero_phase() => "composer.heroPlaceholder",
             None => "composer.placeholder",
         };
-        // The key interceptor has no window, so a Tab completion hands its text
-        // here and the frame that owns a window writes it. This is the same
-        // pattern the hero placeholder uses.
         if let Some(text) = self.slash.pending.take() {
             self.set_composer_text(&text, window, cx);
         }
@@ -8324,21 +7069,12 @@ impl Render for Shell {
         } else {
             px(self.sidebar_w())
         };
-        // The conversation column is what the centre column actually gets, so
-        // an open right panel is part of the arithmetic: the panel is a sibling
-        // column in the same row, and measuring without it made the chat width,
-        // the width handles and the rail's own container query believe in space
-        // the layout had already given away.
         let panel = if self.right.open {
             px(self.right_panel_w())
         } else {
             px(0.0)
         };
         self.conversation_w = window.viewport_size().width - sidebar - panel;
-        // The fit is derived from THIS frame's column, so it lands after the
-        // measurement and before the first child reads `chat_w`. The phase, the
-        // field width and the language are one cache key: the text is shaped,
-        // and `set_placeholder` always notifies.
         let field_w = crate::theme::composer_field_width(self.composer_w());
         let fit = (field_w.to_bits(), self.state.lang);
         if placeholder != self.placeholder_key || self.placeholder_fit != Some(fit) {
@@ -8353,10 +7089,6 @@ impl Render for Shell {
         }
         // The rail follows the active mark, unless the pointer is working it.
         self.follow_rail();
-        // Follow the tail, the state the reference marks as data-chat-following-tail:
-        // the newest message stays in view until the reader leaves the end. A rail
-        // jump clears the flag; content growing while the reader is still at the end
-        // (or a fresh session) sets it again, so a reader who scrolled up is left alone.
         let active = self.state.active_id.clone();
         if active != self.tail_session {
             self.tail_session = active;
@@ -8373,9 +7105,6 @@ impl Render for Shell {
             self.timeline_page.borrow_mut().clear();
             self.image_lightbox = None;
             self.compaction_open.clear();
-            // The audit's folds name turn and call positions in the transcript
-            // that just changed, so a switch closes them and starts the list at
-            // the top the way the reference resets a mounted pane.
             self.audit_turn_open.clear();
             self.audit_open.clear();
             self.audit_event = None;
@@ -8392,9 +7121,6 @@ impl Render for Shell {
             self.changes_hover = None;
             self.changes_preview = None;
             self.changes_cache.borrow_mut().clear();
-            // A turn list names a message index in the session that just went
-            // away, so it goes with it; a file comparison names a workspace
-            // file and is still meaningful, which is why only the turn clears.
             self.right.diff.turn = None;
             self.state.stat_open = false;
             self.state.meter_open = false;
@@ -8404,9 +7130,6 @@ impl Render for Shell {
             self.jobs_expanded.clear();
             self.jobs_output_cache.clear();
         }
-        // A pending audit jump lands here, after the Chat scroller has mounted
-        // for one frame. Setting it from the Audit tab was lost with the
-        // unmounted element; asking on this frame gives prepaint real bounds.
         if self.state.tab == crate::state::Tab::Chat {
             match self.audit_jump_to {
                 Some((row, 0)) => {
@@ -8429,12 +7152,6 @@ impl Render for Shell {
         }
         if self.following_tail {
             scroll.scroll_to_bottom();
-            // The first frame on a new session lays the content out but reports
-            // no height yet, so one follow-up frame is what turns the measured
-            // height into an offset. That request is bounded by the measurement
-            // being MISSING: asking again while the height is still zero (an
-            // empty transcript, or the hero phase) repainted an idle shell at
-            // the display's frame rate forever.
             if max <= px(0.0) && self.tail_max.is_none() {
                 self.frame_notify("tail", cx);
             }
@@ -8447,10 +7164,6 @@ impl Render for Shell {
         if self.advance_smooth() {
             self.frame_notify("wheel-ease", cx);
         }
-        // The reader's row keeps its place when a height above it is measured.
-        // After the easing, so the correction lands inside the movement rather
-        // than against it, and before the offset is recorded, so the next wheel
-        // delta starts from where the text actually is.
         if self.state.tab == crate::state::Tab::Chat {
             self.settle_anchor();
         }
@@ -8460,9 +7173,6 @@ impl Render for Shell {
         // A rail whose marks overflow keeps the NEWEST mark in view: the reader
         // is at the tail, and the last mark is the one they press to come back.
         if self.following_tail {
-            // max_offset is a MAGNITUDE (positive), while the live offset runs
-            // from zero down to its negative: the rail is only at the bottom when
-            // the two agree in size.
             let max = self.rail_scroll.max_offset().y;
             if max > px(0.0) && self.rail_scroll.offset().y > -max {
                 self.rail_scroll.scroll_to_bottom();
@@ -8492,9 +7202,6 @@ impl Render for Shell {
         } else {
             None
         };
-        // A preset change that widens the authorization level is parked in the
-        // state, so the gate is hosted here: the pane, the composer chip and the
-        // TOML editor all pass through it, and none can widen silently.
         let confirm_preset = if self.state.pending_preset.is_some() {
             Some(self.render_preset_confirm(cx))
         } else {
@@ -8533,51 +7240,25 @@ impl Render for Shell {
             .size_full()
             .overflow_hidden()
             .relative()
-            // A file dropped anywhere in the window is taken the way the
-            // picker takes it: an image attaches, anything else is mentioned.
-            // The reference installs this on the document; the frame is the
-            // element that spans this window.
             .on_drop::<gpui_kit::ExternalPaths>(cx.listener(
                 |this, paths: &gpui_kit::ExternalPaths, window, cx| {
                     this.drop_files(paths, window, cx);
                 },
             ))
-            // The reference's DragHandle captures its pointer, so its own
-            // onPointerUp ends the drag; gpui hands the release back to the
-            // pressed strip but the MOVES to whatever is under the pointer,
-            // so the frame carries those. It is a no-op without a drag.
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
-                // A seam only follows a HELD pointer. The strip is 8px wide, so a
-                // horizontal drag leaves it at once; the release then went to
-                // whatever was under the pointer and the strip's own mouse-up
-                // never ran, leaving the drag armed - the panel kept resizing
-                // after the button came up. Reading the button off the move is
-                // the state a drag cannot drift out of.
                 if event.pressed_button.is_none() && this.right.drag.take().is_some() {
                     cx.notify();
                 }
                 this.drag_sidebar_width(event.position.x.as_f32(), cx);
                 this.drag_right_panel_width(event.position.x.as_f32(), cx);
-                // The same lost-release guard for a page drag: if a move
-                // arrives with no button held while the page still thinks a
-                // press is down, the up went somewhere this window never heard
-                // about, so end the gesture now rather than leaving the page
-                // stuck in a drag.
                 if event.pressed_button.is_none()
                     && let Some(button) = this.browser_pressed
                 {
                     this.browser_release_outside(event.position, button);
                     cx.notify();
                 }
-                // A drag that started in the browser page keeps reaching the
-                // page after it leaves the pane: the frame's own handler stops
-                // at its edge, so the window carries the clamped rest.
                 this.browser_drag_outside(event.position);
             }))
-            // The release that ends a page drag may land anywhere in the
-            // window. A release inside the frame was already delivered to the
-            // page there (which clears the pressed flag); this catches the one
-            // that landed over the sidebar, the transcript, or the header.
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, _window, cx| {
@@ -8605,10 +7286,6 @@ impl Render for Shell {
                     }
                 }),
             )
-            // And a release outside the window entirely: the platform still
-            // reports it to the window that took the press, and the root is no
-            // longer hovered, so this capture-phase listener is the one that
-            // sees it.
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, _window, cx| {
@@ -8636,9 +7313,6 @@ impl Render for Shell {
                     }
                 }),
             )
-            // The reference dismisses its jobs popover on a press outside it.
-            // The trigger and the panel stop their own presses, so this only
-            // sees a click that landed elsewhere.
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
@@ -8648,11 +7322,6 @@ impl Render for Shell {
                     }
                 }),
             )
-            // The top strip is the window's title bar on the hosts that do not
-            // move a frameless window for the platform (see window_chrome).
-            // The press only ARMS the move: the strip also carries real
-            // controls, and taking the pointer on the press would turn their
-            // clicks into window drags. The first motion starts the move.
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_this, event: &MouseDownEvent, window, _cx| {
@@ -8660,9 +7329,6 @@ impl Render for Shell {
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, _cx| {
-                // A seam drag owns the pointer from its own press, and the seam
-                // handles start at y=0, inside the strip: while one is live the
-                // move belongs to the seam and never to the window.
                 let seam = this.sidebar_drag.is_some()
                     || this.right.drag.is_some()
                     || this.chat_drag.is_some();
@@ -8678,18 +7344,12 @@ impl Render for Shell {
                     super::window_chrome::disarm_drag();
                 }),
             )
-            // A release outside the window never reaches the element the press
-            // landed on; the frame still hears it, and the arm must not outlive
-            // the gesture.
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|_this, _event: &MouseUpEvent, _window, _cx| {
                     super::window_chrome::disarm_drag();
                 }),
             )
-            // The session menu's accelerators, handled at the frame so they work
-            // from wherever focus sits inside it - the composer, a field, a list
-            // row. They act on the session the reader has open.
             .on_action(
                 cx.listener(|this, _: &super::right_panel::BrowserTab, window, cx| {
                     this.open_right_tab(super::right_panel::RightTab::Browser, window, cx);
@@ -8728,9 +7388,6 @@ impl Render for Shell {
                 },
             ))
             .bg(if cfg!(target_os = "macos") && crate::theme::is_dark() {
-                // Let the window's blurred backdrop show through the sidebar.
-                // Every other column paints the page itself, so only the
-                // translucent sidebar reveals the material.
                 rgba(crate::theme::page() << 8)
             } else {
                 rgb(crate::theme::page())
@@ -8739,20 +7396,10 @@ impl Render for Shell {
             .when(!self.sidebar_folded(), |root| {
                 root.child(self.render_sidebar(cx))
             })
-            // A maximised panel over a folded sidebar consumes the whole row:
-            // the main column gets zero width and draws nothing, and at that
-            // size it still LAYS ITS HEADER OUT across the panel's band (its
-            // folded 76px left pad alone makes the header 104px wide), which is
-            // an overlap the corner test pins. A zero-width column is not a
-            // column, so it is not rendered at all; closing the panel brings it
-            // back through the ordinary path and it owns the corner again.
             .when(!self.right_panel_owns_the_corner(), |root| {
                 root.child(self.render_main_column(cx))
             })
             .when_some(self.render_right_panel(cx), |root, panel| root.child(panel))
-            // The jobs popover is painted after every column so it can overlap
-            // the transcript and the right panel; it is opened from the header
-            // chip and closes on an outside press (below) or a session switch.
             .when_some(self.render_jobs_panel(cx), |root, panel| root.child(panel))
             // The reference draws its DragHandle over the seam at z-index 11,
             // and only while the column is expanded.
@@ -8768,17 +7415,10 @@ impl Render for Shell {
             .when_some(confirm_vault_delete, |root, confirm| root.child(confirm))
             .when_some(trash, |root, panel| root.child(panel))
             .when_some(image_lightbox, |root, lightbox| root.child(lightbox))
-            // The drawn window buttons are the last children, the way AppKit
-            // keeps its own lights above the content: a modal that dims the
-            // shell must not dim the one control that closes the window.
             .when_some(
                 super::window_chrome::buttons(window, cx),
                 |root, buttons| root.child(buttons),
             )
-            // The frame clock: a zero-size canvas painted last, so the value it
-            // records covers this frame's render, layout, prepaint and paint.
-            // Appended only while the trace is open; with it off this is one
-            // Option match and the tree is exactly what it was.
             .when_some(frame_clock, |root, (started, clock)| {
                 root.child(gpui_kit::canvas(
                     |_, _, _| (),

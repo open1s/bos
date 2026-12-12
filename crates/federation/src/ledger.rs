@@ -1,14 +1,4 @@
 //! A tamper-evident audit ledger.
-//!
-//! The diagnostic audit tail is bounded and best-effort; this ledger is the
-//! authoritative record. Each line is a JSON entry whose hash covers the entry
-//! and the previous entry's hash, so a modified, reordered, or removed line
-//! breaks the chain and [AuditLedger::verify] names the first bad line.
-//!
-//! A ledger alone cannot prove the TAIL was not cut off (a shorter consistent
-//! chain verifies). Pair it with an externally stored checkpoint:
-//! [AuditLedger::checkpoint] names the latest hash, and
-//! [AuditLedger::verify_against] refuses a chain whose last hash moved.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
@@ -115,10 +105,6 @@ impl AuditLedger {
                 ));
             }
         };
-        // Owner-only on every host (issue #299): mode 0600 at creation on
-        // Unix, then hardened again so an existing world-readable ledger is
-        // repaired and Windows gets a protected owner-only DACL. Fail closed
-        // if the policy cannot be established.
         let mut options = hostkit::fspriv::private_open_options();
         options.truncate(false).append(true);
         let writer = options.open(&path)?;
@@ -199,9 +185,6 @@ impl AuditLedger {
     }
 
     /// Verify every segment in a directory and prove they form one chain.
-    ///
-    /// Segments are ordered by the hashes themselves (a segment chains from the
-    /// previous tail), not by file name, so rotation naming cannot hide a gap.
     pub fn verify_dir(directory: &Path, prefix: &str) -> Result<LedgerReport, LedgerError> {
         let entries =
             std::fs::read_dir(directory).map_err(|error| LedgerError::Io(error.to_string()))?;

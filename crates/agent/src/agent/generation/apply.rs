@@ -1,20 +1,4 @@
 //! Mode, write-back and the decision record (issue #466).
-//!
-//! Three modes ship, and nothing else:
-//!
-//! - [`Mode::Off`] - the default. The pipeline is not entered at all: no
-//!   context is built, no policy runs, and the request is byte-for-byte the
-//!   one the host assembled.
-//! - [`Mode::Observe`] - the closed loop runs end to end and the record says
-//!   exactly what *would* have changed, but the request is left untouched.
-//! - [`Mode::Adaptive`] - the closed loop runs and the values that survived
-//!   validation are written into the request: the same values the record
-//!   names. This is the only mode that can change a model call, so it is the
-//!   only one a host must ask for explicitly; the default stays `Off`.
-//!
-//! The write-back function here is the only place a validated value may be
-//! written into a request, and only an accepted value reaches it: never a raw
-//! suggestion, never a clamped value, never a reader-owned one.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock};
@@ -37,11 +21,6 @@ pub enum Mode {
     Observe,
     /// The pipeline runs, records, and applies the advice that passed
     /// validation.
-    ///
-    /// Fail-open: a policy that panics, runs past the budget, advises an
-    /// out-of-bounds or capability-refused value, or advises a parameter the
-    /// reader locked changes nothing, and the request keeps the value the host
-    /// assembled.
     Adaptive,
 }
 
@@ -72,9 +51,6 @@ impl Mode {
     }
 
     /// Whether the round may write its accepted advice into the request.
-    ///
-    /// The one place this question is answered, so no writer has to spell the
-    /// mode out again and no mode can half-apply.
     pub fn applies(&self) -> bool {
         matches!(self, Mode::Adaptive)
     }
@@ -167,10 +143,6 @@ impl Decision {
 }
 
 /// A bounded, in-memory record of the most recent decisions.
-///
-/// Deliberately not persisted and not unbounded: the record is a diagnostic for
-/// the session that produced it, and a long session must not accumulate one
-/// entry per model call forever.
 #[derive(Debug)]
 pub struct Audit {
     recent: Mutex<VecDeque<Decision>>,
@@ -250,9 +222,6 @@ pub struct GenerationPipeline {
     /// The host's stable decision facts: provenance, capabilities, the
     /// parameters this host allows a policy to speak about, and the
     /// configuration version those rules came from.
-    ///
-    /// Stored rather than passed per request because they are a property of the
-    /// build, not of one send; the seam adds the per-request counts.
     facts: RwLock<RequestFacts>,
     audit: Audit,
 }
@@ -300,9 +269,6 @@ impl GenerationPipeline {
     }
 
     /// Narrow the accepted values to what the configured model advertises.
-    ///
-    /// Reachable through the shared handle the agent holds, so a host that
-    /// switches model can tighten the domain without rebuilding the pipeline.
     pub fn set_bounds(&self, bounds: ValidationBounds) {
         if let Ok(mut slot) = self.bounds.write() {
             *slot = bounds;
@@ -315,12 +281,6 @@ impl GenerationPipeline {
     }
 
     /// Replace the host's stable decision facts.
-    ///
-    /// Called by the host when it builds the agent, so a reader's own
-    /// temperature is marked locked, a model that declares a parameter
-    /// unsupported is refused, and the recorded `config_version` names the
-    /// configuration the decision came from. A mode set to `Off` never reads
-    /// them.
     pub fn set_facts(&self, facts: RequestFacts) {
         if let Ok(mut slot) = self.facts.write() {
             *slot = facts;
@@ -329,17 +289,13 @@ impl GenerationPipeline {
 
     /// The host's stable decision facts.
     pub fn facts(&self) -> RequestFacts {
-        self.facts.read().map(|facts| facts.clone()).unwrap_or_default()
+        self.facts
+            .read()
+            .map(|facts| facts.clone())
+            .unwrap_or_default()
     }
 
     /// Run one round for `request` and record what it found.
-    ///
-    /// [`Mode::Observe`] records and leaves `request` untouched;
-    /// [`Mode::Adaptive`] writes the accepted values back, and only those.
-    ///
-    /// Returns `None` in [`Mode::Off`] without building a context or touching
-    /// the audit: an off pipeline costs nothing, which is the whole point of
-    /// the default.
     pub fn decide(
         &self,
         request: &mut LlmRequest,
@@ -349,10 +305,6 @@ impl GenerationPipeline {
         if !self.mode().is_active() {
             return None;
         }
-        // The context owns copies of the identifiers and numbers it reads, so
-        // holding it while `request` is written back is not a second view of
-        // the request: the record always describes the values the request had
-        // BEFORE the round, which is what makes the change list readable.
         let context = PolicyContext::read(request, agent, facts);
         self.run(request, &context)
     }
@@ -391,9 +343,6 @@ impl GenerationPipeline {
                 })
             })
             .collect::<Vec<_>>();
-        // The single write path. Only a validated value reaches it, only under
-        // a mode that may act, and only when it is not already what the request
-        // sends - so `applied` cannot claim a change the wire will not see.
         let mut applied = false;
         if mode.applies() {
             for param in Param::ALL {
@@ -423,10 +372,6 @@ impl GenerationPipeline {
             applied,
         };
         self.audit.record(decision.clone());
-        // Observe exists so a reader can see what a policy WOULD do; a record
-        // nobody can read is not an observation. Only a request a policy had
-        // something to say about is logged, so a quiet step and an `off`
-        // pipeline log nothing at all.
         if !decision.changes.is_empty() {
             let changes = decision
                 .changes
@@ -458,9 +403,6 @@ impl GenerationPipeline {
 }
 
 /// The request's current value for `param` as audit text.
-///
-/// An unsent parameter reads as `"none"`: the provider's own default applies, so
-/// advice about it is a real change, not a no-op.
 fn current_text(context: &PolicyContext, param: Param) -> String {
     match param {
         Param::Temperature => context
@@ -477,11 +419,6 @@ fn current_text(context: &PolicyContext, param: Param) -> String {
 }
 
 /// Write one validated value into a request.
-///
-/// Called only from [`GenerationPipeline::decide`], under [`Mode::Adaptive`],
-/// and only for a value that passed validation and differs from what the
-/// request already carries. It is the only sanctioned write path: write only
-/// what validation accepted, never a raw suggestion.
 pub fn write_back(request: &mut LlmRequest, accepted: &Validated) {
     match accepted {
         Validated::Temperature(value) => request.temperature = Some(*value),
@@ -568,9 +505,6 @@ mod tests {
 
     #[test]
     fn the_shipped_facts_open_both_parameters() {
-        // A pipeline a host never configures still runs a round an Observe
-        // record can explain, instead of refusing everything for lack of an
-        // allowance nobody set.
         let pipeline = GenerationPipeline::shipped();
         assert_eq!(pipeline.facts().allowed.len(), Param::ALL.len());
         assert_eq!(pipeline.facts().config_version, 0);
@@ -684,11 +618,7 @@ mod tests {
             .decide(&mut request, "test-agent", &facts())
             .expect("a decision");
         assert_eq!(decision.accepted.len(), 1);
-        assert!(
-            decision.changes.is_empty(),
-            "{:?}",
-            decision.changes
-        );
+        assert!(decision.changes.is_empty(), "{:?}", decision.changes);
         assert!(
             !decision.applied,
             "a no-op round must not report a change it did not make"
@@ -740,9 +670,6 @@ mod tests {
 
     #[test]
     fn an_unsent_parameter_is_not_settable_and_says_so() {
-        // A parameter the request does not carry is one the host has never
-        // proven the model accepts, so advice about it is refused with the
-        // reason rather than sent as a guess.
         let observing = pipeline(Mode::Observe);
         let mut unsent = request(ActionIntent::Action, None);
         let decision = observing
@@ -830,4 +757,3 @@ mod tests {
         assert_eq!(request.reasoning_effort, Some(ReasoningEffort::High));
     }
 }
-

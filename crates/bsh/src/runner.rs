@@ -1,8 +1,4 @@
 //! Streaming bridge: runs the agent on a Tokio runtime and forwards events.
-//!
-//! The shell never awaits a model. A turn is a task on the runner's own Tokio
-//! runtime that pushes AgentEvents into an async channel the shell polls from
-//! the GPUI foreground executor.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -42,10 +38,6 @@ pub(crate) enum AgentEvent {
         ms: u64,
     },
     /// An action turn ended without a successful tool call.
-    ///
-    /// The engine already refuses a completion claim after a failed attempt and
-    /// reports the outcome; this event carries the same fact to the shell so
-    /// the reader sees it in the status row instead of only in a log.
     ActionMissed {
         /// Tool calls the turn attempted.
         tool_calls: usize,
@@ -62,11 +54,6 @@ pub(crate) enum AgentEvent {
         cached: u64,
     },
     /// An automatic compaction condensed the over-threshold history.
-    ///
-    /// This lands before the turn's first token, the same point the reference's
-    /// `agent/pre-step` pressure listener runs. `dropped` counts the messages
-    /// the summarizer removed from the request window it was handed; the shell
-    /// maps that span onto the stored transcript and draws the marker.
     AutoCompacted {
         /// Estimated tokens in the replaced span.
         before: usize,
@@ -76,27 +63,16 @@ pub(crate) enum AgentEvent {
         summary: String,
     },
     /// The harness auto-injected context/persona into this turn.
-    ///
-    /// Lands right after the turn frame is injected and before the first token,
-    /// so the transcript can draw an inject event naming what the model received.
     ContextInjected {
         /// The injected blocks: persona, runtime context, workspace instructions.
         injections: Vec<crate::model::ContextInjection>,
     },
     /// A steered message was taken by the running turn's next step.
-    ///
-    /// The ticket is the host identity the message was queued with. It lands
-    /// at the step boundary, before that step's first token, so the shell
-    /// records the message exactly where the running turn took it.
     Steered {
         /// The host ticket the message was queued with.
         ticket: u64,
     },
     /// The turn ended before taking a steered message, so it was handed back.
-    ///
-    /// The shell restores the row rather than losing a message the model never
-    /// saw. It lands before the terminal event, so a queue drained by the
-    /// finished turn already sees it.
     SteerWithdrawn {
         /// The host ticket the message was queued with.
         ticket: u64,
@@ -108,10 +84,6 @@ pub(crate) enum AgentEvent {
 }
 
 /// The window's view of a shared turn: every fact becomes an [AgentEvent].
-///
-/// The loop is the one in [crate::runtime::turn_core]; this adapter is the
-/// window's vocabulary for it. It never decides anything - a fact the window
-/// does not draw is a no-op default on the trait.
 struct EventObserver {
     tx: async_channel::Sender<AgentEvent>,
 }
@@ -161,10 +133,6 @@ impl TurnObserver for EventObserver {
     }
 
     fn tool_result(&mut self, _step: u64, name: &str, output: &str, duration_ms: u64) {
-        // The STORE keeps the engine's whole result: the next turn replays it
-        // as the model's evidence, and a display cap here truncated the
-        // envelope (invalid JSON on replay), which is why a resumed session
-        // re-read everything. The view caps when it draws.
         self.send(AgentEvent::ToolResult {
             name: name.to_string(),
             output: output.to_string(),
@@ -211,9 +179,6 @@ impl Runner {
     }
 
     /// Run a detached child task on the same runtime the turns use.
-    ///
-    /// GPUI's executor is not a Tokio runtime, so a child turn that awaits a
-    /// Tokio timer (the engine's LLM timeout) must be spawned here.
     pub(crate) fn spawn_task<F>(&self, future: F) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
@@ -233,19 +198,12 @@ impl Runner {
     }
 
     /// Re-seed the agent session from the stored transcript.
-    ///
-    /// The replay itself is shared with the Host executor
-    /// ([`crate::runtime::transcript`]): a window turn and a terminal turn must
-    /// read the same rows, including tool results and images.
     pub(crate) fn seed_session(agent: &Agent, transcript: &[ChatMessage]) {
         crate::runtime::transcript::seed_session(agent, transcript);
     }
 
     /// Start streaming a turn, returning the event receiver.
     /// The tokio runtime bsh drives blocking-capable I/O on.
-    ///
-    /// The gpui executor has no reactor, so a reqwest call started from a
-    /// view has to be handed to this runtime and posted back.
     pub(crate) fn rt(&self) -> &Runtime {
         &self.rt
     }
@@ -265,9 +223,6 @@ impl Runner {
         self.stop(session_id);
         Self::seed_session(&agent, &transcript);
 
-        // The time-context facts, sampled once per turn preparation: the turn
-        // number counted from the reader's own prompts, and the span since
-        // this session's previous preparation (unavailable on a first turn).
         let turn = transcript
             .iter()
             .filter(|message| message.role == Role::User)
@@ -287,10 +242,6 @@ impl Runner {
         // the method body (issue #343).
         let session = session_id.to_string();
         let (tx, rx) = async_channel::unbounded();
-        // The turn's delivery sink, installed before the stream starts: the
-        // agent reports a steered ticket at the step that takes it, which is
-        // the moment the shell records the message. It belongs to this turn -
-        // the next turn builds a fresh agent and installs its own sink.
         let steered = tx.clone();
         agent.on_steered(move |ticket| {
             let _ = steered.try_send(AgentEvent::Steered { ticket });
@@ -298,28 +249,12 @@ impl Runner {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_task = stop.clone();
         let handle = self.rt.spawn(async move {
-            // What this turn asks for, decided once from the reader's own
-            // words before the stream opens. The engine uses it for the action
-            // contract (one corrective retry when an actionable turn is
-            // answered with prose only) and reports it on the turn outcome; it
-            // is never serialized to the provider.
             let text = input.as_text().unwrap_or_default().to_string();
-            // A goal round is work by definition. The lexical classifier reads
-            // its framing (the objective and the round instruction) as an
-            // explanation, which switched the action contract OFF and let a
-            // round run thousands of steps without ever nudging the model to
-            // write; the wrapper is the one input whose intent is known.
             let mut intent = if text.trim_start().starts_with("<goal_round>") {
                 ActionIntent::Action
             } else {
                 crate::intent::classify(&text)
             };
-            // The lexical classifier is fast but has no semantics; an
-            // unclassified message gets one semantic second opinion from the
-            // configured model (bounded, cached, and abandoned on any error).
-            // Very short messages are greetings and skip the call.
-            // A slash-command invocation is already an explicit action; its
-            // composed block is not a message to classify semantically.
             if intent == ActionIntent::Unknown
                 && text.trim().chars().count() >= 12
                 && !text.contains("<extension_command")
@@ -336,9 +271,6 @@ impl Runner {
                     u64::from(usage.cached_tokens),
                 )
             });
-            // One shared loop runs the turn; this adapter renders its facts as
-            // the events the shell already draws. Journaling, the transcript and
-            // memory capture stay here, with the view that owns them.
             let mut observer = EventObserver { tx: tx.clone() };
             let spec = TurnSpec {
                 facts: &facts,
@@ -353,10 +285,6 @@ impl Runner {
                 stop: Some(&stop_task),
             };
             let outcome = run_turn(&agent, input, spec, &mut observer).await;
-            // An action turn that called no tool, or whose every call failed,
-            // ends on prose the reader cannot trust as work. The engine refuses
-            // the completion claim and logs it; this carries the same fact to
-            // the status row so it is visible where the answer is read.
             if outcome.terminal == TurnTerminal::Completed {
                 if intent == ActionIntent::Action && outcome.tool_successes == 0 {
                     let _ = tx.send_blocking(AgentEvent::ActionMissed {
@@ -364,11 +292,6 @@ impl Runner {
                         failures: outcome.tool_failures,
                     });
                 }
-                // Governed capture at the completed-turn boundary (issue #343):
-                // only a Done turn offers evidence - a stopped or failed turn
-                // does not - and the capture runs ASYNCHRONOUSLY beside the
-                // terminal event, so a capture failure never invalidates the
-                // turn.
                 if let Some(capture) = &capture {
                     let evidence = agent::memory::capture::TurnEvidence {
                         user_text: text.clone(),
@@ -613,9 +536,6 @@ mod tests {
         );
         let session = agent.session();
         let messages = session.messages();
-        // The turn's frame is injected at the HEAD of the request (the stable
-        // prefix a provider cache can hit across turns), so the checkpoint
-        // follows the snapshot instead of occupying slot 0.
         let checkpoint = messages
             .iter()
             .position(|message| {
@@ -649,11 +569,6 @@ mod tests {
 
     /// A vendor that records the text row and role of the request the engine
     /// builds.
-    ///
-    /// Recording the session at the stream call proves the injected context is
-    /// what the provider would receive, not merely a value the shell stored -
-    /// including that context is a system row and the reader's line is the only
-    /// user row (issue #434).
     struct ContextCapturingLlm(Arc<std::sync::Mutex<Vec<(&'static str, String)>>>);
 
     /// The (role, text) rows one turn's provider request carried.
@@ -708,9 +623,6 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            // A real turn says something; an empty stream would trip the
-            // engine's blank-answer retry and add a harness note this test is
-            // not about.
             Ok(Box::pin(futures::stream::iter(vec![
                 Ok(react::llm::StreamToken::Text("ok".to_string())),
                 Ok(react::llm::StreamToken::Done),
@@ -1701,11 +1613,6 @@ mod tests {
     }
 
     /// The stored tool traffic replays into the next turn's session.
-    ///
-    /// Dropping it used to make every turn re-do the last turn's reads - the
-    /// model re-read the same files each turn because the results it already
-    /// held were gone - and it moved the request prefix between turns. The
-    /// replay pairs each call with its result under a seed-local id.
     #[test]
     fn seeding_replays_tool_calls_with_their_results() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1776,10 +1683,6 @@ mod tests {
     }
 
     /// Reasoning stays in the transcript but never reaches a later turn.
-    ///
-    /// A model must not receive a previous turn's chain of thought or its
-    /// opaque provider state; only the engine's live session for the current
-    /// turn carries those.
     #[test]
     fn seeding_never_replays_a_previous_turns_reasoning() {
         let agent = capturing_agent(Arc::new(std::sync::Mutex::new(Vec::new())));
@@ -2165,10 +2068,6 @@ mod tests {
     }
 
     /// The injected frame sits at the HEAD of a turn that carries history.
-    ///
-    /// Appending it behind the history moved the frame one turn's worth every
-    /// time, which diverged the request prefix at the second row and kept the
-    /// provider's prompt cache from ever carrying across turns.
     #[test]
     fn the_frame_precedes_the_replayed_history() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2236,9 +2135,6 @@ mod tests {
             &context,
         ));
         assert!(first.is_ok(), "the first child turn runs: {first:?}");
-        // The follow-up is the NEXT turn of the same live session: its
-        // time-context is a different block, so this covers the slot
-        // replacement and not only the identical-text skip.
         let follow = crate::context::TurnContext::from_facts_at(
             &facts,
             true,

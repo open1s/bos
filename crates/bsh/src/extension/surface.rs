@@ -1,15 +1,4 @@
 //! The BSH host side of the dynamic UI surface framework.
-//!
-//! This is the first host adapter over `ferris_sdk::surface`: it owns one
-//! surface instance per mounted panel, validates the shipped declarative view
-//! through the schema 1.1 surface document, and keeps the host slot catalogue
-//! that placement rules refer to.
-//!
-//! The GPUI renderer still reads the panel's own live document for now; this
-//! adapter is the admission and ownership layer the renderer will read from
-//! next. Keeping it live means every panel is validated twice with the same
-//! limits the framework enforces, and a rebuild disposes exactly the instances
-//! it unmounted.
 
 use std::collections::BTreeMap;
 
@@ -206,9 +195,6 @@ impl SurfaceHost {
     }
 
     /// Admit new panels and dispose the instances whose panel is gone.
-    ///
-    /// A panel whose declared view fails validation is recorded and skipped;
-    /// one bad package must not take the panel list down.
     pub(crate) fn sync(&mut self, admissions: &[PanelAdmission<'_>]) -> SyncReport {
         let mut report = SyncReport::default();
         let desired: BTreeMap<&str, &PanelAdmission<'_>> = admissions
@@ -279,11 +265,6 @@ impl SurfaceHost {
     }
 
     /// Replace a panel's provider generation.
-    ///
-    /// A rebind is a provider replacement, so the instance gets a new
-    /// generation and a fresh revision floor: an old card or action that
-    /// referenced the retired generation is refused rather than applied to a
-    /// provider it never observed.
     pub(crate) fn renew(&mut self, panel_id: &str) -> Result<(), String> {
         let Some(mounted) = self.mounted.get(panel_id) else {
             return Ok(());
@@ -343,9 +324,6 @@ impl SurfaceHost {
     }
 
     /// Apply a frame that arrived from a transport.
-    ///
-    /// The frame must name a live instance and generation; anything older is
-    /// refused by the engine before it can move a revision.
     pub(crate) fn apply_frame(&mut self, frame: &SurfaceFrame) -> Result<Revision, String> {
         self.engine
             .apply_frame(frame, &self.limits)
@@ -395,24 +373,12 @@ impl SurfaceHost {
     }
 
     /// The document and revision the renderer should draw.
-    ///
-    /// Slots are resolved against the other mounted panels before the
-    /// document is returned, so a panel that composes another panel draws its
-    /// content. A missing or cyclic child keeps the declared fallback. The
-    /// child's own action bindings are not merged into the parent, so an
-    /// expanded child is drawn read-only; mounting it as its own view keeps
-    /// its actions.
     pub(crate) fn view(&self, panel_id: &str) -> Option<(SurfaceDocument, Revision)> {
         let mounted = self.mounted.get(panel_id)?;
         let instance = self.engine.instance(mounted.instance).ok()?;
         let document = instance.document()?.clone();
         let mut chain = vec![panel_id.to_string()];
         let expanded = self.expand_document(&document, 0, &mut chain);
-        // Composition is bounded too: an expanded tree that exceeds the same
-        // node and byte ceilings a frame obeys is not drawn, and the panel
-        // keeps its own document instead of a region that would blow the
-        // frame budget. Action grammar is not re-validated here: a prefixed
-        // child action is a routing key, not a 1.0 contribution id.
         let fits = expanded.nodes().len() <= self.limits.max_nodes
             && serde_json::to_vec(&expanded)
                 .map(|bytes| bytes.len() <= self.limits.max_bytes)
@@ -459,9 +425,6 @@ impl SurfaceHost {
                         chain.push(child.0.clone());
                         let mut expanded = self.expand_value(root, depth + 1, chain);
                         chain.pop();
-                        // A child control's action names its own panel,
-                        // so the parent view can route the press to the
-                        // provider that owns the region.
                         prefix_actions(&mut expanded, &format!("{}\u{1f}", child.0));
                         return expanded;
                     }
@@ -558,10 +521,6 @@ impl SurfaceHost {
     }
 
     /// Mount a surface document that did not come from a panel file.
-    ///
-    /// This is the path an agent turn or another runtime will use: the
-    /// document is already a schema 1.1 surface tree, and the host admits it
-    /// under the same contract, limits and disposal rules as a panel.
     pub(crate) fn mount_external(
         &mut self,
         panel_id: &str,
@@ -604,10 +563,6 @@ impl SurfaceHost {
     }
 
     /// The contract a panel is admitted under.
-    ///
-    /// A schema 1.1 panel declares its own binding table, so the contract
-    /// advertises exactly those actions. A 1.0 panel has no table, and its
-    /// controls carry contribution ids that the legacy dispatch path handles.
     fn contract_for_surface(
         &self,
         panel_id: &str,

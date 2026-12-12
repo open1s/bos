@@ -1,8 +1,4 @@
 //! The engine-facing shim: a resolved capability exposed as one AsyncTool.
-//!
-//! The engine keeps calling a tool by name; this is the one object that turns
-//! that call into a workspace invocation, so the capability path is reachable
-//! from ReAct without the engine knowing the capability model exists.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -18,10 +14,6 @@ use react::tool::{ToolError, ToolMetadata};
 use serde_json::Value;
 
 /// Facts about a tool that change how the engine presents it.
-///
-/// A shim dispatches through the capability runtime, so these cannot be read
-/// from the runtime: deferral, skill status, cancelability, and a dispatcher's
-/// proxy target are properties of the tool the shim replaced.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ToolFacts {
     /// The tool is registered but not advertised by default.
@@ -59,10 +51,6 @@ impl ProxySource {
     }
 }
 /// Turn/task/policy correlation a host attaches to capability calls.
-///
-/// The shim is built once per agent and serves every turn, so the values must
-/// be updatable between turns. A host holds the shared handle and changes it at
-/// the turn boundary; the tool reads a snapshot per call.
 #[derive(Debug, Clone)]
 pub struct CapabilityCorrelation {
     /// The Agent turn that owns the call.
@@ -300,11 +288,6 @@ impl AsyncTool for CapabilityTool {
     }
 
     async fn run_with_call_id(&self, input: &Value, call_id: &str) -> Result<Value, ToolError> {
-        // Validate against the descriptor the model was shown before the call
-        // crosses the capability boundary. The provider validates too, but its
-        // refusal travels back as one message; doing it here keeps the
-        // offending field structured, which is what lets the model repair that
-        // argument instead of re-reading the schema.
         if self.descriptor.input_schema.is_object() {
             crate::tools::validate_args(&self.descriptor.input_schema, input)?;
         }

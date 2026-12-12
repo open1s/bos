@@ -1,9 +1,4 @@
 //! Reading a stored tool result through the engine's result envelope.
-//!
-//! The engine renders every result as `{status, summary, data, ...}`
-//! (see `react::tool::result`), so a host that wants the tool's own object must
-//! unwrap `data`. Sessions written before the envelope hold that object at the
-//! top level, and both must read the same way: the row is old, the fact is not.
 
 use serde_json::Value;
 
@@ -14,10 +9,6 @@ fn is_envelope(object: &serde_json::Map<String, Value>) -> bool {
 }
 
 /// The tool's payload from one stored result.
-///
-/// Returns None when the text is not JSON at all. A legacy row (no envelope)
-/// returns the whole value, so callers never need to know which format they
-/// were handed.
 pub(crate) fn payload(output: &str) -> Option<Value> {
     let value: Value = serde_json::from_str(output).ok()?;
     Some(match value {
@@ -29,11 +20,6 @@ pub(crate) fn payload(output: &str) -> Option<Value> {
 }
 
 /// The one-line outcome a surface shows for a stored result.
-///
-/// The envelope's summary is authoritative when a row was written with one.
-/// A row written after the model-facing projection carries no summary, so the
-/// payload's own summary (the batch file tools report one) or the verdict word
-/// is the line - never the JSON document's opening bytes.
 pub(crate) fn outcome(output: &str) -> Option<String> {
     if let Some(line) = summary(output) {
         return Some(line);
@@ -54,9 +40,6 @@ pub(crate) fn outcome(output: &str) -> Option<String> {
 }
 
 /// The envelope's one-sentence summary of a stored result.
-///
-/// A row written before the envelope has no summary; the caller falls back to
-/// the payload's own first line.
 pub(crate) fn summary(output: &str) -> Option<String> {
     let value: Value = serde_json::from_str(output).ok()?;
     let object = value.as_object()?;

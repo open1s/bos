@@ -1,8 +1,4 @@
 //! The Review tab: exact changes, structural nodes and deterministic findings.
-//!
-//! The tab reads a prepared [crate::review::domain::ReviewSnapshot] from the
-//! shell cache. A diff is built only when its change is clicked, so a repaint
-//! never reads a blob or parses a file.
 
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -47,8 +43,6 @@ fn review_row_height(change: &Change) -> f32 {
 }
 
 /// The rows the list builds, and the exact height of the rows on either side.
-///
-/// Pure, so the window's arithmetic can be pinned without a frame.
 fn review_band(heights: &[f32], view_top: f32, view_h: f32) -> (usize, usize, f32, f32) {
     let band_top = view_top - REVIEW_OVERDRAW;
     let band_bottom = view_top + view_h + REVIEW_OVERDRAW;
@@ -105,11 +99,6 @@ struct ReviewKey {
 }
 
 /// The latest snapshot, kept until the session or review epoch changes.
-///
-/// The snapshot is shared behind an `Rc`, not handed out by value: it owns every
-/// change, revision and finding of the changeset, so cloning it per frame made a
-/// large review copy its whole manifest on every repaint. A frame now clones one
-/// pointer, and the click handlers share the same value.
 #[derive(Default)]
 pub(crate) struct ReviewCache {
     key: Option<ReviewKey>,
@@ -161,10 +150,6 @@ impl Shell {
         };
         let changeset = &snapshot.changeset;
         let review = &snapshot.review;
-        // One scan resolves the selection: the id names a change only when the
-        // changeset still holds it, and that same change is what the row and the
-        // detail card draw. The old shape proved the id and then searched for it
-        // again, twice per frame over every file in the review.
         let selected_index = self
             .review_selected
             .as_ref()
@@ -288,22 +273,12 @@ impl Shell {
             )
             .child(actions);
 
-        // The list and the diff share the pane. The list keeps its designed 330
-        // while the diff still gets the width a diff needs to be read; past
-        // that the list is what gives, down to its own floor. An expanded right
-        // panel used to leave the diff with the leftover - 151px at a half-width
-        // column - because the list held its 330.
         let changes_w = if self.conversation_w > px(0.0) {
             let pane = self.conversation_w.as_f32();
             (pane - REVIEW_DIFF_MIN - REVIEW_PANE_CHROME).clamp(REVIEW_LIST_MIN, 330.0)
         } else {
             330.0
         };
-        // Every row is one of two exact heights (a rename adds a line), so the
-        // list paints the band around the viewport and stands the rest in two
-        // spacers: a changeset that touched hundreds of files used to build a
-        // row element (id, hover, click) for every one of them on every repaint,
-        // although the column can show a dozen.
         let heights: Vec<f32> = changeset.changes.iter().map(review_row_height).collect();
         let view_h = f32::from(self.review_scroll.bounds().size.height);
         let view_h = if view_h > 0.0 {
@@ -339,9 +314,6 @@ impl Shell {
             #[cfg(test)]
             REVIEW_ROWS_BUILT.with(|built| built.set(built.get() + 1));
             let active = selected_index == Some(row_index);
-            // The click shares the frame's snapshot and names its row by index,
-            // so a row costs no copy of the change (and of every revision's two
-            // snapshots) until it is actually pressed.
             let snapshot_for_row = std::rc::Rc::clone(&snapshot);
             let mut tools: Vec<&str> = Vec::new();
             for revision in &change.revisions {
@@ -512,9 +484,6 @@ impl Shell {
                 .into_any_element();
         };
         let show_open = selected.is_some() && !diff.binary && !diff.lines.is_empty();
-        // The open-diff action resolves its change when pressed, from the shared
-        // snapshot: a diff is read on demand, so the frame clones no change and
-        // no diff to arm the control.
         let snapshot_for_diff = std::rc::Rc::clone(snapshot);
         let mut detail = div().flex().flex_col().gap(px(8.0));
         detail = detail.child(
@@ -821,9 +790,6 @@ fn findings_section(
     }
     for (index, finding) in snapshot.review.findings.iter().enumerate() {
         let color = severity_color(finding.severity);
-        // The finding names its change by id; resolving it to a ROW keeps the
-        // frame from copying the change (and both snapshots of every revision)
-        // once per finding.
         let target = finding.change_id.as_ref().and_then(|id| {
             snapshot
                 .changeset

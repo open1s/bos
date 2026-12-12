@@ -1,12 +1,4 @@
 //! Durable composition manifests and reproducible resolution locks.
-//!
-//! A spec alone is not reproducible: it names ranges and policy, while the
-//! actual provider, version, peer, grant, and catalogue state live outside it.
-//! A CompositionManifest is the versioned, serializable input; a
-//! CompositionLock records exactly what one resolution selected, plus the
-//! dependency order and the catalogue revisions the selection was made
-//! against. Verifying a lock re-resolves and reports drift instead of silently
-//! binding something new.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -28,8 +20,6 @@ pub const MANIFEST_SCHEMA: u32 = 1;
 pub const LOCK_SCHEMA: u32 = 1;
 
 /// One explicit dependency between two declared requirements.
-///
-/// The dependent capability activates after the capability it needs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DependencyEdge {
     /// The dependent capability.
@@ -92,9 +82,6 @@ impl CompositionManifest {
     }
 
     /// The canonical fingerprint of this manifest.
-    ///
-    /// Requirement, peer, and edge order are not semantic, so the fingerprint
-    /// sorts them first; semantically identical inputs therefore hash equally.
     pub fn fingerprint(&self) -> String {
         digest_json(&self.canonical())
     }

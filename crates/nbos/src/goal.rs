@@ -28,9 +28,6 @@ fn goal_json(goal: &CoreGoal) -> serde_json::Value {
 }
 
 /// A durable working goal.
-///
-/// Every field is sanitized on construction, so a host can pass whatever a
-/// person typed and still get a value every other host can render.
 #[pyclass(name = "Goal", skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyGoal {
@@ -192,9 +189,6 @@ impl PyGoal {
 }
 
 /// The goal handle one running turn's tools write to.
-///
-/// A host seeds it with the session's current goal, hands it to
-/// Agent.add_goal_tools, and applies take_settle when the turn ends.
 #[pyclass(name = "GoalStore", skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyGoalStore {

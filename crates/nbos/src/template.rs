@@ -6,10 +6,6 @@ use crate::utils::py_to_json;
 use pyo3::prelude::*;
 
 /// Substitute {{name}} placeholders in a prompt template.
-///
-/// Whitespace inside the braces is ignored. An unknown variable or an unclosed
-/// {{ is an error, so a typo is reported instead of shipped literally into a
-/// prompt.
 #[pyfunction]
 pub fn render_template(template: String, variables: &Bound<'_, PyAny>) -> PyResult<String> {
     let value = py_to_json(variables)?;
@@ -34,9 +30,6 @@ pub fn render_template(template: String, variables: &Bound<'_, PyAny>) -> PyResu
 }
 
 /// Place a recalled-memory block into a system prompt.
-///
-/// {{memory}} is replaced in place when present; otherwise the block is
-/// appended after a blank line. A null or empty block leaves the prompt alone.
 #[pyfunction]
 #[pyo3(signature = (template, memory = None))]
 pub fn with_memory(template: String, memory: Option<String>) -> String {

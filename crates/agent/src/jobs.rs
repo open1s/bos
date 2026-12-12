@@ -1,34 +1,4 @@
 //! Background jobs: detached tool processes and their bounded output.
-//!
-//! A background job is a process a tool started and did not wait for. The
-//! registry is the one place its lifecycle lives, and it is shared by the tool
-//! that spawns it and the shell that draws it: the agent crate owns the model
-//! and the process handles, while the UI crate only reads snapshots.
-//!
-//! # Bounds
-//!
-//! Two bounds keep a long-lived app honest: each job keeps at most
-//! [DEFAULT_OUTPUT_CAP] bytes of merged stdout and stderr (the tail, because a
-//! reader wants the last thing a command said), and the registry keeps at most
-//! [DEFAULT_JOB_CAP] jobs, dropping the oldest first. Dropping a running job
-//! kills its process, so the bound cannot leak children.
-//!
-//! # No persistence
-//!
-//! Jobs live in memory only. A restart loses the roster and the output, and any
-//! process a previous launch detached keeps running outside this registry. That
-//! is stated rather than guessed: the model carries no store.
-//!
-//! # Settlement order
-//!
-//! A settled status is a promise that the capture is complete up to the
-//! settlement. The pipe readers therefore claim a writer slot before they start
-//! and release it only after their pipe reaches EOF, and [JobRegistry::finish] /
-//! [JobRegistry::kill] record the outcome but publish it only when the last
-//! writer is gone. A process the command left behind can hold a pipe open
-//! indefinitely, so the wait is bounded by this module's drain grace: a
-//! settlement that outlives it is published with what was captured, and the ring
-//! refuses later bytes, so a settled job's output never grows under a reader.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -42,13 +12,6 @@ pub const DEFAULT_OUTPUT_CAP: usize = 64 * 1024;
 pub const DEFAULT_JOB_CAP: usize = 200;
 
 /// How long a settlement waits for the pipe readers after the process ended.
-///
-/// The readers reach EOF as soon as the command's last process closes its
-/// pipes, which is immediate in the normal case. A command that leaves a
-/// process behind holding a pipe open (a daemon, a background child) would keep
-/// the job from ever settling, so after this bound the job settles with what
-/// was captured and the ring seals. This is the crate's one drain bound: the
-/// background settlement and the foreground timeout both use it.
 pub(crate) const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// The last cap bytes written to a job, with the number of bytes the bound
@@ -192,11 +155,6 @@ pub struct BackgroundJob {
     /// When the process settled, if it has.
     pub finished_at: Option<Instant>,
     /// When the process was spawned, on the wall clock.
-    ///
-    /// The monotonic pair above is what a duration is computed from, because a
-    /// wall clock can jump. This pair is what a roster row prints as a time, and
-    /// a reader who asks when the job started means the clock on their own wall,
-    /// not the number of seconds since the machine booted.
     pub started_at_wall: SystemTime,
     /// When the process settled, on the wall clock, if it has.
     pub finished_at_wall: Option<SystemTime>,
@@ -208,11 +166,6 @@ pub struct BackgroundJob {
     /// policy re-check names for job_output and job_kill.
     pub cwd: PathBuf,
     /// Pipe readers still draining this job's output.
-    ///
-    /// A settlement is accepted but not published while this is non-zero, so a
-    /// reader can never see a settled job while a reader thread can still
-    /// append. Bookkeeping rather than a fact a caller acts on: the status
-    /// itself stays [JobStatus::Running] for exactly as long as the wait.
     writers: usize,
     /// The status a waiter or a kill decided, held unpublished until the
     /// writers above have drained (or the drain bound has expired).
@@ -253,9 +206,6 @@ impl BackgroundJob {
 }
 
 /// One job as a list draws it: metadata, not the captured bytes.
-///
-/// The output is read lazily through [JobRegistry::output_for], so a frame that
-/// paints a hundred settled rows never clones a hundred rings.
 #[derive(Debug, Clone)]
 pub struct JobSummary {
     /// The job identity.
@@ -273,11 +223,6 @@ pub struct JobSummary {
     /// When it settled, if it has.
     pub finished_at: Option<Instant>,
     /// When it was spawned, on the wall clock.
-    ///
-    /// The monotonic pair above is what a duration is computed from, because a
-    /// wall clock can jump. This pair is what a roster row prints as a time, and
-    /// a reader who asks when the job started means the clock on their own wall,
-    /// not the number of seconds since the machine booted.
     pub started_at_wall: SystemTime,
     /// When it settled, on the wall clock, if it has.
     pub finished_at_wall: Option<SystemTime>,
@@ -322,10 +267,6 @@ impl JobOutput {
 }
 
 /// Publish a job's recorded outcome, once, when it is still running.
-///
-/// The one place that assigns a settled status, so the ordering rule - publish
-/// only after the pipe readers have drained - cannot drift between the waiter's
-/// finish, a kill and the last writer's release.
 fn publish_settled(job: &mut BackgroundJob) -> bool {
     let Some(status) = job.outcome else {
         return false;
@@ -346,10 +287,6 @@ struct RegistryState {
 }
 
 /// The live roster of background jobs.
-///
-/// Methods lock one short critical section and never hold it across I/O: a
-/// process is signalled after the lock is released, so the reader threads that
-/// append output are never blocked behind a kill.
 #[derive(Debug)]
 pub struct JobRegistry {
     inner: Mutex<RegistryState>,
@@ -451,11 +388,6 @@ impl JobRegistry {
     }
 
     /// Append captured bytes to a job ring.
-    ///
-    /// Bytes that arrive after the status settled are refused: the settlement
-    /// either waited for every writer or gave up at the drain bound, and in
-    /// both cases a reader that observed the settled status must never see the
-    /// capture change afterwards.
     pub fn append_output(&self, id: &str, bytes: &[u8]) {
         let mut state = self.lock();
         if let Some(job) = state.jobs.iter_mut().find(|job| job.id == id)
@@ -467,12 +399,6 @@ impl JobRegistry {
     }
 
     /// Record a job's outcome, publishing it once its output has drained.
-    ///
-    /// The first outcome wins: a kill and the wait both call this, and a job
-    /// already settled (or already holding an outcome) is left alone. Returns
-    /// whether this call recorded the outcome; when it did not publish yet, the
-    /// status stays [JobStatus::Running] until the last writer releases and the
-    /// registry's bounded settle path (or the drain bound) publishes it.
     pub fn finish(&self, id: &str, status: JobStatus) -> bool {
         let mut state = self.lock();
         let Some(index) = state.jobs.iter().position(|job| job.id == id) else {
@@ -495,17 +421,6 @@ impl JobRegistry {
     }
 
     /// Stop a running job's process tree and settle it as [JobStatus::Killed].
-    ///
-    /// Returns false for an unknown or already settled job, which is also what a
-    /// second kill reports. The termination runs FIRST and must be confirmed:
-    /// only a tree the host proved empty is published as Killed; a termination
-    /// that cannot be confirmed settles as [JobStatus::Failed] instead, so a
-    /// live process is never reported killed (issue #312). On true the job is
-    /// settled when this returns: the call then waits (bounded by the module's
-    /// drain grace) for the pipes to drain, so the output readable under the
-    /// settled status is the command's output up to the kill. A process that
-    /// survives the signal, or one the command left holding the pipe, cannot
-    /// make the stop spin forever: the bound settles with what was captured.
     pub fn kill(&self, id: &str) -> bool {
         let pid = {
             let mut state = self.lock();
@@ -515,9 +430,6 @@ impl JobRegistry {
             if !job.status.is_running() || job.outcome.is_some() {
                 return false;
             }
-            // A kill needs the pid: marking a job killed without a process to
-            // signal would claim an outcome the host never performed. The
-            // stop handler retries (its failed phase) if this window is hit.
             let Some(pid) = job.pid else {
                 return false;
             };
@@ -551,21 +463,12 @@ impl JobRegistry {
         if published {
             self.settled.notify_all();
         } else {
-            // Output the killed command had already written may still be in a
-            // pipe. Settle only after the readers appended it, or at the drain
-            // bound, so a reader that sees the settled status sees the
-            // complete-to-kill capture.
             self.settle_after_writers(id, DRAIN_GRACE);
         }
         true
     }
 
     /// Register one live pipe reader for a job.
-    ///
-    /// Claimed before the reader thread starts, so a waiter can never publish a
-    /// settlement in the window between the process exiting and its reader
-    /// beginning to read. Returns false when the job is already gone (the
-    /// roster bound displaced it), whose reader then has nowhere to write.
     pub(crate) fn claim_writer(&self, id: &str) -> bool {
         let mut state = self.lock();
         match state.jobs.iter_mut().find(|job| job.id == id) {
@@ -601,12 +504,6 @@ impl JobRegistry {
 
     /// Wait up to grace for the writers to drain, then publish the recorded
     /// outcome anyway so the job settles.
-    ///
-    /// Called by the waiter after it has reaped the process (the pipes are at
-    /// EOF unless a process the command left behind holds one) and by kill,
-    /// which needs the complete-to-kill capture before it reports. A job whose
-    /// settlement is already published returns at once, and one with no
-    /// recorded outcome is returned as it stands - this never invents a status.
     pub(crate) fn settle_after_writers(&self, id: &str, grace: Duration) -> Option<JobSummary> {
         let deadline = Instant::now() + grace;
         let mut state = self.lock();
@@ -636,10 +533,6 @@ impl JobRegistry {
     }
 
     /// Every job owned by session, newest first.
-    ///
-    /// The order is insertion order reversed, not a re-sort: a job settling
-    /// moves between sections but never reshuffles its neighbours, and the list
-    /// is stable across frames by construction.
     pub fn list_for_session(&self, session: &str) -> Vec<JobSummary> {
         let now = Instant::now();
         let state = self.lock();
@@ -653,10 +546,6 @@ impl JobRegistry {
     }
 
     /// Every job on the roster, newest first, whichever session owns it.
-    ///
-    /// A Host answers a roster query with no conversation named from here: it
-    /// reads every job the registry still holds, which is what "all of them"
-    /// means for a process-wide registry.
     pub fn list_all(&self) -> Vec<JobSummary> {
         let now = Instant::now();
         let state = self.lock();
@@ -684,9 +573,6 @@ impl JobRegistry {
     }
 
     /// The cheap version of a job's output: bytes held and bytes dropped.
-    ///
-    /// A frame that already holds the text compares this pair instead of
-    /// cloning the ring, so a static expanded row costs two integers.
     pub fn output_state(&self, id: &str) -> Option<(usize, u64)> {
         let state = self.lock();
         let job = state.jobs.iter().find(|job| job.id == id)?;
@@ -763,10 +649,6 @@ impl JobRegistry {
     }
 
     /// Wait up to wait for a job to settle, returning its latest summary.
-    ///
-    /// A zero wait is a pure read. The condition variable is woken by
-    /// [JobRegistry::finish] and [JobRegistry::kill], so a caller that waits
-    /// consumes no CPU while the process runs.
     pub fn wait_for(&self, id: &str, wait: Duration) -> Option<JobSummary> {
         let deadline = Instant::now() + wait;
         let mut state = self.lock();
@@ -798,21 +680,11 @@ pub fn owned_by(job: &JobSummary, session: &str) -> bool {
 }
 
 /// Whether a process id is still alive, used by the kill probe.
-///
-/// Delegates to the shared process runtime: kill -0 on Unix, the exit-code
-/// query on Windows. The old non-Unix stub returned false unconditionally,
-/// which made a Windows kill report success without checking anything
-/// (issue #312).
 pub fn pid_exists(pid: u32) -> bool {
     hostkit::proc::pid_alive(pid)
 }
 
 /// Terminate a job's whole process tree and CONFIRM it is gone.
-///
-/// The child is spawned inside its own ownership boundary (a process group
-/// on Unix, a kill-on-close Job Object on Windows), so termination reaches
-/// the shell and every command it started. Returns whether the boundary was
-/// confirmed empty: a caller must never publish "killed" on false.
 fn kill_group(pid: u32) -> bool {
     let owner = hostkit::proc::TreeOwner::from_pid(pid);
     owner.kill(Duration::from_millis(500))

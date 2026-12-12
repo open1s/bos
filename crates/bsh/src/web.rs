@@ -1,40 +1,4 @@
 //! The local web-search tool: the model's own search client.
-//!
-//! # Why this runs here
-//!
-//! A hosted `web_search` tool is an object only the Responses protocol carries:
-//! the provider runs the search, and a chat-completions or anthropic endpoint
-//! rejects the request outright. Most endpoints this shell is pointed at speak
-//! chat, so a switch that only worked on one protocol was a setting that did
-//! nothing on the model the reader actually chose. This tool is the other half:
-//! the search is an ordinary HTTP request from this process, so it works on
-//! every protocol and the result is a tool result the model can cite.
-//!
-//! # The wire
-//!
-//! One request to `<base>/<path>`. THE SHAPE IS A SETTING, because search
-//! providers disagree about everything but the idea: DeepSeek's Search API
-//! takes `POST <base>/search` with `{"query", "count"}`, Tavily takes
-//! `POST https://api.tavily.com/search` with `{"query", "search_depth"}`, and a
-//! self-hosted SearXNG takes `GET <base>/search?q=...`. The shape a search
-//! carries - method, operation path, the request field names, static extra
-//! fields, and the response field names the sources are read from - lives in
-//! the global `[web_search]` section, with defaults that speak the DeepSeek
-//! Search API.
-//!
-//! # Policy
-//!
-//! The request asks the SAME [`EgressGate`] the shell, the browser and the MCP
-//! transport ask, before a socket exists. A workspace or preset that denies
-//! local egress refuses the search with the rule that refused it; there is no
-//! second allowlist and no bypass for "just a small request".
-//!
-//! # Failures
-//!
-//! Every refusal names the next action: a missing key points at Settings >
-//! Web search, a bad endpoint points at the base URL field, and a policy
-//! refusal names the rule. A tool that silently returned no results would be
-//! indistinguishable from a search that found nothing.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -84,10 +48,6 @@ impl Method {
 }
 
 /// How one search request is built and its answer read.
-///
-/// Everything here is a fact about the PROVIDER's API, not about this shell, so
-/// it is data rather than code: a new search backend is a settings edit, not a
-/// recompile. The defaults are the DeepSeek Search API's wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Shape {
     /// The verb the request is sent with.
@@ -142,9 +102,6 @@ impl Shape {
 }
 
 /// The endpoint, credential, budget and wire shape one search carries.
-///
-/// Built once per turn from the settings tree, so a call never re-reads the
-/// document and a searched turn cannot see two different endpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Config {
     /// The API base, without the operation path.
@@ -160,9 +117,6 @@ pub(crate) struct Config {
 
 impl Config {
     /// A configuration on the default (DeepSeek Search API) shape.
-    ///
-    /// The build always names a shape (the settings section carries one), so
-    /// this constructor is the tests' shorthand for "the shipped wire".
     #[cfg(test)]
     pub(crate) fn new(
         base_url: impl Into<String>,
@@ -250,10 +204,6 @@ impl Tools {
 }
 
 /// Register the web-search tool on an agent.
-///
-/// One tool, not a family: fetch is the browser's job (`browser_open` returns
-/// the readable text of a page), so a second fetch path here would be a second
-/// answer to the same question.
 pub(crate) fn attach(agent: &mut Agent, tools: Tools) {
     let tools = Arc::new(tools);
     let search = {
@@ -314,10 +264,6 @@ pub(crate) fn attach(agent: &mut Agent, tools: Tools) {
 }
 
 /// The request one search sends, built the shape's way.
-///
-/// A POST carries a JSON body; a GET carries the query in the URL. Either way
-/// the provider's own field names are used, and a count key the provider does
-/// not define is simply left out rather than sent under the wrong name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Wire {
     /// A JSON body.
@@ -347,9 +293,6 @@ pub(crate) fn search_wire(shape: &Shape, query: &str, count: usize) -> Wire {
                 pairs.push((shape.count_key.clone(), count.to_string()));
             }
             for (key, value) in &shape.body {
-                // A query string can only carry scalars: a structured extra
-                // field belongs to a JSON-body provider and is skipped rather
-                // than serialized into something the endpoint cannot parse.
                 let text = match value {
                     Value::String(text) => Some(text.clone()),
                     Value::Number(number) => Some(number.to_string()),
@@ -392,10 +335,6 @@ async fn dispatch(tools: &Tools, wire: Wire) -> Result<HttpAnswer, ToolError> {
             ToolError::Failed(format!("the web-search gate did not finish: {error}"))
         })?;
     if let Err(denial) = decided {
-        // `EgressDenial` carries the policy's DECISION, not a sentence: the
-        // prose is the policy's own refusal text, produced by the same
-        // constructor every other refusal path uses, so the wording cannot
-        // drift between the search tool and the rest of the shell.
         let prose = tools.policy.refusal(&denial.decision);
         return Err(ToolError::Failed(format!(
             "The workspace policy refused this search: {prose} No request was sent."

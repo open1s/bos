@@ -1,8 +1,4 @@
 //! Agent hook system for extensibility
-//!
-//! Provides a way to register callbacks that get triggered at various points
-//! during agent execution (react, run_simple, stream).
-//! Also supports publishing events to the bus for external notification.
 
 use async_trait::async_trait;
 use futures::FutureExt;
@@ -53,11 +49,6 @@ impl std::fmt::Display for HookEvent {
 
 impl HookEvent {
     /// Every hook event, in the order an execution raises them.
-    ///
-    /// This is the one list a host may read to describe the extension surface,
-    /// so it has to be kept in step with the enum by hand. The test below pins
-    /// the names: adding a variant without adding it here fails the suite rather
-    /// than silently shrinking the surface a host advertises.
     pub const ALL: [HookEvent; 7] = [
         HookEvent::BeforeLlmCall,
         HookEvent::AfterLlmCall,
@@ -177,11 +168,6 @@ impl HookRegistry {
     }
 
     /// Whether at least one hook is registered for `event`.
-    ///
-    /// Per-step call sites use this to skip building an event context (which
-    /// may serialize tool arguments or results) when nothing would read it.
-    /// A poisoned registry reports `false` instead of panicking, matching
-    /// [`HookRegistry::trigger`]'s no-hook path.
     pub fn has_hooks(&self, event: &HookEvent) -> bool {
         self.hooks
             .lock()

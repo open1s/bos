@@ -26,11 +26,6 @@ pub trait Tool: Send + Sync {
         serde_json::json!({})
     }
     /// The part of a result payload the model may read.
-    ///
-    /// The runtime, the audit log and the UI keep the full payload; the model
-    /// is sent only what can change its next call. The default is the payload
-    /// itself, which is the safe answer for a tool this crate does not own:
-    /// an undeclared tool must not lose data on the way to the model.
     fn model_view(&self, payload: &Value) -> Value {
         payload.clone()
     }
@@ -50,20 +45,10 @@ pub trait Tool: Send + Sync {
     fn cancel(&self, _call_id: &str) {}
     /// Whether the model is told this tool exists without being sent its
     /// definition.
-    ///
-    /// A deferred tool stays registered and stays callable: only the advertised
-    /// array omits it, so a dispatcher can reach it while the per-step prompt
-    /// keeps its size. Default `false` - a registered tool is advertised.
     fn deferred(&self) -> bool {
         false
     }
     /// The tool this call actually resolves to, when this tool is a proxy.
-    ///
-    /// A dispatcher forwards one invocation to another registered tool by name.
-    /// The engine asks this BEFORE it dispatches, so hooks, bus events and the
-    /// repeated-failure guard are keyed to the real tool rather than to the
-    /// dispatcher. The proxy still runs; the resolved pair is the identity the
-    /// outside world observes.
     fn proxy_target(&self, _args: &Value) -> Option<(String, Value)> {
         None
     }
@@ -96,9 +81,6 @@ pub trait AsyncTool: Send + Sync {
         serde_json::json!({})
     }
     /// The part of a result payload the model may read.
-    ///
-    /// See [`Tool::model_view`]: the default is the payload itself, so an
-    /// undeclared tool keeps its current behavior.
     fn model_view(&self, payload: &Value) -> Value {
         payload.clone()
     }
@@ -347,10 +329,6 @@ impl ToolRegistry {
     }
 
     /// The metadata a registered tool declares, if any.
-    ///
-    /// A missing tool and a tool that declares nothing both return None, which
-    /// is the conservative answer: a retry policy must not treat undeclared as
-    /// side-effect free.
     pub fn metadata(&self, name: &str) -> Option<crate::tool::metadata::ToolMetadata> {
         self.tools
             .get(name)
@@ -358,9 +336,6 @@ impl ToolRegistry {
     }
 
     /// The model-facing projection of one result payload.
-    ///
-    /// An unregistered name projects to the payload unchanged: a result the
-    /// engine cannot attribute must not lose data on the way to the model.
     pub fn model_view(&self, name: &str, payload: &Value) -> Value {
         match self.tools.get(name) {
             Some(tool) => tool.model_view(payload),

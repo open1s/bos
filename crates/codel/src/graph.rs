@@ -1,16 +1,4 @@
 //! Evidence-backed candidate graph and bounded graph queries.
-//!
-//! The graph is built from [`SymbolCandidateReport`]. It is deliberately a
-//! candidate graph, not a compiler-resolved call graph: a unique same-name
-//! match is [`EvidenceClass::Inferred`], a multi-target match is
-//! [`EvidenceClass::Ambiguous`], and containment is
-//! [`EvidenceClass::Extracted`]. Every call/import edge retains the source
-//! range, spelling, and candidate state that produced it.
-//!
-//! Queries are deterministic and bounded: a label query returns ranked nodes,
-//! `explain` lists neighbours, `path` runs breadth-first search, and
-//! `affected` walks reverse call/import edges to find dependents. Nothing here
-//! reads the filesystem or executes project code.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -54,10 +42,6 @@ pub const MAX_ANSWER_TOKENS: usize = 32_000;
 pub const BYTES_PER_TOKEN: usize = 4;
 
 /// Stable identity of one graph node.
-///
-/// The string is opaque to callers but stable for one workspace identity: file
-/// nodes use the workspace-relative path, symbol nodes add the declaration
-/// range and kind. It is not a filesystem path.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct NodeId(String);
@@ -249,9 +233,6 @@ pub struct GraphCoverage {
 
 impl GraphCoverage {
     /// Whether no ambiguity or unresolved reference remains.
-    ///
-    /// Inferred edges are still candidates: this returns true for a graph whose
-    /// only uncertainty is the conservative "unique name match" class.
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         self.ambiguous_edges == 0
@@ -291,20 +272,10 @@ pub struct CodeGraph {
     incoming: BTreeMap<NodeId, Vec<usize>>,
     coverage: GraphCoverage,
     /// Token postings behind [`CodeGraph::query`], built on first use.
-    ///
-    /// Derived state: never serialized, and rebuilt when a store load
-    /// reconstructs the graph. Behind an `Arc` so cloning a graph - the store
-    /// and the tool both hand one around - does not copy the postings.
     query_index: OnceLock<Arc<QueryIndex>>,
 }
 
 /// Token postings that answer a label query.
-///
-/// [`CodeGraph::query`] used to tokenize every node name and path on every
-/// call - 36k nodes meant ~70k tokenizer runs per search, which was most of the
-/// latency of a warm `codel search`. The postings are built once per graph, so
-/// a search costs a walk of the posting lists for the query words instead of a
-/// pass over the whole catalog.
 #[derive(Debug)]
 struct QueryIndex {
     /// Node identity per slot, in graph order, so a posting can name a node.
@@ -345,9 +316,6 @@ impl QueryIndex {
 }
 
 /// Append one slot to a token's posting list, once.
-///
-/// Slots arrive in increasing order, so the last entry is the only repeat
-/// possible; a node that spells the same token twice must still score once.
 fn push_posting(postings: &mut HashMap<String, Vec<usize>>, token: String, slot: usize) {
     let list = postings.entry(token).or_default();
     if list.last() != Some(&slot) {
@@ -376,27 +344,11 @@ pub struct GraphSnapshot {
 
 impl CodeGraph {
     /// Build a candidate graph from one symbol-candidate report.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`GraphError::MixedWorkspaces`] for mixed identities,
-    /// [`GraphError::DuplicateSymbol`] for a repeated declaration identity,
-    /// and [`GraphError::UnknownCandidate`] when an edge targets a symbol that
-    /// is absent from the catalog.
     pub fn build(report: &SymbolCandidateReport) -> Result<Self, GraphError> {
         Self::build_with_relations(report, &[])
     }
 
     /// Build a candidate graph with inheritance and type relationships.
-    ///
-    /// Each relation is a candidate: the source and target are matched by name,
-    /// so a unique target is [`EvidenceClass::Inferred`] and multiple targets
-    /// are [`EvidenceClass::Ambiguous`]. A relation without both endpoints is
-    /// counted in [`GraphCoverage::unresolved_relations`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same validation errors as [`Self::build`].
     pub fn build_with_relations(
         report: &SymbolCandidateReport,
         relations: &[(PathBuf, RelationFact)],
@@ -523,9 +475,6 @@ impl CodeGraph {
             });
         }
 
-        // Member index: a declaration contained by a larger declaration gets a
-        // type/member containment edge. This is the first layer of method/field
-        // resolution; receiver typing remains separate.
         for symbols in by_path.values() {
             let mut stack: Vec<(SourceRange, NodeId)> = Vec::new();
             for (range, id) in symbols {
@@ -549,13 +498,6 @@ impl CodeGraph {
             }
         }
 
-        // A relation names its endpoints by path and name, and the catalog is
-        // far larger than the relation list: resolving each one against every
-        // node made the build cost the product of the two - 3.8k relations over
-        // a 36k-node catalog, which was the single slowest phase of a cold
-        // index. Two lookups answer the same question, and both keep the node
-        // order the scans returned, so the edges and their evidence order are
-        // unchanged.
         let mut by_path_name: BTreeMap<(&Path, &str), &NodeId> = BTreeMap::new();
         let mut by_name: BTreeMap<&str, Vec<&NodeId>> = BTreeMap::new();
         for (id, node) in &nodes {
@@ -773,13 +715,6 @@ impl CodeGraph {
     }
 
     /// Rebuild a graph from a validated snapshot.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`GraphError::InvalidWorkspaceId`] for a malformed identity,
-    /// [`GraphError::DuplicateSymbol`] for a repeated node id,
-    /// [`GraphError::UnknownCandidate`] for an edge endpoint that is missing,
-    /// and [`GraphError::CoverageMismatch`] when counts disagree.
     pub fn from_snapshot(snapshot: GraphSnapshot) -> Result<Self, GraphError> {
         let workspace_id: WorkspaceId = snapshot
             .workspace_id
@@ -801,9 +736,6 @@ impl CodeGraph {
         }
 
         let mut edges = snapshot.edges;
-        // A load of a few hundred thousand edges spends most of this function
-        // ordering them: the comparison is by node id, so it walks four strings
-        // per step, and the sort is stable, so the pool cannot reorder anything.
         edges.par_sort_by(|left, right| {
             left.from
                 .cmp(&right.from)
@@ -892,10 +824,6 @@ impl CodeGraph {
     }
 
     /// Rank nodes whose name or path matches the query words.
-    ///
-    /// Matching uses the same identifier tokenizer as retrieval; it is a label
-    /// search, not a natural-language embedding query. The token postings are
-    /// built on the first query and reused afterwards.
     #[must_use]
     pub fn query(&self, text: &str, limit: usize) -> Vec<QueryHit> {
         let terms = tokenize(text);
@@ -979,10 +907,6 @@ impl CodeGraph {
     }
 
     /// Shortest path between two nodes.
-    ///
-    /// The search follows edge direction unless [`PathOptions::undirected`] is
-    /// set. Ties are broken by node identity so repeated runs return the same
-    /// path.
     #[must_use]
     pub fn path(&self, from: &NodeId, to: &NodeId, options: PathOptions) -> Option<GraphPath> {
         let from_node = self.nodes.get(from)?.clone();
@@ -1031,10 +955,6 @@ impl CodeGraph {
     }
 
     /// Find nodes that depend on `id` through call/import edges.
-    ///
-    /// The result includes `id` at depth 0. Traversal follows edges in reverse,
-    /// so a changed function lists its callers. Only call/import edges are
-    /// followed; containment edges never make a file a dependent.
     #[must_use]
     pub fn affected(&self, id: &NodeId, options: AffectedOptions) -> Option<Affected> {
         let root = self.nodes.get(id)?.clone();
@@ -1245,9 +1165,6 @@ impl CodeGraph {
     }
 
     /// Shortest path, trimmed to a token budget.
-    ///
-    /// A trimmed path remains a connected prefix; the last retained edge still
-    /// connects the last two nodes.
     #[must_use]
     pub fn path_budgeted(
         &self,
@@ -1432,21 +1349,9 @@ fn insert_edge(
 }
 
 /// How many same-name declarations one ambiguous reference may link to.
-///
-/// A name shared by hundreds of declarations says the resolver does not know
-/// which one a reference means, not that it means all of them. Linking every
-/// pair makes a workspace's graph grow with the product of call sites and
-/// declarations - a 2.5k-file checkout reached 1.3M edges and a 545 MB snapshot,
-/// past the store ceiling - so an ambiguous reference keeps the handful of
-/// candidates nearest the reference and drops the rest as noise. Resolved and
-/// two-or-three-way references are unaffected.
 const MAX_AMBIGUOUS_CANDIDATES: usize = 8;
 
 /// The candidates one reference contributes to the graph.
-///
-/// Ambiguous references are capped and ordered by proximity: a candidate in the
-/// reference's own file is the most plausible target, and the rest follow in
-/// path order so the choice is deterministic.
 fn bounded_candidates(reference: &ReferenceCandidates, class: EvidenceClass) -> Vec<&SymbolId> {
     let candidates: Vec<&SymbolId> = reference.candidates.iter().collect();
     if class != EvidenceClass::Ambiguous || candidates.len() <= MAX_AMBIGUOUS_CANDIDATES {
@@ -1633,9 +1538,6 @@ pub struct GraphPath {
     /// Nodes in traversal order.
     pub nodes: Vec<GraphNode>,
     /// Edges connecting consecutive nodes.
-    ///
-    /// Edges keep their original direction; an undirected search may traverse
-    /// one from its target back to its source.
     pub edges: Vec<GraphEdge>,
 }
 

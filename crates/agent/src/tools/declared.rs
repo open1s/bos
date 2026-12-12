@@ -1,11 +1,4 @@
 //! Declaring capability metadata over an existing tool.
-//!
-//! A host composes built-in tools it did not write, so the declaration belongs
-//! to the composition site rather than to the tool type. The wrapper changes
-//! nothing about execution: every call, cancellation, deferral, and proxy
-//! answer is the inner tool's. It only adds the static metadata a catalogue
-//! needs, which is what makes "who may offer this capability, and at what risk"
-//! answerable without reading the body.
 
 use std::pin::Pin;
 use std::sync::Arc;

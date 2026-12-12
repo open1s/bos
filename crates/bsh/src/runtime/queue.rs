@@ -1,65 +1,4 @@
 //! Local IPC over a memory-mapped queue file, one per connection (RFC-015).
-//!
-//! A connection is a file in the Host's private `ipc/` directory: a fixed
-//! header followed by two lock-free byte rings. The client writes request
-//! frames into the client-to-host ring and reads response frames from the
-//! host-to-client ring; the Host does the opposite. A frame is still one
-//! newline-terminated JSON value, so the Application Contract, the frame types
-//! in [`crate::runtime::contract`] and every client's encoder are unchanged.
-//!
-//! # Why a file and not a socket
-//!
-//! A queue costs the Host no file descriptor, so `max_connections` is bounded
-//! by configuration rather than by the process's descriptor table, and the
-//! connection is not a handle the reader thread owns: disconnection is a flag
-//! in the header, not a broken pipe that has to be delivered to somebody.
-//! Both ends map the same page, so a response is a copy and a store instead of
-//! a syscall per frame.
-//!
-//! # Mapping, on every platform
-//!
-//! The mapping is `mmap-io`, which maps a file on Unix and on Windows with one
-//! API, so nothing here names an OS, and whose atomic views mean this module
-//! carries no `unsafe` of its own: every header word is a [`AtomicU64`] the
-//! crate hands out, and every byte copy goes through a bounds-checked region
-//! call. A missing file is the only difference the platforms keep: Unix can
-//! unlink a mapped file, Windows cannot, so removal is best effort on both and
-//! the header's close flag - not the file's existence - is what ends a
-//! connection.
-//!
-//! The two ends are two [`MemoryMappedFile`]s of one file, which the crate's
-//! process-wide registry would otherwise refuse, since a second mapping could
-//! change bytes under a borrow the first one handed out. That is exactly the
-//! arrangement a shared-memory link needs, and this module keeps the registry's
-//! obligation itself: no borrow outlives a call, each end writes only the
-//! header words and the ring it owns, and a reader copies the bytes it is
-//! allowed to see (published by the peer's release store) and lets go of them
-//! before anything else happens.
-//!
-//! # Who may connect
-//!
-//! The file is the credential, the way the socket's inode was. The `ipc/`
-//! directory is 0700 and a queue file is 0600, and the Host refills its
-//! connection set only from that directory, so another user cannot create,
-//! read or replace one. The Host additionally refuses a file whose owner is not
-//! the Host's own user, which is the rule the socket's peer credentials
-//! applied: the principal it serves is the file's owner, never a claim in a
-//! frame.
-//!
-//! # The rings
-//!
-//! Each ring is a byte stream addressed by two monotonically increasing
-//! counters: a writer that only ever moves `written`, and a reader that only
-//! ever moves `read`. Positions wrap at `ring_bytes`, so the bytes in use are
-//! `written - read` and a ring is full when that reaches `ring_bytes`. The
-//! writer publishes with a release store and the reader consumes with an
-//! acquire load, so a reader never sees a byte the writer has not finished
-//! copying.
-//!
-//! A ring is smaller than the largest frame on purpose: [`Queue::write`]
-//! writes what fits and the caller waits for the reader to drain, so the ring
-//! bounds a burst rather than a frame, and a multi-megabyte timeline crosses it
-//! in chunks instead of claiming megabytes of resident memory per connection.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -73,9 +12,6 @@ use mmap_io::{MemoryMappedFile, MmapIoError, MmapMode};
 pub(crate) const QUEUE_SUFFIX: &str = ".queue";
 
 /// Suffix of a queue still being initialised.
-///
-/// A queue is created under this name and renamed once its header is complete,
-/// so the Host's scan never maps a half-written header.
 const TEMP_SUFFIX: &str = "tmp";
 
 /// Identifies a queue file, so a stray file in `ipc/` is refused rather than
@@ -94,9 +30,6 @@ pub(crate) const RING_BYTES: usize = 256 * 1024;
 /// The smallest ring this build accepts from a peer.
 const MIN_RING_BYTES: usize = 4 * 1024;
 
-// Header field offsets, in bytes from the start of the mapping. Every word is
-// read through the crate's `AtomicU64`, which requires 8-byte alignment, so the
-// layout leaves no field at an offset that is a multiple of four only.
 const MAGIC_AT: usize = 0;
 const VERSION_AT: usize = 8;
 const RING_AT: usize = 16;
@@ -123,30 +56,16 @@ const HOST_CLOSED: u64 = 1 << 1;
 pub(crate) const BEAT_INTERVAL: Duration = Duration::from_millis(250);
 
 /// How long a peer may stay silent before it is treated as gone.
-///
-/// A killed process cannot close its side, so its heartbeat stopping is the
-/// only evidence it left. Ten seconds is many missed beats - a scheduling
-/// stall or a debugger break must not look like a death - and short enough
-/// that a dead Host is not a hang.
 pub(crate) const PEER_SILENCE: Duration = Duration::from_secs(10);
 
 /// One poll of a ring that is momentarily empty or full.
-///
-/// Both ends poll rather than block, so this is the floor on connection
-/// latency and on how often an idle end wakes the runtime.
 pub(crate) const POLL_MIN: Duration = Duration::from_micros(100);
 
 /// The longest an idle wait sleeps.
-///
-/// A frame that lands on an idle connection costs at most this much latency,
-/// and an idle connection wakes its reader no more often than this.
 pub(crate) const POLL_MAX: Duration = Duration::from_millis(2);
 
 /// How long an end that closed may still produce bytes before it is an end of
 /// stream.
-///
-/// The close flag and the last frame are two stores, so the other end may see
-/// the flag on a round that still has bytes to take.
 pub(crate) const CLOSE_GRACE: Duration = Duration::from_millis(250);
 
 /// Which end of the queue this process holds.
@@ -201,9 +120,6 @@ impl QueueError {
 }
 
 /// One end of a connection queue.
-///
-/// Dropping it closes its side (so the other end reads end of stream once it has
-/// drained what was already written) and removes the file.
 pub(crate) struct Queue {
     /// The mapping. `None` only while `Drop` runs, which releases the mapping
     /// before removing the file, the order Windows needs: a mapped file cannot
@@ -221,10 +137,6 @@ pub(crate) struct Queue {
 
 impl Queue {
     /// Create the client end at `path` and publish it.
-    ///
-    /// The header is written to a file with a `.tmp` suffix and renamed into
-    /// place once it is complete, so a Host scanning the directory either sees
-    /// a whole queue or does not see it at all.
     pub(crate) fn create(path: &Path) -> Result<Self, QueueError> {
         let temp = path.with_extension(TEMP_SUFFIX);
         let _ = std::fs::remove_file(&temp);
@@ -241,9 +153,6 @@ impl Queue {
                 return Err(QueueError::mapped(&temp, error));
             }
         };
-        // The file is the connection's credential: owner-only. The directory
-        // is 0700 as well, so this is the second lock on the same door rather
-        // than the only one, which is why a refusal is not fatal.
         restrict(&temp);
         let queue = Self {
             map: Some(map),
@@ -266,10 +175,6 @@ impl Queue {
     }
 
     /// Create the client end of a new connection in `dir`.
-    ///
-    /// The name carries the process id and a per-process sequence so two
-    /// clients never pick the same file, and `create_new` turns a collision
-    /// that slipped through into an error rather than a clobbered queue.
     pub(crate) fn create_in(dir: &Path) -> Result<Self, QueueError> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut attempt = 0;
@@ -298,9 +203,6 @@ impl Queue {
                 "too short for a header and two rings",
             ));
         }
-        // The ring size is the header's, and the header is read after the
-        // mapping exists; a length that is not one of this build's is a file
-        // this build did not write.
         if length != QUEUE_BYTES {
             return Err(QueueError::foreign(
                 path,
@@ -308,10 +210,6 @@ impl Queue {
             ));
         }
         // SAFETY: the two ends of one queue share its bytes on purpose, and
-        // this module hands out no borrow that outlives a call (see the module
-        // note on the process-wide registry): each end writes only the header
-        // words and the ring it owns, and the bytes a reader copies are the
-        // ones the peer published with a release store.
         let map = unsafe { MemoryMappedFile::builder(path).allow_aliasing() }
             .mode(MmapMode::ReadWrite)
             .open()
@@ -369,9 +267,6 @@ impl Queue {
     }
 
     /// Write as much of `bytes` as the ring holds; returns the bytes written.
-    ///
-    /// `0` means the ring is full: the caller waits for the reader and calls
-    /// again with the rest of its frame.
     pub(crate) fn write(&self, bytes: &[u8]) -> usize {
         if bytes.is_empty() {
             return 0;
@@ -405,8 +300,6 @@ impl Queue {
     }
 
     /// Read as much of the ring as `out` holds; returns the bytes read.
-    ///
-    /// `0` means nothing is buffered.
     pub(crate) fn read(&self, out: &mut [u8]) -> usize {
         if out.is_empty() {
             return 0;
@@ -432,9 +325,6 @@ impl Queue {
     }
 
     /// Whether the other end has closed the queue.
-    ///
-    /// Bytes it wrote before closing are still readable: a caller drains
-    /// [`Queue::read`] to `0` before treating this as an end of stream.
     pub(crate) fn peer_closed(&self) -> bool {
         let bit = match self.side {
             Side::Client => HOST_CLOSED,
@@ -453,9 +343,6 @@ impl Queue {
     }
 
     /// Publish this end's heartbeat, at most every [`BEAT_INTERVAL`].
-    ///
-    /// A killed process cannot close its side, so both ends watch the other's
-    /// heartbeat to notice a connection whose owner is gone.
     pub(crate) fn beat(&self) {
         let at = match self.side {
             Side::Client => CLIENT_BEAT_AT,
@@ -532,10 +419,6 @@ impl Queue {
     }
 
     /// Copy `bytes` into the ring at `offset`, which the caller bounds-checked.
-    ///
-    /// A refusal here would mean this build's own constants fell outside the
-    /// mapping it validated when it opened the file, so the alternative -
-    /// dropping a frame the peer is waiting for - is the worse answer.
     fn put(&self, offset: usize, bytes: &[u8]) {
         self.map()
             .update_region(offset as u64, bytes)
@@ -544,9 +427,6 @@ impl Queue {
 
     /// Copy the ring's bytes at `offset` into `out`, which the caller
     /// bounds-checked.
-    ///
-    /// The borrow of the mapping lives for this copy alone: the peer is still
-    /// free to publish its next frame the moment this returns.
     fn take(&self, offset: usize, out: &mut [u8]) {
         let slice = self
             .map()
@@ -586,13 +466,7 @@ impl Queue {
 
 impl Drop for Queue {
     fn drop(&mut self) {
-        // The flag first: a peer that saw the file unlinked must still read the
-        // bytes written before it, and the close flag is what tells it there
-        // will be no more.
         self.close();
-        // Then the mapping, then the file: Windows refuses to remove a file
-        // that is still mapped, and a queue left behind is one every later scan
-        // of the directory attaches and closes again.
         drop(self.map.take());
         if self.published {
             let _ = std::fs::remove_file(&self.path);
@@ -627,9 +501,6 @@ fn owner_of(metadata: &std::fs::Metadata) -> u32 {
 }
 
 /// Every published queue file in `dir`, in name order.
-///
-/// The temporary files of a create in flight are skipped by their suffix, so a
-/// Host only ever maps a whole queue.
 pub(crate) fn published(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut queues = Vec::new();
     for entry in std::fs::read_dir(dir)? {
@@ -652,11 +523,6 @@ pub(crate) fn published(dir: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 /// The half-made queue files a create that was killed left behind.
-///
-/// [`Queue::create`] writes the header to a `.tmp` file and renames it into
-/// place, so one exists only after a process died between those two steps.
-/// Nothing scans one, and each is the size of a whole queue, which is why the
-/// Host clears them both when it starts and when it stops.
 pub(crate) fn leftovers(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut temps = Vec::new();
     for entry in std::fs::read_dir(dir)? {
@@ -677,9 +543,6 @@ pub(crate) fn leftovers(dir: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 /// Newline-delimited frames reassembled from a queue's byte stream.
-///
-/// The buffer lives here, so one read that carries the tail of a frame and the
-/// head of the next loses neither.
 #[derive(Default)]
 pub(crate) struct Frames {
     buf: Vec<u8>,
@@ -689,9 +552,6 @@ pub(crate) struct Frames {
 
 impl Frames {
     /// Move everything the queue holds into the buffer.
-    ///
-    /// A buffer that grows past `limit` is refused at the point it happens, so
-    /// a peer cannot make this end hold an unbounded partial frame.
     pub(crate) fn fill(&mut self, queue: &Queue, limit: usize) -> Result<usize, FrameError> {
         let mut chunk = [0u8; 16 * 1024];
         let mut total = 0;
@@ -709,9 +569,6 @@ impl Frames {
     }
 
     /// Pop one complete frame.
-    ///
-    /// Only bytes appended since the last pass are searched, so a frame that
-    /// arrives in pieces is not re-walked once per piece.
     pub(crate) fn take(&mut self) -> Option<Vec<u8>> {
         let newline = self.buf[self.scanned..]
             .iter()
@@ -758,9 +615,6 @@ pub(crate) enum FrameError {
 }
 
 /// Watches the other end's heartbeat.
-///
-/// A killed process cannot close its side of the queue, so a heartbeat that
-/// stopped moving is the only thing that says it is gone.
 pub(crate) struct Liveness {
     beat: u64,
     seen_at: Instant,

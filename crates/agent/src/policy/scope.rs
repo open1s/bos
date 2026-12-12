@@ -1,37 +1,11 @@
 //! Preset path scopes: validating them at load time and matching them in Rego.
-//!
-//! A preset declares `read`, `write` and `deny` lists. Each entry is either a
-//! workspace-relative path/glob or an absolute one:
-//!
-//! - a LITERAL entry (`docs`, `README.md`, `/abs/logs`) names that path and
-//!   everything below it, which is the prefix behaviour every shipped preset
-//!   already relies on;
-//! - an entry containing a glob metacharacter (`*`, `?`, `[`, `{`) is a glob:
-//!   `src/**/*.rs` matches the Rust sources under `src`, and `*` never crosses
-//!   `/` because the matcher is compiled with a literal separator.
-//!
-//! `deny` is decided FIRST, so it wins over `read` and `write` even where the
-//! tier and the workspace root would allow the path. `read`/`write` are a
-//! whitelist: a declared scope is an intersection with the tier, never a union,
-//! and an absent one inherits the workspace root.
-//!
-//! Validation is a LOAD decision, not a matching decision: an empty entry, a
-//! `~` path, a `..` component, or an unparsable glob is refused by name (the
-//! preset id and the field), so a typo can never silently fall back to "allow
-//! everything" or be dropped from the deny list.
 
 use super::set::PolicySource;
 
 /// The largest number of brace/bracket nesting levels a scope glob may use.
-///
-/// A deeper pattern is not useful for a file path and is a cheap way to make a
-/// matcher do exponential work, so it is refused at load instead.
 const MAX_GLOB_NESTING: usize = 8;
 
 /// Validate one preset path-scope entry.
-///
-/// The message is the reason the reader sees beside the field name; it never
-/// suggests a silent fallback.
 pub fn validate_scope_entry(entry: &str) -> Result<(), String> {
     let value = entry.trim();
     if value.is_empty() {
@@ -54,9 +28,6 @@ pub fn validate_scope_entry(entry: &str) -> Result<(), String> {
 }
 
 /// Validate the glob syntax of one scope entry.
-///
-/// This is the same surface the matcher (`glob.match`) accepts: balanced `[`
-/// classes and `{` alternations, and `**` only as a whole path component.
 fn validate_glob(pattern: &str) -> Result<(), String> {
     let mut brackets: Vec<usize> = Vec::new();
     let mut braces: Vec<usize> = Vec::new();
@@ -130,10 +101,6 @@ pub fn is_glob(entry: &str) -> bool {
 
 /// The preset path-scope module: enforced only when the preset declares a
 /// read, write or deny scope. It may only narrow the baseline.
-///
-/// It reads two parallel shapes per dimension: LITERAL roots (prefix matches,
-/// which is what `docs` has always meant) and GLOB patterns (matched with
-/// `glob.match`, where `*` does not cross a separator and `**` does).
 pub const PRESET_SCOPE_REGO: &str = r#"package policy.preset_scope
 
 # rule: preset-deny-path

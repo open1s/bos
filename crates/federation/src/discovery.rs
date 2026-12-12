@@ -1,10 +1,4 @@
 //! Signed discovery records.
-//!
-//! A record says what one Node currently offers. It is signed by that Node, so
-//! forged discovery metadata fails verification, and it contains only
-//! descriptors marked Public: everything else needs a grant before it is even
-//! named (ADR-009). A valid record proves what a Node claims; it never proves
-//! that a later call will be authorized or will succeed.
 
 use capability::{CapabilityDescriptor, CapabilityId, NodeId, Visibility, unix_ms};
 use serde::{Deserialize, Serialize};
@@ -50,23 +44,14 @@ pub struct DiscoveryRecord {
     /// The publishing Node.
     pub node: NodeId,
     /// The human name the Node gives itself, when it has one.
-    ///
-    /// It is signed with the rest of the record, so a peer can show it without
-    /// inventing a claim about who published it. Absent on an older record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// When it was published, in milliseconds since the Unix epoch.
     pub published_at_ms: u64,
     /// When the record stops being current, in milliseconds since the epoch.
-    ///
-    /// A record is never trusted past this instant. A record written before
-    /// expiry existed decodes as 0 and is therefore already stale.
     #[serde(default)]
     pub expires_at_ms: u64,
     /// The federation the publisher claims membership in, when configured.
-    ///
-    /// This is signed metadata, not an authorization: enrollment and grants
-    /// remain the per-peer decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub federation: Option<FederationId>,
     /// The publisher's policy revision at publication time.
@@ -89,9 +74,6 @@ pub struct DiscoveryRecord {
 
 impl DiscoveryRecord {
     /// Build and sign a record from a Node's current catalogue.
-    ///
-    /// Descriptors that are not Public are dropped before signing: a record
-    /// must not name a capability the issuer would not show to a stranger.
     pub fn publish(identity: &NodeIdentity, descriptors: Vec<CapabilityDescriptor>) -> Self {
         Self::publish_named(identity, None, descriptors)
     }
@@ -142,9 +124,6 @@ impl DiscoveryRecord {
 
     /// Check signature, issue time, expiry, and rollback against the newest
     /// publication this consumer already accepted from that peer.
-    ///
-    /// An older record is a replay and is refused; an equal timestamp is the
-    /// same catalogue, so a repeated query stays idempotent.
     pub fn check(&self, now_ms: u64, known_ms: Option<u64>) -> Result<(), DiscoveryError> {
         if !self.verify() {
             return Err(DiscoveryError::Invalid);

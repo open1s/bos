@@ -1,10 +1,4 @@
 //! Host terminal adapter; the contract lives in ferris-core.
-//!
-//! The command string is SHELL SYNTAX in the host's native shell: POSIX sh on
-//! Unix, PowerShell on Windows (issue #298). The two dialects are not
-//! interchangeable; an extension that needs portable execution should pass
-//! argv to a process runtime instead. A raw command is never silently
-//! reinterpreted across dialects.
 pub(crate) use ferris_sdk::terminal::*;
 
 use std::path::PathBuf;
@@ -15,9 +9,6 @@ pub(crate) struct HostTerminal;
 impl TerminalService for HostTerminal {
     fn run(&self, command: &str, cwd: Option<PathBuf>) -> Result<TerminalOutput, String> {
         let mut process = host_shell_command(command);
-        // The shell is the reader's, not the launching app's: give it the
-        // extended `PATH` so a tool installed outside a Finder launch (jj,
-        // git from Homebrew, a version-managed binary) is found.
         if let Some(path) = hostkit::programs::extended_path() {
             process.env("PATH", path);
         }
@@ -34,10 +25,6 @@ impl TerminalService for HostTerminal {
 }
 
 /// The native shell command for one command string.
-///
-/// Unix: sh -c. Windows: PowerShell -Command, preferring pwsh (PowerShell 7+)
-/// and falling back to Windows PowerShell, then cmd.exe /C as the last resort
-/// so a clean install without PowerShell still runs a command.
 fn host_shell_command(command: &str) -> std::process::Command {
     #[cfg(windows)]
     {

@@ -1,9 +1,4 @@
 //! Signed Node key rotation.
-//!
-//! A NodeId is an Ed25519 public key, so changing the key changes the identity.
-//! A rotation record lets the old key authorize the new one, preserving the
-//! peer's grants across the change without letting a third party substitute a
-//! key. The record is data; a peer must still apply it to its own peer store.
 
 use capability::NodeId;
 use serde::{Deserialize, Serialize};

@@ -1,7 +1,4 @@
 //! Integration test for the headless stdio JSON-RPC driver.
-//!
-//! Spawns the `bos-stdio` binary, drives a `session.create` → `message.send` →
-//! `shutdown` round trip, and asserts both the responses and a clean exit.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};

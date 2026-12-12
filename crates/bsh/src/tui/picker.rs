@@ -1,35 +1,13 @@
 //! A list the reader picks from, for the slash commands that name a choice.
-//!
-//! The desktop answers `/model` with a picker: a titled list, one row per
-//! choice, a search box, and Enter to commit. A terminal's `/model` used to
-//! answer with one status line of names, which a reader then had to retype
-//! exactly - and a name retyped from a line that has scrolled away is the kind
-//! of work a list should do.
-//!
-//! So this is the same picker in the form a terminal can draw: the rows the
-//! Host's catalogue already offers, a fuzzy filter typed at the keyboard, the
-//! highlight moved with the arrow keys, the row in force marked, and Enter to
-//! commit. It is client state only - the rows come from a snapshot this client
-//! already holds, and committing one sends the same `SessionConfigChange` the
-//! typed command sent, so a pick and a typed name land on the same Host call.
 
 use super::nav;
 use crate::fuzzy;
 use crate::runtime::contract::{CatalogueView, PERMISSION_MODES, SessionConfig};
 
 /// How many choices one frame draws.
-///
-/// A real catalogue carries a few dozen models and the body has one column, so
-/// the list is a window that follows the highlight rather than a frame that
-/// pushes the transcript off the screen. The desktop's card caps its height for
-/// the same reason; eight rows is a terminal's share of it.
 pub(crate) const VISIBLE_ROWS: usize = 8;
 
 /// Which list a command asked for.
-///
-/// The three commands whose argument is one of a fixed set: each takes a bare
-/// name from the Host's own catalogue, so the list can always be drawn from
-/// what the client already holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     /// `/model`: the models, the provider beside each.
@@ -39,34 +17,14 @@ pub(crate) enum Kind {
     /// `/permission`: the approval modes the contract names.
     Permission,
     /// `/sessions`: the conversations this workspace holds.
-    ///
-    /// The rows are the client's own snapshot rather than the catalogue's:
-    /// which chats exist is a fact about this workspace and this moment, so
-    /// they come from [`session_items`], not from [`Kind::items`].
     Session,
     /// `/trash`: the bin this workspace holds.
-    ///
-    /// A snapshot too: what is parked is a fact about this workspace and this
-    /// moment, and the number a row carries is the one `/restore` takes.
     Trash,
     /// `/sessions archived`: the chats this workspace has hidden.
-    ///
-    /// Here Enter is the Unarchive row of the desktop's session menu, so the
-    /// numbers are the ones `/sessions unarchive` addresses.
     Archived,
     /// `/find`: the rows of the open conversation that contain the text.
-    ///
-    /// A snapshot too: the rows are the transcript this client paints, so the
-    /// list and the screen cannot disagree about what the conversation says.
-    /// Enter scrolls the transcript to the row, because a hit is only useful
-    /// once the reader is reading it in its place.
     Find,
     /// The command palette: every destination and argument-free action.
-    ///
-    /// Not a slash command's list but the way to reach one. A frame narrower
-    /// than two columns has no rail, and a reader who cannot see the rail also
-    /// cannot read a command off it, so the destinations are offered by name
-    /// and the row runs the line it prints.
     Command,
 }
 
@@ -86,10 +44,6 @@ impl Kind {
     }
 
     /// What the list says when the catalogue has nothing to offer.
-    ///
-    /// A sentence, not an empty box: a list with no rows asks the reader to
-    /// walk choices that are not there, and the reason a catalogue is empty -
-    /// settings, not this client - is what they need told.
     pub(crate) fn empty(self) -> &'static str {
         match self {
             Self::Model => "no models are configured in bsh settings",
@@ -104,11 +58,6 @@ impl Kind {
     }
 
     /// Every row this list offers from the catalogue the client holds.
-    ///
-    /// The three snapshot kinds have no rows here: which chats exist, which
-    /// are parked and which are archived are the client's own snapshot, so the
-    /// app builds those rows and hands them to [`Picker::new`] the way it
-    /// builds them for the printed listing.
     pub(crate) fn items(self, catalogue: &CatalogueView) -> Vec<Item> {
         match self {
             Self::Model => model_items(catalogue),
@@ -120,11 +69,6 @@ impl Kind {
     }
 
     /// Mark the row whose choice the session already runs.
-    ///
-    /// The desktop ticks the active model in its picker, so a reader can tell
-    /// "this is what I have" from "this is what I might pick" without closing
-    /// the list and reading the header. A session that names no model follows
-    /// the machine default, so no row is ticked and none is claimed.
     pub(crate) fn mark(self, items: &mut [Item], config: &SessionConfig) {
         for item in items {
             item.active = match (&item.choice, self) {
@@ -144,9 +88,6 @@ impl Kind {
 }
 
 /// What committing a row asks the client to do.
-///
-/// These are the choices the desktop's pickers commit, and each one resolves to
-/// the same command the composer accepts when it is typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Choice {
     /// Set the session's provider and model, as `/model <provider> <model>`.
@@ -225,11 +166,6 @@ impl Picker {
     }
 
     /// Move the highlight to the row the list marks active, when it marks one.
-    ///
-    /// A value list opens on the value in force: a reader who presses Enter
-    /// without walking the list confirms what they already had, not the first
-    /// row of a menu they have not read. Lists without a ticked row - a
-    /// destination palette, the bin - keep their first row highlighted.
     pub(crate) fn select_active(&mut self) -> bool {
         let Some(at) = self.rows().iter().position(|item| item.active) else {
             return false;
@@ -254,10 +190,6 @@ impl Picker {
     }
 
     /// Whether any row carries a tick, whatever the filter hides.
-    ///
-    /// The footer names the tick only on a list that has one, and a filter that
-    /// happens to hide the ticked row must not make the key flicker away: the
-    /// list still marks the row the session runs.
     pub(crate) fn any_active(&self) -> bool {
         self.items.iter().any(|item| item.active)
     }
@@ -268,9 +200,6 @@ impl Picker {
     }
 
     /// The rows the query leaves, best match first.
-    ///
-    /// An empty query keeps the caller's order: a blank filter is not a match
-    /// to rank, and the list the reader opened is the order they expect.
     pub(crate) fn rows(&self) -> Vec<&Item> {
         if self.query.trim().is_empty() {
             return self.items.iter().collect();
@@ -294,10 +223,6 @@ impl Picker {
 
     /// The window of rows one frame draws: where it starts, and how many of
     /// the matching rows it holds.
-    ///
-    /// The frame and a click read the same arithmetic: a pointer names a screen
-    /// row, and the row it names is only a choice because this window put it
-    /// there. So the window is computed here, once, instead of twice.
     pub(crate) fn window(&self) -> (usize, usize) {
         let shown = self.rows().len();
         let visible = shown.min(VISIBLE_ROWS);
@@ -306,10 +231,6 @@ impl Picker {
     }
 
     /// Point the highlight at one row of the matching list, as a click does.
-    ///
-    /// A row past the ends is clamped rather than ignored: a pointer that
-    /// names the last visible row while the list is shorter still means the
-    /// last choice, not nothing.
     pub(crate) fn select(&mut self, index: usize) -> bool {
         let count = self.rows().len();
         if count == 0 {
@@ -354,10 +275,6 @@ impl Picker {
 
 /// The rows the command palette offers: every destination and action of
 /// [`nav`], in the order the rail carries them.
-///
-/// The detail is the command itself rather than a sentence about the row: a
-/// reader opens the palette because they cannot remember a spelling, and the
-/// row they pick is the spelling they leave with.
 pub(crate) fn command_items() -> Vec<Item> {
     nav::entries()
         .into_iter()
@@ -372,10 +289,6 @@ pub(crate) fn command_items() -> Vec<Item> {
 
 /// The rows a `/model` picker offers: every model the Host's catalogue names,
 /// with the provider beside it.
-///
-/// The label is the model and the detail is the provider, because a model name
-/// is what a reader picks by and the provider is the fact that separates two
-/// rows with the same name. Both are ranked, so either narrows the list.
 pub(crate) fn model_items(catalogue: &CatalogueView) -> Vec<Item> {
     catalogue
         .providers
@@ -409,10 +322,6 @@ pub(crate) fn preset_items(catalogue: &CatalogueView) -> Vec<Item> {
 }
 
 /// The one fact a preset row carries beside its id.
-///
-/// The desktop's preset card states what the preset is for; a terminal has one
-/// line, so a known preset names its purpose and an id this build has no
-/// sentence for is drawn as the plain preset it is rather than guessed at.
 fn preset_detail(preset: &str) -> &'static str {
     match preset {
         "default" => "the machine's own agent",
@@ -423,9 +332,6 @@ fn preset_detail(preset: &str) -> &'static str {
 
 /// The rows a `/permission` picker offers: the modes the contract names, each
 /// with the one line the desktop's chip menu carries beside it.
-///
-/// The order is the contract's, which is the order the reference draws: least
-/// reach first, so a reader walking down the list is walking outwards.
 pub(crate) fn permission_items() -> Vec<Item> {
     PERMISSION_MODES
         .iter()

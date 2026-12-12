@@ -1,9 +1,4 @@
 //! Static metadata a tool declares about its capability contract.
-//!
-//! The tool author is the only one who knows how risky the body is, so the
-//! declaration lives on the tool instead of a table maintained somewhere else.
-//! A tool that declares nothing is described with conservative defaults and an
-//! unknown version source; it is never described as safer than it is.
 
 /// What a tool declares about itself, independent of any catalogue.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -1,30 +1,7 @@
-// The clone keeps upstream's text, including where upstream documents an item
-// and where it does not: codel's `missing_docs` bar is met by the crate's own
-// modules, not by re-documenting a verbatim copy.
 #![allow(missing_docs)]
-// Upstream builds these files with a toolchain older than the one this
-// workspace pins; these two lints are newer than the copied code, so they are
-// allowed here rather than rewritten inside the clone.
 #![allow(clippy::chunks_exact_to_as_chunks, clippy::collapsible_if)]
-// Cloned verbatim from `xerj` (`engine/crates/xerj-fts/src/analyzer.rs`) at commit
-// 6dc137b1994c954ed7e3712e8838c576c01633c5, Copyright the xerj authors,
-// licensed under Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0).
-// Kept byte-for-byte so codel's analysis and scoring are the upstream ones;
-// the only local edits are the module wiring in `lib.rs` and the visibility of
-// one helper, each marked with a `codel:` comment.
 
 //! Text analysis pipeline for xerj full-text search.
-//!
-//! Mirrors the Elasticsearch/Lucene analysis architecture:
-//! `CharFilter → Tokenizer → TokenFilter*`
-//!
-//! Built-in analyzers:
-//! - `standard`   — Unicode word boundaries + lowercase + English stop words + Snowball stemmer
-//! - `whitespace` — Splits on ASCII whitespace only, no normalization
-//! - `keyword`    — No tokenization; entire input is one token
-//! - `lowercase`  — whitespace tokenizer + lowercase filter
-//! - `stemmer`    — standard + Snowball Snowball only (no stop words)
-//! - `stop`: standard + lowercase + English stop words (no stemming)
 
 use regex::Regex;
 use rust_stemmers::{Algorithm, Stemmer};
@@ -62,8 +39,6 @@ impl Token {
 // ── Trait definitions ─────────────────────────────────────────────────────────
 
 /// Transforms the raw input string before tokenization.
-///
-/// Examples: HTML stripping, Unicode normalization, mapping characters.
 pub trait CharFilter: Send + Sync {
     fn filter(&self, input: &str) -> String;
 }
@@ -74,8 +49,6 @@ pub trait Tokenizer: Send + Sync {
 }
 
 /// Post-processes the token stream produced by the tokenizer.
-///
-/// Examples: lowercasing, stop word removal, stemming, synonym expansion.
 pub trait TokenFilter: Send + Sync {
     fn filter(&self, tokens: Vec<Token>) -> Vec<Token>;
 }
@@ -285,11 +258,6 @@ impl TokenFilter for StemmerFilter {
 // ── NGram tokenizers ──────────────────────────────────────────────────────────
 
 /// Generates character n-grams for every token position.
-///
-/// `"hello"` with `min_gram=2, max_gram=3` →
-/// `["he", "hel", "el", "ell", "ll", "llo", "lo"]`
-///
-/// Useful for infix autocomplete and fuzzy prefix matching.
 pub struct NGramTokenizer {
     pub min_gram: usize,
     pub max_gram: usize,
@@ -337,10 +305,6 @@ impl Tokenizer for NGramTokenizer {
 }
 
 /// Generates character n-grams only from the start (edge) of each word.
-///
-/// `"hello"` with `min_gram=1, max_gram=3` → `["h", "he", "hel"]`
-///
-/// Ideal for prefix-based autocomplete.
 pub struct EdgeNGramTokenizer {
     pub min_gram: usize,
     pub max_gram: usize,
@@ -374,9 +338,6 @@ impl Tokenizer for EdgeNGramTokenizer {
 // ── Pattern tokenizer ─────────────────────────────────────────────────────────
 
 /// Splits text by a regex pattern (the pattern acts as a delimiter).
-///
-/// Default pattern: `\W+` (split on non-word characters), matching
-/// Elasticsearch's `PatternTokenizer` with `pattern: \W+`.
 pub struct PatternTokenizer {
     pattern: Regex,
 }
@@ -419,13 +380,6 @@ impl Tokenizer for PatternTokenizer {
 // ── New token filters ─────────────────────────────────────────────────────────
 
 /// Expands/replaces tokens with their configured synonyms.
-///
-/// Each synonym rule is one of:
-///  - Equivalence: `"fast,quick,speedy"` → any of these expands to all others.
-///  - Explicit:    `"fast => quick"` → "fast" is replaced by "quick".
-///
-/// Synonym expansion inserts additional tokens at the same position so that
-/// phrase queries and BM25 scoring behave correctly.
 pub struct SynonymFilter {
     /// Maps each input term → list of synonyms to emit (including itself
     /// for equivalence rules, excluding itself for explicit mapping).
@@ -434,10 +388,6 @@ pub struct SynonymFilter {
 
 impl SynonymFilter {
     /// Build from a slice of synonym rules.
-    ///
-    /// Rules may be:
-    /// - Equivalence: `"fast,quick"` (comma-separated)
-    /// - Explicit:    `"fast => quick"` (arrow mapping)
     pub fn new(rules: &[&str]) -> Self {
         let mut map: HashMap<String, Vec<String>> = HashMap::new();
 
@@ -495,24 +445,6 @@ impl TokenFilter for SynonymFilter {
 
 /// Identifier-aware sub-word splitter for source-code fields, modelled on
 /// Elasticsearch/Lucene's `word_delimiter` filter.
-///
-/// For every input token it re-emits the **whole token unchanged** (so exact
-/// identifier and phrase queries still hit) and additionally emits sub-word
-/// tokens at the **same position** (mirroring [`SynonymFilter`]) split on:
-///  - non-alphanumeric delimiters (`_`, `-`, `.`, …),
-///  - lowerUpper camelCase transitions (`fooBar` → `foo`, `Bar`),
-///  - upper-run acronym boundaries (`getHTTPResponse` → `get`, `HTTP`,
-///    `Response`),
-///  - letter/digit boundaries (`utf8` → `utf`, `8`).
-///
-/// It also keeps the alphanumeric **run** intact as a sub-word (the "catenate"
-/// form), so a query for `utf8` matches even though the run is further split
-/// into `utf` + `8`. Sub-words identical to the whole token are dropped to
-/// avoid duplicate postings, and duplicates within one token are collapsed.
-///
-/// Case is intentionally preserved here — run this **before** [`LowercaseFilter`]
-/// so camelCase boundaries survive; the lowercase fold then normalises every
-/// emitted sub-word for matching.
 pub struct WordDelimiterFilter;
 
 impl WordDelimiterFilter {
@@ -560,9 +492,6 @@ fn split_run(run: &str) -> Vec<String> {
 
 /// Produce the ordered, de-duplicated set of sub-words for one token.
 /// Does not include the whole token itself.
-// codel: `pub` is a local edit — the retrieved sub-words are also what codel's
-// lexical index runs on, so the index policy reuses this exact splitter
-// instead of a second implementation of the same boundaries.
 pub fn word_delimiter_subwords(token: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -608,12 +537,6 @@ impl TokenFilter for WordDelimiterFilter {
 }
 
 /// Converts Unicode characters to their ASCII equivalents.
-///
-/// Folds the Latin-1 Supplement diacritics *and* the full Latin Extended-A
-/// block (à→a, é→e, ñ→n, ł→l, č→c, ő→o, ĳ→ij, …), and drops standalone
-/// combining diacritical marks (U+0300–U+036F) so that decomposed / NFD input
-/// folds too (`"e" + U+0301` → `"e"`).  Characters with no ASCII mapping are
-/// kept unchanged so that non-Latin scripts are preserved rather than dropped.
 pub struct AsciiFoldingFilter;
 
 impl TokenFilter for AsciiFoldingFilter {
@@ -640,10 +563,6 @@ fn fold_to_ascii(s: &str) -> String {
 }
 
 /// Push the ASCII equivalent(s) of `c` into `buf`.
-///
-/// Case is normalised to lowercase (this pipeline's convention — a
-/// `LowercaseFilter` typically runs first, but the fold is correct standalone
-/// too).  Characters outside the covered ranges are passed through unchanged.
 fn push_ascii_fold(c: char, buf: &mut String) {
     let cp = c as u32;
 
@@ -653,9 +572,6 @@ fn push_ascii_fold(c: char, buf: &mut String) {
         return;
     }
 
-    // Latin Extended-A (U+0100–U+017F).  The block is laid out alphabetically
-    // by base letter, so each contiguous sub-range folds to a single ASCII
-    // base (both upper- and lower-case forms → lowercase base).
     if (0x0100..=0x017F).contains(&cp) {
         match cp {
             0x0100..=0x0105 => buf.push('a'),      // Ā ā Ă ă Ą ą
@@ -721,10 +637,6 @@ fn push_ascii_fold(c: char, buf: &mut String) {
 }
 
 /// Removes tokens that fall outside the configured length range.
-///
-/// Tokens with `text.len() < min` or `text.len() > max` are dropped.
-/// Lengths are measured in bytes (UTF-8 encoded), matching Elasticsearch's
-/// `length` token filter behaviour.
 pub struct LengthFilter {
     pub min: usize,
     pub max: usize,
@@ -836,11 +748,6 @@ fn is_thai(c: char) -> bool {
 }
 
 /// CJK bigram tokenizer.
-///
-/// For CJK characters (Han, Hiragana, Katakana, Hangul) it emits overlapping bigrams
-/// of consecutive CJK characters.  ASCII runs are split on word boundaries.
-///
-/// Example: `"東京都"` → `["東京", "京都"]`
 pub struct CjkTokenizer;
 
 impl Tokenizer for CjkTokenizer {
@@ -878,11 +785,6 @@ impl Tokenizer for CjkTokenizer {
             } else if c.is_whitespace() {
                 i += 1;
             } else {
-                // Non-CJK run — collect until whitespace or CJK boundary,
-                // then split it on Unicode word boundaries like the standard
-                // tokenizer (#3377). Punctuation is dropped: `revenue,` is
-                // `revenue`, and the full-width `，` `《` `》` between two
-                // Han runs are not tokens that every document shares.
                 let run_start_byte = byte_start;
                 while i < chars.len() && !chars[i].1.is_whitespace() && !is_cjk(chars[i].1) {
                     i += 1;
@@ -956,22 +858,6 @@ impl TokenFilter for TraditionalToSimplifiedFilter {
 }
 
 /// Thai tokenizer — **Thai-run isolation only, NOT dictionary word segmentation.**
-///
-/// This tokenizer performs *script-run isolation*, not linguistic word breaking:
-/// - Each maximal contiguous run of Thai-script characters is emitted as **one
-///   token**, verbatim (Thai has no case, so no lowercasing is applied).
-/// - Non-Thai runs are split on whitespace and lowercased, like the other
-///   Latin-oriented tokenizers.
-///
-/// Example: `"สวัสดีabc def"` → `["สวัสดี", "abc", "def"]`.
-///
-/// Thai is written without spaces between words, so an entire Thai phrase or
-/// sentence collapses into a single token here. This is a deliberate,
-/// recall-limited simplification: Elasticsearch's `thai` analyzer uses an ICU
-/// `BreakIterator` (dictionary-based word segmentation) that would split that
-/// same run into multiple word tokens. Queries relying on matching individual
-/// Thai words within a run will therefore under-recall against XERJ compared
-/// with ES. Full dictionary word segmentation is out of scope for this tokenizer.
 pub struct ThaiTokenizer;
 
 impl Tokenizer for ThaiTokenizer {
@@ -1037,10 +923,6 @@ impl Tokenizer for ThaiTokenizer {
 }
 
 /// ICU folding filter — applies Unicode NFKC normalization to token text.
-///
-/// NFKC compatibility decomposition + canonical composition:
-/// - Normalises compatibility characters (e.g. ﬁ → fi, ² → 2).
-/// - Composes combining sequences (e.g. e + ́ → é).
 pub struct IcuFoldingFilter;
 
 impl TokenFilter for IcuFoldingFilter {
@@ -1057,15 +939,6 @@ impl TokenFilter for IcuFoldingFilter {
 
 /// Apply full Unicode NFKC normalization (compatibility decomposition +
 /// canonical composition) via the `unicode-normalization` crate.
-///
-/// This is real NFKC, matching the Unicode standard the ICU folding token
-/// filter in Elasticsearch relies on — not a hand-picked table.  Examples:
-/// - Composes combining sequences: `e` + U+0301 → `é`.
-/// - Folds compatibility characters: `ﬁ` → `fi`, `²` → `2`, `Ⅸ` → `IX`.
-/// - Maps fullwidth forms to ASCII: `！` → `!`.
-///
-/// Casing is intentionally left to the pipeline's `LowercaseFilter`; this
-/// filter is pure NFKC so it can be composed independently.
 fn nfkc_normalize(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     s.nfkc().collect()
@@ -1083,22 +956,6 @@ pub const SUPPORTED_FILTER_TYPES: &[&str] = &["synonym", "length", "shingle", "a
 pub const SUPPORTED_TOKENIZER_TYPES: &[&str] = &["ngram", "edge_ngram", "pattern"];
 
 /// Which spellings of the index `analysis` block a registry build honours.
-///
-/// Elasticsearch accepts both the shorthand (`settings.analysis.*`) and the
-/// canonical namespaced form (`settings.index.analysis.*`). Only the shorthand
-/// used to be read here, so an index created with the canonical shape was
-/// written with `standard` for every field that named a custom analyzer
-/// (issue #204).
-///
-/// Fixing that at index CREATE is a fix. Applying it on the index OPEN path
-/// would be a silent data bug: an index created before the fix, with the
-/// canonical shape, has postings on disk that were produced by `standard`.
-/// Reopening it with the declared analyzers live makes query-time analysis stop
-/// matching them — no error, no log, just results that quietly disappear. So
-/// the binding is a property of the index, decided when it is created, exactly
-/// as Lucene keys back-compat off the version an index was created with rather
-/// than the running one (`LiveIndexWriterConfig.getIndexCreatedVersionMajor`,
-/// lucene/core/src/java/org/apache/lucene/index/LiveIndexWriterConfig.java:290-298).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnalysisBinding {
     /// `settings.analysis` and `settings.index.analysis`. What a NEW index
@@ -1110,29 +967,12 @@ pub enum AnalysisBinding {
 }
 
 /// Central registry that maps analyzer names to their pipelines.
-///
-/// Built-in analyzers are registered by default; custom analyzers can be
-/// added at index-creation time.
 pub struct AnalyzerRegistry {
     analyzers: std::collections::HashMap<String, Arc<AnalyzerPipeline>>,
 }
 
 /// The built-in analyzer pipelines, constructed once for the whole process
 /// (#873).
-///
-/// Every open index owns an `AnalyzerRegistry`, and building the built-ins per
-/// registry meant every index got its own copy of the English stop-word set,
-/// the Snowball stemmers, the e-commerce synonym table and the rest —
-/// **92.7 KB of heap per registry, measured** (500 registries, RSS delta,
-/// x86-64 release), duplicated across every index on the node for data that is
-/// immutable and identical in all of them. That was the second-largest term in
-/// the #873 idle-RSS floor after the per-index concurrent maps.
-///
-/// The pipelines are pure immutable trait objects behind `Arc`s (no interior
-/// mutability anywhere in this module), and `register` replaces a *map entry*
-/// rather than mutating a pipeline, so sharing them across registries is
-/// invisible: a registry that overrides `standard` from its index settings
-/// still gets its own entry, and no other index sees it.
 fn builtin_analyzers() -> &'static HashMap<String, Arc<AnalyzerPipeline>> {
     static BUILTINS: std::sync::OnceLock<HashMap<String, Arc<AnalyzerPipeline>>> =
         std::sync::OnceLock::new();
@@ -1147,12 +987,6 @@ fn builtin_analyzers() -> &'static HashMap<String, Arc<AnalyzerPipeline>> {
 
 impl AnalyzerRegistry {
     /// Creates a registry pre-populated with all built-in analyzers.
-    ///
-    /// The built-ins themselves are process-wide (see `builtin_analyzers`);
-    /// what this allocates per registry is the name → `Arc` table, so a
-    /// registry that adds nothing costs a few hundred bytes rather than the
-    /// ~92 KB of stop-word sets, stemmers and synonym tables it used to
-    /// rebuild (#873).
     pub fn with_defaults() -> Self {
         Self {
             analyzers: builtin_analyzers().clone(),
@@ -1160,14 +994,6 @@ impl AnalyzerRegistry {
     }
 
     fn register_defaults(&mut self) {
-        // "standard" — match ES semantics exactly: Unicode word split
-        // + lowercase, NO stop-words, NO stemming.  The previous pipeline
-        // included English stop-words (which dropped "GET") and Snowball
-        // stemming (which over-matched "static"/"statics") — both caused
-        // divergence from Elasticsearch's default `standard` analyzer.
-        //
-        // If an index wants the old behaviour it can name the analyzer
-        // explicitly in its mapping as "english".
         self.register(
             "standard",
             AnalyzerPipeline::new(
@@ -1177,9 +1003,6 @@ impl AnalyzerRegistry {
             ),
         );
 
-        // "english" — the old `standard` pipeline: unicode split +
-        // lowercase + stop-words + Snowball stemming.  Matches ES's
-        // `english` analyzer.
         self.register(
             "english",
             AnalyzerPipeline::new(
@@ -1228,11 +1051,6 @@ impl AnalyzerRegistry {
             ),
         );
 
-        // "stop", an ES builtin: standard tokenizer + lowercase + English
-        // stop-words, no stemming. #3308: the ES-YAML conformance suite
-        // already declares `analyzer: stop` on a text sub-field
-        // (significant_text), which mapping-time validation would otherwise
-        // refuse as unknown; the name is real, so the registry must know it.
         self.register(
             "stop",
             AnalyzerPipeline::new(
@@ -1255,10 +1073,6 @@ impl AnalyzerRegistry {
             ),
         );
 
-        // "xerj_cjk" — the `cjk` bigrams with Traditional Han folded to
-        // Simplified (#3377). XERJ-native: `xerj autoindex` elects it for
-        // Chinese-dominant text; an explicit `cjk` mapping keeps ES's
-        // unfolded behaviour.
         self.register(
             XERJ_CJK_ANALYZER,
             AnalyzerPipeline::new(
@@ -1294,12 +1108,6 @@ impl AnalyzerRegistry {
             ),
         );
 
-        // "ecommerce" — built-in e-commerce analyzer preset.
-        //
-        // Combines standard tokenization with a curated synonym list covering
-        // common product terminology across fashion, food, electronics, and
-        // footwear.  Synonym expansion is bidirectional: searching for
-        // "sneakers" also matches documents that contain "trainers" or "shoes".
         self.register(
             "ecommerce",
             AnalyzerPipeline::new(
@@ -1313,13 +1121,6 @@ impl AnalyzerRegistry {
             ),
         );
 
-        // "code" — identifier-aware analyzer for source-code fields.
-        //
-        // Splits snake_case / camelCase / letter-digit identifiers into their
-        // constituent sub-words while preserving the whole identifier, so a
-        // behavioural query like `field norm quantization` can match an
-        // identifier such as `id_to_fieldnorm` or `fieldNormQuant`.  The split
-        // runs BEFORE lowercasing so camelCase case boundaries survive.
         self.register(
             "code",
             AnalyzerPipeline::new(
@@ -1555,13 +1356,6 @@ impl AnalyzerRegistry {
                     .cloned()
                     .or_else(|| self.resolve_builtin_tokenizer(tokenizer_name))
                     .unwrap_or_else(|| {
-                        // Not equivalent: substituting `standard` for (say)
-                        // `edge_ngram` builds a completely different index.
-                        // `unsupported_analysis` rejects this at index-create
-                        // time; reaching it here means we are re-opening an
-                        // index whose settings.json predates that check, so
-                        // say so loudly rather than degrade in silence
-                        // (issue #204).
                         tracing::warn!(
                             analyzer = analyzer_name.as_str(),
                             tokenizer = tokenizer_name,
@@ -1601,82 +1395,12 @@ impl AnalyzerRegistry {
         }
     }
 
-    /// Report every `settings.analysis` construct that [`apply_settings`] would
+    /// Report every `settings.analysis` construct that `apply_settings` would
     /// accept and then silently NOT honour.
-    ///
-    /// [`apply_settings`]: AnalyzerRegistry::apply_settings
-    ///
-    /// Issue #204 — "degrade loudly or not at all". `apply_settings` is
-    /// deliberately total: it never fails, because it also runs on the
-    /// index-*open* path where refusing to build a registry would brick an
-    /// existing index. That leniency is right at open time and wrong at create
-    /// time, where every one of these constructs used to be accepted with a
-    /// `200 {"acknowledged": true}` and then quietly replaced by something
-    /// weaker.
-    ///
-    /// # What is checked
-    ///
-    /// 1. a declared `filter` / `tokenizer` whose `type` this build cannot
-    ///    construct **and** whose *name* does not resolve to an equivalent
-    ///    built-in (see `Self::builtin_filter_honours` — the by-name fallback
-    ///    `apply_settings` actually takes);
-    /// 2. a `pattern` tokenizer whose regex does not compile;
-    /// 3. an analyzer naming a `tokenizer` / `filter` that is neither declared
-    ///    nor built in — the unresolvable tokenizer used to become `standard`
-    ///    (an `edge_ngram` autocomplete index that matches nothing) and the
-    ///    unresolvable filter used to be dropped (a missing `lowercase` turns
-    ///    every match case-sensitive);
-    /// 4. an unknown non-custom analyzer `type`, which left the analyzer
-    ///    unregistered so fields naming it silently got `standard`;
-    /// 5. `char_filter` — declared at either level and never built by
-    ///    `apply_settings`, so the stripping/mapping never happens;
-    /// 6. a `normalizer` this build cannot apply (anything but chains of
-    ///    `lowercase`/`uppercase`/`asciifolding`/`trim`, #3513);
-    /// 7. an analyzer whose `filter` is not an array or whose `tokenizer` is
-    ///    not a string: `apply_settings` drops the value shape-first and falls
-    ///    back to "no filters" / `standard`;
-    /// 8. a `synonym` filter whose `synonyms` is not an array of strings —
-    ///    dropped the same shape-first way, leaving a filter that expands
-    ///    nothing.
-    ///
-    /// # What is NOT checked
-    ///
-    /// Option-level divergence *inside* a type this build does construct — e.g.
-    /// `synonym.synonyms_path` (file-backed rule lists are not read),
-    /// `length.min` (defaults to 2 here, 0 in ES), `asciifolding
-    /// .preserve_original`. Those are pre-existing gaps, tracked separately;
-    /// this function does not claim to cover them, and the by-name fallback in
-    /// (1) is deliberately conservative about them: a name that resolves to a
-    /// built-in is only accepted when the declared options ask for exactly what
-    /// that built-in does.
-    ///
-    /// Returns one human-readable message per problem, empty when the block can
-    /// be honoured as written. `Index::create_with_settings` turns a non-empty
-    /// result into a 400 so the caller learns at the door.
-    ///
-    /// `settings` may be either the full envelope (`{"settings": {"analysis":
-    /// …}}`) or the inner settings object — the same two shapes
-    /// `build_registry_from_settings` accepts.
     pub fn unsupported_analysis(settings: &serde_json::Value) -> Vec<String> {
         let root = settings.pointer("/settings").unwrap_or(settings);
         let mut problems = Vec::new();
 
-        // The DOTTED spelling first, because it is not a variant of the block
-        // below — it is a block this build never reads at all.
-        // `analysis_block` resolves two JSON pointers, so
-        // `{"index.analysis.filter.my_lower.type": "lowercase"}` finds nothing:
-        // the gate passes it, `apply_settings` builds no filter from it, and
-        // `GET /{index}/_settings` echoes back an analyzer that analyses
-        // nothing. Byte-for-byte the same request as the nested form this gate
-        // 400s, one spelling apart — and `PUT /{index}/_settings` already
-        // refuses all four spellings, so accepting it here made the two gates
-        // disagree about the same string (issue #204).
-        //
-        // Reported rather than honoured: teaching the registry to expand
-        // dotted keys would change what an EXISTING index analyses the moment
-        // it reopens, which is the upgrade break `analysis-binding.json`
-        // exists to prevent. Refusing at create time changes nothing already
-        // on disk.
         for key in Self::dotted_analysis_keys(root) {
             problems.push(format!(
                 "setting [{key}]: the flat dotted spelling of an `analysis` declaration is \
@@ -1692,9 +1416,6 @@ impl AnalyzerRegistry {
         };
         let probe = Self::with_defaults();
 
-        // Declared names are collected even when their `type` is unsupported,
-        // so a bad type is reported once (as a type problem) rather than twice
-        // (again as a dangling reference from every analyzer that uses it).
         let mut declared_filters: HashSet<&str> = HashSet::new();
         if let Some(filter_map) = analysis.pointer("/filter").and_then(|v| v.as_object()) {
             for (filter_name, filter_def) in filter_map {
@@ -1704,14 +1425,6 @@ impl AnalyzerRegistry {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 if SUPPORTED_FILTER_TYPES.contains(&filter_type) {
-                    // A supported TYPE can still be given a wrong-shaped
-                    // option, and `apply_settings` drops those shape-first:
-                    // `synonyms` is read with `and_then(as_array)` and its
-                    // entries with `filter_map(as_str)`, so
-                    // `"synonyms": "fast,quick"` builds a synonym filter with
-                    // ZERO rules — registered, referenced, expanding nothing,
-                    // and reported nowhere. Same silent-loss class as the
-                    // analyzer-level `filter`/`tokenizer` shapes below.
                     if filter_type == "synonym" {
                         match filter_def.get("synonyms") {
                             None => {}
@@ -1734,24 +1447,10 @@ impl AnalyzerRegistry {
                     }
                     continue;
                 }
-                // The `type` is one `apply_settings` cannot BUILD — but that is
-                // not the whole story, and reading only the type is what made
-                // this check reject settings blocks xerj serves correctly.
-                // `apply_settings` looks the name up in `custom_filters` first
-                // and falls through to `resolve_builtin_filter(name)`
-                // (analyzer.rs:1284-1286), so `{"english_stop": {"type":
-                // "stop", "stopwords": "_english_"}}` — the canonical
-                // Elasticsearch-docs `rebuilt_english` block — really does
-                // strip English stopwords. Complaining about its type 400s a
-                // `PUT /{index}` that used to work AND analysed as asked.
                 if Self::builtin_filter_honours(filter_name, filter_def) {
                     continue;
                 }
                 if probe.resolve_builtin_filter(filter_name).is_some() {
-                    // The name resolves, but to something that is NOT what the
-                    // declaration asks for (a custom `stopwords` list, another
-                    // `language`). Saying "unsupported type" here would be
-                    // misleading — the type is fine, the options are not.
                     problems.push(format!(
                         "token filter [{filter_name}]: [{filter_type}] with these options is \
                          not supported — the built-in [{filter_name}] filter would be used \
@@ -1773,9 +1472,6 @@ impl AnalyzerRegistry {
                 declared_tokenizers.insert(tok_name.as_str());
                 let tok_type = tok_def.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 if !SUPPORTED_TOKENIZER_TYPES.contains(&tok_type) {
-                    // Same by-name fallback as filters: `apply_settings` reaches
-                    // `resolve_builtin_tokenizer(name)` (analyzer.rs:1454-1473)
-                    // when the declared type built nothing.
                     if Self::builtin_tokenizer_honours(tok_name, tok_def) {
                         continue;
                     }
@@ -1808,10 +1504,6 @@ impl AnalyzerRegistry {
             }
         }
 
-        // `char_filter` never reaches the built pipeline: every analyzer is
-        // registered as `AnalyzerPipeline::new(vec![], tokenizer, filters)` —
-        // the char-filter slot is hard-coded empty. A declared `html_strip` or
-        // `mapping` therefore strips/maps nothing, with no signal anywhere.
         if analysis
             .pointer("/char_filter")
             .and_then(|v| v.as_object())
@@ -1823,11 +1515,6 @@ impl AnalyzerRegistry {
                     .to_string(),
             );
         }
-        // `normalizer` is the keyword-field analogue (#3513). The ones this
-        // build can apply (lowercase/uppercase/asciifolding/trim chains) are
-        // resolved per field at mapping time; anything else is reported here.
-        // codel: upstream spells this `xerj_common::normalizer::…`; the same
-        // function is cloned into `crate::normalizer`.
         problems.extend(crate::normalizer::unsupported_declared_normalizers(
             analysis,
         ));
@@ -1859,11 +1546,6 @@ impl AnalyzerRegistry {
                     ));
                 }
 
-                // Shape errors are silent losses, not type errors:
-                // `apply_settings` reads `tokenizer` with `as_str()` and
-                // `filter` with `as_array()`, so a wrong-shaped value is
-                // dropped and the analyzer is built with `standard` / no
-                // filters — accepted, and not what was written.
                 match analyzer_def.get("tokenizer") {
                     None | Some(serde_json::Value::String(_)) => {}
                     Some(other) => problems.push(format!(
@@ -1922,17 +1604,6 @@ impl AnalyzerRegistry {
 
     /// Does a declared token filter resolve, by NAME, to a built-in that does
     /// exactly what the declaration asks for?
-    ///
-    /// This is the fallback `apply_settings` genuinely takes: a `type` it
-    /// cannot build leaves `custom_filters` without an entry, and the analyzer
-    /// loop then calls [`Self::resolve_builtin_filter`] with the *declared
-    /// name*. Judging such a declaration on its `type` alone reports a filter
-    /// that is in fact honoured — and, through the create-time gate, 400s a
-    /// `PUT /{index}` that previously worked.
-    ///
-    /// Deliberately narrow: only the exact option sets the built-in reproduces
-    /// return `true`. A custom `stopwords` list under the name `english_stop`
-    /// is still a problem, because the English list is what would actually run.
     fn builtin_filter_honours(name: &str, def: &serde_json::Value) -> bool {
         let ty = def.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match (name, ty) {
@@ -1966,10 +1637,6 @@ impl AnalyzerRegistry {
     }
 
     /// Tokenizer counterpart of [`Self::builtin_filter_honours`].
-    ///
-    /// `apply_settings` resolves an unbuilt tokenizer by declared name through
-    /// [`Self::resolve_builtin_tokenizer`], so `{"standard": {"type":
-    /// "standard"}}` is honoured exactly as written.
     fn builtin_tokenizer_honours(name: &str, def: &serde_json::Value) -> bool {
         let ty = def.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match (name, ty) {
@@ -1983,15 +1650,6 @@ impl AnalyzerRegistry {
     }
 
     /// Locate the `analysis` block inside an index-settings object.
-    ///
-    /// ES accepts both the shorthand (`settings.analysis.*`) and the canonical
-    /// namespaced form (`settings.index.analysis.*`). Only the shorthand used
-    /// to be read here, so a settings body written the canonical way was
-    /// accepted, echoed back by `GET /{index}/_settings`, and then contributed
-    /// no analyzers at all — every field naming one silently got `standard`
-    /// (issue #204). Kept as one helper so the builder and
-    /// [`AnalyzerRegistry::unsupported_analysis`] can never disagree about
-    /// which block is in force.
     fn analysis_block(settings: &serde_json::Value) -> Option<&serde_json::Value> {
         Self::analysis_block_with_binding(settings, AnalysisBinding::Canonical)
     }
@@ -2033,12 +1691,6 @@ impl AnalyzerRegistry {
         let mut keys = Vec::new();
         if let Some(obj) = root.as_object() {
             for k in obj.keys() {
-                // A bare `analysis` key IS the nested form `analysis_block`
-                // reads; it is not a dotted spelling and is gated elsewhere.
-                // `index.analysis` is dotted even though its value is nested,
-                // because the pointer this build resolves is `/index/analysis`
-                // — an `index` OBJECT with an `analysis` member, which a key
-                // literally named `index.analysis` is not.
                 if k == "analysis" {
                     continue;
                 }
@@ -2060,9 +1712,6 @@ impl AnalyzerRegistry {
 
     /// True when `settings` reaches into the `analysis` namespace in ANY
     /// spelling — nested, namespaced, dotted or half-dotted.
-    ///
-    /// One helper so a caller cannot gate on a subset of the spellings it
-    /// accepts. A gate that tests only the nested one is not a gate (#204).
     pub fn declares_analysis(settings: &serde_json::Value) -> bool {
         let root = settings.pointer("/settings").unwrap_or(settings);
         root.pointer("/analysis").is_some()
@@ -2073,8 +1722,6 @@ impl AnalyzerRegistry {
     /// True when the only `analysis` block in `settings` is the canonical
     /// namespaced one — i.e. this is exactly the settings shape whose meaning
     /// [`AnalysisBinding`] changes.
-    ///
-    /// Accepts the same two envelopes as [`Self::unsupported_analysis`].
     pub fn declares_namespaced_analysis_only(settings: &serde_json::Value) -> bool {
         let root = settings.pointer("/settings").unwrap_or(settings);
         root.pointer("/analysis").is_none() && root.pointer("/index/analysis").is_some()
@@ -2115,13 +1762,6 @@ impl Default for AnalyzerRegistry {
 // ── E-commerce synonym list ───────────────────────────────────────────────────
 
 /// Built-in synonym pairs for the `ecommerce` analyzer preset.
-///
-/// Covers 55+ synonym groups across fashion, footwear, food, electronics,
-/// home goods, and fitness.  All rules are bidirectional equivalence rules
-/// (comma-separated terms): any term in a group expands to all others.
-///
-/// Usage: apply the `ecommerce` analyzer to product `title` and `description`
-/// fields at index creation time.  No custom configuration needed.
 const ECOMMERCE_SYNONYMS: &[&str] = &[
     // ── Footwear ──────────────────────────────────────────────────────────────
     "sneakers,trainers,athletic shoes,running shoes,sport shoes",
@@ -2660,12 +2300,6 @@ mod tests {
     /// each build its own copy of the stop-word sets, stemmers and synonym
     /// tables. One registry is built per open index, and rebuilding the
     /// built-ins per registry measured 92.7 KB of heap each.
-    ///
-    /// Pointer identity is the property, not a byte count: it is what makes
-    /// the cost O(1) in the number of indices instead of O(n). The negative
-    /// arm matters just as much - an index that overrides a built-in from its
-    /// own settings must get its own pipeline and must not disturb anyone
-    /// else's.
     #[test]
     fn built_in_analyzers_are_shared_between_registries_not_rebuilt() {
         let a = AnalyzerRegistry::with_defaults();
@@ -2750,19 +2384,11 @@ mod tests {
 
     #[test]
     fn thai_tokenizer_isolates_runs_not_words() {
-        // Documents the honest behaviour: the ThaiTokenizer performs
-        // Thai-script-run ISOLATION, not dictionary word segmentation.
-        // A contiguous Thai run is emitted verbatim as a single token
-        // (no word breaking, no lowercasing — Thai has no case), while
-        // non-Thai runs are split on whitespace and lowercased.
         let tok = ThaiTokenizer;
         let tokens = tok.tokenize("สวัสดีabc def");
         let texts: Vec<&str> = tokens.iter().map(|t| t.text.as_str()).collect();
         assert_eq!(texts, vec!["สวัสดี", "abc", "def"]);
 
-        // The whole Thai run stays one token — it is NOT segmented into
-        // the individual words "สวัสดี" + "ครับ" that ES's ICU BreakIterator
-        // would produce. This asserts the recall-limited contract on purpose.
         let joined = tok.tokenize("สวัสดีครับ");
         assert_eq!(joined.len(), 1);
         assert_eq!(joined[0].text, "สวัสดีครับ");
@@ -2852,9 +2478,6 @@ mod tests {
         let analyzer = registry.get_analyzer("standard").unwrap();
         let terms =
             analyzer.analyze_to_terms("The quick brown foxes are jumping over the lazy dogs");
-        // V4 — `standard` now matches ES semantics (lowercase + unicode
-        // tokenize, no stop words, no stemming).  For stemming use the
-        // `english` analyzer explicitly.
         assert!(terms.contains(&"the".to_string()));
         assert!(terms.contains(&"quick".to_string()));
         assert!(terms.contains(&"foxes".to_string()));
@@ -2873,10 +2496,6 @@ mod tests {
     #[test]
     fn icu_folding_filter_applies_real_nfkc() {
         let filter = IcuFoldingFilter;
-        // Combining sequence composes: "e" + U+0301 (COMBINING ACUTE) -> "é".
-        // Fullwidth exclamation folds to ASCII "!".
-        // Roman numeral nine (U+2168) decomposes to "IX".
-        // Ligature "ﬁ" -> "fi"; superscript "²" -> "2".
         let tokens = vec![
             Token::new("e\u{0301}", 0, 0, 0),
             Token::new("\u{FF01}", 1, 0, 0),
@@ -3018,9 +2637,7 @@ mod tests {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Issue #204 — `settings.analysis` constructs that used to degrade in silence
-// ─────────────────────────────────────────────────────────────────────────────
 #[cfg(test)]
 mod unsupported_analysis_tests {
     use super::*;
@@ -3157,12 +2774,6 @@ mod unsupported_analysis_tests {
 
     /// The flat dotted spelling of an analysis declaration is one `apply_settings`
     /// never reads, so accepting it is accepting a block that analyses nothing.
-    ///
-    /// `PUT /{index}/_settings` refused all four spellings while `PUT /{index}`
-    /// refused two: `unsupported_analysis` resolved the pointers `/analysis` and
-    /// `/index/analysis` and nothing else, so the byte-equivalent dotted request
-    /// got a `200` and `GET /_settings` echoed the analyzer straight back
-    /// (issue #204).
     #[test]
     fn the_dotted_spellings_of_an_analysis_declaration_are_reported() {
         for dotted in [
@@ -3242,10 +2853,6 @@ mod unsupported_analysis_tests {
 
     #[test]
     fn unresolvable_filter_is_reported() {
-        // `word_delimiter` is now a supported builtin filter, so it can no
-        // longer stand in as the "unknown filter" example here. Use a name
-        // that genuinely resolves to nothing instead. The typo'd `lowercse`
-        // remains the second unknown so the reported count stays 2.
         let problems = AnalyzerRegistry::unsupported_analysis(&json!({
             "analysis": {
                 "analyzer": {
@@ -3269,9 +2876,6 @@ mod unsupported_analysis_tests {
 
     #[test]
     fn unsupported_component_type_is_reported_once_not_twice() {
-        // A filter declared with an unsupported `type` is skipped by
-        // apply_settings, so every analyzer naming it also loses it. Report
-        // the actionable cause (the type) and not the knock-on reference.
         let problems = AnalyzerRegistry::unsupported_analysis(&json!({
             "analysis": {
                 "filter": { "stem": { "type": "hunspell", "locale": "en_US" } },

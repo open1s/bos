@@ -1,7 +1,4 @@
 //! End-to-end extension tests from BSH's own side.
-//!
-//! These use the real example packages and the real host/store/policy/market;
-//! they do not call runtime internals directly unless the production path does.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -81,11 +78,6 @@ async fn the_declarative_example_applies_all_file_contributions() {
 async fn a_git_market_install_reaches_the_installed_inventory() {
     let root = scratch("market");
     std::fs::create_dir_all(root.join("workspace")).expect("workspace");
-    // Seed the cache a successful `bsh ext market` sync leaves behind: a real
-    // checkout, because the install compares the index hash with the commit,
-    // not with whatever the disk holds.
-    // The cache directory is derived from the validated repository identity
-    // (issue #305), so seed where GitMarket actually looks.
     let provider = GitMarket::open(&root, "https://example.invalid/provider")
         .path()
         .to_path_buf();
@@ -858,10 +850,6 @@ async fn the_allinone_example_covers_every_declared_contribution_kind() {
         status.integrations
     );
 
-    // An active package's SKILL.md is only useful to the model when it reaches
-    // the model-facing surface: the catalogue is rendered from
-    // Agent::model_skills, and load_skill answers from Agent::all_skills. A
-    // host status row proves the package parses, not that the model can see it.
     let mut agent = ::agent::Agent::from_config(::agent::AgentConfig::default());
     let mut registry = ::agent::plugins::PluginRegistry::default();
     let applied = host.apply_with_fibers(&mut agent, &mut registry, None, "session");
@@ -1043,9 +1031,6 @@ module.exports = {
         "the model's load_skill must open the runtime-registered skill"
     );
 
-    // The activation owns the skill: suspending it takes the skill out, and
-    // resuming must put it back, or the model keeps a stale catalogue entry it
-    // cannot load.
     assert!(
         activation.suspend_live(&agent) > 0,
         "the activation suspends"

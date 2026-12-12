@@ -1,8 +1,4 @@
 //! Crate-root-anchored Rust module graph projection.
-//!
-//! The graph is a conservative view over parser facts and workspace inventory.
-//! It does not evaluate cfg, expand macros, interpret `#[path]`, or claim compiler
-//! semantic resolution. Ambiguous and unavailable candidates remain explicit.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -153,15 +149,6 @@ pub enum RustModuleGraphError {
 }
 
 /// Build a bounded module graph anchored at explicit host-supplied crate roots.
-///
-/// Each crate root receives its own logical module namespace, even when two
-/// roots share source files. Only unique conventional file candidates are
-/// traversed. Ambiguous, missing, and attributed declarations remain edges
-/// with explicit status and are never promoted to resolved module links.
-///
-/// The input inventory and parse results are data only. This function does not
-/// read the filesystem, inspect Cargo metadata, execute rustc, or run project
-/// code. The host must supply the actual crate roots from trusted context.
 pub fn build_rust_module_graph(
     parse_results: &[ParseResult],
     inventory_paths: &[PathBuf],
@@ -271,9 +258,6 @@ pub fn build_rust_module_graph(
                     scope
                 })
                 .collect();
-            // Resolve only the current reachable file, not every file in the
-            // workspace. This keeps candidate projection proportional to the
-            // bounded graph traversal and preserves root-specific path rules.
             let candidate_report = resolve_rust_module_candidates(
                 std::slice::from_ref(*parsed),
                 inventory_paths,

@@ -1,10 +1,4 @@
 //! Rust syntax provider backed by the upstream Tree-sitter Rust grammar.
-//!
-//! Tree-sitter owns lexical and syntactic parsing. This module classifies
-//! declarations, imports, and calls with one native Tree-sitter query, then
-//! reads names, scopes, and visibility through the native `Node` API. It builds
-//! no Rust AST; the flat `SyntaxFact` projection is a compatibility output for
-//! the current resolver.
 
 use std::{
     ops::ControlFlow,
@@ -35,10 +29,6 @@ impl RustProvider {
 }
 
 /// Built-in native Tree-sitter query for Rust syntax facts.
-///
-/// The query engine owns node-kind matching. Rust code maps the declared
-/// capture names to fact kinds and reads names/fields through the native node
-/// API; it never walks the tree with its own kind switch.
 const SYNTAX_QUERY: &str = r#"
 (mod_item) @definition.module
 (function_item) @definition.function
@@ -104,9 +94,6 @@ impl LanguageProvider for RustProvider {
 
 impl RustProvider {
     /// Parse a bounded UTF-8 source snapshot and retain the native Tree-sitter tree.
-    ///
-    /// Unlike the compatibility fact-projection API, this returns no custom
-    /// syntax representation. Consumers query and traverse the native tree.
     pub fn parse_document(&self, input: ParseInput<'_>) -> Result<ParsedDocument, ProviderError> {
         self.parse_document_bounded(input, None)
     }
@@ -419,9 +406,6 @@ impl RustProvider {
 }
 
 fn has_resolution_attributes(node: Node<'_>, source: &str) -> bool {
-    // Outer attribute_item nodes are siblings immediately preceding mod_item.
-    // Only attributes that can change module inclusion or file selection make
-    // conventional path mapping unsafe; doc/lint/derive-style attributes do not.
     let mut previous = node.prev_named_sibling();
     while let Some(sibling) = previous {
         if sibling.kind() == "attribute_item" {

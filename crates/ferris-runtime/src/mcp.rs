@@ -1,10 +1,4 @@
 //! The Model Context Protocol runtime.
-//!
-//! MCP is an adapter, not the platform's internal protocol. A package selects
-//! kind = "mcp"; the host starts the server, performs initialize and
-//! notifications/initialized, lists tools/resources/prompts, and maps them onto
-//! BSH tool and context/prompt contributions. The MCP types never reach the
-//! Agent API: only tool descriptors and text contributions do.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -90,9 +84,6 @@ struct WriteRequest {
 struct McpChild(Child, hostkit::proc::TreeOwner);
 
 impl McpChild {
-    // Read only by kill_process_group, which is unix-only: Windows has no
-    // process group to signal, and an ungated accessor there is dead code that
-    // the Windows lint job turns into an error.
     #[cfg(unix)]
     fn id(&self) -> u32 {
         self.0.id()
@@ -303,11 +294,6 @@ impl Session {
 }
 
 /// Validate one inbound frame against the JSON-RPC envelope this client sent.
-///
-/// Returns the matching response's `result`, or `None` for a notification or
-/// a late response to another id. Anything that claims to answer this id but
-/// does not have exactly one well-formed outcome is a protocol error, so a
-/// malformed server cannot turn a missing result into a silent `null`.
 fn validate_response(
     value: &Value,
     expected_id: u64,
@@ -382,11 +368,6 @@ enum LimitedLine {
 }
 
 /// Read a newline-terminated line without ever buffering past the ceiling.
-///
-/// `read_until` grows the buffer as it reads, so a server that never emits a
-/// newline could make the host allocate without bound before the size check
-/// ran. This reader checks the ceiling against the available slice and only
-/// copies the bytes it will keep.
 fn read_limited_line_sync<R: BufRead>(
     reader: &mut R,
     limit: usize,
@@ -470,9 +451,6 @@ impl Drop for Session {
 }
 
 /// Terminate one child through the standard-library process handle.
-///
-/// Keeping this operation behind a small helper makes the cancellation path
-/// independent of Unix-only pid signalling and directly testable on Windows.
 fn terminate_child_handle(child: &Arc<Mutex<McpChild>>) {
     let mut child = child
         .lock()
@@ -482,10 +460,6 @@ fn terminate_child_handle(child: &Arc<Mutex<McpChild>>) {
 }
 
 /// Terminate the child's whole ownership boundary, not just the child.
-///
-/// Unix: the process group the pre_exec hook created. Windows: the
-/// kill-on-close Job Object the child was adopted into at spawn (issue #315).
-/// The old non-Unix no-op left server descendants running after shutdown.
 fn kill_process_group(child: &McpChild) {
     let confirmed = child.1.kill(std::time::Duration::from_millis(200));
     if !confirmed {
@@ -497,10 +471,6 @@ fn kill_process_group(child: &McpChild) {
 }
 
 /// The state one MCP server package owns.
-///
-/// Split out behind an `Arc` so a call can run on the blocking pool: the server
-/// speaks synchronous stdio, and awaiting it on an executor thread both blocks
-/// that thread and prevents the caller's deadline and cancel from firing.
 struct McpCore {
     extension: ExtensionId,
     root: PathBuf,
@@ -789,11 +759,6 @@ impl McpCore {
             }
             canonical
         };
-        // The MCP runtime spawns a child exactly like the process runtime, so
-        // it must pass the same gate: an explicit process.execute grant, scoped
-        // to this exact program and argument vector. Without this a package
-        // that simply omitted the capability from its manifest ran arbitrary
-        // commands with the reader's privileges.
         if let Some((policy, trust)) = &self.policy {
             policy.authorize_call(
                 self.extension.as_str(),
@@ -806,9 +771,6 @@ impl McpCore {
                 },
             )?;
         }
-        // The MCP server is a ferris runtime too: it controls its own
-        // confinement, so it is launched directly rather than through an OS
-        // sandbox. The process.execute grant above is the host's gate.
         let mut command = Command::new(&program);
         command.args(&self.args);
         // The same RLIMIT and process-group ceilings as ProcessRuntime on
@@ -824,9 +786,6 @@ impl McpCore {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // The platform baseline, not a Unix-only allowlist: a Windows MCP
-        // server needs SystemRoot, the profile and temp variables to start
-        // (issue #318). Manifest overrides apply after it, deterministically.
         for (key, value) in hostkit::env::EnvMap::baseline().iter() {
             command.env(key, value);
         }
@@ -1062,9 +1021,6 @@ impl McpCore {
         drop(wire);
 
         let mut contexts = Vec::new();
-        // Only ask for resources/prompts the server declared. A server that
-        // omits the capability gets no optional request, so a method-not-found
-        // cannot masquerade as a discovery failure.
         if session.capabilities.resources {
             let mut cursor = Value::Null;
             let mut seen = std::collections::HashSet::new();
@@ -1265,10 +1221,6 @@ impl McpCore {
     }
 
     /// Kill the live child without waiting for the session lock.
-    ///
-    /// The child handle has its own mutex, independent of the session mutex
-    /// held during blocking stdio exchanges. Child::kill uses the native
-    /// process-termination API on both Unix and Windows.
     fn kill_child(&self) {
         let child = self
             .child
@@ -1424,10 +1376,6 @@ impl McpCore {
     }
 
     /// Deliver queued host events as `bsh/events/event` notifications.
-    ///
-    /// The server is started on demand, so a package whose server is not
-    /// running yet simply drops the queued events instead of paying a spawn
-    /// just to deliver a notification.
     fn pump(&self) {
         let mut queued = Vec::new();
         if let Ok(slot) = self.subscription.lock()
@@ -1491,9 +1439,6 @@ impl Runtime for McpRuntime {
     }
 
     async fn activate(&self) -> Result<(), ExtensionError> {
-        // Discovery performs a process spawn, handshake and synchronous stdio
-        // exchange. Running it inline on an executor worker starved the
-        // reactor; the blocking pool keeps the worker free.
         self.discovery_off_worker().await
     }
 
@@ -1558,9 +1503,6 @@ impl Runtime for McpRuntime {
     }
 
     async fn pump(&self) -> Result<(), ExtensionError> {
-        // Share the lifecycle gate with calls and shutdown: do not drain queued
-        // events while shutdown is terminalizing the session, and do not let a
-        // pump start after shutdown has acquired the gate.
         let _gate = self.call_gate.lock().await;
         self.core.ensure_running()?;
         self.core.pump();
@@ -1619,12 +1561,6 @@ impl McpRuntime {
     }
 
     /// Run one call on the blocking pool under the caller's deadline.
-    ///
-    /// The MCP transport is synchronous stdio: running it inline on an executor
-    /// thread starved the runtime and made the caller's timeout and cancel
-    /// unreachable. `spawn_blocking` keeps the exchange off the executor, and
-    /// on a deadline the child is killed so the blocked read returns now rather
-    /// than when the server chooses to answer.
     async fn call(
         &self,
         name: &str,
@@ -1669,10 +1605,6 @@ enum BlockingCallWait<T> {
 }
 
 /// Wait for a blocking MCP exchange without detaching it on deadline.
-///
-/// Dropping a JoinHandle detaches its blocking task. The timeout path therefore
-/// cancels the child and then joins the worker before its caller can release the
-/// lifecycle gate.
 async fn wait_for_blocking_call<T: Send + 'static>(
     mut handle: tokio::task::JoinHandle<T>,
     timeout: Duration,
@@ -1904,9 +1836,6 @@ required = ["process.execute"]
             "a child registered after cancellation must be reaped and cleared"
         );
 
-        // Terminal shutdown is distinct from a recoverable cancellation:
-        // even when the transient cancellation flag is clear, a late child
-        // registration must be rejected and reaped.
         cancelled_runtime
             .core
             .cancelled

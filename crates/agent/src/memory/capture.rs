@@ -1,15 +1,4 @@
 //! Governed memory capture (issue #343).
-//!
-//! The pipeline turns a completed turn's evidence into typed candidates,
-//! distinguishes explicit user statements from model inferences and tool
-//! evidence, validates/normalizes/deduplicates them, and commits only what the
-//! governance policy allows. The baseline extractor is deterministic (no model
-//! call); model-assisted extraction implements the same [`CandidateExtractor`]
-//! seam. Capture runs asynchronously at the completed-turn boundary, so a
-//! capture failure never invalidates the turn itself.
-//!
-//! Raw conversation retention (auto-remember) and long-term knowledge
-//! extraction are SEPARATE policies: this module never stores raw exchanges.
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
@@ -183,10 +172,6 @@ pub trait CandidateExtractor: Send + Sync {
 }
 
 /// The deterministic baseline extractor (no model call, no network).
-///
-/// It reads EXPLICIT user statements only: "remember ..." requests, decision,
-/// preference and lesson markers in English and Chinese. Model inferences and
-/// tool evidence are never promoted to user-statement confidence here.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DeterministicExtractor;
 
@@ -323,10 +308,6 @@ impl CandidateExtractor for DeterministicExtractor {
 
 /// Commit candidates under governance: validate, dedupe, flag contradictions,
 /// cap, and commit through the repository (issue #343).
-///
-/// Duplicates are skipped, never appended. A candidate with the same subject
-/// and kind but different content is committed WITH a `contradicts` relation
-/// to the existing record, and reported - both stay readable for review.
 pub async fn commit_candidates(
     repository: &dyn MemoryRepository,
     candidates: Vec<CaptureCandidate>,

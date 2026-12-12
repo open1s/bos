@@ -1,39 +1,6 @@
 //! The plugin market: local Codex/DSH packages and remote format-1 market
 //! indexes, lowered onto the same [`MarketPlugin`] row the Extensions pane
 //! draws.
-//!
-//! Local sources:
-//!
-//! - Codex: [`~/.codex/plugins/cache`], [`~/.codex/.tmp/bundled-marketplaces`],
-//!   and [`~/.codex/.tmp/plugins/plugins`];
-//! - DSH: each [`~/.dsh/profiles/<profile>/package.json`] dependency or
-//!   [`dsh.profile.bundles`] entry whose package has a [`dsh`] manifest,
-//!   excluding the [`@deepseek-ai/`] namespace (those are the runtime's own
-//!   packages, not installed plugins).
-//!
-//! Remote sources are the DeepSeek Harness plugin-market index format 1: a JSON
-//! document with [`format: 1`], an index title, and plugins whose versions name
-//! an npm package or a commit-pinned Git repository. The format is the one
-//! validated by [`@deepseek-ai/dsh-plugin-market-index`]; this module reads the
-//! subset the market pane needs (identity, description, keywords, versions,
-//! source) and refuses a malformed document by naming the offending path.
-//!
-//! Discovery parses each local package through [`agent::extensions::ExtensionRegistry`],
-//! so the row is the same metadata the loader will use and a package that cannot
-//! be read is reported instead of listed under a guessed name.
-//!
-//! Two catalog providers ship built in: dshmarket (displayed at
-//! `https://dshmarket.com/browse/`, read from its published catalog JSON) and
-//! Codex Marketplace (displayed at `https://www.codex-marketplace.com/`, read
-//! from its `/api/plugins` endpoint). The dsh catalog contributes its npm
-//! entries; the Codex catalog contributes plugin entries with a GitHub
-//! repository and package path. Standalone Codex skills and hooks are not
-//! plugin rows.
-//!
-//! A remote install runs npm (or pnpm for a Git package subdirectory) with
-//! `--ignore-scripts` into `~/.bos/bsh/extensions`, then registers the installed
-//! package directory in the settings inventory. Uninstalling removes that
-//! managed directory; a local package is never deleted.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -99,22 +66,10 @@ pub(crate) struct MarketPlugin {
     /// Search keywords (remote indexes declare these).
     pub(crate) keywords: Vec<String>,
     /// Declared capabilities: what the package says it does.
-    ///
-    /// Deliberately NOT drawn. A DSH package declares tools or models in its
-    /// manifest and delivers none, so printing the declaration would tell the
-    /// reader it can select a model it cannot; `loaded_capabilities` carries
-    /// what actually arrived and is what the row shows. The declaration is kept
-    /// because it is what the manifest said, which is the fact a later
-    /// declared-versus-surfaced comparison would need - and until that exists,
-    /// nothing may read it.
     #[allow(dead_code)]
     pub(crate) capabilities: Vec<Capability>,
     /// The capabilities that actually loaded, which is what the row's chip line
     /// draws.
-    ///
-    /// A DSH package's payload lives in its JavaScript host entry, so it
-    /// DECLARES tools or models and delivers none. Printing the declaration
-    /// alone would tell the reader the package can select a model it cannot.
     pub(crate) loaded_capabilities: Vec<Capability>,
     /// How many non-MCP parts the shim had to refuse (for example a Codex app
     /// connector). Declared MCP servers are started by BSH's MCP pool.
@@ -166,10 +121,6 @@ pub(crate) fn discover_in(home: &Path) -> MarketScan {
 
 /// Order market rows: LOCAL packages first, then remote-index rows, each group
 /// by source label and display name.
-///
-/// The old order put remote rows first, which made a local package unreachable
-/// once the remote catalogs were loaded: the pane renders a window of rows, and
-/// thousands of remote entries sat ahead of the package already on disk.
 pub(crate) fn sort_market(plugins: &mut [MarketPlugin]) {
     plugins.sort_by(|left, right| {
         left.is_remote()
@@ -200,9 +151,6 @@ fn add_candidate(
                 .clone()
                 .filter(|text| !text.trim().is_empty())
                 .unwrap_or_else(|| extension.name.clone());
-            // Read the loaded set before the fields are moved out of the
-            // extension, so the row's chips can say what arrived while the
-            // refusal pill says what did not.
             let loaded_capabilities =
                 crate::caps::surfaced_capabilities(&extension.loaded_capabilities());
             scan.plugins.push(MarketPlugin {
@@ -603,9 +551,6 @@ fn parse_codex_catalog(
 }
 
 async fn fetch_bytes(url: &str, max: usize) -> Result<Vec<u8>, String> {
-    // The Codex endpoint has been observed closing a body mid-read under load.
-    // One retry turns that transient failure into a usable catalog instead of a
-    // red banner the reader cannot act on.
     let mut last = String::new();
     for attempt in 0..2 {
         match fetch_bytes_once(url, max).await {
@@ -652,11 +597,6 @@ async fn fetch_bytes_once(url: &str, max: usize) -> Result<Vec<u8>, String> {
 }
 
 /// Check out one directory of a GitHub repository into `root`.
-///
-/// A sparse, blob-filtered clone downloads only the committed tree and the
-/// requested package's blobs; the checkout is removed after the package is
-/// copied. `--ignore-scripts` does not apply here because no package manager
-/// runs: the checkout is data.
 pub(crate) fn install_github(
     root: &Path,
     name: &str,
@@ -1030,10 +970,6 @@ fn compare_prerelease(left: &[String], right: &[String]) -> Ordering {
 }
 
 /// Install one remote spec into `root` and return the package directory.
-///
-/// `root` is the BOS-managed extension directory, never a user directory. npm
-/// runs with `--ignore-scripts`, so a plugin's lifecycle scripts do not run;
-/// pnpm is preferred for a Git spec with a package subdirectory.
 pub(crate) fn install_remote(
     root: &Path,
     name: &str,
@@ -1076,9 +1012,6 @@ pub(crate) fn install_remote(
 }
 
 /// Remove the managed directory that holds one installed package.
-///
-/// A path outside `root` is left alone: a local market install points at the
-/// user's own package, and uninstalling must never delete that.
 pub(crate) fn remove_managed(root: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(root) else {
         return false;

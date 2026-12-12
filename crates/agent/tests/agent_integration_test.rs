@@ -58,9 +58,7 @@ fn create_agent_with_resilience() -> Agent {
     Agent::new(config, Arc::new(llm))
 }
 
-// ============================================================================
 // react() tests
-// ============================================================================
 
 #[tokio::test]
 #[ignore = "requires a live LLM endpoint; run with --ignored"]
@@ -105,9 +103,7 @@ async fn test_react_without_resilience() {
     assert!(result.is_ok() || result.is_err());
 }
 
-// ============================================================================
 // run_simple() tests
-// ============================================================================
 
 #[tokio::test]
 #[ignore = "requires a live LLM endpoint; run with --ignored"]
@@ -141,9 +137,7 @@ async fn test_run_simple_without_resilience() {
     assert!(result.is_ok() || result.is_err());
 }
 
-// ============================================================================
 // stream() tests
-// ============================================================================
 
 #[tokio::test]
 #[ignore = "requires a live LLM endpoint; run with --ignored"]
@@ -204,9 +198,7 @@ async fn test_stream_empty_task() {
     }
 }
 
-// ============================================================================
 // Resilience configuration tests
-// ============================================================================
 
 #[tokio::test]
 async fn test_agent_default_resilience() {
@@ -255,9 +247,7 @@ async fn test_agent_config_access() {
     assert_eq!(config.model, "gpt-4");
 }
 
-// ============================================================================
 // Metrics recording tests
-// ============================================================================
 
 #[tokio::test]
 #[ignore = "requires a live LLM endpoint; run with --ignored"]

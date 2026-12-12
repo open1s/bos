@@ -1,9 +1,4 @@
 //! TypeScript syntax provider backed by the upstream Tree-sitter grammar.
-//!
-//! The provider parses once into [`ParsedDocument`], then classifies
-//! declarations, imports, and calls with one native Tree-sitter query. It emits
-//! the same language-neutral [`SyntaxFact`] projection as the Rust provider, so
-//! the candidate index and graph do not need a TypeScript-specific model.
 
 use std::{
     ops::ControlFlow,
@@ -33,21 +28,11 @@ impl TypeScriptProvider {
     pub const VERSION: &'static str = "tree-sitter-0.26.13/tree-sitter-typescript-0.23.2/facts-v1";
 
     /// Parse one bounded source snapshot into a native document.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProviderError`] for invalid input, parser setup failure, or
-    /// cancellation.
     pub fn parse_document(&self, input: ParseInput<'_>) -> Result<ParsedDocument, ProviderError> {
         self.parse_document_bounded(input, None)
     }
 
     /// Parse one bounded source snapshot while observing shared cancellation.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProviderError`] for invalid input, parser setup failure, or
-    /// cancellation.
     pub fn parse_document_with_control(
         &self,
         input: ParseInput<'_>,

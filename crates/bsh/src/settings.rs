@@ -1,16 +1,4 @@
 //! Persisted harness settings: the files the shell reads and writes.
-//!
-//! Two documents, each the truth for what it owns. The global file
-//! (`~/.bos/bsh/settings.toml`) holds everything that is the same whichever
-//! workspace is open: appearance, language, the provider tree, the preset and
-//! extension inventories, the workspace registry and the task list. One file per
-//! workspace (`<root>/.bsh/settings/settings.toml`) holds that workspace's own
-//! agent configuration, and one session file per session holds which model and
-//! preset that session last used.
-//!
-//! This module is the seam the panes edit. Nothing here is a projection, so a
-//! round trip through the UI cannot drop a field a pane does not draw: what a
-//! pane writes is what the file holds.
 
 use std::path::{Path, PathBuf};
 
@@ -26,22 +14,9 @@ pub(crate) mod workspace;
 use global::GlobalSettings;
 use workspace::WorkspaceSettings;
 
-// The automation tasks, the clock they read and their refusals live on the
-// global document, because a task is a machine-level instruction that names
-// a session rather than belonging to one workspace.
 pub(crate) use self::global::{Schedule, ScheduleRefusal, unix_now};
 
 /// The harness settings, held as the two documents they are stored in.
-///
-/// The panes edit this structure directly: a pane that changes a provider edits
-/// [`GlobalSettings::providers`], and a pane that changes how one workspace
-/// behaves edits [`WorkspaceSettings::agent`]. Nothing here is a projection back
-/// out of these trees, so a round trip through the UI cannot drop a field a pane
-/// does not draw - what a pane writes is what the file holds.
-///
-/// The one computed value is [`Settings::effective`], which folds the two trees
-/// into the concrete numbers a build uses. That is a derivation, not a second
-/// storage.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Settings {
     /// The global document: preferences, the provider tree, the preset and
@@ -53,22 +28,9 @@ pub(crate) struct Settings {
     #[serde(default)]
     pub(crate) workspace: WorkspaceSettings,
     /// The directory the global document is written to.
-    ///
-    /// This is a location, never a setting: serde skips it so the file never
-    /// claims to live somewhere else, and a test points it at its own scratch
-    /// directory. Without it a test that changes a preference writes the user's
-    /// real configuration, which is how a shell ends up confined to a
-    /// temporary directory a test made.
     #[serde(skip)]
     pub(crate) save_root: Option<PathBuf>,
     /// The last scanned skill catalogue, keyed by the settings that name it.
-    ///
-    /// Derivation, not storage: the scan's inputs are the two skill-directory
-    /// lists and the workspace's switched-off names, and the cache compares a
-    /// fingerprint of exactly those on every read. It exists because a
-    /// resolution runs several times per frame and each one used to walk every
-    /// skill directory and parse every `SKILL.md` - the synchronous disk read
-    /// that made a keystroke lag.
     #[serde(skip)]
     pub(crate) skill_cache: resolve::SkillCatalogueCache,
 }
@@ -87,11 +49,6 @@ pub(crate) enum StepGrouping {
 
 /// The reference's `TranscriptViewPolicy`, measured from its
 /// `dsh-client-ui-chat` bundle.
-///
-/// `derivePresentationPolicy` is a pure table lookup, and none of its readers
-/// compares the mode enum, so these four readings are the whole vocabulary:
-/// completed turns fold, the running turn keeps its steps, a settled reasoning
-/// block keeps its preview, and a turn's steps group by one of three rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TranscriptPolicy {
     /// Fold a completed turn's live process away.
@@ -105,25 +62,13 @@ pub(crate) struct TranscriptPolicy {
 }
 
 /// The mode a client that saves nothing starts on.
-///
-/// The bundle's own `DEFAULT_TRANSCRIPT_VIEW_MODE` is `detailed`, but that is
-/// the non-Desktop-Web default; the desktop shell ships `standard`, so the
-/// desktop reading is the one this shell uses.
 pub(crate) const DEFAULT_TRANSCRIPT_VIEW: &str = "standard";
 
 /// The diff reading a fresh install starts on.
-///
-/// The reference ships the side-by-side view as its default and offers the
-/// unified one as the alternative, so a file-diff row opens split until the
-/// reader says otherwise.
 pub(crate) const DEFAULT_DIFF_MODE: &str = "split";
 
 impl TranscriptPolicy {
     /// The policy a stored mode resolves to, legacy spellings included.
-    ///
-    /// `normal` and `expanded` are a two-mode generation's saved values: the
-    /// reference reads both as `detailed`, never offers them and never writes
-    /// them back. An unknown mode falls back to the desktop default.
     pub(crate) fn resolve(mode: &str) -> Self {
         match mode {
             "compact" => Self {
@@ -155,21 +100,10 @@ impl TranscriptPolicy {
 }
 
 /// The sampling temperature a coding turn gets when the reader configured none.
-///
-/// Coding wants the same edit from the same prompt, and the framework's chat
-/// default of 0.7 is what let two runs of one change differ. 0.2 keeps a little
-/// variation - enough to leave a repeated tool call - while making a patch
-/// reproducible. It is a DEFAULT, not a floor: the pane's field wins.
 pub(crate) const CODING_TEMPERATURE: f32 = 0.2;
 
 /// The reply cap a coding turn gets when neither the reader nor the model
 /// declared one.
-///
-/// 16,800 tokens is what a whole-file edit needs in ONE reply, which is the
-/// unit a coding turn works in. The cap is also the send-side window's reply
-/// reservation, so the shipped 32k window still leaves about 46% of itself
-/// (14,944 tokens) for the code being read; a longer reply is continued at the
-/// cap - the engine asks for the rest - rather than lost.
 pub(crate) const CODING_MAX_TOKENS: u32 = 16800;
 
 /// The concrete values a build uses once workspace overrides are applied.
@@ -189,10 +123,6 @@ pub(crate) struct Effective {
     /// Model identifier, as the API is called with it.
     pub(crate) model: String,
     /// The name the chip and its menu show for the resolved choice.
-    ///
-    /// The leaf's display name when it declares one, else the nickname the
-    /// menu rows carry, so the label and the checked row never describe two
-    /// different things. Empty while nothing is chosen.
     pub(crate) model_name: String,
     /// API base URL.
     pub(crate) base_url: String,
@@ -201,10 +131,6 @@ pub(crate) struct Effective {
     /// System prompt.
     pub(crate) system_prompt: String,
     /// Whether the persona in force (`llm_system_prompt`) is the WHOLE prompt.
-    ///
-    /// The reference's `complete: true` arm: identity, standing workflow and
-    /// tool guidance are suppressed, and the persona text is sent alone. False
-    /// is the default slot composition.
     pub(crate) persona_complete: bool,
     /// Sampling temperature in force: the reader's, or the coding default.
     pub(crate) temperature: f32,
@@ -220,21 +146,11 @@ pub(crate) struct Effective {
     /// Offer the model a hosted web-search tool.
     pub(crate) web_tools_enabled: bool,
     /// The session's permission capped by the preset ceiling.
-    ///
-    /// The one resolution the chip, the policy data and the audit read. The
-    /// requested value is kept beside the effective one so the chip can explain
-    /// a ceiling and the menu can check the reader's own choice.
     pub(crate) permission: resolve::PermissionResolution,
     /// Every skill source in precedence order, with its count and existence.
-    ///
-    /// Switched-OFF sources are kept here so the pane can draw them and switch
-    /// them back on; \`enabled_skills\` is what a build reads.
     pub(crate) skill_sources: Vec<resolve::ResolvedSource>,
     /// The discovered, deduplicated catalogue: every skill, with its source and
     /// its own on/off flag. The pane lists this and the build registers from it.
-    ///
-    /// Shared with the cache, so a frame's several resolutions clone a pointer
-    /// instead of the catalogue.
     pub(crate) skills: std::sync::Arc<Vec<resolve::DiscoveredSkill>>,
     /// Send-side token ceiling.
     pub(crate) context_budget: usize,
@@ -259,15 +175,8 @@ pub(crate) struct Effective {
     /// The preset id in effect (empty when no preset is selected). This is the
     /// authority half of a policy principal: a preset may narrow what a turn
     /// may touch, and the policy input has to carry which preset was active.
-    ///
-    /// Empty while the master switch is off as well: no preset applies, so no
-    /// preset may be recorded as the authority.
     pub(crate) preset_id: String,
     /// Whether the master switch turned every preset off.
-    ///
-    /// The preset fields below are then absent/empty and the turn runs on the
-    /// session's own mode. Carried into the policy data so the audit can name
-    /// the reason a restriction was absent.
     pub(crate) presets_disabled: bool,
     /// Permission ceiling, or none to inherit the session's permission.
     pub(crate) preset_permission: Option<String>,
@@ -337,11 +246,6 @@ impl Effective {
 
     /// The skills a build should register: the discovered catalogue with the
     /// switched-off ones removed.
-    ///
-    /// This is the whole of the skill gate. A skill whose source is off never
-    /// reaches the catalogue at all (the scan skips it), and a skill switched off
-    /// on its own is dropped here, so the agent can only receive a directory that
-    /// survived both flags.
     pub(crate) fn enabled_skills(&self) -> impl Iterator<Item = &resolve::DiscoveredSkill> {
         let allowed = self.preset_skills.as_deref();
         self.skills.iter().filter(move |skill| {
@@ -357,23 +261,11 @@ pub(crate) fn dir() -> PathBuf {
 }
 
 /// The data directory for a given override, or the default.
-///
-/// `BSH_HOME` points one process at its own data directory: settings, sessions,
-/// identity, peers, logs, and browser state all follow it, so several instances
-/// can run on one host without sharing a lock. Resolution is OS-native and
-/// deterministic (issue #306): the default comes from the platform home
-/// directory, an absolute override wins, a `~` prefix expands once, and a
-/// relative override is anchored to the home directory — never to the launch
-/// working directory, which differs between a shell, a shortcut and a service.
 fn dir_under(override_root: Option<std::ffi::OsString>) -> PathBuf {
     resolve_root_override(override_root, ".bos/bsh")
 }
 
 /// Resolve a data-root override against a home-relative default.
-///
-/// Shared by the settings home and the extension root so the GUI, the CLI and
-/// the host agree on one precedence (issues #306, #307). Native OsString values
-/// are preserved; only the documented tilde compatibility goes through text.
 pub(crate) fn resolve_root_override(
     override_root: Option<std::ffi::OsString>,
     default_relative: &str,
@@ -431,9 +323,6 @@ fn atomic_write(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// The settings file path.
-///
-/// One definition, owned by the type that reads and writes it, so the path the
-/// settings model uses and the path the reveal action opens cannot drift apart.
 pub(crate) fn settings_path() -> PathBuf {
     global::GlobalSettings::path()
 }
@@ -449,9 +338,6 @@ pub(crate) const OPENER: &str = "xdg-open";
 pub(crate) const OPENER: &str = "explorer";
 
 /// Show the settings file in the platform's file browser.
-///
-/// A file that does not exist yet is not an error: the directory is revealed
-/// instead, which is where the reader would create it.
 pub(crate) fn reveal_config() -> std::io::Result<()> {
     let path = settings_path();
     let target = if path.exists() { path } else { dir() };
@@ -459,10 +345,6 @@ pub(crate) fn reveal_config() -> std::io::Result<()> {
 }
 
 /// Open one file in the platform's file browser.
-///
-/// The same launcher [`reveal_config`] uses, so every "open the file" control
-/// in the shell goes through one place. A path that does not exist yet reveals
-/// its own directory, which is where the reader would create it.
 pub(crate) fn reveal(path: &std::path::Path) -> std::io::Result<()> {
     let target = if path.exists() {
         path.to_path_buf()
@@ -483,17 +365,6 @@ fn as_io(error: global::SettingsError) -> std::io::Error {
 }
 
 /// Move a document this build cannot read out of the live directory.
-///
-/// The live directory holds exactly the documents the app reads, so a file it
-/// has just refused to parse must not keep living there under a name that looks
-/// like one of them. It used to be renamed to `settings.toml.bak` in place -
-/// an old-format document beside the live one for good, and every later reader
-/// had to work out which was which.
-///
-/// It goes to `archive/legacy-flat/` with the epoch in its name, because two
-/// runs on two days are two different records and neither should overwrite the
-/// other. Nothing is deleted: the archive is the one place a lost configuration
-/// can still be recovered from.
 fn archive_unreadable(path: &std::path::Path) {
     let Some(parent) = path.parent() else {
         let _ = std::fs::rename(path, path.with_extension("toml.old"));
@@ -520,10 +391,6 @@ fn active_root(global: &GlobalSettings) -> String {
 
 /// Parse a capacity the way the settings forms document it: a number,
 /// optionally with a K or M suffix, so 128K and 1M are accepted beside 131072.
-///
-/// The tolerance is shared with the Settings dialog because both surfaces
-/// write the same fields: a terminal that refused what the window accepts would
-/// make one document readable only from one interface.
 pub(crate) fn parse_capacity(text: &str) -> Option<usize> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -534,9 +401,6 @@ pub(crate) fn parse_capacity(text: &str) -> Option<usize> {
         'm' | 'M' => (&trimmed[..trimmed.len() - 1], 1024 * 1024),
         _ => (trimmed, 1),
     };
-    // A count copied from the docs or a log carries digit grouping ("12,800").
-    // Grouping is punctuation, not a value, so it is dropped before the parse;
-    // anything else that is not a number stays a refusal.
     let digits: String = digits
         .chars()
         .filter(|character| *character != ',' && *character != '_')
@@ -546,16 +410,6 @@ pub(crate) fn parse_capacity(text: &str) -> Option<usize> {
 
 impl Settings {
     /// Read the two documents, and do nothing else.
-    ///
-    /// The files are the truth. The global file carries the machine
-    /// preferences, the provider tree, the preset declarations, the extension
-    /// inventory, the workspace registry and the task list; one file per
-    /// workspace carries that workspace's own agent configuration. Both are read
-    /// whole, and this structure holds them whole, so what a pane writes is what
-    /// the file holds on the way back out.
-    ///
-    /// Nothing is written on the way in. A first run leaves the disk alone, so
-    /// asking what the configuration is can never destroy it.
     pub(crate) fn load() -> Self {
         let global = GlobalSettings::load(&GlobalSettings::path()).unwrap_or_default();
         let root = active_root(&global);
@@ -577,11 +431,6 @@ impl Settings {
     }
 
     /// Bring a retired workspace `active_session` into the machine preference.
-    ///
-    /// Which session is on screen is a window fact - several sessions in one
-    /// workspace can run at once - so it lives on the global document now. An
-    /// older workspace file still names one; this carries that answer over
-    /// once, and never lets it overwrite a session the reader has since opened.
     fn adopt_legacy_session(&mut self) {
         if !self.global.general.active_session.trim().is_empty() {
             return;
@@ -593,43 +442,19 @@ impl Settings {
     }
 
     /// Write both documents back, each whole.
-    ///
-    /// No round trip goes through a projection, so there is nothing to merge:
-    /// the whole tree is written and the whole tree comes back. A file that
-    /// exists but does not parse is moved aside rather than overwritten - that
-    /// is not a migration and does not try to read the old format; it is the one
-    /// guard that keeps a redesign from silently eating a configuration it
-    /// cannot read.
     pub(crate) fn save(&self) -> std::io::Result<()> {
         let root = self.active_workspace_root();
         self.save_for_root(std::path::Path::new(&root))
     }
 
     /// Write both documents back, placing the workspace one under `root`.
-    ///
-    /// This is [`Self::save`] with the root named by the caller, because a
-    /// Runtime Host serves one workspace and must write THAT workspace's
-    /// document - not whichever project the reader's window opened last, which
-    /// is what the active-workspace registry answers. The staging, the commit
-    /// order and the rollback are the same as a dialog save.
     pub(crate) fn save_for_root(&self, root: &Path) -> std::io::Result<()> {
-        // The documents may now name directories the cached catalogue was not
-        // scanned from, and a skill install may have moved files under an
-        // unchanged list, so the next resolution re-reads the catalogue.
         self.invalidate_skills();
         let global_path = self.writable_global_path()?;
         let workspace = self.workspace.clone();
-        // Stage BOTH documents before committing either (issue #310): a
-        // validation or serialization failure on the workspace must not leave
-        // the global already changed.
         self.global.validate().map_err(as_io)?;
         let global_text = self.global.to_toml().map_err(as_io)?;
         let workspace_path = if root.as_os_str().is_empty() {
-            // Nothing to place is nothing to report. Something to place with no
-            // root is a loss the reader has to see: the dialog would otherwise
-            // say "saved" about a document that never landed anywhere, and the
-            // only copy of that workspace's configuration would be the window
-            // that just closed.
             if workspace == WorkspaceSettings::default() {
                 None
             } else {
@@ -643,9 +468,6 @@ impl Settings {
             workspace.to_toml().map_err(as_io)?;
             Some(WorkspaceSettings::path(root))
         };
-        // Commit with rollback: remember the previous global bytes, write the
-        // global atomically, then the workspace; if the workspace write fails,
-        // restore the global so Apply never leaves a mixed old/new state.
         let previous_global = std::fs::read(&global_path).ok();
         atomic_write(&global_path, &global_text)
             .map_err(|e| std::io::Error::other(format!("global settings commit failed: {e}")))?;
@@ -663,10 +485,6 @@ impl Settings {
     }
 
     /// Write the machine preferences alone.
-    ///
-    /// Selecting a session changes a WINDOW fact - which chat is on screen - and
-    /// the workspace document no longer carries session identity, so there is no
-    /// reason to rewrite that file every time the reader switches chats.
     pub(crate) fn save_global(&self) -> std::io::Result<()> {
         self.invalidate_skills();
         let global_path = self.writable_global_path()?;
@@ -675,21 +493,7 @@ impl Settings {
     }
 
     /// The path a machine preference is written to, after the write guards.
-    ///
-    /// Every global write goes through here, so the test guard and the
-    /// unreadable-file archive cannot be forgotten by one of the writers.
     fn writable_global_path(&self) -> std::io::Result<PathBuf> {
-        // A TEST BUILD MUST NEVER WRITE THE REAL CONFIGURATION.
-        //
-        // Every test redirects the write by setting save_root to its scratch
-        // store, and this is the belt behind that brace: one checkout's test run
-        // shares $HOME with every other checkout on the machine, so a single
-        // forgotten redirect does not merely fail a test - it overwrites the
-        // reader's actual settings with a fixture. That is not hypothetical: a
-        // test run in a second worktree wrote this file while it was being
-        // repaired, replacing the reader's provider with a "work.example"
-        // fixture. The guard costs one comparison and makes the class
-        // impossible in this build.
         if cfg!(test) && self.save_root.is_none() {
             return Err(std::io::Error::other(
                 "a test build has no save_root and must not write the real settings file",
@@ -708,11 +512,6 @@ impl Settings {
     }
 
     /// Plaintext provider keys an older settings document still carries.
-    ///
-    /// The tree no longer stores a credential; vault entries are the only
-    /// source. A legacy `api_key` is kept in memory just long enough for the
-    /// session store to scrub it from transcripts, and is never serialized or
-    /// used to authenticate.
     pub(crate) fn secrets(&self) -> Vec<String> {
         self.global
             .providers
@@ -732,9 +531,6 @@ impl Settings {
     }
 
     /// Make sure the registry names a workspace it actually carries.
-    ///
-    /// A fresh install has no registry at all, so the first save names the
-    /// working directory rather than writing a file nobody can point at.
     pub(crate) fn ensure_workspace(&mut self) {
         if !self.global.general.active_workspace.is_empty()
             && self
@@ -746,18 +542,10 @@ impl Settings {
             return;
         }
         if self.global.workspaces.is_empty() {
-            // A fresh install has nothing to point at, and a shell with no
-            // workspace record has no root to confine its tools to and no
-            // session it can create. The directory the shell was launched from
-            // is the one fact that needs no settings file, so it is named here
-            // rather than left for a save nobody has triggered yet.
             let root = std::env::current_dir()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
-            // The leaf name must survive both path separators: a Windows root
-            // uses `\`, so splitting only on `/` named the workspace with its
-            // whole path (issue: cross-platform workspace registration).
             let name = std::path::Path::new(&root)
                 .file_name()
                 .map(|leaf| leaf.to_string_lossy().into_owned())
@@ -782,10 +570,6 @@ impl Settings {
 
     /// Whether selecting `id` would turn the shell sandbox off under a ceiling
     /// narrower than full access.
-    ///
-    /// The same guard the resolution applies, exposed before a click so the
-    /// pane and the composer menu can refuse in place instead of accepting a
-    /// preset whose turn would be refused at send.
     pub(crate) fn preset_sandbox_widens(&self, id: &str) -> bool {
         let Some(preset) = self.global.preset(id) else {
             return false;
@@ -806,16 +590,6 @@ impl Settings {
 
     /// Why a turn cannot be sent for one session's own choice, or none while
     /// it can.
-    ///
-    /// The refusal is the seam that keeps a stale name honest: a model or
-    /// preset the trees no longer define is reported rather than quietly
-    /// falling back to some other definition, because the reader who chose
-    /// that name is the one who can correct it.
-    ///
-    /// The resolution is the one the build uses - the session's pair against
-    /// the global tree - so the send gate and the agent can never disagree
-    /// about whether a turn has an endpoint. A session that names nothing is
-    /// refused with the composer's "choose a model" copy.
     pub(crate) fn refusal_for(&self, session: &resolve::SessionChoice) -> Option<&'static str> {
         let entry = self
             .global
@@ -846,31 +620,15 @@ impl Settings {
     }
 
     /// Fold the two documents into the concrete values a build uses.
-    ///
-    /// This is a derivation, never a second storage: every field is read from
-    /// the trees, so a value one pane wrote is the value every pane and the
-    /// agent both see.
-    /// The recycle bin's directory.
-    ///
-    /// Beside the settings file, derived from `save_root` rather than recomputed from
-    /// `$HOME`, so a scratch configuration gets a scratch bin and a test can never
-    /// empty the reader's.
     pub(crate) fn trash_dir(&self) -> PathBuf {
         match &self.save_root {
             Some(root) => root.join("trash"),
-            // A test build never gets a path it could write the reader's bin from:
-            // the guard finds the state that lost its root instead of quietly
-            // emptying somebody's recycle bin.
             None if cfg!(test) => panic!("a test reached the real recycle bin"),
             None => crate::settings::dir().join("trash"),
         }
     }
 
     /// The launcher's automatically maintained recent list.
-    ///
-    /// Beside the settings document, derived from `save_root` for the same
-    /// reason the vault is: a scratch configuration gets a scratch list, and a
-    /// test can never rewrite the reader's recent rows.
     pub(crate) fn launcher_recent_path(&self) -> Option<PathBuf> {
         match &self.save_root {
             Some(root) => Some(root.join("recent.json")),
@@ -880,11 +638,6 @@ impl Settings {
     }
 
     /// The composition log, beside the settings document.
-    ///
-    /// Derived from save_root for the same reason the vault is: a scratch
-    /// configuration gets a scratch log, and a test can never write the
-    /// reader's. A test build with no root records nothing rather than
-    /// panicking, because this log is diagnostic.
     pub(crate) fn compositions_path(&self) -> Option<PathBuf> {
         match &self.save_root {
             Some(root) => Some(root.join("compositions.jsonl")),
@@ -894,10 +647,6 @@ impl Settings {
     }
 
     /// The node profile this process runs.
-    ///
-    /// The launch flag, the environment, then `[federation] profile`, then
-    /// `default`. The pane, the audit reader and the runtime resolve through
-    /// this one function, so they cannot disagree about which node is on.
     pub(crate) fn federation_profile(&self) -> String {
         crate::federation::resolve_profile(Some(&self.global.federation.profile))
     }
@@ -933,11 +682,6 @@ impl Settings {
     }
 
     /// The admin-key vault's file.
-    ///
-    /// Beside the settings document, derived from 'save_root' rather than
-    /// recomputed from '$HOME', so a scratch configuration gets a scratch vault
-    /// and a test can never open the reader's. This is the one place the path is
-    /// defined; 'Vault' is constructed from it.
     pub(crate) fn vault_path(&self) -> PathBuf {
         // A vault written before the file was hidden is renamed once, so a
         // reader who already stored secrets does not silently get an empty one.
@@ -960,57 +704,29 @@ impl Settings {
     }
 
     /// The generation of the skill catalogue this tree resolves to.
-    ///
-    /// It moves whenever a scan produced a new catalogue or the cache was
-    /// invalidated, so a view that caches rows derived from the catalogue (the
-    /// composer's slash palette) can tell whether its rows are still the ones
-    /// these settings describe.
     pub(crate) fn skill_generation(&self) -> u64 {
         self.skill_cache.generation()
     }
 
     /// How many filesystem scans this tree's catalogue has needed.
-    ///
-    /// The performance test's observable: a keystroke that re-resolved the
-    /// catalogue would move it. It counts SCANS, not resolutions, because a
-    /// resolution served from the cache does no disk work and copies no rows.
     #[cfg(test)]
     pub(crate) fn skill_scans(&self) -> usize {
         self.skill_cache.scans()
     }
 
     /// Forget the scanned skill catalogue.
-    ///
-    /// A settings EDIT needs no call: the cache's fingerprint covers every
-    /// field a scan reads. This is for the changes the settings cannot see -
-    /// the directories on disk moving under an unchanged configuration.
     pub(crate) fn invalidate_skills(&self) {
         self.skill_cache.invalidate();
     }
 
     /// Fold the two documents with one session's own model choice folded in.
-    ///
-    /// The session names the model and the global tree defines what the name
-    /// means. There is no workspace-level default: a session that names
-    /// nothing has no model rather than inheriting someone else's.
     pub(crate) fn effective_for(&self, session: &resolve::SessionChoice) -> Effective {
-        // A chat's workspace is the session's own. The active workspace is the
-        // window's preference (where a new chat is created), so it is only the
-        // fallback for a session that names none - a blank session, or one
-        // written before sessions carried a workspace id.
         let workspace_id = session
             .workspace
             .as_deref()
             .filter(|id| !id.trim().is_empty())
             .unwrap_or(&self.global.general.active_workspace);
         let entry = self.global.workspaces.iter().find(|w| w.id == workspace_id);
-        // A chat whose workspace record is missing must still run in the
-        // project the window is looking at. Without this fallback the build
-        // resolves an EMPTY root: every file tool refuses ("reads are confined
-        // to the workspace") and the shell falls back to the process's launch
-        // directory, so a reader working in `hello` sees tools rooted in
-        // whatever directory the app was started from. `Store::rehome_orphans`
-        // already applies this same rule on disk.
         let entry = entry.or_else(|| {
             let active = self
                 .global
@@ -1066,9 +782,6 @@ impl Settings {
             // unconfigured temperature is not "whatever the engine likes".
             temperature: resolution.temperature.unwrap_or(CODING_TEMPERATURE),
             reasoning_effort: resolution.reasoning_effort,
-            // The reader's cap, else the model's, else the coding default. A
-            // request always names one, so the truncation guard can compare
-            // the reply against the number the wire actually carried.
             max_tokens: Some(resolution.max_tokens.unwrap_or(CODING_MAX_TOKENS)),
             bash_enabled: resolution.bash_enabled,
             file_tools_enabled: resolution.file_tools_enabled,
@@ -1140,9 +853,6 @@ impl Settings {
     }
 
     /// Add a server to one document.
-    ///
-    /// The pane edits the DRAFT, so nothing reaches disk until the dialog
-    /// saves; a refusal leaves the list exactly as it was.
     pub(crate) fn add_mcp_server(
         &mut self,
         scope: mcp::McpScope,
@@ -1195,16 +905,7 @@ impl Settings {
     }
 
     /// Every provider that carries models, with its catalogue, for the menu.
-    ///
-    /// Grouping by provider id keeps the rows unambiguous when two providers
-    /// carry a model of the same name. `active` is the provider the choice in
-    /// effect names; it leads the list so the common case is one row away. The
-    /// model is session state now, so the caller passes the provider in rather
-    /// than the workspace carrying a selection.
     pub(crate) fn catalogs_by_provider(&self, active: &str) -> Vec<(String, Vec<String>)> {
-        // `provider_ids` is the reader's tree first, then the contributed
-        // providers, so a plugin's models appear in the picker without ever
-        // displacing a provider the reader declared by hand.
         let mut groups: Vec<(String, Vec<String>)> = self
             .global
             .provider_ids()
@@ -1217,11 +918,6 @@ impl Settings {
     }
 
     /// The name a resolved choice is shown under, in the chip and its menu.
-    ///
-    /// A leaf that declares a display name owns what the reader sees; one that
-    /// declares none is named by its nickname. The nickname is the key the
-    /// menu rows carry, so the label and the checked row describe the same
-    /// thing - the API model id is a different fact and stays on the wire.
     pub(crate) fn model_display_name(&self, reference: &global::ModelRef) -> String {
         self.global
             .lookup(reference)
@@ -1232,9 +928,6 @@ impl Settings {
     }
 
     /// Whether one session's model accepts an image attachment.
-    ///
-    /// An undeclared model is permissive; only a model that names its input
-    /// types has something to answer. A session with no model accepts none.
     pub(crate) fn accepts_image_for(&self, session: &resolve::SessionChoice) -> bool {
         let Some(named) = self.effective_for(session).model_ref else {
             return false;
@@ -1354,11 +1047,6 @@ mod tests {
 
     /// A turn runs in the workspace its CHAT belongs to, not in whichever
     /// workspace the window last pointed at.
-    ///
-    /// That root is the shell's cwd, the tree the file tools may touch, and the
-    /// directory the runtime snapshot tells the model it is standing in. Taking
-    /// it from the active workspace is what let a chat opened from another
-    /// workspace run `pwd` in the wrong project.
     #[test]
     fn a_session_resolves_its_own_workspace_root() {
         let mut settings = Settings::default();
@@ -1393,11 +1081,6 @@ mod tests {
         let mut settings = Settings::default();
         let hello = settings.note_workspace("hello", "/Users/gaosg/Projects/hello");
         settings.global.general.active_workspace = hello.clone();
-        // The chat names a workspace the registry no longer carries (a deleted
-        // entry, or a settings tree another instance replaced). The build must
-        // still confine its tools to the project the window is looking at: an
-        // empty root refuses every path and drops the shell into the launch
-        // directory.
         let stale = crate::settings::resolve::SessionChoice {
             workspace: Some("gone-workspace-id".to_string()),
             ..Default::default()
@@ -2117,12 +1800,6 @@ mod tests {
     }
 
     /// A test build refuses to write the real configuration.
-    ///
-    /// The scratch store redirects every save, and this is the guard behind that
-    /// redirect: one checkout's test run shares $HOME with every other checkout,
-    /// so a forgotten redirect overwrites the reader's settings with a fixture.
-    /// A second worktree did exactly that to this file while it was being
-    /// repaired.
     #[cfg(test)]
     #[test]
     fn a_test_build_never_writes_the_real_configuration() {
@@ -2136,10 +1813,6 @@ mod tests {
     }
 
     /// An unreadable document leaves the live directory for the archive.
-    ///
-    /// It used to be renamed to `settings.toml.bak` in place, so an old-format
-    /// file sat beside the live one for good and every later reader had to work
-    /// out which was which.
     #[test]
     fn an_unreadable_document_is_archived_beside_the_tree() {
         let base = std::env::temp_dir().join(format!("bsh-archive-{}", std::process::id()));
@@ -2193,13 +1866,6 @@ mod tests {
 
     /// A save puts each fact in the file that owns it, at the path that file is
     /// documented to live at.
-    ///
-    /// This is the assertion the split is worth: the global document carries the
-    /// machine preference and the registry, one workspace document carries that
-    /// workspace's selection and agent configuration, and neither leaks into the
-    /// other. A save that wrote one file and skipped the other would still leave
-    /// every pane green, so the paths and both directions of the split are read
-    /// back from disk here.
     #[test]
     fn a_save_writes_each_fact_only_to_its_own_file() {
         let base = std::env::temp_dir().join(format!("bsh-two-level-{}", std::process::id()));
@@ -2347,13 +2013,6 @@ mod tests {
     }
 
     /// A pane edit lives in the draft until it is committed.
-    ///
-    /// The actions that preview a preference (language, palette, font size, the
-    /// coding-view switch) used to write the COMMITTED tree and save it, so a
-    /// language pick persisted every other field from the copy the reader had
-    /// not applied yet - a pending permission change was overwritten by it. The
-    /// contract this pins is the one the crate already states: a pane edits the
-    /// draft and Save is the only writer.
     #[test]
     fn a_draft_edit_writes_nothing_until_it_is_committed() {
         let base = std::env::temp_dir().join(format!("bsh-draft-{}", std::process::id()));
@@ -2407,9 +2066,6 @@ mod tests {
     }
 
     /// A workspace document with nowhere to go is reported, not dropped.
-    ///
-    /// The only copy of that configuration is the window holding it, so a silent
-    /// skip would lose it while telling the reader the save succeeded.
     #[test]
     fn a_save_with_no_workspace_root_reports_instead_of_dropping() {
         let base = std::env::temp_dir().join(format!("bsh-no-root-{}", std::process::id()));
@@ -2453,10 +2109,6 @@ mod tests {
     /// A saved settings file from the previous shape resolves to the SAME
     /// effective permission, sandbox, egress and path scopes after the front end
     /// becomes "mode + task bundle".
-    ///
-    /// The documents are written and read back through the real loaders, not
-    /// built in memory: this is a migration test on a file, and its rows are the
-    /// frozen answer the build used before the simplification.
     #[test]
     fn a_saved_settings_file_resolves_to_the_same_scope_after_the_mode_change() {
         struct Case {

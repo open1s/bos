@@ -1,24 +1,5 @@
 //! Process supervision: restart policies, restart budgets, and escalation,
 //! Erlang-style but scoped deliberately small.
-//!
-//! A [`Supervisor`] is a `ResourceHandler` registered at `sup://<name>`.
-//! It owns a group of child specs; on `Open` it spawns every child through
-//! the node's `proc://` manager and starts one monitor task per child. When
-//! a child exits, the monitor consults the [`RestartPolicy`]:
-//!
-//! | Policy | Exit 0 | Exit != 0 |
-//! |--------|--------|-----------|
-//! | `Always` | respawn | respawn |
-//! | `OnFailure` | done | respawn |
-//! | `Never` | done | done |
-//!
-//! A respawn counts against a budget (`max_restarts` within `window`).
-//! Exceeding it *escalates*: the whole group is torn down (remaining children
-//! killed, monitor tasks stopped) and the supervisor reports `Closed` plus a
-//! `StateChanged` event.
-//!
-//! Health signal = exit status. There are no separate liveness probes: a
-//! process that is running is healthy by definition.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -170,10 +151,6 @@ async fn monitor(
             return;
         }
 
-        // `Wait` would hold the proc slot's lock for the whole process
-        // lifetime, blocking Kill/Close from reaching the handler. Instead we
-        // *subscribe* — subscription returns a stream immediately, so the slot
-        // is free while we await the exit event.
         let mut events = match mgr.subscribe(&owner, &my_uri, vec![]).await {
             Ok(s) => s,
             Err(_) => {
@@ -349,9 +326,6 @@ impl ResourceHandler for Supervisor {
                             g.children[idx].pid = Some(pid);
                         }
                         Err(e) => {
-                            // Tear down the children that did start: a
-                            // partially-started group must not leak processes
-                            // or `proc://` registrations.
                             let (uris, owner) = {
                                 let mut g = self.state.lock().await;
                                 g.running.store(false, Ordering::SeqCst);
@@ -391,9 +365,6 @@ impl ResourceHandler for Supervisor {
                 let (uris, owner) = {
                     let mut g = self.state.lock().await;
                     g.running.store(false, Ordering::SeqCst);
-                    // Mark synchronously: monitor tasks will confirm via the
-                    // exit event, but Close's contract is that after it
-                    // returns the group is down.
                     let uris: Vec<String> = g
                         .children
                         .iter_mut()

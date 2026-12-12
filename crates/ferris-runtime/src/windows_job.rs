@@ -1,14 +1,4 @@
 //! Windows Job Object enforcement for extension child processes.
-//!
-//! A Job Object is the Windows equivalent of the Unix process group plus
-//! RLIMIT_AS: every child is assigned to a job that caps its committed memory
-//! and kills the whole job when the handle closes. The handle lives with the
-//! runtime, so stopping a runtime terminates the child and any descendants it
-//! spawned — the same guarantee `killpg` provides on Unix.
-//!
-//! `max_execution_ms` is deliberately not turned into a job CPU limit for the
-//! same reason RLIMIT_CPU is unlimited on Unix: it is a per-call wall-clock
-//! deadline, not a process-lifetime budget.
 
 use std::io;
 

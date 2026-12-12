@@ -1,9 +1,4 @@
 //! The transport contract the federation protocol is defined above.
-//!
-//! A transport carries messages between Nodes and reports whether a message
-//! left this Node. It never decides authorization and never changes what a
-//! message means (ADR-005, ADR-009). Zenoh implements this trait in the
-//! federation crate; the protocol types here do not know that.
 
 use async_trait::async_trait;
 
@@ -99,12 +94,6 @@ pub struct PeerSession {
 }
 
 /// The transport seam.
-///
-/// The three operations are deliberately small, and send carries an opaque
-/// frame: the protocol seals a message into one before it reaches a transport,
-/// so a transport cannot alter or fabricate a message. Streaming, chunking, and
-/// progress are message kinds inside the frame, not additional methods that
-/// every implementation would then have to fake.
 #[async_trait]
 pub trait FederationTransport: Send + Sync {
     /// Open or reuse a session with a peer.
@@ -117,10 +106,6 @@ pub trait FederationTransport: Send + Sync {
     async fn close(&self, peer: &NodeId) -> Result<(), CapabilityError>;
 
     /// Publish an announcement to every Node sharing this transport.
-    ///
-    /// An announcement carries presence and public descriptors; it is not a
-    /// request and is never part of the invoke path. A transport that cannot
-    /// broadcast says so, and the runtime runs without discovery.
     async fn announce(&self, _frame: Vec<u8>) -> Result<(), CapabilityError> {
         Err(CapabilityError::Unavailable {
             reason: "this transport cannot announce".to_string(),

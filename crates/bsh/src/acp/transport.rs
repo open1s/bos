@@ -1,19 +1,4 @@
 //! The ACP stdio transport.
-//!
-//! An ACP Agent runs as a child process of the IDE: the peer writes JSON-RPC
-//! frames to this process's stdin and reads answers from its stdout. Two rules
-//! follow from that and this module enforces both:
-//!
-//! - **stdout carries frames and nothing else.** Every diagnostic goes to the
-//!   log file (see [`super::serve`]), because one stray `println!` would be
-//!   parsed as a frame and break the connection.
-//! - **One writer.** [`Peer`] owns the output half so notifications, responses
-//!   and adapter-initiated requests (the permission bridge) can never
-//!   interleave inside a frame.
-//!
-//! Reading happens on its own thread and is merged with the Host's frame stream
-//! into one [`Inbox`], which is what lets the server loop stay single-threaded:
-//! it owns the turn state and needs no locks.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::mpsc::{Receiver, Sender};
@@ -25,14 +10,6 @@ use crate::runtime::contract::ServerFrame;
 use super::jsonrpc::{self, FrameReader, Id, Message, PARSE_ERROR, RpcError};
 
 /// The largest frame this adapter accepts from a peer when nothing says more.
-///
-/// A prompt without pictures is text, so a megabyte is generous; the bound
-/// exists because the peer is another program and an unbounded line would be an
-/// out-of-memory write. An oversized line is refused and drained, so the next
-/// frame is still readable. The Agent role raises this to what its Host will
-/// read (see [`super::server::prompt_frame_limit`]): a prompt this adapter
-/// accepts has to fit in one Host frame, and a prompt the Host accepts has to
-/// fit here.
 pub(crate) const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Everything the server loop reacts to.
@@ -93,9 +70,6 @@ impl<W: Write> Peer<W> {
 }
 
 /// Read peer frames on a thread of its own and hand them to the inbox.
-///
-/// The thread ends when the peer closes stdin or when the inbox is gone, so a
-/// stopped server never leaves a reader blocked on a socket it will not read.
 pub(crate) fn spawn_peer_reader<R>(reader: R, inbox: Sender<Inbox>, max_frame_bytes: usize)
 where
     R: Read + Send + 'static,

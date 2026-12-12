@@ -1,29 +1,4 @@
 //! The authoring TEMPLATES every workspace carries in .bsh/.
-//!
-//! Three inert files, written beside the files they describe:
-//!
-//! - .bsh/policy.rego.tpl - a complete, valid workspace Rego policy: the
-//!   input/data vocabulary, the rule-id convention, and five worked refusals
-//!   (path, egress port, egress host, tool, unconfined spawn) behind one
-//!   switch.
-//! - .bsh/egress-allowlist.tpl - the Policy pane's own allowlist template,
-//!   with the tri-state explained and every rule shape shown.
-//! - .bsh/terminal-policy.rego.tpl - the interactive terminal gate's policy:
-//!   the three actions, the answer shapes, the absence/broken tri-state, and
-//!   three worked refusals (destructive input, secret redaction, shell start)
-//!   behind one switch.
-//!
-//! The ENFORCING names are .bsh/policy.rego, .bsh/egress-allowlist and
-//! .bsh/terminal-policy.rego; bsh reads those exact paths, so a .tpl file is
-//! never parsed and never enforced. Copying a template means removing the .tpl
-//! suffix, which is the reader's deliberate act - this module never does it.
-//!
-//! None of the enforcing files is seeded here. An allowlist file that exists
-//! declares a floor (no rule in it is a deny-all), so auto-writing one would
-//! lock a fresh workspace's network down before its owner asked; the tool policy
-//! is the reader's own decision; and the terminal gate's enforcing file is the
-//! pane's own to write when it actually opens. Only the templates are written,
-//! only when missing, and never over a reader's edits.
 
 use std::path::Path;
 
@@ -37,18 +12,9 @@ pub(crate) const ALLOWLIST_TEMPLATE_NAME: &str = "egress-allowlist.tpl";
 pub(crate) const TERMINAL_TEMPLATE_NAME: &str = "terminal-policy.rego.tpl";
 
 /// The directory the three files live in, relative to a workspace root.
-///
-/// The same .bsh directory holds the enforcing policy and allowlist, so the
-/// template and the file it is copied to are always siblings.
 const BSH_DIR: &str = ".bsh";
 
 /// The complete workspace policy template.
-///
-/// It must stay a VALID module as written: a reader who copies it without
-/// editing a single character must get a policy that parses, allows, and
-/// changes nothing. The worked examples are guarded by `examples := false` and
-/// are covered by tests that flip it, so the examples cannot rot into syntax
-/// the engine rejects.
 pub(crate) const POLICY_TEMPLATE: &str = r##"# =============================================================================
 # Workspace tool policy - TEMPLATE (not enforced)
 #
@@ -109,20 +75,15 @@ pub(crate) const POLICY_TEMPLATE: &str = r##"# =================================
 # Rule ids: a "# rule: <id>" comment is reported with a refusal; the verdict's
 # "rule" field repeats the id. A denial's "reason" is shown to the reader, so
 # write it for a person. The Policy pane lists this module and its rule ids.
-# =============================================================================
 
 package policy.workspace
 
-# -----------------------------------------------------------------------------
 # The switch. The worked examples are compiled but inert while this is false,
 # so copying this template changes nothing. Set it to true after editing the
 # lists below.
-# -----------------------------------------------------------------------------
 examples := false
 
-# -----------------------------------------------------------------------------
 # The verdict. The first matching branch decides; the last branch allows.
-# -----------------------------------------------------------------------------
 
 # rule: workspace-deny-path
 verdict := {"allow": false, "rule": "workspace-deny-path", "reason": "the path is on this workspace's deny list"} if {
@@ -147,7 +108,6 @@ verdict := {"allow": false, "rule": "workspace-deny-path", "reason": "the path i
 # rule: workspace-allow
 } else := {"allow": true, "rule": "workspace-allow"}
 
-# -----------------------------------------------------------------------------
 # 1. Paths this workspace refuses.
 #
 # deny_paths holds absolute prefixes: the directory itself and everything under
@@ -155,7 +115,6 @@ verdict := {"allow": false, "rule": "workspace-deny-path", "reason": "the path i
 #
 # deny_segments holds names that are refused wherever they appear, so ".env"
 # also refuses "config/.env".
-# -----------------------------------------------------------------------------
 deny_paths := [
     # "/absolute/path/to/your-secrets/",
 ]
@@ -178,13 +137,11 @@ denied_path(target) if {
     contains(concat("", [target.path, "/"]), concat("", ["/", segment, "/"]))
 }
 
-# -----------------------------------------------------------------------------
 # 2. Destination ports (egress only).
 #
 # Flip enforce_egress_ports to true to use the list. An empty list with the
 # switch on refuses EVERY port, and a request whose port the caller could not
 # state is refused too: a port list never admits an unknown port.
-# -----------------------------------------------------------------------------
 enforce_egress_ports := false
 
 allowed_egress_ports := [
@@ -202,7 +159,6 @@ port_allowed(port) if {
     port == allowed
 }
 
-# -----------------------------------------------------------------------------
 # 3. Destination hosts (egress only).
 #
 # The allowlist file is the normal door. This is the other direction: refuse a
@@ -210,7 +166,6 @@ port_allowed(port) if {
 # the weaker door (a DNS rebind keeps the name); the allowlist matches the
 # resolved address for exactly that reason. Suffixes start with "." and match
 # any name ending in them.
-# -----------------------------------------------------------------------------
 deny_hosts := [
     # "telemetry.example.com",
 ]
@@ -231,14 +186,12 @@ denied_host(input) if {
     endswith(input.target.host, suffix)
 }
 
-# -----------------------------------------------------------------------------
 # 4. Tools this workspace does not offer.
 #
 # The tool name refuses both the registration question ("capability", asked for
 # the gated tools bash, run_in_background, job_output, job_kill and subagent)
 # and every call-time action, so a tool named here cannot slip in through a
 # turn that was built before this policy was saved.
-# -----------------------------------------------------------------------------
 deny_tools := [
     # "browser_open",
     # "mcp",
@@ -249,7 +202,6 @@ denied_tool(input) if {
     input.tool == tool
 }
 
-# -----------------------------------------------------------------------------
 # 5. Require the sandbox for shell spawns.
 #
 # data.sandbox_confined is the RESOLVED answer: true only while heel actually
@@ -261,7 +213,6 @@ denied_tool(input) if {
 # here: the call fails before a process exists. Set require_sandbox to true to
 # make confinement a floor rather than a release. The interactive terminal is
 # a separate seam with its own .bsh/terminal-policy.rego gate.
-# -----------------------------------------------------------------------------
 require_sandbox := false
 
 denied_unconfined_spawn(input) if {
@@ -273,7 +224,6 @@ denied_unconfined_spawn(input) if {
 
 /// The header the allowlist template adds above the pane's own copy.
 const ALLOWLIST_HEADER: &str = "\
-# =============================================================================
 # Egress allowlist - TEMPLATE (not enforced)
 #
 # bsh reads .bsh/egress-allowlist, NOT this file. Copy this file to
@@ -286,16 +236,10 @@ const ALLOWLIST_HEADER: &str = "\
 # that exists and declares no rule DENIES ALL egress; rules narrow the reach to
 # what they name. Every rule example below is commented out, so copying this
 # template AS IS is the deliberate deny-all floor - uncomment a rule to open it.
-# =============================================================================
 
 ";
 
 /// The allowlist template: the copy instruction, then the pane's own rules.
-///
-/// The rules are NOT duplicated here: they are
-/// [crate::caps::EGRESS_ALLOWLIST_TEMPLATE], the single source of truth the
-/// Policy pane's Create action writes, so the file a reader copies and the file
-/// the pane creates can never describe different rule shapes.
 pub(crate) fn allowlist_template() -> String {
     format!(
         "{ALLOWLIST_HEADER}{}",
@@ -304,12 +248,6 @@ pub(crate) fn allowlist_template() -> String {
 }
 
 /// The header the terminal template adds above the policy body.
-///
-/// It carries the three facts a terminal policy author needs and the body cannot
-/// state about itself: the .tpl is not the enforced name, absence and a parse
-/// failure are different states (open vs fail-closed, with the last good policy
-/// kept), and this gate covers the interactive pane while .bsh/policy.rego
-/// covers tool calls.
 const TERMINAL_HEADER: &str = r#"# =============================================================================
 # Interactive terminal policy - TEMPLATE (not enforced)
 #
@@ -342,18 +280,11 @@ const TERMINAL_HEADER: &str = r#"# =============================================
 #
 # The body below documents the exact input and answer shapes and carries two
 # worked examples behind one switch.
-# =============================================================================
 
 "#;
 
 /// The terminal template: the copy instruction and the tri-state, then the
 /// policy body the pane itself seeds.
-///
-/// The body is NOT duplicated here: it is
-/// [crate::terminal::WORKSPACE_POLICY_TEMPLATE], the single source of truth
-/// `Terminal::build` writes into a workspace whose gate policy is missing, so
-/// the file a reader copies and the file the pane drops can never describe
-/// different rules.
 pub(crate) fn terminal_template() -> String {
     format!(
         "{TERMINAL_HEADER}{}",
@@ -362,23 +293,11 @@ pub(crate) fn terminal_template() -> String {
 }
 
 /// Write all three templates into <root>/.bsh, when they are missing.
-///
-/// Only the .tpl files are written: policy.rego, egress-allowlist and
-/// terminal-policy.rego are never seeded here, because each is the reader's own
-/// decision (a present allowlist whose rules are all commented is a deny-all,
-/// and the terminal pane writes its own starter when it actually opens). An
-/// existing template is left byte-for-byte alone, so edits survive every launch.
-///
-/// A root that is not a directory is skipped rather than created: a workspace
-/// record pointing at a deleted folder must not resurrect it.
 pub(crate) fn ensure(root: &Path) -> std::io::Result<()> {
     if !root.is_dir() {
         return Ok(());
     }
     let dir = root.join(BSH_DIR);
-    // The templates are bsh's own files, and the folder that holds them also
-    // holds sessions and settings: it carries a .gitignore from the moment it
-    // exists, so a workspace bsh touches never shows up in `git status`.
     crate::untracked::keep_untracked(&dir)?;
     for (name, body) in [
         (POLICY_TEMPLATE_NAME, POLICY_TEMPLATE.to_string()),
@@ -409,19 +328,12 @@ mod tests {
     }
 
     /// Compile the shipped baseline plus one workspace module.
-    ///
-    /// Egress is left UNRESTRICTED so a refusal in these tests can only come
-    /// from the template: the baseline's own allowlist is not what is under test.
     fn compile(root: &Path, rego: &str) -> PolicySet {
         compile_with_sandbox(root, rego, true)
     }
 
     /// The same compile, with the settings switch and the resolved
     /// confinement as data.
-    ///
-    /// `compile_with_sandbox` keeps them consistent (switch off => released),
-    /// which is the ordinary case; `compile_with` spells the full-access and
-    /// preset-heel cases where the switch and the resolved answer differ.
     fn compile_with_sandbox(root: &Path, rego: &str, sandbox_enabled: bool) -> PolicySet {
         compile_with(root, rego, sandbox_enabled, sandbox_enabled)
     }
@@ -634,13 +546,6 @@ mod tests {
 
     /// A workspace policy can read the RESOLVED sandbox state and refuse an
     /// unconfined spawn.
-    ///
-    /// The worked example requires `data.sandbox_confined`, so the same module
-    /// answers differently for every arm that changes confinement: allowed while
-    /// heel applies, denied with the switch off, denied at full access with the
-    /// switch still on (the permission released the shell), and allowed again
-    /// for a preset-forced heel at full access. That is the answer to "can a
-    /// workspace deny an unconfined shell": yes, the spawn question is asked.
     #[test]
     fn a_workspace_policy_can_read_the_sandbox_switch_and_refuse_a_spawn() {
         let root = std::fs::canonicalize(scratch("policy-sandbox-switch")).expect("a root");

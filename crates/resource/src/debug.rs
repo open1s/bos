@@ -1,7 +1,4 @@
 //! Unified debug logging.
-//!
-//! Library code uses standard `log` crate macros (`debug!`, `info!`, etc.).
-//! The CLI uses a simple `eprintln!`-based macro for reliable stderr output.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

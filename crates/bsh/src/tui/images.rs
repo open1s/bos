@@ -1,31 +1,4 @@
 //! Pictures a terminal can hand a turn.
-//!
-//! A window pastes the clipboard's picture straight into its composer. A
-//! terminal never receives one that way: bracketed paste carries text, and the
-//! pasteboard belongs to another application. So the terminal takes the three
-//! ways a reader can hand it a picture, and all three end in the same
-//! [`ImageAttachment`] the window's paste produces - one turn, one request
-//! block, whichever interface typed it:
-//!
-//! - `Ctrl-V` reads the native clipboard. That is exactly what the window's
-//!   paste does, on the machine the terminal runs on; over SSH the pasteboard
-//!   is the remote one, and the status line says what was found there rather
-//!   than pretending.
-//! - A pasted path is what dragging a file into a terminal produces, and it
-//!   attaches the picture the window's drop target would have attached.
-//! - `/attach <path>` names one outright, the way the window's attach control
-//!   does.
-//!
-//! The Host re-checks every ceiling here (see `Core::admit_images`): these are
-//! the composer's, so a refusal is drawn in the status row as the reader picks
-//! the picture rather than reported after a turn was already sent.
-//!
-//! Opening one of those rows is a picture the reader looks at, and a half block
-//! paints two pixels per cell. Where the terminal speaks a graphics protocol of
-//! its own - Kitty, iTerm2's inline images, Sixel - the picture is painted with
-//! that instead, from the same decoded pixels (see [`Graphics`]). The half
-//! blocks stay, as what a terminal with no protocol of its own gets: a picture
-//! is always shown, never a line saying one exists.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -51,18 +24,9 @@ use crate::tui::app::truncate;
 use crate::tui::app::cells;
 
 /// The most attachment rows the composer shows before folding the rest.
-///
-/// The rail sits inside the composer card, whose height the frame is told by
-/// this module: three pictures plus one folded row is a draft a reader can
-/// still read above the words they are typing.
 pub(crate) const RAIL_ROWS: usize = 3;
 
 /// One picture from a file the reader named or dropped.
-///
-/// The MIME type comes from the extension, through the same table the window's
-/// picker and drop target read, so a file the window would attach is a file
-/// this attaches. Reading is bounded by the byte ceiling *before* it is read:
-/// a huge file named `.png` would otherwise be loaded to learn it is too big.
 pub(crate) fn from_path(path: &Path) -> Result<ImageAttachment, String> {
     let mime = image_mime(path).ok_or_else(|| {
         format!(
@@ -89,11 +53,6 @@ pub(crate) fn from_path(path: &Path) -> Result<ImageAttachment, String> {
 }
 
 /// One picture from an RGBA raster, which is what a clipboard hands over.
-///
-/// A pasteboard gives pixels, not a file: every platform's clipboard API
-/// returns decoded RGBA, whatever format the source was. PNG is the form a
-/// provider decodes that carries them losslessly, and it is the name a pasted
-/// picture gets in the window too (`image.png`).
 pub(crate) fn from_rgba(width: usize, height: usize, bytes: &[u8]) -> Option<ImageAttachment> {
     if width == 0 || height == 0 || bytes.len() < width * height * 4 {
         return None;
@@ -105,10 +64,6 @@ pub(crate) fn from_rgba(width: usize, height: usize, bytes: &[u8]) -> Option<Ima
 }
 
 /// One picture from the native clipboard, or `None` when it holds none.
-///
-/// A clipboard that cannot be opened at all - a Linux session with no display,
-/// a headless server reached over SSH - is the same answer as an empty one:
-/// there is no picture to attach, and the caller says so.
 pub(crate) fn clipboard() -> Option<ImageAttachment> {
     let mut clipboard = arboard::Clipboard::new().ok()?;
     let image = clipboard.get_image().ok()?;
@@ -116,11 +71,6 @@ pub(crate) fn clipboard() -> Option<ImageAttachment> {
 }
 
 /// Add one picture to a draft, or say why the draft cannot carry it.
-///
-/// The ceilings are the window's own (`maxImagesPerMessage` and
-/// `maxImageBytes`), applied here so the refusal is immediate; the Host asks
-/// the same questions before it journals a turn, and a client that skipped
-/// this one would still be refused there.
 pub(crate) fn attach(
     draft: &mut Vec<ImageAttachment>,
     image: ImageAttachment,
@@ -160,14 +110,6 @@ pub(crate) fn attach(
 
 /// Split one pasted block into the pictures it names and the text that stays
 /// text.
-///
-/// A file dragged into a terminal is pasted as its path, one per line, and a
-/// shell's own `ls -1` reads the same. Quoting and the backslash a shell
-/// escapes a space with are both accepted, because that is how the same path
-/// arrives from a window's drop and from a copied shell line. A line is
-/// consumed only when every name on it is an existing picture file: a sentence
-/// that merely mentions a path is pasted exactly as it was, so a copied
-/// paragraph never loses its words to an attachment.
 pub(crate) fn split_paste(text: &str) -> (Vec<PathBuf>, String) {
     let mut found: Vec<PathBuf> = Vec::new();
     let mut kept: Vec<&str> = Vec::new();
@@ -226,10 +168,6 @@ pub(crate) fn rail_rows(images: &[ImageAttachment], width: usize) -> Vec<String>
 }
 
 /// The rows one stored turn draws for the pictures it carried.
-///
-/// Drawn above the words, the way the window puts its attachment row above the
-/// bubble: the picture is what the turn opened with, and the prompt reads
-/// under it.
 pub(crate) fn turn_rows(images: &[ImageRef], width: usize) -> Vec<String> {
     let mut rows = Vec::new();
     for image in images.iter().take(RAIL_ROWS) {
@@ -243,31 +181,9 @@ pub(crate) fn turn_rows(images: &[ImageRef], width: usize) -> Vec<String> {
 }
 
 /// The most pixels a preview keeps in either direction.
-///
-/// A picture is reduced once, when it is read, and every frame paints that
-/// reduction: a twelve-megapixel photograph decoded again on each keystroke
-/// would make one open picture the slowest thing in the terminal.
-///
-/// The bound is high enough that what is kept out-resolves the widest card a
-/// terminal can show: a picture reduced to a thumbnail first and to the card
-/// second has lost the detail the card was wide enough to paint, and that
-/// twice-reduced picture is the vague smear this constant exists to prevent.
-///
-/// It is measured in the terminal's pixels, not in cells: a card 160 cells
-/// across on a display whose cell is 18 pixels wide asks for 2880 pixels, and a
-/// screenshot is taken at that size on the display it was taken from. Keeping
-/// fewer is what makes an opened screenshot read as a blur, and keeping the
-/// source's own resolution costs a buffer while one picture is open and
-/// nothing at all once it is closed.
 const PREVIEW_PIXELS: (u32, u32) = (2880, 2560);
 
 /// The most cell rows one preview paints.
-///
-/// A picture taller than this is fitted to it: the reader asked to see the
-/// picture, not to scroll a column of half blocks down to its bottom. The bound
-/// is set by the tallest frame a card is ever opened in rather than by taste,
-/// because a preview cut short of the room it was given is a smaller picture
-/// for no reason.
 pub(crate) const PREVIEW_ROWS: usize = 64;
 
 /// The cell a true-colour preview paints with: one glyph, two pixels.
@@ -278,11 +194,6 @@ const HALF_BLOCK: char = '▀';
 const SHADES: [char; 10] = [' ', '.', ':', '-', '=', '+', '*', '#', '%', '@'];
 
 /// One picture read and reduced to what a terminal row can paint.
-///
-/// A transcript carries the name and the size of a turn's pictures and never
-/// the bytes, so a reader who opens one row asks the Host for that picture and
-/// this is the answer: the pixels a preview paints, plus the facts its caption
-/// states.
 pub(crate) struct Preview {
     /// The file name the attachment row drew.
     pub(crate) name: String,
@@ -332,16 +243,6 @@ impl Preview {
     }
 
     /// The rows a preview paints at this width.
-    ///
-    /// One cell carries two pixels: the upper half block paints the upper pixel
-    /// in the cell's foreground and the lower one in its background, which is
-    /// what lets a picture of a few hundred pixels fit a terminal at all. A
-    /// terminal that takes no twenty-four-bit colour gets the same picture as a
-    /// ramp of shades, so the preview still shows the photograph rather than a
-    /// line that says one exists.
-    ///
-    /// Each row comes with the spans that paint it, so the caller can hand the
-    /// row to the frame with its inks already chosen.
     pub(crate) fn rows(
         &self,
         width: usize,
@@ -357,10 +258,6 @@ impl Preview {
         let painted = if wide == self.raster.width() && high == self.raster.height() {
             self.raster.clone()
         } else {
-            // The last reduction decides how crisp the picture reads, so it
-            // keeps the edges a screenshot is made of: a triangle filter
-            // averages them away, and a menu painted in grey on grey is exactly
-            // the detail it loses first.
             image::imageops::resize(
                 &self.raster,
                 wide,
@@ -404,27 +301,12 @@ impl Preview {
 }
 
 /// The terminal's own way of painting a picture, asked once on the way in.
-///
-/// A half block paints two pixels per cell, and that is the whole of what a
-/// terminal that speaks no graphics protocol can show. Kitty's graphics
-/// protocol, iTerm2's inline images and Sixel paint the picture's own pixels,
-/// which is the difference between an opened screenshot a reader can read and a
-/// smear of shapes. Which one this terminal gets is answered once: the query
-/// reads the terminal's reply from the standard input the keys come from, so it
-/// runs before the event loop reads a key, and it is never repeated - a query
-/// per picture would eat a keystroke.
 pub(crate) struct Graphics {
     picker: Picker,
 }
 
 impl Graphics {
     /// The terminal as it answers now.
-    ///
-    /// A terminal that answers nothing - a pipe, an emulator that ignores the
-    /// probe - is the half-block painter rather than an error: the picture is
-    /// still shown, just as characters. The query itself gives up on its own
-    /// timeout, and every terminal answers the device status report it starts
-    /// with, so this does not stall a launch.
     pub(crate) fn detect() -> Self {
         Self {
             picker: Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks()),
@@ -439,10 +321,6 @@ impl Graphics {
     }
 
     /// The Kitty painters' answer without a terminal to ask.
-    ///
-    /// Forced rather than probed, because a test has no terminal to answer the
-    /// query: what is under test is what a protocol-enabled terminal receives,
-    /// not what this machine happens to speak.
     #[cfg(test)]
     pub(crate) fn kitty() -> Self {
         let mut picker = Picker::halfblocks();
@@ -456,14 +334,6 @@ impl Graphics {
     }
 
     /// One picture encoded for the terminal, fitted inside `room` cells.
-    ///
-    /// `None` where the terminal has no protocol of its own: the caller then
-    /// paints the picture as half blocks, so there is one path per kind of
-    /// terminal rather than two pictures on screen at once.
-    ///
-    /// The fit keeps the edges a screenshot is made of, for the same reason the
-    /// last reduction above does: a triangle filter averages them away, and a
-    /// menu painted in grey on grey is the detail it loses first.
     pub(crate) fn encode(&self, picture: &Preview, room: Size) -> Option<Painted> {
         if !self.paints() || room.width == 0 || room.height == 0 {
             return None;
@@ -485,12 +355,6 @@ impl Graphics {
 }
 
 /// One picture encoded for the terminal, and the cells it paints.
-///
-/// Held by the open picture rather than rebuilt per frame: the Kitty protocol
-/// transmits its bytes once and paints placeholders after that, and a picture
-/// re-encoded on every frame would make one open screenshot the slowest thing
-/// in the terminal. The cells are kept beside the protocol so the card can be
-/// laid out around them without decoding anything.
 pub(crate) struct Painted {
     /// Where the frame put it, in frame cells; zero where it painted nothing.
     pub(crate) area: Rect,
@@ -508,21 +372,12 @@ impl Painted {
 }
 
 /// Paint one encoded picture where the frame already drew its card.
-///
-/// The frame draws the card's words and leaves its body blank; this puts the
-/// picture in that body. A zero area is a card that did not fit the frame, and
-/// the widget draws nothing for it.
 pub(crate) fn paint(frame: &mut Frame, painted: &Painted) {
     frame.render_widget(ratatui_image::Image::new(&painted.protocol), painted.area);
 }
 
 /// The pixel size a picture is painted at, fitted inside `width` cells and
 /// `max_rows` cell rows.
-///
-/// A cell is twice as tall as it is wide, so a picture of `w` by `h` pixels
-/// needs `w` by `h / 2` cells: the fit picks the widest that still closes
-/// inside the depth the reader has, and never upsamples past the picture's own
-/// resolution.
 fn fit(width: u32, height: u32, cells: usize, max_rows: usize) -> (u32, u32) {
     let (width, height) = (width.max(1), height.max(1));
     let mut wide = (cells as u32).min(width);
@@ -572,10 +427,6 @@ fn rail_line(name: &str, bytes: u64) -> String {
 }
 
 /// A byte count the way a row label spells it.
-///
-/// Binary units, one decimal: the number a reader compares against the
-/// composer's ceiling when a picture is refused, and the one the window's
-/// tile prints.
 fn size_label(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = 1024 * KB;
@@ -604,9 +455,6 @@ fn normalised_path(raw: &str) -> Option<PathBuf> {
     if text.is_empty() {
         return None;
     }
-    // The slice pattern needs two bytes, so a lone quote is a name rather than
-    // an opening one: `&text[1..0]` would panic on the single-character line a
-    // reader pastes by accident.
     let unquoted = match text.as_bytes() {
         [first, .., last] if first == last && (*first == b'\'' || *first == b'"') => {
             &text[1..text.len() - 1]
@@ -665,11 +513,6 @@ fn tokens(line: &str) -> Vec<String> {
 
 /// The text with `%XX` escapes decoded, which is how a copied browser URL
 /// spells a space; anything that is not an escape stays as it was.
-///
-/// The escapes are decoded into bytes and read back as UTF-8, because a path
-/// is UTF-8: reading each byte as its own character would turn `caf%C3%A9`
-/// into `cafÃ©` and name a file that does not exist. A sequence that is not
-/// valid UTF-8 is kept with the replacement character rather than dropped.
 fn percent_decoded(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -803,9 +646,6 @@ mod tests {
 
     #[test]
     fn one_picture_larger_than_the_windows_ceiling_is_refused() {
-        // Padding-free base64: three bytes per four characters. The payload has
-        // to close on a four-character boundary, or it is refused for being
-        // undecodable before its size is weighed at all.
         let len = (MAX_IMAGE_BYTES * 4 / 3 + 8).next_multiple_of(4);
         let image = ImageAttachment {
             name: "huge.png".to_string(),
@@ -998,10 +838,6 @@ mod tests {
 
     #[test]
     fn a_preview_keeps_the_pixels_a_wide_card_paints() {
-        // A screenshot given the room it needs is only as sharp as the pixels
-        // kept for it: a source reduced to a thumbnail first and to the card
-        // second is reduced twice, and that is the vague picture the preview
-        // was too small to avoid.
         let image = ImageAttachment {
             name: "shot.png".to_string(),
             mime: "image/png".to_string(),
@@ -1013,9 +849,6 @@ mod tests {
             "{} pixels kept of 2560",
             preview.raster.width()
         );
-        // A card 200 cells wide and 40 rows deep is filled to its depth, and
-        // the picture is the widest that depth allows rather than the narrowest
-        // the width allows.
         let rows = preview.rows(200, 40, true);
         assert_eq!(rows.len(), 40, "the preview fills the depth it is given");
         let wide = rows.iter().map(|(text, _)| cells(text)).max().unwrap_or(0);
@@ -1024,11 +857,6 @@ mod tests {
 
     #[test]
     fn a_screenshot_fills_the_card_in_the_terminals_own_pixels() {
-        // What the reader means by "sharp": the pixels the terminal paints are
-        // the card's pixels, not a thumbnail stretched over them. A 2560-wide
-        // screenshot in a 160-cell card is painted more than a hundred cells
-        // across and to the full depth - the size the source has, not the 960
-        // pixels a half-block preview once kept.
         let image = ImageAttachment {
             name: "shot.png".to_string(),
             mime: "image/png".to_string(),
@@ -1077,9 +905,6 @@ mod tests {
 
     #[test]
     fn a_terminal_without_a_protocol_gets_the_half_blocks() {
-        // The terminal is asked once, on the way in, and a terminal that answers
-        // nothing - a pipe, an emulator that ignores the probe - is the
-        // half-block painter rather than an error: the picture is still shown.
         let graphics = Graphics::halfblocks();
         assert!(!graphics.paints(), "half blocks are not a protocol");
         assert!(
@@ -1092,9 +917,6 @@ mod tests {
 
     #[test]
     fn an_encoded_picture_is_fitted_inside_the_body_it_is_given() {
-        // The terminal's own protocol resizes a picture to whole cells, and an
-        // encoding wider or deeper than the body would paint outside the card
-        // that left room for it.
         let graphics = Graphics::kitty();
         assert!(graphics.paints(), "a Kitty terminal paints pixels");
         let painted = graphics
@@ -1113,10 +935,6 @@ mod tests {
 
     #[test]
     fn a_kitty_picture_puts_its_own_pixels_in_the_cells_it_was_given() {
-        // The whole point of the protocol: a half block paints a `▀` shade per
-        // cell, a terminal that speaks Kitty receives the picture's own bytes in
-        // the cells the card left blank. This is the frame, so the symbols are
-        // what the terminal gets.
         let mut painted = Graphics::kitty()
             .encode(&tall_preview(), Size::new(20, 8))
             .expect("a kitty terminal encodes its picture");

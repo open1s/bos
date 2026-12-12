@@ -1,20 +1,10 @@
 //! The read-only snapshot one generation-policy round sees (issue #466).
-//!
-//! A policy is given the *decision inputs*, never the request: identifiers,
-//! counts, the current values with their provenance, and what the host allows
-//! this round. There is no message content, no prompt text, no tool definition
-//! and no credential in here, and building this snapshot clones nothing from
-//! the conversation - a large history costs the same as an empty one, which is
-//! what keeps context construction off the serialization path.
 
 use std::collections::BTreeSet;
 
 use react::llm::{ActionIntent, ApiMode, LlmRequest, ReasoningEffort};
 
 /// A generation parameter a policy may speak about.
-///
-/// Deliberately a closed set: the merge, the validator and the write-back all
-/// match on it, so a policy cannot reach a field that is not listed here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Param {
     /// Sampling temperature.
@@ -52,9 +42,6 @@ impl std::fmt::Display for Param {
 }
 
 /// Where a parameter's current value came from.
-///
-/// The merge rules depend on this: a value the reader set outranks any policy,
-/// while a value the host defaulted may be replaced once Adaptive exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParamSource {
     /// The reader set it (a workspace setting or the composer): locked, a
@@ -80,19 +67,12 @@ impl ParamSource {
     }
 
     /// Whether a policy may replace a value from this source.
-    ///
-    /// `UserExplicit` is the only source that beats a policy, and it is also
-    /// the lock the validator enforces; the rest are defaults the host owns.
     pub fn is_locked(&self) -> bool {
         matches!(self, ParamSource::UserExplicit)
     }
 }
 
 /// What the host knows about one model's acceptance of a parameter.
-///
-/// `Unknown` is the default because nothing in this repository declares
-/// per-model parameter support yet, and the issue is explicit that unknown
-/// capability must read as "cannot be set dynamically", never as a guess.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Capability {
     /// The model accepts the parameter.
@@ -116,9 +96,6 @@ impl Capability {
 }
 
 /// The capability snapshot for the model this request targets.
-///
-/// Per **model**, not per provider: two models behind one provider do not share
-/// parameter support, so the provider name can never stand in for this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ModelCapabilities {
     /// Whether the model accepts a sampling temperature.
@@ -144,9 +121,6 @@ impl ModelCapabilities {
 
     /// Fold in what the request itself proves: a parameter it already carries
     /// is one the host sends, so the model accepts it.
-    ///
-    /// Only an `Unknown` is upgraded - an explicit `Unsupported` from the host
-    /// stands, because a declaration outranks an inference.
     pub fn with_sent(self, temperature: bool, reasoning_effort: bool) -> Self {
         let upgrade = |declared: Capability, sent: bool| match (declared, sent) {
             (Capability::Unknown, true) => Capability::Supported,
@@ -184,9 +158,6 @@ impl<T> Reading<T> {
 }
 
 /// The facts the host knows and the request does not carry.
-///
-/// Provenance and capability live in the host's configuration, so they are
-/// supplied beside the request rather than read out of it.
 #[derive(Debug, Clone, Default)]
 pub struct RequestFacts {
     /// Provenance of the temperature in the request.
@@ -221,11 +192,6 @@ pub struct PolicyContext {
     /// The parameters this round may adjust.
     pub allowed: Vec<Param>,
     /// What the host knows about this model's parameter support.
-    ///
-    /// A parameter the request already carries reads as `Supported` (the host
-    /// is sending it, so the model takes it); one it does not carry keeps the
-    /// host's declaration, and `Unknown` means "not known to be settable",
-    /// which the validator treats as "do not set it".
     pub capabilities: ModelCapabilities,
     /// What the host classified this turn as asking for, when it did.
     pub intent: ActionIntent,
@@ -239,9 +205,6 @@ pub struct PolicyContext {
 
 impl PolicyContext {
     /// Read the decision inputs off `request` and `facts`.
-    ///
-    /// Copies identifiers, numbers and enum values; it never clones `input`,
-    /// `tools` or any message, so the cost does not grow with the request.
     pub fn read(request: &LlmRequest, agent: &str, facts: &RequestFacts) -> Self {
         Self::assemble(
             request.request_id.clone(),
@@ -261,10 +224,6 @@ impl PolicyContext {
     }
 
     /// Read the decision inputs off the host's assembled typed snapshot.
-    ///
-    /// The snapshot carries every value the request will send; the correlation
-    /// id and the classified intent are not part of it, so the caller supplies
-    /// them. Nothing is cloned but the identifiers and counts.
     pub fn from_provider_request(
         request: &react::llm::ProviderRequest,
         agent: &str,
@@ -342,9 +301,6 @@ impl PolicyContext {
     }
 
     /// The parameters a policy round may actually change.
-    ///
-    /// The host's allowance minus the reader's own choices: a value the reader
-    /// set is locked, so advice about it is never even dispatched.
     pub fn open(&self) -> Vec<Param> {
         self.allowed
             .iter()

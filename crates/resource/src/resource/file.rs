@@ -113,9 +113,6 @@ impl ResourceHandler for FileResource {
                 f.seek(SeekFrom::Start(offset))
                     .await
                     .map_err(ResourceError::Io)?;
-                // A single read may return fewer bytes than requested even
-                // before EOF. Fill up to len or EOF, and let the buffer grow
-                // with the data instead of zero-filling a worst-case 8 MiB.
                 let limit = len.min(8 * 1024 * 1024);
                 let mut buf = Vec::new();
                 f.take(limit)

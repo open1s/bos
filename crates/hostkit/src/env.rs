@@ -1,12 +1,4 @@
 //! Child-environment baselines: one documented allowlist per host.
-//!
-//! A child process must not inherit the parent's whole environment (secrets,
-//! shell-only variables), but clearing it and restoring Unix names breaks
-//! Windows, where SystemRoot and the profile variables are part of the
-//! process-startup contract (issues #317, #318). This module builds the
-//! baseline from the CURRENT process environment through a platform
-//! allowlist, merges overrides case-insensitively on Windows, and preserves
-//! native OsString values (no lossy UTF-8 round trip).
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -46,10 +38,6 @@ pub const WINDOWS_BASELINE: &[&str] = &[
 ];
 
 /// A case-aware environment map.
-///
-/// On Windows variable names are case-insensitive: setting PATH replaces
-/// Path rather than creating a duplicate the child would resolve ambiguously.
-/// On Unix names are exact.
 #[derive(Clone, Debug, Default)]
 pub struct EnvMap {
     entries: BTreeMap<String, (OsString, OsString)>,
@@ -154,14 +142,6 @@ impl EnvMap {
 }
 
 /// The deterministic user environment for built-in tools (issue #317).
-///
-/// Unix: the process environment (a login-shell snapshot is layered on top
-/// by the agent's shell_env module, which keeps its existing behavior).
-/// Windows: the process environment overlaid with the persisted user
-/// environment from HKCU\\Environment, so executables installed through the
-/// user's profile are visible even when BSH was launched as a desktop app
-/// with a minimal environment. Registry failure falls back to the process
-/// environment; it never produces a misleading empty map.
 pub fn user_environment() -> EnvMap {
     let mut map = EnvMap::new();
     for (name, value) in std::env::vars_os() {

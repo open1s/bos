@@ -103,10 +103,6 @@ impl ToolRegistry {
     }
 
     /// Register a synchronous tool, failing on a duplicate name.
-    ///
-    /// The name is unique across BOTH maps: one `schema_cache` entry backs both
-    /// kinds, so a sync and an async tool sharing a name would validate one
-    /// through the other's schema and only one of them could ever be reached.
     pub fn register(&mut self, tool: Arc<dyn Tool>) -> Result<(), ToolError> {
         let name = tool.name().to_string();
         if self.tools.contains_key(&name) || self.async_tools.contains_key(&name) {
@@ -119,9 +115,6 @@ impl ToolRegistry {
     }
 
     /// Register an asynchronous tool, failing on a duplicate name.
-    ///
-    /// The name is unique across BOTH maps, for the reason [Self::register]
-    /// gives.
     pub fn register_async(&mut self, tool: Arc<dyn AsyncTool>) -> Result<(), ToolError> {
         let name = tool.name().to_string();
         if self.async_tools.contains_key(&name) || self.tools.contains_key(&name) {
@@ -134,9 +127,6 @@ impl ToolRegistry {
     }
 
     /// Remove an asynchronous tool and all of its derived registry metadata.
-    ///
-    /// The caller is responsible for invalidating any cached execution engine
-    /// that captured a prior registry snapshot.
     pub fn remove_async(&mut self, name: &str) -> bool {
         let removed = self.async_tools.remove(name).is_some();
         if removed {
@@ -184,10 +174,6 @@ impl ToolRegistry {
     }
 
     /// `{name, description}` projections of MCP tools, sync and async.
-    ///
-    /// MCP tools are registered as async tools, so a projection that only walked
-    /// the sync map returned nothing. Both language bindings share this method so
-    /// they cannot drift again.
     pub fn mcp_tool_entries(&self) -> Vec<serde_json::Value> {
         let mut out = Vec::new();
         for (name, tool) in &self.tools {
@@ -233,28 +219,16 @@ impl ToolRegistry {
     }
 
     /// `{name, description}` projections for MCP prompts.
-    ///
-    /// Prompts are not yet registered into the tool registry (see the MCP
-    /// client), so this mirrors the MCP-marked set. It exists so both bindings
-    /// resolve to one definition instead of diverging heuristics.
     pub fn mcp_prompt_entries(&self) -> Vec<serde_json::Value> {
         self.mcp_tool_entries()
     }
 
     /// Find an async tool by exact name, else by an MCP `{namespace}_` suffix.
-    ///
-    /// [Self::execute] consults this only after both exact registries miss, so
-    /// the suffix can never take a call away from a sync tool with that exact
-    /// name.
     fn find_async_tool(&self, name: &str) -> Result<Option<Arc<dyn AsyncTool>>, ToolError> {
         // Exact match always wins.
         if let Some(tool) = self.async_tools.get(name) {
             return Ok(Some(tool.clone()));
         }
-        // The suffix fallback is for a model naming the bare tool an MCP server
-        // exposes. Two servers may expose the same bare name; picking whichever
-        // the HashMap yields first would route a call by insertion order, so an
-        // ambiguous suffix is refused and the candidates are listed.
         let suffix = format!("_{name}");
         let mut candidates: Vec<(&String, &Arc<dyn AsyncTool>)> = self
             .async_tools
@@ -277,19 +251,6 @@ impl ToolRegistry {
     }
 
     /// Execute a tool by name, validating arguments against its schema.
-    ///
-    /// Resolution is EXACT name first, in both registries, and only then the
-    /// MCP suffix fallback. A suffix match must never shadow a tool the caller
-    /// named exactly: an MCP server registers its tools as
-    /// `{namespace}_{tool_name}`, so a server tool called `read_file` used to
-    /// answer the model's `read_file` call and run the server's tool instead of
-    /// the built-in one. The fallback exists for the opposite direction only,
-    /// where the model names the bare tool an MCP server exposes.
-    ///
-    /// Async tools are driven to completion on a dedicated thread with its own
-    /// current-thread runtime, because this entry point is synchronous while
-    /// the tool's future may await I/O. Their arguments are validated before
-    /// dispatch, exactly like a synchronous tool's.
     pub fn execute(
         &self,
         name: &str,
@@ -327,10 +288,6 @@ impl ToolRegistry {
         };
         super::validate_args(&schema, args)?;
 
-        // A synchronous caller cannot await, so it runs the future on one
-        // worker thread and waits for a finite time. Admission is bounded: a
-        // stuck tool keeps its slot until its future actually ends, so repeated
-        // timeouts cannot grow thread count without bound.
         let slot = self.slots.acquire(ASYNC_ADMISSION_WAIT).ok_or_else(|| {
             ToolError::Failed(format!(
                 "async tool executor is saturated ({MAX_CONCURRENT_ASYNC_TOOLS} in flight)"
@@ -369,10 +326,6 @@ impl ToolRegistry {
     }
 
     /// Set the finite wait a synchronous caller gives an async tool.
-    ///
-    /// The timeout is a wait bound, not cancellation: the worker keeps running
-    /// (and keeps its admission slot) until the tool future ends. Async-native
-    /// callers use the react registry and never pass through this adapter.
     pub fn with_async_timeout(mut self, timeout: Duration) -> Self {
         self.async_timeout = timeout;
         self

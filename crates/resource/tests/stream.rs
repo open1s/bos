@@ -1,11 +1,4 @@
 //! Data-plane streaming: `read_stream`/`write_stream` through the stack.
-//!
-//! Two layers are exercised:
-//! - in-process: `ResourceClient -> ResourceManager -> FileResource`
-//! - wire: the same, but over `QuicTransport`/`QuicServer` (mTLS)
-//!
-//! The QUIC tests verify the protocol transfers data *incrementally* (chunks
-//! arrive before the whole file is transmitted) and that content is exact.
 
 use std::io::Write;
 use std::net::SocketAddr;

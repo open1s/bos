@@ -154,10 +154,6 @@ pub const STORED_LZ4_MAGIC: &[u8; 4] = b"LZ4\0";
 /// Compress a stored-section blob using LZ4 and prepend the magic header.
 /// Kept for tests and for the slow-path fallback.
 pub fn encode_stored_lz4(uncompressed: &[u8]) -> Vec<u8> {
-    // The bytes of `MAGIC ++ lz4_flex::compress_prepend_size(input)`,
-    // compressed in place after the 8-byte header instead of into a second
-    // buffer that is then copied (#2917: on a 723 MB force-merge input the
-    // "never make things worse" check below held both copies).
     let max = lz4_flex::block::get_maximum_output_size(uncompressed.len());
     let mut out = vec![0u8; 8 + max];
     out[..4].copy_from_slice(STORED_LZ4_MAGIC);
@@ -230,29 +226,6 @@ const CROSS_DEP_MAX_SRC_CARDINALITY: usize = 256;
 
 /// Zstd level used for every per-column / dict / cross-dep / fallback
 /// payload in V2.
-///
-/// History: 3 → 9 → 19 → 3.  The level-19 pass (commit 73c6367) was
-/// reverted because it ran on the **flush** path, not just merge.
-/// Per-shard flush throughput is the back-pressure-critical bound on
-/// sustained ingest.  Level-19 zstd at ~25 MB/s/core stacks behind two
-/// other level-19 encoders (.dv per-column and .post / .meta in
-/// xerj-fts), so a ~50 MB segment flush took 5-10 s instead of
-/// ~250 ms — the memtable hit its 3× cap, back-pressure triggered, and
-/// 32 parallel ingest workers blew through the retry budget.  Result:
-/// 75 % rejected docs at 21 K docs/s sustained vs the previous 1.55 M
-/// docs/s peak.
-///
-/// Level 3 puts ingest back at ~250 MB/s/core encode, restores the
-/// 1 M+ docs/s ingest path, and grows steady-state segments by ~5 %
-/// (merges are infrequent and dominated by long-term-stored data, so
-/// the on-flush overhead is only paid by the freshest tier-0 segments
-/// before they merge anyway).  See
-/// `engine/reports/2026-04-25T21-50-00_ingest_perf_regression_zstd19.md`.
-///
-/// This is now the level used **on flush**, which the operator cannot raise —
-/// that is the whole content of the paragraph above.  Merge re-encodes at
-/// whatever `compression.level` resolves to (#318); see
-/// [`encode_stored_v2_at_level`].
 pub const STORED_ZSTD_LEVEL: i32 = 3;
 
 #[repr(u8)]
@@ -294,17 +267,6 @@ impl ColCodec {
 /// column; the chooser keeps whichever candidate is smaller, so a column
 /// that level 3 already answers (e.g. short ids) is stored exactly as
 /// before.
-///
-/// Level 19 is reserved for an explicit `_forcemerge`
-/// ([`encode_stored_v2_forcemerge_at_level`]) or an operator opt-in.
-/// Background merges skip this candidate: zstd 19 encodes at ~2 MB/s per
-/// thread, and on a 1M-doc / 200 MB corpus at a 2 GiB cap the stored
-/// encode was 98% of every background merge (`XERJ_PROF merge-batch`:
-/// stored_us 94-107 s vs 2.4-3.3 s before this chooser existed, rc.77).
-/// While a merge runs its working set keeps RSS above the governor
-/// watermark, so the parent breaker answered 429 to ingest for the whole
-/// merge: bulk throughput fell from ~41k docs/s (rc.77) to ~5-14k docs/s
-/// (rc.78-rc.99).
 const RAW_LONG_LEVEL: i32 = 19;
 const RAW_LONG_WINDOW_LOG_MAX: u32 = 24;
 
@@ -312,14 +274,6 @@ const RAW_LONG_WINDOW_LOG_MAX: u32 = 24;
 /// (#2917). Level 19 runs at about 0.5-1 MB/s on one merge-pool thread, and
 /// the merge holds its whole working set until the encode returns, so a
 /// 730 MB vector index force-merged for many minutes with RSS at its peak.
-/// Measured with the zstd 1.5.7 CLI, `--long=24`, on this box (2026-11-18):
-///
-/// | 28-29 MB column            | level 19        | level 12       | level 9        |
-/// |----------------------------|-----------------|----------------|----------------|
-/// | 1024-d float vectors, JSON | 10.07 MB, 54.9 s | 10.47 MB, 5.0 s | 10.73 MB, 0.6 s |
-/// | Rust source text           | 4.93 MB, 32.5 s | 5.64 MB, 2.4 s | 5.87 MB, 0.6 s |
-///
-/// Up to this size the requested level runs (at most ~30 s per column).
 const RAW_LONG_FULL_LEVEL_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Columns up to this size use [`RAW_LONG_MID_LEVEL`]; larger ones
 /// [`RAW_LONG_LARGE_LEVEL`]. Both keep long-distance matching and the
@@ -379,28 +333,6 @@ const JSON_COLUMN_STREAM_MIN_BYTES: usize = 8 * 1024 * 1024;
 const LZ4_CANDIDATE_MIN_SAVING_DIVISOR: usize = 8;
 
 /// [`encode_json_fallback`] for a column held as row text (#2917).
-///
-/// The fallback used to build the whole column as one `[row,row,…]` buffer
-/// and keep it, the plain zstd payload, the long-effort payload and the LZ4
-/// payload alive together. For the 1024-d vector column of a force-merged
-/// 74,600-doc index that buffer alone was 700 MB, beside the 723 MB merged
-/// stored JSON the rows borrow from. A column of at least
-/// `stream_min_bytes` is now fed to zstd row by row, with no contiguous
-/// copy:
-///
-/// - the plain candidate goes through the same `zstd::stream::Encoder`
-///   `zstd::encode_all` uses, so it is the same frame;
-/// - the long-effort candidate runs the same parameters (level, LDM,
-///   window log) with the column length pledged up front, as the one-shot
-///   compressor knows it;
-/// - LZ4 has no entropy stage, and on text zstd at level 1 or more beats
-///   it by a wide margin, so the LZ4 candidate (which needs the contiguous
-///   copy) is tried only when zstd saved less than
-///   `1 / LZ4_CANDIDATE_MIN_SAVING_DIVISOR` of the column.
-///
-/// Peers stream the same way: tantivy's doc store compresses fixed-size
-/// blocks as they fill (`tantivy/src/store/writer.rs:65,72`,
-/// `send_current_block_to_compressor`), never the whole store at once.
 fn encode_json_column_fallback(
     json: &lazy_columns::JsonColumn<'_>,
     level: i32,
@@ -463,25 +395,11 @@ fn zstd_stream_rows(
 
 /// Encode a stored section written as a JSON array of
 /// `{"_id", "_seq_no", "_source"}` objects using the v2 columnar format.
-///
-/// On tiny segments (< `V2_MIN_DOCS` docs) or on any shape that doesn't
-/// fit the column assumptions, the function silently falls back to the
-/// v1 LZ4 encoder — the caller never has to care which was used.
-///
-/// Encodes at [`STORED_ZSTD_LEVEL`]; merge calls
-/// [`encode_stored_v2_at_level`] instead to honour `compression.level`.
 pub fn encode_stored_v2(stored_docs_json: &[u8]) -> Vec<u8> {
     encode_stored_v2_at_level(stored_docs_json, STORED_ZSTD_LEVEL)
 }
 
 /// [`encode_stored_v2`] at a caller-chosen zstd effort level.
-///
-/// Only the merge path passes anything but [`STORED_ZSTD_LEVEL`] — flush is
-/// back-pressure-critical and stays pinned (see that constant). The output is
-/// the same ZBS2 format at any level: zstd decode does not need to know the
-/// level a payload was written at, so segments written before and after an
-/// operator changes `compression.level` interleave with no migration and no
-/// format flag.
 pub fn encode_stored_v2_at_level(stored_docs_json: &[u8], level: i32) -> Vec<u8> {
     encode_stored_v2_at_level_inner(stored_docs_json, level, None)
 }
@@ -520,9 +438,6 @@ fn encode_stored_v2_at_level_inner(
     level: i32,
     long_effort_level: Option<i32>,
 ) -> Vec<u8> {
-    // #2917: build array/object columns from the rows' JSON text instead of
-    // a parsed `Value` tree. `None` = a shape the lazy reader does not
-    // handle; the tree build below then encodes exactly as before.
     if let Some(encoded) = lazy_columns::encode(stored_docs_json, level, long_effort_level) {
         return encoded;
     }
@@ -557,11 +472,6 @@ fn encode_stored_v2_tree(
         });
     }
 
-    // Flatten each doc into (id, seq_no, source-fields).  Anything non-JSON
-    // at the top level degrades to the RAW column codec.  Keys are
-    // collected from _source; the top-level _id and _seq_no become
-    // synthetic columns `__id` and `__seq_no` (names starting with `__`
-    // are reserved).
     let num_docs = docs.len();
 
     // First pass: discover the union of _source field names preserving
@@ -582,9 +492,6 @@ fn encode_stored_v2_tree(
         }
     }
 
-    // Second pass: materialise each column as Vec<&serde_json::Value>
-    // (borrowed out of the parsed docs — no per-field clones).
-    // `__id` and `__seq_no` are hydrated from the top-level doc object.
     if std::env::var_os("BSH_DIAG_COLUMNS").is_some() {
         println!("tree cols: {col_order:?}");
     }
@@ -592,11 +499,6 @@ fn encode_stored_v2_tree(
     let mut columns: Vec<Vec<&serde_json::Value>> =
         vec![Vec::with_capacity(num_docs); col_order.len()];
 
-    // Present explicit `_source` nulls (issue #415): recorded as
-    // `(doc_ord, col_ix)` so decode can distinguish them from absent fields
-    // (both encode to a NULL column slot). `sort_source_columns` renumbers the
-    // column index for every record, so this path's discovery order need not
-    // match `encode_stored_v2_from_values_inner`'s.
     let mut present_nulls: Vec<(u32, u32)> = Vec::new();
     for (doc_idx, doc) in docs.iter().enumerate() {
         // __id and __seq_no
@@ -629,20 +531,6 @@ fn encode_stored_v2_tree(
 }
 
 /// P2.2 — columnar V2 encoder fed directly from already-parsed values.
-///
-/// `encode_stored_v2` re-parses the (potentially multi-MB) JSON array the
-/// flush path just serialised and clones every field into columns — ~10s
-/// of background-flush CPU per 1M docs.  When the flush already holds the
-/// parsed `_source` trees (the HTTP `_bulk` turbo path), this entry point
-/// builds the columns straight from them.
-///
-/// Contract: `stored_docs_json` MUST be the canonical serialisation of
-/// `docs` (`[{"_id":…,"_seq_no":…,"_source":…}, …]`, as built by
-/// `IndexStore::finalize_flush_with_publisher`).  It is used for the v1
-/// (LZ4) fallback on tiny segments and the final "never make things
-/// worse" size comparison, so the output is byte-identical to
-/// `encode_stored_v2(stored_docs_json)` — asserted by unit tests here and
-/// by the `XERJ_FLUSH_PARITY=1` runtime gate in the flush path.
 pub fn encode_stored_v2_from_values(
     stored_docs_json: &[u8],
     docs: &[(&str, u64, &serde_json::Value)],
@@ -730,16 +618,8 @@ fn encode_stored_v2_from_values_inner(
 
     static NULL: serde_json::Value = serde_json::Value::Null;
 
-    // Single pass over the docs: discover columns on first sight
-    // (backfilling NULLs for rows already consumed) and route each
-    // field value straight to its column.  The previous two-pass build
-    // (discover, then `obj.get(cname)` per column per doc) performed
-    // ~2× the map lookups — measured at ~115 ms per 31k-doc flush.
     let mut columns: Vec<Vec<&serde_json::Value>> =
         vec![Vec::with_capacity(num_docs), Vec::with_capacity(num_docs)];
-    // Present explicit `_source` nulls (issue #415) — see the sibling
-    // collection in `encode_stored_v2_at_level`. `wrap_stored_v3` sorts, so
-    // this path's per-doc key iteration order need not match that path's.
     let mut present_nulls: Vec<(u32, u32)> = Vec::new();
     for (i, (_, _, src)) in docs.iter().enumerate() {
         columns[0].push(&ids[i]);
@@ -747,16 +627,10 @@ fn encode_stored_v2_from_values_inner(
         if let Some(obj) = src.as_object() {
             for (key, val) in obj {
                 let cix = match col_seen.get(key.as_str()) {
-                    // A source field literally named `__id` / `__seq_no`
-                    // must NOT route into the synthetic columns (the
-                    // legacy fill loop skipped them too).
                     Some(&cix) if cix < 2 => continue,
                     Some(&cix) => cix,
                     None => {
                         let cix = col_order.len();
-                        // `col_seen` borrows the key from the doc's
-                        // source object (outlives this fn's locals);
-                        // `col_order` owns an independent clone.
                         col_seen.insert(key.as_str(), cix);
                         col_order.push(key.clone());
                         let mut fresh: Vec<&serde_json::Value> = Vec::with_capacity(num_docs);
@@ -769,9 +643,6 @@ fn encode_stored_v2_from_values_inner(
                     present_nulls.push((i as u32, cix as u32));
                 }
                 let col = &mut columns[cix];
-                // A duplicate key inside one object is impossible
-                // (serde Map), so len == i here means every earlier pad
-                // is in place — pad any gap, then push this doc's value.
                 col.resize(i, &NULL);
                 col.push(val);
             }
@@ -794,9 +665,6 @@ fn encode_stored_v2_from_values_inner(
         );
     }
 
-    // Flush-only entry point — pinned to the flush level, never the
-    // operator's (#318): raising the level here is the ingest regression
-    // documented on `STORED_ZSTD_LEVEL`.
     sort_source_columns(&mut col_order, &mut columns, &mut present_nulls);
 
     wrap_stored_v3(
@@ -814,14 +682,6 @@ fn encode_stored_v2_from_values_inner(
 
 /// The position every V2 builder emits a column in: the two synthetic
 /// columns first, then the `_source` keys in key order.
-///
-/// A `serde_json::Map` iterates key-sorted, so a builder that discovers
-/// columns over its documents sees each document's keys in order — but a
-/// field only the second document carries would then land after a field only
-/// the first one carries. Sorting the discovered tail makes the column list a
-/// property of the segment's schema instead of of which document happened to
-/// carry the field first, which is what keeps the three builders (tree,
-/// parsed values, row text) byte-identical to each other.
 fn sorted_column_order(col_order: &[String]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..col_order.len()).collect();
     order[2..].sort_by(|a, b| col_order[*a].cmp(&col_order[*b]));
@@ -830,9 +690,6 @@ fn sorted_column_order(col_order: &[String]) -> Vec<usize> {
 
 /// Reorder discovered columns into [`sorted_column_order`], carrying the
 /// per-column payloads and the `(doc, column)` present-null records with them.
-///
-/// A no-op (and no allocation) when discovery already produced that order,
-/// which is the common case: every document then carries the same fields.
 fn sort_source_columns<T>(
     col_order: &mut Vec<String>,
     columns: &mut Vec<Vec<T>>,
@@ -858,15 +715,6 @@ fn sort_source_columns<T>(
 
 /// Shared tail of the two V2 entry points: per-column codec selection +
 /// payload assembly + the v1-LZ4 "never make things worse" size net.
-///
-/// `stored_docs_json` is the canonical JSON-array serialisation used for
-/// the LZ4 size net; pass `None` to skip the net (used by the flush
-/// fast path on large segments where the columnar form always wins and
-/// serialising a multi-MB JSON array per flush is measurable CPU).
-///
-/// `long_effort_level` adds a second, higher-effort zstd candidate (LDM +
-/// explicit window) at that level for each JSON fallback column (see
-/// `RAW_LONG_LEVEL`) — force-merge only.
 fn encode_v2_columns(
     num_docs: usize,
     col_order: &[String],
@@ -888,15 +736,6 @@ fn encode_v2_columns(
 
 /// [`encode_v2_columns`] where some columns arrive as canonical JSON text
 /// per row instead of parsed values (#2917, see [`lazy_columns`]).
-///
-/// `json_columns[cix]` is `Some` for such a column, and `columns[cix]` is
-/// then an empty placeholder. A JSON column has at least one array or
-/// object row (its other rows may be scalars, #2427), so it would take
-/// neither the dictionary, cross-dep nor typed-int codec; it goes straight
-/// to CONSTANT, COPY_OF or the JSON
-/// fallback, whose input is the same `[row,row,…]` bytes `serde_json`
-/// writes for the parsed column. `json_columns` may be shorter than
-/// `columns` (missing = parsed column).
 fn encode_v2_columns_with_json(
     num_docs: usize,
     col_order: &[String],
@@ -911,10 +750,6 @@ fn encode_v2_columns_with_json(
     let prof = std::env::var_os("XERJ_PROF").is_some();
     let t_dict = std::time::Instant::now();
 
-    // Build dict-encoded form for each column as a stable side representation.
-    // `dict_encode(col)` returns Some((dict_entries, ids)) where ids[i] is the
-    // 1-based id (0 reserved for null, we add 1 here).  Returns None when
-    // the column has non-scalar values or unique-count exceeds DICT_MAX_CARDINALITY.
     let dict_encoded: Vec<Option<(Vec<serde_json::Value>, Vec<u32>)>> = columns
         .iter()
         .enumerate()
@@ -938,19 +773,9 @@ fn encode_v2_columns_with_json(
             if json_column(cix).is_some() {
                 return None;
             }
-            // Only integer columns may use the lossy i64 cross-dep path;
-            // float columns fall through to the lossless dict / raw path so
-            // fractional values (e.g. `0.010127`) survive intact.
             if !col_is_all_integer(col) {
                 return None;
             }
-            // Provable upper bound: with a source of ≤S dict entries, the
-            // mode table yields at most one hit-value per source id, so
-            // misses ≥ distinct(target) − S and det ≤ 1 − (D − S)/N.
-            // If D > N/10 + S the 0.90 determinism gate CANNOT pass for
-            // any admissible source — skip the whole O(sources × rows)
-            // probe.  This is what stops per-row-unique columns like
-            // `__seq_no` from paying a full cross-dep scan every flush.
             let target_distinct = dict_encoded[cix]
                 .as_ref()
                 .map(|(e, _)| e.len())
@@ -962,21 +787,6 @@ fn encode_v2_columns_with_json(
         })
         .collect();
 
-    // CYCLE BREAKER (2026-07, S1 root cause): `best_cross_dep_source`
-    // admits ANY dict-encodable column as a source — including integer
-    // columns that are themselves about to be CrossDep-encoded.  Two
-    // mutually-deterministic low-cardinality integer columns (e.g.
-    // `a = i%5`, `b = (i%5)*7`) each picked the other as source, writing
-    // a dependency CYCLE to disk that `decode_stored_v2` can never
-    // resolve ("cross_dep src not resolved") — the whole stored section
-    // became undecodable and the merge loss-amplifier destroyed every
-    // doc in the segment.  Fix: any column chosen as a CrossDep SOURCE
-    // must materialise in decode pass 1, so clear its OWN cross_dep_src
-    // (it falls back to DictBitpack — it is dict-encodable and
-    // ≤ CROSS_DEP_MAX_SRC_CARDINALITY ≤ DICT_MAX_CARDINALITY by
-    // admission, so the compression give-up is negligible).  This
-    // structurally rules out cycles AND multi-hop forward chains: every
-    // surviving CrossDep target's source is a pass-1 codec.
     let cross_dep_src: Vec<Option<usize>> = {
         let chosen_sources: rustc_hash::FxHashSet<usize> =
             cross_dep_src.iter().flatten().copied().collect();
@@ -995,15 +805,6 @@ fn encode_v2_columns_with_json(
     let cross_us = t_cross.elapsed().as_micros();
     let t_cols = std::time::Instant::now();
 
-    // COPY_OF candidates (#1038): a later column byte-identical to an
-    // earlier one stores a 4-byte reference instead of its own payload —
-    // on the size harness `_id` and the `doc_id` `_source` field echo the
-    // same strings, costing 2 × 54 KB where one suffices.  Digest first,
-    // then FULLY verify the pair before trusting it (a hash collision that
-    // slipped through would corrupt decode).  Only columns NOT already
-    // claimed as cross-dep sources may become the copy target — a COPY_OF
-    // column materialises by reference and must not be anyone's dependency
-    // root.
     let column_digests: Vec<u64> = columns
         .iter()
         .enumerate()
@@ -1038,14 +839,6 @@ fn encode_v2_columns_with_json(
         }
     }
 
-    // Pick a codec per column and build its payload.
-    // Assemble the V2 payload as the columns are encoded (#2917): each
-    // column's payload is appended and freed before the next column is
-    // encoded, so the blob never sits beside every column's payload at
-    // once. ZBS4 magic only when something in it needs a ZBS2 reader's
-    // parser to behave differently; otherwise the bytes are exactly what
-    // an older build would have written. The magic is patched in once the
-    // last column has been encoded.
     let mut out: Vec<u8> = Vec::with_capacity(4 + 8);
     out.extend_from_slice(STORED_V2_MAGIC);
     out.write_u32::<LittleEndian>(num_docs as u32).unwrap();
@@ -1070,9 +863,6 @@ fn encode_v2_columns_with_json(
         append_payloads(&mut out, &mut col_payloads);
         let col = &columns[cix];
 
-        // CONSTANT → COPY_OF → CROSS_DEP → DICT_BITPACK (raced against
-        // TYPED_INT by measured size) → TYPED_INT vs the JSON fallbacks →
-        // LZ4_JSON/RAW_JSON (with the merge-path effort chooser).
         if let Some(json) = json_column(cix) {
             // #2917: an array/object column held as row text. Same codec
             // order as below, minus the codecs no such column can take.
@@ -1120,13 +910,6 @@ fn encode_v2_columns_with_json(
             && all_scalar_dict_entries(entries)
         {
             let dict_payload = encode_dict_bitpack(entries, ids, level);
-            // A dict-eligible integer column races TYPED_INT against the
-            // dict payload and keeps the smaller (#1038): a few hundred
-            // distinct monotone values pay full JSON text for their dict
-            // entries but ~1 bit/value as packed lanes — the same
-            // measured-chooser rule the `.dv` ZNV2 codec uses.  TYPED_INT
-            // materialises in decode pass 1, so a column serving as a
-            // CrossDep source may take it freely.
             if let Some(typed) = encode_typed_int(col)
                 && typed.len() + 8 < dict_payload.len()
             {
@@ -1137,10 +920,6 @@ fn encode_v2_columns_with_json(
             col_payloads.push((cname.clone(), ColCodec::DictBitpack as u8, dict_payload));
             continue;
         }
-        // Fallback candidates, computed once and shared with the TYPED_INT
-        // size check below: zstd over a JSON-array of the column's values
-        // (plus, on the merge path, the long-effort form) vs LZ4 over the
-        // same bytes.
         let col_json = serde_json::to_vec(col).unwrap_or_default();
         let zstd_payload =
             zstd::encode_all(Cursor::new(&col_json), level).unwrap_or_else(|_| col_json.clone());
@@ -1156,12 +935,6 @@ fn encode_v2_columns_with_json(
         let lz4_payload = lz4_flex::compress_prepend_size(&col_json);
 
         if let Some(payload) = encode_typed_int(col) {
-            // All-integer column: FOR bit-packed blocks beat textual JSON
-            // whenever the values do not repeat enough for DICT (monotone
-            // ids, counters, timestamps).  The dict path above already had
-            // its chance, so a smaller typed payload is a genuine win —
-            // verify by size rather than trust, same rule as the .dv ZNV2
-            // chooser.
             let best_json_len = zstd_payload.len().min(lz4_payload.len() + 1);
             if payload.len() + 8 < best_json_len {
                 col_payloads.push((cname.clone(), ColCodec::TypedInt as u8, payload));
@@ -1201,12 +974,6 @@ fn encode_v2_columns_with_json(
         );
     }
 
-    // If v1 LZ4 would have been smaller, use it instead.  This is the
-    // "never make things worse" safety net that mirrors cz's per-column
-    // best-of-codec picker.  #2917: a large input is first sized chunk by
-    // chunk (`v1_lz4_may_be_smaller`), so the whole v1 blob is only built
-    // when it could win; on a 723 MB force-merge input it was a ~420 MB
-    // allocation beside a 230 MB columnar blob, every time, to be dropped.
     if let Some(json) = stored_docs_json
         && v1_lz4_may_be_smaller(json, out.len())
     {
@@ -1226,14 +993,6 @@ const V1_LZ4_CHECK_CHUNK: usize = 4 * 1024 * 1024;
 
 /// Whether the v1 LZ4 blob of `json` (`encode_stored_lz4`) could be smaller
 /// than a `columnar_len`-byte columnar blob (#2917).
-///
-/// `true` means "build it and compare exactly", as before. `false` only when
-/// chunked LZ4 sizes show it cannot win: the summed chunk sizes, less a
-/// generous allowance for the matches chunking loses (128 KiB per chunk,
-/// twice the LZ4 window, plus 1/16 of the total), still reach
-/// `columnar_len`. Inputs of one chunk or less always compare exactly, so
-/// flush-sized sections keep the old check byte for byte. Stops as soon as
-/// the running sum settles it.
 fn v1_lz4_may_be_smaller(json: &[u8], columnar_len: usize) -> bool {
     if json.len() <= V1_LZ4_CHECK_CHUNK {
         return true;
@@ -1264,10 +1023,6 @@ fn v1_lz4_may_be_smaller(json: &[u8], columnar_len: usize) -> bool {
 /// LZ4/v1 fallback (`encode_v2_columns`'s "never make things worse" net)
 /// stores `_source` verbatim and therefore never drops nulls. This keeps
 /// every null-free segment byte-identical ZBS2 (flush-parity contract).
-///
-/// Layout: `[b"ZBS3"][u32 count][ (u32 doc_ord, u32 col_ix) × count ][ ZBS2 blob ]`.
-/// `present_nulls` is sorted here so the two V2 encoders — which discover
-/// nulls in different orders — emit byte-identical bytes.
 fn wrap_stored_v3(zbs2: Vec<u8>, mut present_nulls: Vec<(u32, u32)>) -> Vec<u8> {
     if present_nulls.is_empty() || !is_columnar_stored_magic(&zbs2) {
         return zbs2;
@@ -1322,9 +1077,6 @@ fn split_stored_v3(bytes: &[u8]) -> Result<StoredV3Parts<'_>> {
 }
 
 /// Decode a stored section written by any supported codec version.
-///
-/// Returns the canonical JSON-array payload that every upstream caller
-/// expects (`[{"_id", "_seq_no", "_source": {...}}, ...]`).
 pub fn decode_stored(bytes: &[u8]) -> Result<Vec<u8>> {
     decode_stored_inner(bytes, true)
 }
@@ -1339,11 +1091,6 @@ pub fn decode_stored_preserving_derived(bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Decode for a merge that re-encodes the documents (#1122/#2433).
-///
-/// By default stripped rows stay stripped ([`decode_stored_preserving_derived`]).
-/// With `XERJ_STORE_SEMANTIC_VECTORS` set the rows are rehydrated instead, so
-/// the merged segment stores full vectors: that is how `force_merge` restores
-/// vectors written before the opt-out was turned on.
 pub fn decode_stored_for_rewrite(bytes: &[u8]) -> Result<Vec<u8>> {
     decode_stored_inner(bytes, derived_vectors::store_vectors_opt_out())
 }
@@ -1381,13 +1128,6 @@ fn decode_stored_inner(bytes: &[u8], rehydrate: bool) -> Result<Vec<u8>> {
 }
 
 /// Column-projected decode over any supported stored payload (#950).
-///
-/// Same dispatch as `decode_stored` (V3-wrapped or bare V2), but decodes
-/// ONLY the requested columns instead of materialising the whole segment.
-/// The engine's id-position map needs one string per row; running the full
-/// decoder for it cost a transient `serde_json::Value` universe per segment
-/// (~10-20x the JSON text).  Legacy LZ4/raw sections return `NotV2` so the
-/// caller can fall back to the compatibility decoder.
 pub fn decode_stored_projection(
     bytes: &[u8],
     requested: &[&str],
@@ -1401,12 +1141,6 @@ pub fn decode_stored_projection(
 
 /// Conservative retained-size bound for the canonical stored bytes plus the
 /// `(start, end)` row-offset table used by the engine's `StoredSlices`.
-///
-/// This reads only framing metadata. It never decompresses a column or
-/// materialises a `serde_json::Value`, so publish-time cache admission can
-/// fail closed *before* paying the full ZBS2 expansion. `Ok(None)` means a
-/// zstd frame omitted its content-size field and therefore has no trustworthy
-/// finite bound in the current format.
 pub fn stored_slices_retained_upper_bound(bytes: &[u8], expected_docs: u64) -> Result<Option<u64>> {
     const STORED_SLICES_STRUCT_OVERHEAD: u64 = 64;
     const OFFSET_BYTES: u64 = 8;
@@ -1416,12 +1150,6 @@ pub fn stored_slices_retained_upper_bound(bytes: &[u8], expected_docs: u64) -> R
         .and_then(|size| size.checked_add(STORED_SLICES_STRUCT_OVERHEAD))
         .ok_or_else(|| StorageError::Other(anyhow::anyhow!("stored retained bound overflow")))?;
 
-    // ZBS3 (#538): a present-null sidecar wrapping an unchanged ZBS2 blob.
-    // Route it through the columnar estimator on the inner ZBS2 blob rather than
-    // the compressed-bytes fallback below (which would badly UNDER-estimate the
-    // re-inflated JSON). The inner ZBS2 bound already over-counts every row's
-    // key name (`rows × (name+2)`) and a >=4-byte value per row, so the sparse
-    // `"<name>":null` cells that ZBS3 decode re-inserts are already within it.
     if bytes.len() >= 4 && &bytes[..4] == STORED_V3_MAGIC {
         let (_present_nulls, inner) = split_stored_v3(bytes)?;
         return stored_slices_retained_upper_bound(inner, expected_docs);
@@ -1448,18 +1176,12 @@ pub fn stored_slices_retained_upper_bound(bytes: &[u8], expected_docs: u64) -> R
             )));
         }
         let rows = expected_docs;
-        // Canonical wrapper punctuation, `_id`, `_seq_no`, `_source`, commas,
-        // colons and braces fit well below 64 bytes per row. This deliberately
-        // over-counts empty/null fields.
         let mut bound = rows
             .checked_mul(64)
             .and_then(|size| size.checked_add(2))
             .ok_or_else(|| {
                 StorageError::Other(anyhow::anyhow!("v2 decoded-size bound overflow"))
             })?;
-        // Per-column value bounds in directory order, so COPY_OF can reuse its
-        // source's bound (the writer only references earlier columns; anything
-        // else fails closed instead of under-counting).
         let mut column_value_bounds: Vec<u64> = Vec::with_capacity(directory.columns.len());
         for column in &directory.columns {
             let value_bound = match column.codec {
@@ -1486,9 +1208,6 @@ pub fn stored_slices_retained_upper_bound(bytes: &[u8], expected_docs: u64) -> R
                     else {
                         return Ok(None);
                     };
-                    // Every row is either null (4 bytes) or one dictionary
-                    // entry. No entry can be longer than the complete
-                    // dictionary JSON payload.
                     dictionary_bytes.max(4).checked_mul(rows).ok_or_else(|| {
                         StorageError::Other(anyhow::anyhow!("dict decoded-size bound overflow"))
                     })?
@@ -1502,11 +1221,6 @@ pub fn stored_slices_retained_upper_bound(bytes: &[u8], expected_docs: u64) -> R
                 ColCodec::TypedInt => rows.checked_mul(20).ok_or_else(|| {
                     StorageError::Other(anyhow::anyhow!("typed-int decoded-size bound overflow"))
                 })?,
-                // COPY_OF materialises exactly its source column's values, so
-                // its bound IS the source's — already computed above (the
-                // writer only references earlier pass-1 columns).  A
-                // self/forward reference is not encoder-producible; the
-                // estimator fails closed on one rather than under-count.
                 ColCodec::CopyOf => {
                     let src_ix = copy_of_source_index(column.payload)?;
                     *column_value_bounds.get(src_ix).ok_or_else(|| {
@@ -1691,9 +1405,6 @@ fn dict_json_content_size(payload: &[u8], num_docs: usize) -> Result<Option<u64>
 }
 
 /// Values decoded from a requested subset of a ZBS2 stored section.
-///
-/// Column names use their on-disk names: `_id` and `_seq_no` are `__id` and
-/// `__seq_no`; source fields retain their original top-level names.
 #[derive(Debug, PartialEq)]
 pub struct StoredV2Projection {
     pub num_docs: usize,
@@ -1754,10 +1465,6 @@ pub enum StoredV2KnnProjectionResult {
 }
 
 /// Parse and validate the complete ZBS2 directory without decoding payloads.
-///
-/// Keeping framing validation separate from payload decoding allows callers
-/// to skip large unrelated columns while retaining the full decoder's
-/// truncation, UTF-8 and codec-id checks.
 fn parse_v2_directory(body: &[u8]) -> Result<V2Directory<'_>> {
     let mut cur = Cursor::new(body);
     let num_docs = cur
@@ -1857,9 +1564,6 @@ pub fn stored_v2_source_column_names(bytes: &[u8]) -> Result<Option<Vec<String>>
         .filter(|column| column.name != "__id" && column.name != "__seq_no")
         .map(|column| column.name.to_string())
         .collect();
-    // #1122/#2433: derived semantic vectors may be stripped from every row
-    // and so have no column; they are still `_source` fields a projection
-    // can ask for (the row decoders rebuild them).
     let targets: Vec<String> = names
         .iter()
         .filter_map(|name| derived_vectors::metadata_target(name))
@@ -1876,10 +1580,6 @@ pub fn stored_v2_source_column_names(bytes: &[u8]) -> Result<Option<Vec<String>>
 }
 
 /// Decode only named columns from a V2 stored section.
-///
-/// This API does not change `decode_stored` or any engine behavior. It is the
-/// storage primitive for consumers that can operate on selected columns
-/// without reconstructing every `_source` object.
 pub fn decode_stored_v2_projection(
     bytes: &[u8],
     requested: &[&str],
@@ -1910,9 +1610,6 @@ fn decode_cross_dep_body(payload: &[u8], num_docs: usize) -> Result<Vec<u8>> {
     if payload.is_empty() {
         return Err(StorageError::Other(anyhow::anyhow!("cross_dep empty")));
     }
-    // A source dictionary cannot contain more entries than source rows.
-    // Each mode costs 8 bytes and each row contributes at most one
-    // (u32-delta, i64-zigzag) exception of at most 15 bytes.
     let max_body = num_docs
         .checked_mul(23)
         .and_then(|row_bytes| 12usize.checked_add(row_bytes))
@@ -2004,9 +1701,6 @@ fn decode_projected_column<'a>(
         ColCodec::Constant => decode_constant(column.payload, directory.num_docs)?,
         ColCodec::DictBitpack => decode_dict_bitpack(column.payload, directory.num_docs)?,
         ColCodec::TypedInt => decode_typed_int(column.payload, directory.num_docs)?,
-        // COPY_OF references an earlier column; the recursion (guarded by
-        // `visiting`/`depth` exactly like CrossDep's) materialises it and
-        // the clone IS this column's value vector.
         ColCodec::CopyOf => {
             let src_ix = copy_of_source_index(column.payload)?;
             decode_projected_column(src_ix, directory, decoded, visiting, depth + 1)?.clone()
@@ -2070,10 +1764,6 @@ impl<'de> serde::de::Visitor<'de> for TypedVectorRowsVisitor<'_> {
             let Some(value) = seq.next_element::<serde_json::Value>()? else {
                 return Err(serde::de::Error::custom("vector column ended early"));
             };
-            // Null is a supported absence. A packed `xerj:f32:` string is the
-            // retained embedding form (#1940); a number array is the form
-            // segments wrote before that. Anything else cannot be scored as
-            // a vector and drops the whole column to the stored-document scan.
             let typed = if value.is_null() {
                 None
             } else {
@@ -2643,19 +2333,6 @@ fn knn_projection_with_identity(
 /// emitted). Same canonical `[{"_id","_seq_no","_source":{…}}, …]` framing,
 /// with the dropped fields absent from every `_source` — byte-identical to
 /// running `decode_stored` and deleting those keys.
-///
-/// A column that is not kept is not decompressed at all, unless a kept
-/// `COPY_OF` / `CROSS_DEP` column is derived from it, in which case it is
-/// decoded as a dependency and still left out of the output.
-///
-/// #2427: a brute stored scan decoded EVERY column of a cold segment to
-/// evaluate a lexical query, and on a semantic_text corpus the generated
-/// embedding companions (`*_vector`, `*_vector_chunks`, passage metadata)
-/// are ~85% of the decoded bytes and of the transient peak (a 20k-doc
-/// segment: 342 MB decoded, ~720 MB peak, ~600 MB of it vectors).
-///
-/// `Ok(None)` for a legacy (non-columnar) section; the caller falls back to
-/// [`decode_stored`].
 pub fn decode_stored_keeping(bytes: &[u8], keep: &dyn Fn(&str) -> bool) -> Result<Option<Vec<u8>>> {
     if bytes.len() >= 4 && &bytes[..4] == STORED_V3_MAGIC {
         let (present_nulls, inner) = split_stored_v3(bytes)?;
@@ -2722,17 +2399,6 @@ fn decode_stored_v2_filtered(
         entries.push((name, codec, payload));
     }
 
-    // #2422: the columns are independent zstd/JSON streams, so decode them
-    // in parallel. One embedding column (`*_vector_chunks`) is ~30% of a
-    // 100 MB autoindex section's decode; serially every other column queued
-    // behind it on the first (cold) search of a segment. Errors surface in
-    // column order, as the serial loop reported them.
-    // #2427: which columns are emitted, and which must be decoded (the
-    // emitted ones plus whatever a kept COPY_OF / CROSS_DEP derives from).
-    // #1122/#2433: rows whose derived semantic vectors were stripped get
-    // them rebuilt from the text. A reader that keeps those vectors needs
-    // every column decoded (the text and metadata they derive from); the
-    // `allowed` set then trims the rebuilt row back to what `keep` asked.
     let has_metadata = rehydrate
         && entries
             .iter()
@@ -2796,10 +2462,6 @@ fn decode_stored_v2_filtered(
             }
         }
     }
-    // #2917: without derived-vector rehydration, a JSON column is written
-    // back out row by row exactly as it was stored, so it is split into row
-    // slices of its decompressed text instead of being parsed into one
-    // `Value` per row (a 1024-d vector row is 1024 `Value`s).
     let rows_as_text = !wants_derived && !force_value_decode();
     let decoded: Vec<Result<DecodedColumn>> = {
         use rayon::prelude::*;
@@ -2827,12 +2489,6 @@ fn decode_stored_v2_filtered(
                     ColCodec::Constant => decode_constant(payload, num_docs)?,
                     ColCodec::DictBitpack => decode_dict_bitpack(payload, num_docs)?,
                     ColCodec::TypedInt => decode_typed_int(payload, num_docs)?,
-                    // CROSS_DEP and COPY_OF both require their source column
-                    // to be materialised first.  We emit a placeholder here
-                    // and revisit both in the deferred fixpoint below —
-                    // COPY_OF is written with an earlier pass-1 source by
-                    // construction, but decode treats a crafted segment's
-                    // references the same way instead of trusting that.
                     ColCodec::CopyOf | ColCodec::CrossDep => {
                         let (key, value) = match codec {
                             ColCodec::CopyOf => (
@@ -2890,23 +2546,6 @@ fn decode_stored_v2_filtered(
         }
     }
 
-    // Second pass: resolve deferred CROSS_DEP columns now that the pass-1
-    // source columns are materialised.
-    //
-    // FIXPOINT (2026-07, S1 decode hardening): the old resolver was a
-    // SINGLE sweep in column-index order — a CrossDep column whose source
-    // was a LATER CrossDep column (forward reference) failed with
-    // "cross_dep src not resolved" and the entire stored section became
-    // undecodable, which the merge path then amplified into wholesale doc
-    // loss.  Now we sweep repeatedly, resolving every column whose source
-    // has materialised, until either all are resolved or a sweep makes no
-    // progress.  No-progress means a true dependency CYCLE on disk
-    // (mathematically unrecoverable — the mode tables of both columns
-    // reference each other's values); we return a hard error so callers
-    // (e.g. the merge loss-firewall) PRESERVE the segment instead of
-    // dropping its docs.  The encode-side cycle breaker stops new cycles
-    // from being written; this loop recovers forward-chain segments
-    // already on disk.
     let col_name_to_ix: HashMap<String, usize> = col_names
         .iter()
         .enumerate()
@@ -2983,18 +2622,6 @@ fn decode_stored_v2_filtered(
     let id_col_ix = col_name_to_ix.get("__id").copied().unwrap_or(0);
     let seq_col_ix = col_name_to_ix.get("__seq_no").copied().unwrap_or(1);
 
-    // #950: serialise one document at a time straight into the output
-    // buffer.  The previous shape accumulated ALL rows as a second full
-    // `Value` universe (`out_docs: Vec<Value>` built by `.cloned()` out of
-    // `col_data`) only to hand it to `serde_json::to_vec` and drop it — a
-    // transient the size of the whole column materialisation AGAIN, sitting
-    // on every stored warm/fetch path (heap-profiled at 6.1 GiB live on the
-    // #950 corpus server).  Per-row serialisation keeps the peak at
-    // `col_data` + one document and is byte-identical: same compact
-    // formatter, same `[doc,doc,...]` array framing as `to_vec(&Vec<Value>)`.
-    // The reserve is a floor, not the final size — it exists so a corrupt
-    // `num_docs` fails as an error instead of an abort, like the row reserve
-    // it replaces.
     let mut out: Vec<u8> = Vec::new();
     out.try_reserve_exact(num_docs.saturating_mul(16).saturating_add(2))
         .map_err(|error| {
@@ -3003,13 +2630,6 @@ fn decode_stored_v2_filtered(
             ))
         })?;
     out.push(b'[');
-    // #2422: rows are independent, so serialise them in parallel row chunks
-    // and append the chunks in order — byte-identical to the serial loop.
-    // Each cell is moved out of `col_data` (it is used exactly once) instead
-    // of cloned: the clone of every embedding array was half the reassembly
-    // cost, and moving lets each row's memory go as soon as it is written.
-    // Chunks are produced in bounded waves so the transient buffers stay a
-    // small fraction of the output rather than a second full copy (#950).
     const ROWS_PER_CHUNK: usize = 256;
     let n_chunks = num_docs.div_ceil(ROWS_PER_CHUNK);
     let mut per_chunk: Vec<Vec<&mut [serde_json::Value]>> = (0..n_chunks)
@@ -3047,12 +2667,6 @@ fn decode_stored_v2_filtered(
                             buf.push(b',');
                         }
                         if rows_as_text {
-                            // #2917: write the row directly — the same bytes
-                            // `to_writer` gives for the map built below
-                            // (compact, `_id`/`_seq_no`/`_source`, source
-                            // keys in column order), without the per-row
-                            // `Value` tree. `allowed` is only set with
-                            // `wants_derived`, which takes the map path.
                             let mut write_cell = |buf: &mut Vec<u8>, cix: usize, force: bool| {
                                 if let Some(rows) = col_text[cix].as_ref() {
                                     let text = rows.row(d).filter(|t| *t != b"null");
@@ -3119,9 +2733,6 @@ fn decode_stored_v2_filtered(
                             if !v.is_null() {
                                 source_map.insert(name.clone(), v);
                             } else if present_null_set.contains(&(d as u32, cix as u32)) {
-                                // Present explicit null (#415): re-insert in
-                                // column order, as opposed to an absent
-                                // field, which stays dropped.
                                 source_map.insert(name.clone(), serde_json::Value::Null);
                             }
                         }
@@ -3166,13 +2777,6 @@ fn decode_stored_v2_filtered(
 /// True iff every non-null value in the column is a numeric *integer*
 /// (`as_i64`/`as_u64`), i.e. nothing would be lost by routing it through
 /// the i64 mode-table / cross-dependency path.
-///
-/// The cross-dep codec models the column as `i64` mode values plus i64
-/// exceptions, so any value carrying a fractional component (`0.010127`)
-/// would be truncated to its integer part and silently corrupt the stored
-/// `_source`.  A column that contains even one non-integer float must skip
-/// the numeric optimization entirely and fall back to the lossless dict /
-/// raw-JSON path, which preserves the exact `serde_json::Value`.
 fn col_is_all_integer<B: std::borrow::Borrow<serde_json::Value>>(col: &[B]) -> bool {
     let mut saw_num = false;
     for v in col {
@@ -3180,9 +2784,6 @@ fn col_is_all_integer<B: std::borrow::Borrow<serde_json::Value>>(col: &[B]) -> b
         if v.is_null() {
             continue;
         }
-        // Only true JSON integers qualify; floats (even integer-valued
-        // ones like `10.0`) are left for the lossless path so their exact
-        // representation round-trips.
         if v.as_i64().is_none() && v.as_u64().is_none() {
             return false;
         }
@@ -3200,14 +2801,6 @@ fn all_scalar_dict_entries(entries: &[serde_json::Value]) -> bool {
 /// Build a dictionary representation `(entries, ids)` where:
 /// * `entries[0..entries.len()]` are unique values in first-seen order
 /// * `ids[i] = index_of_value(col[i])`; `null` values get id = `entries.len()` (reserved)
-///
-/// Returns `None` if the column contains any non-scalar (object/array) value
-/// or if the unique-count explodes beyond the cap.
-/// Typed dictionary key — replaces the old `v.to_string()` keying, which
-/// allocated a fresh String per CELL (13 columns × 31k rows ≈ 400k allocs
-/// per flush segment).  Strings are borrowed straight from the column;
-/// numbers are keyed by their exact serde variant so `1`, `1.0` and
-/// `"1"` stay distinct exactly as their serialized forms did.
 #[derive(PartialEq, Eq, Hash)]
 enum DictKey<'a> {
     Str(&'a str),
@@ -3237,18 +2830,9 @@ fn dict_key(v: &serde_json::Value) -> Option<DictKey<'_>> {
 fn dict_encode_column<'a, B: std::borrow::Borrow<serde_json::Value>>(
     col: &'a [B],
 ) -> Option<(Vec<serde_json::Value>, Vec<u32>)> {
-    // FxHashMap: this map sees one lookup per row per column at flush
-    // time (~400k per 31k-doc segment); SipHash was measurable there and
-    // the keys are the tenant's own field values (no HashDoS surface).
     let mut map: rustc_hash::FxHashMap<DictKey<'a>, u32> = rustc_hash::FxHashMap::default();
     let mut entries: Vec<serde_json::Value> = Vec::new();
     let mut ids: Vec<u32> = Vec::with_capacity(col.len());
-    // Early abort for id-like columns: if the first `UNIQUE_PREFIX_ABORT`
-    // non-null values are ALL distinct (`__id` on auto-id bulk, UUIDs…),
-    // no dictionary ≤ DICT_MAX_CARDINALITY can emerge from ≤ 65k rows
-    // worth scanning — bail before cloning thousands of entries.  A
-    // column that merely starts diverse (e.g. timestamps) repeats within
-    // this window and is unaffected.
     const UNIQUE_PREFIX_ABORT: usize = 8_192;
     let mut non_null = 0usize;
     for v in col {
@@ -3271,12 +2855,6 @@ fn dict_encode_column<'a, B: std::borrow::Borrow<serde_json::Value>>(
             return None;
         }
         if entries.len() > DICT_MAX_CARDINALITY {
-            // Above the payload cap: both the DICT_BITPACK pick in
-            // `encode_v2_columns` and the cross-dep source filter reject
-            // dictionaries larger than DICT_MAX_CARDINALITY, so building
-            // one bigger than that (the old cap was 4×) was pure wasted
-            // work — e.g. the per-doc-unique `__id` column cloned ~31k
-            // Values per flush segment only to be discarded.
             return None;
         }
     }
@@ -3316,13 +2894,6 @@ fn best_cross_dep_source<B: std::borrow::Borrow<serde_json::Value>>(
             continue;
         }
 
-        // Sampled prefilter: tally only the first `SAMPLE` rows first.
-        // Cross-dep is a codec CHOICE — a false negative here just means
-        // the column keeps its dict/zstd codec (identical decode), so a
-        // cheap sample with a slightly relaxed threshold is safe.  The
-        // full O(rows) tally (below) runs only for sources that pass,
-        // which cuts the per-flush cross-dep probe from ~110 ms to ~5 ms
-        // on non-deterministic corpora (the common case).
         const SAMPLE: usize = 2048;
         const SAMPLE_SLACK: f64 = 0.05;
         if target_col.len() > SAMPLE * 2 {
@@ -3335,10 +2906,6 @@ fn best_cross_dep_source<B: std::borrow::Borrow<serde_json::Value>>(
             }
         }
 
-        // Full single-pass tally.  The number of rows matching their
-        // source-id's mode equals Σ_sid max_count(tally[sid]) — no second
-        // row scan needed (the old two-pass version re-walked every row
-        // against `mode_pick`, doubling the cost for an identical result).
         match cross_dep_determinism(target_col, ids) {
             Some(det) if det >= CROSS_DEP_MIN_DETERMINISM => return Some(src_ix),
             _ => {}
@@ -3463,10 +3030,6 @@ fn column_digest<B: std::borrow::Borrow<serde_json::Value>>(col: &[B]) -> u64 {
 /// bit-packed blocks — `[width][zigzag-varint min][payload 128×w/8]`, width
 /// 0 meaning a constant block with no payload (the ZPS2 `.post` framing;
 /// see #1041) — plus a zigzag-varint delta residual.
-///
-/// `None` when the column holds anything but integers/nulls, or when the
-/// value spread does not fit 32 bits after subtracting the frame minimum
-/// (such columns keep the JSON fallback — no width-64 lanes in v1).
 fn encode_typed_int<B: std::borrow::Borrow<serde_json::Value>>(col: &[B]) -> Option<Vec<u8>> {
     let mut values: Vec<i64> = Vec::with_capacity(col.len());
     let mut bitmap = vec![0u8; col.len().div_ceil(8)];
@@ -3515,9 +3078,6 @@ fn encode_typed_int<B: std::borrow::Borrow<serde_json::Value>>(col: &[B]) -> Opt
         i += TYPED_INT_BLOCK;
     }
 
-    // Residual: zigzag-varint deltas, chained from 0 like the CROSS_DEP
-    // exceptions (fewer than 128 values, so the chain cannot overflow i64
-    // for any realistic column — checked_sub guards the block path above).
     let mut prev = 0i64;
     for &v in &values[i..] {
         let delta = v.checked_sub(prev)?;
@@ -3701,9 +3261,6 @@ fn try_long_effort_zstd_at(col_json: &[u8], plain: Vec<u8>, long_level: i32) -> 
 
 fn encode_dict_bitpack(entries: &[serde_json::Value], ids: &[u32], level: i32) -> Vec<u8> {
     let dict_count = entries.len();
-    // Reserve one extra id for null → dict_count (which might be past the
-    // packed range, so we allocate `bit_width` large enough for dict_count
-    // inclusive).
     let max_id = dict_count as u32;
     let bit_width = if max_id == 0 {
         1
@@ -3829,9 +3386,6 @@ fn encode_cross_dep<B: std::borrow::Borrow<serde_json::Value>>(
         None => return (Vec::new(), false),
     };
 
-    // Recompute the mode table for just the subset.  We need:
-    //   mode[src_id] = most frequent target i64
-    //   exceptions  = list of (doc_ord, target_i64) where row deviates
     let dict_count = match &dict_encoded[src_ix] {
         Some((e, _)) => e.len(),
         None => return (Vec::new(), false),
@@ -3856,9 +3410,6 @@ fn encode_cross_dep<B: std::borrow::Borrow<serde_json::Value>>(
     for (row, t) in target_col.iter().enumerate() {
         let t = t.borrow();
         let Some(tv) = t.as_i64().or_else(|| t.as_f64().map(|f| f as i64)) else {
-            // Null / non-numeric — emit as exception with sentinel i64::MIN+1 ? No,
-            // simpler: mark with i64::MIN via sentinel tuple, but we cannot
-            // distinguish, so encode using i64::MIN+1 meaning "null" in the decoder.
             exceptions.push((row as u32, i64::MIN + 1));
             continue;
         };
@@ -3905,12 +3456,6 @@ fn encode_cross_dep<B: std::borrow::Borrow<serde_json::Value>>(
 }
 
 /// Decode one deferred CROSS_DEP column.
-///
-/// Returns `Ok(None)` when the SOURCE column is itself a still-deferred
-/// CROSS_DEP placeholder — the fixpoint loop in `decode_stored_v2` retries
-/// it on the next round once the source has materialised.  (Pre-2026-07
-/// this case was a hard error inside a single-pass resolver: any forward
-/// reference or cycle made the whole stored section undecodable.)
 fn decode_cross_dep(
     payload: &[u8],
     num_docs: usize,
@@ -4496,9 +4041,6 @@ mod tests {
     /// on a columnar/merged segment `{"a":..,"b":null}` silently loses `b`.
     #[test]
     fn v2_columnar_preserves_explicit_null_source_keys() {
-        // Low-cardinality docs so the columnar codec wins over the LZ4 fallback
-        // and we exercise the ZBS2 path where the loss happens. doc-0 carries a
-        // *present* explicit null `b`; the rest omit `b` entirely.
         let mut docs: Vec<serde_json::Value> = Vec::new();
         docs.push(json!({ "_id": "0", "_seq_no": 0, "_source": { "a": "x", "b": null } }));
         for i in 1..400u64 {
@@ -4546,9 +4088,6 @@ mod tests {
 
     #[test]
     fn v3_present_null_encoders_are_byte_identical() {
-        // #415 flush-parity: the JSON re-parse path and the from-values path
-        // must emit byte-identical ZBS3, including the sorted present-null
-        // sidecar, even though they discover the nulls in different orders.
         let docs: Vec<serde_json::Value> = (0..400u64)
             .map(|i| {
                 if i % 7 == 0 {
@@ -4700,13 +4239,6 @@ mod tests {
 
     #[test]
     fn v3_retained_bound_routes_through_inner_zbs2_estimator() {
-        // #538: a null-bearing segment is ZBS3. Its retained upper bound must be
-        // computed via the columnar estimator on the inner ZBS2 blob — NOT the
-        // compressed-bytes fallback (which would badly under-estimate the
-        // re-inflated JSON). Assert the ZBS3 bound equals the inner ZBS2 bound;
-        // this fails-before with the pre-#538 code, where a ZBS3 blob hit the
-        // else branch and returned ~compressed bytes.len(). Robust whether the
-        // estimator is finite or fails closed (Some==Some or None==None).
         let docs: Vec<serde_json::Value> = (0..400u64)
             .map(|i| {
                 if i % 5 == 0 {
@@ -5728,13 +5260,6 @@ mod tests {
 
     #[test]
     fn v2_preserves_float_column_at_scale() {
-        // Regression for the silent-data-loss defect: a float column that is
-        // strongly determined by a low-cardinality keyword column used to be
-        // routed through the i64 cross-dep optimization, which truncated
-        // every `f64` to its integer part (0.010127 -> 0) once the segment
-        // was large enough for the optimization to kick in.  The float column
-        // must now round-trip exactly while a sibling integer column stays a
-        // genuine integer (cross-dep still allowed for integers).
         let categories = ["a", "b", "c", "d", "e"];
         let costs = [0.0017_f64, 0.019, 0.5, 0.010127, 12.3456];
         let counts = [1_i64, 2, 3, 4, 5];
@@ -5953,10 +5478,6 @@ mod tests {
     /// clusters (long zigzag frame minimums).
     #[test]
     fn typed_int_roundtrip_nulls_negatives_residual() {
-        // 300 values in a ±2e9 band: negatives, positives, and a spread that
-        // fits u32 lanes no matter how the null removal shifts the block
-        // boundaries. Nulls hit every position class (before/inside/after
-        // blocks).
         let band: Vec<i64> = (0..300)
             .map(|i| ((i % 37) as i64 - 18) * 100_000_000 + (i as i64 % 7))
             .collect();
@@ -6260,9 +5781,6 @@ mod tests {
             other => panic!("projected hydration must work over ZBS4: {other:?}"),
         }
 
-        // Retained bound stays a true upper bound with the new codecs —
-        // robust whether the frames carry content sizes (Some) or the
-        // estimator fails open to `None`, the same contract as the #538 test.
         if let Some(bound) =
             stored_slices_retained_upper_bound(&encoded, docs.len() as u64).unwrap()
         {

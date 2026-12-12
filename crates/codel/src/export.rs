@@ -1,8 +1,4 @@
 //! Deterministic projections of a candidate graph.
-//!
-//! Reports, wiki pages, and benchmark numbers are projections over the same
-//! `CodeGraph`. They never become a second source of truth and never invent
-//! edges that the graph does not contain.
 
 use std::collections::BTreeMap;
 
@@ -48,10 +44,6 @@ pub struct GraphBenchmark {
 
 impl CodeGraph {
     /// Export the graph snapshot as pretty JSON.
-    ///
-    /// # Errors
-    ///
-    /// Returns a serialization error when the snapshot cannot be encoded.
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(&self.to_snapshot())
     }
@@ -168,11 +160,6 @@ impl CodeGraph {
     }
 
     /// Partition nodes into modularity communities with labels.
-    ///
-    /// This is a deterministic Leiden-style approximation: local moving on an
-    /// undirected weighted graph, followed by a connected-component refinement
-    /// inside each community. It reports modularity, but it is not the full
-    /// Leiden aggregation/bisection pipeline.
     #[must_use]
     pub fn communities(&self) -> Vec<Community> {
         let (assignment, _) = self.assign_communities();

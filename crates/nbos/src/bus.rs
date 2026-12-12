@@ -100,11 +100,7 @@ pub struct PyBus {
 
 impl Drop for PyBus {
     fn drop(&mut self) {
-        if let Ok(mut _guard) = self.inner.try_lock() {
-            // Sync Drop can't call async close — just drop the guard.
-            // Session will close when all Arc references are dropped
-            // (or was already closed by an explicit close() call).
-        }
+        if let Ok(mut _guard) = self.inner.try_lock() {}
     }
 }
 

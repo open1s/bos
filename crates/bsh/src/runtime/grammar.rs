@@ -1,11 +1,4 @@
 //! The typed slash-command grammar every interface shares.
-//!
-//! A command line is parsed the way the reference's command registry parses
-//! it: the name is the first whitespace-delimited token and everything after it
-//! is the argument. The grammar lives here, not in the desktop's state, because
-//! the terminal accepts the same lines: a `/goal pause` a window understands
-//! must mean the same thing in a terminal, including the rule that a control
-//! word only acts when it fills the whole argument.
 
 /// One typed slash command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,9 +23,6 @@ pub(crate) enum PlanRequest {
 }
 
 /// What a `/goal` line asked for.
-///
-/// The control words are recognized only when they fill the whole argument, so
-/// `/goal pause after verification` creates that literal objective.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GoalRequest {
     /// Bare `/goal`: report the goal.
@@ -54,15 +44,6 @@ pub(crate) enum GoalRequest {
 }
 
 /// Parse a typed slash command line.
-///
-/// The commands the reference's command plane owns here take a line: `/plan`
-/// (hint [off|message]), `/goal`
-/// ([objective|clear|edit objective|pause|resume|run]) and `/compact`.
-/// `/compact` takes NO arguments - the shipped command returns its usage line
-/// when rawInput.trim() is non-empty - so the raw argument travels to the
-/// handler, which owns that refusal rather than the parser. Anything else, or a
-/// leading word that merely starts with one of them, is not a command line and
-/// is sent as a normal message.
 pub(crate) fn parse_slash_line(text: &str) -> Option<SlashLine> {
     let text = text.trim();
     let (name, rest) = match text.split_once(char::is_whitespace) {

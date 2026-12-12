@@ -1,15 +1,4 @@
 //! Composable extension runtime primitives.
-//!
-//! This module is the Rust-native foundation for Extension 2.0. It is kept
-//! separate from package discovery and execution: a service being discoverable
-//! does not grant permission to call it. Callers must still pass through the
-//! existing capability and policy checks at the host boundary.
-//!
-//! The primitives here provide:
-//! - typed, scoped service registration with generation-safe removal;
-//! - deterministic dependency ordering and cycle/missing-dependency errors;
-//! - a small Fiber state machine;
-//! - reverse-order, idempotent cleanup of effects owned by a Fiber.
 
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -118,9 +107,6 @@ impl ServiceGeneration {
 }
 
 /// A call-scoped reference to one immutable provider generation.
-///
-/// The lease must be held for the complete operation. Dropping it decrements
-/// the generation's in-flight count and may complete a pending drain.
 pub struct ServiceLease<T> {
     value: Arc<T>,
     generation: u64,
@@ -227,9 +213,6 @@ impl ServiceRegistry {
     }
 
     /// Provide or replace a typed service in a scope.
-    ///
-    /// Existing callers retain the legacy token-only result. Use
-    /// provide_with_retirement when the previous generation must be drained.
     pub fn provide<T>(&self, scope: Scope, name: impl Into<String>, service: Arc<T>) -> ServiceToken
     where
         T: Any + Send + Sync,
@@ -288,11 +271,6 @@ impl ServiceRegistry {
     }
 
     /// Provide a service under its manifest contract and semantic version.
-    ///
-    /// The contract is part of the registry key, so two providers that share a
-    /// name and Rust type but declare different contracts coexist instead of
-    /// replacing one another. The version is stored with the entry and checked
-    /// against a consumer's requirement at acquisition.
     pub fn provide_contract<T>(
         &self,
         scope: Scope,
@@ -374,9 +352,6 @@ impl ServiceRegistry {
     }
 
     /// Resolve an untracked typed snapshot in exactly the requested scope.
-    ///
-    /// This compatibility lookup does not participate in in-flight draining;
-    /// callers that perform work through the service must use acquire().
     pub fn get<T>(&self, scope: &Scope, name: &str) -> Option<Arc<T>>
     where
         T: Any + Send + Sync,
@@ -402,9 +377,6 @@ impl ServiceRegistry {
     }
 
     /// Acquire a call-scoped lease on the current provider generation.
-    ///
-    /// New calls are rejected after replacement/revocation. Existing leases
-    /// continue to use their original immutable generation until dropped.
     pub fn acquire<T>(&self, scope: &Scope, name: &str) -> Option<ServiceLease<T>>
     where
         T: Any + Send + Sync,
@@ -427,12 +399,6 @@ impl ServiceRegistry {
 
     /// Acquire a provider of one named manifest contract and compatible version
     /// in the default realm.
-    ///
-    /// A provider of the same name but a different contract is not a candidate,
-    /// and an incompatible version is refused even when the Rust type matches.
-    /// This is the default-realm lookup; a caller that resolves inside an
-    /// isolation realm must use [`Self::acquire_contract_in_realm`] so the
-    /// realm is part of the lookup key (issue #301).
     pub fn acquire_contract<T>(
         &self,
         scope: &Scope,
@@ -447,13 +413,6 @@ impl ServiceRegistry {
     }
 
     /// Acquire a contract provider in one named isolation realm (issue #301).
-    ///
-    /// The realm is part of the service key, so this resolves ONLY a provider
-    /// published in exactly that realm: a same-name, same-contract provider in
-    /// the default realm (or in another realm) is never a silent fallback.
-    /// Contract id and version are matched exactly as in
-    /// [`Self::acquire_contract`]; an incompatible version is refused even
-    /// when the Rust type matches.
     pub fn acquire_contract_in_realm<T>(
         &self,
         scope: &Scope,
@@ -510,10 +469,6 @@ impl ServiceRegistry {
     }
 
     /// Provide a service whose registration is revoked with its owning Fiber.
-    ///
-    /// The registry is weakly captured by the cleanup effect: a Fiber may
-    /// outlive the host registry, but it must never keep the registry alive.
-    /// Generation checking ensures an older Fiber cannot remove a replacement.
     pub fn provide_owned<T>(
         self: &Arc<Self>,
         scope: Scope,
@@ -592,9 +547,6 @@ impl ServiceRegistry {
             if state.is_empty() {
                 generations.remove(&name_key);
             } else {
-                // Another concrete type still provides this name: the name
-                // remains available and its generation is the newest live
-                // provider, not the one that was just revoked.
                 kind = ServiceChangeKind::Replaced;
                 reported_generation = state.values().copied().max().unwrap_or(generation);
             }
@@ -621,12 +573,7 @@ impl ServiceRegistry {
     pub fn has_name(&self, name: &str) -> bool {
         self.generations
             .read()
-            .map(|generations| {
-                // A provider of this name exists whether it was published as a
-                // plain service or under a typed contract: the live driver's
-                // readiness check must reconcile both (issue #302).
-                generations.keys().any(|(_, _, service, _)| service == name)
-            })
+            .map(|generations| generations.keys().any(|(_, _, service, _)| service == name))
             .unwrap_or(false)
     }
 
@@ -832,10 +779,6 @@ impl fmt::Display for ServiceContractError {
 impl std::error::Error for ServiceContractError {}
 
 /// Build a dependency-first activation plan from package and service contracts.
-///
-/// Service contracts are resolved before any extension code runs. A required
-/// service contributes a provider -> consumer graph edge; optional missing
-/// services do not. Explicit package dependencies remain authoritative too.
 pub fn plan_service_dependencies(
     manifests: &[Manifest],
 ) -> Result<DependencyPlan, ServiceContractError> {
@@ -1070,9 +1013,6 @@ impl Fiber {
     }
 
     /// Unload and revoke every effect owned by this Fiber.
-    ///
-    /// Async cleanups are spawned rather than awaited; use dispose_async when
-    /// the caller can await.
     pub fn unload(&mut self) -> Result<usize, FiberTransitionError> {
         if self.state == FiberState::Disposed {
             return Ok(0);

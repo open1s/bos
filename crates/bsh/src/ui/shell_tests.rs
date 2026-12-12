@@ -1,10 +1,4 @@
 //! Interaction tests: boot the shell headlessly and click real controls.
-//!
-//! A probe can only show that an element was built. A click proves the handler
-//! behind it runs, which is what the reference does when a control is pressed.
-//!
-//! Imports are named on purpose: a glob would pull in the gpui re-export of the
-//! test attribute macro, which shadows the builtin one its own expansion emits.
 
 use gpui_kit::{
     AppContext as _, ClipboardEntry, ClipboardItem, ClipboardString, Context, Entity,
@@ -35,9 +29,6 @@ use crate::ui::todo_panel::progress;
 use gpui_kit::component::ActiveTheme as _;
 
 /// Boot the kit and bind bsh's own keys, the way `ui::run` does.
-///
-/// A test that never walks `ui::run` never gets the cmd-s binding the files
-/// editor relies on, so every test boots through here instead.
 fn init_test_app(cx: &mut TestAppContext) {
     cx.update(gpui_kit::component::init);
     cx.update(crate::ui::bind_global_actions);
@@ -49,12 +40,6 @@ struct Harness {
 }
 
 /// The live browser a test drives, and the quit path that stops it.
-///
-/// A live test builds the same `BrowserHandle` the window does, which spawns a
-/// real Chromium. Only `AppState::shutdown` stops the engine, and an assertion
-/// failure unwinds past it, so the child outlives the test and its temp profile
-/// outlives the process. Dropping this guard runs the same `stop_engine` the
-/// quit path runs, on both the passing and the unwinding path.
 struct LiveBrowser(std::sync::Arc<crate::browser::BrowserHandle>);
 
 impl Drop for LiveBrowser {
@@ -76,34 +61,14 @@ impl Render for Harness {
 }
 
 /// The frame ceiling for a UI assertion that waits on a settled state.
-///
-/// A correct state settles in one or two frames; a predicate that never holds
-/// must fail with its own name rather than hang the suite, so every wait is
-/// bounded instead of retrying forever.
 const DRAW_UNTIL_MAX: usize = 8;
 
 /// Whether WALL-CLOCK budgets are ignored for this run.
-///
-/// The release gate runs on a shared runner where a duration measures CPU
-/// contention as much as the code. It sets `BSH_IGNORE_TIMED_TESTS`, so the
-/// exact, load-independent assertions still run while the time bounds do not.
-/// The parallel correctness lane leaves it unset and keeps the budgets.
 fn timed_budget_ignored() -> bool {
     std::env::var_os("BSH_IGNORE_TIMED_TESTS").is_some()
 }
 
 /// Pump frames until `predicate` holds, or fail naming it at the bound.
-///
-/// RULE: a test may not depend on a SINGLE draw after a state change. A click
-/// schedules work rather than finishing it inline - a focus move lands on the
-/// next dispatch, a text run is laid out on the next frame, a scroller measures
-/// after the layout pass, and an editor records its own box during PAINT - so
-/// "click, draw once, assert" passes on an idle machine and loses the frame
-/// under the suite's real load. Wait on the observable here instead.
-///
-/// `what` is the predicate's name in the failure, because a closure cannot
-/// spell its own intent: "the name field renders" fails far more usefully than
-/// an `Option::expect` ten frames later.
 fn draw_until(
     cx: &mut VisualTestContext,
     what: &str,
@@ -138,12 +103,6 @@ fn scroll_settings(shell: &Entity<Shell>, cx: &mut VisualTestContext, bottom: bo
 
 /// Scroll a row into a STABLE position and return its painted y together with
 /// the transcript offset that produced it.
-///
-/// The transcript measures rows as they come into view: a row that was a spacer
-/// with an estimated height can get taller when it is built, which moves every
-/// row below it. A geometry test that compares two frames taken across that
-/// remeasure measures the estimate, not the scroll. Waiting for two identical
-/// frames first makes both ends of the comparison settled.
 fn draw_until_row_is_stable(
     cx: &mut VisualTestContext,
     what: &str,
@@ -176,11 +135,6 @@ fn draw_until_row_is_stable(
 }
 
 /// Wait for work that finishes OFF the UI thread.
-///
-/// `draw_until` pumps frames, which is right for anything a frame produces. A
-/// comparison load runs on the runner's runtime - a file read plus two git
-/// subprocesses - so frames alone can outrun it; this interleaves short sleeps
-/// and gives up on a wall-clock deadline instead of a frame count.
 fn draw_until_settled(
     cx: &mut VisualTestContext,
     what: &str,
@@ -203,24 +157,12 @@ fn draw_until_settled(
     }
 }
 /// Press the same spot twice with NO frame in between.
-///
-/// The tree reads a double-click from wall-clock time (`SELF_DOUBLE_MS`),
-/// not from gpui's synthetic click count, so any work - including a draw, which
-/// can outlast the window when the suite is loaded - between the two presses
-/// turns the gesture into two singles. A test that opens the field this way
-/// must use these two back-to-back presses.
 fn press_twice(cx: &mut VisualTestContext, spot: gpui_kit::Point<gpui_kit::Pixels>) {
     cx.simulate_click(spot, Modifiers::default());
     cx.simulate_click(spot, Modifiers::default());
 }
 
 /// Pin the reference's own defaults on a test state.
-///
-/// `AppState::with_store` loads the real `~/.bos/bsh/settings.toml`, so a
-/// machine that has dragged its sidebar or stepped its font size would colour
-/// every measured chrome assertion with the developer's own values. A test that
-/// compares against a measured number calls this first, and the assertion then
-/// tests what the reference ships, not what this machine has drifted to.
 fn tests_pin_reference_defaults(state: &mut AppState) {
     state.settings.global.general.content_font_size = crate::theme::CONTENT_DEFAULT;
     state.settings.global.general.sidebar_width = None;
@@ -231,10 +173,6 @@ fn tests_pin_reference_defaults(state: &mut AppState) {
 /// A store rooted in the build directory: a test must never touch real sessions.
 /// The label keeps tests apart - they run in parallel inside one process.
 fn scratch_home(label: &str) -> std::path::PathBuf {
-    // The process id is part of the path as well as the label: two test
-    // processes (a second checkout's run, or a re-run started while the first
-    // is finishing) otherwise remove and rewrite each other's scratch roots.
-    // `skills_scratch` already carried it.
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target")
         .join(format!("bsh-scratch-{label}-{}", std::process::id()))
@@ -324,11 +262,6 @@ fn visible_switch(cx: &mut VisualTestContext, selectors: &[&'static str]) -> &'s
 }
 
 /// Wheel the settings pane until one named row paints inside the options box.
-///
-/// The Agent loop pane is taller than the box at the test window, so a switch
-/// near its foot is laid out below the fold; a click at its painted center is
-/// then a silent no-op. Scroll the way a reader would, in whichever direction
-/// the row is, and name the selector if the pane never brings it into view.
 fn scroll_settings_row_into_view(cx: &mut VisualTestContext, selector: &'static str) {
     for _ in 0..12 {
         let pane = cx.debug_bounds("settings-pane").expect("the options box");
@@ -362,11 +295,6 @@ fn state_with_turns(label: &str, turns: usize) -> AppState {
 }
 
 /// The same store, with a model chosen for the session.
-///
-/// An attachment is refused when the session resolves no model at all, so a
-/// paste or a drop test needs the choice a real reader would have made. The
-/// leaf declares no input types, which the tree reads as permissive - the
-/// reference's own reading of an undeclared model.
 fn state_with_image_model(label: &str) -> AppState {
     let mut state = state_with_turns(label, 1);
     let mut provider = crate::settings::global::Provider {
@@ -399,9 +327,6 @@ fn plan_item(text: &str, status: PlanStatus) -> PlanItem {
 
 /// A store with one session carrying the given plan, so the to-do panel has the
 /// data a real turn would have left behind.
-///
-/// The turn is seeded too: a plan only exists after a turn, and the reference
-/// draws its hero - not the composer stack - while a conversation is empty.
 fn state_with_plan(label: &str, items: Vec<PlanItem>) -> AppState {
     let mut state = AppState::with_store(scratch_store(label));
     let id = state.active_id.clone().expect("an active session");
@@ -681,10 +606,6 @@ fn state_with_queue(label: &str, texts: &[&str]) -> AppState {
 /// The composer is the reference's growing editor: it rests on the measured
 /// 36px floor, grows with each line and stops at the measured 336px ceiling
 /// with the wrapper scrolling past it.
-///
-/// One honest delta: bsh's field grows 20px a line where the reference's grows
-/// its inherited 24, because the kit's text field owns its own line box and
-/// exposes no size hook - the same limit recorded for the font-size step.
 #[gpui::test]
 fn the_composer_editor_grows_to_its_measured_ceiling(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -771,9 +692,6 @@ fn the_queue_editor_grows_to_its_measured_ceiling(cx: &mut TestAppContext) {
         .debug_bounds("queue-row-1")
         .expect("the editing row renders");
 
-    // Six lines want a 136px field and twelve want 256, but the measured 127px
-    // ceiling stops the box at 127 - which the dock's own 180px list shows as a
-    // 125px row, the same height for both drafts.
     let six: String = (0..6).map(|i| format!("line {i}\n")).collect();
     set_queue_draft(&shell, cx, six.as_str());
     let many = cx
@@ -1041,10 +959,6 @@ fn the_queue_row_edits_its_message(cx: &mut TestAppContext) {
 }
 
 /// Mark the session as running and give it the mailbox a spawned turn would.
-///
-/// The dock's steer path is gated on a LIVE turn, so a test that wants the
-/// steer path must fake the two facts a spawn leaves behind: the stream
-/// registry entry and the agent's mailbox.
 fn begin_steerable_turn(
     shell: &Entity<Shell>,
     cx: &mut VisualTestContext,
@@ -1278,9 +1192,6 @@ fn the_queue_row_sends_one_message_now(cx: &mut TestAppContext) {
         },
     );
 
-    // The steer is INSIDE the turn: it adds no rail mark, no turn number and no
-    // turn to the count. The transcript rows stay two assistant segments, which
-    // is the request history the model actually saw.
     let marks = cx.update(|_, cx| shell.read(cx).turn_indices());
     assert_eq!(
         marks.len(),
@@ -1316,9 +1227,6 @@ fn a_steered_slash_name_loads_the_skill_into_the_running_turn(cx: &mut TestAppCo
     let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
     let (id, mailbox) = begin_steerable_turn(&shell, cx);
 
-    // The build the turn runs with: an agent holding one skill. No model is
-    // configured because this test never streams - it reads the skill the way
-    // the runner would.
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/bsh-steer-skill-tests")
         .join(format!("skill-{}", std::process::id()));
@@ -2071,14 +1979,7 @@ fn the_accelerated_chord_steers_the_whole_queue(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_send_now_arrow_sends_normally_when_idle(cx: &mut TestAppContext) {
     init_test_app(cx);
-    // This test drives the real turn-opening path: the runner wakes the GPUI
-    // pump from its Tokio worker, which is the production path and exactly the
-    // cross-thread work the deterministic scheduler refuses. Parking mode is
-    // the kit's seam for a test that performs real I/O.
     cx.dispatcher.allow_parking();
-    // A loopback port that is bound but never accepted: the TCP handshake
-    // completes from the listen backlog, so the turn's request stays pending
-    // and the turn remains open for the assertions below. Nothing is served.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
     let port = listener
         .local_addr()
@@ -2086,9 +1987,6 @@ fn the_send_now_arrow_sends_normally_when_idle(cx: &mut TestAppContext) {
         .port();
     let (harness, cx) = cx.add_window_view(move |window, cx| {
         let mut state = state_with_queue("queue-steer-idle", &["only wait", "other wait"]);
-        // The idle arrow opens a real turn, so the session needs a chosen,
-        // reachable model: the bound-but-silent loopback endpoint keeps the
-        // send gate green without ever answering the turn's request.
         let mut provider = crate::settings::global::Provider {
             base_url: format!("http://127.0.0.1:{port}/v1"),
             ..Default::default()
@@ -2246,9 +2144,6 @@ fn a_chat_written_by_another_client_can_be_continued_here(cx: &mut TestAppContex
             (id, transcript)
         })
     });
-    // The context the other client left is what the turn starts from. The
-    // returned transcript is the context BEFORE this turn's row, exactly the
-    // conversation handed to the model.
     let texts: Vec<&str> = transcript
         .iter()
         .map(|message| message.text.as_str())
@@ -2543,13 +2438,6 @@ fn the_queue_is_a_line_of_identified_rows() {
 }
 
 /// A turn running in ANOTHER session must not paint the selected one as busy.
-///
-/// The composer's stop mark, the model chip's busy dot and the command menu's
-/// stop row describe the conversation on screen, so they read the selected
-/// session's own streaming state. They used to read `any_streaming()`, so
-/// leaving a running session left every session looking like it was running -
-/// the stop button sat on an idle chat and the model chip spun for a turn that
-/// was not its own.
 #[test]
 fn a_turn_in_another_session_does_not_mark_the_selected_one_running() {
     let mut state = AppState::with_store(scratch_store("active-streaming-scope"));
@@ -2647,10 +2535,6 @@ fn the_plan_store_lands_on_the_session(cx: &mut TestAppContext) {
 }
 
 /// A turn that never writes a plan keeps the one the reader is following.
-///
-/// A build starts with an empty store and the finished turn writes that store
-/// back onto the session, so a turn that never calls the plan tool used to
-/// erase the saved plan: measured, six items to none over one long turn.
 #[gpui::test]
 fn a_turn_that_never_touches_the_plan_keeps_it(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -3398,9 +3282,6 @@ fn the_transcript_takes_the_measured_chrome(cx: &mut TestAppContext) {
         .debug_bounds("turn-rail-track")
         .expect("the rail track renders");
 
-    // The rail rests at its bottom (the newest mark is in view), so the idle
-    // mark asserted here is the one just above it; the frame only BUILDS the
-    // marks in its 420px window.
     let idle = cx
         .debug_bounds("turn-tick-58")
         .expect("an idle tick renders");
@@ -3427,9 +3308,6 @@ fn the_transcript_takes_the_measured_chrome(cx: &mut TestAppContext) {
         transcript.origin.x + transcript.size.width - px(12.0),
         "the frame sits 12px off the transcript's right edge"
     );
-    // Whichever turn's top sits at the viewport's top edge is the active one, so
-    // count the marks at scaleX(1) rather than naming the turn: the rail draws one
-    // bar at 20px and every other at 12px (60% of the measured 20px bar).
     assert_eq!(bar.size.width, px(12.0), "an idle mark is scaleX(.6)");
     let mut full = 0;
     for turn in 0..60 {
@@ -3524,11 +3402,6 @@ fn the_compaction_marker_expands_to_the_checkpoint(cx: &mut TestAppContext) {
             shell.scroll_transcript_to_row(0);
         });
     });
-    // The reference anchors the marker at the checkpoint event, which is
-    // appended after the whole retained tail: child 0 is the timestamp row,
-    // then one child per message, then the marker. Scrolling to that child is
-    // itself evidence that the marker sits at the end rather than above the
-    // boundary.
     let checkpoint_child = cx.update(|_, cx| {
         let session = shell
             .read(cx)
@@ -3575,9 +3448,6 @@ fn the_compaction_marker_expands_to_the_checkpoint(cx: &mut TestAppContext) {
 
     let row = cx.debug_bounds("compaction-row-0").expect("the marker row");
     let centre = row.center();
-    // The marker must be inside the viewport to be pressable: the harness
-    // reports a clipped row's bounds happily while a click there is a silent
-    // no-op, so the row is scrolled to first.
     let transcript = cx.debug_bounds("transcript").expect("the transcript pane");
     assert!(
         row.origin.y >= transcript.origin.y
@@ -3592,9 +3462,6 @@ fn the_compaction_marker_expands_to_the_checkpoint(cx: &mut TestAppContext) {
         cx.update(|_, cx| shell.read(cx).compaction_open.contains(&0)),
         "the open state is recorded on the shell"
     );
-    // Pressing again closes it, so the control is a toggle and not one-way.
-    // The body just expanded, which moves the header, so its box is read again
-    // rather than reusing the pre-expansion centre.
     let reopened = cx.debug_bounds("compaction-row-0").expect("the marker row");
     cx.simulate_click(reopened.center(), Modifiers::default());
     draw_until(cx, "the marker closed", DRAW_UNTIL_MAX, |cx| {
@@ -3625,11 +3492,6 @@ fn an_uncompacted_session_draws_no_marker(cx: &mut TestAppContext) {
 }
 
 /// The checkpoint marker is a NORMAL transcript row at the event's own slot.
-///
-/// A checkpoint recorded after two messages must sit BETWEEN message 1 and
-/// message 2 - read off the boxes of its neighbours, not merely "it exists".
-/// The old shape pinned the row above the composer, where no transcript row
-/// could ever be.
 #[gpui::test]
 fn the_compaction_marker_sits_between_the_messages_it_follows(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -3696,10 +3558,6 @@ fn the_compaction_marker_sits_between_the_messages_it_follows(cx: &mut TestAppCo
 }
 
 /// Nothing is drawn between the transcript and the composer.
-///
-/// The compact command row used to be a pinned slot above the composer. It is a
-/// transcript row now: its box lies inside the transcript pane and above the
-/// composer card, and it follows the last message's footer.
 #[gpui::test]
 fn nothing_sits_between_the_transcript_and_the_composer(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -3758,10 +3616,6 @@ fn nothing_sits_between_the_transcript_and_the_composer(cx: &mut TestAppContext)
 /// The compaction rows are CHILDREN of the transcript scroller, not a fixed
 /// slot between the transcript and the composer: scrolling moves their painted
 /// bounds by the scroll delta.
-///
-/// This is the geometric proof the screenshot's "pinned block" asked for. A row
-/// in a footer slot would keep the same window y while the transcript offset
-/// changed; these rows must move with the content.
 #[gpui::test]
 fn the_compaction_rows_scroll_with_the_transcript(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -3818,9 +3672,6 @@ fn the_compaction_rows_scroll_with_the_transcript(cx: &mut TestAppContext) {
     cx.update(|_, cx| {
         shell.update(cx, |this, _| {
             this.following_tail = false;
-            // One frame of "no previous max" keeps the tail bias from
-            // re-engaging on the frame the scroll request lands: its growth
-            // check would otherwise see the OLD at-the-end offset and snap back.
             this.tail_max = None;
             this.scroll_transcript_to_row(marker_child - 2);
         });
@@ -3864,9 +3715,6 @@ fn the_compaction_rows_scroll_with_the_transcript(cx: &mut TestAppContext) {
         "and it is painted inside the scroller: marker={marker:?} transcript={transcript:?}"
     );
 
-    // The command row is a scroller child too: a small wheel step moves its
-    // painted y by the same delta. The rows after it are already built, so this
-    // cannot pass through a remeasure instead of a scroll.
     cx.update(|_, cx| {
         shell.update(cx, |this, _| {
             this.following_tail = true;
@@ -3889,10 +3737,6 @@ fn the_compaction_rows_scroll_with_the_transcript(cx: &mut TestAppContext) {
     let command_before = cx
         .debug_bounds("compact-command-row")
         .expect("the command row is visible above the pending rows");
-    // The scroller's children are the window's rows plus spacers, so a row is
-    // addressed by the PAINTED box and the offset, not by a child index. The
-    // content-space end of the message rows is what the command row follows, so
-    // its delta is the layout half of the painted movement.
     let (offset_before, end_before) = cx.update(|_, cx| {
         let shell = shell.read(cx);
         (
@@ -3903,9 +3747,6 @@ fn the_compaction_rows_scroll_with_the_transcript(cx: &mut TestAppContext) {
         )
     });
     let body = cx.debug_bounds("transcript").expect("the transcript");
-    // One notch UP. The scroller applies it and the shell's own easing takes
-    // over; several frames later both the offset and the painted row show the
-    // movement, without depending on the animation's exact settle frame.
     cx.update(|window, cx| {
         window.dispatch_event(
             gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent {
@@ -3944,10 +3785,6 @@ fn the_compaction_rows_scroll_with_the_transcript(cx: &mut TestAppContext) {
         command_shift > px(0.0),
         "the command row moved DOWN with the upward scroll: {command_before:?} -> {command_after:?}"
     );
-    // The row's painted position is its laid-out slot plus the scroll offset:
-    // the slot may grow when a row above it is first measured, so the movement
-    // splits into that remeasure and the scroll. A fixed footer has no laid-out
-    // slot at all and cannot satisfy this.
     assert!(
         (command_shift - px(scrolled + layout_delta)).abs() <= px(1.5),
         "the command row moves with the content: shift={command_shift:?} scrolled={scrolled} layout_delta={layout_delta}"
@@ -3966,9 +3803,6 @@ fn a_compaction_at_the_end_sits_after_the_last_message_inside_the_scroller(
         let mut state = state_with_turns("compact-at-end", 6);
         let id = state.active_id.clone().expect("an active session");
         if let Some(session) = state.store.session_mut(&id) {
-            // An idle compaction follows a REAL answer; the trailing empty
-            // assistant placeholder of the seed is not a message the checkpoint
-            // event follows, so give it the answer a finished turn would hold.
             if let Some(last) = session.messages.last_mut() {
                 last.text = "the final answer".to_string();
             }
@@ -4021,9 +3855,6 @@ fn a_compaction_at_the_end_sits_after_the_last_message_inside_the_scroller(
             && marker.origin.y + marker.size.height <= transcript.origin.y + transcript.size.height,
         "and it is INSIDE the scroller, not between the scroller and the composer: marker={marker:?} transcript={transcript:?}"
     );
-    // Parent-scroller identity: the scroller records a painted bound for every
-    // child. The marker must be the child its own index names, with the same
-    // box the frame painted. Order alone would pass for a footer slot too.
     let child = 1 + messages;
     let (recorded, offset) = cx.update(|_, cx| {
         let handle = &shell.read(cx).transcript_scroll;
@@ -4034,9 +3865,6 @@ fn a_compaction_at_the_end_sits_after_the_last_message_inside_the_scroller(
             handle.offset().y,
         )
     });
-    // The scroller records a child's LAID OUT box; the painted box is that box
-    // shifted by the current scroll offset. Equality under that shift is the
-    // parent-scroller identity, which a footer slot can never satisfy.
     assert!(
         (recorded.origin.y + offset - marker.origin.y).abs() <= px(1.0)
             && (recorded.origin.x - marker.origin.x).abs() <= px(1.0)
@@ -4165,9 +3993,6 @@ fn rail_tick_click_scrolls_the_transcript(cx: &mut TestAppContext) {
     let last: &str = Box::leak(String::from("turn-tick-29").into_boxed_str());
     let bounds = cx.debug_bounds(last).expect("the last rail tick");
     cx.simulate_click(bounds.center(), Modifiers::default());
-    // The transcript measures rows as they come into the prefetch band, so the
-    // end it jumps to can grow for a frame or two after the click: assert that
-    // it SETTLES at the end, not that it equals the height read before the jump.
     draw_until(
         cx,
         "the transcript settles at the end",
@@ -4224,11 +4049,6 @@ fn plugin_switch_writes_the_disabled_plugin(cx: &mut TestAppContext) {
 
 /// The agent loop pane keeps the switches that do something, and the one wait
 /// a turn is bounded by.
-///
-/// The step ceiling is gone from the model, the resolution and the pane: a
-/// control for a limit that is not enforced would be a lying control, and the
-/// absence of the field is what the compiler holds. The wait that IS enforced
-/// is drawn, loads the number the build would use, and writes it back.
 #[gpui::test]
 fn the_agent_loop_pane_draws_its_switches(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -4372,10 +4192,6 @@ fn the_agent_loop_pane_loads_and_writes_the_output_cap(cx: &mut TestAppContext) 
 /// Saving the two sampling fields is what the NEXT turn is built from: the
 /// typed numbers land in the committed settings and on the agent's config, which
 /// every request then carries.
-///
-/// This is the whole reader-facing promise of the pane. A field that only wrote
-/// the draft, or a build that read a stale tree, would leave the model sampling
-/// exactly as before while every layer below looked correct in isolation.
 #[gpui::test]
 fn the_sampling_fields_take_effect_on_the_built_agent(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -4429,10 +4245,6 @@ fn the_sampling_fields_take_effect_on_the_built_agent(cx: &mut TestAppContext) {
 }
 
 /// A value the two sampling fields cannot read refuses the save and says why.
-///
-/// This is the other half of "it takes effect": a save that silently kept the
-/// old number while the field showed the new text left the reader with no way
-/// to tell a working setting from an ignored one.
 #[gpui::test]
 fn an_unreadable_sampling_value_refuses_the_save(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -4521,11 +4333,6 @@ fn an_unreadable_sampling_value_refuses_the_save(cx: &mut TestAppContext) {
 }
 
 /// A cancelled visit's text never takes effect later.
-///
-/// The dialog's fields feed a save while its draft exists and not after: a
-/// panel control that saves on its own (the diff-mode toggle, a launcher
-/// switch) must not resurrect a number the reader abandoned by closing the
-/// dialog, and the committed sampling values must survive that save intact.
 #[gpui::test]
 fn a_cancelled_sampling_edit_never_takes_effect(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -4652,11 +4459,7 @@ fn steps_state(label: &str, view: &str) -> AppState {
 }
 
 /// The General pane's 工作步骤展示 row names four granularities, and the same
-/// settled turn must show four different things:
-///
-/// - 简洁 and 标准 fold the steps under ONE group disclosure, closed;
-/// - 详细 lays the steps out flat, every summary line readable, bodies closed;
-/// - 完全展开 opens every step's body on top of that.
+/// settled turn must show four different things.
 #[gpui::test]
 fn the_work_step_setting_shows_four_granularities(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -4929,9 +4732,6 @@ fn a_queued_subagent_prompt_starts_when_the_child_settles(cx: &mut TestAppContex
         state
             .subagents
             .finish(&id, "first done".to_string(), (1, 2), Vec::new());
-        // The live child the settled run keeps. Its endpoint fails at once, so
-        // the turn this test starts ends without touching the network traffic
-        // of a real provider.
         let child = agent::Agent::from_config(agent::agent::AgentConfig {
             name: "subagent".to_string(),
             model: "work/fast".to_string(),
@@ -5112,10 +4912,6 @@ fn a_finished_subagent_takes_the_prompt_itself(cx: &mut TestAppContext) {
                 },
             ],
         );
-        // A resolvable target that fails immediately: the request itself is not
-        // what the assertion is about, but a child that never started would
-        // leave the run Running with no live process. It is chosen BEFORE the
-        // child is saved, because the save copies the session's model.
         state
             .settings
             .global
@@ -5185,9 +4981,6 @@ fn a_finished_subagent_takes_the_prompt_itself(cx: &mut TestAppContext) {
         "the parent conversation did not open a turn"
     );
 
-    // The rebuilt turn is a real request, so let the runtime finish it before
-    // the shell goes away (the same parking rule the other live-turn tests
-    // follow).
     cx.dispatcher.allow_parking();
     cx.run_until_parked();
     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -7441,11 +7234,6 @@ fn the_model_chip_swaps_its_chevron_for_the_ongoing_dot(cx: &mut TestAppContext)
 }
 
 /// A running session's lead dot is the animated live mark; an idle one is not.
-///
-/// The dot used to be the same static accent pill for running and selected
-/// rows, so a running session was indistinguishable from the one merely on
-/// screen. A running row now breathes in the live green, and this pins that the
-/// animated mark is drawn only while the session's own turn runs.
 #[gpui::test]
 fn a_running_session_breathes_a_live_dot(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -7978,11 +7766,6 @@ fn the_preset_card_mode_line_reads_the_resolved_mode(cx: &mut TestAppContext) {
 }
 
 /// An ADVANCED deny glob still enforces while its block is closed.
-///
-/// The card leads with the mode; the deny list lives behind Advanced. This test
-/// never opens either disclosure: it builds the turn from the settings tree and
-/// asks the real write tool, so the refusal proves the simplification moved the
-/// FIELD's presentation and not its enforcement.
 #[gpui::test]
 #[ignore = "known inherited frame-clock failure; tracked separately"]
 fn an_advanced_deny_glob_still_refuses_a_write_while_the_block_is_closed(cx: &mut TestAppContext) {
@@ -8633,10 +8416,6 @@ fn the_policy_pane_offers_and_creates_the_starter_allowlist(cx: &mut TestAppCont
 }
 
 /// One pane owns the complete-persona switch.
-///
-/// The row used to be drawn in General as well, which gave one flag two
-/// controls and two places to look. The Agent loop pane is its single home now,
-/// and General must not grow a second copy back.
 #[gpui::test]
 fn only_the_agent_loop_pane_carries_the_persona_switch(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -8830,13 +8609,6 @@ fn parallel_tool_calls_switch_flips_the_setting(cx: &mut TestAppContext) {
 
 /// Issue #466: the Agent loop pane can choose the generation-policy round's
 /// mode, and the value it writes is the canonical one the builder reads.
-///
-/// The row is a three-way mode, not a switch, so every pick is exercised in
-/// both directions of the round: `observe` and `adaptive` both have to land,
-/// and turning it back `off` has to land too - a row that only ever moved
-/// forward would look wired while leaving no way to stop the round. A switch
-/// word a hand-edited file can carry (`on`) resolves to the mode it means
-/// instead of being stored as a fourth value.
 #[gpui::test]
 fn the_generation_policy_row_writes_the_mode_the_builder_reads(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -8886,10 +8658,6 @@ fn the_generation_policy_row_writes_the_mode_the_builder_reads(cx: &mut TestAppC
         "adaptive",
         "an unknown word must not reset a mode the reader chose"
     );
-    // The row is only a control if the reader can read it: `tr` falls back to
-    // the key itself, so a key the pane names and the locale files miss would
-    // reach the window as `settings.generationPolicyTitle`. Every string this
-    // row draws has to resolve, in both languages.
     for key in [
         "settings.generationPolicyTitle",
         "settings.generationPolicyDescription",
@@ -8908,11 +8676,6 @@ fn the_generation_policy_row_writes_the_mode_the_builder_reads(cx: &mut TestAppC
 }
 
 /// Capture is the write half of memory, and the pane says so.
-///
-/// With Memory on, the switch writes the workspace opt-in. With Memory off the
-/// control is dimmed and a press answers with the reason, because there is no
-/// store for a capture to commit into - a flag stored then would be a control
-/// that only looked wired.
 #[gpui::test]
 fn the_memory_capture_switch_writes_and_needs_memory(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -9022,18 +8785,10 @@ fn the_permission_chip_names_the_mode() {
     assert_eq!(
         crate::ui::composer::permission_label_key("not-a-mode"),
         "permission.presetReadOnly",
-        // NEW SEMANTICS: PermissionResolution normalises an unknown mode to
-        // read-only (fail closed), so the label names the tier the build obeys,
-        // not the old writable-looking fallback.
         "an unrecognised mode names the read-only tier the resolution chooses"
     );
 }
 /// Every permission label resolves to real copy, and the three modes differ.
-///
-/// These keys are built dynamically, so a namespace slip is invisible to the
-/// compiler: `tr` returns the key itself when it is missing, which is exactly
-/// how the composer chip once printed a raw "settings.presetReadOnly" to the
-/// user instead of "Read Only". Type-checking cannot catch that; this can.
 #[test]
 fn every_permission_label_resolves_to_copy() {
     const MODES: [&str; 3] = [
@@ -9132,19 +8887,12 @@ fn the_header_offers_to_open_the_workspace(cx: &mut TestAppContext) {
     let bounds = cx
         .debug_bounds("hdr-open")
         .expect("the header must offer to open the workspace in an application");
-    // The measured compact split: a 13px application icon inside the measured
-    // 3px/5px padding (23 = 13 + 5 + 5), one pixel shorter than the 24px box
-    // because the two .5px hairlines take theirs from it.
     assert_eq!(
         f32::from(bounds.size.width),
         23.0,
         "the main half is icon-only, not a text pill naming an editor"
     );
     assert_eq!(f32::from(bounds.size.height), 23.0, "inside the 24px split");
-    // macOS always resolves the file manager and its own terminal, so the menu
-    // half exists; its 17.5px width is 3 + 10 + 4 plus the .5px divider. A
-    // platform whose catalog resolves a single application draws no menu half -
-    // the reference's own hasMenu rule - so this assertion is macOS-only.
     #[cfg(target_os = "macos")]
     {
         let chevron = cx
@@ -9157,9 +8905,6 @@ fn the_header_offers_to_open_the_workspace(cx: &mut TestAppContext) {
             "the chevron sits beside the main half rather than over it"
         );
     }
-    // The menu beside it is a kit Button, which builds no debug selector of its own,
-    // so its presence is not observable here - the same limit the header's More
-    // actions button has.
 }
 
 /// The chevron's menu is the catalog: one row per installed application, which
@@ -9571,9 +9316,6 @@ fn the_add_provider_card_draws_no_model_block(cx: &mut TestAppContext) {
             "the add card still draws {selector}"
         );
     }
-    // The removed block carried these two element ids. The positive probes
-    // above prove the selector lookup itself works on this card, and the form
-    // state that fed the block is gone with it.
     assert!(
         cx.debug_bounds("add-model-id").is_none(),
         "the add card no longer draws a model-id input"
@@ -10812,9 +10554,6 @@ fn the_model_catalog_handlers_write_the_draft(cx: &mut TestAppContext) {
 
 /// A successful commit KEEPS the dialog open; the refusal half is pinned next
 /// to it.
-///
-/// Save is a commit, not a close: both outcomes leave the pane where the reader
-/// was, and only the close control (or Cancel, which discards) ends the session.
 #[gpui::test]
 fn a_successful_commit_keeps_the_dialog_open(cx: &mut TestAppContext) {
     cx.update(gpui_kit::component::init);
@@ -10859,10 +10598,6 @@ fn a_successful_commit_keeps_the_dialog_open(cx: &mut TestAppContext) {
 }
 
 /// A (provider, nickname) pair is stored whole or not at all.
-///
-/// The workspace document no longer holds a selection at all; the pair lives on
-/// the session. A blank half would resolve to nothing, so the writer refuses it
-/// rather than leaving a session that reports an unknown name.
 #[test]
 fn selecting_a_model_refuses_a_half_made_pair() {
     let mut state = AppState::with_store(scratch_store("select-pair"));
@@ -10892,16 +10627,10 @@ fn selecting_a_model_refuses_a_half_made_pair() {
 }
 
 /// A refused write leaves the dialog open, with the draft still in hand.
-///
-/// The refusal is fixable in the pane, so closing it would take away the
-/// only place the fix can be made.
 #[test]
 fn a_refused_commit_keeps_the_dialog_open() {
     let base = std::env::temp_dir().join(format!("bsh-refused-{}", std::process::id()));
     std::fs::create_dir_all(&base).expect("scratch");
-    // A regular file where the settings DIRECTORY would have to be: the
-    // write cannot create its parent, which is a failure the code path
-    // cannot paper over.
     let blocker = base.join("blocked");
     std::fs::write(&blocker, b"not a directory").expect("the blocker");
 
@@ -10928,9 +10657,6 @@ fn a_refused_commit_keeps_the_dialog_open() {
 }
 
 /// The web-search switch is a real control: it writes the draft the file gets.
-///
-/// The local tool has no registrar entry to list below the switch, so this row
-/// is the one place the Tools pane says search is offered at all.
 #[gpui::test]
 fn the_tools_pane_switches_the_hosted_web_search(cx: &mut TestAppContext) {
     cx.update(gpui_kit::component::init);
@@ -10969,10 +10695,6 @@ fn the_tools_pane_switches_the_hosted_web_search(cx: &mut TestAppContext) {
     });
     assert_eq!(after, !before, "the switch writes the setting it shows");
 
-    // And the agent the shell builds follows the draft. The shipped preset is
-    // left in place: it declares `web_search = true`, and the switch must win
-    // over that declaration - the preset may only decline, never re-offer a
-    // tool the reader switched off.
     let built = cx.update(|_, cx| {
         let draft = shell.read(cx).state.draft().clone();
         let built = crate::caps::build_agent(
@@ -10991,10 +10713,6 @@ fn the_tools_pane_switches_the_hosted_web_search(cx: &mut TestAppContext) {
 }
 
 /// The Tools pane carries a way INTO the web-search settings.
-///
-/// A switch alone left the reader with a tool they could turn off and no door
-/// to the endpoint, method, budget and key it reads: the pane existed, but the
-/// only entry to it was the Extensions pane's built-in inventory.
 #[gpui::test]
 fn the_tools_pane_opens_the_web_search_settings(cx: &mut TestAppContext) {
     cx.update(gpui_kit::component::init);
@@ -11064,12 +10782,6 @@ fn save_keeps_the_dialog_open_and_a_second_save_keeps_the_document(cx: &mut Test
 }
 
 /// The save bar is pinned under the scrolling box, not carried in it.
-///
-/// Carried inside, the dialog's only committing control scrolled away with the
-/// section - in General at the reference window size it sat below the fold, so it
-/// could not be pressed without scrolling and the keyboard could not reach it.
-/// The discriminator is that a SHORT pane and a LONG pane put it in the same
-/// place; while it was a child of the scroller its y followed the content.
 #[gpui::test]
 fn the_save_bar_does_not_scroll_with_the_section(cx: &mut TestAppContext) {
     cx.update(gpui_kit::component::init);
@@ -11089,9 +10801,6 @@ fn the_save_bar_does_not_scroll_with_the_section(cx: &mut TestAppContext) {
             bounds.origin.y > px(0.0),
             "{section}: the save bar is laid out on screen"
         );
-        // The harness window is 1640 wide and 900 tall in device pixels; the
-        // dialog is inset by 24 a side, so a bar pinned to the panel's foot sits
-        // near the bottom of that panel whatever the section holds.
         f32::from(bounds.origin.y)
     };
 
@@ -11106,11 +10815,6 @@ fn the_save_bar_does_not_scroll_with_the_section(cx: &mut TestAppContext) {
 
 /// The footer Save confirms INSIDE the dialog, and closing that dialog clears
 /// the confirmation with it.
-///
-/// Save keeps the dialog open, so the old path wrote "Settings saved" into the
-/// statusbar - which this dialog's scrim and its own opaque panel cover. The
-/// confirmation now lives in the panel's footer, above the control that caused
-/// it, so a save can never look like a save that did nothing.
 #[gpui::test]
 fn the_footer_save_confirms_inside_the_dialog(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -11212,10 +10916,6 @@ fn the_footer_save_confirms_inside_the_dialog(cx: &mut TestAppContext) {
 }
 
 /// The confirmation has a bounded lifetime on the app's own clock.
-///
-/// Four seconds of the deterministic executor clock: it is still up after
-/// three, and the timer clears it once the fourth has passed - no wall-clock
-/// sleep, and no confirmation that persists forever.
 #[gpui::test]
 fn the_save_confirmation_expires_after_its_lifetime(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -11281,9 +10981,6 @@ fn a_second_save_refreshes_one_confirmation(cx: &mut TestAppContext) {
         cx.debug_bounds("settings-save-toast-1").is_some()
     });
 
-    // A second save two seconds later. The generation in the selector is what
-    // makes "replaced" observable: if the first were still drawn, its own
-    // selector would still be present beside the second.
     cx.background_executor
         .advance_clock(std::time::Duration::from_secs(2));
     cx.run_until_parked();
@@ -11329,11 +11026,6 @@ fn a_second_save_refreshes_one_confirmation(cx: &mut TestAppContext) {
 }
 
 /// A FAILED save says what failed, in the same place a success is confirmed.
-///
-/// The write is refused the way the existing commit tests refuse one: a regular
-/// file where the settings directory would have to be. A silent failure would
-/// be worse than no confirmation, so the text carries the error itself and the
-/// failure variant outlives the success one.
 #[gpui::test]
 fn a_failed_save_shows_the_error_in_the_footer(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -11423,10 +11115,6 @@ fn a_failed_save_shows_the_error_in_the_footer(cx: &mut TestAppContext) {
 }
 
 /// A cancelled dialog puts the previewed preferences back.
-///
-/// The language and the palette are shown before Save, so they live outside the
-/// draft; dropping the draft alone would leave a dialog that was merely trying a
-/// language on in that language. Cancel restores both from the committed tree.
 #[gpui::test]
 fn cancelling_settings_restores_the_previewed_language(cx: &mut TestAppContext) {
     cx.update(gpui_kit::component::init);
@@ -11473,10 +11161,6 @@ fn cancelling_settings_restores_the_previewed_language(cx: &mut TestAppContext) 
     assert!(!draft_open, "the draft is dropped");
 }
 /// The editor's add row draws the id it will add, and the press consumes it.
-///
-/// The button used to read fields the pane never drew, so it could only ever
-/// answer `settings.modelIdRequired` about text nobody could type. This pins
-/// both halves: the row is on screen, and an id typed into it is addable.
 #[gpui::test]
 fn the_editor_add_model_row_draws_the_id_it_adds(cx: &mut TestAppContext) {
     cx.update(gpui_kit::component::init);
@@ -11523,9 +11207,6 @@ fn the_editor_add_model_row_draws_the_id_it_adds(cx: &mut TestAppContext) {
                 .expect("the typed id is addable");
             this.state.provider_refusal = None;
             this.reload_model_rows("work", window, cx);
-            // The rows are rebuilt from the DRAFT, which is where every pane
-            // write lands; reading the saved tree here would re-echo the copy
-            // the reader has not applied yet and drop the row just added.
             assert_eq!(
                 this.model_rows.len(),
                 2,
@@ -11953,9 +11634,6 @@ fn the_plugin_list_draws_a_row_per_installed_extension(cx: &mut TestAppContext) 
         let state = state_with_turns("plugins-installed-rows", 1);
         let shell = cx.new(|cx| {
             let mut shell = Shell::build_for_test(window, section_index("plugins"), state, cx);
-            // Seed the DRAFT, not the committed settings: an extension in the
-            // committed tree would make `assemble` derive and start its MCP
-            // servers, which this list test does not exercise.
             shell.state.draft_mut().global.extensions = vec![
                 installed_fixture("dsh-echo", true),
                 installed_fixture("codex-deploy", false),
@@ -12156,9 +11834,6 @@ fn the_trust_confirmation_names_the_commands_and_is_the_only_approval(cx: &mut T
         .expect("the installed row");
     cx.simulate_click(row.center(), Modifiers::default());
     cx.update(|window, cx| window.draw(cx).clear(cx));
-    // The expanded row's approve control sits below the harness window
-    // (measured y ~ 901 in an 820-high window), and a press on a clipped
-    // control is a silent no-op: bring the pane's tail into view first.
     let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
     shell.update(cx, |this, _| this.settings_scroll.scroll_to_bottom());
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -12634,10 +12309,6 @@ fn installed_fixture(name: &str, managed: bool) -> crate::settings::global::Inst
 }
 
 /// A scratch Codex package that declares an MCP server with an env secret.
-///
-/// The trust dialog test uses this instead of a fixture that runs a real
-/// service: the command exits immediately, so approving it cannot leave a
-/// process behind, while the declaration is still fully MCP-bearing.
 fn trust_package_fixture(
     label: &str,
 ) -> (
@@ -12795,9 +12466,6 @@ fn the_skills_pane_lists_the_sources_with_their_counts(cx: &mut TestAppContext) 
         "and so is the Executor dirs control"
     );
 
-    // The Browse-all control is REAL: pressing it opens a list with one row per
-    // discovered skill and its source, so a control that only looked wired fails
-    // here rather than passing on the card grid alone.
     let browse = cx.debug_bounds("skills-browse").expect("the control");
     cx.simulate_click(browse.center(), Modifiers::default());
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -12935,10 +12603,6 @@ fn toggling_a_source_changes_the_draft_and_the_built_agent(cx: &mut TestAppConte
          got {built_skills:?}"
     );
 
-    // Paired: switching it back on and saving restores the skill, so the
-    // assertion above cannot pass by the build never carrying skills at all.
-    // The press is the pane's own handler rather than a click, so the test
-    // does not depend on the card's laid-out position in the scroller.
     cx.update(|_, cx| {
         let shell = harness.read(cx).shell.clone();
         shell.update(cx, |shell, cx| shell.toggle_source("First", cx));
@@ -13037,9 +12701,6 @@ fn the_skill_filter_counts_and_narrows_the_catalogue() {
 
 /// A Skills pane over one scratch directory, opened on its tab with the
 /// browse-all list already showing.
-///
-/// `disabled` is the workspace's SAVED off list, so the premise a test asks for
-/// is what the dialog actually loads.
 fn skills_pane<'a>(
     cx: &'a mut TestAppContext,
     store: &'static str,
@@ -13078,10 +12739,6 @@ fn skills_pane<'a>(
 }
 
 /// Type into the Skills search the way a keystroke does.
-///
-/// The kit's `set_value` deliberately suppresses `InputEvent::Change` - it is a
-/// load, not an edit - so the field is loaded and the event a real key fires is
-/// emitted, which runs the listener that copies the value into `skill_query`.
 fn set_skill_query(shell: &Entity<Shell>, cx: &mut VisualTestContext, text: &str) {
     let shell = shell.clone();
     let text = text.to_string();
@@ -15200,9 +14857,6 @@ fn an_image_alone_can_be_sent(cx: &mut TestAppContext) {
         )),
         "an image-only draft opens the turn and keeps the original bytes"
     );
-    // The transcript must DRAW that stored payload, above where the text bubble
-    // would be, and an image-only row must not draw a bubble or a file-name
-    // marker at all.
     let image_selector: &'static str =
         Box::leak(format!("user-image-{user_index}-0").into_boxed_str());
     draw_until(cx, "the submitted image is painted", DRAW_UNTIL_MAX, |cx| {
@@ -15792,9 +15446,6 @@ fn the_rail_preview_opens_on_hover(cx: &mut TestAppContext) {
         "right: calc(100% + 10px)"
     );
 
-    // The NEWEST mark previews too. It is the one a reader reaches for at the end
-    // of a chat, and its centre sits at the frame's bottom edge - the position
-    // the card clamp has to keep inside the frame.
     let last = cx.debug_bounds("turn-tick-2").expect("the newest mark");
     cx.simulate_mouse_move(
         last.center(),
@@ -15910,12 +15561,6 @@ fn the_stat_pills_take_the_measured_chrome(cx: &mut TestAppContext) {
 
 /// A warning notice never shares the pills' line: its sentence and the retry
 /// control take a row of their own under the figures.
-///
-/// The regression was measured at the chat column's 680px floor: with a 560px
-/// notice on the same line, flex shrank the time pill to zero width and its
-/// label painted over the usage pill, so the counts and the token total were
-/// unreadable on top of each other. Fixed-size figures do not shrink, and the
-/// sentence gets its own line.
 #[gpui::test]
 fn a_notice_takes_its_own_line_under_the_stat_pills(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -16515,10 +16160,6 @@ fn the_composer_chips_take_the_measured_select_trigger(cx: &mut TestAppContext) 
 /// The chip is the whole permission decision: exactly three rows, each carrying
 /// its one-line consequence; the current mode is marked; a lesser-or-equal mode
 /// applies immediately; and Full access asks exactly once.
-///
-/// The rendered state is asserted through the value-encoded chip selector, and
-/// each mode is written through the chip's own handler - so this proves the
-/// control a reader presses, not only a pure table.
 #[gpui::test]
 fn the_chip_offers_three_modes_and_marks_the_current_one(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -16637,13 +16278,6 @@ fn the_chip_offers_three_modes_and_marks_the_current_one(cx: &mut TestAppContext
 
 /// The chip's three rows are a label and a SHORT qualifier, in the reference's
 /// order, and none of them mentions the network.
-///
-/// The popup body is the kit's own menu item, which carries no debug selector,
-/// so the observable is the row list the chip's render path builds
-/// (`permission::permission_rows`) read from the live shell after the chip has
-/// drawn - the same function, the same state. The detailed, derived sentence
-/// the rows used to carry is still the Settings pane's
-/// (`Mode::consequence`), and the permission unit tests pin it there.
 #[gpui::test]
 fn the_chips_three_rows_are_a_label_and_a_short_qualifier(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -16753,12 +16387,6 @@ fn a_deny_all_preset_leaves_the_menu_rows_short(cx: &mut TestAppContext) {
 
 /// The permission chip's menu writes through the same field the General pane's
 /// choice row writes, and - NEW SEMANTICS - the write is a COMMIT.
-///
-/// The turn build reads the committed settings, so the old draft-only write
-/// looked inert until somebody pressed Save. A selection now copies just
-/// `workspace.agent.permission` across, saves it and adopts it, which is what
-/// this test reads back: the committed tree, the draft that must agree with it,
-/// and the file a relaunch would load.
 #[gpui::test]
 fn the_permission_chip_writes_the_mode_its_menu_offers(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -16828,15 +16456,6 @@ fn the_permission_chip_writes_the_mode_its_menu_offers(cx: &mut TestAppContext) 
 
 /// A running turn does not lock the permission chip: the mode chosen now is the
 /// one the NEXT turn obeys, and the notice says so.
-///
-/// The reference's `PermissionSelect` disables its trigger on `locked || busy`
-/// only - another client holding the session, or its own submit still in flight
-/// - never on a running turn: the busy mark belongs to the MODEL chip, while
-/// this trigger keeps its chevron. bsh passed `any_streaming()` into the chip,
-/// so it refused the press for the whole length of every turn, which is exactly
-/// the state the `permission.nextTurn` notice exists for - the control looked
-/// unchanged while swallowing the click. This pins the affordance under a
-/// running turn and the write behind the row the menu offers.
 #[gpui::test]
 fn the_permission_chip_takes_the_press_while_a_turn_runs(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -16874,10 +16493,6 @@ fn the_permission_chip_takes_the_press_while_a_turn_runs(cx: &mut TestAppContext
         "the premise: a turn is running"
     );
 
-    // The chip keeps the box and the chevron it has when idle. The kit's popup
-    // body carries no debug selector, so the drawn affordance is the
-    // observable: a chip that keeps its own chevron is one the reference leaves
-    // pressable (the model chip is the one that swaps the chevron for the dot).
     let live = cx
         .debug_bounds("composer-permission")
         .expect("the chip still draws under a running turn");
@@ -17014,10 +16629,6 @@ fn a_read_only_preset_caps_the_chip_policy_data_and_audit(cx: &mut TestAppContex
             this.request_permission(crate::caps::FULL_ACCESS, cx)
         })
     });
-    // NEW SEMANTICS: the read-only ceiling caps Full access, so there is no
-    // widening to confirm and the request is applied without the danger gate.
-    // This used to arm the dialog and confirm it; the chip still reads the same
-    // resolution either way.
     let confirm = cx.update(|_, cx| shell.read(cx).permission_confirm.clone());
     assert_eq!(
         confirm, None,
@@ -17932,10 +17543,6 @@ fn the_web_search_rail_cell_opens_the_tool_settings(cx: &mut TestAppContext) {
 }
 
 /// The Agent loop cell is the entry to the turn's own settings.
-///
-/// One press opens the pane that owns the dispatch switch, the persona
-/// contract and the wait one model request gets, so none of them is reachable
-/// only by knowing what the Extensions pane's inventory lists.
 #[gpui::test]
 fn the_agent_loop_rail_cell_opens_the_turn_settings(cx: &mut TestAppContext) {
     use super::settings::{NAV, section_index};
@@ -18168,10 +17775,6 @@ fn the_command_filter_is_fuzzy_and_partial() {
 }
 
 /// Set the command draft the way a keystroke would.
-///
-/// The harness's `set_value` does not fire the kit's `InputEvent::Change` that a
-/// real keystroke fires, so the draft the command menu reads is written beside
-/// the field; the listener itself is what the composer's own tests cover.
 fn set_command_draft(shell: &Entity<Shell>, cx: &mut VisualTestContext, text: &str) {
     set_draft(shell, cx, text);
     cx.update(|_, cx| {
@@ -18185,9 +17788,6 @@ fn set_command_draft(shell: &Entity<Shell>, cx: &mut VisualTestContext, text: &s
             cx.notify();
         });
     });
-    // The index is built on a worker thread and delivered on the foreground
-    // executor; drain both queues until it lands, so the assertion after this
-    // helper sees the rows a reader would.
     let mut built = false;
     for _ in 0..200 {
         cx.run_until_parked();
@@ -18276,14 +17876,6 @@ fn the_add_control_opens_the_measured_command_card(cx: &mut TestAppContext) {
 
 /// The card walks its rows from the keyboard, wraps at both ends, and leaves on
 /// Escape without touching the draft.
-///
-/// This is coverage the interceptor never had. The keys cannot reach the card
-/// through an ordinary handler: the kit's textarea binds up/down/tab/escape in
-/// its own key context, and an ancestor listener never sees them while the
-/// composer holds focus. `Shell::command_card_key` is reached from an app-level
-/// keystroke interceptor instead, which runs before action dispatch, so the
-/// wiring is invisible to a rendering assertion - only a real keystroke through
-/// the intercepting app proves it.
 #[gpui::test]
 fn the_command_card_walks_rows_from_the_keyboard(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -18304,10 +17896,6 @@ fn the_command_card_walks_rows_from_the_keyboard(cx: &mut TestAppContext) {
         "the card opens"
     );
 
-    // No manual focus step here: the + press itself has to put the keys on the
-    // field, because the interceptor that drives the card is gated on the composer
-    // holding them. That gate is the reported bug - the card opened from the +
-    // took no arrow key at all, while the one opened by `@` did.
     assert!(
         cx.update(|window, cx| shell.read(cx).composer_focused(window, cx)),
         "the + press hands the keys to the composer"
@@ -18405,11 +17993,6 @@ fn enter_over_the_card_runs_the_highlighted_row(cx: &mut TestAppContext) {
 
 /// Picking a file from the `@` card inserts a real CHIP, not plain text, and a
 /// press on it opens the file in the right pane.
-///
-/// The reference draws an `@path` through its `user-text` module as a
-/// `ReferenceChip`; bsh drew the bare token. The draft is still one run of text
-/// for editing and undo, so the assertions here are about what the editor holds
-/// (a token over that range) and what a press does.
 #[gpui::test]
 fn a_picked_file_becomes_a_chip_that_opens_in_the_right_pane(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -18499,10 +18082,6 @@ fn a_picked_file_becomes_a_chip_that_opens_in_the_right_pane(cx: &mut TestAppCon
 }
 /// A chip is decoration over the draft: it must not eat text, move the caret
 /// off the end, or fire while a mention is still being typed.
-///
-/// The tokenizer rewrites the whole document through `set_value` when it has new
-/// references to chip, so the draft and the caret are the two things it could
-/// plausibly break.
 #[gpui::test]
 fn chipping_a_draft_keeps_its_text_and_its_caret(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -18563,11 +18142,6 @@ fn chipping_a_draft_keeps_its_text_and_its_caret(cx: &mut TestAppContext) {
 }
 /// A mention typed by hand chips as soon as it is finished, which is the path
 /// the Change listener owns.
-///
-/// The harness cannot synthesise keystrokes into the kit's editor, so this
-/// drives the handler that listener calls with the draft a keystroke would have
-/// left behind - the same shape the slash palette's own tests use for the same
-/// reason.
 #[gpui::test]
 fn a_hand_typed_mention_chips_when_it_is_finished(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -18631,12 +18205,6 @@ fn a_hand_typed_mention_chips_when_it_is_finished(cx: &mut TestAppContext) {
 }
 /// The chip's own data is what the renderer paints: the path's last segment,
 /// with the glyph and the business colour applied by \`chip\`.
-///
-/// This is deliberately NOT a paint assertion. Both \`InlineTokenContext\` and
-/// \`InlineTokenClickEvent\` are built by the kit and have no public constructor,
-/// so a test cannot call the renderer or synthesise a click; what it can pin is
-/// the data the renderer is handed, and the draft state that decides whether a
-/// chip exists at all. The paint itself was checked in the running app.
 #[gpui::test]
 fn the_reference_chip_carries_the_label_its_renderer_paints(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -18687,11 +18255,6 @@ fn the_reference_chip_carries_the_label_its_renderer_paints(cx: &mut TestAppCont
 }
 /// The composer's editor is the control that draws the chips: the token and the
 /// painted element are produced by the same draft, in the same frame.
-///
-/// The chip's paint cannot be asserted from a test - the kit builds
-/// `InlineTokenContext` internally - so this pins the two halves that CAN be
-/// observed: the editor holds the token, and the element the renderer makes from
-/// it is built by `chip` without touching the draft.
 #[gpui::test]
 fn the_composer_editor_holds_the_token_its_renderer_paints(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -18850,9 +18413,6 @@ fn the_at_trigger_lists_workspace_files_and_sessions(cx: &mut TestAppContext) {
         cx.debug_bounds("command-row-ref-file-0").is_some(),
         "now listing inside the directory"
     );
-    // A file under a folder is found by its OWN name, with no folder typed:
-    // the flat index searches the whole workspace, which is the fzf behavior
-    // the old prefix-only walk could not give.
     set_command_draft(&shell, cx, "@gamma");
     let nested = cx
         .debug_bounds("command-row-ref-file-0")
@@ -18935,10 +18495,6 @@ fn the_reference_card_reads_its_rows_without_rescanning(cx: &mut TestAppContext)
         cx.debug_bounds("command-row-ref-file-0").is_some(),
         "and the row is still the cached one"
     );
-    // The workspace goes away; a redraw must still show the rows, because the
-    // list a frame reads is the index, not the filesystem. The watcher is
-    // stopped first so this test does not race its own teardown with an OS
-    // event source.
     cx.update(|_, cx| shell.update(cx, |shell, _| shell.stop_index_watch()));
     std::fs::remove_dir_all(&root).expect("the tree is removable");
     cx.update(|window, cx| {
@@ -19022,9 +18578,6 @@ fn the_at_card_enter_selects_and_escape_dismisses(cx: &mut TestAppContext) {
         "the prose stays and the @query is consumed"
     );
 
-    // Escape must close a card with NO rows too: a first index build draws
-    // "Indexing…" with an empty list, and the old zero-row guard returned
-    // before it reached the escape arm, so the card could not be dismissed.
     set_command_draft(&shell, cx, "@zzzzz");
     focus_composer(&shell, cx);
     assert!(
@@ -19210,12 +18763,6 @@ fn the_coding_view_toggle_gates_the_trajectory_tab(cx: &mut TestAppContext) {
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let after = cx.update(|_, cx| shell.read(cx).state.draft().global.general.developer_tools);
     assert_eq!(after, !before, "the toggle writes the setting it shows");
-    // The pane edits the draft and the header reads the committed setting, so
-    // an unsaved edit must NOT move the live gate - that is what the Save bar
-    // is for. Both halves are pinned: the draft moved above, and the gate
-    // responds to the committed value here. The committed value is set
-    // directly because `commit_settings` would write the real
-    // `~/.bos/bsh/settings.toml`.
     assert!(
         cx.debug_bounds("tab-trajectory").is_none(),
         "the gate follows the draft, so the reader sees the switch take effect"
@@ -19262,9 +18809,6 @@ fn the_general_header_carries_the_reference_document_action(cx: &mut TestAppCont
         cx.debug_bounds("settings-open-config-error").is_none(),
         "and no error line while nothing has failed"
     );
-    // `reveal_config_shared` is the one writer of this flag, on the Err arm of
-    // the launcher; driving it directly is how the error rendering is reached
-    // without handing the real path to `open`.
     cx.update(|_, cx| shell.update(cx, |this, _cx| this.config_open_failed = true));
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(
@@ -19277,10 +18821,6 @@ fn the_general_header_carries_the_reference_document_action(cx: &mut TestAppCont
 /// step. Nothing is written until Enable is pressed, Cancel preserves the
 /// current mode, and the sentence names the real consequence - the network
 /// allowlist stops applying - rather than a level the reader must look up.
-///
-/// The assertions read the COMMITTED settings, because that is the tree the
-/// next turn builds from. A gate that wrote only the draft would pass a draft
-/// assertion and still leave the session confined.
 #[gpui::test]
 fn the_full_access_gate_is_one_confirmation_with_two_buttons(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -19430,11 +18970,6 @@ fn state_with_workspace_tree(label: &str) -> AppState {
 }
 
 /// The pencil on a tree row opens a field to type into.
-///
-/// It used to arm a rename nothing drew: the rename row was a child of the
-/// create row, which only renders after a double-click on the tree's blank
-/// space, so pressing the pencil set a flag and the panel stayed unchanged -
-/// a rename could not be made at all.
 #[gpui::test]
 fn a_row_rename_opens_its_own_field(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -19487,9 +19022,6 @@ fn a_row_rename_opens_its_own_field(cx: &mut TestAppContext) {
 }
 
 /// The header's maximise control takes the column instead of folding the panel.
-///
-/// It used to do exactly what the collapse control beside it does, so the glyph
-/// promised a width the press threw away.
 #[gpui::test]
 fn the_maximise_control_widens_the_panel_instead_of_closing_it(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -19546,11 +19078,6 @@ fn the_maximise_control_widens_the_panel_instead_of_closing_it(cx: &mut TestAppC
 }
 
 /// A scratch store is a scratch home for the WORKSPACE document too.
-///
-/// The workspace document follows the registry, and the first workspace a test
-/// registers comes from the process's cwd - the crate directory - so a save
-/// wrote a `.bsh/settings/settings.toml` into the checkout a reader owns. Both
-/// documents belong in the scratch tree.
 #[test]
 fn a_scratch_store_never_writes_a_settings_document_into_the_checkout() {
     let state = AppState::with_store(scratch_store("settings-home"));
@@ -19572,14 +19099,6 @@ fn a_scratch_store_never_writes_a_settings_document_into_the_checkout() {
 }
 
 /// A narrow column clamps the chat down instead of hanging it over the panel.
-///
-/// The reference's floor is 680, and an open right panel (or a narrow window)
-/// takes the column below that: the composer card, which is the chat width plus
-/// the measured 32, then overflowed the centre column and was clipped on both
-/// sides - its placeholder starting mid-word. The floor makes the chat
-/// readable; it must not make it wider than the room it has. The rule is
-/// theme::fit_chat_width: the column less the card's 32 and the 16px seat it
-/// keeps on each side.
 #[test]
 fn a_narrow_conversation_column_caps_the_chat_width() {
     // A 1280 window, a 280 sidebar and a 480 panel: the column the screenshot
@@ -19596,9 +19115,6 @@ fn a_narrow_conversation_column_caps_the_chat_width() {
     );
     assert!(chat > 0.0, "and the chat stays a positive width");
 
-    // 740 used to keep the 680 floor. It no longer can: the card is 712 and the
-    // seat would need 32, so the room (740 less 64) is 676 and that is the NEW
-    // rule - the floor never exceeds the column it is centred in.
     assert_eq!(
         crate::theme::chat_width_at(740.0),
         676.0,
@@ -19625,9 +19141,6 @@ fn a_narrow_conversation_column_caps_the_chat_width() {
 }
 
 /// A workspace switch drops the file pane's view of the old workspace.
-///
-/// Its paths are relative, so an open tab would rebind to another workspace's
-/// file and a save would write there.
 #[gpui::test]
 fn a_workspace_switch_drops_the_file_panes_view(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -19670,11 +19183,6 @@ fn a_workspace_switch_drops_the_file_panes_view(cx: &mut TestAppContext) {
 }
 
 /// The centre column is measured less the panel, not only less the sidebar.
-///
-/// The panel is a sibling column, so an open one takes its width away from the
-/// conversation before the chat width, the width handles and the rail's
-/// container query are resolved. It used to be left out of the arithmetic, so
-/// every one of those believed in space the layout had already given away.
 #[gpui::test]
 fn the_open_panel_shrinks_the_measured_conversation_column(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -19729,9 +19237,6 @@ fn the_open_panel_shrinks_the_measured_conversation_column(cx: &mut TestAppConte
 }
 
 /// A press on the seam that never moved is a click, not a resize.
-///
-/// It used to clear the dragged width, so touching the handle threw away the
-/// size the reader had chosen; the sidebar's own seam has always kept it.
 #[gpui::test]
 fn a_seam_click_keeps_the_width_the_reader_dragged(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -19777,10 +19282,6 @@ fn a_seam_click_keeps_the_width_the_reader_dragged(cx: &mut TestAppContext) {
 }
 
 /// An image tab whose path no longer resolves inside the root says so.
-///
-/// The pane used to hand the image element `unwrap_or_default()`, so an
-/// unresolvable path quietly became an empty one and the body drew nothing at
-/// all - a refusal the reader could only read as a broken pane.
 #[gpui::test]
 fn an_image_tab_outside_the_root_says_so(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -19825,11 +19326,6 @@ fn an_image_tab_outside_the_root_says_so(cx: &mut TestAppContext) {
 
 /// Choosing a model in the composer switches the model the NEXT TURN builds,
 /// and it does so for THIS session only.
-///
-/// The choice used to be written into `settings.workspace`, which made one
-/// chat's model every chat's model in the workspace. It is now a session fact:
-/// the workspace document is left exactly where it was, the chip resolves the
-/// session, and the build uses the same resolution.
 #[test]
 fn choosing_a_model_switches_the_one_the_next_turn_builds() {
     let mut state = AppState::with_store(scratch_store("model-switch"));
@@ -19915,10 +19411,6 @@ fn choosing_a_model_switches_the_one_the_next_turn_builds() {
         "no model selection is written to the workspace document: {written}"
     );
 
-    // The choice rides the session document, so a relaunch keeps it. The
-    // reopened store comes from the SAME helper the first open used, so a
-    // scratch root that moves (the process id is part of it) cannot silently
-    // point the relaunch at somebody else's directory.
     let reopened = Store::open_at(scratch_home("model-switch"));
     let saved = reopened.session(&id).expect("the session document");
     assert_eq!(saved.provider.as_deref(), Some("p"));
@@ -19989,11 +19481,6 @@ fn the_effort_level_reaches_the_request() {
     );
 }
 /// Every file under a directory whose name is `name`, however deep.
-///
-/// A scratch store keeps sessions under the workspace root and, when a workspace
-/// is unregistered, under the quarantine directory - so a test that pins "the
-/// file is gone" has to look where the store actually writes rather than assume
-/// one path.
 #[cfg(test)]
 fn find_file(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -20014,11 +19501,6 @@ fn find_file(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
 }
 
 /// Deleting a chat removes its row AND its file, and moves the selection on.
-///
-/// Archiving was the only way out of the list, and it keeps the transcript. This
-/// is that action's opposite, so the test pins all three halves: the row is gone
-/// from memory, the file is gone from disk (or the chat would come back on the
-/// next launch), and the shell no longer selects it.
 #[gpui::test]
 fn deleting_a_session_removes_its_file_and_selects_another(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -20083,11 +19565,6 @@ fn the_session_menu_can_delete_a_chat() {
 }
 
 /// At the end of the scroll the last row stops SHORT of the pinned floor.
-///
-/// The tree's content used to end exactly on the account row's divider, so at max
-/// offset the last row's lower edge sat on the hairline and read as sliced by the
-/// pinned element. The content now carries a floor gap, and this pins both halves:
-/// the list never overruns the account row, and its last row keeps the air.
 #[gpui::test]
 fn the_last_row_never_touches_the_pinned_floor(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -20134,10 +19611,6 @@ fn the_last_row_never_touches_the_pinned_floor(cx: &mut TestAppContext) {
 }
 
 /// Deleting a chat parks it, and the bin can put it back.
-///
-/// The delete used to unlink the file, so a misclick was final. Now the envelope
-/// is written BEFORE the row goes: a chat in the bin keeps its whole transcript,
-/// its title and its workspace, and restoring rebuilds the file it came from.
 #[test]
 fn a_deleted_chat_is_parked_and_can_be_restored() {
     let mut state = state_with_turns("trash-session", 1);
@@ -20167,10 +19640,6 @@ fn a_deleted_chat_is_parked_and_can_be_restored() {
 }
 
 /// Purging a parked chat removes the envelope AND its Parquet log.
-///
-/// The log lives under the session's workspace directory, so the purge used to
-/// name a directory that never existed and every deleted chat kept its
-/// transcript and trajectory pages on disk.
 #[test]
 fn a_parked_chat_can_be_deleted_for_good() {
     let mut state = state_with_turns("trash-purge", 1);
@@ -20229,9 +19698,6 @@ fn purging_a_workspace_removes_its_bsh_state() {
     std::fs::write(&marker, b"user content").expect("user content");
 
     assert!(state.delete_workspace(&id));
-    // Deleting a workspace parks its chats with it, and both envelopes carry the
-    // same second, so this asks for the workspace row instead of trusting the
-    // bin's order: the state folder belongs to that one entry.
     let path = state
         .trash()
         .into_iter()
@@ -20303,9 +19769,6 @@ fn the_bin_follows_the_settings_root() {
 
 /// An archived row carries the same menu as a live one, with the archive cell
 /// reading Unarchive.
-///
-/// The archived list used to offer only the restore arrow, so a chat in the
-/// archive could not be renamed, forked, copied or deleted until it came back.
 #[gpui::test]
 fn the_archived_row_offers_the_session_menu(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -20359,11 +19822,6 @@ fn the_archived_row_offers_the_session_menu(cx: &mut TestAppContext) {
 }
 
 /// An archived row starts its title where a live row does.
-///
-/// The archived list skipped the status-dot column, so its titles sat left of
-/// every other session title - a different rank of thing, which is not what
-/// "archived" means. Both kinds now lead with `TREE_ROW_LEAD`, the live rows with
-/// their dot and the archived ones with an empty column of the same width.
 #[gpui::test]
 fn an_archived_row_is_indented_like_a_live_one(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -20399,13 +19857,6 @@ fn an_archived_row_is_indented_like_a_live_one(cx: &mut TestAppContext) {
 }
 
 /// A row's hover controls never paint over its title.
-///
-/// The buttons used to be an absolute overlay on the row's trailing edge, so a
-/// long session title ran straight through them - which is how the session menu
-/// came to be buried under its own label. The reference swaps the age for the
-/// buttons in the row's flow instead, and both sidebar rows now do that: under
-/// the pointer the buttons take the age's space and the title is truncated
-/// before them.
 #[gpui::test]
 fn a_long_title_is_truncated_before_its_row_actions(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -20485,9 +19936,6 @@ fn a_long_title_is_truncated_before_its_row_actions(cx: &mut TestAppContext) {
         "the menu stays inside its row"
     );
 
-    // The pin control doubles as the row's rest marker, so pressing it parks a
-    // star where the buttons were - the reference's non-interactive
-    // `pinIndicator`, which has to be visible with the pointer elsewhere.
     cx.simulate_click(pin.center(), Modifiers::default());
     cx.simulate_mouse_move(
         gpui_kit::point(px(1.0), px(1.0)),
@@ -20527,9 +19975,6 @@ fn a_long_title_is_truncated_before_its_row_actions(cx: &mut TestAppContext) {
 
 /// A mouse notch travels further than a trackpad's own delta, and a trackpad's
 /// precise delta goes through 1:1.
-///
-/// "The scroll needs to be fast" was about the coarse wheel: one detent is a
-/// whole line, and at 1:1 a long transcript takes dozens of them to cross.
 #[test]
 fn a_mouse_notch_is_gained_and_a_trackpad_is_not() {
     let line = px(20.0);
@@ -20593,10 +20038,6 @@ fn the_last_turn_tick_is_reachable(cx: &mut TestAppContext) {
         f32::from(frame.bottom())
     );
 
-    // The mark the reader presses is the one ON SCREEN: the last tick's laid-out
-    // position, shifted by the rail's scroll, has to fall inside the frame. That
-    // is the defect this guards - a mark painted below the frame's own box still
-    // reports bounds and still refuses the click.
     let tick = cx.debug_bounds("turn-tick-59").expect("the last tick");
     let visible_y = f32::from(tick.top()) + offset;
     assert!(
@@ -20667,10 +20108,6 @@ fn the_newest_mark_reengages_the_tail(cx: &mut TestAppContext) {
     let left_tail = cx.update(|_, cx| shell.read(cx).following_tail);
     assert!(!left_tail, "the reader left the tail");
 
-    // The newest mark, from its own laid-out box: with thirty turns the frame
-    // holds every mark, so it is on screen - the half a pixel comparison cannot
-    // answer. The press itself goes through the same method the mark's click
-    // calls, because a 28px overlay does not take a synthetic click reliably.
     let last = cx.debug_bounds("turn-tick-29").expect("the newest mark");
     let frame = cx.update(|_, cx| shell.read(cx).rail_scroll.bounds());
     assert!(
@@ -20740,10 +20177,6 @@ fn the_rail_highlights_the_newest_mark_at_the_tail(cx: &mut TestAppContext) {
 /// newest mark and not for a middle one - while the same hover works when every
 /// mark fits. `rail_hover` IS set, so the state is right and the card is what is
 /// missing from the drawn frame.
-///
-/// Left ignored rather than deleted: it is the exact case a reader reported
-/// ("hover the last one, no card, but the others have one") and the next round
-/// should start here rather than from a guess.
 #[gpui::test]
 fn an_overflowing_rail_draws_the_hover_preview(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -20800,11 +20233,6 @@ fn an_overflowing_rail_draws_the_hover_preview(cx: &mut TestAppContext) {
 /// The Duration toggle is the strip's measure: OFF draws every block at the
 /// reference's fixed equal width, ON lays the lanes out against ONE shared time
 /// axis, so x is when an event started and width is how long it took.
-///
-/// The numbers below are the user's own example, in geometry rather than in
-/// prose: turn 1's call runs 9s from t=1s, turn 2's runs 0.2s from t=11s, so the
-/// slow block must be 45x the quick one, start at the track's left edge, and
-/// leave the ten seconds before the second block empty.
 #[gpui::test]
 fn the_duration_lanes_are_time_proportional(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -20813,9 +20241,6 @@ fn the_duration_lanes_are_time_proportional(cx: &mut TestAppContext) {
         tests_pin_reference_defaults(&mut state);
         let id = state.active_id.clone().expect("an active session");
         if let Some(session) = state.store.session_mut(&id) {
-            // Turn 1: one 9s call starting at t=1s. Turn 2: one 0.2s call
-            // starting ten seconds later. Both carry a start, which is what
-            // makes the shared axis meaningful.
             session.messages[1].tools.push(crate::model::ToolEvent {
                 name: "bash".to_string(),
                 args: "{}".to_string(),
@@ -20865,9 +20290,6 @@ fn the_duration_lanes_are_time_proportional(cx: &mut TestAppContext) {
         "equal width draws the measured 8px blocks: {slow_w} {quick_w}"
     );
     assert!(!cx.update(|_, cx| shell.read(cx).traj_actual_duration));
-    // The two calls happened 10 seconds apart, so their blocks must not sit on
-    // top of each other: size is equal, POSITION is still the clock. This is the
-    // bug a reader saw as one solid bar per lane.
     let track0 = cx.debug_bounds("traj-lane-tools").expect("the tools lane");
     let track0_left = f32::from(track0.origin.x);
     let track0_w = f32::from(track0.size.width);
@@ -20933,9 +20355,6 @@ fn the_duration_lanes_are_time_proportional(cx: &mut TestAppContext) {
         track_left + track_w * (10_000.0 / span)
     );
 
-    // The idle stretch between the calls is EMPTY: no block occupies it, and the
-    // next block starts where its own event started rather than where the
-    // previous one ended.
     let gap = quick_x - (slow_x + slow_w);
     assert!(
         gap > 20.0,
@@ -20947,9 +20366,6 @@ fn the_duration_lanes_are_time_proportional(cx: &mut TestAppContext) {
         track_w * (1_000.0 / span)
     );
 
-    // One common axis: events that start together share an x across lanes. The
-    // assistant row that opened turn 2 and its tool both start at t=11s; the
-    // turn-1 pair both start at t=1s.
     let (model_x, _) = cell(cx, 4);
     assert!(
         (model_x - quick_x).abs() <= 1.0,
@@ -21129,9 +20545,6 @@ fn painted_span(cx: &mut VisualTestContext, selector: &'static str) -> (f32, f32
 
 /// Boot the shell on the Trajectory tab with these tool calls planted on the
 /// two assistant turns `state_with_turns` seeds (messages 1 and 3).
-///
-/// `calls` is `(message, started-at ms, duration ms)`; a timed tool also
-/// anchors its assistant row, which is why the model lane has blocks too.
 fn boot_trajectory<'a>(
     cx: &'a mut TestAppContext,
     label: &'static str,
@@ -21172,10 +20585,6 @@ fn boot_trajectory<'a>(
 
 /// Draw until the lane track has measured itself and the strip's blocks are on
 /// screen, then draw the one frame that APPLIES the measured width.
-///
-/// The measurement lands during prepaint, after the frame that will paint it
-/// was built, so a settled pixel assertion is always one frame behind the
-/// predicate.
 fn settle_lanes(cx: &mut VisualTestContext, shell: &Entity<Shell>) {
     let shell = shell.clone();
     draw_until(
@@ -21195,9 +20604,6 @@ fn settle_lanes(cx: &mut VisualTestContext, shell: &Entity<Shell>) {
 
 /// Assert every block the log projects into a lane is inside its lane's track
 /// and inside the strip's own bounds, on both axes.
-///
-/// The lane is derived from the event's own kind, so this covers Input, Model
-/// and Tools rather than whichever lane the test happened to seed.
 fn assert_blocks_inside(cx: &mut VisualTestContext, shell: &Entity<Shell>, tag: &str) {
     let strip = cx.debug_bounds("traj-strip").expect("the strip renders");
     let strip_left = f32::from(strip.origin.x);
@@ -21251,13 +20657,6 @@ fn assert_blocks_inside(cx: &mut VisualTestContext, shell: &Entity<Shell>, tag: 
 
 /// A lane whose last event ends EXACTLY on the shared axis end paints its
 /// right edge on the track's own right edge.
-///
-/// The axis is 1s..6s: the second call starts at t=5s and takes 1s, so its
-/// fraction ends at 1.0 while its width is a real 20% of the axis. That block
-/// never needed the floor, and the clamp must not shift it: its right edge is
-/// within 1px of the track's right edge, and its width is still the duration's
-/// share. The overflow cases (the floor and the 8px equal width) are the two
-/// tests below.
 #[gpui::test]
 fn a_lane_ending_on_the_axis_end_paints_on_the_track_edge(cx: &mut TestAppContext) {
     let (shell, cx) = boot_trajectory(
@@ -21300,9 +20699,6 @@ fn a_lane_ending_on_the_axis_end_paints_on_the_track_edge(cx: &mut TestAppContex
 /// than growing 2px over the edge.
 #[gpui::test]
 fn the_pixel_floor_at_the_axis_end_stays_visible_and_inside(cx: &mut TestAppContext) {
-    // The axis is 0..10s and the last call starts ON the axis end with a
-    // zero duration: its x is exactly 1.0, so only the floor can make it
-    // visible - and that floor is the width that used to paint past the track.
     let (shell, cx) = boot_trajectory(
         cx,
         "traj-floor-end",
@@ -21337,12 +20733,6 @@ fn the_pixel_floor_at_the_axis_end_stays_visible_and_inside(cx: &mut TestAppCont
 /// EVERY block in EVERY lane obeys `left >= track_left` and
 /// `right <= track_right`, and every block is also inside the strip's own
 /// bounds.
-///
-/// The assertion sweeps the whole event log and derives each block's lane from
-/// the event's kind, so one passing block cannot hide an overflowing neighbour.
-/// It runs in both width readings: Duration keeps the real width and equal
-/// width overrides it to 8px, which is the mode where a last block hung 8px
-/// over the edge.
 #[gpui::test]
 fn every_lane_block_stays_inside_the_track_and_the_strip(cx: &mut TestAppContext) {
     let (shell, cx) = boot_trajectory(
@@ -21352,9 +20742,6 @@ fn every_lane_block_stays_inside_the_track_and_the_strip(cx: &mut TestAppContext
             (1, 1_000, Some(3_000)),
             (1, 5_000, Some(2_000)),
             (3, 8_000, Some(1_000)),
-            // A zero-duration call ON the axis end: x = 1.0 in every reading.
-            // Duration draws it at the 2px floor, equal width at 8px; both
-            // used to hang past the track's right edge.
             (3, 10_000, Some(0)),
         ],
         true,
@@ -21531,9 +20918,6 @@ fn hovering_a_changed_file_previews_its_diff(cx: &mut TestAppContext) {
         None::<gpui_kit::MouseButton>,
         Modifiers::default(),
     );
-    // The preview waits 500ms, and in a test that delay is the DETERMINISTIC
-    // clock rather than wall time: a sleep advances nothing, so the timer would
-    // never fire. Advancing the clock is what a 500ms delay means here.
     cx.background_executor
         .advance_clock(std::time::Duration::from_millis(600));
     cx.run_until_parked();
@@ -21650,9 +21034,6 @@ fn a_file_row_opens_the_comparison_pane(cx: &mut TestAppContext) {
         .debug_bounds("right-card-right.tab.files")
         .expect("the Files card renders");
     cx.simulate_click(card.center(), Modifiers::default());
-    // The tree is listed off the UI thread, so pump the executor rather than
-    // counting frames: a loaded or software-rendered runner may answer after
-    // several frames have already been drawn.
     draw_until_settled(cx, "the tree renders", |cx| {
         cx.debug_bounds("diff-README.md").is_some()
     });
@@ -21996,9 +21377,6 @@ fn a_wrapped_turn_diff_line_takes_the_room_it_uses(cx: &mut TestAppContext) {
         let mut state = state_with_turns("turn-wrap", 1);
         tests_pin_reference_defaults(&mut state);
         let root = state.workspace_root().expect("a workspace root");
-        // The edit has landed, so the hunk is placed at the long line's real
-        // position and the row under it is real context rather than a synthetic
-        // header.
         std::fs::write(
             root.join("wide.rs"),
             format!("fn main() {{\n{seed}\n    let after = 1;\n    let tail = 2;\n}}\n"),
@@ -22403,9 +21781,6 @@ fn a_file_step_opens_in_the_right_panel_editor(cx: &mut TestAppContext) {
         let mut state = state_with_turns("open-file", 1);
         tests_pin_reference_defaults(&mut state);
         let root = state.workspace_root().expect("a workspace root");
-        // A path LONGER than the row's 96-char display clip, because the summary
-        // is clipped for display and opening it must not use the clipped text -
-        // that was the bug: a long path resolved to one that does not exist.
         let deep = "crates/bsh/src/ui/very/deeply/nested/directory/whose/name/is/long/module_with_an_extremely_long_name_for_testing.rs";
         std::fs::create_dir_all(root.join(deep).parent().expect("a parent")).expect("a directory");
         std::fs::write(root.join(deep), "fn main() {}\n").expect("a file");
@@ -22413,9 +21788,6 @@ fn a_file_step_opens_in_the_right_panel_editor(cx: &mut TestAppContext) {
         if let Some(session) = state.store.session_mut(&id) {
             session.messages[1].tools.push(crate::model::ToolEvent {
                 name: "read_file".to_string(),
-                // An ABSOLUTE path, which is what a tool is usually handed and
-                // what the panel's resolver used to refuse with "leaves the
-                // workspace" even though the file is inside it.
                 args: format!(
                     "{{\"path\":\"{}/crates/bsh/src/ui/very/deeply/nested/directory/whose/name/is/long/module_with_an_extremely_long_name_for_testing.rs\"}}",
                     root.display()
@@ -22443,9 +21815,6 @@ fn a_file_step_opens_in_the_right_panel_editor(cx: &mut TestAppContext) {
     cx.simulate_click(link.center(), Modifiers::default());
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
-    // Discrimination: the row's summary IS clipped (over 96 chars) while the
-    // path the link opens is not, so a link that used the summary would resolve
-    // a path that does not exist.
     let summary = crate::ui::transcript::tool_summary(&format!(
         "{{\"path\":\"{}\"}}",
         "crates/bsh/src/ui/very/deeply/nested/directory/whose/name/is/long/module_with_an_extremely_long_name_for_testing.rs"
@@ -22643,10 +22012,6 @@ fn a_line_selection_raises_the_comment_plus(cx: &mut TestAppContext) {
     let plus = cx
         .debug_bounds("files-comment-plus")
         .expect("the + follows the selection");
-    // The + sits over the editor's own text area, and the harness cannot route a
-    // synthetic press through a focused editor to a sibling overlay, so the
-    // action it fires is driven directly. The app's own press does reach it -
-    // that is how the duplicate-field crash was reported.
     let _ = plus;
     cx.update(|_, cx| {
         shell.update(cx, |this, cx| this.open_comment_card(cx));
@@ -22704,9 +22069,6 @@ fn the_comment_card_pins_a_note(cx: &mut TestAppContext) {
             });
         });
     });
-    // The card is absolutely positioned over the document, so its button is read
-    // rather than clicked - the crate's rule for a control a synthetic press does
-    // not reach reliably - and the action it calls is driven directly.
     let add = cx
         .debug_bounds("files-comment-add")
         .expect("the Comment button");
@@ -22750,9 +22112,6 @@ fn review_notes_become_a_prompt(cx: &mut TestAppContext) {
     let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
     cx.update(|window, cx| {
         shell.update(cx, |this, cx| {
-            // A running turn is what makes the send a QUEUE row, which is the
-            // path that proves the request reached the model's queue without
-            // running the network in a unit test.
             let id = this.state.active_id.clone().expect("an active session");
             this.state.begin_turn_in(&id, "already running");
             this.right.open = true;
@@ -22789,9 +22148,6 @@ fn review_notes_become_a_prompt(cx: &mut TestAppContext) {
         prompt.contains("review.txt"),
         "the file is named: {prompt:?}"
     );
-    // The anchor is already one-based (it is the editor's own line number), so
-    // it is printed as-is; the prompt used to add one and say "line 2" for a
-    // note on line 1.
     assert!(
         prompt.contains("### L1"),
         "the note keeps its line: {prompt:?}"
@@ -23484,14 +22840,6 @@ fn saving_reanchors_a_comment_that_moved(cx: &mut TestAppContext) {
 
 /// The + that opens the review card sits on the middle of the selection it
 /// follows, at every panel width.
-///
-/// Two bugs met here. The kit reports text boxes in WINDOW space while the
-/// control is absolutely positioned inside the editor, so the editor's own x
-/// was counted twice and the + hung off the right edge of the pane - visible
-/// only while the editor happened to start at the window's left edge. And it
-/// was anchored 26px to the LEFT of the selection, which put it outside a
-/// narrow document entirely. The + is now the selection's own centre,
-/// converted into the editor's coordinates.
 #[gpui::test]
 fn the_comment_plus_rides_the_middle_of_the_selection(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -23570,9 +22918,6 @@ fn the_comment_plus_rides_the_middle_of_the_selection(cx: &mut TestAppContext) {
             "and inside its lines at {width}: {} vs {selection_top}..{selection_bottom}",
             f32::from(center.y)
         );
-        // The editor is where it is, not at the window's left edge: a control
-        // positioned from window coordinates lands panel-width to the right of
-        // this box, which is the reported off-document placement.
         assert!(
             f32::from(center.x) >= f32::from(editor_box.origin.x) - 0.5,
             "and inside the editor at {width}: {} vs {}",
@@ -23595,11 +22940,6 @@ fn the_comment_plus_rides_the_middle_of_the_selection(cx: &mut TestAppContext) {
 
 /// The + rides the selection through the editor's scroll, and leaves only when
 /// the last marked line does.
-///
-/// The kit lays out only the visible lines, so the whole-range box goes
-/// degenerate as soon as one end of a selection scrolls away - which made the +
-/// disappear on a scroll while most of the marked text was still on screen. It
-/// now rides the middle of the part of the selection that IS laid out.
 #[gpui::test]
 fn the_comment_plus_rides_the_selection_through_a_scroll(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -23651,9 +22991,6 @@ fn the_comment_plus_rides_the_selection_through_a_scroll(cx: &mut TestAppContext
                 cx.notify();
             });
         });
-        // A scroll is applied by a layout pass, and the overlay rides whichever
-        // selection line that pass left on screen. Wait for that line, not for
-        // a fixed number of frames.
         draw_until(
             cx,
             "the + sits on a line the scrolled viewport holds",
@@ -23731,11 +23068,6 @@ fn the_comment_plus_rides_the_selection_through_a_scroll(cx: &mut TestAppContext
 }
 
 /// The review card and the notes drawer render together.
-///
-/// Both surfaces draw in the same frame, and the drawer is a LIST: the note
-/// field belongs to the card alone, so one draft has one field and the
-/// duplicate-accessibility-node crash the old drawer field caused cannot come
-/// back.
 #[gpui::test]
 fn the_review_card_and_the_notes_drawer_share_one_field(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -23769,9 +23101,6 @@ fn the_review_card_and_the_notes_drawer_share_one_field(cx: &mut TestAppContext)
         "and it is a list, not a second field"
     );
 
-    // This draw is the regression: the card and the drawer together used to
-    // prepaint the same entity twice, which the app panics on as a duplicate
-    // accessibility node.
     cx.update(|_, cx| {
         shell.update(cx, |this, cx| this.open_comment_card(cx));
     });
@@ -23840,9 +23169,6 @@ fn the_file_editor_fills_the_panel(cx: &mut TestAppContext) {
         .debug_bounds("files-editor-frame")
         .expect("the editor frame");
     let panel = cx.debug_bounds("right-panel").expect("the panel");
-    // The editor's own stretch is what the reader sees: the frame around it was
-    // always tall, while the surface inside collapsed to the file's content
-    // height (58px for three lines), which is the reported box.
     let fill = cx.debug_bounds("files-editor-fill").expect("the fill");
     assert!(
         f32::from(fill.size.height) > f32::from(panel.size.height) * 0.6,
@@ -23993,12 +23319,6 @@ fn the_trajectory_draws_its_log_and_opens_the_detail_panel(cx: &mut TestAppConte
     );
 }
 /// A chat the TERMINAL wrote, read back from its stored log.
-///
-/// The window's own tests build sessions in memory, so the read path a
-/// terminal-written chat takes - a fresh Store, a fixed tail window, the rows
-/// decoded from the Parquet log - is the one path no chat test covers. The
-/// turn's call lives on the answer row's `tools`, which is what the chat's
-/// process group, the run view's steps and the trace rows all read.
 #[gpui::test]
 fn a_stored_terminal_turn_draws_its_call(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -24066,11 +23386,6 @@ fn a_stored_terminal_turn_draws_its_call(cx: &mut TestAppContext) {
 
 /// A shell on one seeded tool call whose turn runs under `preset`, for the
 /// policy-tab drawer tests.
-///
-/// `preset` is the id and optional display name written into the catalogue; the
-/// session names it explicitly, unless it is `None`, which leaves the session
-/// on the built-in default. `default_preset` is pinned so a developer's real
-/// settings file cannot decide the default case.
 fn state_with_preset_call(
     label: &str,
     preset: Option<(&str, Option<&str>)>,
@@ -24103,9 +23418,6 @@ fn state_with_preset_call(
 }
 
 /// Open the seeded call's Trajectory detail on the Permission/Policy tab.
-///
-/// The row and the tab are PRESSED rather than assigned, so the test proves the
-/// drawer a reader actually opens, and every step waits for its observable.
 fn open_call_policy_tab(cx: &mut VisualTestContext, shell: &Entity<Shell>) {
     cx.update(|_, cx| {
         shell.update(cx, |this, cx| {
@@ -24130,9 +23442,6 @@ fn open_call_policy_tab(cx: &mut VisualTestContext, shell: &Entity<Shell>) {
 }
 
 /// The policy tab names the preset the call ran under, by its display name.
-///
-/// The value is asserted through the debug selector on the chip, the drawer's
-/// own address for the row, rather than by reading state back.
 #[gpui::test]
 fn the_policy_tab_names_the_preset_that_ran_the_call(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -24196,12 +23505,6 @@ fn the_policy_tab_falls_back_to_an_unnamed_preset_id(cx: &mut TestAppContext) {
 
 /// The chat transcript scrolls with the wheel, smoothly, and stops chasing the
 /// tail while it does.
-///
-/// Two defects used to sit here. The shell re-pinned the transcript to the newest
-/// message EVERY frame while `following_tail` held, and only a rail jump cleared
-/// that - so a wheel could not scroll the chat at all. And the kit applied the
-/// delta in one step, so a mouse notch cut instead of scrolled. The wheel now
-/// clears the tail pin and aims an eased target.
 #[gpui::test]
 fn the_chat_scrolls_smoothly_with_the_wheel(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -24273,15 +23576,6 @@ fn the_chat_scrolls_smoothly_with_the_wheel(cx: &mut TestAppContext) {
 
 /// Scrolling a long chat must never paint a row the viewport shows as a blank
 /// spacer, and the work one frame does must follow the viewport, not the history.
-///
-/// The transcript builds the rows near the viewport and places the rest by an
-/// average height. That arithmetic is over ESTIMATED heights in a stretch that was
-/// never painted, so it drifts, and a row it culled could still be on screen - the
-/// reader saw the text vanish and come back frame after frame, which is the
-/// flicker a scroll report is about. A row the last paint showed near the viewport
-/// stays built now, and a fixed number of rows on each side of the row at the
-/// viewport's top edge is built too, so a row's first measurement lands while it
-/// is still off screen.
 #[gpui::test]
 fn scrolling_a_long_chat_never_blanks_a_visible_row(cx: &mut TestAppContext) {
     const TURNS: usize = 400;
@@ -24430,11 +23724,6 @@ fn the_run_view_opens_a_step_and_returns_to_the_timeline(cx: &mut TestAppContext
 
 /// A settled call is drawn as done even while its turn still streams; only the
 /// call still waiting for a result is drawn as running.
-///
-/// This is the reader's bug: a 0 ms `list_dir` kept painting "进行中" for the
-/// rest of the turn, because every row of the newest message shared one live
-/// flag. The step status now carries a debug selector so the test pins the
-/// label the chip actually draws, not only the event behind it.
 #[gpui::test]
 fn a_settled_call_is_not_drawn_as_running(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -24552,11 +23841,6 @@ fn the_trajectory_scrolls_with_the_wheel(cx: &mut TestAppContext) {
 }
 
 /// The workspace tree scrolls with the wheel and with the navigation keys.
-///
-/// The tree area used to be a scroller with no handle: the wheel happened to
-/// work because the kit's overflow scroller takes it, but nothing could address
-/// the offset, so a keyboard or a test could not move it and a long list was
-/// reachable only by the wheel.
 #[gpui::test]
 fn the_workspace_tree_scrolls_with_the_wheel_and_the_keys(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -24587,9 +23871,6 @@ fn the_workspace_tree_scrolls_with_the_wheel_and_the_keys(cx: &mut TestAppContex
         "the list overflows, so there is somewhere to scroll: {max}"
     );
 
-    // The wheel: one notch towards the end moves the offset down from zero.
-    // `simulate_scroll` lives on the app-level test context, which a window view
-    // does not have; the window dispatches the same event the platform would.
     cx.update(|window, cx| {
         window.dispatch_event(
             gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent {
@@ -24705,11 +23986,6 @@ fn renaming_a_workspace_keeps_its_chats() {
 
 /// Deleting a workspace deletes its chats: they must not survive as rows under
 /// whichever workspace becomes active next.
-///
-/// The delete used to move every chat of the deleted workspace onto the
-/// survivor, so a workspace could be removed and its history quietly reappear in
-/// a neighbour the reader never put it in. The row and its chats now leave
-/// together, each parked so the whole delete is undoable.
 #[test]
 fn deleting_a_workspace_deletes_its_chats() {
     let mut state = state_with_workspace_tree("ws-delete");
@@ -24867,10 +24143,6 @@ fn the_hero_workspace_menu_offers_adding_one(cx: &mut TestAppContext) {
 }
 
 /// Adding a folder registers it as a workspace and switches to it.
-///
-/// This is the half of the flow the picker feeds: a directory goes in once (a
-/// second add of the same root selects it), becomes active, and the file pane
-/// rebases onto its tree.
 #[gpui::test]
 fn a_folder_can_be_added_as_a_workspace(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -24953,10 +24225,6 @@ fn a_folder_can_be_added_as_a_workspace(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&root);
 }
 /// The session menu carries the reference's five actions.
-///
-/// It drew two (Pin, Archive) while the reference offers rename, fork and copy
-/// as well - operations a reader reaches for at exactly the moment they open
-/// this menu.
 #[gpui::test]
 fn the_session_menu_carries_the_reference_five_actions(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -25087,10 +24355,6 @@ fn fork_copies_the_transcript_into_a_new_session(cx: &mut TestAppContext) {
 }
 
 /// An unchanged frame must reuse the parsed markdown body, not re-parse it.
-///
-/// The kit decides whether to reparse by comparing the ALLOCATION it is handed;
-/// handing it a fresh clone every frame made every visible row re-parse its
-/// whole body per frame. The shell holds one state per body instead.
 #[gpui::test]
 fn a_redraw_does_not_reparse_the_markdown_bodies(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -25125,9 +24389,6 @@ fn a_redraw_does_not_reparse_the_markdown_bodies(cx: &mut TestAppContext) {
 /// A branch opens a conversation that renders the rows the reader is already
 /// looking at, so the first frame after the click must be a PAINT: no full
 /// re-measure, and only the rows near the viewport built.
-///
-/// Measured before this: a 30-turn branch took 1.36s because the new session
-/// was a layout cache miss and every row was rebuilt.
 #[gpui::test]
 fn a_branch_adopts_the_layout_it_was_cut_from(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -25151,9 +24412,6 @@ fn a_branch_adopts_the_layout_it_was_cut_from(cx: &mut TestAppContext) {
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
     let resets_before = crate::ui::transcript::transcript_layout_resets();
-    // The plan's own size is the fact: the cumulative row count spans every
-    // render the click and the branch settle run, which says nothing about one
-    // frame's window.
     crate::ui::transcript::reset_transcript_plan_builds();
 
     let last: &str = Box::leak(String::from("branch-59").into_boxed_str());
@@ -25232,9 +24490,6 @@ fn a_prompt_carries_its_time_and_a_copy_control(cx: &mut TestAppContext) {
     );
 }
 /// The copy control writes the message it belongs to and marks that row.
-///
-/// Discrimination: the text asserted is the REPLY's, not the transcript's, so a
-/// control wired to the transcript-wide copy would fail.
 #[gpui::test]
 fn the_message_copy_control_copies_its_own_text(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -25411,10 +24666,6 @@ fn the_rename_accelerator_opens_the_field(cx: &mut TestAppContext) {
 }
 /// The account row is the sidebar's floor: a long session list scrolls in the
 /// tree above it instead of pushing it off the bottom of the window.
-///
-/// The tree had no scroll and the row no `flex_none`, so a full session list
-/// either squeezed the row or carried it below the viewport - the one control
-/// in the left column that must never move.
 #[gpui::test]
 fn the_account_row_stays_pinned_under_a_long_session_list(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -25449,10 +24700,6 @@ fn the_account_row_stays_pinned_under_a_long_session_list(cx: &mut TestAppContex
     );
 }
 /// The panel's seam reveals its bar on hover, and leaving it puts the bar away.
-///
-/// It is the same measured reveal the content column's handles carry: the bar
-/// exists at opacity 0 and the pointer is what shows it, so the control can be
-/// found without the seam being chrome all the time.
 #[gpui::test]
 fn the_panel_seam_reveals_its_bar_under_the_pointer(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -26719,9 +25966,6 @@ fn double_clicking_the_blank_tree_adds_a_file(cx: &mut TestAppContext) {
         "a single press on blank space closes the field"
     );
 
-    // Bring it back and name the file the way the pane does. The two presses
-    // are back to back: SELF_DOUBLE_MS is wall-clock, so a draw between them
-    // can outlast the gesture's window under a loaded runner.
     press_twice(cx, spot);
     draw_until(
         cx,
@@ -27415,9 +26659,6 @@ fn the_start_grid_filters_by_category_and_search(cx: &mut TestAppContext) {
             && cx.debug_bounds("right-card-right.tab.files").is_none()
             && cx.debug_bounds("right-start-file-0").is_none()
     });
-    // Choosing a tile opens the pane in the tab strip, exactly as the pane
-    // cards did before; the search belongs to the main right pane, so it goes
-    // away with the Start screen.
     let browser = cx
         .debug_bounds("right-card-right.tab.browser")
         .expect("the Browser tile")
@@ -27723,10 +26964,6 @@ fn an_edit_marks_the_file_dirty_and_save_clears_it(cx: &mut TestAppContext) {
         })
         .expect("notes.txt opens in an editor");
     cx.update(|window, cx| {
-        // `set_value` deliberately suppresses Change - it is a load, not an
-        // edit - so the test edits the way a reader does, through the path
-        // that records an undo and therefore emits the event the dirty mark
-        // hangs off.
         editor.update(cx, |state, cx| {
             state.replace_all("# edited\n", window, cx);
         });
@@ -27788,10 +27025,6 @@ fn a_note_pins_to_the_file_and_survives_a_reload(cx: &mut TestAppContext) {
         });
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
-    // A file with no notes keeps the surface clean, so the reader opens the
-    // drawer, which is the surface this test pins through: its own field and
-    // its own add control. The review card hosts the same draft, so its field
-    // is the one drawn only while the card is up.
     assert!(
         !cx.update(|_, cx| shell.read(cx).files.notes_open),
         "a file with no notes opens clean"
@@ -27867,9 +27100,6 @@ fn a_note_pins_to_the_file_and_survives_a_reload(cx: &mut TestAppContext) {
 
 /// Opening the Terminal tab mounts the pane; a window that cannot host a
 /// native surface is reported instead of drawing a blank terminal.
-///
-/// The harness has no platform window, so Ghostty cannot attach. The pane must
-/// say so in its status line, keep no surface, and still paint its frame.
 #[gpui::test]
 fn the_terminal_tab_reports_a_surface_it_cannot_create(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -28092,9 +27322,6 @@ fn paging_scratch(label: &str) -> std::path::PathBuf {
 }
 
 /// A state whose one session carries the given messages in its Parquet log.
-///
-/// A fresh store loads only the tail window, which is the state the scroll path
-/// pages from.
 fn state_with_log(label: &str, rows: usize, tool_rows: bool) -> AppState {
     let dir = paging_scratch(label);
     let store = Store::open_at(dir.clone());
@@ -28216,9 +27443,6 @@ fn an_older_page_returns_immediately_and_lands_from_the_background(cx: &mut Test
     );
     assert!(after.1, "the next older page was read ahead");
     assert_eq!(after.2, 1, "exactly one prefetch was issued");
-    // The landed page SHIFTS the measured rows instead of invalidating them:
-    // no frame re-measures the whole transcript, and the frame that paints the
-    // page builds the new page rather than the whole resident window.
     let built_before = crate::ui::transcript::transcript_rows_built();
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let built = crate::ui::transcript::transcript_rows_built() - built_before;
@@ -28434,9 +27658,6 @@ fn a_legacy_history_is_compacted_once_off_the_ui_thread(cx: &mut TestAppContext)
     let built_dir = history_dir.clone();
     let (_harness, cx) = cx.add_window_view(move |window, cx| {
         let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
-        // Building the frame is synchronous; the rewrite must not have run in
-        // it. The window helper pumps the executor after this closure returns,
-        // which is where the scheduled compaction lands.
         assert_eq!(
             message_segments(&built_dir).len(),
             before,
@@ -28935,9 +28156,7 @@ fn an_executor_dir_toggle_survives_a_reload_without_save(cx: &mut TestAppContext
     assert!(first.enabled, "the second press switched it back on");
 }
 
-// ---------------------------------------------------------------------------
 // The composer's slash palette
-// ---------------------------------------------------------------------------
 
 /// Write one skill the way the agent crate reads it, with a chosen one-line
 /// description and the user-invocation flag.
@@ -28991,10 +28210,6 @@ fn slash_shell<'a>(
 }
 
 /// Set the draft through the listener a keystroke runs, and draw once.
-///
-/// This makes no claim about the CARD: a leading slash does not always keep it
-/// open (a query with no match closes it), so a test that asserts the trigger
-/// rules reads the card itself after this.
 fn set_slash_text(shell: &Entity<Shell>, cx: &mut VisualTestContext, text: &str) {
     set_draft(shell, cx, text);
     let owned = text.to_string();
@@ -29012,9 +28227,6 @@ fn set_slash_text(shell: &Entity<Shell>, cx: &mut VisualTestContext, text: &str)
 /// event runs, and wait for the card to follow the TRIGGER.
 fn set_slash_draft(shell: &Entity<Shell>, cx: &mut VisualTestContext, text: &str) {
     set_slash_text(shell, cx, text);
-    // A leading slash only opens the palette while the token has no space:
-    // "/goal pause" is a command line, not a filter. A query with no match also
-    // closes, so this helper is for text that matches something.
     let opened = crate::ui::slash_palette::slash_palette_query(text).is_some();
     draw_until(cx, "the palette follows the draft", DRAW_UNTIL_MAX, |cx| {
         let drawn = cx.debug_bounds("composer-slash-palette").is_some();
@@ -29593,10 +28805,6 @@ fn the_slash_view_model_filters_every_source_and_the_trigger_is_the_leading_slas
 
 /// The build itself feeds the menu: an installed extension's skill is offered
 /// once a real build has recorded it, with no hand-made row.
-///
-/// This closes the chain the reader sees - package installed, extension active,
-/// `/greet` typed - without a GPUI window: the build activates the package, the
-/// state records the agent's skill set, and the menu's own derivation reads it.
 #[test]
 fn a_builds_extension_skill_reaches_the_menu() {
     use super::slash_palette::slash_skills;
@@ -29633,9 +28841,6 @@ fn a_builds_extension_skill_reaches_the_menu() {
         "and the state it merged from carries it"
     );
 
-    // The workspace's own switch is name-keyed and must reach the overlay too:
-    // a switched-off package skill cannot stay in the request while the menu
-    // drops it.
     settings.workspace.disabled.skills = vec!["greet".to_string()];
     let built = crate::caps::build_agent(
         &settings,
@@ -29663,13 +28868,6 @@ fn a_builds_extension_skill_reaches_the_menu() {
 
 /// A package's SKILL.md is loaded after the build, so the scanned catalogue
 /// never contained it; the menu must still offer it.
-///
-/// The build records the agent's whole skill set on the state and the menu
-/// merges it, which is what turns a skill the reader could only type by hand
-/// into a row they can pick. The same test pins the two rules that keep the
-/// merge honest - a name the scan already knows is listed once, and a skill the
-/// workspace switched off is not offered - and proves the cached rows follow the
-/// build, not only the settings scan.
 #[gpui::test]
 fn the_slash_menu_offers_a_packages_skill(cx: &mut TestAppContext) {
     let root = skills_scratch("slash-package-skill");
@@ -29812,9 +29010,6 @@ fn every_listed_command_runs_a_real_handler(cx: &mut TestAppContext) {
     let root = skills_scratch("slash-handlers");
     let (harness, cx) = slash_shell(cx, "slash-handlers", root, 8);
     let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
-    // Compact is a model call, and every command row assumes a usable model the
-    // same way a turn does: give this chat one so the handler reaches its work
-    // instead of stopping at the choose-a-model gate.
     let model = cx.update(|_, cx| shell.read(cx).state.effective().model.clone());
     cx.update(|_, cx| {
         shell.update(cx, |this, _| {
@@ -29897,9 +29092,6 @@ fn every_listed_command_runs_a_real_handler(cx: &mut TestAppContext) {
         match command {
             SlashCommand::File => {
                 assert_eq!(effect, SlashEffect::Kept);
-                // The File row LINKS a workspace file: it leaves a reference
-                // token in the draft and opens the @ picker, which the same
-                // grammar and the same rows serve.
                 cx.update(|window, cx| window.draw(cx).clear(cx));
                 let (draft, menu_open) = cx.update(|_, cx| {
                     let shell = shell.read(cx);
@@ -29950,14 +29142,8 @@ fn every_listed_command_runs_a_real_handler(cx: &mut TestAppContext) {
                     );
                     (compacted, state.notice.clone(), expected)
                 });
-                // Compaction is a MODEL call now, so the boundary lands when the
-                // summarizer reports back; the click's own effect is the
-                // `compacting` notice (or the landed notice with its count).
                 let lang = cx.update(|_, cx| shell.read(cx).state.lang);
                 let started = crate::i18n::tr(lang, "slash.compacting");
-                // A chat with no chosen model refuses BEFORE spending a request,
-                // which is itself the handler's work: a stub row would leave
-                // every one of these notices unset.
                 assert!(
                     compacted > 0
                         || notice.as_deref() == Some(started.as_str())
@@ -29995,11 +29181,6 @@ fn every_listed_command_runs_a_real_handler(cx: &mut TestAppContext) {
             }
             SlashCommand::Index => {
                 assert_eq!(effect, SlashEffect::Done);
-                // The row reports before it builds: the start when a root is
-                // registered, the refusal when there is none. Which of the two
-                // this shell gets depends on the workspace its scratch store
-                // carried, so the report itself is the claim here and the build
-                // below is the real one.
                 let noticed = cx.update(|_, cx| shell.read(cx).state.notice.is_some());
                 assert!(noticed, "the Index row reports rather than running silent");
                 // Register a scratch checkout and run the row again: the store
@@ -30026,9 +29207,6 @@ fn every_listed_command_runs_a_real_handler(cx: &mut TestAppContext) {
                     shell.update(cx, |this, cx| command.run(this, window, cx))
                 });
                 assert_eq!(effect, SlashEffect::Done);
-                // The build runs on the background executor and its answer is
-                // applied on the GPUI one, so both queues are drained before
-                // the frame pump looks for the graph.
                 cx.run_until_parked();
                 let store = crate::codel_index::store_root(&root)
                     .join(crate::codel_index::workspace_id(&root).to_string());
@@ -30042,11 +29220,6 @@ fn every_listed_command_runs_a_real_handler(cx: &mut TestAppContext) {
                     root.join(".codel").join(".gitignore").exists(),
                     "the folder codel owns carries the ignore file git reads"
                 );
-                // The build parsed THIS workspace's source, not the root the
-                // shell happened to have before: the published generation
-                // carries the function the scratch file declares. The notice is
-                // not asserted on - two builds can be in flight at once and the
-                // later report wins the line.
                 let graph = codel_mcp::codel::GraphStore::new(
                     crate::codel_index::store_root(&root),
                     crate::codel_index::workspace_id(&root),
@@ -30069,9 +29242,6 @@ fn every_listed_command_runs_a_real_handler(cx: &mut TestAppContext) {
                     .join(format!("bsh-table-export-{}.zip", std::process::id()));
                 let _ = std::fs::remove_file(&target);
                 cx.simulate_new_path_selection(|_| Some(target.clone()));
-                // The handler answers on the GPUI executor and writes on the
-                // background one, so both queues are drained before the frame
-                // pump looks for the file.
                 cx.run_until_parked();
                 draw_until(cx, "the export archive was written", DRAW_UNTIL_MAX, |_| {
                     target.exists()
@@ -30598,9 +29768,6 @@ fn a_complete_persona_draws_the_contract_badge(cx: &mut TestAppContext) {
         "the build reports the complete persona"
     );
 
-    // The badge is the reversal, not only a label: clicking it clears the
-    // reader's complete flag, saves it and rebuilds the same session's agent,
-    // so the contract is back without a trip through a settings file.
     let badge = cx
         .debug_bounds("composer-persona-complete")
         .expect("the badge has bounds");
@@ -30763,9 +29930,6 @@ fn the_plan_command_enters_with_off_and_the_task_hint(cx: &mut TestAppContext) {
         "the off line consumed its token"
     );
 
-    // `/plan <task>` enters plan mode and submits the task as the turn. With no
-    // model chosen the send is refused, so the draft keeps the task and no
-    // transcript row appears.
     let before = cx.update(|_, cx| {
         shell
             .read(cx)
@@ -30805,9 +29969,6 @@ fn the_plan_command_enters_with_off_and_the_task_hint(cx: &mut TestAppContext) {
         planned.contains(crate::prompts::PLAN_DIRECTIVE) && planned.ends_with("hello"),
         "a plan-mode request carries the directive in front of the reader text"
     );
-    // The reference does NOT inject goal state into an ordinary request: a goal
-    // is a UI and durable-log fact, and only a goal round's own prompt carries
-    // it to the model. An @reference in the line still adds its file guidance.
     let goal_free = crate::runtime::turn::turn_text("hello", true);
     assert_eq!(
         goal_free, planned,
@@ -30873,11 +30034,6 @@ fn the_feedback_command_records_a_session_note(cx: &mut TestAppContext) {
 
 /// The Compact row refuses before it spends a request: nothing to fold and a
 /// running turn each answer in place, and the durable boundary never moves.
-///
-/// The summarizer itself is a live model call, so the request half is pinned
-/// where it is testable without a provider: `has_compactable_history` is the
-/// gate the row reads first, and `mark_compacted` is the only thing that moves
-/// the boundary once a checkpoint lands.
 #[gpui::test]
 fn the_compact_row_refuses_when_there_is_nothing_to_compact(cx: &mut TestAppContext) {
     let root = skills_scratch("slash-compact-none");
@@ -30977,9 +30133,6 @@ fn the_compact_row_refuses_while_a_turn_streams(cx: &mut TestAppContext) {
     let row = row.expect("the busy outcome row");
     assert!(row.error, "busy is the reference's error kind");
 
-    // A prompt already waiting behind the session is the reference's second
-    // busy cause: "`compactNow` requires an idle agent with no waking queued
-    // work". The command refuses and leaves the queue intact.
     let queued_before = cx.update(|_, cx| {
         shell.update(cx, |this, _| {
             this.state.begin_turn_in(&id, "done")?;
@@ -31038,24 +30191,14 @@ fn the_compact_command_card_draws_running_and_failed_outcomes(cx: &mut TestAppCo
     let root = skills_scratch("slash-compact-card");
     let (harness, cx) = slash_shell(cx, "slash-compact-card", root, 8);
     let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
-    // The compaction request completes on the Tokio runtime and wakes the GPUI
-    // executor from that worker, which is the production path. Parking mode is
-    // the kit's seam for a test that really performs that cross-thread I/O.
     cx.dispatcher.allow_parking();
     let (id, running, compacting, notice) = cx.update(|_, cx| {
         let id = shell.read(cx).state.active_id.clone().expect("a session");
-        // The seam is the START of the card, so the session only needs a
-        // resolvable target: the request itself fails against the seed port,
-        // and its outcome is landed by the test below.
         shell.update(cx, |this, cx| {
             if let Some(session) = this.state.store.session_mut(&id) {
                 session.provider = Some("local".to_string());
                 session.model = Some("local-model".to_string());
             }
-            // The handler starts the row synchronously and only then spawns the
-            // auxiliary request. Reading the state inside this same closure is
-            // what makes the running assertion exact: no other update can
-            // interleave while the shell is borrowed.
             this.compact_history(cx);
             let state = &this.state;
             let session = state.active_session().expect("the session");
@@ -31078,9 +30221,6 @@ fn the_compact_command_card_draws_running_and_failed_outcomes(cx: &mut TestAppCo
         "the running label is the reference's Compacting context…"
     );
 
-    // Let the seed-port request fail and land its own outcome first, so the
-    // deterministic outcome below is the one the reader keeps and no runtime
-    // task is still pending when the shell goes away.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while cx.update(|_, cx| shell.read(cx).state.is_compacting(&id)) {
         assert!(
@@ -31208,11 +30348,6 @@ fn the_compact_row_says_which_failure_happened(cx: &mut TestAppContext) {
 }
 
 /// Two different sessions may compact AT THE SAME TIME.
-///
-/// The admission flag is per-session, not process-wide: starting a compaction
-/// in one conversation must not refuse or cancel the one already running in
-/// another. The silent loopback listener keeps both summarizer requests pending
-/// so the assertion observes overlap, not two fast failures in sequence.
 #[gpui::test]
 fn two_sessions_compact_in_parallel(cx: &mut TestAppContext) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
@@ -31220,10 +30355,6 @@ fn two_sessions_compact_in_parallel(cx: &mut TestAppContext) {
         .local_addr()
         .expect("the bound loopback address")
         .port();
-    // Both requests must be PENDING at the assertion, then complete normally so
-    // the test leaves no detached task on the runner. The server accepts one
-    // connection at a time: the first sleeps before answering, and the second
-    // waits in the listen backlog - the two are genuinely concurrent.
     let server = std::thread::spawn(move || {
         for _ in 0..2 {
             let Ok((mut stream, _)) = listener.accept() else {
@@ -31238,9 +30369,6 @@ fn two_sessions_compact_in_parallel(cx: &mut TestAppContext) {
     });
     let root = skills_scratch("slash-compact-parallel");
     let (harness, cx) = slash_shell(cx, "slash-compact-parallel", root, 8);
-    // The compaction requests complete on the Tokio runtime and wake the GPUI
-    // executor from that worker, which is the production path. Parking mode is
-    // the kit's seam for a test that really performs that cross-thread I/O.
     cx.dispatcher.allow_parking();
     let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
     let long = "parallel compaction history ".repeat(20);
@@ -31268,10 +30396,6 @@ fn two_sessions_compact_in_parallel(cx: &mut TestAppContext) {
             (first, second)
         })
     });
-    // Start the first conversation's compaction through the active-session
-    // command, then start the SECOND by id while the first request is still
-    // waiting for the loopback endpoint. Neither call changes or stops the
-    // other session's in-flight work.
     cx.update(|_, cx| {
         shell.update(cx, |this, cx| {
             this.state.select(&first);
@@ -31320,9 +30444,6 @@ fn two_sessions_compact_in_parallel(cx: &mut TestAppContext) {
     assert!(!first_after, "the first admission was released");
     assert!(second_after, "and the second session is still compacting");
 
-    // Let both pending requests finish. The second session clears its own
-    // admission, and each session keeps its own failure outcome; no detached
-    // task is left when the harness goes away.
     draw_until_settled(cx, "both compaction requests settle", |cx| {
         cx.update(|_, cx| {
             let state = &shell.read(cx).state;
@@ -31645,9 +30766,6 @@ fn the_goal_strip_follows_phase_and_activation(cx: &mut TestAppContext) {
         goal(cx).is_some_and(|goal| goal.activation.is_armed())
     });
     assert!(!cx.update(|_, cx| shell.read(cx).state.is_streaming(&id)));
-    // Edit opens the same note editor, pre-filled with the objective. Blank
-    // save is a no-op (the reference disables Save on an empty draft), and the
-    // editor never clears the goal.
     let edit = cx.debug_bounds("goal-edit").expect("the edit verb");
     cx.simulate_click(edit.center(), Modifiers::default());
     draw_until(cx, "the editor opens", DRAW_UNTIL_MAX, |cx| {
@@ -31801,9 +30919,6 @@ fn a_goal_round_continues_without_a_user_line(cx: &mut TestAppContext) {
     });
     let next = cx.update(|_, cx| shell.update(cx, |this, _cx| this.state.begin_goal_turn_in(&id)));
     assert!(next.is_none(), "pause holds the goal");
-    // An ACTIVE goal that a session edge disarmed starts no round either: the
-    // reference disarms continuation on every session start, and only an
-    // explicit resume re-arms it.
     cx.update(|_, cx| {
         shell.update(cx, |this, _cx| {
             assert!(this.state.resume_goal(&id).is_ok());
@@ -32046,26 +31161,9 @@ fn continue_goal_does_not_spin_without_a_model(cx: &mut TestAppContext) {
     assert!(!streaming);
 }
 
-// ---------------------------------------------------------------------------
 // The input path's cost
-// ---------------------------------------------------------------------------
 
 /// A keystroke is O(keystroke), not O(catalogue).
-///
-/// The composer's Change listener runs on every character, and a frame resolves
-/// the settings several times (the model chip, the transcript, the preset
-/// chip). Before the cache, each resolution walked every skill source and
-/// parsed every `SKILL.md`, so a 120-skill install paid three filesystem scans
-/// per keystroke: typing and backspacing lagged by tens of milliseconds.
-///
-/// Two facts are asserted, and neither can pass by luck:
-///
-/// 1. the real Change path ran for every key - the draft the listener mirrors
-///    grew by exactly the number of keys typed;
-/// 2. the catalogue was scanned at most once for the whole run, read from the
-///    counter `discover_skills` increments;
-/// 3. the wall time stays under a ceiling that is generous enough for a loaded
-///    machine but far below the measured regression.
 #[gpui::test]
 fn typing_and_backspacing_never_resolves_the_skill_catalogue(cx: &mut TestAppContext) {
     use std::time::{Duration, Instant};
@@ -32196,11 +31294,6 @@ fn the_slash_palette_opens_and_closes_on_the_trigger_rules(cx: &mut TestAppConte
 }
 
 /// A programmatic insert leaves the caret at the END of the text it wrote.
-///
-/// `TextareaState::set_value` resets a multi-line editor's selection to
-/// `0..0`, so a Tab completion or a command row used to put the caret in front
-/// of the inserted name: the next character landed before the command instead
-/// of after it.
 #[gpui::test]
 fn command_inserts_leave_the_caret_at_the_end(cx: &mut TestAppContext) {
     let root = skills_scratch("slash-caret");
@@ -32312,10 +31405,6 @@ fn the_end_position_counts_characters_per_line() {
 }
 
 /// A command that hands focus to another field keeps THAT field's focus.
-///
-/// Moving the caret after a programmatic write must not pull the keys back:
-/// the Feedback row opens the note editor and the composer write that follows
-/// it happens while the note already owns the focus.
 #[gpui::test]
 fn the_feedback_row_keeps_the_note_editor_focused(cx: &mut TestAppContext) {
     use gpui_kit::Focusable as _;
@@ -32361,18 +31450,9 @@ fn the_feedback_row_keeps_the_note_editor_focused(cx: &mut TestAppContext) {
     assert_eq!(draft, "", "the composer did not");
 }
 
-// ---------------------------------------------------------------------------
 // The transcript's frame cost
-// ---------------------------------------------------------------------------
 
 /// A frame costs the VIEWPORT, not the transcript.
-///
-/// The transcript used to build an element for every message on every repaint,
-/// so a 400-message chat rebuilt 400 markdown views per frame - and per streamed
-/// token. Rows outside the viewport are now spacers of their measured height;
-/// this pins both the row count and the wall time. The turn rail gets the same
-/// treatment from its uniform 10px pitch, so a hundred turns no longer build a
-/// hundred tick elements behind a 420px frame.
 #[gpui::test]
 fn a_long_transcript_only_builds_the_rows_near_the_viewport(cx: &mut TestAppContext) {
     use std::time::{Duration, Instant};
@@ -32405,15 +31485,8 @@ fn a_long_transcript_only_builds_the_rows_near_the_viewport(cx: &mut TestAppCont
         let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
         Harness { shell }
     });
-    // The FIRST frame of a 400-message chat must already be virtualized: it used
-    // to measure every row, which is one frame that lays out the whole history.
-    // Only the prefetch band and the newest few are built now.
     cx.update(|window, cx| window.draw(cx).clear(cx));
     cx.update(|window, cx| window.draw(cx).clear(cx));
-    // The opening draw repaints several times while the tail settles, so the
-    // cumulative count is not the fact that matters: NO single plan may lay out
-    // the history. The old path's first plan built every row (456 at 400
-    // messages); the window builds the band, the prefetch rows and the tail.
     let (_, worst) = crate::ui::transcript::transcript_plan_builds();
     assert!(
         worst <= 60,
@@ -32436,10 +31509,6 @@ fn a_long_transcript_only_builds_the_rows_near_the_viewport(cx: &mut TestAppCont
     );
 
     assert!(built > 0, "the premise: the transcript renders");
-    // The band covers the viewport plus TRANSCRIPT_OVERDRAW on both sides, and
-    // the prefetch rows and the tail are built on top of it; with the measured
-    // ~80px rows that is about forty-five. The pin is that the count does not
-    // follow the history (400 rows exist; the unwindowed path built every one).
     assert!(
         per_frame <= 60,
         "a frame built {per_frame} of {} message rows; it must build only the viewport's share",
@@ -32484,11 +31553,6 @@ fn a_long_transcript_only_builds_the_rows_near_the_viewport(cx: &mut TestAppCont
         TURNS * 2
     );
 
-    // ...and the first turn is built the moment the reader scrolls to it, so
-    // culling is not a missing message.
-    // One settling frame: a switch re-pins the tail, and the tail re-engages
-    // once the restored content height is seen. Scrolling is a reader action and
-    // happens after that frame in the real app too.
     cx.update(|window, cx| window.draw(cx).clear(cx));
     cx.update(|_, cx| {
         shell.update(cx, |shell, _| {
@@ -32503,9 +31567,7 @@ fn a_long_transcript_only_builds_the_rows_near_the_viewport(cx: &mut TestAppCont
     );
 }
 
-// ---------------------------------------------------------------------------
 // The context meter's frame cost
-// ---------------------------------------------------------------------------
 
 /// The cached breakdown equals a full price after every kind of mutation.
 #[test]
@@ -33287,9 +32349,6 @@ fn an_audit_refusal_is_drawn_at_its_turn(cx: &mut TestAppContext) {
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
 
-    // The turn timing comes from the seeded messages; place the denial inside
-    // the SECOND turn (the seeded transcript has no clocks, so give the turns
-    // one first).
     cx.update(|_, cx| {
         shell.update(cx, |this, cx| {
             let id = this.state.active_id.clone().expect("an active session");
@@ -33384,10 +32443,6 @@ fn an_audit_refusal_is_drawn_at_its_turn(cx: &mut TestAppContext) {
 }
 
 /// Put the harness window at a width and record the new viewport.
-///
-/// GPUI's Window::resize only resizes the platform window; the cached
-/// viewport_size (which the shell measures the conversation column from) stays
-/// at the old size until bounds_changed refreshes it.
 fn resize_viewport(cx: &mut VisualTestContext, width: f32) {
     cx.update(|window, cx| {
         window.resize(gpui_kit::size(px(width), px(900.0)));
@@ -33396,10 +32451,6 @@ fn resize_viewport(cx: &mut VisualTestContext, width: f32) {
 }
 
 /// The placeholder's painted horizontal span, in window coordinates.
-///
-/// The kit's field paints the placeholder at its own text origin: the card's
-/// measured 14px left pad for the start, and the shaped width of the string the
-/// state carries for the end (already ellipsised when it did not fit).
 fn placeholder_span(
     cx: &mut VisualTestContext,
     shell: &Entity<Shell>,
@@ -33434,12 +32485,6 @@ fn placeholder_span(
 }
 
 /// Everything the composer draws must stay inside the conversation column.
-///
-/// The card is the chat column plus the measured 32, so a chat column that was
-/// not fitted to the room hung the card over both edges: clipped on the left,
-/// past the column on the right, its placeholder starting mid-word. The
-/// container and its inner rows are checked together because fitting the card
-/// does not prove the chips fit it.
 fn assert_composer_fits(cx: &mut VisualTestContext, shell: &Entity<Shell>, tag: &str) {
     let column = cx.debug_bounds("main-column").expect("the column renders");
     let card = cx.debug_bounds("composer-card").expect("the card renders");
@@ -33484,10 +32529,6 @@ fn assert_composer_fits(cx: &mut VisualTestContext, shell: &Entity<Shell>, tag: 
 }
 
 /// The narrow bug, observed: the card and its rows fit a 460px column.
-///
-/// With history, so the transcript path (not the hero) is the one drawing the
-/// composer stack. The chat is 396: 460 less the card's 32 and the 16px seat it
-/// keeps on each side.
 #[gpui::test]
 fn a_narrow_composer_card_fits_a_conversation_with_history(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -33574,10 +32615,6 @@ fn a_narrow_hero_composer_fits_the_conversation_column(cx: &mut TestAppContext) 
 }
 
 /// A width dragged on a wide window is a preference, not an exemption.
-///
-/// The stored content_width used to bypass the narrow cap entirely: a stored
-/// 680 plus the card's 32 hung 56px over each edge of a 460 column. The same
-/// fit rule now bounds the stored path too.
 #[gpui::test]
 fn a_dragged_width_is_fitted_to_a_narrow_column(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -33752,15 +32789,6 @@ fn recorded_viewport(cx: &mut VisualTestContext, shell: &Entity<Shell>) -> (f32,
 /// With the sidebar folded, the maximised panel is the window's first column, so
 /// its tab strip occupies the traffic-light band itself and starts after the
 /// lights - not under them, and not on an empty strip above it.
-///
-/// The two screenshots this closes: first the Files chip at (12, 6), under the
-/// red/orange/green buttons at x=14..66, y=18..30; then a reserve drawn as an
-/// empty 52px strip with the tab strip pushed to y=52 and the body to y=92. The
-/// band is now the bar: top 0, height 52, with its 28px content row centred on
-/// the window buttons' own centre line (y=24, so the row starts at y=10), its
-/// content starting after the lights' 76px, and only the lights' own width
-/// carrying the window drag. The body starts at 52, so nothing is reserved
-/// twice.
 #[gpui::test]
 fn the_folded_shell_reserves_the_traffic_lights_for_the_maximised_panel(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -33815,10 +32843,6 @@ fn the_folded_shell_reserves_the_traffic_lights_for_the_maximised_panel(cx: &mut
         gpui_kit::size(px(inset.right), px(inset.bottom)),
     );
 
-    // The drag region: the part of the band the bar does not use, i.e. exactly
-    // the lights' width at the window's left, at the band's full height. The
-    // native buttons draw over it, so it never paints over them; it only asks
-    // for the window move, which is how the titlebar still drags.
     let strip = cx
         .debug_bounds("titlebar-drag")
         .expect("the band's drag region is drawn");
@@ -33925,9 +32949,6 @@ fn the_folded_shell_reserves_the_traffic_lights_for_the_maximised_panel(cx: &mut
         "the body starts where the band ends: {body:?}"
     );
 
-    // The panel's band and the main column's own header are separate surfaces:
-    // the collapsed state squeezes the main column away, but the two headers
-    // must not paint over one another.
     let main_column = cx.debug_bounds("main-column");
     assert!(
         main_column.is_none(),
@@ -34122,9 +33143,6 @@ fn the_open_shell_keeps_the_panel_tab_strip_where_it_was(cx: &mut TestAppContext
 }
 
 /// A loopback page for the browser pane, and the number of requests it served.
-///
-/// The server thread lives as long as the test binary; a pane test needs a real
-/// HTTP answer, and a listener that outlives its test costs one parked thread.
 struct PaneSite {
     addr: std::net::SocketAddr,
     hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -34438,11 +33456,6 @@ fn tiny_image(shade: u8) -> gpui_kit::RenderImage {
 }
 
 /// A painted image holds an atlas tile until it is dropped.
-///
-/// This is the GPUI contract the browser pane relies on: `paint_image` caches a
-/// tile per `RenderImage::id`, so a frame that is replaced keeps its texture
-/// resident until `Window::drop_image` removes it. Pinned here so the pane's own
-/// release path is built on a measured fact rather than an assumption.
 #[gpui::test]
 fn a_painted_image_holds_its_atlas_tile_until_it_is_dropped(cx: &mut TestAppContext) {
     struct Painted(std::sync::Arc<gpui_kit::RenderImage>);
@@ -34464,9 +33477,6 @@ fn a_painted_image_holds_its_atlas_tile_until_it_is_dropped(cx: &mut TestAppCont
         "painting an image inserts its atlas tile"
     );
 
-    // A full-viewport 2x capture is 1600x1200: exactly what the pane draws
-    // once the capture follows the window's scale, so the paint must survive
-    // that size.
     let big = std::sync::Arc::new({
         let frame = crate::browser::engine::Frame {
             width: 1600,
@@ -34493,10 +33503,6 @@ fn a_painted_image_holds_its_atlas_tile_until_it_is_dropped(cx: &mut TestAppCont
 }
 
 /// A replaced browser frame is queued for release, and the render pass drains it.
-///
-/// `RenderImage::new` mints a fresh id on every call, so each captured frame is
-/// a separate atlas entry. Without releasing the frame it replaces, a live page
-/// would keep one full-viewport texture (1.9 MB at 800x600) per frame published.
 #[gpui::test]
 fn a_replaced_browser_frame_is_released_by_the_render_pass(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -34661,9 +33667,6 @@ fn switching_the_preset_or_the_permission_rebakes_the_live_policy() {
         crate::caps::READ_ONLY
     );
 
-    // A settings SAVE is the third live-policy entry: the default preset is
-    // committed from the draft and the policy must follow without waiting for
-    // a turn.
     state.select_session_preset(&id, "");
     assert_eq!(
         state
@@ -34918,9 +33921,6 @@ fn a_widening_preset_change_waits_for_confirmation(cx: &mut TestAppContext) {
         !description.contains("level") && !description.contains("danger-full-access"),
         "the sentence never needs the level table: {description}"
     );
-    // This fixture carries full access, a deny-all egress list and an advisory
-    // policy; the sandbox-off clause has its own gate test
-    // (`a_sandbox_off_widening_names_the_bash_reason_and_cancels`).
     assert!(
         description.contains("permission is no longer confined")
             && description.contains("outbound connection")
@@ -35225,9 +34225,6 @@ fn the_master_sandbox_switch_asks_before_it_releases_heel(cx: &mut TestAppContex
     init_test_app(cx);
     let (harness, cx) = cx.add_window_view(move |window, cx| {
         let mut state = state_with_turns("sandbox-master-switch", 1);
-        // A full-access session whose PRESET is the only thing confining the
-        // shell, so the switch is unambiguously what releases it and the
-        // override is the fact the gate has to name.
         state.settings.workspace.agent.permission = crate::caps::FULL_ACCESS.to_string();
         state.settings.global.presets.insert(
             "confined".to_string(),
@@ -35400,10 +34397,6 @@ fn the_master_sandbox_switch_asks_before_it_releases_heel(cx: &mut TestAppContex
     );
     assert_ne!(card_en, card_zh, "the card is localized");
 
-    // Ambient: the terminal's own status line names it while the pane runs.
-    // The permission menu deliberately does not: its rows are the label and a
-    // short qualifier, and the sandbox already has the Settings switch row, the
-    // terminal line and each call's audit.
     cx.update(|window, cx| {
         shell.update(cx, |this, cx| {
             this.open_right_tab(crate::ui::right_panel::RightTab::Terminal, window, cx);
@@ -35585,11 +34578,6 @@ fn the_presets_pane_leads_with_heel_then_the_preset_master(cx: &mut TestAppConte
         "the preset row is ONE line: {presets_row:?}"
     );
 
-    // The consequence is not merely CLIPPED to one line: each state's sentence
-    // fits the width the row ALLOTS it, so "presets still apply" and the losses
-    // are readable rather than hiding behind an ellipsis. The allotted width is
-    // the text block less the title and the 8px gap (a clipped child reports
-    // only the width it was given, so the block and title are the honest source).
     let heel_block = cx
         .debug_bounds("sandbox-master-text")
         .expect("the heel text block");
@@ -35850,10 +34838,6 @@ fn the_preset_master_row_stays_one_line_in_both_sandbox_states(cx: &mut TestAppC
 /// A terminal keeps the sandbox it was SPAWNED with when the master switch
 /// flips, and the pane says so; a terminal opened after the flip resolves the
 /// new spec and is unconfined.
-///
-/// Both halves matter: "the sandbox is off" must not be read as having released
-/// the shell that is already running, and a newly opened pane must not inherit
-/// the old confinement either.
 #[gpui::test]
 fn a_flipped_sandbox_reaches_a_new_terminal_but_not_the_open_one(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -35948,11 +34932,6 @@ fn a_flipped_sandbox_reaches_a_new_terminal_but_not_the_open_one(cx: &mut TestAp
 }
 
 /// A PERMISSION change also leaves an open terminal on its spawn spec.
-///
-/// The master switch is not the only control that can release a shell: raising
-/// the session to Full access does too. A terminal opened while heel applied
-/// keeps its confined spec, the pane says it keeps it, and only a NEW terminal
-/// resolves the released state.
 #[gpui::test]
 fn a_permission_change_keeps_an_open_terminal_on_its_spawn_spec(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -36026,10 +35005,6 @@ fn a_permission_change_keeps_an_open_terminal_on_its_spawn_spec(cx: &mut TestApp
 
 /// Boot a shell over a live turn whose pump this test drives, returning the
 /// shell, its context and the event sender.
-///
-/// The pump is the production one; only the channel is the test's, which is
-/// what lets a test decide when a delta arrives, when the stream ends, and when
-/// nothing happens at all.
 fn pumping_live_turn<'a>(
     cx: &'a mut TestAppContext,
     label: &'static str,
@@ -36137,9 +35112,6 @@ fn a_channel_that_closes_without_a_terminal_event_ends_the_turn(cx: &mut TestApp
         "the premise: the running line has a figure"
     );
     drop(tx);
-    // The pump's event task sees the closed channel and runs its tail: the
-    // marker goes, the running line is removed by one frame, and the clock's
-    // next wake finds nothing to advance.
     cx.run_until_parked();
     assert!(
         !streaming(cx),
@@ -36395,10 +35367,6 @@ fn a_single_message_with_thousands_of_calls_keeps_each_tab_smooth(cx: &mut TestA
         }
         readings.push((name, median(cx, 10)));
     }
-    // A shared runner measures contention as much as layout: the parallel
-    // correctness lane raises the ceiling, while the serial release gate keeps
-    // the strict one (the default here). This still catches a gross regression
-    // on the loaded lane without calling a 31ms contended frame a product bug.
     let budget: f64 = std::env::var("BSH_FRAME_BUDGET_MS")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -36551,12 +35519,6 @@ fn median_ms(mut samples: Vec<f64>) -> f64 {
 
 /// A live turn whose reasoning grows past 200 KB must keep its PER-DELTA cost
 /// flat, and must not re-parse the whole thought for every delta.
-///
-/// Measured on the old body cache (keyed by a hash of the text) at 2 / 20 /
-/// 200 KB: 4 / 34 / 110 TextViewState parses for 4 / 30 / 110 deltas, ~2 draws
-/// per delta once the body passed the kit's 4 KB synchronous-parse limit, and
-/// 3.1 / 6.7 / 285.1 ms per painted frame (worst 1074.7 ms). Every delta built a
-/// fresh state and re-parsed and re-laid-out the whole body - the stutter.
 #[gpui::test]
 fn a_streaming_long_thought_keeps_its_frame_cost_flat(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -36604,9 +35566,6 @@ fn a_streaming_long_thought_keeps_its_frame_cost_flat(cx: &mut TestAppContext) {
 
     let chunk = reasoning_chunk();
     let chunk_len = chunk.len();
-    // One tick = one delta folded, then one painted frame timed. The pump, the
-    // markdown parse and the tail-scroll settle get their chance to land, which
-    // is the worst case a real stream can produce.
     let tick = |cx: &mut VisualTestContext| -> f64 {
         tx.try_send(crate::runner::AgentEvent::Reasoning(chunk.clone()))
             .expect("the channel accepts");
@@ -36673,9 +35632,6 @@ fn a_streaming_long_thought_keeps_its_frame_cost_flat(cx: &mut TestAppContext) {
         parsed_before,
         "a streaming thought must reuse its parsed body instead of rebuilding it per delta"
     );
-    // Frame cost must not follow the body. The margin is generous: the ratio
-    // to the 2 KB frame plus an absolute allowance, because a debug build's
-    // paint time moves by a millisecond between runs.
     assert!(
         huge_ms <= small_ms * 3.0 + 6.0,
         "a 200 KB thought painted {huge_ms:.2}ms a frame against {small_ms:.2}ms at 2 KB"
@@ -36841,11 +35797,6 @@ fn a_burst_of_stream_deltas_is_one_relayout(cx: &mut TestAppContext) {
 /// A turn that thought, wrote, called a tool and thought again draws those
 /// segments in that order - DSH's chronological running turn - instead of one
 /// Think block above the reply and a step list below it.
-///
-/// While the turn is LIVE its steps stay ungrouped (the reference's live
-/// process detail); once it settles, the default collapsed policy folds the
-/// steps into one disclosure AT THE POSITION of the first step, so the second
-/// thought still follows it.
 #[gpui::test]
 fn a_turn_draws_thinking_content_and_tools_in_the_order_they_arrived(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -37110,11 +36061,6 @@ fn probe_tool_timeline(cx: &mut TestAppContext) {
 }
 
 /// Whether the live-pane cases must skip here.
-///
-/// They drive a real Chrome; the shared Linux runner's Chrome under Xvfb
-/// regularly never publishes a frame within the 60s budget, and the release
-/// gate skips the browser engine for the same load-flakiness. The cases still
-/// run on the macOS host, where the browser pane is developed.
 fn live_page_unavailable() -> bool {
     std::env::var_os("CI").is_some()
         || crate::browser::engine::cdp::client::discover_binary().is_err()
@@ -37122,13 +36068,6 @@ fn live_page_unavailable() -> bool {
 
 /// The pane's live pointer path: a press reaches the page with its own button
 /// and its own click count.
-///
-/// Two defects met here. The pane registered LEFT down/up only, so a right
-/// click never reached the page at all, and it timed double clicks itself in
-/// PAGE coordinates, so a viewport resize between two presses reset the count
-/// and the page's `dblclick` never fired. This drives the real frame with the
-/// events a window delivers: a right press must become the page's
-/// `contextmenu`, and a press carrying `click_count: 2` its `dblclick`.
 #[gpui::test]
 fn a_double_click_and_a_right_click_reach_the_live_page(cx: &mut TestAppContext) {
     use std::io::{Read as _, Write as _};
@@ -37162,10 +36101,6 @@ fn a_double_click_and_a_right_click_reach_the_live_page(cx: &mut TestAppContext)
     });
 
     init_test_app(cx);
-    // The engine's pump thread publishes frames and wakes the pane's clock
-    // from that thread: the production path, and exactly the cross-thread work
-    // the deterministic scheduler refuses. Parking mode is the kit's seam for
-    // a test that performs real I/O.
     cx.dispatcher.allow_parking();
     let (_live_engine, browser) = live_browser();
     let (harness, cx) = cx.add_window_view(move |window, cx| {
@@ -37198,9 +36133,6 @@ fn a_double_click_and_a_right_click_reach_the_live_page(cx: &mut TestAppContext)
         cx.update(|_, cx| shell.read(cx).browser_render.is_some()),
         "the pump published a frame"
     );
-    // Settle the viewport the way a live pane does: the page point is derived
-    // from it, so a click before the first override would aim at the wrong
-    // place for reasons unrelated to this test.
     for _ in 0..80 {
         cx.update(|_, cx| shell.update(cx, |this, cx| this.sync_browser(cx)));
         cx.run_until_parked();
@@ -37341,13 +36273,6 @@ fn a_double_click_and_a_right_click_reach_the_live_page(cx: &mut TestAppContext)
 }
 
 /// A drag over the live pane's page selects the page's own text.
-///
-/// The pane forwards the press, every drag move and the release, and the page
-/// runs its default selection from them. MEASURED at the engine: that only
-/// happens while each move NAMES the held button - with `button: "none"` and
-/// `buttons: 1` Chromium reads the move as a hover and selects nothing, mid-drag
-/// or after the release - which is why this reads the page's selection rather
-/// than trusting that the events were sent.
 #[gpui::test]
 #[cfg_attr(target_os = "linux", ignore = "browser focus is load-flaky under Xvfb")]
 fn a_drag_over_the_live_page_selects_the_text(cx: &mut TestAppContext) {
@@ -37380,9 +36305,6 @@ fn a_drag_over_the_live_page_selects_the_text(cx: &mut TestAppContext) {
     });
 
     init_test_app(cx);
-    // The engine's pump thread publishes frames and wakes the pane's clock from
-    // that thread, which is exactly the cross-thread work the deterministic
-    // scheduler refuses.
     cx.dispatcher.allow_parking();
     let (_live_engine, browser) = live_browser();
     let (harness, cx) = cx.add_window_view(move |window, cx| {
@@ -37414,9 +36336,6 @@ fn a_drag_over_the_live_page_selects_the_text(cx: &mut TestAppContext) {
         cx.update(|_, cx| shell.read(cx).browser_render.is_some()),
         "the pump published a frame"
     );
-    // Settle the viewport: the page point is derived from it, so a drag before
-    // the first override would aim at the wrong place for reasons unrelated to
-    // this test.
     for _ in 0..80 {
         cx.update(|_, cx| shell.update(cx, |this, cx| this.sync_browser(cx)));
         cx.run_until_parked();
@@ -37450,9 +36369,6 @@ fn a_drag_over_the_live_page_selects_the_text(cx: &mut TestAppContext) {
             .expect("the engine is ready")
             .viewport()
     });
-    // The rendered text's own boxes, from the first line's left edge to the
-    // last line's right edge, so the drag covers the sentence whatever the
-    // column does to its wrapping.
     let boxes = cx
         .update(|_, cx| {
             shell
@@ -37486,9 +36402,6 @@ fn a_drag_over_the_live_page_selects_the_text(cx: &mut TestAppContext) {
     let start = to_window(boxes[0], boxes[1]);
     let end = to_window(boxes[2], boxes[3]);
     let modifiers = Modifiers::default();
-    // Under a saturated machine the whole drag can be lost (coalesced moves,
-    // starved renderer); retry the drag a bounded number of times. The
-    // assertion below is unchanged: a real selection must still appear.
     let mut state = serde_json::Value::Null;
     for _attempt in 0..4 {
         cx.simulate_event(gpui_kit::MouseDownEvent {
@@ -37521,10 +36434,6 @@ fn a_drag_over_the_live_page_selects_the_text(cx: &mut TestAppContext) {
             click_count: 1,
         });
         std::thread::sleep(std::time::Duration::from_millis(12));
-        // The selection is applied asynchronously by the page; under a loaded
-        // suite a single 200ms read flakes even when the drag itself landed. Poll
-        // the page's own selection for a bounded window instead. The window is
-        // generous because the full suite runs this next to browser-heavy tests.
         state = serde_json::Value::Null;
         for _ in 0..60 {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -37573,14 +36482,6 @@ fn a_drag_over_the_live_page_selects_the_text(cx: &mut TestAppContext) {
 }
 
 /// Typing into a live page's field keeps every character.
-///
-/// The report was a search box that held exactly ONE character while the key
-/// log showed every keystroke arriving at the pane. This drives the pane the
-/// way a window does - the pane's focus handle, then the platform's own
-/// keystroke route, which types the character into the page AND hands it to the
-/// IME handler (the echo the pane has to recognise) - and then reads the page's
-/// OWN field. A dropped, doubled or replacing insertion fails here, and the
-/// frame sequence printed beside it says whether the pane repainted the result.
 #[gpui::test]
 fn typing_into_a_live_page_field_keeps_every_character(cx: &mut TestAppContext) {
     use std::io::{Read as _, Write as _};
@@ -37648,9 +36549,6 @@ fn typing_into_a_live_page_field_keeps_every_character(cx: &mut TestAppContext) 
         "the pump published a frame"
     );
 
-    // Settle the viewport first: a resize is a CDP round trip that reflows the
-    // page, and a capture queued behind one pays for it (MEASURED: 0.6-1 s),
-    // which would make this proof about the resize rather than about typing.
     for _ in 0..80 {
         cx.update(|_, cx| shell.update(cx, |this, cx| this.sync_browser(cx)));
         cx.run_until_parked();
@@ -37693,9 +36591,6 @@ fn typing_into_a_live_page_field_keeps_every_character(cx: &mut TestAppContext) 
 
     let frames_before = cx.update(|_, cx| shell.read(cx).browser_frame_seq);
     cx.simulate_keystrokes("a s d f");
-    // A capture is bounded by the host, not by a sleep: poll the pane's own
-    // frame clock until a frame lands (or the budget runs out), so a slow
-    // capture fails with the measurement rather than with a guessed wait.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut frames_after = frames_before;
     while std::time::Instant::now() < deadline {
@@ -37737,11 +36632,6 @@ fn typing_into_a_live_page_field_keeps_every_character(cx: &mut TestAppContext) 
         "asdf",
         "every typed character must stay in the page's field: {state}"
     );
-    // The field holding the text is only half the report: the reader sees the
-    // PAGE, so a changed page has to reach the frame slot and repaint. MEASURED
-    // before the pump was repaired: typing four characters published NO frame
-    // (the pane froze on the first capture) while this field already read
-    // "asdf" - which is exactly the one-visible-character report.
     assert!(
         frames_after > frames_before,
         "typing must publish a frame, not just reach the page: frames {frames_before} -> {frames_after}"
@@ -37749,13 +36639,6 @@ fn typing_into_a_live_page_field_keeps_every_character(cx: &mut TestAppContext) 
 }
 
 /// The Tab key walks the PAGE's own focus order, both ways.
-///
-/// A normal browser hands Tab to the document, so a reader can reach a form's
-/// fields without the mouse. The pane has to do the same: the keystroke must
-/// survive GPUI's own focus traversal and arrive as a real `Tab` at the page,
-/// with Shift walking backwards. The page records the keydown, because a Tab
-/// that only changed focus without being delivered would still be a lie about
-/// what a page's own handler can see.
 #[gpui::test]
 #[cfg_attr(target_os = "linux", ignore = "browser focus is load-flaky under Xvfb")]
 fn tab_walks_the_page_focus_order_both_ways(cx: &mut TestAppContext) {
@@ -37917,14 +36800,6 @@ fn tab_walks_the_page_focus_order_both_ways(cx: &mut TestAppContext) {
     );
 }
 /// An IME commit inserts its whole string, once, without faking a key.
-///
-/// Chinese, Japanese and Korean input does not arrive as a key this keyboard
-/// has: the input method commits a string. A normal browser inserts that
-/// string and fires `input` (no `keydown` for a key that was never pressed).
-/// The pane's route for a multi-character commit is `Input.insertText`, and
-/// this proves the whole path - pane listener, engine, page - with two
-/// characters, because the one-character route is a different branch (a real
-/// keydown plus char).
 #[gpui::test]
 fn an_ime_commit_inserts_its_string_once_without_a_keydown(cx: &mut TestAppContext) {
     use std::io::{Read as _, Write as _};
@@ -38055,12 +36930,6 @@ fn an_ime_commit_inserts_its_string_once_without_a_keydown(cx: &mut TestAppConte
     );
 }
 /// A held chord reaches the page with the click, which is what Shift+click is.
-///
-/// In a normal browser Shift+click EXTENDS a selection instead of replacing it,
-/// and a page reads that from `e.shiftKey` on the mouse events. The pane used
-/// to forward every press as unmodified, so a reader who held Shift got a plain
-/// click and lost the selection they were extending. Both directions are
-/// asserted here: a shifted gesture must say so, and a plain one must not.
 #[gpui::test]
 fn a_shift_click_reaches_the_page_as_shift_key(cx: &mut TestAppContext) {
     use std::io::{Read as _, Write as _};
@@ -38237,9 +37106,6 @@ fn a_shift_click_reaches_the_page_as_shift_key(cx: &mut TestAppContext) {
 }
 
 /// Enter in the address bar starts a navigation.
-///
-/// The Go control is the mouse route to `browser_submit`; the keyboard route
-/// is the one a reader actually uses, so it has to reach the same call.
 #[gpui::test]
 fn enter_in_the_address_bar_starts_a_navigation(cx: &mut TestAppContext) {
     use gpui_kit::Focusable as _;
@@ -38256,9 +37122,6 @@ fn enter_in_the_address_bar_starts_a_navigation(cx: &mut TestAppContext) {
             this.open_right_tab(RightTab::Browser, window, cx)
         })
     });
-    // The reader's route: CLICK into the field (which is what focuses it in
-    // the app), then press Enter. `set_value` stands in for typing, which other
-    // tests already cover.
     let bounds = cx
         .debug_bounds("browser-address")
         .expect("the address field is drawn");
@@ -38325,10 +37188,6 @@ fn the_extensions_pane_renders_its_inventory(cx: &mut TestAppContext) {
 }
 
 /// Type into the Tools tab's filter field.
-///
-/// The harness's `set_value` does not fire the kit's `InputEvent::Change`, so
-/// the frame that reads the field is requested here, the way the queue-draft
-/// helper does it.
 fn set_tools_query(shell: &Entity<Shell>, cx: &mut VisualTestContext, text: &str) {
     cx.update(|window, cx| {
         shell.update(cx, |shell, cx| {
@@ -38341,17 +37200,9 @@ fn set_tools_query(shell: &Entity<Shell>, cx: &mut VisualTestContext, text: &str
 }
 
 /// The Tools and skills tab filters its rows through its own field.
-///
-/// The row draws a name, a category badge and a one-line description, so the
-/// field answers to all three - the seeded rows differ on each axis, and the
-/// query below matches only through the badge.
 #[gpui::test]
 fn the_tools_tab_filters_its_rows(cx: &mut TestAppContext) {
     init_test_app(cx);
-    // The pane lists the resolved skill catalogue beside the build rows, so a
-    // test that is about ITS OWN two rows points the draft at an empty source:
-    // otherwise the machine skills join the list and the rows stop being the
-    // premise this test asserts.
     let empty_source = skills_scratch("tools-filter-skills");
     let (harness, cx) = cx.add_window_view(move |window, cx| {
         let state = AppState::with_store(scratch_store("tools-filter"));
@@ -38401,9 +37252,6 @@ fn the_tools_tab_filters_its_rows(cx: &mut TestAppContext) {
         web_row.bottom() <= field.top() && field.bottom() <= first_row.top(),
         "the filter sits between the tool master switch and the rows it narrows"
     );
-    // The list sorts by category then name and "skill" sorts before "tool", so
-    // the seeded skill is row 0 and the shell is row 1: the badge query keeps
-    // the first and hides the second.
     set_tools_query(&shell, cx, "skill");
     draw_until(cx, "the badge narrows the rows", DRAW_UNTIL_MAX, |cx| {
         cx.debug_bounds("cap-0").is_some() && cx.debug_bounds("cap-1").is_none()
@@ -38422,13 +37270,6 @@ fn the_tools_tab_filters_its_rows(cx: &mut TestAppContext) {
 }
 
 /// A switched-off skill keeps its row without the build having registered it.
-///
-/// The Tools pane reads skills from the resolution the settings tree already
-/// holds, so the launch build's capability list can be TOOLS ONLY - which is
-/// what it is now, because registering every scanned manifest on the click path
-/// cost seconds on a machine with a real skill library. The seed below carries
-/// no skill at all; the row still has to appear, switched off, so the reader can
-/// switch it back on.
 #[gpui::test]
 fn a_switched_off_skill_keeps_its_tools_row(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -38475,11 +37316,6 @@ fn a_switched_off_skill_keeps_its_tools_row(cx: &mut TestAppContext) {
     );
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
-    // Both halves of the catalogue reach the pane: the switched-off skill and
-    // its enabled sibling. Neither is in the seeded capability list, so a match
-    // can only come from the catalogue. The list sorts by category then name and
-    // "skill" sorts before "tool", so the two catalogue rows lead: alpha is row
-    // 0 and beta row 1, and the seeded shell tool is row 2 under neither query.
     for (name, row) in [("alpha", "cap-0"), ("beta", "cap-1")] {
         set_tools_query(&shell, cx, name);
         draw_until(cx, "the catalogue's skill row", DRAW_UNTIL_MAX, |cx| {
@@ -38568,10 +37404,6 @@ fn the_extensions_pane_keeps_mcp_and_skills(cx: &mut TestAppContext) {
         cx.debug_bounds("extension-theme-card-kit").is_some(),
         "the Kit theme is the first card"
     );
-    // The card's click handler used to re-enter `Shell::update` through an
-    // `Entity<Shell>` it had captured from `cx.entity()`, which panics with
-    // "cannot update Shell while it is already being updated" because the
-    // listener already runs inside that update.
     cx.update(|_, cx| {
         shell.update(cx, |shell, _| {
             shell.state.draft_mut().global.general.extension_theme = Some("stale".to_string());
@@ -38622,10 +37454,6 @@ fn the_extensions_pane_keeps_mcp_and_skills(cx: &mut TestAppContext) {
 }
 
 /// Type into the Market search the way a keystroke does.
-///
-/// The kit's `set_value` suppresses `InputEvent::Change`, so the field is loaded
-/// and the event a real key fires is emitted, which is what schedules the frame
-/// that re-reads the filter.
 fn set_market_query(shell: &Entity<Shell>, cx: &mut VisualTestContext, text: &str) {
     let shell = shell.clone();
     let text = text.to_string();
@@ -38686,9 +37514,6 @@ fn the_market_search_narrows_the_git_provider(cx: &mut TestAppContext) {
         cx.debug_bounds("extension-market-search").is_some(),
         "the Market tab draws its search field"
     );
-    // The filter is a row of its own ABOVE THE LIST, below the provider row -
-    // not in the pane header, where it read as page chrome rather than a
-    // filter over the entries.
     let url = cx
         .debug_bounds("extension-market-url")
         .expect("the provider row draws");
@@ -38759,9 +37584,6 @@ fn the_market_search_narrows_the_git_provider(cx: &mut TestAppContext) {
         "clearing the query restores every entry"
     );
 
-    // Escape is the field's own clear, the counterpart of the reference
-    // input's type="search": the kit owns the key and clears through the same
-    // path its clear control uses, so the list restores the same way.
     set_market_query(&shell, cx, "hello");
     let field = cx
         .debug_bounds("extension-market-search")
@@ -38791,10 +37613,6 @@ fn the_market_search_narrows_the_git_provider(cx: &mut TestAppContext) {
         "and the whole list returns"
     );
 
-    // The clear control is the mouse counterpart of Escape, so the field's own
-    // value is where the proof lies: press it and the field is empty again and
-    // the list is whole. It only draws while the field holds text, which is
-    // why the empty field above must not carry one.
     assert!(
         cx.debug_bounds("extension-market-clear").is_none(),
         "an empty field carries no clear control"
@@ -39129,10 +37947,6 @@ fn choosing_an_extension_command_writes_the_annotation(cx: &mut TestAppContext) 
         "the draft carries the annotation, not the template"
     );
 
-    // The plus card's path over a NON-empty draft: the + can open while the
-    // reader has already typed words, and the row must not be a silent no-op
-    // there either. The words survive after the annotation, because a command
-    // token only resolves at the start of a message.
     let index = cx.update(|_, cx| {
         shell.update(cx, |this, cx| {
             this.composer_value = "summarize this".to_string();
@@ -39203,9 +38017,6 @@ fn an_extension_command_sends_its_template_with_the_readers_words(cx: &mut TestA
 }
 
 /// Read one HTTP/1.1 request's body from `stream`, for the loopback provider.
-///
-/// The shell's provider client writes a normal request with a `Content-Length`,
-/// so the body is framed even when it arrives in a later TCP segment.
 fn read_request_body(stream: &mut std::net::TcpStream) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -39465,14 +38276,6 @@ fn a_missing_extension_command_is_reported(cx: &mut TestAppContext) {
 
 /// The pane a reader is looking at follows the centre column when the right
 /// panel takes half of it.
-///
-/// Trajectory, Audit and Review are master-detail panes: each parks a side
-/// column (a run history, a change list, a detail card) beside its body at a
-/// designed width. An expanded right panel halves the centre column, and those
-/// fixed columns then painted past the pane's edge - the run timeline was
-/// squeezed to 44px and the Pause control sat outside the window entirely, so
-/// an Audit export button was not even laid out. A pane must fit the column it
-/// is given at every width the shell can produce.
 #[gpui::test]
 fn the_panes_fit_a_narrowed_centre_column(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -39534,10 +38337,6 @@ fn the_panes_fit_a_narrowed_centre_column(cx: &mut TestAppContext) {
             this.right.open = true;
             this.right.user_w = Some(640.0);
             this.traj_runs = true;
-            // A selected step opens the detail card, which is the column that
-            // used to be parked at 390 and painted past the pane. The runs view
-            // only shows a selection in the newest turn's own events, so the
-            // index comes from the log rather than a guess.
             this.traj_select = this
                 .traj_log()
                 .iter()
@@ -39603,9 +38402,6 @@ fn the_panes_fit_a_narrowed_centre_column(cx: &mut TestAppContext) {
                 );
             }
             if tab == Tab::Review {
-                // The change list gives width back so the diff keeps a column
-                // it can be read in; at its designed 330 the diff was the part
-                // that lost the room.
                 let diff = cx.debug_bounds("review-detail").expect("the diff column");
                 assert!(
                     diff.size.width >= px(220.0),
@@ -39629,9 +38425,6 @@ fn the_panes_fit_a_narrowed_centre_column(cx: &mut TestAppContext) {
         }
     }
 
-    // The run body keeps enough width to read a card at the narrowest column,
-    // which is what the fixed 220 + 390 columns took away, and the diff keeps
-    // a readable column beside the change list.
     cx.update(|_, cx| {
         shell.update(cx, |this, cx| {
             this.state.tab = Tab::Trajectory;
@@ -39702,12 +38495,6 @@ fn the_panes_fit_a_narrowed_centre_column(cx: &mut TestAppContext) {
 }
 
 /// Wraps the shell the way `gpui_kit::open_window` does.
-///
-/// The plain `Harness` renders the shell alone, and `open_window` is the caller
-/// that mounts `base::Root` around it - which is what owns the window's text
-/// selection layer. A selection test needs that layer, because without it no run
-/// registers and no drag can select: the test would then encode a window shape
-/// no reader ever runs.
 struct SelectionHarness {
     root: Entity<gpui_kit::base::Root>,
 }
@@ -39719,13 +38506,6 @@ impl Render for SelectionHarness {
 }
 
 /// A drag that starts on a prompt selects the prompt's text.
-///
-/// The reference is a web page, where every glyph a reader can read can be
-/// selected. The transcript gets that for an answer body from its `TextView`,
-/// but a prompt, a step's output and an error were plain painted leaves: a drag
-/// that began on them selected NOTHING while the same drag over a reply worked.
-/// That is the "sometimes I cannot select text in the chat" report, so the
-/// prompt's own glyphs must register a run with the window selection.
 #[gpui::test]
 fn a_drag_over_a_prompt_selects_its_text(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -39742,9 +38522,6 @@ fn a_drag_over_a_prompt_selects_its_text(cx: &mut TestAppContext) {
     let bubble = cx
         .debug_bounds("user-bubble-0")
         .expect("the prompt renders its bubble");
-    // The bubble's measured padding is 10px top and 16px left, and the text
-    // starts inside it; start the drag on that first line, not on the padding,
-    // then travel along it.
     let start = gpui_kit::point(bubble.origin.x + px(20.0), bubble.origin.y + px(21.0));
     let end = gpui_kit::point(bubble.origin.x + px(140.0), bubble.origin.y + px(21.0));
     cx.simulate_mouse_move(start, None::<gpui_kit::MouseButton>, Modifiers::default());
@@ -39764,12 +38541,6 @@ fn a_drag_over_a_prompt_selects_its_text(cx: &mut TestAppContext) {
 }
 
 /// A drag over a step's plain output selects its text too.
-///
-/// A step body has two shapes: a fenced code block, which is a `TextView` and was
-/// already selectable, and plain text - most tool output - which was a painted
-/// leaf. That split is the other half of "sometimes I can select, sometimes I
-/// cannot": the same step selected when its payload was highlighted as code and
-/// did nothing when it was not.
 #[gpui::test]
 fn a_drag_over_a_step_output_selects_its_text(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -39826,13 +38597,6 @@ fn a_drag_over_a_step_output_selects_its_text(cx: &mut TestAppContext) {
 }
 
 /// A conversation too long for one body-cache window still selects.
-///
-/// A message body is identified by its slot, and the window selection hangs a
-/// drag off the TextViewState entity that slot owns. The body cache used to
-/// evict entries painted in the CURRENT frame once one row painted more bodies
-/// than its cap (48): with 60 parts, every frame re-created every body, so
-/// every participant departed at the frame boundary and a drag was cancelled
-/// before it could extend - the whole answer was unselectable.
 #[gpui::test]
 fn a_long_message_still_selects(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -40278,9 +39042,6 @@ fn deleting_a_workspace_is_parked_asynchronously(cx: &mut TestAppContext) {
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
-    // The chat names the workspace it was opened in, and that is the workspace
-    // the delete has to take: deleting some other row would leave this chat
-    // behind and prove nothing.
     let (id, chat) = cx.update(|_, cx| {
         let state = &shell.read(cx).state;
         let chat = state.store.list().first().cloned().expect("the new chat");
@@ -40418,10 +39179,6 @@ fn the_file_tree_shows_vcs_badges_and_deleted_ghosts(cx: &mut TestAppContext) {
 }
 
 /// A failed status query is shown, not swallowed.
-///
-/// The packaged app once had no badges at all because its jj lookup failed
-/// silently: the tree rendered exactly like a clean checkout. The header's
-/// warning chip is the visible half of that fix.
 #[gpui::test]
 fn the_files_header_shows_a_vcs_failure(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -40510,12 +39267,6 @@ fn the_files_pane_loads_git_status(cx: &mut TestAppContext) {
 }
 
 /// A folder that holds a change still collapses, and stays collapsed.
-///
-/// The tree opens a directory that contains a change so the reader can see it,
-/// and the watcher re-runs that expansion after every event. Without a record
-/// of the reader's own collapse, the branch reopened on the next event, so a
-/// folder WITH changes could not be closed at all. The Changed filter is the
-/// deliberate expansion: switching it on reveals those rows again.
 #[gpui::test]
 fn a_changed_folder_still_collapses_and_stays_collapsed(cx: &mut TestAppContext) {
     use std::path::Path;
@@ -40643,11 +39394,6 @@ fn a_changed_folder_still_collapses_and_stays_collapsed(cx: &mut TestAppContext)
 
 /// The bin is the account row's last control, and "last" means the pane's own
 /// trailing edge rather than the end of the account name.
-///
-/// The row used to put `flex_1` on the account menu, but the menu's trigger is
-/// wrapped by the kit's popover, so the button never grew and the gear and bin
-/// trailed the label. A dragged-out sidebar leaves a wide gap behind them,
-/// which is where the old layout is easiest to see.
 #[gpui::test]
 fn the_bin_sits_on_the_sidebar_right_edge(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -40671,11 +39417,6 @@ fn the_bin_sits_on_the_sidebar_right_edge(cx: &mut TestAppContext) {
 }
 
 /// One wheel event over a debug-selected frame, where a real pointer would sit.
-///
-/// The platform delivers a wheel as an event carrying a position, and GPUI
-/// hit-tests that position upward: this is the same seam
-/// the_chat_scrolls_smoothly_with_the_wheel uses, lifted into a helper because
-/// four tests wheel over a body rather than over the transcript.
 fn wheel_over(cx: &mut VisualTestContext, what: &'static str, dy: f32) {
     let at = cx
         .debug_bounds(what)
@@ -40696,10 +39437,6 @@ fn wheel_over(cx: &mut VisualTestContext, what: &'static str, dy: f32) {
 }
 
 /// Pump frames until the eased scrollers have settled.
-///
-/// The ease covers a fixed fraction of the distance left per frame, so a handful
-/// of frames reach the target; the bound matches draw_until's, because a wheel
-/// that never settles is a defect rather than something to wait out.
 fn settle_ease(cx: &mut VisualTestContext) {
     for _ in 0..40 {
         cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -40723,12 +39460,6 @@ fn chat_offset(cx: &mut VisualTestContext, shell: &Entity<Shell>) -> f32 {
 }
 
 /// The wheel comes OUT of a tool body into the transcript at either end.
-///
-/// A step body used to stop the wheel unconditionally, so a notch at its top or
-/// its end did nothing at all and the conversation under the pointer could not be
-/// reached without moving the pointer off the box. The body now keeps the wheel
-/// only while it has room, and the surplus carries into the transcript in the
-/// same event.
 #[gpui::test]
 fn a_tool_body_at_its_end_passes_the_wheel_to_the_chat(cx: &mut TestAppContext) {
     const BODY: BodySlot = BodySlot::Step {
@@ -40837,9 +39568,6 @@ fn a_tool_body_at_its_end_passes_the_wheel_to_the_chat(cx: &mut TestAppContext) 
 }
 
 /// A body shorter than its cap has no room, so the wheel goes straight through.
-///
-/// The old listener stopped the wheel even when the box could not move, which
-/// made every short tool output a dead spot in the transcript.
 #[gpui::test]
 fn a_tool_body_too_short_for_its_cap_does_not_trap_the_wheel(cx: &mut TestAppContext) {
     const BODY: BodySlot = BodySlot::Step {
@@ -40901,9 +39629,6 @@ fn a_tool_body_too_short_for_its_cap_does_not_trap_the_wheel(cx: &mut TestAppCon
 }
 
 /// A scrollable injection body takes the wheel and leaves the chat where it was.
-///
-/// Injections had no wheel handler, so one notch moved the injection body AND the
-/// whole conversation under the pointer: the same event scrolled two scrollers.
 #[gpui::test]
 fn an_injection_body_scrolls_without_moving_the_chat(cx: &mut TestAppContext) {
     const INJECT: BodySlot = BodySlot::Inject {
@@ -40938,9 +39663,6 @@ fn an_injection_body_scrolls_without_moving_the_chat(cx: &mut TestAppContext) {
     draw_until(cx, "the injection row renders", DRAW_UNTIL_MAX, |cx| {
         cx.debug_bounds("inject-row-22-0").is_some()
     });
-    // The session-change hook clears the per-session disclosures on the FIRST
-    // frame, so a disclosure opened before it is gone; open it after the row it
-    // belongs to exists.
     shell.update(cx, |this, cx| {
         this.inject_open.insert((22, 0));
         cx.notify();
@@ -40979,12 +39701,6 @@ fn an_injection_body_scrolls_without_moving_the_chat(cx: &mut TestAppContext) {
 }
 
 /// The hover diff card is CONTAINED: its wheel never reaches the chat.
-///
-/// The card is drawn in the transcript's relative frame, beside the scroller
-/// rather than inside it, so a wheel over it cannot bubble to the transcript.
-/// That is a structural fact, not a handler, which is exactly why it is pinned:
-/// moving the overlay inside the scroller would silently start scrolling the
-/// conversation under a card that explains one of its rows.
 #[gpui::test]
 fn the_chat_diff_preview_contains_the_wheel(cx: &mut TestAppContext) {
     init_test_app(cx);

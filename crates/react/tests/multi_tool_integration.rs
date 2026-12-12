@@ -1,10 +1,5 @@
 #![cfg(test)]
 //! One assistant response can carry several tool calls at once.
-//!
-//! The engine runs such a batch through react, and AgentConfig::parallel_tool_calls
-//! decides whether the calls of that one response run at the same time or one
-//! after another. The two tests below are the discrimination pair: the same
-//! batch, the same two 400 ms tools, and the flag deciding the wall clock.
 
 use async_trait::async_trait;
 use serde_json::Value;

@@ -1,10 +1,4 @@
 //! The federation audit log.
-//!
-//! One JSON line per cross-node decision, written by the side that made it.
-//! A line carries the peer, the operation, the capability, and the outcome —
-//! never arguments, results, or secrets, because the event type has no field
-//! for them. The log is bounded like the composition log: it is diagnostic, so
-//! a write failure is logged and never fails a turn.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -28,10 +22,6 @@ fn events() -> &'static broadcast::Sender<FederationEvent> {
 }
 
 /// Listen for records written by any sink in this process.
-///
-/// The shell keeps a receiver so the settings row can show a decision without
-/// re-reading the log; a listener that falls behind drops the gap, which is
-/// fine for a diagnostic tail.
 pub(crate) fn subscribe() -> broadcast::Receiver<FederationEvent> {
     events().subscribe()
 }
@@ -52,11 +42,6 @@ pub(crate) struct FileAudit {
 
 impl FileAudit {
     /// Write beside `path`, creating the directory on first use.
-    ///
-    /// Each process appends to its own file (audit-<pid>.jsonl): two bsh
-    /// instances sharing a data directory never write the same inode, so a
-    /// compaction in one cannot swallow a line from the other. Readers merge
-    /// the per-process files and the legacy single log.
     pub(crate) fn new(path: PathBuf) -> Self {
         let path = path.with_file_name(format!("audit-{}.jsonl", std::process::id()));
         Self {
@@ -67,9 +52,6 @@ impl FileAudit {
 }
 
 /// The authoritative ledger plus the diagnostic tail.
-///
-/// The diagnostic file stays bounded and best-effort; the ledger is append-only
-/// and hash-chained. A ledger failure is logged and never fails an operation.
 pub(crate) struct DurableAudit {
     file: FileAudit,
     ledger: federation::ledger::AuditLedger,
@@ -155,10 +137,6 @@ pub(crate) fn record_bounded(
 pub(crate) const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
 /// Remove per-process audit files older than [`MAX_AGE`].
-///
-/// The current process's file is never touched. Age is the only signal used:
-/// a pid can be recycled, so asking the OS whether it is alive would keep an
-/// unrelated process's file forever or delete a live one after a restart.
 pub(crate) fn prune_stale(path: &Path, now: std::time::SystemTime) -> usize {
     let Some(directory) = path.parent() else {
         return 0;
@@ -188,10 +166,6 @@ pub(crate) fn prune_stale(path: &Path, now: std::time::SystemTime) -> usize {
     removed
 }
 /// The newest records, up to `limit`; a malformed line is skipped.
-///
-/// Reads the legacy single log plus every audit-*.jsonl a process wrote beside
-/// it, and orders the union by event time, so a shared data directory reads as
-/// one story even though each process owns one file.
 pub(crate) fn load(path: &Path, limit: usize) -> Vec<FederationEvent> {
     let mut files = vec![path.to_path_buf()];
     if let Some(directory) = path.parent()

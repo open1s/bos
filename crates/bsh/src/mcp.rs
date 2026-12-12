@@ -1,23 +1,4 @@
 //! Live MCP connections, shared by every agent build.
-//!
-//! An MCP server is a process or an endpoint, not a document: connecting it is
-//! the expensive part, and a turn must not pay it again. The pool owns the
-//! connections, reconciles them when the settings change, and hands the agent
-//! the tools each server advertises. A server that cannot be reached is kept as
-//! an error for the pane to show; it never blocks a turn.
-//!
-//! Installed extensions contribute servers too: a Codex-style `.mcp.json` (or
-//! the `mcpServers` marker in `.codex-plugin/plugin.json`) is derived on each
-//! reconcile, namespaced under the package id, and started with the package
-//! root as its working directory. Disabling or uninstalling the package drops
-//! the child on the next reconcile.
-//!
-//! TRUST IS THE GATE. A package's config names an arbitrary command, so
-//! installing or enabling a stranger's package must not run it. Only an
-//! installed, enabled AND trusted package contributes a server; an untrusted
-//! one contributes nothing, and the pane reads the same declaration through
-//! `declared_servers` to show what it WOULD run and ask for approval. Env
-//! VALUES never leave the loader: the disclosure and the audit keep KEYS only.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -50,10 +31,6 @@ pub(crate) struct McpTool {
 }
 
 /// One MCP server declared by an installed extension package.
-///
-/// Extension servers are not settings entries: they appear and disappear with
-/// the package's install/enable/trust state, so they are derived at each
-/// reconcile and never written into the MCP pane's document.
 #[derive(Clone)]
 pub(crate) struct ExtensionMcp {
     /// Namespaced server name; tool names use it as the namespace.
@@ -69,10 +46,6 @@ pub(crate) struct ExtensionMcp {
 }
 
 /// What an extension server would run, in the shape the trust UI may show.
-///
-/// This is deliberately a SEPARATE type from [`ExtensionMcp`]: it can be
-/// cloned into a dialog or an audit row without carrying the environment
-/// VALUES the child is started with. Only the keys survive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct McpLaunch {
     /// The server's own name in the package config.
@@ -118,10 +91,6 @@ impl ExtensionMcp {
 }
 
 /// How one server's transport reads in a client's roster.
-///
-/// It is the launch description without anything secret: a stdio row is the
-/// command line a reader recognizes, and an HTTP row is only the endpoint, never
-/// the headers that carry the credential.
 pub(crate) fn transport_label(transport: &McpTransport) -> String {
     match transport {
         McpTransport::Stdio { command, args, .. } => {
@@ -160,9 +129,6 @@ impl Launch {
     fn from_server(server: &McpServer) -> Self {
         Self {
             name: server.name.clone(),
-            // The environment travels beside the transport, exactly as it does
-            // for an extension's server: one channel reaches the child, and the
-            // signature hashes it instead of printing a value.
             transport: match &server.transport {
                 McpTransport::Stdio { command, args, .. } => McpTransport::Stdio {
                     command: command.clone(),
@@ -218,9 +184,6 @@ pub(crate) struct McpPool {
     servers: HashMap<String, Connected>,
     errors: HashMap<String, String>,
     /// The tool-boundary gate every HTTP transport asks before a request.
-    ///
-    /// The turn's build installs it; existing connections share the slot, so
-    /// a policy that changes between turns reaches them without a respawn.
     egress: agent::mcp::http_transport::EgressSlot,
 }
 
@@ -233,14 +196,6 @@ impl McpPool {
     }
 
     /// Reconcile the pool with the servers the settings now name.
-    ///
-    /// A server whose connection signature is unchanged keeps its live process;
-    /// one that was removed, renamed or reconfigured is dropped here - its child
-    /// is killed on drop - and reconnected. Returns the names that failed, so a
-    /// caller can report them.
-    /// Reconcile settings servers plus the servers installed extensions
-    /// declare. The extension entries are derived from package files, not the
-    /// settings MCP list, so disabling the plugin removes them here.
     pub(crate) fn sync_all(
         &mut self,
         rt: &tokio::runtime::Runtime,
@@ -309,9 +264,6 @@ impl McpPool {
 
     /// The exact names one server's tools register under, when it is
     /// connected.
-    ///
-    /// These are the names the model sees in its tool list and calls back, so
-    /// the pane can show what is actually on offer instead of only a count.
     pub(crate) fn tool_names(&self, name: &str) -> Option<Vec<String>> {
         self.servers.get(name).map(|connected| {
             connected
@@ -351,21 +303,6 @@ impl McpPool {
 }
 
 /// MCP servers this build may start: installed, enabled and trusted packages.
-///
-/// This is the gate. A package's config names an arbitrary command, so merely
-/// installing or enabling it must not execute anything: an untrusted package
-/// contributes no server at all, which means the pool never sees it and no
-/// child is spawned. The same declaration is readable through
-/// [`declared_servers`] so the pane can show what would run and ask for
-/// approval before this function starts returning it.
-///
-/// Codex packages name a config path (or an inline object) under
-/// `mcpServers` in `.codex-plugin/plugin.json`; the config itself is the
-/// usual `{ "mcpServers": { name: { command, args, env } } }`. A package with
-/// no manifest marker but a root `.mcp.json` is read too, so a DSH package can
-/// ship the same file. Relative commands and args run with the package root as
-/// their working directory, and `${CODEX_PLUGIN_ROOT}` /
-/// `${CLAUDE_PLUGIN_ROOT}` / `${PLUGIN_ROOT}` expand to that root.
 pub(crate) fn extension_servers(settings: &crate::settings::Settings) -> Vec<ExtensionMcp> {
     let disabled = &settings.workspace.disabled.extensions;
     let mut servers = Vec::new();
@@ -387,10 +324,6 @@ pub(crate) fn extension_servers(settings: &crate::settings::Settings) -> Vec<Ext
 }
 
 /// Every MCP server a package DECLARES, trusted or not.
-///
-/// The pane reads this to show what a package would run before anyone approves
-/// it; [`extension_servers`] is the same parse with the trust gate applied. It
-/// is a file read, so callers cache it and never run it per frame.
 pub(crate) fn declared_servers(root: &std::path::Path, plugin_id: &str) -> Vec<ExtensionMcp> {
     package_servers(root, plugin_id)
 }
@@ -404,11 +337,6 @@ fn package_servers(root: &std::path::Path, plugin_id: &str) -> Vec<ExtensionMcp>
                 if let Some(declared) = manifest.get("mcpServers") {
                     match declared {
                         serde_json::Value::String(relative) => {
-                            // The manifest path is untrusted package-relative
-                            // input: validate it and prove containment BEFORE
-                            // any read, so an untrusted package cannot make the
-                            // disclosure path parse an arbitrary local file
-                            // (issue #321).
                             match hostkit::paths::resolve_within(root, relative) {
                                 Ok(path) => match read_json_file(&path) {
                                     Ok(value) => configs.push((path, value)),
@@ -598,12 +526,6 @@ fn sanitize_component(raw: &str) -> String {
 }
 
 /// A tool's input schema as the model request needs it: an OBJECT schema.
-///
-/// A server is allowed to omit `inputSchema`, and the protocol type then
-/// deserializes to `null`. Passing that through would put `"parameters": null`
-/// on the wire, which some providers reject for the WHOLE request - the tool
-/// would not merely be uncallable, every turn would fail. An object with no
-/// properties is the schema that says "this tool takes no arguments".
 fn schema_or_empty(schema: &serde_json::Value) -> serde_json::Value {
     if schema.is_object() {
         schema.clone()
@@ -614,19 +536,7 @@ fn schema_or_empty(schema: &serde_json::Value) -> serde_json::Value {
 
 /// Open one connection and list its tools, on the runner's runtime.
 /// Build the invocation governance from the turn's egress gate (issue #330).
-///
-/// The policy default is Ask: a call no rule explicitly allows must be
-/// approved, and the approval flow asks the SAME turn policy the spawn gate
-/// asks, so a Read Only turn (which refuses MCP egress) cannot reach a remote
-/// tool, and an explicit deny rule in the workspace policy is honored. Every
-/// decision is recorded in the audit log.
 fn governance_from_slot(_slot: &agent::mcp::http_transport::EgressSlot) -> Arc<McpGovernance> {
-    // Configuring a server IS the reader's approval of it, so the per-tool
-    // policy defaults to Allow (issue #330). An explicit Deny rule still
-    // refuses before any request, an Ask rule refuses without an approval
-    // flow, and every decision is audited. The turn's NETWORK reach remains
-    // governed by the existing stdio spawn gate and the HTTP egress gate, so
-    // a confined tier that refuses egress still blocks the actual request.
     let audit = Arc::new(|record: &McpCallRecord| {
         log::info!(
             target: "bsh::mcp",
@@ -649,16 +559,7 @@ fn connect(
     launch: &Launch,
     egress: &agent::mcp::http_transport::EgressSlot,
 ) -> Result<(Arc<McpClient>, Vec<McpTool>), String> {
-    // The timeout must be CONSTRUCTED inside the runtime: a timer created
-    // without a reactor panics before it can ever be awaited.
-    // A stdio server is a process spawn, so it asks the same policy the shell
-    // does. The extension trust gate has already decided WHICH packages may
-    // contribute a server; this check lets a workspace policy deny the spawn
-    // itself (and records it in the audit).
     let gate = egress.lock().ok().and_then(|slot| slot.clone());
-    // Per-server/per-tool governance, enforced before every invocation
-    // (issue #330). The adapter is the one enforcement point, so the gateway
-    // path is covered by the same decision.
     let governance = governance_from_slot(egress);
     if let (Some(gate), McpTransport::Stdio { .. }) = (&gate, &launch.transport) {
         let cwd = launch
@@ -743,23 +644,9 @@ fn connect(
 }
 
 /// How many MCP tools a turn may carry before a gateway joins them.
-///
-/// Below this, the tools speak for themselves; above it, the model also gets
-/// ONE cheap way to browse the whole roster (`action=list`). The gateway never
-/// replaces the tools: they stay registered, marked MCP, and therefore withheld
-/// from the advertised array - the definition cost the gateway was introduced
-/// for is already paid by that mark, and `find_tool` can only report a tool the
-/// registry holds.
 pub(crate) const MCP_GATEWAY_THRESHOLD: usize = 12;
 
 /// One small tool that browses and calls the MCP roster on demand.
-///
-/// A server that advertises forty tools would otherwise make the model search
-/// forty names to find one. The gateway answers that with a single query, and
-/// returns a matching tool's own schema only when the model asks for it. It is
-/// a shortcut to the registered tools, not a replacement for them: those carry
-/// their own MCP mark and never enter the advertised array, so keeping them
-/// registered costs no prompt bytes and keeps `find_tool` able to report them.
 pub(crate) struct McpGateway {
     tools: Vec<McpTool>,
 }
@@ -1143,10 +1030,6 @@ verdict := {"allow": false, "rule": "no-mcp-spawn", "reason": "mcp spawns are re
             &crate::settings::resolve::SessionChoice::default(),
             &pool,
         );
-        // The request array no longer carries an extension's MCP tools: they
-        // are a family installed at once and travel behind find_tool instead,
-        // so the schema stays the baseline. The tool is still registered and
-        // callable once reported, which the registry assertion proves.
         assert_eq!(
             built.tools_schema_chars, baseline,
             "an MCP tool stays behind find_tool, so the request array is unchanged"

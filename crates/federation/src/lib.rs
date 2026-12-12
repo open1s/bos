@@ -1,17 +1,6 @@
 #![warn(missing_docs)]
 //! BSH federation: node identity, the signed JSON envelope, and the transport
 //! seam the protocol is defined above.
-//!
-//! The three pieces are deliberately separate:
-//!
-//! - [NodeIdentity] is an Ed25519 key; a NodeId is its public key.
-//! - [Envelope] is the wire format: JSON, versioned, signed over a canonical
-//!   form, with an expiry.
-//! - [FederationTransport] carries opaque frames and reports whether one left,
-//!   so retry safety is decidable rather than assumed.
-//!
-//! Nothing here decides authorization. A valid signature proves who sent a
-//! message; it never proves that the sender may invoke what it asks for.
 
 pub mod artifacts;
 pub mod audit;

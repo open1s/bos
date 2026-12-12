@@ -169,9 +169,10 @@ const result = await agent.ask('What is 2+2?');
 
 ## Code Comments and Documentation
 
-Follow **minimal but meaningful comments**: comments must add information that
-the code, names, types, and structure do not already communicate. Prefer
-self-explanatory code over narration.
+Follow **minimal but meaningful comments**: default to no comment. Add one only
+when it carries information the code, names, types, and structure do not
+already communicate - non-obvious intent, an invariant, a constraint, or a
+safety contract. Prefer self-explanatory code over narration.
 
 - **Do not narrate code.** Do not add line-by-line comments for assignments,
   loops, conditionals, straightforward transformations, or obvious function

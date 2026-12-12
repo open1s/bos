@@ -369,6 +369,9 @@ pub struct AgentConfig {
   /// Advertise skills as a catalogue instead of searching them.
   #[napi(js_name = "skillCatalogue")]
   pub skill_catalogue: Option<bool>,
+  /// Workspace root whose `MODEL.md` tune applies to this agent's sampling.
+  #[napi(js_name = "workspaceRoot")]
+  pub workspace_root: Option<String>,
 }
 
 impl Default for AgentConfig {
@@ -402,15 +405,13 @@ impl Default for AgentConfig {
       fallbacks: None,
       context_budget: None,
       skill_catalogue: None,
+      workspace_root: None,
     }
   }
 }
 
 impl AgentConfig {
   /// Reject negative counts that would wrap when cast to unsigned fields.
-  ///
-  /// `-1` as `u64` becomes a duration of centuries and `-1` as `u32` a
-  /// 4-billion token cap, so a typo would silently disable the limit.
   fn validate(&self) -> Result<()> {
     let negative = [
       ("timeoutSecs", self.timeout_secs < 0),
@@ -545,12 +546,17 @@ pub struct Agent {
   pending_session_clear: std::sync::Arc<AtomicBool>,
 }
 
+/// Write the workspace's `MODEL.md` tune over the config this build arrived at.
+fn apply_workspace_tune(root: Option<&str>, cfg: &mut agent::AgentConfig) {
+  let Some(root) = root else {
+    return;
+  };
+  if let Some(tune) = agent::agent::tune::workspace_tune(std::path::Path::new(root)) {
+    tune.apply_sampling(cfg);
+  }
+}
+
 /// Error returned by the synchronous setters when a run owns the agent.
-///
-/// These methods are called from the JavaScript thread and cannot await, so
-/// parking on the lock would freeze the event loop for the whole run (and can
-/// deadlock a tool call that needs the event loop). Refusing is the honest
-/// outcome.
 fn busy_error(action: &str) -> Error {
   Error::new(
     napi::Status::GenericFailure,
@@ -559,11 +565,6 @@ fn busy_error(action: &str) -> Error {
 }
 
 /// Replace an agent with a builder-style clone, carrying queued steers over.
-///
-/// `Agent::defer_tool`, `with_context_budget` and `with_skill_catalogue`
-/// consume the agent, and `Agent::clone` gives a fresh steer mailbox. A host
-/// that steered before changing policy would lose those messages, so they are
-/// drained from the old mailbox and pushed into the replacement.
 fn replace_agent(guard: &mut agent::Agent, change: impl FnOnce(agent::Agent) -> agent::Agent) {
   let pending = guard.steers().take();
   let next = change(guard.clone());
@@ -581,8 +582,10 @@ impl Agent {
     config.validate()?;
     let context_budget = config.context_budget;
     let skill_catalogue = config.skill_catalogue;
+    let workspace_root = config.workspace_root.clone();
     let mut cfg: agent::AgentConfig = config.into();
     agent::agent::config::apply_model_defaults(&mut cfg);
+    apply_workspace_tune(workspace_root.as_deref(), &mut cfg);
 
     let mut llm_provider = agent::agent::agentic::LlmProvider::new();
 
@@ -616,8 +619,10 @@ impl Agent {
     config.validate()?;
     let context_budget = config.context_budget;
     let skill_catalogue = config.skill_catalogue;
+    let workspace_root = config.workspace_root.clone();
     let mut cfg: agent::AgentConfig = config.into();
     agent::agent::config::apply_model_defaults(&mut cfg);
+    apply_workspace_tune(workspace_root.as_deref(), &mut cfg);
 
     let mut llm_provider = agent::agent::agentic::LlmProvider::new();
 
@@ -825,8 +830,6 @@ impl Agent {
 
   #[napi]
   /// Register the `update_plan` tool against this agent's plan store.
-  ///
-  /// Returns false when the tool was already registered.
   pub fn add_plan_tool(&self) -> Result<bool> {
     let mut guard = self
       .inner
@@ -1016,8 +1019,6 @@ impl Agent {
 
   #[napi]
   /// Register the `get_goal` and `update_goal` tools against `store`.
-  ///
-  /// Returns how many tools were registered: 0 when both already exist.
   pub fn add_goal_tools(&self, store: &crate::goal::GoalStore) -> Result<u32> {
     let mut guard = self
       .inner
@@ -1040,8 +1041,6 @@ impl Agent {
 
   #[napi]
   /// Register the `job_output` and `job_kill` tools against `jobs`.
-  ///
-  /// Returns how many tools were registered: 0 when both already exist.
   pub fn add_job_tools(&self, jobs: &crate::jobs::JobRegistry, session: String) -> Result<u32> {
     let mut guard = self
       .inner
@@ -1138,9 +1137,6 @@ impl Agent {
     let plugin_arc: std::sync::Arc<dyn agent::agent::plugin::AgentPlugin> =
       std::sync::Arc::new(js_plugin);
 
-    // A run owns the agent for its whole lifetime; waiting for the write lock
-    // here would park the JavaScript thread (and deadlock a tool call that
-    // needs the event loop), so refuse instead.
     let mut guard = self
       .inner
       .try_write()
@@ -1173,9 +1169,6 @@ impl Agent {
     if let Some(opts) = options
       && opts.clear_session.unwrap_or(false)
     {
-      // Never block the JavaScript thread on a run that owns the agent; the
-      // run applies the clear through `apply_pending_session_clear` when it
-      // ends.
       match self.inner.try_write() {
         Ok(mut guard) => {
           guard.stop();
@@ -1274,9 +1267,6 @@ impl Agent {
 
   #[napi]
   /// Register a sandboxed bash tool.
-  ///
-  /// Pass `jobs` and `session` to enable `run_in_background` and route the
-  /// resulting jobs into that registry.
   pub async fn add_bash_tool(
     &self,
     name: String,
@@ -1729,9 +1719,6 @@ impl Agent {
   }
 
   /// Ask the model to compact the session into a checkpoint now.
-  ///
-  /// Resolves to null when there is nothing worth folding, or to an object
-  /// with replaced/before_tokens/after_tokens/summary when a checkpoint landed.
   #[napi]
   pub async fn compact_now(&self, retain_tokens: i64) -> Result<Option<serde_json::Value>> {
     if self.is_running.load(Ordering::SeqCst) {

@@ -1,27 +1,4 @@
 //! Egress resolution and the gate that enforces it.
-//!
-//! A network decision is made on the **resolved IP**, never on the hostname
-//! alone. The hostname travels with the decision as a hint for a reader, but a
-//! policy that allowed a name would be beaten by a DNS rebind: the name stays
-//! the same, the address changes. [`EgressGate`] resolves the name, asks the
-//! policy about every resolved address, and only then lets a connection run.
-//!
-//! `connect` opens the socket to the address the gate validated, and
-//! [`PolicyResolver`] plugs the same check into ureq's resolver, which is the
-//! one place an HTTP client turns a name into an address. Resolution results are
-//! cached for the life of the gate (one turn / one session), so a tool that
-//! makes several requests to one host resolves once.
-//! # One vocabulary for a network rule
-//!
-//! A network rule list is written by a human in two places - the workspace file
-//! `.bsh/egress-allowlist` and a preset's own `egress` field - and both must
-//! mean the same three things. [`EgressRuleSet`] is that one parser and that one
-//! vocabulary: a bare integer is a PORT, something that parses as an address or
-//! a CIDR range is an ADDRESS rule (the strong door, decided on the resolved
-//! IP), and anything else is a HOSTNAME rule (the weaker door, decided on the
-//! name). The workspace file, the preset field and the tests all classify
-//! through it, so a rule cannot mean one thing in the file and another in a
-//! preset.
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -149,10 +126,6 @@ impl EgressGate {
     }
 
     /// Resolve `host` and allow every address only if the policy allows it.
-    ///
-    /// All resolved addresses must be allowed. A name that resolves to one
-    /// allowlisted address and one unknown address is refused, because the
-    /// client could pick the unknown one.
     pub fn authorize(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, EgressDenial> {
         let key = format!("{host}:{port}");
         if let Ok(cache) = self.cache.lock()
@@ -226,16 +199,6 @@ impl EgressGate {
     }
 
     /// Resolve, allow the addresses, then decide the URL PATH as well.
-    ///
-    /// This is the plain-HTTP door: a forward-proxy request carries the
-    /// absolute URI, so the transport can hand the path to the SAME policy the
-    /// address check asked. It is deliberately a separate entry point rather
-    /// than a parameter on [`EgressGate::authorize`], because a caller that does
-    /// not see a path must not pretend it enforced one.
-    ///
-    /// The address decision is the cached one; the path decision is not cached,
-    /// because it is a fact about one URL rather than about a host. A policy
-    /// with no path rule performs no second evaluation at all.
     pub fn authorize_path(
         &self,
         host: &str,
@@ -267,10 +230,6 @@ impl EgressGate {
     }
 
     /// Open a TCP connection to the first address the policy allowed.
-    ///
-    /// The socket targets the validated address, not the name, so a resolver
-    /// that changes its answer between the check and the connect cannot move
-    /// the connection.
     pub fn connect(&self, host: &str, port: u16) -> Result<TcpStream, EgressError> {
         let addrs = self.authorize(host, port).map_err(EgressError::Denied)?;
         let mut last_error = None;
@@ -318,11 +277,6 @@ impl std::fmt::Debug for EgressGate {
 }
 
 /// The ureq resolver that makes [`EgressGate`] the only path from a name to an
-/// address.
-///
-/// ureq calls this at the point it would normally call `getaddrinfo`; refusing
-/// here means no socket is opened at all. Because the returned addresses are
-/// the ones the policy approved, the later connect cannot be rebound to another
 /// address.
 #[derive(Debug, Clone)]
 pub struct PolicyResolver {
@@ -379,28 +333,6 @@ impl ureq::unversioned::resolver::Resolver for PolicyResolver {
 }
 
 /// One classified set of network rules: the three shapes a rule list may carry.
-///
-/// This is the ONE parser for a human-written network rule list. The workspace
-/// file `.bsh/egress-allowlist` and a preset's `egress` field both read through
-/// it, so a rule cannot mean one thing in the file and another in a preset.
-///
-/// A line is classified by what it can be, in this order:
-///
-/// - a bare integer is a destination PORT (`443`). No port rule means any port;
-///   one or more means only those.
-/// - something that parses as an address or as a CIDR range is an ADDRESS rule
-///   (`203.0.113.7`, `10.0.0.0/8`). This is the strong door: the policy decides
-///   on the resolved address, so a DNS rebind cannot ride it.
-/// - anything else is a HOSTNAME rule (`api.example.com`, `*.crates.io`). This
-///   is the weaker door - it survives a rebind - and it exists for a policy that
-///   names a service rather than an address.
-///
-/// An empty set is not the same as no set: a caller that receives one has a
-/// declared, empty rule list, which denies every address, host and port. The
-/// distinction between “absent” and “empty” is not expressible here, so it
-/// lives in the caller: bsh's file reader reports absent vs present-but-empty
-/// and mirrors it as `PolicyData::egress_unrestricted`, while a preset's own
-/// field is absent vs declared in `preset_egress_restricted`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EgressRuleSet {
     /// Address rules: an exact address or a CIDR range.
@@ -432,10 +364,6 @@ impl EgressRuleSet {
     }
 
     /// Classify ONE already-trimmed entry, appending it to the right list.
-    ///
-    /// An empty entry is ignored; every other entry lands in exactly one list,
-    /// because the three tests are ordered: a port first, then an address, and
-    /// a hostname as the fallback.
     pub fn push(&mut self, entry: &str) {
         if entry.is_empty() {
             return;

@@ -1,12 +1,4 @@
 //! The resolution layer: one session's concrete values.
-//!
-//! The SESSION names the model, and the global file defines what a name means.
-//! There is no workspace-level model: the selection is per chat, so two chats
-//! in one workspace can run different models. Nothing is ever silently
-//! substituted - a name that no longer resolves comes back as a missing
-//! definition for the view to report, and a session that names nothing is
-//! unchosen - because a quiet fallback would send a turn on an endpoint the
-//! reader never chose.
 
 use std::path::PathBuf;
 
@@ -18,10 +10,6 @@ use super::{TranscriptPolicy, dir};
 
 /// One skill source after resolution: the label, the expanded path, and whether
 /// the directory is actually there.
-///
-/// `exists` is carried rather than re-tested per row so a render never touches
-/// the filesystem: the scan that fills the pane already asked, and the answer is
-/// a fact about a moment, not about the row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedSource {
     /// The display name the pane shows and the card's initial comes from.
@@ -41,10 +29,6 @@ pub(crate) struct ResolvedSource {
 }
 
 /// One skill, already deduplicated, with the source it came from.
-///
-/// The name is the key: a directory per skill with the agent crate's own
-/// manifest reader, and the FIRST source in precedence order wins a collision,
-/// so a project directory shadows a shared one without a rename.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DiscoveredSkill {
     /// The skill's own name, from its frontmatter.
@@ -83,10 +67,6 @@ pub(crate) struct Connection {
     /// Declared input types; none is undeclared, which reads as permissive.
     pub(crate) input_types: Option<Vec<String>>,
     /// The model's own output cap, when its leaf declares one.
-    ///
-    /// A package or a hand-written leaf states what the model can emit; the
-    /// workspace says what the reader wants here. Keeping it on the connection
-    /// is what lets the resolution fold the two without a second lookup.
     pub(crate) max_tokens: Option<u32>,
 }
 
@@ -107,43 +87,17 @@ pub(crate) enum Refusal {
 }
 
 /// What the session carries into resolution.
-///
-/// The reference saves both of these on the session log rather than on the
-/// workspace: the preset decides the tool schemas and prompt sections the model
-/// sees, so it has to be reconstructible from the session alone, and a session
-/// may change preset while it is still blank.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct SessionChoice {
     /// The model the session recorded, if any.
-    ///
-    /// None means "follow the machine default": the resolution falls back to
-    /// `GlobalSettings::default_model` and only refuses when that is absent too.
     pub(crate) model: Option<ModelRef>,
     /// The preset id the session recorded, if any.
     pub(crate) preset: Option<String>,
     /// The workspace this session belongs to, by id.
-    ///
-    /// A chat's WORKSPACE is not a window preference: the root it names is the
-    /// curl the shell starts in, the tree the file tools may touch, and the
-    /// paragraph the runtime snapshot tells the model. Resolving that from the
-    /// globally active workspace let a chat opened from another workspace run
-    /// its commands in whichever project the window happened to point at, so the
-    /// session's own id wins here and the active workspace is only the fallback
-    /// for a session that names none.
     pub(crate) workspace: Option<String>,
 }
 
 /// The session's permission, capped by the selected preset's ceiling.
-///
-/// This is the ONE place the minimum is computed. The composer chip shows
-/// `effective`, the policy data hands `effective` to Rego as `data.permission`,
-/// and every audit row records it, so a reducer cannot be left out of one
-/// consumer while another disagrees.
-///
-/// A preset can narrow `read-only < workspace-write < danger-full-access` but
-/// can never widen the session's own permission. An unknown value ranks as
-/// read-only and is normalised to it, so a typo fails closed instead of
-/// reaching a mode whose Rust arm treats a stray string as writable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PermissionResolution {
     /// The mode the workspace agent section asks for, as stored.
@@ -153,17 +107,11 @@ pub(crate) struct PermissionResolution {
     /// The mode in force: the lower of the request and the ceiling.
     pub(crate) effective: String,
     /// The ceiling that lowered the request, when one did.
-    ///
-    /// The chip annotates with this and the menu explains rows above it; no
-    /// reader re-derives the comparison.
     pub(crate) reduced_by: Option<String>,
 }
 
 impl PermissionResolution {
     /// Resolve one requested mode against one preset ceiling.
-    ///
-    /// The ceiling wins only when it ranks strictly below the request; a
-    /// ceiling that ranks above it is not a grant and changes nothing.
     pub(crate) fn resolve(requested: &str, preset_ceiling: Option<&str>) -> Self {
         let request = normalize_permission(requested);
         let ceiling = preset_ceiling
@@ -188,23 +136,6 @@ impl PermissionResolution {
 pub(crate) const PRESET_SANDBOX_WIDENS: &str = "preset-sandbox-widens";
 
 /// What a preset declared about the shell sandbox, and what is in force.
-///
-/// The declaration is tri-state: absent means "inherit today's behaviour" (heel
-/// confines whenever the effective permission is not full access), `heel`
-/// forces confinement, and `off` asks for an unconfined shell.
-///
-/// The guard is the point of this type. `off` is a WIDENING, so it is allowed
-/// only while BOTH the preset's own ceiling and the effective permission are
-/// full access. Anything narrower resolves to `heel` and records
-/// [`PRESET_SANDBOX_WIDENS`]; the resolution is then refused at send, and a
-/// build that is reached anyway still runs the shell confined.
-///
-/// The MASTER SWITCH is a fourth input and it wins over every preset arm: when
-/// it is off, heel is not applied to the shell or the terminal for ANY preset,
-/// including one declaring `sandbox = "heel"`. A preset's `none` is untouched
-/// (it was already unconfined), and a permission that already released the shell
-/// is untouched too - there the switch changed nothing, so it must not claim the
-/// release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SandboxResolution {
     /// The preset's declaration, or none for "inherit".
@@ -213,13 +144,6 @@ pub(crate) struct SandboxResolution {
     pub(crate) heel: bool,
     /// Whether the SETTINGS master switch is off, independent of whether it
     /// changed this turn's confinement.
-    ///
-    /// `off_by_settings` answers "did the switch release THIS shell?", which is
-    /// false when the permission had already released it. The UI needs the raw
-    /// switch too: the cards and the permission menu must say the shell is
-    /// unconfined while the switch is off even where the attribution stays the
-    /// permission's. Keeping both facts here is what stops either surface from
-    /// recomputing the switch on its own.
     pub(crate) switch_off: bool,
     /// The shell is unconfined because the preset asked for it (not because
     /// the permission released it). This is the state the UI must label.
@@ -236,10 +160,6 @@ pub(crate) struct SandboxResolution {
 impl SandboxResolution {
     /// Resolve the master switch, one preset declaration, its ceiling and the
     /// permission in force.
-    ///
-    /// `sandbox_enabled` is the settings master switch and comes FIRST because
-    /// it outranks everything else: with it off, no arm below can turn heel
-    /// back on.
     pub(crate) fn resolve(
         sandbox_enabled: bool,
         declared: Option<SandboxChoice>,
@@ -281,9 +201,6 @@ impl SandboxResolution {
                 }
             }
         };
-        // The switch overrides the ARM, never the guard: a declaration the
-        // widening guard refuses stays refused (it is a statement about the
-        // declaration, and nothing here makes it sendable).
         if !sandbox_enabled && resolved.heel {
             resolved.heel = false;
             resolved.off_by_settings = true;
@@ -294,29 +211,17 @@ impl SandboxResolution {
     /// The shell runs unconfined because a POLICY said so - a preset's own arm
     /// or the settings master switch - rather than because the permission
     /// released it.
-    ///
-    /// This is what decides the channel (the bare spec, with the workspace root
-    /// kept as the working directory) and which reason an unconfined result
-    /// carries.
     pub(crate) fn off_by_policy(&self) -> bool {
         self.off_by_preset || self.off_by_settings
     }
 
     /// The master switch is currently overriding a preset that asked for heel.
-    ///
-    /// The one fact the preset card and the confirmation gate name: a
-    /// declaration is still read and still says `heel`, but it is not applied.
     pub(crate) fn overrides_preset(&self) -> bool {
         self.off_by_settings && self.declared == Some(SandboxChoice::Heel)
     }
 }
 
 /// The reason an unconfined result carries, in precedence order.
-///
-/// The settings switch wins over a preset's arm (it is the control that turns
-/// confinement off everywhere), a preset's arm wins over the permission's
-/// release, and the release is what remains. `None` means nothing in this turn
-/// released the shell, so a tool that runs confined reports no reason at all.
 pub(crate) fn sandbox_off_reason(sandbox: &SandboxResolution) -> Option<&'static str> {
     if sandbox.off_by_settings {
         Some(agent::tools::bash::SANDBOX_SETTINGS_OFF_REASON)
@@ -333,8 +238,6 @@ pub(crate) fn is_full_access(value: &str) -> bool {
 }
 
 /// Rank one permission string for the preset ceiling.
-///
-/// Unknown values rank as read-only, which is the fail-closed arm.
 pub(crate) fn permission_rank(value: &str) -> u8 {
     match value.trim() {
         "danger-full-access" => 2,
@@ -344,10 +247,6 @@ pub(crate) fn permission_rank(value: &str) -> u8 {
 }
 
 /// Map a stored permission string onto one of the three known tiers.
-///
-/// Anything unrecognised becomes read-only: the stored string is preserved in
-/// `requested` so a reader can see the typo, but the value in force is a tier
-/// the build, the policy and the chip all understand.
 fn normalize_permission(value: &str) -> String {
     match value.trim() {
         "danger-full-access" => "danger-full-access".to_string(),
@@ -412,21 +311,10 @@ pub(crate) struct Resolution {
     /// The workspace root the tools are confined to.
     pub(crate) root: String,
     /// The preset id in effect, after the user default has been applied.
-    ///
-    /// None when presets are DISABLED as well as when none is selected: the
-    /// id is the authority half of every preset contribution, so an inert
-    /// selection must not reach a build through it. The selection itself stays
-    /// in the settings (`default_preset` and `Session::agent_preset`), which is
-    /// what makes switching presets back on restore it.
     pub(crate) preset_id: Option<String>,
     /// The preset it resolved to, once found.
     pub(crate) preset: Option<Preset>,
     /// Whether the master switch is off, so NO preset applies.
-    ///
-    /// Every preset field below is then absent/empty and the permission, the
-    /// sandbox, the egress and the tool gates read the session's own mode. The
-    /// flag is carried so the audit can say WHY a restriction was absent,
-    /// instead of leaving "no preset" indistinguishable from "none chosen".
     pub(crate) presets_disabled: bool,
     /// Permission ceiling, or none to inherit the session's permission.
     pub(crate) preset_permission: Option<String>,
@@ -461,10 +349,6 @@ pub(crate) struct Resolution {
     /// The preset's LLM persona, or none for the workspace prompt.
     pub(crate) preset_system_prompt: Option<String>,
     /// Whether the persona in force IS the whole system prompt.
-    ///
-    /// A preset persona's own `complete` flag when the preset ships one,
-    /// otherwise the workspace persona's flag. Resolved here, once, so the
-    /// build, the prompt composer and the settings summary cannot disagree.
     pub(crate) persona_complete: bool,
     /// The Rego module the resolved preset contributes.
     pub(crate) preset_policy: Option<String>,
@@ -502,22 +386,9 @@ pub(crate) struct Resolution {
     /// The memory file in effect.
     pub(crate) memory_path: PathBuf,
     /// Every skill source in effect, in precedence order (first wins).
-    ///
-    /// The workspace's own directory, when it names one, is PREPENDED: it is the
-    /// most specific answer, and the reference ranks project roots above user
-    /// roots for exactly that reason. Sources the reader switched off are
-    /// absent, so a build reading this list cannot see a disabled directory.
     pub(crate) skill_sources: Vec<ResolvedSource>,
 
     /// Every discovered skill, deduplicated first-wins, with its source.
-    ///
-    /// This is the catalogue the pane lists and the build registers from, so the
-    /// count the pane shows and the skills the agent receives come from one scan.
-    ///
-    /// Shared rather than owned: a frame resolves the settings several times
-    /// (the composer chip, the transcript, the preset chip), and cloning the
-    /// whole catalogue on each of those was O(catalogue) per keystroke. An
-    /// `Arc` makes every reader after the first scan O(1).
     pub(crate) skills: std::sync::Arc<Vec<DiscoveredSkill>>,
     /// Send-side token ceiling; 0 disables compaction.
     pub(crate) context_budget: usize,
@@ -558,10 +429,6 @@ pub(crate) struct Resolution {
 }
 
 /// Fold the three levels into the values a build uses, scanning the catalogue.
-///
-/// This is the TEST seam: it has no cache, so it always walks the sources.
-/// `Settings::effective_for` goes through `SkillCatalogueCache` instead, which
-/// is what keeps a keystroke away from `discover_skills`.
 #[cfg(test)]
 pub(crate) fn resolve(
     global: &GlobalSettings,
@@ -581,9 +448,6 @@ pub(crate) fn resolve(
 }
 
 /// Fold the three levels with an already-scanned catalogue.
-///
-/// The scan is the only O(catalogue), disk-touching part of a resolution, so
-/// this is the seam a cache hands its answer to.
 pub(crate) fn resolve_with_catalogue(
     global: &GlobalSettings,
     workspace: &WorkspaceSettings,
@@ -592,19 +456,10 @@ pub(crate) fn resolve_with_catalogue(
     skill_sources: Vec<ResolvedSource>,
     skills: std::sync::Arc<Vec<DiscoveredSkill>>,
 ) -> Resolution {
-    // The session's own pick wins; a session that picked none takes the
-    // machine-wide default. Neither is a workspace fallback: the retired
-    // workspace pair stays retired (see the fixture test).
     let chosen = session.model.as_ref().or(global.default_model.as_ref());
     let model = choose_model(global, chosen);
 
-    // The master switch is read ONCE, before the selection: with presets off
-    // the selection is kept in the settings but contributes nothing, so the
-    // name is still resolved (for the retained id) and then dropped.
     let presets_disabled = !global.general.presets_active();
-    // The session's own preset wins; one that names none takes the user's
-    // default, which is the reference's selectedDefault over its deployment
-    // default of standard.
     let named = session
         .preset
         .as_deref()
@@ -612,10 +467,6 @@ pub(crate) fn resolve_with_catalogue(
         .filter(|id| !id.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| global.default_preset.trim().to_string());
-    // A disabled preset is INERT, not deleted: the files still parse and
-    // validate at load, and the selection stays where the reader put it. So
-    // nothing is reported MISSING either - a stale id cannot refuse a turn
-    // while it applies nothing.
     let (preset, preset_missing) = if presets_disabled || named.is_empty() {
         (None, None)
     } else {
@@ -659,19 +510,7 @@ pub(crate) fn resolve_with_catalogue(
             .as_ref()
             .and_then(|preset| preset.permission.as_deref()),
     );
-    // The sandbox choice is a POLICY decision, and the widening guard lives
-    // beside the permission minimum because it depends on the same ceiling.
-    // The MASTER SWITCH comes first: with it off no preset arm can confine.
     let preset_sandbox = preset.as_ref().and_then(|preset| preset.sandbox);
-    // The complete-persona flag follows the persona in force: a preset that
-    // ships its own persona owns the flag; a preset that ships none leaves the
-    // workspace persona (and its flag) in charge.
-    //
-    // A BLANK persona is no persona. The build refuses an empty prompt (an
-    // empty system prompt is never what a persona meant, so caps falls back to
-    // the default composition), and treating "" as an owner here would do two
-    // wrong things at once: it would drop a real workspace persona, and it
-    // would take the flag from a preset whose text does not exist.
     let preset_persona = preset
         .as_ref()
         .and_then(|preset| preset.system_prompt.as_ref())
@@ -738,10 +577,6 @@ pub(crate) fn resolve_with_catalogue(
             .agent
             .temperature
             .filter(|value| value.is_finite()),
-        // The reader's own cap wins; a model that declares one supplies it when
-        // the workspace names none. A zero is not a cap - no provider accepts
-        // "max_tokens: 0" - so it reads as unset at both levels instead of
-        // reaching the wire as a rejected request.
         max_tokens: workspace
             .agent
             .max_tokens
@@ -783,9 +618,6 @@ pub(crate) fn resolve_with_catalogue(
 
 impl Resolution {
     /// Why a turn is refused, or none while it can be sent.
-    ///
-    /// The preset is checked first: a mount that cannot be built is a harder
-    /// stop than a model that cannot be reached.
     pub(crate) fn refusal(&self) -> Option<Refusal> {
         if let Some(id) = &self.preset_missing {
             return Some(Refusal::UnknownPreset(id.clone()));
@@ -798,22 +630,6 @@ impl Resolution {
 }
 
 /// Every source in effect and the deduplicated skills they hold.
-///
-/// The scan is the agent crate's OWN reader ([\`agent::skills::SkillLoader\`]), not a
-/// second parser: the manifest format, the frontmatter keys and the \`SKILL.md\`
-/// convention are defined once, and a pane that agreed with the agent only by
-/// coincidence would eventually list a skill the agent refuses to load.
-///
-/// Order is the rule. Sources are walked in precedence order and a name already
-/// seen is skipped, so the FIRST source wins and the later copy contributes
-/// nothing. \`disabled\` filters per skill, and a skill that lost its name to an
-/// earlier source never appears, even if the reader switched the winner off -
-/// shadowing is about which directory is authoritative, not about which copy is
-/// convenient.
-///
-/// Nothing is created: a source whose directory is absent is reported with
-/// \`exists: false\` and contributes no skills, so merely opening the pane cannot
-/// scatter \`.claude\` directories across a machine that never had them.
 pub(crate) fn discover_skills(
     global: &GlobalSettings,
     workspace: &WorkspaceSettings,
@@ -879,10 +695,6 @@ struct CatalogueEntry {
 }
 
 /// A fingerprint of every input a catalogue scan reads.
-///
-/// Hashed rather than stored as a clone of the key: this runs on every
-/// resolution, so it must not allocate. `discover_skills` reads exactly these
-/// four facts, and each is hashed in a form that is stable across a frame.
 fn catalogue_fingerprint(global: &GlobalSettings, workspace: &WorkspaceSettings) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -892,9 +704,6 @@ fn catalogue_fingerprint(global: &GlobalSettings, workspace: &WorkspaceSettings)
         source.path.hash(&mut hasher);
         source.enabled.hash(&mut hasher);
     }
-    // The list boundary: without it ("ab", "c") and ("a", "bc") would hash the
-    // same, which is harmless here only because the fields are read positionally
-    // - separating the lists keeps that true even if a field is added later.
     0xffu8.hash(&mut hasher);
     workspace.agent.skills_dir.hash(&mut hasher);
     0xfeu8.hash(&mut hasher);
@@ -903,39 +712,16 @@ fn catalogue_fingerprint(global: &GlobalSettings, workspace: &WorkspaceSettings)
 }
 
 /// The skill catalogue, cached until the settings that name it move.
-///
-/// `discover_skills` walks every source directory and parses each `SKILL.md`;
-/// on a real catalogue that is milliseconds of filesystem work. Resolution runs
-/// several times per frame (the composer chip, the transcript, the preset
-/// chip), so without this cache the input path paid that scan three times per
-/// keystroke. The cache is what makes a resolution O(settings), never
-/// O(catalogue) and never a disk read.
-///
-/// The key is a fingerprint of the exact inputs a scan reads, so a settings
-/// edit invalidates itself with no version plumbing to forget. The one change
-/// the fingerprint cannot see is the DISK moving under an unchanged
-/// configuration (a skill directory added, removed or edited in place), so
-/// `invalidate` is called from the places that do that behind the settings'
-/// back: a save, and a package install or uninstall.
 #[derive(Debug, Default)]
 pub(crate) struct SkillCatalogueCache {
     entry: std::sync::Mutex<Option<CatalogueEntry>>,
     generation: std::sync::atomic::AtomicU64,
     /// How many times this cache actually walked the sources.
-    ///
-    /// A scan is the one O(catalogue), disk-touching stage of a resolution, so
-    /// this counter is the performance test's observable: a run of typing that
-    /// resolved the catalogue again would move it. Per-cache rather than
-    /// process-global so tests running in parallel cannot read each other's
-    /// scans.
     scans: std::sync::atomic::AtomicUsize,
 }
 
 impl SkillCatalogueCache {
     /// The catalogue for these settings, scanning only when an input moved.
-    ///
-    /// The returned `Arc` is shared with the cache, so a frame that resolves
-    /// the settings three times clones three pointers rather than the catalogue.
     pub(crate) fn resolve(
         &self,
         global: &GlobalSettings,
@@ -974,12 +760,6 @@ impl SkillCatalogueCache {
     }
 
     /// Forget the cached scan.
-    ///
-    /// Called where the catalogue can change without any settings field moving:
-    /// a settings save (the documents on disk may now name different
-    /// directories) and a package install/uninstall (a directory appeared or
-    /// went away). A settings EDIT does not need this - the fingerprint covers
-    /// every field a scan reads.
     pub(crate) fn invalidate(&self) {
         *self.lock() = None;
         self.generation
@@ -987,10 +767,6 @@ impl SkillCatalogueCache {
     }
 
     /// The entry, recovering from a poisoned lock.
-    ///
-    /// A panic inside a scan would otherwise turn every later resolution into a
-    /// second panic; the cache is derived data, so taking the inner value is
-    /// always sound.
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<CatalogueEntry>> {
         self.entry
             .lock()
@@ -1036,10 +812,6 @@ fn resolved_source(name: String, path: String, enabled: bool) -> ResolvedSource 
 }
 
 /// The skills one directory holds, through the agent crate's own reader.
-///
-/// An unreadable directory is an empty one: a pane that failed to open a
-/// directory has nothing to show for it, and refusing the whole scan because one
-/// source is unreadable would hide every other source's skills.
 fn scan_dir(dir: &std::path::Path) -> Vec<ScannedSkill> {
     let mut loader = agent::skills::SkillLoader::new(dir.to_path_buf());
     let Ok(metas) = loader.discover() else {
@@ -1071,10 +843,6 @@ struct ScannedSkill {
 }
 
 /// Pick the model: the session's own choice, else none.
-///
-/// There is no workspace-level default any more. An older settings file may
-/// still carry one; it is migrated onto the open session at launch, so this
-/// function never reads it.
 fn choose_model(global: &GlobalSettings, session_model: Option<&ModelRef>) -> ModelChoice {
     let Some(reference) = session_model.cloned() else {
         return ModelChoice::Unchosen;
@@ -1086,9 +854,6 @@ fn choose_model(global: &GlobalSettings, session_model: Option<&ModelRef>) -> Mo
                 base_url: provider.base_url.clone(),
                 api_key_vault: provider.api_key_vault.clone(),
                 model: leaf.model.clone(),
-                // A leaf that names no protocol speaks its family's, so
-                // the protocol the pane set on the provider node reaches the
-                // wire without a leaf to hold it.
                 api_mode: leaf
                     .api_mode
                     .clone()
@@ -1102,10 +867,6 @@ fn choose_model(global: &GlobalSettings, session_model: Option<&ModelRef>) -> Mo
 }
 
 /// Merge the two MCP lists, workspace last so it wins.
-///
-/// A server is identified by its own name field. Two entries with the same name
-/// collapse into the workspace's; an entry with no name cannot be matched, so it
-/// is always appended rather than silently dropped.
 fn merge_mcp(global: &[Value], workspace: &[Value]) -> Vec<Value> {
     let mut merged = global.to_vec();
     for server in workspace {
@@ -1492,10 +1253,6 @@ mcp_servers = [
     }
 
     /// Write one skill directory: \`<root>/<name>/SKILL.md\` with frontmatter.
-    ///
-    /// The manifest is the agent crate's own shape - a \`---\` fence, \`name\` and
-    /// \`description\` - so the fixture proves the SAME reader is used rather than
-    /// a second parser that happens to agree.
     fn write_skill(root: &std::path::Path, name: &str, description: &str) {
         let dir = root.join(name);
         std::fs::create_dir_all(&dir).expect("the skill directory");
@@ -2095,12 +1852,6 @@ mcp_servers = [
     }
 
     /// The sandbox table, both directions and the guard.
-    ///
-    /// Absent inherits today's rule: heel unless the effective permission is
-    /// full access. Explicit heel always confines. Explicit none is permitted
-    /// only while BOTH the preset ceiling and the effective permission are full
-    /// access; every narrower row refuses with the rule and resolves to heel,
-    /// because a refused widening must never leave the shell unconfined.
     #[test]
     fn the_sandbox_resolution_is_a_ceiling_not_a_grant() {
         let rows = [
@@ -2173,11 +1924,6 @@ mcp_servers = [
     }
 
     /// The master switch is the FIRST input and it outranks every preset arm.
-    ///
-    /// Off means heel is not applied for ANY declaration, the refusal guard is
-    /// untouched, and the attribution follows what actually changed: a release
-    /// the permission already made keeps its own reason, a preset's `none` keeps
-    /// its own, and only a confinement the switch removed claims the switch.
     #[test]
     fn the_sandbox_switch_overrides_every_preset_arm() {
         let none: Option<SandboxChoice> = None;

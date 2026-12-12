@@ -63,12 +63,6 @@ pub(crate) struct Envelope {
     /// The row's own label: a chat title or a workspace name.
     pub(crate) name: String,
     /// The directory a parked transcript log was moved into, relative to the bin.
-    ///
-    /// A session's messages live in Parquet pages beside its document, not inside
-    /// it, so the envelope alone would restore a chat with no transcript. The
-    /// park moves those pages next to the envelope and records the name here; an
-    /// envelope without it (a workspace, or a chat saved before the log existed)
-    /// simply has no pages to put back.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) log: String,
     /// The thing itself.
@@ -92,9 +86,6 @@ impl Entry {
 }
 
 /// Park an item: write its envelope and return the path.
-///
-/// A name that cannot be written is an error the caller reports; the delete then
-/// does not happen, because losing the copy is worse than refusing the delete.
 pub(crate) fn stash(dir: &Path, envelope: &Envelope) -> std::io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
     // The unix stamp keeps the list ordered newest-first by file name, and the
@@ -134,9 +125,6 @@ pub(crate) fn stash(dir: &Path, envelope: &Envelope) -> std::io::Result<PathBuf>
 }
 
 /// Park one session document and its history, returning the envelope path.
-///
-/// This function owns only filesystem work: the caller may run it on a
-/// background executor and apply the in-memory removal after it succeeds.
 pub(crate) fn park_session(
     session: &crate::model::Session,
     workspace_name: &str,
@@ -147,10 +135,6 @@ pub(crate) fn park_session(
 }
 
 /// Park one session and hand its envelope back with the path it was written to.
-///
-/// The envelope is what a caller needs to UNDO a park it has to abandon, which
-/// is why parking a whole workspace's chats goes through here: a delete that
-/// fails halfway must put back exactly what it had already taken.
 fn park_session_entry(
     session: &crate::model::Session,
     workspace_name: &str,
@@ -214,19 +198,6 @@ pub(crate) fn park_workspace(
 }
 
 /// Park a workspace AND the chats that lived in it, as one undoable delete.
-///
-/// A workspace's chats belong to it. Parking only the row let the chats survive
-/// the delete as if they had spilled into whichever workspace happened to be
-/// active next - history the reader never put there, under a workspace they did
-/// not choose. They leave WITH the row instead: each chat is parked as its own
-/// envelope (so one can come back on its own), and the workspace record is
-/// parked only once every chat is in the bin. A failure puts the moved logs back
-/// and drops the envelopes already written, so a refused delete leaves the tree
-/// exactly as it was.
-///
-/// `sessions` pairs each chat with the log directory its pages live in, because
-/// the pages sit beside the document and the park has to move them along with
-/// it.
 pub(crate) fn park_workspace_with_sessions(
     record: &crate::settings::global::WorkspaceRef,
     sessions: &[(crate::model::Session, PathBuf)],
@@ -253,9 +224,6 @@ pub(crate) fn park_workspace_with_sessions(
 
 /// Undo a park that could not finish: put every moved log back and drop the
 /// envelope that described it.
-///
-/// A source that has reappeared since the park is left alone - the caller's own
-/// data wins over a rollback it did not ask for.
 fn unpark(dir: &Path, parked: Vec<(PathBuf, Envelope, PathBuf)>) {
     for (path, envelope, from) in parked {
         let moved = log_dir(dir, &envelope);
@@ -268,14 +236,7 @@ fn unpark(dir: &Path, parked: Vec<(PathBuf, Envelope, PathBuf)>) {
 }
 
 /// Delete one parked item from disk.
-///
-/// The bin is already gone from the caller's point of view; this function only
-/// removes the pages and workspace state. It is safe to run on a background
-/// executor because it touches no in-memory state.
 pub(crate) fn purge_entry(entry: &Entry, session_dir: Option<&Path>) {
-    // The park MOVED the pages next to the envelope, so the copy to unlink is
-    // the one in the bin: removing only `workspace/history/<id>` left every
-    // purged chat's transcript and trajectory sitting in the bin for good.
     if !entry.envelope.log.is_empty()
         && let Some(bin) = entry.path.parent()
     {
@@ -305,10 +266,6 @@ pub(crate) fn log_dir(dir: &Path, envelope: &Envelope) -> PathBuf {
 }
 
 /// Move a session's Parquet log into the bin, returning the name it took.
-///
-/// A copy would double every transcript on disk and a delete would leave the
-/// pages orphaned where nothing can find them again, so the park MOVES them:
-/// the bin then holds the chat entire, and restoring is a second move.
 pub(crate) fn park_log(dir: &Path, from: &Path, envelope: &Envelope) -> std::io::Result<()> {
     if !from.exists() {
         return Ok(());
@@ -342,11 +299,6 @@ pub(crate) fn entries(dir: &Path) -> Vec<Entry> {
             Some(Entry { path, envelope })
         })
         .collect();
-    // Newest first. Two deletes land in the same second often enough - a
-    // workspace takes its chats with it - so the name breaks the tie: without a
-    // second key the order of equal stamps is whatever read_dir hands back, and
-    // the rows swap places between draws. The later name wins, which puts the
-    // workspace row above the chats it parked.
     found.sort_by(|left, right| {
         right
             .envelope

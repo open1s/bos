@@ -1,19 +1,5 @@
 //! A durable working goal: the objective a session is pursuing, how many rounds
 //! it has taken, and why it stopped.
-//!
-//! The plan (crate::tools::PlanStore) answers "what steps are left in this
-//! task"; a goal answers the larger question "what is all of this for", and it
-//! outlives any single turn. Hosts render it and drive its transitions, but the
-//! model lives here so every host agrees on what a blocked goal means and no UI
-//! has to re-implement a state machine.
-//!
-//! The shape and the transition rules are the DeepSeek Harness goal domain's
-//! (@deepseek-ai/dsh-goal, measured from the shipped bundle, round 126): four
-//! durable phases plus a process-local activation flag, one current goal per
-//! session, a positive round cap (256 by default), and a blocked reason that is
-//! a stable lower-kebab-case code plus one explanation. Activation is never
-//! persisted: the reference disarms every goal at an agent/created edge, so a
-//! goal loaded from disk starts disarmed and only an explicit resume arms it.
 
 use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -51,11 +37,6 @@ impl std::fmt::Display for GoalObjectiveError {
 impl std::error::Error for GoalObjectiveError {}
 
 /// Validate one objective without mutating anything.
-///
-/// Command paths call this BEFORE they touch durable state, so an over-limit
-/// objective is refused rather than trimmed. Goal::sanitize still clamps
-/// values that arrive from an older persisted file; that normalization is a
-/// legacy-load concern, not a command-time behavior.
 pub fn validate_objective(objective: &str) -> Result<String, GoalObjectiveError> {
     let objective = objective.trim();
     if objective.is_empty() {
@@ -75,9 +56,6 @@ pub fn validate_objective(objective: &str) -> Result<String, GoalObjectiveError>
 static GOAL_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 /// Mint a stable identity for a newly created goal.
-///
-/// Identity is durable: it survives a save/load, so a round that started for
-/// one goal can be recognized as stale after that goal is edited or replaced.
 fn fresh_goal_id() -> String {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -90,10 +68,6 @@ fn fresh_goal_id() -> String {
 }
 
 /// The identity and revision a round was started under.
-///
-/// A GoalStore captures this when it is seeded for a round. A settlement is
-/// applied only while the durable goal still carries the same fence, so a late
-/// completion or failure from an older goal cannot mutate a newer one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalFence {
     /// The goal's stable identity.
@@ -113,10 +87,6 @@ pub const DEFAULT_MAX_ROUNDS: u32 = 256;
 pub const MODEL_REPORTED: &str = "model-reported";
 
 /// Where a goal stands.
-///
-/// The distinction that matters is between a goal that is *stopped* and one that
-/// is *settled*: a paused, blocked or active goal can be resumed, while a
-/// completed one has reached a state only a new goal can move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalState {
@@ -145,11 +115,6 @@ impl GoalState {
 }
 
 /// Whether automatic continuation is armed.
-///
-/// This is the reference's process-local flag, not a durable phase: it is never
-/// serialized, and a goal that comes back from a session file starts
-/// GoalActivation::Disarmed exactly as it does after the reference's
-/// agent/created edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalActivation {
@@ -176,10 +141,6 @@ impl GoalActivation {
 }
 
 /// Why a blocked goal stopped: a stable policy code plus the explanation.
-///
-/// The reference requires a lower-kebab-case code and a non-empty message, and
-/// renders "Blocker: code: message". A goal cannot be blocked without both,
-/// because a blocker nobody can route on is not a fact anyone can act on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockedReason {
     /// The policy-owned lower-kebab-case code.
@@ -235,24 +196,12 @@ fn valid_code(code: &str) -> bool {
 }
 
 /// The goal a session is pursuing.
-///
-/// Every field is sanitized on the way in (see Goal::sanitize), so a host can
-/// hand the store whatever a person typed and the store still holds a value
-/// every other host can render.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Goal {
     /// Stable identity, minted at creation and preserved by an edit.
-    ///
-    /// A goal replaced after completion or a clear gets a fresh identity, so a
-    /// round that started for the old goal is recognizably stale. Older files
-    /// without this field mint one when they are read.
     #[serde(default = "fresh_goal_id")]
     pub id: String,
     /// Monotonic revision of this identity.
-    ///
-    /// Every operator mutation (edit, pause, resume, clear-side changes and
-    /// policy blocks) bumps it. A round captures the revision it started under
-    /// and may settle only while the durable goal still carries it.
     #[serde(default)]
     pub revision: u64,
     /// What the work is for, as one statement.
@@ -323,16 +272,8 @@ impl Goal {
     /// Start a fresh, active goal. None when the objective is blank once
     /// trimmed - an empty goal is the absence of a goal, not a goal with no
     /// objective.
-    ///
-    /// A created goal is armed, which is what `/goal <objective>` means in the
-    /// reference. max_rounds follows the reference's create request: None
-    /// resolves to the deployment default (DEFAULT_MAX_ROUNDS) rather than
-    /// meaning "unbounded".
     pub fn new(objective: impl Into<String>, max_rounds: Option<u32>) -> Option<Self> {
         let objective = objective.into();
-        // A command path validates before it calls this; an over-limit value
-        // is refused here too rather than silently trimmed. A persisted file
-        // is normalized by sanitize instead, where clamping is explicit.
         let objective = validate_objective(&objective).ok()?;
         let mut goal = Self {
             id: fresh_goal_id(),
@@ -355,10 +296,6 @@ impl Goal {
 
     /// Trim and clamp the free text, and keep the fields consistent with the
     /// state: a goal that is not blocked does not carry a reason.
-    ///
-    /// The clamp of an over-long objective is a LEGACY LOAD concern: command
-    /// paths validate first and refuse instead of reaching here. A goal read
-    /// from an older file is normalized once, visibly, on the way in.
     pub fn sanitize(&mut self) {
         if self.id.is_empty() {
             self.id = fresh_goal_id();

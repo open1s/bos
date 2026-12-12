@@ -1,10 +1,5 @@
 //! Per-extension configuration: defaults from the manifest, a user document,
 //! and a bounded JSON Schema check.
-//!
-//! The schema validator is intentionally a subset: object types, required and
-//! additional properties, arrays, primitives, enum, numeric bounds and string
-//! length/pattern-by-substring. A package that needs a construct outside the
-//! subset gets a validation error naming the keyword rather than a silent pass.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -186,11 +181,6 @@ struct MigrationFile {
 }
 
 /// Apply every migration between two versions to the user document.
-///
-/// A package ships migrations/ as TOML files named in any order; the chain is
-/// built by matching from to the running version, so the file names are not a
-/// contract. A step that would move backwards is ignored. The final document is
-/// validated against the NEW manifest schema before it is written.
 pub fn migrate(
     manifest: &Manifest,
     root: &Path,

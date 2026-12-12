@@ -1,9 +1,4 @@
 //! The launch policy's tests: what is checked before a child exists.
-//!
-//! Every positive case here uses the test binary itself as the executable - it
-//! is an absolute path to a real, executable file on every platform - and every
-//! negative case changes exactly one member of that same declaration, so a
-//! refusal is attributable to the member that was changed.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -100,9 +95,6 @@ fn the_child_inherits_the_baseline_and_nothing_else() {
         .into_iter()
         .map(|(name, _)| name)
         .collect();
-    // Anything this process holds and the launch did not declare must be gone:
-    // the vault and provider keys are never filtered OUT of the child, they are
-    // never copied INTO it.
     for (name, _) in std::env::vars() {
         if inherited.contains(&name) {
             continue;
@@ -200,11 +192,6 @@ fn a_file_without_an_executable_bit_is_refused() {
 }
 
 /// An execute bit for another class is not permission for this user.
-///
-/// The mode is not the question: the kernel decides at `execve` by the class
-/// this process falls into, so a file this user owns carrying only the
-/// "other-execute" bit is refused by the kernel and used to pass a check for
-/// "any execute bit" - the reader approved a command that could never run.
 #[cfg(unix)]
 #[test]
 fn an_execute_bit_for_another_class_is_refused() {
@@ -401,12 +388,6 @@ fn another_executable() -> Option<PathBuf> {
 }
 
 /// A rewritten executable is a new decision, not the old approval reused.
-///
-/// The digest names the shape of the command and the bytes at the program path:
-/// approving `/path/agent` and then replacing that file with a different
-/// program must not carry the approval over, because the thing the reader
-/// agreed to run is no longer there. The bytes are what count, not when they
-/// were written.
 #[cfg(unix)]
 #[test]
 fn a_rewritten_executable_is_a_new_approval() {
@@ -497,10 +478,6 @@ fn every_refusal_has_a_sentence() {
 #[cfg(unix)]
 #[test]
 fn a_directory_that_is_only_a_path_does_not_confine_the_child() {
-    // The one claim this module explicitly does NOT make: a cwd is a working
-    // directory, not a sandbox (RFC §9.3). The digest records it because it
-    // changes what the child reaches, which is a reason to approve it rather
-    // than a reason to believe it holds.
     let prepared = PreparedLaunch::inspect(spec(), &std::env::current_dir().unwrap())
         .expect("a valid declaration");
     assert!(
@@ -511,9 +488,6 @@ fn a_directory_that_is_only_a_path_does_not_confine_the_child() {
 
 #[test]
 fn a_relative_directory_is_resolved_against_the_callers_default() {
-    // A caller that writes `./` has named the default directory, not a
-    // different one: the digest must cover the directory the child gets, and
-    // its spelling must not make two identical launches disagree.
     let root = scratch();
     let mut relative = spec();
     relative.cwd = Some(PathBuf::from("./work/.."));

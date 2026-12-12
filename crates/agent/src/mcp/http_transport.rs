@@ -1,8 +1,4 @@
 /// A slot a turn installs its egress gate into.
-///
-/// The pool owns one slot and every HTTP transport holds a clone, so a turn
-/// that builds a new [`crate::policy::PolicySet`] updates every live MCP
-/// connection's egress check without reconnecting it.
 pub type EgressSlot =
     std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<crate::policy::EgressGate>>>>;
 
@@ -55,11 +51,6 @@ const RESERVED_HEADERS: [&str; 4] = [
 ];
 
 /// The configured headers a request may carry.
-///
-/// The streamable-HTTP contract owns its own header names, so those are
-/// dropped: a configured `Content-Type` would relabel the body, and a stale
-/// `Mcp-Session-Id` would bind the request to the wrong session. Credentials
-/// (`Authorization`, `X-API-Key`, …) pass through untouched.
 fn configured_headers(headers: &[(String, String)]) -> impl Iterator<Item = (&str, &str)> {
     headers.iter().filter_map(|(name, value)| {
         let lowered = name.to_ascii_lowercase();
@@ -68,11 +59,6 @@ fn configured_headers(headers: &[(String, String)]) -> impl Iterator<Item = (&st
 }
 
 /// Perform the request and drain the body on a blocking thread.
-///
-/// `ureq` is synchronous, so both the round trip and reading the response
-/// body block. Reading the body back on the async thread after
-/// `spawn_blocking` returned would pin a runtime worker for as long as the
-/// server takes to finish the response.
 fn post_json(
     base_url: &str,
     session_id: Option<String>,
@@ -80,9 +66,6 @@ fn post_json(
     headers: &[(String, String)],
     egress: Option<std::sync::Arc<crate::policy::EgressGate>>,
 ) -> Result<HttpResponse, String> {
-    // With a gate installed, ureq resolves through the policy. Its resolver is
-    // the only place a name becomes an address, so a denied host opens no
-    // socket and an approved one connects to the very address the policy saw.
     let agent = match &egress {
         Some(gate) => ureq::Agent::with_parts(
             ureq::config::Config::default(),
@@ -162,10 +145,6 @@ impl HttpTransport {
     }
 
     /// Send `headers` on every request.
-    ///
-    /// This is where a credential rides: `Authorization: Bearer …` or
-    /// `X-API-Key: …`. The protocol's own header names are dropped, so a
-    /// configured entry can never break the streamable-HTTP contract.
     pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
         self.headers = headers;
         self
@@ -231,10 +210,6 @@ impl HttpTransport {
 }
 
 /// Parse an SSE body into the JSON values it carries.
-///
-/// One event may span several `data:` lines (joined with newlines, per the
-/// SSE grammar), and `:` comment lines carry nothing. A line that is not a
-/// JSON value is skipped rather than failing the stream.
 fn sse_events(text: &str) -> Vec<serde_json::Value> {
     let mut events = Vec::new();
     let mut data = String::new();
@@ -268,11 +243,6 @@ fn push_event(events: &mut Vec<serde_json::Value>, data: &mut String) {
 }
 
 /// The JSON-RPC response event for `expected` in an SSE body.
-///
-/// The stream may carry server notifications (or requests) before the
-/// response, so the event is selected by the request id it answers. A
-/// notification request has no id and no response; its stream is drained and
-/// an empty body is returned.
 fn response_from_events(
     text: &str,
     expected: Option<&serde_json::Value>,
@@ -314,10 +284,6 @@ mod tests {
         let address = listener.local_addr().expect("local addr");
         let handle = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
-            // The client may write the headers and the body in separate
-            // segments, so read until the declared Content-Length has arrived:
-            // a single read captures the headers only, which made a body
-            // assertion measure TCP framing instead of the request.
             let mut request = Vec::new();
             let mut chunk = [0u8; 4096];
             loop {

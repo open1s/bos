@@ -1,18 +1,4 @@
 //! The terminal pane's native backend: one libghostty surface per pane.
-//!
-//! Ghostty draws this itself - a Metal layer inside the window's AppKit view -
-//! so this module is the seam between bsh and that surface: it creates the
-//! surface at the pane's measured bounds, forwards keys, pointer and scroll
-//! (Ghostty owns selection, scrollback and mouse reporting), applies bsh's
-//! palette as the terminal theme, and pumps the wakeups Ghostty needs to
-//! present frames.
-//!
-//! bsh does NOT use gpui_libghostty::bind_gpui!. The generated adapter owns its
-//! own key handler, and the terminal policy has to see a submitted line before
-//! the shell does, so the pane keeps the key path (see 'terminal_key' in
-//! 'right_panel.rs') and this entity is a surface plus a pump, built from the
-//! same boundary the macro expands to. Everything ghostty-specific stays here:
-//! the pane hands it gpui types only.
 
 use std::ffi::CString;
 use std::sync::Arc;
@@ -30,10 +16,6 @@ use gpui_libghostty::{
 use crate::terminal::Emission;
 
 /// One pane's terminal backend.
-///
-/// macOS/Linux draw Ghostty's native surface; Windows draws a ConPTY-backed
-/// software screen (issue #296), because Ghostty ships no Windows render
-/// surface. The view drives whichever backend through the same pane contract.
 pub(crate) enum Surface {
     /// The Ghostty native surface (macOS, Linux/Wayland).
     Ghostty(NativeSurface),
@@ -76,10 +58,6 @@ pub(crate) struct TerminalView {
 
 impl TerminalView {
     /// Create the surface for one pane and its shell.
-    ///
-    /// The start gate has already been asked by the model; this either returns
-    /// a live surface or the sentence Ghostty failed with, which the pane shows
-    /// in its status line.
     pub(crate) fn spawn<T: 'static>(
         mut options: TerminalOptions,
         font_size: f32,
@@ -92,10 +70,6 @@ impl TerminalView {
         let theme = terminal_theme();
         options.configuration = TerminalConfiguration::Custom(theme);
         options.font_size = Some(font_size);
-        // Ghostty's own confirmations still apply; bsh answers the ones it
-        // asks. Writing the clipboard (a copy) and an unsafe paste are the
-        // reader's own gestures, so they are approved; a protected READ is a
-        // program asking for the clipboard, which this pane refuses.
         options.clipboard_approval = Some(Arc::new(|request: ClipboardApproval<'_>| {
             request.operation != ClipboardOperation::Read
         }));
@@ -153,10 +127,6 @@ impl TerminalView {
     }
 
     /// Show or hide the native child without changing GPUI's focus.
-    ///
-    /// A hidden surface is not just invisible: it is a layer of the window's
-    /// view, so another pane's tab has to hide it or the terminal keeps drawing
-    /// over the tab that replaced it.
     pub(crate) fn set_visible(&mut self, visible: bool) {
         if self.visible == visible {
             return;
@@ -180,9 +150,6 @@ impl TerminalView {
     }
 
     /// Place the surface at the pane's measured bounds.
-    ///
-    /// Called from the pane's measure pass with window coordinates, which is
-    /// exactly what the shim converts into the parent view's own frame.
     pub(crate) fn update_frame(&mut self, bounds: Bounds<Pixels>, scale_factor: f64) {
         self.frame = bounds;
         match &mut self.surface {
@@ -249,10 +216,6 @@ impl TerminalView {
     }
 
     /// Send Tab, for the pane's key binding.
-    ///
-    /// Tab is bound in the pane's context (AppKit would otherwise hand it to
-    /// the key-view loop and move focus out of the pane), so it never reaches
-    /// the ordinary key path; the shell still has to see the byte.
     pub(crate) fn tab(&mut self) {
         match &mut self.surface {
             Surface::Ghostty(surface) => {
@@ -426,9 +389,6 @@ impl TerminalView {
     }
 
     /// Re-apply the palette when the window's theme changed.
-    ///
-    /// Returns whether anything was applied, so the clock only notifies a
-    /// redraw for a real change.
     pub(crate) fn sync_theme(&mut self, theme: TerminalTheme, font_size: f32) -> bool {
         if theme == self.applied && font_size == self.applied_font {
             return false;
@@ -587,10 +547,6 @@ fn rgba(rgb: u32) -> gpui::Rgba {
 }
 
 /// The pane's terminal theme: bsh's surface colours as a Ghostty palette.
-///
-/// Ghostty derives everything else (cursor, selection, bold ink) from these, so
-/// the pane follows the window's light or dark mode without a second theme
-/// file of its own.
 pub(crate) fn terminal_theme() -> TerminalTheme {
     let palette = crate::theme::terminal_palette().map(color);
     TerminalTheme::new(

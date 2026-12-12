@@ -1,26 +1,5 @@
 //! The BSH extension platform.
-//!
-//! This module is the runtime-independent extension system specified by
-//! docs/bsh-extension.md:
-//!
-//! - a versioned manifest and package format;
-//! - a managed store with hashing, staging, atomic install and a lockfile;
-//! - a capability policy with explicit grants, scopes and an audit trail;
-//! - a lifecycle state machine;
-//! - seven runtimes - built-in, declarative, process, MCP, Extism, Wasm and Cordis;
-//! - a bounded event bus;
-//! - agent tools, commands, panels, prompts and contexts;
-//! - a versioned declarative UI contract;
-//! - diagnostics and a developer CLI.
-//!
-//! Nothing in this module imports GPUI. The UI is a consumer of the declarative
-//! tree and the status rows, never a dependency of the platform.
 
-// The platform is deliberately complete before every consumer lands: the
-// storage namespace, the subscription side of the event bus and the UI action
-// protocol are implemented and unit-tested here, while the first host build
-// consumes tools, prompts, commands and status. The allow stays scoped to this
-// module; code outside it still has to be wired to be accepted.
 #![allow(dead_code)]
 
 pub(crate) mod activation;
@@ -60,8 +39,6 @@ pub(crate) fn dispatcher() -> Arc<ferris_sdk::composable::dispatch::EventDispatc
 /// context, such as a GPUI click listener. Extension runtimes own Tokio process
 /// pipes and WASM async bindings, so spawning them from GPUI's executor alone
 /// panics with "there is no reactor running".
-///
-/// The runtime is created once, on first use, and lives for the app.
 fn extension_runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
     RUNTIME.get_or_init(|| {
@@ -86,9 +63,6 @@ where
 }
 
 /// Block a synchronous host callback on the extension runtime.
-///
-/// The call may already be inside a Tokio context, so the future always runs on
-/// the dedicated multi-thread runtime rather than the caller's executor.
 pub(crate) fn block_on_tokio_scoped<F, T>(future: F) -> T
 where
     F: std::future::Future<Output = T> + Send,

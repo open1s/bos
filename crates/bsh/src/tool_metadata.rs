@@ -1,13 +1,4 @@
 //! Declared capability metadata for the built-in tools the host composes.
-//!
-//! The tool types live in `agent` and are generic: a `FunctionTool` does not
-//! know whether its body writes a file. The host is the only place that knows
-//! how it is wiring each built-in, so the declaration lives here and travels
-//! with the tool through [agent::tools::DeclaredTool].
-//!
-//! Every entry is a claim about governance, not about behaviour: risk, side
-//! effects, and permission scopes. A capability catalogue reads it; a policy
-//! engine may use it for pre-validation. It never grants anything.
 
 use agent::tools::ToolMetadata;
 
@@ -15,10 +6,6 @@ use agent::tools::ToolMetadata;
 /// built-in this host composes.
 pub(crate) fn builtin_metadata(name: &str) -> Option<ToolMetadata> {
     let metadata = match name {
-        // codel reads the reader's sources; the graph it builds (and its
-        // `index` action rebuilds) lands in the workspace's own `.codel` state
-        // folder, which is cache, not reader data, so the declared scope stays
-        // the read scope and a read-only policy can still index.
         "codel" => read_only("fs.read:workspace"),
         "bash" | "run_code" => ToolMetadata::new()
             .with_version("1.0.0")
@@ -96,6 +83,9 @@ pub(crate) fn builtin_metadata(name: &str) -> Option<ToolMetadata> {
             .with_risk("high")
             .with_side_effects(["spend"])
             .with_permissions(["agent.spawn"]),
+        // Reading an inbox is a read: it drains mail addressed to this agent,
+        // which is state of this conversation, not of the machine.
+        "messages" => read_only("agent.read:inbox"),
         // Stopping a child signals a task this session owns: no spend, but a
         // process-level effect the audit must record.
         "interrupt_agent" => ToolMetadata::new()
@@ -189,6 +179,7 @@ mod tests {
             "job_kill",
             "job_list",
             "send_message",
+            "messages",
             "interrupt_agent",
             "schedule_create",
             "schedule_list",

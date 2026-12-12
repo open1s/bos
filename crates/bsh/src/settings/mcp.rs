@@ -1,10 +1,4 @@
 //! MCP server entries: the typed view over the JSON both settings files hold.
-//!
-//! The documents keep the entries as JSON because the shape is the MCP client
-//! configuration's own: `{name, command, args, env}` for a child-process server
-//! and `{name, url}` for a streamable HTTP one. This module is the one place
-//! that knows how to read, validate and write that shape, so the pane and the
-//! connection pool cannot disagree about it.
 
 use serde_json::{Map, Value, json};
 
@@ -37,11 +31,6 @@ pub(crate) enum McpTransport {
         /// Its arguments, in order.
         args: Vec<String>,
         /// The child's own environment, in a stable order.
-        ///
-        /// A server that only answers behind a proxy needs this: the proxy
-        /// variables belong to the child, not to BSH, so they cannot be set for
-        /// the app. The shape is the `env` object every MCP client uses, so an
-        /// entry pasted from another client keeps its environment.
         env: Vec<(String, String)>,
     },
     /// A streamable HTTP endpoint.
@@ -49,10 +38,6 @@ pub(crate) enum McpTransport {
         /// The endpoint's URL.
         url: String,
         /// Extra request headers, in the order the pane wrote them.
-        ///
-        /// This is where a credential lives: `Authorization: Bearer …` or
-        /// `X-API-Key: …`. The shape is the `headers` object every MCP client
-        /// uses, so an entry pasted from another client keeps its credentials.
         headers: Vec<(String, String)>,
     },
 }
@@ -113,10 +98,6 @@ impl McpRefusal {
 
 impl McpServer {
     /// Read one document entry, or none when it is not a server at all.
-    ///
-    /// An entry with no name cannot be offered to the pool; it is skipped here
-    /// rather than guessed at. `enabled` defaults to true, which is the reading
-    /// an older entry that predates the field deserves.
     pub(crate) fn parse(value: &Value, scope: McpScope) -> Option<Self> {
         let name = value.get("name")?.as_str()?.trim().to_string();
         if name.is_empty() {
@@ -141,10 +122,6 @@ impl McpServer {
                 if line.is_empty() {
                     return None;
                 }
-                // `USE_PROXY=true qsearch serve` is how the server is written on
-                // a shell prompt, so it is also what the form receives. The
-                // leading assignments are the child's environment; no shell is
-                // involved, so nothing else in the line is expanded.
                 let (inline_env, command, mut args) = split_command_line(line);
                 if command.is_empty() {
                     return None;
@@ -180,9 +157,6 @@ impl McpServer {
     }
 
     /// Write the entry back in the document's own shape.
-    ///
-    /// The scope is not serialized: where an entry lives is which document it is
-    /// written into, never a field a reader could disagree with the file about.
     pub(crate) fn to_value(&self) -> Value {
         let mut map = Map::new();
         map.insert("name".to_string(), json!(self.name));
@@ -232,9 +206,6 @@ impl McpServer {
     }
 
     /// Identity of the CONNECTION, so an unchanged server is not respawned.
-    ///
-    /// The environment counts: two entries that differ only in a proxy variable
-    /// start different children, so the first one cannot be reused.
     pub(crate) fn signature(&self) -> String {
         let env = match &self.transport {
             McpTransport::Stdio { env, .. } => env_fingerprint(env),
@@ -269,9 +240,6 @@ impl McpServer {
     }
 
     /// Refuse an edit that cannot be saved, against the entries it joins.
-    ///
-    /// `original` is the name the edit started from, so renaming an entry does
-    /// not collide with itself.
     pub(crate) fn validate(
         &self,
         others: &[Self],
@@ -281,10 +249,6 @@ impl McpServer {
         if name.is_empty() {
             return Err(McpRefusal::NameEmpty);
         }
-        // The name is the tool namespace, so it is the tool-name alphabet rather
-        // than free text. Two names that sanitize to the same string would
-        // collide in the registry, so a sanitizer is not used: the reader is
-        // told to pick a name that already works.
         if !name
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
@@ -340,9 +304,6 @@ fn validate_transport(server: &McpServer) -> Result<(), McpRefusal> {
 }
 
 /// Read the `headers` object an entry carries.
-///
-/// A non-string value is dropped rather than guessed at, and a blank name is
-/// ignored: this is the shape a pasted entry may arrive in.
 fn read_headers(value: Option<&Value>) -> Vec<(String, String)> {
     value
         .and_then(Value::as_object)
@@ -361,10 +322,6 @@ fn read_headers(value: Option<&Value>) -> Vec<(String, String)> {
 }
 
 /// A stable fingerprint of the configured headers.
-///
-/// The signature decides whether a live connection can be reused, so a changed
-/// credential must change it. Hashing keeps the credential itself out of any
-/// string that reaches a log line.
 fn headers_fingerprint(headers: &[(String, String)]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -373,9 +330,6 @@ fn headers_fingerprint(headers: &[(String, String)]) -> u64 {
 }
 
 /// The environment an entry carries, in a stable order.
-///
-/// A key no shell could set and a value that spans lines are dropped here; the
-/// pane refuses such an entry on save rather than losing it silently.
 fn read_env(value: Option<&Value>) -> Vec<(String, String)> {
     value
         .and_then(Value::as_object)
@@ -395,11 +349,6 @@ fn read_env(value: Option<&Value>) -> Vec<(String, String)> {
 }
 
 /// A stable fingerprint of the configured environment.
-///
-/// The order a list of assignments was typed in does not change the child it
-/// starts, so the list is sorted first: reordering the lines is not a reason to
-/// respawn the server. Hashing keeps a value out of the signature, which is a
-/// string that may reach a log line.
 fn env_fingerprint(env: &[(String, String)]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut sorted = env.to_vec();
@@ -455,10 +404,6 @@ fn header_value_is_valid(value: &str) -> bool {
 }
 
 /// Parse the headers field: one `Name: value` per line.
-///
-/// A line without a colon, or with a blank name, is skipped: the field is
-/// half-typed most of the time, and refusing the whole entry mid-edit would
-/// lose the lines already written.
 pub(crate) fn parse_headers(text: &str) -> Vec<(String, String)> {
     text.lines()
         .filter_map(|line| {
@@ -482,10 +427,6 @@ pub(crate) fn format_headers(headers: &[(String, String)]) -> String {
 }
 
 /// Parse the environment field: one `NAME=value` per line.
-///
-/// A line without `=`, or with a blank name, is skipped for the same reason a
-/// half-typed header line is: the field is mid-edit most of the time, and
-/// refusing the whole entry would lose the lines already written.
 pub(crate) fn parse_env(text: &str) -> Vec<(String, String)> {
     text.lines()
         .filter_map(|line| {
@@ -508,19 +449,6 @@ pub(crate) fn format_env(env: &[(String, String)]) -> String {
 }
 
 /// Bind each server's `env` and `headers` object to its OWN block in the file.
-///
-/// The document is an array of tables, and a nested table there is POSITIONAL:
-/// `[mcp_servers.env]` belongs to whichever `[[mcp_servers]]` block was written
-/// last above it, and nothing in the text names that server. A reader who
-/// inserts a block in the wrong place therefore moves a proxy (or a credential)
-/// from one child to another without touching either entry, and a reader reading
-/// the file sees a table that looks like it belongs to the whole list. Writing
-/// the object inside the block it belongs to - `env = { USE_PROXY = "true" }` -
-/// is what makes "this server's environment" say so on its own line, so position
-/// can no longer decide ownership.
-///
-/// Only the written form changes. The old positional shape still reads, so a
-/// file a reader hand-edited keeps working until the next save rewrites it.
 pub(crate) fn inline_server_objects(text: &str) -> String {
     let Ok(mut document) = text.parse::<toml_edit::DocumentMut>() else {
         return text.to_string();
@@ -553,9 +481,6 @@ fn inline_in_table(table: &mut toml_edit::Table) {
     {
         for server in servers.iter_mut() {
             for key in ["env", "headers"] {
-                // `insert` rather than `insert_formatted`: the key's decor came
-                // from a table HEADER, which carries no `=` spacing, so reusing
-                // it would render `env= { ... }`.
                 match server.remove(key) {
                     Some(toml_edit::Item::Table(object)) => {
                         let inline = toml_edit::Value::InlineTable(object.into_inline_table());
@@ -599,16 +524,6 @@ pub(crate) fn merge(global: &[McpServer], workspace: &[McpServer]) -> Vec<McpSer
 }
 
 /// Split the form's argument text the way a shell would.
-///
-/// The args field is one line of text, so an argument that needs a space has to
-/// be quotable: `-m "pkg.module"` is two arguments and the quotes are syntax,
-/// never part of the module name. Splitting on whitespace alone kept them, so
-/// `python -m "mcp_server_tree_sitter.server"` asked Python for a module
-/// literally named `"mcp_server_tree_sitter.server"` and died at once, which the
-/// pool could only report as a server that closed its stdout.
-///
-/// An unmatched quote is not an error: the pane's text is half-typed most of the
-/// time, so the quote is dropped and the rest of the line is kept.
 pub(crate) fn split_args(text: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
@@ -659,16 +574,6 @@ pub(crate) fn split_args(text: &str) -> Vec<String> {
 }
 
 /// Split a shell-style line into its environment prefix, program and arguments.
-///
-/// `USE_PROXY=true PROXY_URL=http://127.0.0.1:7890 qsearch serve` is how a
-/// server is written on a shell prompt, so it is what the form receives. The
-/// leading `NAME=value` words are the child's environment, the next word is the
-/// executable and the rest are its arguments; quotes group a value or an
-/// argument that contains a space.
-///
-/// A line with no environment prefix is kept whole: the command field is one
-/// executable then, and splitting it would reinterpret an entry that already
-/// works, such as a path with a space in it.
 pub(crate) fn split_command_line(text: &str) -> (Vec<(String, String)>, String, Vec<String>) {
     let mut rest = text.trim();
     let mut env: Vec<(String, String)> = Vec::new();

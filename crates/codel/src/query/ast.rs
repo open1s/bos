@@ -1,28 +1,8 @@
 //! Query AST — the central data type for xerj query processing.
-//!
-//! The entire ES query DSL maps to a single `QueryNode` enum.  This is the
-//! polar opposite of Elasticsearch's ~60 Java `Query` classes, each with their
-//! own visitor / rewriter interface.  A flat enum means:
-//!
-//! - Pattern matching is exhaustive and compiler-checked.
-//! - Rewriters are plain recursive functions — no visitor boilerplate.
-//! - Adding a new query type is a single enum variant (the compiler tells you
-//!   what to update elsewhere).
-//!
-//! ## Variant groups
-//!
-//! | Group | Variants |
-//! |---|---|
-//! | Structural | `MatchAll`, `MatchNone`, `Bool`, `Constant`, `Boosted` |
-//! | Term-level | `Term`, `Terms`, `Range`, `Prefix`, `Wildcard`, `Exists`, `Ids` |
-//! | Full-text | `Match`, `MatchPhrase`, `MultiMatch`, `QueryString` |
-//! | AI-native | `SemanticSearch`, `Knn`, `Hybrid` |
 
 use serde::{Deserialize, Serialize};
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Supporting enums
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Boolean operator used in `Match` queries when multiple tokens are produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -41,9 +21,6 @@ pub enum BoolOperator {
     /// resolves it before a log index runs the query. An explicit `"or"` stays
     /// [`Self::Or`], so a caller can still ask for the ES default on a log
     /// index.
-    ///
-    /// Serde's missing-field default stays [`Self::Or`]. A deserialized AST
-    /// that never went through the parser must not grow this variant.
     Omitted,
 }
 
@@ -99,14 +76,6 @@ pub enum Fuzziness {
 
 /// `minimum_should_match` — an absolute count, a percentage, or (for
 /// `terms_set`) a per-document count sourced from a field or a script.
-///
-/// Not `Copy`/`Eq` because the `Script` variant carries an owned source
-/// string and a free-form params object (`serde_json::Value` is not `Eq`).
-// NOTE: `Serialize` is HAND-WRITTEN below (not derived). The query cache hashes
-// the serialized request (index.rs `body_hash`), and an untagged derive would
-// serialize `Negative(2)`/`Percentage(2)` as the bare number `2` — identical to
-// `Fixed(2)` — conflating semantically different specs into one cache entry
-// (#860). The manual impl gives every spec a distinct wire form.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
 pub enum MinShouldMatch {
@@ -203,9 +172,6 @@ impl MinShouldMatch {
 }
 
 impl Serialize for MinShouldMatch {
-    // Distinct wire form per spec so the request hash (query cache) never
-    // conflates two specs (#860). Only feeds the opaque cache hash — no client
-    // response echoes this — so the exact spelling is free to choose.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
@@ -243,13 +209,9 @@ impl Serialize for MinShouldMatch {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // QueryNode — the core type
-// ─────────────────────────────────────────────────────────────────────────────
 
-// ─────────────────────────────────────────────────────────────────────────────
 // FunctionScore supporting types
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// How multiple function scores are combined into one function score.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -414,9 +376,6 @@ fn is_zero(n: &usize) -> bool {
 }
 
 /// A single node in the query tree.
-///
-/// All query types — leaf and compound — are variants of this one enum.
-/// Rewriters and planners traverse it with ordinary recursive functions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum QueryNode {
@@ -798,8 +757,6 @@ pub enum QueryNode {
 
     // ── Nested / join / specialised queries ───────────────────────────────────
     /// Nested query — runs an inner query against each element of a nested array.
-    ///
-    /// If any element matches the inner query, the document matches.
     Nested {
         /// Dot-path to the nested array field (e.g. `"comments"`).
         path: String,
@@ -844,8 +801,6 @@ pub enum QueryNode {
     },
 
     /// Named query wrapper — attaches a logical name to any query.
-    ///
-    /// When a document matches, the name appears in `matched_queries` in the hit response.
     Named {
         /// The human-readable name for this query clause.
         name: String,
@@ -891,13 +846,6 @@ pub enum QueryNode {
         big: Box<QueryNode>,
     },
 
-    // NOTE: there are deliberately NO join-query variants (has_child /
-    // has_parent). XERJ never materializes a parent/child join, so an AST
-    // variant here would only exist to be flat-matched — silently wrong
-    // results — if anyone re-enabled parsing. The parser rejects both with a
-    // 400 (parser.rs::parse_has_child / parse_has_parent); the corpse variants
-    // and their dead planner/executor arms were removed.
-
     // ── Geo shape queries ─────────────────────────────────────────────────────
     /// Geo polygon — matches documents whose geo_point falls within the polygon.
     GeoPolygon {
@@ -926,9 +874,7 @@ pub enum GeoShapeType {
     Circle { center: (f64, f64), radius_km: f64 },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Rescore types
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// The inner parameters for a rescore query.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -948,8 +894,6 @@ fn default_weight_1() -> f32 {
 }
 
 /// A single rescore window: re-scores the top `window_size` hits using a secondary query.
-///
-/// Final score = `original_score * query_weight + rescore_score * rescore_query_weight`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RescoreQuery {
     /// Number of top hits to re-score (default 100).
@@ -1048,14 +992,6 @@ impl QueryNode {
     /// including inside every wrapper (bool clauses, boost/name/constant
     /// decorators, knn/semantic filters, boosting/dis_max/pinned, span
     /// clauses) and inside `hybrid.queries[].query` itself.
-    ///
-    /// #943: the engine executes a hybrid ONLY from the short-circuit ladder
-    /// in `search_inner` (root node, or a `bool{must:[hybrid], filter:[…]}`
-    /// wrapper); anywhere else the doc matcher's catch-all silently matches
-    /// nothing. Callers use this to fail loud (400) instead of answering with
-    /// the wrong hit set — the engine for unpeelable shapes, the API layer
-    /// for `post_filter` beside a hybrid (post_filter never reaches the
-    /// engine, so the filter was silently ignored).
     pub fn contains_hybrid(&self) -> bool {
         fn walk(q: &QueryNode) -> bool {
             match q {
@@ -1176,20 +1112,9 @@ impl QueryNode {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // SearchRequest — the top-level request envelope
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Controls how total hits are tracked.
-///
-/// - `True`     — always count all matching docs (default, ES behaviour).
-/// - `False`    — stop counting once `size` hits are found.
-/// - `Limit(N)` — stop counting after N docs; return `Gte` relation.
-///
-/// Serializes as ES writes it: `true`, `false` or the integer `N`. (An
-/// `untagged` derive wrote both unit variants as `null`, and the engine's query
-/// cache keys on the serialized request, so `True` and `False` shared cached
-/// results.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TrackTotalHits {
     /// Count all matching documents (default).
@@ -1228,9 +1153,6 @@ impl<'de> Deserialize<'de> for TrackTotalHits {
 }
 
 /// The fully-parsed search request.
-///
-/// This is what the REST layer hands to the query engine after deserialising
-/// the request body.  All ES-level options are included.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchRequest {
     /// The root query node.
@@ -1294,10 +1216,6 @@ pub struct SearchRequest {
     pub collapse: Option<CollapseField>,
 
     /// Rescore specification — re-scores top hits using a secondary query.
-    ///
-    /// Each entry in the list is applied in order: the first rescorer re-scores
-    /// the top `window_size` hits from the primary query; the second rescorer
-    /// re-scores the top `window_size` hits from the first rescorer; and so on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rescore: Vec<RescoreQuery>,
 
@@ -1320,12 +1238,6 @@ pub struct SearchRequest {
 
     /// INTERNAL (never on the wire — `serde(skip)`): whether, and how, to
     /// measure the `_source` payload this request did NOT have to send.
-    ///
-    /// The ES-compat `_search` handler sets [`SavingsMode::Sampled`] unless
-    /// `?savings=` says otherwise, so the statistic is on by default for
-    /// user-facing searches. The AST default is [`SavingsMode::Off`] so that
-    /// the many internal engine searches (reindex, update-by-query, terms
-    /// lookups, suggesters) never pay for a number nobody will read.
     #[serde(skip)]
     pub savings: SavingsMode,
 
@@ -1338,9 +1250,6 @@ pub struct SearchRequest {
     /// stored `_id` without building the `_source` `Value` tree and the
     /// returned hits carry `source: Value::Null` (#1019). Any shape the
     /// engine's eligibility gate rejects runs exactly as a full request.
-    ///
-    /// Set ONLY by engine-controlled callers; `parse_request` never sets it,
-    /// so it can never arrive from the wire (same contract as `savings`).
     #[serde(skip)]
     pub ids_only: bool,
 
@@ -1358,12 +1267,6 @@ pub struct SearchRequest {
 }
 
 /// Whether — and how precisely — to measure withheld `_source` bytes.
-///
-/// Measurement is not free: it has to look at the values being discarded.
-/// `Sampled` bounds that work by extrapolating long arrays from a sample,
-/// which is what makes the statistic affordable on every search; `Exact`
-/// serializes every omitted byte for callers who need the precise figure.
-/// The choice is reported on the wire as `_savings.measured`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SavingsMode {
     /// Do not measure. The engine's internal searches, and any caller that
@@ -1417,10 +1320,6 @@ impl Default for SearchRequest {
 #[serde(untagged)]
 pub enum SourceFilter {
     /// `_source` was omitted; the engine applies its default source projection.
-    ///
-    /// This is intentionally a unit variant.  With an untagged enum serde
-    /// serialises it as `null`, so it must stay before the value-carrying
-    /// variants for the corresponding round-trip to deserialize correctly.
     #[default]
     Default,
     /// `true` → return all source fields; `false` → return none.
@@ -1436,9 +1335,7 @@ pub enum SourceFilter {
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // HighlightRequest — per-field highlighting configuration
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Highlight configuration for a search request.
 ///
@@ -1510,9 +1407,7 @@ pub struct HighlightFieldOptions {
     pub order: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // CollapseField — field collapsing (deduplication by field value)
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Field collapsing: keep only the top-scoring hit per unique value of `field`.
 ///

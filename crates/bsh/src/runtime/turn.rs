@@ -1,21 +1,8 @@
 //! The request text one turn sends.
-//!
-//! The reader's line is not always the model's line: an `@file` token needs the
-//! resolution guidance, and a plan-mode turn needs the plan-first directive.
-//! The composition lives here because BOTH interfaces build it - the window's
-//! runner and the Host executor - and a second copy would be a second answer to
-//! what the model was asked.
 
 use crate::prompts::PLAN_DIRECTIVE;
 
 /// Everything one request carries in front of the reader's own line.
-///
-/// The reference does NOT inject goal state into an ordinary model request: a
-/// goal mutation is a UI and durable-log fact, and the only goal text a model
-/// sees is the round prompt plus any attachment message the command submitted.
-/// So this adds only the reference guidance (how to resolve an @token) and plan
-/// mode (what it may do), each when it applies; an ordinary turn's input stays
-/// exactly the reader's text.
 pub(crate) fn turn_text(text: &str, plan_mode: bool) -> String {
     let mut out = String::new();
     if crate::reference::has_references(text) {

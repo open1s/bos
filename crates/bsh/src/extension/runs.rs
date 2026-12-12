@@ -1,12 +1,4 @@
 //! The typed host seam extensions use to start and observe work: host.runs.
-//!
-//! The seam is deliberately narrow-only. An extension may say WHAT it wants
-//! (tier, objective, session, caps, trace) and never HOW it runs (no model, no
-//! preset, no workspace, no permission tier). The host keeps those, which is
-//! what makes an automation grant defensible.
-//!
-//! A host service is installed by the shell once it can serve runs. Until then
-//! a call is refused with a stable message; the shell never fakes a run.
 
 use std::sync::{Arc, Mutex, OnceLock};
 

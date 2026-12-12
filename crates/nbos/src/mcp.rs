@@ -1,6 +1,4 @@
 //! Python bindings for MCP (Model Context Protocol) clients.
-//!
-//! Provides `PyMcpClient` — a Python-accessible wrapper around the Rust `McpClient`.
 
 use agent::McpClient;
 use pyo3::prelude::*;
@@ -26,13 +24,6 @@ pub struct PyMcpClient {
 #[pymethods]
 impl PyMcpClient {
     /// Spawn a new MCP server process.
-    ///
-    /// Args:
-    ///     command: The command to run (e.g. "npx", "python3")
-    ///     args: Arguments to pass to the command
-    ///
-    /// Returns:
-    ///     McpClient instance (not yet initialized)
     #[staticmethod]
     fn spawn<'py>(
         py: Python<'py>,
@@ -59,12 +50,6 @@ impl PyMcpClient {
     }
 
     /// Connect to an MCP server via HTTP (Streamable HTTP transport).
-    ///
-    /// Args:
-    ///     url: The MCP server endpoint URL (e.g. "http://localhost:8080/mcp")
-    ///
-    /// Returns:
-    ///     McpClient instance (not yet initialized)
     #[staticmethod]
     fn connect_http(url: String) -> PyResult<Self> {
         let client = McpClient::connect_http(url);
@@ -74,9 +59,6 @@ impl PyMcpClient {
     }
 
     /// Initialize the MCP connection.
-    ///
-    /// Returns:
-    ///     dict with server capabilities (tools, resources, prompts)
     fn initialize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.clone();
         let current_locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
@@ -91,9 +73,6 @@ impl PyMcpClient {
     }
 
     /// List available tools from the MCP server.
-    ///
-    /// Returns:
-    ///     List of dicts, each with keys: name, description, input_schema
     fn list_tools<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.clone();
         let current_locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
@@ -108,13 +87,6 @@ impl PyMcpClient {
     }
 
     /// Call an MCP tool by name with the given arguments.
-    ///
-    /// Args:
-    ///     name: Tool name
-    ///     arguments: JSON-serializable dict of arguments
-    ///
-    /// Returns:
-    ///     Tool result as a JSON-serializable dict
     fn call_tool<'py>(
         &self,
         py: Python<'py>,
@@ -140,9 +112,6 @@ impl PyMcpClient {
     }
 
     /// List available resources from the MCP server.
-    ///
-    /// Returns:
-    ///     List of dicts, each with keys: uri, name, description, mime_type
     fn list_resources<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.clone();
         let current_locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
@@ -157,12 +126,6 @@ impl PyMcpClient {
     }
 
     /// Read a resource by URI.
-    ///
-    /// Args:
-    ///     uri: Resource URI
-    ///
-    /// Returns:
-    ///     dict with key "contents" — list of {uri, mime_type, text}
     fn read_resource<'py>(&self, py: Python<'py>, uri: String) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.clone();
         let current_locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
@@ -180,9 +143,6 @@ impl PyMcpClient {
     }
 
     /// List available prompts from the MCP server.
-    ///
-    /// Returns:
-    /// List of dicts, each with keys: name, description, arguments
     fn list_prompts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.clone();
         let current_locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
@@ -197,13 +157,6 @@ impl PyMcpClient {
     }
 
     /// Fetch one prompt by name, with optional JSON arguments.
-    ///
-    /// Args:
-    ///     name: Prompt name
-    ///     arguments: Optional JSON object of prompt arguments
-    ///
-    /// Returns:
-    ///     dict with keys: description, messages
     fn get_prompt<'py>(
         &self,
         py: Python<'py>,
@@ -230,9 +183,6 @@ impl PyMcpClient {
     }
 
     /// The capabilities the server reported during initialization.
-    ///
-    /// Returns:
-    ///     dict with tools/resources/prompts, or None before initialization
     fn get_capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.clone();
         let current_locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
@@ -249,12 +199,6 @@ impl PyMcpClient {
     }
 
     /// Restart the MCP client connection.
-    ///
-    /// This will reinitialize the connection to the MCP server,
-    /// useful for recovering from connection failures.
-    ///
-    /// Returns:
-    /// dict with server capabilities after reinitialization
     fn restart<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.clone();
         let current_locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
@@ -269,9 +213,6 @@ impl PyMcpClient {
     }
 
     /// Get detailed health status of the MCP client.
-    ///
-    /// Returns:
-    /// dict with keys: state, initialized, last_ping, last_error, restart_count, idle_duration
     fn health_status(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let status = self.inner.health_status();
 

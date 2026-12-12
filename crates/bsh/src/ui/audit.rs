@@ -1,27 +1,4 @@
 //! The Audit tab.
-//!
-//! This is the deterministic view over the persisted tool events and the
-//! policy denial ring: one row per turn, expandable to the calls it made and the
-//! refusals it met. It does not call a model and generates no prose - every
-//! figure comes from a count over the records.
-//!
-//! What it sees, and what it cannot, is stated on the page itself in two
-//! layered notes. A shell call records the command, its output, and the
-//! confinement the tool's own result carried per call - the sandbox backend and
-//! the network reach (both drawn in the call detail, read from the stored
-//! record) - but the files the command creates are not individually attributed.
-//! Network REACHABILITY is gated and recorded in two tiers: the command line's
-//! named endpoints, then the sandbox proxy asking the policy per connection. The
-//! PAYLOAD is not inspected (TLS is tunnelled); "controlled" means reachability,
-//! never content, and a host assembled at runtime is invisible to the lexical
-//! tier and caught only at the connection tier. Those are limits of the data, not
-//! of this view.
-//!
-//! The list is a timeline of turns, not a grouped table by resource, because the
-//! question "what happened, in order?" is the one an audit reader asks first.
-//! Clicking a turn opens its calls; clicking a call opens its bounded, redacted
-//! preview and, on demand, the whole stored record. The full record is read only
-//! in that last branch, so a huge output never becomes a per-frame cost.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -39,12 +16,6 @@ use crate::state::Tab;
 use crate::theme;
 
 /// The facts the audit page's view model is built from.
-///
-/// The build walks every message and scans every tool output, so the page keeps
-/// its result until one of these changes: the session's shape, the policy the
-/// page prints, and the namespaces that classify a tool. Messages are
-/// append-only and only the newest one mutates while a turn streams, so the
-/// session's shape is its message count plus that tail.
 #[derive(Debug, Clone, PartialEq)]
 struct AuditKey {
     session: String,
@@ -66,10 +37,6 @@ struct AuditKey {
     /// The MCP namespaces, which decide a tools's category.
     mcp: Vec<String>,
     /// The language the page's own row labels are written in.
-    ///
-    /// The flat table's actor and type cells carry translated words, so a
-    /// language switch rebuilds those rows with the rest of the model rather
-    /// than leaving one page in the old language.
     lang: crate::i18n::Lang,
 }
 
@@ -79,12 +46,6 @@ pub(crate) struct AuditCache {
     key: Option<AuditKey>,
     view: std::rc::Rc<AuditView>,
     /// The flat event table's rows, derived from `view` in the same build.
-    ///
-    /// The table mixes turns, calls and refusals into one sortable list; building
-    /// it walked the whole page, cloned every target and preview string and
-    /// sorted the result, so a repaint of a long session paid that walk again
-    /// for a table whose rows had not changed. It is now as cached as the view
-    /// model it comes from.
     flat: std::rc::Rc<Vec<FlatEvent>>,
     /// The counts the summary strip prints, built with the model.
     stats: FlatStats,
@@ -115,11 +76,6 @@ const AUDIT_LIVE_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
 const AUDIT_LIVE_EVERY: std::time::Duration = std::time::Duration::ZERO;
 
 /// The audit model as it sits on disk beside the session's history pages.
-///
-/// The model is what the tab draws; rebuilding it parses every stored output
-/// (for its envelope fields) and clones every row. Persisting it means a
-/// launch opens the page with a read of its own cache, not a rebuild; the
-/// settled-turn prewarm writes the next one before it is asked for.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct AuditDisk {
     fingerprint: String,
@@ -152,11 +108,6 @@ struct FlatStats {
 }
 
 /// The filter state the flat table is narrowed by.
-///
-/// PartialEq is implemented by hand because the model is an `Rc`: comparing two
-/// keys by value would compare every event, which is the cost the cache exists
-/// to remove. Pointer identity is exactly right here - the cache rebuilds the
-/// rows in place, so a new pointer means new content.
 #[derive(Clone)]
 struct FlatFilterKey {
     flat: std::rc::Rc<Vec<FlatEvent>>,
@@ -230,11 +181,6 @@ impl FlatKind {
 
 impl Shell {
     /// The audit view for the active session, built from persisted records.
-    ///
-    /// The denial snapshot is the policy pane's own source of truth, so the two
-    /// surfaces cannot disagree about what was refused. The live MCP namespaces
-    /// let a namespaced tool classify as MCP rather than Other.
-    /// The shape of the audit page for the session on screen.
     fn audit_key(&self, session: &crate::model::Session) -> AuditKey {
         let mcp = self.mcp_namespaces();
         let last = session.messages.last();
@@ -329,11 +275,6 @@ impl Shell {
     }
 
     /// The page's view model for a frame.
-    ///
-    /// Small pages build here; a large settled page builds on the background
-    /// executor and the frame keeps drawing the stale (or empty) model until it
-    /// lands. A live stream is not audited per event: its key changes on every
-    /// tool result, and the page rebuilds once it settles.
     pub(crate) fn audit_view_cached(&self, cx: &mut Context<Self>) -> std::rc::Rc<AuditView> {
         let Some(session) = self.state.active_session() else {
             return std::rc::Rc::new(AuditView::default());
@@ -346,18 +287,12 @@ impl Shell {
             }
         }
         let streaming = self.state.is_streaming(&session.id);
-        // A previously built page is the fast path: reading its cache costs a
-        // parse, not a walk of every stored output. During a stream the key
-        // changes per event, so the disk is not touched until it settles.
         let events: usize = session
             .messages
             .iter()
             .map(|message| message.tools.len())
             .sum();
         if streaming {
-            // A live turn refreshes the page on a clock: the model is a full
-            // walk, so per event would cost the turn, and never would leave the
-            // page frozen while chat and trajectory moved.
             let due = self
                 .audit_cache
                 .borrow()
@@ -419,9 +354,6 @@ impl Shell {
             let built = cx
                 .background_executor()
                 .spawn(async move {
-                    // A persisted page costs a parse, not a rebuild; try it in
-                    // the background before walking the log again. A live
-                    // refresh skips the disk entirely.
                     if persist && let Some(built) = read_audit_disk(&path, &fingerprint) {
                         return built;
                     }
@@ -452,10 +384,6 @@ impl Shell {
     }
 
     /// Build the next page before the tab asks for it, at a settled turn.
-    ///
-    /// The build runs on the background executor and writes its cache file, so
-    /// the next open (this launch or the next) reads that file instead of
-    /// showing the loading row.
     pub(crate) fn prewarm_audit(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(session) = self.state.store.session(id) else {
             return;
@@ -487,9 +415,6 @@ impl Shell {
         }
     }
     /// The flat table's rows, derived with (and cached beside) the view model.
-    ///
-    /// `audit_view` reconciles the cache, so this is a pointer clone in the frame
-    /// that just asked for the view.
     fn audit_flat(&self) -> std::rc::Rc<Vec<FlatEvent>> {
         self.audit_cache.borrow().flat.clone()
     }
@@ -519,10 +444,6 @@ impl Shell {
     }
 
     /// The row indices the current search, category, result and range admit.
-    ///
-    /// The scan runs once per filter change, not once per repaint: a reader who
-    /// typed a query into a long session used to pay the whole walk on every
-    /// frame the page painted, with allocations for the lowercased cells.
     fn audit_filtered(&self, all: &std::rc::Rc<Vec<FlatEvent>>) -> std::rc::Rc<Vec<usize>> {
         let key = FlatFilterKey {
             flat: std::rc::Rc::clone(all),
@@ -530,9 +451,6 @@ impl Shell {
             category: self.audit_category,
             result: self.audit_result,
             range: self.audit_range,
-            // Only the 24-hour window depends on the clock; pinning it to zero
-            // for the other ranges is what keeps a repaint from rebuilding the
-            // rows at a minute boundary for no reason.
             minute: if self.audit_range == 1 {
                 crate::runtime::clock::now_ms() / 60_000
             } else {
@@ -629,11 +547,6 @@ impl Shell {
     }
 
     /// The policy that was applied and the results it counted.
-    ///
-    /// The snapshot is the policy pane's own source; the live set is the
-    /// fallback for a frame that has not refreshed its snapshot yet. Permission,
-    /// evaluator and the allow counters are facts the policy itself records -
-    /// never an inference from the tool list.
     pub(crate) fn audit_policy(&self) -> AuditPolicy {
         let mut policy = if let Some(view) = self.state.policy_audit.as_ref() {
             AuditPolicy {
@@ -673,9 +586,6 @@ impl Shell {
         } else {
             AuditPolicy::default()
         };
-        // The APPLIED policy is the set's own data: preset and the scopes it
-        // installed. These are facts the policy carries, not a reading of the
-        // tool list, so they can be shown beside the permission it enforces.
         if let Some(live) = self.state.policy.as_ref() {
             let data = live.data();
             policy.preset = data.preset.clone();
@@ -684,22 +594,12 @@ impl Shell {
             policy.write_scope = data.preset_write_roots.len();
             policy.deny_roots = data.preset_deny_roots.len();
             policy.egress_allowlist = data.egress_allowlist.len();
-            // RESTRICTED is the EFFECTIVE state, not only the preset's field:
-            // an absent workspace file leaves egress unrestricted, while a
-            // present file - even one that declares no rule - constrains it (to
-            // the allowlist, or to a deny-all when it is empty). Reading only
-            // the preset flag would print "unrestricted" for an empty file.
             policy.egress_restricted = data.preset_egress_restricted || !data.egress_unrestricted;
         }
         policy
     }
 
     /// Jump to the turn in Chat, reusing the rail's own scroll machinery.
-    ///
-    /// The audit numbers turns with the same ordinal the rail does, so the
-    /// target is the nearest user message at or after the turn's first message.
-    /// The newest turn re-engages the tail; every other jump leaves it, exactly
-    /// like a rail mark.
     pub(crate) fn jump_to_audit_turn(&mut self, index: usize, cx: &mut Context<Self>) {
         let view = self.audit_view();
         let Some(turn) = view.turns.iter().find(|turn| turn.index == index) else {
@@ -771,9 +671,6 @@ impl Shell {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let target = cx.prompt_for_new_path(&dir, Some("audit.md"));
         let lang = self.state.lang;
-        // The composition log is diagnostic state beside the settings file; an
-        // export carries its most recent records so a turn can be explained
-        // without the machine it ran on.
         let compositions = self
             .state
             .settings
@@ -823,10 +720,6 @@ impl Shell {
     /// A card's corner radius, matching the rest of the shell's surfaces.
     const CARD_RADIUS: f32 = 12.0;
     /// The minimum width one summary cell needs before the row wraps.
-    ///
-    /// The cells share the row with `flex_grow`, so this is a floor rather than a
-    /// fixed column: a wide window fits them all on one line instead of stranding
-    /// the last cell on a row of its own.
     const STAT_CELL_MIN_W: f32 = 96.0;
     /// The height of a summary cell's value line.
     const STAT_VALUE_H: f32 = 22.0;
@@ -842,10 +735,6 @@ impl Shell {
     const AUDIT_PAGE_ROWS: usize = 20;
     /// The width the flat table's own columns need before its detail card
     /// stops being parked beside it.
-    ///
-    /// The row's fixed cells (time 86, kind 132, actor 104, result 76) plus
-    /// their gaps are the floor; under it the table would clip its own columns,
-    /// so the card floats over the table instead.
     const AUDIT_TABLE_MIN_W: f32 = 430.0;
     /// The measure bar's full width.
     const MEASURE_W: f32 = 96.0;
@@ -853,10 +742,6 @@ impl Shell {
     const MEASURE_H: f32 = 5.0;
     /// The flat event list the table filters: one row per turn opening, tool
     /// call and policy refusal, newest first.
-    ///
-    /// Built with the cached view model, never per frame: every cell is owned so
-    /// sorting and filtering never touch the page, which is exactly why the walk
-    /// must not run on the paint path.
     fn flat_events(view: &AuditView, lang: crate::i18n::Lang) -> Vec<FlatEvent> {
         let mut rows = Vec::new();
         for turn in &view.turns {
@@ -930,27 +815,15 @@ impl Shell {
         // The rows are the cached model's: filtering borrows them, so a repaint
         // of an unchanged page copies no event, no target and no preview.
         let all = self.audit_flat();
-        // The persisted counters cover the WHOLE log, including rows the
-        // loaded window paged out; they are folded once per settled turn. A
-        // session written before the counters existed (or a test session) has
-        // `upto == 0`, and the cached model is the only truth it has.
         let stats = self.audit_summary_stats();
         let total = stats.total;
         let succeeded = stats.succeeded;
         let denied = stats.denied;
         let failed = stats.failed;
         let security = denied;
-        // The admitted row indices are cached: the scan above runs on a change
-        // to the query, the category, the result or the 24-hour window, not on
-        // every repaint.
         let filtered = self.audit_filtered(&all);
         let selected = self.audit_event.filter(|index| *index < filtered.len());
 
-        // The table and its detail card share the pane, and an expanded right
-        // panel halves that pane: the card takes a share instead of its
-        // designed 380, and floats over the table once the table's own columns
-        // would be squeezed under their measured widths. The card carries its
-        // own close either way.
         let pane_w = self.conversation_w.as_f32();
         let measured = pane_w > 0.0;
         let parked_w = crate::theme::pane_side(pane_w, 380.0, 0.40, 260.0);
@@ -1139,11 +1012,6 @@ impl Shell {
                 },
             ));
 
-        // The table paints a band around the viewport; the rows outside it are
-        // two spacers of exactly their height, because a flat row is exactly
-        // FLAT_ROW_H. A five-hundred-call session used to build five hundred
-        // row elements (each with an id, a hover group and a click handler) on
-        // every repaint, whatever the pane could show.
         let view_h = f32::from(self.audit_scroll.bounds().size.height);
         let view_h = if view_h > 0.0 {
             view_h
@@ -1603,9 +1471,6 @@ impl Shell {
                     .child(
                         div()
                             .flex()
-                            // The filter strip wraps before it overflows: at a
-                            // narrowed pane the search and the two actions drop
-                            // to a second line instead of painting past the edge.
                             .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
@@ -1680,9 +1545,6 @@ impl Shell {
                     .child(stats),
             )
             .child({
-                // Parked while the table keeps its measured columns, floated
-                // when it cannot: the table is never squeezed under its own
-                // column widths, and the card keeps audit-detail-close.
                 let body = div()
                     .flex_1()
                     .min_h_0()
@@ -1714,10 +1576,6 @@ impl Shell {
     }
 
     /// One row of the flat event table.
-    ///
-    /// The height is exact by construction: the separator is drawn inside the
-    /// 46px box rather than as a bottom border, which would have grown the box a
-    /// pixel and put every spacer one pixel per row out of step.
     fn audit_flat_row(
         &self,
         index: usize,
@@ -1831,11 +1689,6 @@ impl Shell {
         div()
             .flex()
             .flex_row()
-            // The row is a toolbar, not a line: a narrowed pane wraps the
-            // filter controls instead of painting them past the pane's edge.
-            // The category pills absorb the spare width and scroll inside
-            // their own slot, so wrapping is the last resort and not a way to
-            // grow the header on every resize.
             .flex_wrap()
             .items_center()
             .min_h(px(38.0))
@@ -1881,9 +1734,6 @@ impl Shell {
             )
             .child(
                 div()
-                    // The pills take the toolbar's spare width and give it
-                    // back under the pointer when the pane narrows, so nine
-                    // categories never decide the row's width.
                     .id("audit-categories")
                     .flex_1()
                     .min_w_0()
@@ -1939,9 +1789,6 @@ impl Shell {
                         }),
                     ),
             )
-            // No flex spacer: the category pills own the spare width, so the
-            // search, the review switch and the export sit at the row's right
-            // until the row cannot hold them, and then drop to a second line.
             .child(
                 div()
                     .flex()
@@ -2036,9 +1883,6 @@ impl Shell {
                     .join(", "),
             )
         };
-        // A grid of value-over-label cells rather than one run-on sentence: the
-        // figures a reader scans for are the big ones, and the labels sit under
-        // them where they do not compete with the numbers.
         let cell = move |label: String, value: String, ink: u32| {
             div()
                 .min_w(px(Self::STAT_CELL_MIN_W))
@@ -2158,11 +2002,6 @@ impl Shell {
     }
 
     /// The policy that was applied and the results it counted.
-    ///
-    /// This is where a policy question is answered without inference: the
-    /// evaluator and permission come from the policy's own data, the allow
-    /// counters from its ring, and the shown/total denial figures say how much
-    /// of the bounded ring the per-turn rows actually carry.
     fn audit_policy_strip(&self, view: &AuditView) -> Div {
         let lang = self.state.lang;
         let policy = &view.policy;
@@ -2214,11 +2053,6 @@ impl Shell {
                 ("denied", view.totals.refusals.to_string()),
             ],
         );
-        // A card, not a full-bleed strip: the policy is its own piece of
-        // information, and a surface of its own separates "what this page
-        // counted" from "under what rules". The figures a reader compares -
-        // permission, checks, allowed, denied - are chips so they line up
-        // instead of hiding inside a sentence.
         let chip = |label: String, ink: u32, bg: u32| {
             div()
                 .h(px(20.0))
@@ -2249,10 +2083,6 @@ impl Shell {
         } else {
             theme::error()
         };
-        // One labelled row: a fixed muted key, then the value, so three rows
-        // read as a table rather than three differently-shaped sentences.
-        // A stable debug selector per labelled row: the figures a test (or a
-        // future reader) looks for should be findable by name, not by position.
         let row = move |id: &'static str, label: String, value: String| {
             div()
                 .debug_selector(move || id.to_string())
@@ -2382,10 +2212,6 @@ impl Shell {
                         allows,
                     ))
                     .child(
-                        // Two facts about the denial ring itself: how much of it
-                        // this page shows, and that allows are counted rather than
-                        // listed. Muted, because they qualify the numbers above
-                        // rather than adding to them.
                         div()
                             .flex()
                             .flex_row()
@@ -2508,11 +2334,6 @@ impl Shell {
                 row.child(txt(refusals, 11.0, theme::error()))
             })
             .child(
-                // The measure bar is the toolbar's own control made visible:
-                // a turn's duration relative to the slowest turn, an equal
-                // share, or its call count. It is a per-turn FILL, not a lane
-                // block; the trajectory strip's shared time-axis geometry lives
-                // in `ui::lane` and is not duplicated here.
                 div()
                     .w(px(Self::MEASURE_W))
                     .h(px(Self::MEASURE_H))
@@ -2621,10 +2442,6 @@ impl Shell {
                     .font_family(theme::CODE_FONT)
                     .child(txt(call.target.clone(), 12.0, theme::muted()).line_height(px(18.0))),
             )
-            // The row's summary of the confinement, when the call's own result
-            // reported one: a compact "heel · deny-all". A record with neither
-            // fact draws no chip - the row cannot imply a tier the stored call
-            // never carried (the open detail says "no sandbox" instead).
             .when_some(self.audit_confinement_chip(call), |row, chip| {
                 row.child(
                     div()
@@ -2678,9 +2495,6 @@ impl Shell {
                 .ml(px(94.0))
                 .mr(px(8.0))
                 .py(px(6.0))
-                // The three facts the reader asked the audit to carry: the
-                // permission in force, the policy that was applied, and what
-                // the call actually did.
                 .child({
                     let lang = self.state.lang;
                     let permission = tr_args(
@@ -2728,10 +2542,6 @@ impl Shell {
                                 .debug_selector(|| format!("audit-call-exec-{turn}-{index}"))
                                 .child(txt(exec, 11.0, ink)),
                         )
-                        // The PER-CALL confinement the tool's own result
-                        // reported. Read from the stored record: a call whose
-                        // output carries no sandbox field says so plainly rather
-                        // than borrowing the session's permission.
                         .when_some(self.audit_confinement(call), |column, line| {
                             column.child(
                                 div()
@@ -2741,10 +2551,6 @@ impl Shell {
                                     .child(txt(line, 11.0, theme::faint())),
                             )
                         })
-                        // The failure the sandbox's networking explains, in the
-                        // reader's language. The stored record carries an id, so
-                        // this line survives a language switch and never claims
-                        // the policy refused a command it allowed.
                         .when_some(self.audit_diagnostic(call), |column, line| {
                             column.child(
                                 div()
@@ -2912,14 +2718,6 @@ impl Shell {
     }
 
     /// What confinement the call's own result reported, as one line.
-    ///
-    /// Both facts come from the STORED result, never from a session-wide
-    /// assumption: the sandbox backend and the network reach the tool itself
-    /// recorded for THAT call. A call with no sandbox field - full access, a
-    /// refusal that produced no result, or a record written before the field
-    /// existed - says "no sandbox" rather than implying a confinement it never
-    /// had. The network half is drawn only when the record carries it, so the
-    /// two facts stay independent.
     pub(crate) fn audit_confinement(&self, call: &AuditCall) -> Option<String> {
         let lang = self.state.lang;
         let mut sandbox = match call.sandbox.as_deref() {
@@ -2930,10 +2728,6 @@ impl Shell {
             ),
             None => lang.tr("audit.call.noSandbox"),
         };
-        // `none` alone does not say who released confinement. The bash result
-        // always stores a reason; the three known ones are localized through
-        // ONE mapping (the record, the page and the export agree), and an
-        // id/text from a newer build is printed rather than guessed at.
         if let Some(reason) = call.sandbox_reason.as_deref() {
             let reason = match call.sandbox_reason_key() {
                 Some(key) => lang.tr(key),
@@ -2943,10 +2737,6 @@ impl Shell {
         }
         match call.network.as_deref() {
             Some(network) => {
-                // `unconfined` is prose, not a policy state: no sandbox proxy
-                // existed, so the workspace allowlist was never consulted. It
-                // resolves through the audit's ONE mapping, the same one the
-                // Markdown export uses.
                 let network = match call.network_key() {
                     Some(key) => lang.tr(key),
                     None => network.to_string(),
@@ -2960,24 +2750,12 @@ impl Shell {
 
     /// The reader-facing explanation for a failure the SANDBOX's networking
     /// caused, or none when the record carried no diagnostic this build knows.
-    ///
-    /// The text lives in the locale table (one key shared with the transcript
-    /// step body), so the same record reads in English or Chinese and switching
-    /// languages does not require a new tool call. It says the kernel refused a
-    /// direct socket/ICMP path the sandbox does not proxy, names the clients that
-    /// do work, and points at the policy document - it never says the policy
-    /// refused a command the policy allowed.
     pub(crate) fn audit_diagnostic(&self, call: &AuditCall) -> Option<String> {
         call.diagnostic_key().map(|key| self.state.lang.tr(key))
     }
 
     /// The row's compact confinement chip, or none when the record carries
     /// neither fact.
-    ///
-    /// The row is a summary, so it draws the RAW recorded values ("heel",
-    /// "deny-all") rather than the labelled field form the open detail uses.
-    /// None means nothing was reported, and the row then draws no chip at all -
-    /// a summary must not imply a tier the call never had.
     pub(crate) fn audit_confinement_chip(&self, call: &AuditCall) -> Option<String> {
         match (call.sandbox.as_deref(), call.network.as_deref()) {
             (Some(sandbox), Some(network)) => Some(format!("{sandbox} \u{00b7} {network}")),
@@ -3015,11 +2793,6 @@ impl Shell {
         // One measure ceiling for the frame: a row's share is relative to the
         // largest turn, and asking the view per row re-scanned every turn.
         let max_weight = view.max_weight(self.audit_mode);
-        // The page is windowed only while every turn is collapsed and nothing is
-        // searched: each row is then exactly TURN_ROW_H tall and two spacers
-        // stand in for the rows outside the viewport. An opened turn (or a
-        // search, which opens every turn) grows rows with their calls, whose
-        // heights belong to the content, so that frame builds them all.
         let collapsed = !filtering && self.audit_turn_open.is_empty() && self.audit_open.is_empty();
         let mut rows: Vec<AnyElement> = if collapsed {
             self.audit_window(&view, category, max_weight, cx)
@@ -3295,19 +3068,12 @@ const AUDIT_CALLS_PER_TURN: usize = 50;
 
 /// The band of the collapsed page, and the exact height of the rows on either
 /// side of it.
-///
-/// Pure so the geometry the spacers stand in at can be pinned without a frame.
-/// `rows` is the number of turn rows, each exactly `row_h` tall.
 fn audit_band(rows: usize, row_h: f32, view_top: f32, view_h: f32) -> (usize, usize, f32, f32) {
     audit_band_from(rows, row_h, AUDIT_LIST_PAD_Y, view_top, view_h)
 }
 
 /// The same band over a list that starts at `pad_y` instead of the turn list's
 /// own padding.
-///
-/// The flat table has no vertical padding of its own, so it asks for zero; the
-/// turn page keeps the measured 4. Leading and trailing heights are the spacers'
-/// own, and the padding lives on the scroller either way.
 fn audit_band_from(
     rows: usize,
     row_h: f32,
@@ -3330,9 +3096,6 @@ fn audit_band_from(
         top += row_h;
     }
     let first = first.unwrap_or(rows);
-    // A view past the end (the page just shrank under a scrolled reader) has no
-    // row in its band: give the leading spacer every row so the list keeps its
-    // height, and the layout pass clamps the offset.
     let end = end.max(first);
     (
         first,
@@ -3726,10 +3489,6 @@ mod tests {
     }
 
     /// A long audit page paints a window, and its view model survives a repaint.
-    ///
-    /// MEASURED on a debug build before the fix: 242 ms a frame at the restored
-    /// 256-message window and 1 971 ms at 2 000, 88% of it rebuilding the view
-    /// model (95% of THAT the secret scan).
     #[gpui::test]
     fn a_long_audit_page_paints_a_bounded_window(cx: &mut TestAppContext) {
         let (_, cx) = boot(cx, "window-small", 4);

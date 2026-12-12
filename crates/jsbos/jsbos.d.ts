@@ -722,6 +722,16 @@ export interface AgentConfig {
   contextBudget?: number
   /** Advertise skills as a catalogue instead of searching them. */
   skillCatalogue?: boolean
+  /**
+   * Workspace root whose `MODEL.md` tune applies to this agent's sampling.
+   *
+   * The repository's own answer, written over the settings for this build: a
+   * temperature the work wants, a smaller token cap. Only sampling is tuned -
+   * a `MODEL.md` never picks a model or an endpoint. Omit it and the settings
+   * alone decide; a workspace with no file is given a commented-out template,
+   * so nothing changes until a line is uncommented.
+   */
+  workspaceRoot?: string
 }
 
 /** Status of a token budget. */

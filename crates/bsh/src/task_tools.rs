@@ -1,9 +1,4 @@
 //! The model-facing task tools.
-//!
-//! task_create opens a durable record and starts its run through the host.runs
-//! seam; task_join waits on the runs the records name and settles them. Both
-//! are ordinary async tools, so they ride the same registry, policy and wire
-//! path as every other built-in.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -292,10 +287,6 @@ fn attach_retry(agent: &mut Agent, context: TaskToolsContext) {
 }
 
 /// Record or revoke a review/human approval (issue #433).
-///
-/// Host-only: this is NOT registered as a model tool, because a model that can
-/// call it can forge an approver identity. The UI/approval integration calls
-/// this function directly.
 pub(crate) fn approve_with(context: &TaskToolsContext, args: &Value) -> Result<Value, ToolError> {
     let id = args
         .get("task")
@@ -540,9 +531,6 @@ fn attach_list(agent: &mut Agent, context: TaskToolsContext) {
 }
 
 /// Settle the record whose attempt run id matches, across the given workspaces.
-///
-/// The turn pump and the tick know an outcome before any join does; without
-/// this the durable record would stay Running after its run ended.
 pub(crate) fn settle_by_run(
     roots: &[std::path::PathBuf],
     run: &str,
@@ -601,10 +589,6 @@ pub(crate) fn settle_by_run(
 }
 
 /// Mark local attempts that died with the previous process as interrupted.
-///
-/// Called once at shell assembly, before any turn opens: the runs service, the
-/// subagent registry and the job roster are process-local, so nothing they held
-/// survives, and a record still marked Running is lying.
 pub(crate) fn reconcile(
     workspace: &std::path::Path,
     subagents: &crate::subagent::SubagentRegistry,
@@ -688,9 +672,6 @@ pub(crate) fn reconcile(
 }
 
 /// Start a new attempt for a settled task (model-facing path).
-///
-/// Non-idempotent or unknown-side-effect tasks require a host/UI
-/// authorization; a model cannot pass its own confirmation boolean.
 pub(crate) async fn retry_with(
     runs: &Runs,
     context: &TaskToolsContext,
@@ -962,9 +943,6 @@ async fn retry_inner(
         }
     }
     let now = crate::settings::unix_now().saturating_mul(1_000);
-    // Persist the attempt BEFORE starting the run. A crash between these two
-    // steps leaves a Queued attempt with no run id that reconciliation marks
-    // Interrupted; it is never silently re-executed (issue #430).
     let attempt_id = format!("{}-{}", record.id, record.attempts.len() + 1);
     let mut queued = Attempt::queued(attempt_id.clone(), record.tier);
     queued.status = AttemptStatus::Queued;
@@ -1177,11 +1155,6 @@ pub(crate) fn list_with(context: &TaskToolsContext, args: &Value) -> Result<Valu
 }
 
 /// A graph executor that runs each task as a subagent child of this turn.
-///
-/// The child is the existing subagent tier: policy, slots and the runner are
-/// the subagent tool's own path, and the graph only decides order and
-/// concurrency. Dropping the executor mid-task (a cancelled turn) interrupts
-/// the child it was waiting on, so cancellation propagates through the graph.
 struct SubagentGraphExecutor {
     subagents: Arc<crate::caps::SubagentContext>,
 }
@@ -1533,10 +1506,6 @@ fn mark_side_effect_started(task: &mut Task) {
 }
 
 /// Parse and validate a verification contract from the tool input.
-///
-/// Invalid input is refused before any task is created or executed. A
-/// contract is not offered for peer-owned tasks: the owner's runtime verifies
-/// on its own side (issue #416).
 fn parse_verification_contract(
     args: &Value,
     tier: Tier,
@@ -2119,9 +2088,6 @@ pub(crate) async fn join_with(
                     .and_then(|jobs| job_snapshot(jobs, id))
             })
     };
-    // The verifier runs through the turn's controlled shell: the same sandbox,
-    // policy, working directory and resource limits as normal execution
-    // (issue #418). Without one, command verification is inconclusive.
     let verification_shell: Option<VerificationShell> = context.bash.clone().map(|bash| {
         std::sync::Arc::new(move |command: &str| {
             let response = bash
@@ -2193,9 +2159,6 @@ pub(crate) async fn join_with(
                 }
             }
         }
-        // Execution success is not verification. A settled successful task
-        // with a contract is verified by the runtime here, not by the model's
-        // prose report (issue #414).
         let approval_contract = matches!(
             record.verification_contract,
             Some(VerificationContract::Review | VerificationContract::Human)
@@ -2318,13 +2281,6 @@ fn approval_target_digest(
 }
 
 /// Run a task's verification contract deterministically (issue #414).
-///
-/// Commands run through the host shell with a bounded deadline; artifacts are
-/// checked for existence and, when pinned, SHA-256. Review and human contracts
-/// need an external reference, so they conclude inconclusive here rather than
-/// accepting a model's self-attestation.
-/// A controlled shell runner: commands go through the same sandbox, policy,
-/// working directory and resource limits as normal task execution (issue #418).
 pub(crate) type VerificationShell =
     std::sync::Arc<dyn Fn(&str) -> Result<(i32, String), String> + Send + Sync>;
 
@@ -4140,9 +4096,6 @@ mod tests {
         .await;
         assert_eq!(unsandboxed.status, VerificationStatus::Inconclusive);
 
-        // A command that overruns the controlled shell's deadline is stopped
-        // by that runtime, not left running behind a timed-out await. This is
-        // the same BashTool path normal task execution uses (issue #418).
         use agent::Tool as _;
         use agent::tools::bash::BashToolConfig;
         let bash = agent::tools::BashTool::new("bash")

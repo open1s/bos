@@ -1,19 +1,4 @@
 //! The Codex package shim.
-//!
-//! A Codex plugin carries `.codex-plugin/plugin.json` with `name`,
-//! `version`, `description`, `author`, `homepage`, `repository`,
-//! `license`, `keywords`, `skills` (a skills directory), `mcpServers` (an
-//! MCP file path), `apps` (an app file path), and `interface`
-//! (`displayName`, `shortDescription`, `longDescription`, `developerName`,
-//! `category`, `capabilities`, `websiteURL`, `privacyPolicyURL`,
-//! `termsOfServiceURL`, `defaultPrompt`, `brandColor`, `composerIcon`,
-//! `logo`, `logoDark`). Prompt commands live in `commands/*.md` with a
-//! `description` frontmatter and `$ARGUMENTS` interpolation; skills live in
-//! `skills/<name>/SKILL.md`. The declarative surface (`tools/*.json`,
-//! `commands/*.md`, `skills/*/SKILL.md`, `agents/*.md`) is loaded. MCP servers
-//! are recorded as refusals by this shim, which does not own processes; a host
-//! with an MCP pool (BSH) reads the same `.mcp.json` and starts them. App
-//! connectors remain external and are refused.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -119,9 +104,6 @@ pub fn load(root: &Path) -> Result<LoadedPackage, ExtensionError> {
         capabilities.insert(Capability::Prompts);
         contributions.extend(agents);
     }
-    // The same declarative model-provider carrier the DSH shim reads. A Codex
-    // manifest has no provider field at all, so a package that reaches for one
-    // does it through this file; nothing about the file is standard-specific.
     let providers = declarative::read_providers(root, STANDARD)?;
     if !providers.is_empty() {
         capabilities.insert(Capability::Models);
@@ -173,10 +155,6 @@ pub fn load(root: &Path) -> Result<LoadedPackage, ExtensionError> {
 }
 
 /// Read the Codex `interface` block into the substrate's own type.
-///
-/// Every field is optional in the reference's own schema, and each shipped
-/// manifest declares a different subset, so an absent field stays absent here
-/// rather than being defaulted into a lie.
 fn parse_interface(interface: Option<&serde_json::Map<String, Value>>) -> CodexInterface {
     let Some(interface) = interface else {
         return CodexInterface::default();

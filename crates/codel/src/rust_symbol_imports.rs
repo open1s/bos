@@ -1,7 +1,4 @@
 //! Conservative mapping of Rust imports onto source-backed scoped symbols.
-//!
-//! This layer joins module-prefix evidence with the crate-root-aware symbol
-//! catalog. It emits candidates, never compiler-equivalent resolution claims.
 
 use std::path::PathBuf;
 
@@ -95,10 +92,6 @@ pub enum RustSymbolImportResolutionError {
 }
 
 /// Join module-prefix results with crate-root-aware source symbol candidates.
-///
-/// A unique candidate is not a resolved Rust name: this function does not
-/// evaluate visibility, cfg, re-exports, macro expansion, extern-prelude lookup,
-/// trait scope, or type-dependent associated-item semantics.
 pub fn resolve_rust_import_symbols(
     module_report: &RustImportResolutionReport,
     symbol_report: &RustScopedSymbolReport,

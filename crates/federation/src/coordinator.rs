@@ -1,11 +1,4 @@
 //! An optional coordinator: membership administration and topology only.
-//!
-//! The coordinator is NOT a data-plane proxy and never grants execution
-//! authority. It records who a federation has admitted, what each member
-//! advertises (catalogue revision, policy revision, endpoint) and its
-//! administrative status. Provider-side authorization remains local: a member
-//! that the coordinator marks active still needs the local grants to invoke
-//! anything. Nodes keep operating peer-to-peer while the coordinator is down.
 
 use std::collections::BTreeMap;
 
@@ -190,9 +183,6 @@ impl Coordinator {
     }
 
     /// Members whose last advertised policy revision is behind the current one.
-    ///
-    /// The coordinator never pushes policy; this is the report an operator (or
-    /// a member reading the topology) uses to decide who must be re-informed.
     pub fn members_behind(&self) -> Vec<MemberRecord> {
         self.members
             .values()

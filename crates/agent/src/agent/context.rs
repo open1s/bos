@@ -18,24 +18,8 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 /// Whether every tool call opened before `cut` is answered before it.
-///
-/// Compaction must never cut between an assistant tool call and its result: a
-/// request whose history opens on an unanswered call is rejected by the
-/// provider, and one that ends on a call whose result was folded away asks for
-/// work it can never see the answer to. A cut is balanced when the calls opened
-/// strictly before it are exactly the results seen strictly before it, which is
-/// what the id-linked form below decides.
-///
-/// An orphan result - one whose call is not in the history - is treated as
-/// balanced rather than corrupt: the transport may be reading a window that
-/// starts mid-turn, and refusing to compact would be worse than a cut that
-/// keeps the window consistent.
 pub fn cut_is_balanced(messages: &[Message], cut: usize) -> bool {
     let cut = cut.min(messages.len());
-    // A cut must not split one assistant response's reasoning from the text and
-    // tool calls it introduced. Anthropic signs a thinking block for the
-    // tool_use that follows it; dropping the block while keeping the call
-    // produces an invalid replay of that turn.
     let mut group_start = cut;
     while group_start > 0 {
         match &messages[group_start - 1] {
@@ -67,20 +51,11 @@ pub fn cut_is_balanced(messages: &[Message], cut: usize) -> bool {
 
 /// The surface position the model cannot lose: a system prompt leading the
 /// history.
-///
-/// The contract never shadows a `system/message` at surface node 0, because
-/// folding the system prompt into a summary would drop the instructions the
-/// whole session runs under. A later system message is ordinary history and may
-/// be folded like anything else.
 pub fn system_head_len(messages: &[Message]) -> usize {
     usize::from(matches!(messages.first(), Some(Message::System { .. })))
 }
 
 /// What one on-demand compaction did.
-///
-/// The counts are what the command reports, so the reader sees the same shape
-/// the compaction contract describes: how many history items the checkpoint
-/// replaced and how many tokens the session shed.
 #[derive(Debug, Clone)]
 pub struct CompactionOutcome {
     /// Messages the checkpoint replaced.
@@ -104,19 +79,9 @@ impl CompactionOutcome {
 }
 
 /// Why one compaction attempt did not land.
-///
-/// The variants exist so a caller can report the REAL cause instead of one
-/// generic sentence: a provider failure carries the provider's own text, an
-/// empty answer is not a shrink-gate refusal, and a summary that would grow the
-/// context names both token counts. The display strings keep the wording the
-/// older string errors used, because callers and tests already read them.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CompactionFailure {
     /// The summarizer request itself failed.
-    ///
-    /// `detail` is the provider's message verbatim. `over_window` is set when
-    /// that message names a context/token limit, so the UI can say the request
-    /// was too large rather than calling it a useless summary.
     #[error("compaction request failed: {detail}")]
     Provider {
         /// The provider's own error text.
@@ -161,8 +126,6 @@ pub enum CompactionFailure {
 
 impl CompactionFailure {
     /// Classify one failed summarizer request.
-    ///
-    /// The whole provider text is preserved; only the CATEGORY is derived.
     pub fn from_llm_error(error: &react::llm::LlmError) -> Self {
         let detail = error.to_string();
         match error {
@@ -180,10 +143,6 @@ impl CompactionFailure {
 }
 
 /// Whether a provider message names a context-window or token-limit overflow.
-///
-/// Providers word this differently (`context length`, `maximum context`,
-/// `too many tokens`, `input is too long`), so the check is deliberately a
-/// fragment match over the lowercased text rather than one exact sentence.
 pub fn looks_like_context_overflow(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
     const FRAGMENTS: &[&str] = &[
@@ -205,25 +164,12 @@ pub fn looks_like_context_overflow(detail: &str) -> bool {
 }
 
 /// The completion cap for one summarizer request.
-///
-/// A checkpoint is extraction, not writing: capping the output keeps the
-/// request's input + reserved output inside a modest model window, which is the
-/// other half of a provider's context-length rejection. It is deliberately much
-/// smaller than a normal turn's completion budget.
 pub const COMPACTION_MAX_OUTPUT_TOKENS: u32 = 4_096;
 
 /// The marker a bounded digest puts where it omitted the span's middle.
 pub const COMPACTION_OMISSION: &str = "[... the middle of this span was omitted so the compaction request fits the summarizer budget ...]";
 
 /// Render the shadowed span as the plain text a summarizer reads.
-///
-/// A span that fits `budget` estimated tokens is rendered in full, message by
-/// message, exactly as before. A larger span is reduced to its OLDEST
-/// `budget / 2` tokens plus its NEWEST `budget - budget / 2` tokens with the
-/// omission marker between them: the head carries the original intent and the
-/// tail carries the work in progress, which is what a checkpoint needs. A
-/// zero budget means "unbounded" and keeps the old whole-span behaviour for
-/// callers that do not configure one.
 pub fn render_compaction_digest(span: &[Message], budget: usize) -> String {
     let rendered: Vec<String> = span.iter().map(render_for_summary).collect();
     let whole = rendered.join("\n");
@@ -242,9 +188,6 @@ pub fn render_compaction_digest(span: &[Message], budget: usize) -> String {
     let head_end = token_prefix_end(&whole, head_budget);
     let tail_start = token_suffix_start(&whole, tail_budget);
     if tail_start <= head_end || tail_start >= whole.len() {
-        // The two slices would overlap or the tail could not be paid for at
-        // all: keep the oldest part alone rather than duplicating or spilling
-        // the whole span.
         return format!("{}\n{COMPACTION_OMISSION}", &whole[..head_end]);
     }
     format!(
@@ -300,10 +243,6 @@ pub fn estimate_message_tokens(message: &Message) -> usize {
         | Message::Developer { content }
         | Message::Assistant { content } => estimate_tokens(content),
         Message::User { content } => estimate_tokens(&content_to_summary_string(content)),
-        // Reasoning is replayed inside its turn by DeepSeek, OpenRouter,
-        // Anthropic and Responses, so it spends the same context as any other
-        // message that turn sends. Pricing only signed blocks undercounted a
-        // DeepSeek tool loop.
         Message::AssistantReasoning {
             content,
             provider_state,
@@ -333,17 +272,9 @@ pub fn response_text(response: &ReactLlmResponse) -> String {
 }
 
 /// The preamble the compaction contract puts above a checkpoint.
-///
-/// Mirrors the shipped backend's own copy: the reader is told this is an
-/// automatically generated checkpoint, to treat it as background, and not to
-/// acknowledge it.
 pub const CHECKPOINT_PREAMBLE: &str = "This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. It is the authoritative record of the work already done; the live plan and goal blocks that follow carry the current state. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint. Your completed work is already recorded here; inspect the workspace only for what the next change needs.";
 
 /// The instruction the summarizer call carries as its final user message.
-///
-/// The section list is fixed, so the checkpoint shape does not drift between
-/// runs, and the rules pin the things a resume actually needs: exact paths,
-/// commands, error strings and identifiers survive verbatim.
 pub const COMPACTION_INSTRUCTION: &str = "You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE into a structured checkpoint that lets another model resume the work with no loss of essential context.
 
 Output EXACTLY the Markdown structure below: keep every section, in order. Use terse bullets, not prose paragraphs. Write \"(none)\" for an empty section \u{2014} never drop a section.
@@ -381,17 +312,10 @@ Rules:
 
 /// Frame one summary as the checkpoint message the model reads.
 pub fn render_checkpoint(summary: &str) -> String {
-    // The shipped backend frames the replacement user message as three text
-    // blocks - preamble + open tag, the summary blocks, the close tag - and the
-    // adapter concatenates them with no separator. Keep the tags flush against
-    // the body so the bytes match what DSH persisted.
     format!("{CHECKPOINT_PREAMBLE}\n\n<compacted-summary>{summary}</compacted-summary>")
 }
 
 /// Render one message the way the summarizer reads it.
-///
-/// The summarizer replays the shadowed span as plain text, so a tool call and
-/// its result stay legible instead of collapsing into an opaque structure.
 pub fn render_for_summary(message: &Message) -> String {
     match message {
         Message::System { content } => format!("[system] {content}"),
@@ -411,11 +335,6 @@ pub fn render_for_summary(message: &Message) -> String {
 }
 
 /// How much of one carried user request is kept verbatim.
-///
-/// A request is the one thing a compaction may never silently drop, so every
-/// folded user message is carried into the checkpoint text. The cap keeps an
-/// arbitrarily long paste from defeating the compaction it is part of; the
-/// tail past it is replaced by an explicit marker, never by silence.
 pub const CARRIED_REQUEST_CHARS: usize = 2_000;
 
 /// The marker a carried request puts where it was clipped.
@@ -424,22 +343,8 @@ pub const CARRIED_REQUEST_CLIPPED: &str =
 
 /// Every user request in one folded span, framed as the block a checkpoint
 /// carries so none of them is lost.
-///
-/// The model-written summary is a paraphrase: it can omit a request, and the
-/// semantic gate only proves that the required sections exist. This block is
-/// built from the span itself, never from the model's answer, so the request
-/// that opened the work - and every steer and follow-up folded with it -
-/// reaches the next request verbatim (up to CARRIED_REQUEST_CHARS each).
-///
-/// A replayed checkpoint is already a summary, not a new request, so its
-/// framing is skipped: carrying it would duplicate history the checkpoint
-/// already condenses.
 pub(crate) fn render_carried_requests(span: &[Message]) -> Option<String> {
     let mut carried: Vec<String> = Vec::new();
-    // A request carried by an EARLIER checkpoint is older than anything this
-    // span holds, so its bullets come first. Re-emitting them verbatim is what
-    // makes the guarantee hold across repeated folds: the model's newest
-    // summary cannot drop a request a prior checkpoint already carried.
     for message in span {
         let text = message_text(message);
         for prior in prior_carried_requests(&text) {
@@ -534,11 +439,6 @@ fn content_to_summary_string(content: &Content) -> String {
 }
 
 /// A recoverable compaction checkpoint (issue #413).
-///
-/// It binds the model-written summary to the exact messages it replaced, their
-/// digest, the kept tail and the model identity, so the active session can be
-/// inspected and rebuilt from the original span instead of trusting the
-/// summary as established history.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Checkpoint {
     /// The model/provider identity that wrote the summary, when known.
@@ -761,10 +661,6 @@ const REQUIRED_NON_EMPTY_SECTIONS: [&str; 3] = [
 ];
 
 /// Validate a model-written checkpoint before it replaces history.
-///
-/// Rejects missing required sections, empty required bodies, and summaries that
-/// drop an explicit user constraint found in the shadowed span. The caller must
-/// not install a checkpoint when this returns an error.
 pub fn validate_checkpoint(summary: &str, source: &[Message]) -> Result<(), String> {
     let sections = parse_checkpoint_sections(summary);
     let missing: Vec<&str> = CHECKPOINT_SECTIONS
@@ -1161,10 +1057,6 @@ fn parse_fact_semantics(text: &str) -> FactSemantics {
 }
 
 /// Extract the critical facts a summary must preserve (issue #429).
-///
-/// This is intentionally deterministic and conservative: explicit markers,
-/// ordinary-language constraint verbs in USER turns, the first user goal, and
-/// tool results. Paraphrases are matched by keyword coverage, not exact text.
 pub fn extract_critical_facts(source: &[Message]) -> Vec<CriticalFact> {
     let mut facts: Vec<CriticalFact> = Vec::new();
     for (index, message) in source.iter().enumerate() {
@@ -1189,9 +1081,6 @@ pub fn extract_critical_facts(source: &[Message]) -> Vec<CriticalFact> {
                 });
             }
         }
-        // Goals, constraints, decisions, open tasks and conflicts are the
-        // reader's facts; assistant acknowledgements such as "Decided." are
-        // not independent critical facts. Tool outcomes are handled above.
         if trust != "user" {
             continue;
         }
@@ -1488,9 +1377,6 @@ pub fn fact_coverage(summary: &str, source: &[Message]) -> FactCoverage {
 }
 
 /// Explicit constraints in a span, for the semantic gate.
-///
-/// Only the documented marker is treated as authoritative; broader prose
-/// heuristics would reject high-quality summaries for wording differences.
 fn explicit_constraints(source: &[Message]) -> Vec<String> {
     let mut constraints = Vec::new();
     for message in source {
@@ -1542,9 +1428,6 @@ impl std::fmt::Display for CheckpointSourceStatus {
 
 impl Checkpoint {
     /// Whether an INLINE preserved source matches its digest.
-    ///
-    /// Archived spans require the session archive to recompute the digest; use
-    /// [`AgentSession::checkpoint_source_status`] for those (issue #428).
     pub fn source_is_intact(&self) -> bool {
         if self.source_omitted || self.source_archived {
             return false;
@@ -1648,11 +1531,6 @@ fn checkpoint_span_budget_default() -> usize {
 }
 
 /// The current serialized session schema (issue #419).
-///
-/// Generation 7 removed the persisted thinking summary: reasoning is
-/// turn-local, so the session no longer stores a summary beside the messages.
-/// Older files that still carry a `thinking` field load because unknown
-/// fields are ignored.
 pub const SESSION_SCHEMA_VERSION: u32 = 7;
 
 /// Timestamps and counters stored with an [`AgentSession`].
@@ -1697,12 +1575,6 @@ impl AgentSession {
     }
 
     /// Append a user message holding arbitrary [`Content`].
-    ///
-    /// Multimodal turns (text plus images) arrive as
-    /// [`Content::Parts`]; vendors render each part the way their
-    /// API expects, and [`ContextBudget::estimate_session`] keeps
-    /// counting only the text, so a pasted screenshot does not
-    /// masquerade as a prompt of base64.
     pub fn add_user_content(&mut self, content: Content) {
         self.messages.push(Message::User { content });
         self.update_metadata();
@@ -1872,21 +1744,6 @@ impl AgentSession {
     }
 
     /// Split the history for a compaction that retains a priced recent tail.
-    ///
-    /// This is the contract scheme: walk back from the newest message
-    /// accumulating prices until `retain_tokens` is reached, then walk that
-    /// boundary FORWARD until it sits on a tool-pairing balanced cut, so a cut
-    /// never lands between a call and its result. A system prompt at the head is
-    /// never folded, because the instructions the session runs under are not
-    /// history.
-    ///
-    /// `retain_tokens` of zero means "condense everything safe", which is what
-    /// the manual command asks for: it prices the tail anyway and then keeps
-    /// walking the boundary back to the head.
-    ///
-    /// Returns the older span and the tail, or `None` when nothing can be
-    /// folded: an empty history, everything already needed, or a boundary that
-    /// would reach the head.
     pub fn split_for_compaction_at(
         &self,
         retain_tokens: usize,
@@ -1896,9 +1753,6 @@ impl AgentSession {
             return None;
         }
         let first = system_head_len(&self.messages);
-        // Walk back from the newest end, pricing as we go, until the tail is
-        // worth `retain_tokens`. At zero this settles on the last message, so
-        // the boundary then walks forward from there under the pairing rule.
         let mut accumulated = 0usize;
         let mut keep_from = len;
         for index in (0..len).rev() {
@@ -1926,10 +1780,6 @@ impl AgentSession {
     }
 
     /// Split the history keeping the newest `keep_recent` messages verbatim.
-    ///
-    /// The message-count form of [`Self::split_for_compaction_at`], for callers
-    /// with no price for the tail. The same head protection and pairing rule
-    /// apply, so a boundary chosen this way is as safe as a priced one.
     pub fn split_for_compaction(&self, keep_recent: usize) -> Option<(Vec<Message>, Vec<Message>)> {
         let len = self.messages.len();
         if len <= keep_recent {
@@ -1954,28 +1804,11 @@ impl AgentSession {
 
     /// Install a model-written checkpoint over the older span, keeping the
     /// recent tail verbatim.
-    ///
-    /// This is the real condensation the `/compact` command performs: the
-    /// caller serializes the returned older span, asks the model for a
-    /// structured summary, and hands the text back here. The checkpoint
-    /// replaces that span as one user-role message framed in
-    /// `<compacted-summary>` tags, which is the shape the compaction contract
-    /// specifies, and the recent tail follows it untouched.
-    ///
-    /// Returns the number of messages the checkpoint replaced. Zero means the
-    /// history was not compactable and nothing was written.
-    ///
-    /// The system prompt at the head, when there is one, stays ahead of the
-    /// checkpoint: it is the session instructions, not history, and folding it
-    /// away would drop the rules the conversation runs under.
     pub fn install_checkpoint(&mut self, keep_recent: usize, summary: &str) -> usize {
         self.install_checkpoint_at(keep_recent, summary)
     }
 
     /// Install a checkpoint selected by message count, keeping `keep_recent`.
-    ///
-    /// The priced form is [`Self::install_priced_checkpoint`], for callers that
-    /// measure the tail in tokens rather than messages.
     pub fn install_checkpoint_at(&mut self, keep_recent: usize, summary: &str) -> usize {
         let Some((removed, recent)) = self.split_for_compaction(keep_recent) else {
             return 0;
@@ -1984,10 +1817,6 @@ impl AgentSession {
     }
 
     /// Install a checkpoint over a token-priced span.
-    ///
-    /// Prefer this when the caller prices the tail: `retain_tokens` is the same
-    /// budget [`Self::split_for_compaction_at`] selected with, so the span the
-    /// model was asked about is exactly the span this replaces.
     pub fn install_priced_checkpoint(&mut self, retain_tokens: usize, summary: &str) -> usize {
         self.install_priced_checkpoint_with(retain_tokens, summary, None)
     }
@@ -2013,9 +1842,6 @@ impl AgentSession {
 
     /// Rebuild the active history from a checkpoint's preserved source span
     /// (issue #413). Returns false for an unknown index.
-    ///
-    /// The head, the original span and the retained tail are restored exactly;
-    /// messages added after the checkpoint are not silently mixed in.
     pub fn restore_checkpoint(&mut self, index: usize) -> bool {
         let Some(checkpoint) = self.checkpoints.get(index).cloned() else {
             return false;
@@ -2264,9 +2090,6 @@ impl AgentSession {
         let payload_bytes = serde_json::to_vec(&removed).unwrap_or_default();
         let span_bytes = payload_bytes.len();
         let payload_digest = digest_bytes(&payload_bytes);
-        // Refer the source span once, keyed by digest, instead of copying it
-        // into every checkpoint. A span over its budget is explicitly omitted
-        // and marked unrecoverable (issue #424).
         let (source_span, source_archived, source_omitted, recoverable) =
             if span_bytes > self.checkpoint_span_budget {
                 (Vec::new(), false, true, false)
@@ -2380,17 +2203,6 @@ impl AgentSession {
     }
 
     /// Summarize all but the most recent `keep_recent` messages and prepend a summary.
-    ///
-    /// This is the MECHANICAL path: the summary is a bounded rendering of the
-    /// dropped messages, not a model-written checkpoint, and it prepends a
-    /// system message rather than replacing the span with a user one. It backs
-    /// the automatic pre-send trim and the mid-turn ceiling, where a request
-    /// must be made to fit without a second model call.
-    ///
-    /// The split is the same safe selection the checkpoint path uses: a leading
-    /// system prompt is never folded, and the cut never lands between an
-    /// assistant tool call and its result. The summary's own budget goes to the
-    /// span's intent and newest work, never to the host context in front of it.
     pub fn compact(&mut self, keep_recent: usize, max_summary_chars: usize) {
         let Some((removed, recent)) = self.split_for_compaction(keep_recent) else {
             return;
@@ -2431,31 +2243,11 @@ impl AgentSession {
 }
 
 /// The marker a mechanical summary puts where it omitted the span's middle.
-///
-/// The mechanical path makes no model call, so its summary is the span itself,
-/// bounded. Unlike the checkpoint instruction's marker, this text is read by
-/// the model continuing the turn, not by a summarizer.
 pub const MECHANICAL_OMISSION: &str = "[... the middle of the compacted history was omitted ...]";
 
 /// Render the mechanical summary for one folded span.
-///
-/// The budget goes to the span's INTENT and to its newest work. The host
-/// injects its per-turn context - the runtime snapshot, the time context and
-/// the workspace instructions - as a leading run of `Developer` rows ahead of
-/// the conversation. A head-only truncation spent every summary character on
-/// that context, so the reader's request, the first `User` row behind it, was
-/// folded away without ever reaching the summary, and the model went on with a
-/// "summary" that no longer said what it had been asked to do. Skipping the
-/// leading run starts the head slice at the history the summary exists to
-/// carry; the tail slice keeps the newest work.
-///
-/// Characters, not bytes, are the unit: the cap is a character budget, and a
-/// CJK span must not be cut mid-code-point.
 fn mechanical_summary(span: &[Message], max_chars: usize) -> String {
     let requests = render_carried_requests(span);
-    // The requests are half of what the model needs back, so when they are
-    // carried the traffic keeps half the cap; a request-free span still spends
-    // the whole cap on traffic.
     let traffic_cap = if requests.is_some() {
         max_chars / 2
     } else {
@@ -2470,11 +2262,6 @@ fn mechanical_summary(span: &[Message], max_chars: usize) -> String {
 }
 
 /// The traffic half of a mechanical summary: what happened, bounded.
-///
-/// User rows are deliberately absent: every one of them is carried verbatim by
-/// render_carried_requests, ahead of this text, so the character budget can
-/// never cut a request. This slice spends what is left on the head and the tail
-/// of the assistant/tool traffic, and says where it cut.
 fn mechanical_conversation(span: &[Message], max_chars: usize) -> String {
     // The leading developer run is host context, not history. It is
     // regenerated for the next request, so it must not eat the budget.
@@ -2521,10 +2308,6 @@ fn mechanical_conversation(span: &[Message], max_chars: usize) -> String {
 }
 
 /// Remove carried-requests blocks from rendered history.
-///
-/// The bullets are re-emitted at the head of the new summary, so leaving an old
-/// block in the traffic slice would spend the budget on it twice and could cut
-/// the very requests it lists.
 fn strip_carried_requests(text: &str) -> String {
     let open = "<carried-requests>";
     let close = "</carried-requests>";
@@ -2543,9 +2326,6 @@ fn strip_carried_requests(text: &str) -> String {
 }
 
 /// Render one folded message the way the mechanical summary reads it.
-///
-/// Unlike the checkpoint renderer, this text is the folded history as the model
-/// itself reads it, so a tool call keeps its arguments in one legible line.
 fn render_mechanical_message(message: &Message) -> String {
     match message {
         Message::System { content } => content.clone(),
@@ -2561,10 +2341,6 @@ fn render_mechanical_message(message: &Message) -> String {
 
 /// Rough token estimate for `text`: ASCII averages ~4 characters per token,
 /// while CJK and other non-ASCII characters average closer to one each.
-///
-/// The estimate intentionally runs a little high so a budget trips before the
-/// provider rejects the request. It is a heuristic for [`ContextBudget`],
-/// not a billing-grade count.
 pub fn estimate_tokens(text: &str) -> usize {
     let mut ascii = 0usize;
     let mut other = 0usize;
@@ -2617,10 +2393,6 @@ impl std::fmt::Write for CharCounts {
 }
 
 /// Token estimate for a [`Content`] without joining its text parts.
-///
-/// [`content_to_summary_string`] joins text parts with a single space; this
-/// mirrors that join by counting one extra ASCII separator per boundary, so
-/// the estimate is identical without allocating the joined string.
 fn estimate_content_tokens(content: &Content) -> usize {
     match content {
         Content::Text(text) => estimate_tokens(text),
@@ -2656,11 +2428,6 @@ pub struct CompactionReport {
 
 /// Send-side context budget: when the estimated outgoing prompt would exceed
 /// `max_tokens`, the oldest messages are compacted before the turn starts.
-///
-/// `max_tokens == 0` disables compaction entirely. [`AgentSession::compact`]
-/// folds dropped messages into one summary system message while callers keep
-/// their full transcript, so the budget is re-applied deterministically on
-/// every turn from the same history — nothing is ever destroyed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextBudget {
     /// Token ceiling for the estimated outgoing prompt (0 = never compact).
@@ -2696,9 +2463,6 @@ impl ContextBudget {
             .messages()
             .iter()
             .map(|msg| {
-                // Estimate over borrowed text: this runs on every turn, and a
-                // history full of tool results must not be copied just to be
-                // measured.
                 let body = match msg {
                     Message::System { content } | Message::Developer { content } => {
                         estimate_tokens(content)
@@ -2734,10 +2498,6 @@ impl ContextBudget {
     }
 
     /// Compact `session` when it is over budget, reporting what changed.
-    ///
-    /// Returns `None` when the budget is disabled, the session already fits,
-    /// or trimming had nothing left to remove (the process always converges:
-    /// each pass reduces the message count toward `keep_recent`).
     pub fn apply(&self, session: &mut AgentSession) -> Option<CompactionReport> {
         if !self.needs_compaction(session) {
             return None;
@@ -2788,21 +2548,7 @@ impl ReactSession for AgentSession {
     }
 
     /// Fold repeated tool results out of the request (issue #465).
-    ///
-    /// A conversation that reads the same file, lists the same directory or
-    /// re-runs the same command carries each identical body again in every
-    /// later request. The session keeps the newest copy and replaces the older
-    /// ones with a stub naming it, so the request loses the duplicate bytes
-    /// while every call and its answer stay paired and in order. The transcript
-    /// the reader sees is not this list: it is the host's own rows.
     fn age_context(&mut self, policy: &react::llm::AgeingPolicy) -> react::llm::AgeingReport {
-        // Three passes over one rule: a body the request does not need to carry
-        // again leaves, and every message keeps its place, its pairing and its
-        // framing. Results and tool schemas arrive as tool-result bodies, skills
-        // as the `<skill_content>` block a `/name` gesture attaches to a
-        // message. The first two folds are unconditional - a duplicate is
-        // information the request already has. The third ages a skill body the
-        // conversation stopped using, which only a policy asks for.
         let mut report = react::llm::fold_duplicate_results(&mut self.messages, policy);
         let skills = react::llm::fold_duplicate_skill_bodies(&mut self.messages, policy);
         report.folded += skills.folded;
@@ -2819,9 +2565,6 @@ impl ReactSession for AgentSession {
     }
 
     fn clear_reasoning(&mut self) {
-        // Reasoning is turn-local: a tool loop replays it inside the turn,
-        // never to a later turn. Keeping the transcript's display rows is the
-        // host's job; the session the engine reads must not carry them.
         self.messages
             .retain(|message| !matches!(message, Message::AssistantReasoning { .. }));
         self.update_metadata();
@@ -2877,11 +2620,6 @@ impl AgentReactContext {
     }
 
     /// Replace this task's activated-skill instruction block.
-    ///
-    /// Only one dynamic skill block exists per task: the runtime composes the
-    /// selected set (dependency-first, deduplicated, within budget) and the
-    /// block is replaced rather than appended. Static instructions are never
-    /// touched.
     pub fn set_skill_instructions(&mut self, instructions: String) {
         self.clear_skill_instructions();
         if instructions.trim().is_empty() {
@@ -2965,19 +2703,9 @@ impl ReactContext for AgentReactContext {
 
 /// The largest number of messages one running turn keeps queued for its next
 /// step.
-///
-/// The bound exists so a host that steers faster than the model steps cannot
-/// grow the turn without limit, but it must not be a product limit: a reader
-/// can queue a whole message list and steer it in one gesture, so this is a
-/// guard well above any queue a person builds between two steps. The
-/// reference's inbox is bounded by the session rather than by a constant.
 pub const MAX_STEER_DEPTH: usize = 64;
 
 /// One host message waiting for a running turn's next step.
-///
-/// The content is what the model receives - it is appended as a user turn at
-/// the point the step begins - and the ticket is the host's identity for the
-/// message, reported back when the step takes it.
 #[derive(Debug, Clone)]
 pub struct SteerMessage {
     /// What the model receives as a user turn.
@@ -2993,17 +2721,6 @@ struct SteerState {
 }
 
 /// A bounded mailbox between the host and a RUNNING turn.
-///
-/// The reference's `Agent::steer` puts a message on the session's next-step
-/// inbox and the loop takes it before deriving its next request. The BOS engine
-/// exposes the same point as `ReActApp::before_llm_call`, which runs at the top
-/// of every ReAct step (both the blocking and the streaming loop); this mailbox
-/// is what that hook drains.
-///
-/// It is a mailbox and not a session message because a message pushed while a
-/// request is in flight must not appear in THAT request: the drain happens
-/// before the next step derives its request, so the message lands in the next
-/// request and is recorded in the session at the point it was taken.
 #[derive(Default)]
 pub struct SteerMailbox {
     state: Mutex<SteerState>,
@@ -3016,9 +2733,6 @@ impl SteerMailbox {
     }
 
     /// Queue one message for the next step.
-    ///
-    /// Returns false - and queues nothing - when the mailbox already holds
-    /// [`MAX_STEER_DEPTH`] messages.
     pub fn push(&self, message: SteerMessage) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.queue.len() >= MAX_STEER_DEPTH {
@@ -3029,10 +2743,6 @@ impl SteerMailbox {
     }
 
     /// Take every queued message, oldest first.
-    ///
-    /// The sink, when one is installed, is told every ticket after the queue is
-    /// empty and outside the lock: a sink that calls back into the mailbox (or a
-    /// host that steers again from it) cannot deadlock the drain.
     pub fn take(&self) -> Vec<SteerMessage> {
         let (messages, sink) = {
             let mut state = self.state.lock().unwrap();
@@ -3050,10 +2760,6 @@ impl SteerMailbox {
     }
 
     /// Drop every queued message and return its ticket, oldest first.
-    ///
-    /// The host calls this when a turn ends before reaching another step: the
-    /// model never saw those messages, so they go back to the host's queue
-    /// instead of being lost with the turn.
     pub fn withdraw(&self) -> Vec<u64> {
         let mut state = self.state.lock().unwrap();
         state
@@ -3101,9 +2807,6 @@ impl AgentReActApp {
 
     /// Attach the generation-policy pipeline this app consults on the
     /// `before_llm_call` seam (issue #466).
-    ///
-    /// An app built by [`AgentReActApp::new`] alone consults no policy and
-    /// behaves exactly as it did before this seam existed.
     pub fn with_generation_policy(
         mut self,
         pipeline: Arc<crate::agent::generation::GenerationPipeline>,
@@ -3113,9 +2816,6 @@ impl AgentReActApp {
     }
 
     /// Attach the mailbox this app drains at the top of every step.
-    ///
-    /// An app built by [`AgentReActApp::new`] alone drains nothing and behaves
-    /// exactly as it did before steering existed.
     pub fn with_steers(mut self, steers: Arc<SteerMailbox>) -> Self {
         self.steers = Some(steers);
         self
@@ -3213,13 +2913,6 @@ impl ReActApp for AgentReActApp {
     }
 
     /// A steered message extends the turn instead of waiting for the next one.
-    ///
-    /// The engine asks this before it closes a step with no tool call. The
-    /// reference's loop does the same with `inbox.nextStep.length`: the turn
-    /// stays open, the next `before_llm_call` appends the message, and the
-    /// model answers it inside the SAME turn. Nothing is taken here - this is
-    /// only the keep-open decision, so a message pushed at the same instant
-    /// cannot be dropped by an answer that never reaches a step.
     fn has_pending_step_input(&self) -> bool {
         self.steers
             .as_ref()
@@ -3233,13 +2926,6 @@ impl ReActApp for AgentReActApp {
         session: &mut Self::Session,
         _context: &mut Self::Context,
     ) -> impl Future<Output = react::runtime::HookDecision> + Send {
-        // The host's steered messages become user turns HERE, at the top of the
-        // step and before the request is derived: a message pushed while the
-        // previous request streamed is carried by THIS request, and one pushed
-        // while this request streams waits for the next. This is the engine's
-        // equivalent of the reference's next-step inbox, and it runs through
-        // the same BeforeLlmCall hook a turn's own input passes, so any host
-        // policy on that hook sees the step either way.
         if let Some(steers) = &self.steers {
             for message in steers.take() {
                 session.push(Message::user(message.content));
@@ -3264,19 +2950,11 @@ impl ReActApp for AgentReActApp {
                     req.top_k = modified.top_k;
                 }
             }
-            // Issue #466: the generation-policy round runs HERE, on the one seam
-            // where a request can still be changed, after every plugin has had
-            // its say - so it reads, and under Adaptive rewrites, the values
-            // that will actually be sent. Observe only records, which is why it
-            // cannot alter a call. Off never enters here.
             if let Some(pipeline) = generation_policy.as_ref()
                 && pipeline.mode().is_active()
             {
                 let facts = crate::agent::generation::RequestFacts {
                     history_messages: messages.len(),
-                    // Provenance, capabilities and the allow-list are the
-                    // build's own facts, configured on the pipeline; the seam
-                    // only adds what is true of THIS request.
                     ..pipeline.facts()
                 };
                 pipeline.decide(req, &agent_name, &facts);
@@ -3396,11 +3074,6 @@ impl ReActApp for AgentReActApp {
         _session: &mut Self::Session,
         context: &mut Self::Context,
     ) -> impl Future<Output = react::runtime::HookDecision> + Send {
-        // A successful skill load already went through the task-scoped
-        // runtime, which planned, verified and composed the selected set. The
-        // block belongs in the request's instruction section, not in the
-        // transcript: a later task must not inherit it. The tool result keeps
-        // a short acknowledgement so the call still has an answer.
         if tool_name == "load_skill"
             && let Ok(value) = result
             && value.get("error").is_none()
@@ -3443,11 +3116,6 @@ impl ReActApp for AgentReActApp {
                     if modified.success {
                         *result = Ok(modified.result);
                     } else if result.is_ok() {
-                        // A plugin may turn a success into a failure, but it has
-                        // no class to give it. When the engine already holds a
-                        // classified failure, keep that error: replacing it with
-                        // the wrapper's rendered string stacked a "Tool error:"
-                        // prefix and flattened every class to `internal`.
                         *result = Err(ReactError::ToolError(
                             modified.error.unwrap_or_else(|| "Plugin error".to_string()),
                         ));
@@ -3496,9 +3164,6 @@ impl ReActApp for AgentReActApp {
         _session: &mut Self::Session,
         context: &mut Self::Context,
     ) -> impl Future<Output = ()> + Send {
-        // A finished task releases its skill block. The runtime is reset at
-        // the next run as well, so a cancellation that never reaches this hook
-        // cannot leak into a later task.
         context.clear_skill_instructions();
         let agent_name = self.agent_name.clone();
         let hooks = self.hooks.clone();
@@ -4131,10 +3796,6 @@ mod budget_tests {
     }
 
     /// The allocation-free part estimate must equal the joined-text one.
-    ///
-    /// [`ContextBudget::estimate_session`] runs on every turn,
-    /// so it counts text parts in place instead of building the joined string;
-    /// this pins the two accountings together.
     #[test]
     fn parts_estimate_equals_the_joined_text_without_joining() {
         let mut session = AgentSession::new();

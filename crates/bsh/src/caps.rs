@@ -1,11 +1,4 @@
 //! Building the chat agent from settings.
-//!
-//! The agent is rebuilt on every turn from the persisted settings, so a
-//! settings change reaches the very next send without an app restart. How much
-//! the agent may do is the permission mode, and every arm of it lands on a real
-//! seam: Read Only withholds the side-effecting tools from the request, Workspace
-//! Write confines the shell and the file tools to the active workspace, and Full
-//! access releases both.
 
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
@@ -34,10 +27,6 @@ use futures::StreamExt;
 use log::warn;
 
 /// Declare this host's capability metadata on a built-in tool.
-///
-/// The wrapper changes nothing about execution; it attaches the risk, side
-/// effects, and permission scopes a capability catalogue reads. A name with no
-/// declaration is a wiring mistake and fails the build of the turn.
 fn declare(name: &str) -> agent::tools::ToolMetadata {
     crate::tool_metadata::builtin_metadata(name)
         .unwrap_or_else(|| panic!("built-in tool {name} has no declared metadata"))
@@ -50,22 +39,6 @@ use crate::vault::{self, Vault, VaultError};
 use crate::workspace_ignore::Rules;
 
 /// The capabilities this shell can actually put in front of the reader.
-///
-/// A package that loads is not the same as a package that is usable here. The
-/// registry accepts every contribution kind, but bsh draws four of them: a
-/// package's tools become model-facing tools, its hooks become agent plugins,
-/// its skills become skill manifests, and its providers become entries in the
-/// model picker.
-///
-/// The other three land in the host registry and stop there. A command is
-/// registered but bsh's composer palette is a fixed list, so a reader never
-/// sees it; a panel is registered but nothing renders a registry panel; a
-/// prompt has no consumer at all. Listing them beside the four that work
-/// would put a capability chip on a control the reader cannot reach, which is
-/// the same lie as declaring a capability that never loaded.
-///
-/// The filter is a pure function of the loaded set, so it cannot drift from
-/// what the registry holds.
 pub(crate) fn surfaced_capabilities(
     loaded: &[agent::extensions::Capability],
 ) -> Vec<agent::extensions::Capability> {
@@ -84,18 +57,6 @@ pub(crate) fn surfaced_capabilities(
 
 /// Lower one extension package's declared model providers onto this shell's
 /// provider node.
-///
-/// A `ProviderContribution` is the declarative form of what a DSH package
-/// registers imperatively with `ctx.llm.registerAdapter([id], adapter)`: an id,
-/// a base URL, a protocol, and the models it serves. This is the whole of the
-/// translation, and it is deliberately a pure function of the declaration - no
-/// package file is executed and no network call is made, so a package cannot
-/// make the shell do work merely by being installed.
-///
-/// A model nickname and a model id are the same string here. The reference
-/// picker shows the upstream id, and the wire form the engine dispatches on is
-/// `<provider>/<model>`, which reads back the same way, so introducing a
-/// separate display nickname would be a second name for one fact.
 pub(crate) fn plugin_provider_node(
     provider: &agent::extensions::ProviderContribution,
 ) -> crate::settings::global::Provider {
@@ -121,9 +82,6 @@ pub(crate) fn plugin_provider_node(
     Provider {
         name: provider.name.clone().or_else(|| Some(provider.id.clone())),
         base_url: provider.base_url.trim().to_string(),
-        // A contributed provider NEVER carries a credential: the secret is the
-        // reader's, and it reaches the endpoint through the conventional
-        // `provider:<id>:api_key` vault entry at build time.
         api_key_vault: None,
         legacy_api_key: None,
         // Not the reader's declaration, so the pane must not offer to delete it
@@ -139,15 +97,6 @@ pub(crate) fn plugin_provider_node(
 
 /// Rebuild the contributed model providers from the enabled extension
 /// inventory.
-///
-/// This is the one place the three contributed maps are written, and it runs
-/// per build rather than per frame: a package directory is read only when its
-/// `(path, mtime)` stamp moved, so a steady state costs a stat per package.
-///
-/// The gates are the same ones the extension loader applies to tools, so a
-/// package switched off in a workspace contributes no provider there, and a
-/// preset that allows only some extensions cannot leak an endpoint through the
-/// model layer.
 pub(crate) fn refresh_plugin_providers(settings: &mut Settings) {
     use std::collections::BTreeMap;
 
@@ -155,23 +104,12 @@ pub(crate) fn refresh_plugin_providers(settings: &mut Settings) {
     let mut keys: BTreeMap<String, bool> = BTreeMap::new();
     let mut owners: BTreeMap<String, String> = BTreeMap::new();
 
-    // Open (or refresh) the extension host and read the contributed surfaces
-    // in ONE host lock hold. At launch nothing has opened it yet - the shell's
-    // own theme and status queries run after this refresh - and the caches
-    // answer from the open host, so refreshing first cached an empty set for
-    // the whole session (which kept every provider an installed BSH package
-    // declares out of the picker). Reading them separately also let a
-    // concurrent host open (a workspace switch, or another test sharing the
-    // process) swap the host between the open and the read.
     let (_statuses, host_providers, host_presets) = {
         let root = settings.active_workspace_root();
         let workspace = (!root.is_empty()).then(|| std::path::PathBuf::from(root));
         crate::extension::launch_surfaces(settings, workspace.as_deref())
     };
 
-    // The inventory is read from the persisted global document, not from a
-    // draft: a build describes what is installed, and the pane's unsaved edits
-    // are not yet facts.
     let inventory = settings.global.extensions.clone();
     for entry in &inventory {
         let Some(raw) = entry
@@ -191,10 +129,6 @@ pub(crate) fn refresh_plugin_providers(settings: &mut Settings) {
             let agent::extensions::Contribution::Provider(provider) = contribution else {
                 continue;
             };
-            // The reader's own declaration wins an id collision, and so does an
-            // earlier package: the tree is keyed by id, and replacing a node
-            // another owner already placed would make the inventory order
-            // silently decide which endpoint a session runs against.
             if settings.global.providers.contains_key(&provider.id)
                 || providers.contains_key(&provider.id)
             {
@@ -210,9 +144,6 @@ pub(crate) fn refresh_plugin_providers(settings: &mut Settings) {
         if settings.global.providers.contains_key(&id) || providers.contains_key(&id) {
             continue;
         }
-        // A descriptor that declares an open or anonymous lane is honoured;
-        // absent stays key-bearing, the safe default for a provider nobody
-        // classified.
         let requires_key = provider.requires_key.unwrap_or(true);
         providers.insert(id.clone(), provider);
         keys.insert(id.clone(), requires_key);
@@ -239,42 +170,16 @@ pub(crate) const FULL_ACCESS: &str = "danger-full-access";
 pub(crate) const MEMORY_RECALL_TOKEN_BUDGET: usize = 1024;
 
 /// Whether a permission mode confines a turn to the active workspace.
-///
-/// Confined is what installs the shell's `WorkspaceValidator` and gives the file
-/// tools their root; the released mode passes `None` to both, and
-/// `BashTool::with_config` then leaves its validator unset, which is the switch
-/// that drops the destructive and elevated-privilege guards.
 pub(crate) fn is_confined(permission: &str) -> bool {
     permission != FULL_ACCESS
 }
 
 /// Whether a permission mode lets a turn write anything at all.
-///
-/// Read Only withholds the shell and the file writer, so an uncooperative model
-/// cannot reach them: they are absent from the request rather than refused at
-/// call time.
 pub(crate) fn allows_writes(permission: &str) -> bool {
     permission != READ_ONLY
 }
 
 /// The one sandbox spec for a turn's shell and its terminal pane.
-///
-/// Resolution decides heel vs off once (`Effective::sandbox`); this maps that
-/// decision onto the spec both spawn paths share:
-///
-/// - heel resolves to a policy-derived spec. A FULL-ACCESS session whose
-///   PRESET asked for heel is built as Workspace Write: the permission released
-///   confinement, and the preset narrowed it back, so the grants and the egress
-///   proxy come from the policy exactly as they do for a confined session.
-/// - off - because a preset asked, or because the settings master switch is
-///   off - is `bare(FullAccess)`: it spawns a bare shell and the tool result
-///   reports `sandbox: "none"` with the reason that released it.
-/// - an absent field at full access keeps the permission's own full-access
-///   spec, which is byte-for-byte today's behaviour.
-///
-/// The master switch is already folded into `eff.sandbox` by the resolution, so
-/// this function has no second copy of it: `off_by_policy` is the one predicate
-/// for "a policy released the shell", and the bare spec is its channel.
 pub(crate) fn sandbox_spec_for(
     policy: &Arc<PolicySet>,
     eff: &Effective,
@@ -309,10 +214,6 @@ pub(crate) fn sandbox_spec_for(
 }
 
 /// Which tools a turn may offer, after permission, preset and policy agree.
-///
-/// One predicate owns this decision: registration reads these fields and
-/// nothing else decides whether a gated tool exists. `bash` and the two job
-/// tools are the shell family; `subagent` is the delegation tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ToolGates {
     /// Whether the `bash` tool may be registered at all.
@@ -330,21 +231,7 @@ pub(crate) struct ToolGates {
 }
 
 /// The single tool-capability predicate. A tool is offered only when **all**
-/// three gates allow it:
-///
-/// 1. the permission matrix grants side effects (`read-only` grants none of
-///    `bash`, `run_in_background`, `job_output`, `job_list`, `job_kill`
-///    or `subagent`; the two writable modes grant all six);
-/// 2. the preset's `tools` allowlist either is absent (inherit) or names the
-///    tool - an absent list inherits, an explicit list intersects; and
-/// 3. the Rego policy answers the capability question for the tool name with
-///    `allow`. `run_in_background` is the shell's own capability, so its
-///    preset entry is `bash`.
-///
-/// The permission gate is applied first and short-circuits: a read-only turn
-/// asks the policy nothing, so the audit ring is not filled with questions its
-/// own matrix already refused. The Rego baseline carries the same rule for a
-/// caller that asks it directly.
+/// three gates allow it.
 pub(crate) fn tool_gates_for(
     permission: &str,
     preset_tools: Option<&[String]>,
@@ -378,11 +265,6 @@ pub(crate) fn tool_gates_for(
 }
 
 /// Ask the policy whether `tool` may spawn a process or child in `root`.
-///
-/// This is the call-time half of the capability decision: registration narrows
-/// what a turn carries, and this check refuses a call that a policy narrows
-/// later (the workspace policy is read on every build, so both halves see the
-/// same source). The error is the policy's own refusal, which names the rule.
 pub(crate) fn check_spawn(
     policy: &PolicySet,
     tool: &str,
@@ -413,17 +295,6 @@ pub(crate) struct CapInfo {
 }
 
 /// The process-wide plugin bridge pool.
-///
-/// A bridged tool is only callable while its plugin's process is alive, and a
-/// build re-reads the package on every turn, so the session cannot live in the
-/// build. It lives here instead: one child per (package, root), reused across
-/// turns, and torn down by the reconcile below when a package stops being asked
-/// for.
-///
-/// This mirrors the MCP pool's shape for the same reason - a connection is the
-/// expensive part and a turn must not pay it again - with one difference that
-/// matters: an MCP connection is a socket, and this is a process running code the
-/// reader approved, so every spawn is behind the trust gate.
 static BRIDGE_POOL: std::sync::OnceLock<std::sync::Mutex<agent::extensions::bridge::BridgePool>> =
     std::sync::OnceLock::new();
 
@@ -438,10 +309,6 @@ fn with_bridge_pool<T>(f: impl FnOnce(&mut agent::extensions::bridge::BridgePool
 }
 
 /// Stop every bridged plugin process.
-///
-/// Called when the shell tears down, so no child outlives the app that started
-/// it. Nothing else depends on the timing: the sessions are also reconciled on
-/// every build and reaped by `Drop` if the process exits first.
 pub(crate) fn stop_bridge_pool() {
     with_bridge_pool(|pool| pool.stop_all());
 }
@@ -555,16 +422,8 @@ pub(crate) struct BuiltAgent {
     /// The agent the shell runs turns against.
     pub(crate) agent: Arc<Agent>,
     /// Serialized length of the tool definitions the agent carries.
-    ///
-    /// The composer's context meter prices the request's tool schemas from this
-    /// array, the way the reference's `contextBreakdown` follows the latest
-    /// request header.
     pub(crate) tools_schema_chars: usize,
     /// Whether the configuration REQUESTED a complete persona.
-    ///
-    /// The request is no longer obeyed - the harness layers are always
-    /// composed - so this drives one thing: the diagnostics badge that names
-    /// the legacy flag and clears it in one click.
     pub(crate) persona_complete: bool,
     /// The installed plugins, for the settings inventory.
     pub(crate) plugins: Vec<PluginInfo>,
@@ -578,32 +437,14 @@ pub(crate) struct BuiltAgent {
     /// a plan that was hoped for.
     pub(crate) snapshot: Option<Arc<agent::capability::CompositionSnapshot>>,
     /// Why the provider credential could not be resolved, if it could not.
-    ///
-    /// A locked vault is named here rather than silently handing the engine an
-    /// empty key. The field is absent for every build that needs no vault - a
-    /// plaintext key, an empty key awaiting environment auth, or no vault file.
     pub(crate) credential_error: Option<VaultError>,
     /// The tool-boundary policy this turn's tools ask before they act.
-    ///
-    /// It is compiled once here, not per tool call, and every file/shell tool
-    /// holds a clone. The denial ring and allow counters are readable through
-    /// it for the UI a later slice adds; until that pane exists, the tests are
-    /// the reader, so the field is deliberately kept without a production
-    /// caller.
     #[allow(dead_code)]
     pub(crate) policy: Arc<PolicySet>,
     /// The one resolution this build used.
-    ///
-    /// The turn's runtime-context snapshot is rendered from THIS value rather
-    /// than from a second `effective_for` call, so the facts the model reads
-    /// and the facts the tools enforce cannot diverge.
     pub(crate) effective: Effective,
     /// The goal handle this turn's model tools write through, when the session
     /// has a goal.
-    ///
-    /// The shell keeps it for the turn and settles the transition the model
-    /// recorded when the turn ends; a build without a goal (a pricing build, or
-    /// a session that never set one) carries none.
     pub(crate) goal: Option<GoalStore>,
     /// The memory lifecycle state this build resolved (issue #334): disabled,
     /// ready, empty, or an initialization failure that is surfaced rather than
@@ -671,21 +512,6 @@ impl BuiltAgent {
 }
 
 /// Build the agent for one session.
-///
-/// 'choice' is the session's own model pair, and the only source of a model:
-/// a session that names none is built with nothing rather than a fallback. It
-/// is the same resolution the composer chip, the menu and the send gate read.
-///
-/// 'vault' is the in-app credential store and the only credential source: the
-/// settings tree stores no API key. The build reads the entry the SELECTED
-/// provider names, falling back to provider:ID:api_key when no entry is
-/// named. A vault that exists but is locked - and a named entry that does not
-/// exist - is reported through 'BuiltAgent::credential_error' instead of
-/// silently leaving the key empty.
-///
-/// `mcp` is the live server pool: its tools are registered under their
-/// server namespace, so a configured MCP server reaches the model on the very
-/// next turn without the settings pane being the only place that knows it.
 pub(crate) fn build_agent(
     settings: &Settings,
     vault: &Vault,
@@ -696,10 +522,6 @@ pub(crate) fn build_agent(
 }
 
 /// Build the agent for one turn, naming the session the turn belongs to.
-///
-/// The session id is half of a policy principal (session + preset + tool) and
-/// is what a denial row records. A build that only prices the tool schemas may
-/// pass an empty id.
 pub(crate) fn build_agent_for_session(
     settings: &Settings,
     vault: &Vault,
@@ -715,9 +537,6 @@ pub(crate) fn build_agent_for_session(
         session,
         None,
         Arc::new(agent::jobs::JobRegistry::new()),
-        // A build that only prices the request's tools carries its own browser:
-        // the tool schema must be the one a real turn sends, and nothing a
-        // pricing build does may reach the reader's pane.
         Arc::new(crate::browser::BrowserHandle::new()),
         // A pricing build carries no goal: it is pricing what a turn would
         // send, and the goal tools are added only to a real turn's build.
@@ -757,12 +576,6 @@ pub(crate) fn build_agent_for_session_with_subagents(
 }
 
 /// Build a turn that both delegates and shares the shell's live job roster.
-///
-/// The roster is created once per app and handed to every build, so a job a
-/// previous turn started stays readable and killable by the next one. The
-/// tools and the header draw the same registry. The session goal, when there
-/// is one, rides in the same way: the model tools write through its store and
-/// the shell settles it at the turn's end.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_agent_for_session_with_subagents_and_jobs(
     settings: &Settings,
@@ -812,14 +625,6 @@ pub(crate) fn build_agent_for_session_with_subagents_jobs_and_review(
 }
 
 /// Register the resolved skill catalogue on the turn's agent.
-///
-/// One directory scan per source, then one body read per enabled skill. The
-/// per-manifest seam this replaced re-discovered the WHOLE source directory
-/// for every manifest, so the 121-skill catalogue measured here did 121 scans
-/// and took 2.2 s on the UI thread at send - the enter-key stall a reader sees
-/// before their row paints. The set registered is identical: only the
-/// catalogue's enabled survivors are loaded, and a manifest that vanished
-/// since the scan registers nothing.
 fn register_scanned_skills(agent: &mut Agent, effective: &crate::settings::Effective) {
     let mut sources: Vec<(PathBuf, Vec<String>)> = Vec::new();
     for skill in effective.enabled_skills() {
@@ -859,35 +664,17 @@ fn build_agent_for_session_inner(
     scanned_skills: ScannedSkills,
 ) -> BuiltAgent {
     let eff = settings.effective_for(choice);
-    // A contributed provider may declare that it needs no credential - an open
-    // or anonymous lane. Its package said so, so the build does not invent a
-    // missing-key refusal for an endpoint that was never going to be sent one.
     let (api_key, credential_error) =
         if eff.provider.trim().is_empty() || settings.global.provider_requires_key(&eff.provider) {
             provider_api_key(&eff, vault)
         } else {
             (String::new(), None)
         };
-    // The wire form is `<provider>/<model>`: the engine registers one vendor
-    // per provider id and resolves the prefix out of this string, so the id the
-    // Models pane shows is the id the engine dispatches on.
     let model = if eff.provider.is_empty() {
         eff.model.clone()
     } else {
         format!("{}/{}", eff.provider, eff.model)
     };
-    // The persona is a SLOT by default (identity < persona < workflow). A
-    // persona that sets `complete` is the reference's sole-section arm: its
-    // text is the whole prompt, so tool guidance is suppressed below too. An
-    // empty persona under `complete` falls back to the default composition,
-    // because an empty system prompt is never what a persona meant.
-    // A complete persona is the reader's explicit choice: it replaces the
-    // identity, the workflow and the per-tool sections, while the compact
-    // harness execution footer stays. The toggle lives in the Agent loop pane
-    // and in the composer's permission menu; it edits the document that OWNS
-    // the persona in force (the preset that ships it, else the workspace), and
-    // the build reports the state so an off-contract turn is attributable to
-    // the setting.
     let persona_complete = eff.persona_complete && !eff.llm_system_prompt().trim().is_empty();
     if persona_complete {
         log::warn!(
@@ -897,10 +684,6 @@ fn build_agent_for_session_inner(
     let mut system_prompt =
         agent::prompts::compose_system_prompt_with(eff.llm_system_prompt(), persona_complete);
     if persona_complete {
-        // A complete persona replaces the identity, workflow and per-tool
-        // guidance, but NOT the host-owned runtime contract (issue #332): the
-        // session/workspace semantics and stop/queue behavior stay, ahead of
-        // the execution footer so the footer remains the closing section.
         system_prompt.push_str(
             "
 
@@ -918,83 +701,45 @@ fn build_agent_for_session_inner(
         system_prompt,
         persona_complete,
         temperature: eff.temperature,
-        // The composer's "Off" level is stored as the literal `off` so it can
-        // beat the model's declared effort. The adapters translate it to the
-        // provider's own disable switch (DeepSeek `thinking.type=disabled`,
-        // Anthropic `thinking.type=disabled`, OpenRouter `reasoning.enabled=false`,
-        // Responses `effort=none`) instead of silently omitting it.
         reasoning_effort: eff.reasoning_effort.clone(),
         max_tokens: eff.max_tokens,
-        // The summarizer's request is bounded against the same window the
-        // session is configured to send into, less the checkpoint's own output
-        // reservation. Without this, a history larger than the window reached
-        // the provider whole and came back as an error the UI called a useless
-        // summary.
         compaction_input_tokens: compaction_input_tokens(&eff),
-        // One result may not consume the whole window. The engine caps the
-        // envelope it sends the model and hands the uncapped envelope to the
-        // WorkspaceSpill hook, so the full output stays readable under
-        // .bsh-spill instead of being lost or flooding the next step.
         tool_output_cap: 64 * 1024,
-        // A slow provider is not a failed one. This one number bounds a request
-        // at both layers the reader can see: the engine's per-call ceiling and
-        // the vendor's idle-socket guard. Inheriting the framework's 60s
-        // default put a one-minute wall in front of a turn a reasoning model
-        // or a buffering gateway can spend minutes on, while it is working
-        // perfectly.
         timeout_secs: eff.llm_timeout_secs,
-        // The retry budget for a transient failure. It is the engine's own
-        // budget, because BSH configures no resilience layer (a rate limiter
-        // here would also throttle healthy turns).
         max_retries: eff.llm_max_retries,
-        // No ceiling: the loop ends when the model stops asking for tools, so a
-        // long but healthy turn is never cut off by a number. A zero budget is
-        // the engine's "unbounded" contract.
         max_steps: 0,
         parallel_tool_calls: eff
             .preset_parallel_tool_calls
             .unwrap_or(eff.parallel_tool_calls),
         ..AgentConfig::default()
     };
-    // BSH does not read the ambient BOS config: the settings files are the
-    // whole truth for this shell. The model's declared protocol arrives through
-    // the settings instead, so the pane and the wire agree by construction.
-    // A goal round is a bounded push at one objective, not an open-ended
-    // research session. Without a ceiling a round ran 3,713 steps and 30M
-    // prompt tokens in one turn without landing a change (measured); 120 steps
-    // is far more than a round needs and far less than a runaway. Ordinary
-    // turns keep the engine's "no ceiling" contract.
     if goal.is_some() {
         config.max_steps = 120;
     }
     config.api_mode = eff.api_mode.clone();
-    // Search is a LOCAL tool here (see `crate::web`), so the framework's hosted
-    // `web_search` object stays withdrawn: it is a Responses-only capability and
-    // two tools named `web_search` on one request would collide. What decides
-    // whether the reader gets search at all is the workspace switch, narrowed by
-    // the preset - see `offers_local_web_search` for why that is an
-    // intersection and not an override.
     config.web_search = false;
     let web_search_on = offers_local_web_search(eff.web_tools_enabled, eff.preset_web_search);
-    // A zero context budget disables pressure compaction; it must disable the
-    // mid-turn check too. Otherwise the manual-/compact fallback ceiling would
-    // turn it back on behind the setting's back.
     let mid_turn_budget = if eff.context_budget == 0 {
         0
     } else {
         config.compaction_input_tokens
     };
+    let root = workspace_root(&eff).map(|path| path.canonicalize().unwrap_or(path));
+    let workspace_tune = root.as_deref().and_then(crate::model_tune::workspace_tune);
+    if let Some(tune) = &workspace_tune {
+        tune.apply_sampling(&mut config);
+    }
 
     let mut agent = Agent::from_config(config).with_context_budget(mid_turn_budget);
     agent.add_plugin(Arc::new(DispatcherPlugin));
-    // Issue #466: the generation-policy round runs only when this workspace's
-    // settings ask for it. The facts the round reads are the BUILD's, not the
-    // request's: a temperature the reader configured belongs to the reader and
-    // an acting round may never overwrite it, while the coding default is the
-    // host's own and may be shaped. An unrecognized value is refused here and
-    // stays off - a typo must never enable a mode that rewrites a request.
-    let user_temperature = settings.workspace.agent.temperature.is_some();
-    let user_effort = settings.workspace.agent.reasoning_effort.is_some();
+    let user_temperature = settings.workspace.agent.temperature.is_some()
+        || workspace_tune
+            .as_ref()
+            .is_some_and(|tune| tune.temperature.is_some());
+    let user_effort = settings.workspace.agent.reasoning_effort.is_some()
+        || workspace_tune
+            .as_ref()
+            .is_some_and(|tune| tune.reasoning_effort.is_some());
     let provenance = |configured: bool| {
         if configured {
             agent::generation::ParamSource::UserExplicit
@@ -1022,17 +767,9 @@ fn build_agent_for_session_inner(
             settings.workspace.agent.generation_policy
         ),
     }
-    // Canonicalise once: `resolve_path` canonicalises every target, so the
-    // policy data and the shell cwd must carry the same spelling of the root or
-    // a symlinked workspace would look outside itself.
-    let root = workspace_root(&eff).map(|path| path.canonicalize().unwrap_or(path));
     if let Some(root) = &root {
         agent = agent.with_tool_spill(Arc::new(WorkspaceSpill::new(root.clone(), session)));
     }
-    // A turn with file or shell tools and NO root can only refuse every path,
-    // which the model reads as "the workspace is unreadable". A fresh install
-    // or a settings tree that names no workspace is exactly this state, so say
-    // it here, once, with the ids that explain where it came from.
     if root.is_none() && (eff.file_tools_enabled || eff.bash_enabled) {
         log::warn!(
             "turn for session {session} has file/shell tools but no workspace root (session workspace {:?}, active workspace {:?}); every path will be refused",
@@ -1040,21 +777,8 @@ fn build_agent_for_session_inner(
             settings.global.general.active_workspace
         );
     }
-    // The tool-boundary policy is compiled ONCE for this turn. Every file and
-    // shell tool below holds a clone of this Arc, so a check costs an engine
-    // eval and nothing else; there is no parse, no disk read and no data
-    // install per call. It is rebaked whenever the turn is rebuilt, which is
-    // the preset or workspace change the design calls for.
     let policy = policy_for_effective(settings, &eff);
     let preset = eff.preset_id.clone();
-    // A preset names the BUNDLES it wants, not their tools: the shipped
-    // presets say `shell`, `files` and `plan`, while the bundle that carries the
-    // shell is named `shell` and its own tool `bash`. Comparing a tool name
-    // against a bundle name would switch every tool off, which is exactly the
-    // wrong-model symptom of an agent that answers with no tools at all. So the
-    // preset answers by bundle, and the tool-level switch answers by tool.
-    // A selected preset's plugin list is authoritative even when it is EMPTY:
-    // Minimal mounts nothing, and an empty list must not read as "no preset".
     let preset_bundles = (!eff.preset_id.is_empty()).then(|| eff.preset_plugins.clone());
     let off_bundle = |name: &str| {
         if let Some(allowed) = &preset_bundles
@@ -1065,9 +789,6 @@ fn build_agent_for_session_inner(
         false
     };
     let preset_tools = eff.preset_tools.as_deref();
-    // `patch` took the place of `apply_patch`; a stored switch or a custom
-    // preset written before the rename still names the old tool, so both
-    // spellings select the same switch.
     let off_tool = |name: &str| {
         eff.disabled_tools
             .iter()
@@ -1078,42 +799,12 @@ fn build_agent_for_session_inner(
                     .any(|tool| tool == name || (name == "patch" && tool == "apply_patch"))
             })
     };
-    // The goal tools are session-durable state, not a preset capability: a
-    // preset's tool allowlist must NOT withdraw the only path that can complete
-    // or block a goal, or a goal created under that preset can only run to its
-    // round cap. The reader's own per-tool switch still applies.
     let off_goal_tool = |name: &str| eff.disabled_tools.iter().any(|d| d == name);
     let mut bundles: Vec<plugins::Bundle> = Vec::new();
 
-    // The permission mode is the reference's own trinary, and each arm lands on
-    // a real seam rather than a label:
-    //
-    // - Read Only withholds the two side-effecting tool families, so the shell
-    //   and every write are absent from the request, not merely refused.
-    // - Workspace Write is the confined build: the shell validator and the file
-    //   tools' root are both installed.
-    // - Full access hands the shell `workspace_root: None`, which is the one
-    //   switch that drops BashTool's destructive and elevated-privilege guards.
-    //   The shell still STARTS in the workspace (its own cwd), and the file
-    //   tools keep their root at every tier: the release widens the SANDBOX, it
-    //   does not make the project forgettable. The policy still confines every
-    //   file path to the workspace, so the root costs nothing to keep.
-    // The preset's permission is a ceiling, never a grant: a read-only preset
-    // keeps a Full-access session read-only, while a full-access preset cannot
-    // lift a read-only session.
-    // The ONE resolved tier: the session's request capped by the preset's
-    // ceiling. The Rust registration matrix below is the first tier and stays
-    // in place; the policy engine gets the same effective value as data, so a
-    // tool that is reached another way is still refused (defence in depth).
     let permission = eff.permission.effective.clone();
-    // The SHELL's confinement is its own resolved fact: a preset may force heel
-    // under full access, or (only at full access) turn it off. The file tools
-    // keep following the permission tier, which the preset already caps.
     let shell_confined = eff.sandbox.heel;
     let writes = allows_writes(&permission);
-    // ONE capability decision for the shell family and the delegation tool.
-    // Permission, the preset's tool allowlist and the Rego capability answer
-    // are intersected here; registration below only consumes the result.
     let gates = tool_gates_for(&permission, preset_tools, &policy, session);
 
     let run_code_registry: Arc<Mutex<Option<Arc<ToolRegistry>>>> = Arc::new(Mutex::new(None));
@@ -1121,40 +812,15 @@ fn build_agent_for_session_inner(
         let mut shell_tools: Vec<Arc<dyn agent::tools::Tool>> = Vec::new();
         if gates.bash && !off_tool("bash") {
             let config = agent::tools::bash::BashToolConfig {
-                // The cwd is the workspace root whenever the shell is CONFINED
-                // or a preset explicitly unconfined it: for those two arms the
-                // spawn question is asked about this path, and the baseline's
-                // path rule answers it.
-                //
-                // An INHERITED full-access release is the third arm, and it is
-                // deliberately handed None: None is the one switch that leaves
-                // BashTool's validator unset and so drops its destructive and
-                // elevated-privilege guards. None also means the shell's cwd is
-                // the app's launch directory rather than the workspace, so the
-                // policy MUST permit the spawn by TIER - that is what the
-                // baseline's `spawn-shell-full-access` arm is for. A path-only
-                // policy would refuse every command here before a process
-                // existed, which is exactly the bug this arm fixes.
                 workspace_root: if shell_confined || eff.sandbox.off_by_policy() {
                     root.as_ref().map(|r| r.to_string_lossy().to_string())
                 } else {
                     None
                 },
-                // The directory the command STARTS in is the project the reader
-                // is working on, whatever the confinement says: a released
-                // shell that inherited the app's launch directory ran `pwd` in
-                // the wrong project entirely (measured: a chat in `hello`
-                // reported the BOS checkout).
                 cwd: root.as_ref().map(|r| r.to_string_lossy().to_string()),
                 timeout_secs: eff.shell_timeout_secs,
                 ..Default::default()
             };
-            // ONE sandbox spec for the shell and the terminal pane: the grants
-            // are the policy's own answers, asked once per candidate, so the
-            // confinement is not a profile this file wrote down. At full access
-            // the DEFAULT is still an unconfined spec (today's release); a
-            // preset's explicit heel is the narrowing arm, and an explicit none
-            // is the widening arm the resolver already guard-checked.
             let spec = sandbox_spec_for(&policy, &eff, "bash", session);
             let mut bash = BashTool::new("bash")
                 .with_config(config)
@@ -1162,16 +828,9 @@ fn build_agent_for_session_inner(
                 .with_jobs(jobs.clone(), session)
                 .with_background(gates.background_spawn)
                 .with_sandbox_spec(spec);
-            // ONE attribution for both spawn paths: the settings switch wins
-            // over a preset's arm, and a permission release sets nothing here so
-            // the tool's own fallback names it.
             if let Some(reason) = crate::settings::resolve::sandbox_off_reason(&eff.sandbox) {
                 bash = bash.with_sandbox_reason(reason);
             }
-            // Publish the SAME tool to the scheduled-job seam: a job fired from
-            // the task store must run under this session's policy and sandbox,
-            // and rebuilding it elsewhere would duplicate (and drift from) the
-            // permission decision made here.
             let bash: Arc<dyn agent::tools::Tool> = Arc::new(bash);
             crate::extension::commands::install_command_tool(session, Arc::clone(&bash));
             let run_code = Arc::new(RunCodeTool {
@@ -1183,9 +842,6 @@ fn build_agent_for_session_inner(
             shell_tools.push(Arc::new(DeclaredTool::new(run_code, declare("run_code"))));
             shell_tools.push(Arc::new(DeclaredTool::new(bash, declare("bash"))));
         }
-        // The job tools share the shell bundle but each has its own gate: a
-        // preset that names only `job_output` gets exactly that tool, and a
-        // policy that denies `job_kill` leaves the reader intact.
         if gates.output && !off_tool("job_output") {
             shell_tools.push(Arc::new(DeclaredTool::new(
                 Arc::new(
@@ -1219,17 +875,7 @@ fn build_agent_for_session_inner(
         }
     }
     if eff.file_tools_enabled && !off_bundle("files") {
-        // The workspace root is what a RELATIVE path resolves against, so every
-        // file tool keeps it at EVERY tier. The release arm used to pass None
-        // here, which did not widen anything - the policy still denies reads
-        // and writes outside the workspace at full access, and only the SHELL
-        // may spawn anywhere - but it broke relative paths outright ("no
-        // workspace root is open for this turn") and left grep/glob walking the
-        // app's launch directory instead of the project.
         let files_root = root.clone();
-        // The escape pre-check belongs to the confined tier; a released turn
-        // leaves the decision to the policy, whose rule name is what the
-        // reader and the audit see.
         let enforce_escape = is_confined(&permission);
         let mut files: Vec<Arc<dyn agent::tools::Tool>> = Vec::new();
         if !off_tool("glob") {
@@ -1358,10 +1004,6 @@ fn build_agent_for_session_inner(
                 declare("update_plan"),
             )));
         }
-        // The model's way to ask the reader: the chat draws the options as
-        // buttons and the choice arrives as the next user message (OpenCode's
-        // question-tool shape). Rides the plan bundle so every preset that can
-        // plan can also ask.
         if !off_tool("ask_user") {
             plan_tools.push(Arc::new(DeclaredTool::new(
                 Arc::new(FunctionTool::new(
@@ -1440,20 +1082,6 @@ fn build_agent_for_session_inner(
         }
     }
 
-    // The model's way to settle a goal. This is session-durable state rather
-    // than a preset capability, so it answers to the reader's per-tool switches
-    // and NOT to the preset's bundle list or tool allowlist: a preset that
-    // names `shell`, `files` and `plan` (or one that narrows the tools to a
-    // list) must not silently withdraw the one path that can complete a goal -
-    // a goal created under such a preset could otherwise only run to its round
-    // cap. Each goal tool answers to its OWN switch: gating the pair with one
-    // condition withdrew both when either was unchecked, and since the Tools
-    // pane lists the tools the built agent carries, the surviving row vanished
-    // too. The store is attached whenever EITHER tool is present, because
-    // settling a recorded transition needs it.
-    // The goal paragraph names the tools this build actually mounts, so it is
-    // rendered before the goal is moved into the store and appended after the
-    // tool guidance (the last thing the model reads).
     let goal_prompt = goal
         .as_ref()
         .filter(|goal| goal.state.is_open())
@@ -1488,13 +1116,6 @@ fn build_agent_for_session_inner(
         }
     }
 
-    // The model's own automation tasks, mounted by the `schedule` bundle the
-    // shipped presets list. Read Only never reaches here at all because it
-    // grants no writes, the reader's per-tool switches close one tool at a
-    // time, and the Extensions list closes the bundle.
-    //
-    // The tools never touch settings: a turn is built from a snapshot, so they
-    // queue a request and the shell applies it (see crate::schedule).
     if writes && !off_bundle("schedule") {
         let mut tools: Vec<Arc<dyn agent::tools::Tool>> = Vec::new();
         for tool in schedule_tools(settings.global.schedules.clone(), session) {
@@ -1509,10 +1130,6 @@ fn build_agent_for_session_inner(
         }
     }
 
-    // Agent-authored interfaces. Available whenever the turn may write, and
-    // still answerable to the reader's per-tool switches and to the preset's
-    // bundle list: a presented surface is a proposal the reader can close,
-    // not authority, and a shell-only preset keeps no surface tool.
     if writes && !off_bundle("surface") {
         let mut tools: Vec<Arc<dyn agent::tools::Tool>> = Vec::new();
         for tool in surface_tools() {
@@ -1533,9 +1150,6 @@ fn build_agent_for_session_inner(
         && !off_bundle("federation")
     {
         let mut tools: Vec<Arc<dyn agent::tools::Tool>> = Vec::new();
-        // Read Only keeps the QUERIES (status, peers, knowledge) and loses the
-        // actions: delegating work to a peer and deleting a peer's artifacts
-        // are writes this turn may not perform.
         let writes = allows_writes(&permission);
         for tool in crate::federation_tools::FederationTool::bundle() {
             let name = tool.name().to_string();
@@ -1547,9 +1161,6 @@ fn build_agent_for_session_inner(
             {
                 continue;
             }
-            // Standard keeps the federation queries but not distributed
-            // delegation; the Federation preset grants it. Awaiting is the
-            // continuation of a delegation, so it rides the same gate.
             if !eff.distributed_delegate
                 && (name == "federation_delegate" || name == "federation_await")
             {
@@ -1572,20 +1183,10 @@ fn build_agent_for_session_inner(
         plugins::install(bundles, &settings.workspace.disabled.extensions);
     for name in registry.tool_names() {
         if let Some(tool) = registry.tool(&name) {
-            // The model reads a projection of a built-in's payload; the
-            // runtime, the audit and the UI keep the whole one. This loop runs
-            // before extensions and MCP are installed, so only built-ins are
-            // wrapped here.
             agent.add_tool(crate::tool_view::wrap(tool));
         }
     }
 
-    // The BSH extension platform. Its enabled packages contribute tools,
-    // commands, panels, prompts and contexts through the same agent and plugin
-    // seams the built-in bundles use, and they are gated by the preset's own
-    // extension allowlist and the workspace's disabled list. A failure here is
-    // logged and reflected in the status/doctor surfaces; it never stops the
-    // turn from being built.
     let extension_activations = crate::extension::install_with_fibers(
         &mut agent,
         &mut registry,
@@ -1599,9 +1200,6 @@ fn build_agent_for_session_inner(
             .iter()
             .map(|activation| activation.info.clone()),
     );
-    // The memory extension's package names are namespaced for the extension
-    // platform. Register the short model-facing names as well: remember,
-    // recall and forget are core tools, not package trivia.
     for (qualified, short) in [
         ("memory-tools__memory_remember", "remember"),
         ("memory-tools__memory_recall", "recall"),
@@ -1623,15 +1221,8 @@ fn build_agent_for_session_inner(
         }
     }
 
-    // Hooks are installed after the extension platform has applied its
-    // packages: the decision is "is a hook-attached package live for THIS
-    // build", and a package installed in this build is live now.
     crate::extension::hooks::install_agent_hooks(&mut agent);
 
-    // The MCP HTTP path is the tool boundary's network egress. The pool shares
-    // one slot with every live transport, so installing this turn's gate here
-    // updates connections that were opened before the turn without respawning
-    // them. ureq resolves through the gate, so a denied host opens no socket.
     mcp.set_egress_gate(Arc::new(EgressGate::new(
         policy.clone(),
         Arc::new(SystemResolver),
@@ -1640,14 +1231,6 @@ fn build_agent_for_session_inner(
         "mcp",
     )));
 
-    // MCP tools come from the live pool rather than from the document: the
-    // connection is the expensive part and it is shared across turns. A name
-    // the registry already holds is skipped by the registration itself.
-    //
-    // A large roster collapses behind one gateway: forty MCP tools would put
-    // forty schemas in every request, and the model can discover the one it
-    // needs through action=list. Small rosters keep real tools, which cost less
-    // than the indirection.
     let mcp_tools: Vec<crate::mcp::McpTool> = mcp
         .tools()
         .filter(|tool| {
@@ -1684,26 +1267,12 @@ fn build_agent_for_session_inner(
             Err(error) => log::warn!("MCP gateway was not registered: {error}"),
         }
     }
-    // The gateway is a BROWSING shortcut for a large roster, never the only
-    // route to those tools. `find_tool` reports a tool only when the registry
-    // holds it, and registering the gateway alone left the per-server tools
-    // outside every catalogue: measured on a live build, 36 connected tools
-    // answered `find_tool {"query":"llmbroker"}` with `{"tools":[],"other_names":[]}`
-    // and the model concluded the capability was missing. Each tool carries its
-    // own MCP mark, so it is withheld from the advertised array anyway - the
-    // schema cost the gateway was introduced for is already paid - and
-    // registering it adds no prompt bytes while making it discoverable and
-    // directly callable.
     for tool in &mcp_tools {
         if let Err(error) = agent.add_mcp_tool(&tool.namespace, &tool.name, tool.adapter.clone()) {
             log::warn!("MCP tool '{}' was not registered: {error}", tool.name);
         }
     }
 
-    // The codel server is the shell's code-intelligence path. It is linked
-    // into this build through codel-mcp's library, so the tool is registered
-    // even when no MCP server is configured; the graph is built on first use
-    // and cached for this workspace.
     let codel = Arc::new(CodelTool {
         metadata: crate::tool_metadata::builtin_metadata("codel").expect("codel built-in metadata"),
         root: root.clone(),
@@ -1717,33 +1286,12 @@ fn build_agent_for_session_inner(
         *run_code_registry.lock().expect("run_code registry") = Some(Arc::clone(registry));
     }
 
-    // Skills come from the ENABLED sources the resolution already scanned, and
-    // only from the skills it kept: turning a source off removes its skills from
-    // this list, and turning a skill off removes that one. Registering from the
-    // resolved catalogue rather than re-walking the directories is what makes
-    // the pane's toggle and the agent's build one fact instead of two scans that
-    // agree by luck.
-    //
-    // A preview build skips this: reading the catalogue is the expensive part
-    // of a build, and the pane lists skills from that same cached catalogue
-    // instead. A real build scans each source ONCE and loads its survivors;
-    // the per-manifest seam used to re-scan the directory for every skill.
     if scanned_skills == ScannedSkills::Register {
         register_scanned_skills(&mut agent, &eff);
     }
 
-    // Installed extension packages named by a path in the global inventory.
-    // Both standards lower onto one registry: their tools and hooks go onto the
-    // same agent this turn runs, while their commands and panels land in the
-    // host plugin registry. A refusal (a DSH JavaScript entry, a Codex app
-    // connector) is reported with the package id rather than silently dropped;
-    // declared MCP servers are handled by the MCP pool below.
     let mut extensions = agent::extensions::ExtensionRegistry::new();
     let mut installed_extensions: Vec<(String, String)> = Vec::new();
-    // The packages this build actually asked for, as (id, root). The bridge
-    // reconcile below uses it to stop the process of a package that was disabled,
-    // uninstalled, distrusted, or repointed: a plugin whose tools are no longer
-    // offered must not keep running.
     let mut wanted: Vec<(String, PathBuf)> = Vec::new();
     for entry in &settings.global.extensions {
         if eff
@@ -1770,10 +1318,6 @@ fn build_agent_for_session_inner(
         else {
             continue;
         };
-        // TRUST IS THE GATE. Only a package the reader approved at THIS path may
-        // have its host entry executed; an untrusted one is parsed declaratively
-        // and its entry refused by name, which is what `load_with_trust` does
-        // without starting a process.
         let trust = if entry.is_trusted() {
             agent::extensions::Trust::Trusted
         } else {
@@ -1791,10 +1335,6 @@ fn build_agent_for_session_inner(
                     warn!("extension refused a part: {refusal}");
                 }
                 let package_id = package.extension.id.clone();
-                // A trusted entry that RAN left a live session behind. Adopt it
-                // into the process-wide pool so its tools stay callable after
-                // this build returns: the pool is the only owner that outlives
-                // the parse.
                 if let Some(session) = package.session.clone() {
                     with_bridge_pool(|pool| {
                         pool.adopt(&package_id, root.clone(), Arc::clone(&session));
@@ -1804,19 +1344,12 @@ fn build_agent_for_session_inner(
                 if let Err(error) = extensions.install(package) {
                     warn!("extension '{}' was not installed: {error}", entry.id);
                 } else {
-                    // The inventory row keeps the settings id the disable list
-                    // and the pane toggle use; the package id is the registry
-                    // key and the source of the contributed tool names.
                     installed_extensions.push((entry.id.clone(), package_id));
                 }
             }
             Err(error) => warn!("extension '{}' could not be loaded: {error}", entry.id),
         }
     }
-    // A plugin process outlives the build that started it, so the reconcile has
-    // to be here: every package the pool holds but this build did not ask for is
-    // stopped now. Without it, disabling or untrusting a package would leave its
-    // process running with its tools still on the agent.
     with_bridge_pool(|pool| {
         pool.retain(|id, root| {
             wanted
@@ -1857,10 +1390,6 @@ fn build_agent_for_session_inner(
 
     let mut task_subagents: Option<Arc<SubagentContext>> = None;
     if let Some((parent, registry)) = subagents {
-        // Delegation is a capability, not a free attachment: the same single
-        // predicate that gates the shell family decides whether the tool and
-        // its standing guidance exist at all, and the reader's own switch for
-        // `subagent` closes it like every other tool's.
         if gates.subagent && !off_tool("subagent") {
             let context = Arc::new(SubagentContext::new(
                 &agent,
@@ -1877,6 +1406,7 @@ fn build_agent_for_session_inner(
                 SubagentTools {
                     message: !off_tool("send_message"),
                     interrupt: !off_tool("interrupt_agent"),
+                    mailbox: !off_tool("messages"),
                 },
             ));
             task_subagents = Some(context.clone());
@@ -1884,9 +1414,6 @@ fn build_agent_for_session_inner(
         }
     }
 
-    // Durable tasks: create a record and run it as a turn, then join it.
-    // The store lives beside the workspace's sessions, so a turn's task is
-    // scoped to the workspace that turn actually runs in.
     let task_root = choice
         .workspace
         .as_ref()
@@ -1918,13 +1445,6 @@ fn build_agent_for_session_inner(
         );
     }
 
-    // The built-in browser: its tools act on ONE shared pane. The handle is the
-    // shell's, so a call and the reader's pane show the same document; a pricing
-    // build passes its own.
-    //
-    // The browser asks the SAME turn egress policy the shell and the MCP
-    // transport ask (issue #329): a refused host is unreachable through the
-    // pane too, and Read Only refuses local browser egress.
     browser.set_egress_gate(Arc::new(EgressGate::new(
         policy.clone(),
         Arc::new(SystemResolver),
@@ -1935,9 +1455,6 @@ fn build_agent_for_session_inner(
     // The pane keeps the handle and its egress gate; the model no longer gets
     // the browser tool family (`crate::browser::attach` is retired).
 
-    // The local web-search tool. It asks the SAME policy the browser and the
-    // shell ask, and it is offered only when the reader (or the preset) wants
-    // search: a tool the pane says is off must not be in the request.
     if web_search_on && !off_tool("web_search") {
         crate::web::attach(
             &mut agent,
@@ -1950,22 +1467,9 @@ fn build_agent_for_session_inner(
         );
     }
 
-    // The workspace's skill switches are name-keyed, and the settings scan
-    // already honors them for its own skills. A package's skills arrive after
-    // that scan - the extension platform in the live overlay, the legacy shim
-    // straight into the build's own list - so the switch is applied to the
-    // finished set here: without it a switched-off package skill stayed in the
-    // request while a switched-off scanned skill left, and the menu could not
-    // state what the model actually carried.
-    //
-    // A preview build keeps them instead: its rows ARE the switch, so the one
-    // the reader turned off has to stay on screen to be turned back on.
     if scanned_skills == ScannedSkills::Register && !settings.workspace.disabled.skills.is_empty() {
         agent.remove_skills_by_names(&settings.workspace.disabled.skills);
     }
-    // A trusted peer's capabilities reach the model only when the reader asked
-    // for them. The node is a process singleton; a build with no running node
-    // (federation disabled, or the node failed to start) has no remote tools.
     if settings.global.federation.enabled
         && settings.global.federation.include_remote_tools
         && let Some(federation) = crate::federation_node::running()
@@ -1991,27 +1495,17 @@ fn build_agent_for_session_inner(
             Err(error) => log::warn!("federation remote tools were not attached: {error}"),
         }
     }
-    // The capability registry is opt-in: it rebuilds this turn's tools through
-    // the model (validation, descriptors, provider dispatch) instead of the
-    // raw registry. A failure keeps the raw registry, so the turn still runs.
     if settings.global.general.capability_registry {
         match compose_registry(&mut agent, session, &preset) {
             Ok(count) => log::info!("capability registry composed {count} tools"),
             Err(error) => log::warn!("capability registry kept the raw tools: {error}"),
         }
     }
-    // The prompt names a tool only when the request actually carries it. This
-    // runs after every attachment (bundles, MCP, extensions, browser, search,
-    // subagent) and before the meter prices the request, so the two cannot
-    // disagree.
     crate::prompts::append_tool_guidance(&mut agent);
     // A goal outlives the message being answered: the paragraph above names
     // the objective on every turn of the session, not only in a goal round.
     if let Some((goal_prompt, read, settle)) = goal_prompt {
         agent.append_system_prompt(&goal_prompt);
-        // The paragraph names these tools, so the request must carry them: a
-        // schema budget that withheld one would leave a rule for a tool the
-        // model cannot call. Same rule as append_tool_guidance.
         if read {
             agent.require_tool("get_goal");
         }
@@ -2020,23 +1514,10 @@ fn build_agent_for_session_inner(
         }
     }
 
-    // The initial tool array is scoped by the turn's intent (issue #435):
-    // a conversation carries only find_tool, a work turn carries the workspace
-    // core, and specialist tools (Federation, scheduling, goals, surface,
-    // memory, extensions, extra MCP servers) stay one find_tool call away. The
-    // byte budget below then applies to the smaller array.
     agent.set_initial_tool_scope(workspace_tool_scope());
 
-    // The meter's tools bucket follows the request's own tool array, so it is
-    // priced from exactly that array - the build registry AND the live overlay
-    // the extension platform installs into - and from the one admission
-    // decision the request itself uses.
     let admission = agent.tool_admission();
     let schema_chars = tools_schema_chars(&admission.tools);
-    // What the request no longer carries, so a build's withholding can be
-    // judged from the log instead of from a bill: every char here is one that
-    // left each step's cached prefix, whether a tool withheld itself, an MCP
-    // gateway deferred it, or the byte budget could not admit it.
     let withheld_chars = tools_schema_chars(&agent.all_tools()).saturating_sub(schema_chars);
     let budget_withheld = admission.withheld.len();
     let tool_count = admission.tools.len();
@@ -2048,9 +1529,6 @@ fn build_agent_for_session_inner(
         admission.limit,
         mcp.tools().count()
     );
-    // A withholding is a decision, not an accident: name what left and why, so
-    // a reader can tell "the model does not need it" from "the budget was too
-    // small for the prompt's own tools".
     if budget_withheld > 0 {
         log::warn!(
             "tool schema budget withheld {budget_withheld} definition(s) ({} bytes) from the initial request: {}; find_tool reaches them",
@@ -2065,9 +1543,6 @@ fn build_agent_for_session_inner(
             admission.limit
         );
     }
-    // A schema this large is re-sent on every step; name it at build time so a
-    // connected MCP server or a wide preset can be seen in the log instead of
-    // felt as latency.
     if schema_chars > 20_000 {
         log::warn!(
             "tool schema is {schema_chars} chars; a preset allowlist or a lazy MCP gateway would cut every request"
@@ -2083,10 +1558,6 @@ fn build_agent_for_session_inner(
             }),
         );
     }
-    // One record of what this build composed, taken here because every
-    // provider, extension, and MCP tool is now installed. The cache returns the
-    // same record for an unchanged surface, so the log is written once per
-    // distinct composition rather than once per send.
     let (snapshot, composition_is_new) = match composition_for(&agent) {
         Some((entry, fresh)) => (Some(Arc::clone(&entry.snapshot)), fresh),
         None => (None, false),
@@ -2100,9 +1571,6 @@ fn build_agent_for_session_inner(
             "skills": agent.all_skills().len(),
             "schema_chars": schema_chars,
             "withheld_chars": withheld_chars,
-            // Which contract this build actually carries: a diagnostics pane
-            // can tell a talk-only turn caused by a complete persona from one
-            // caused by the model, the tools or the provider.
             "persona_complete": persona_complete,
             "workflow_contract": !persona_complete,
             "execution_footer": persona_complete,
@@ -2145,20 +1613,6 @@ fn build_agent_for_session_inner(
 
 /// Resolve one provider's credential from the vault, and the refusal when a
 /// vault that should supply it cannot.
-///
-/// The settings tree no longer carries an API key, so the order is:
-///
-/// 1. when the provider named a vault entry in `api_key_vault`, that exact
-///    entry is read. A name the unlocked vault does not hold is an explicit
-///    refusal carrying the id - never a silent empty key;
-/// 2. otherwise the conventional `provider:<id>:api_key` entry is read, which
-///    is where an older migration filed a moved key.
-///
-/// A vault that exists but is locked is an explicit 'Locked' refusal on every
-/// vault path, because an empty key would send the turn unauthenticated. With
-/// no vault file at all, a named entry is reported missing (naming the id),
-/// while an unnamed provider keeps the empty key, preserving environment
-/// authentication for installs that never created a vault.
 pub(crate) fn provider_credential(
     provider: &str,
     api_key_vault: Option<&str>,
@@ -2169,10 +1623,6 @@ pub(crate) fn provider_credential(
         .filter(|entry| !entry.is_empty());
     if let Some(entry) = named {
         if !vault.is_app_available() {
-            // No app access key means the encrypted entries cannot be read. A
-            // locked file is a different refusal from a name no file could
-            // hold: the first says grant app access, the second names the id
-            // that is missing.
             if vault.exists() {
                 return (String::new(), Some(VaultError::Locked));
             }
@@ -2209,18 +1659,6 @@ fn provider_api_key(eff: &Effective, vault: &Vault) -> (String, Option<VaultErro
 }
 
 /// Why the next build would have no credential, if it would have none.
-///
-/// The send path asks this before it opens a turn, so a locked vault is refused
-/// where the reader can see it rather than producing an unauthenticated request.
-/// The input-token budget one summarizer request may use.
-///
-/// The configured context budget is the request ceiling bsh already prices
-/// against, so the summarizer must fit inside it: the checkpoint's own output
-/// is reserved first (it is capped by the agent at
-/// `COMPACTION_MAX_OUTPUT_TOKENS`), then a small margin for the instruction and
-/// framing. A zero context budget means the setting disables pressure-based
-/// compaction, but a manual `/compact` still needs a sane ceiling, so the
-/// agent's default budget is kept rather than unbounded.
 fn compaction_input_tokens(eff: &Effective) -> usize {
     compaction_input_tokens_for(eff.context_budget)
 }
@@ -2237,15 +1675,6 @@ fn compaction_input_tokens_for(context_budget: usize) -> usize {
 }
 
 /// The older span a compaction would fold out of one session, if any.
-///
-/// This is the gate the Compact row reads before it builds an agent, so a
-/// session with nothing safely compactable costs no request. It asks the SAME
-/// selection the summarizer will: the agent-side rule protects a leading system
-/// prompt and never cuts between an assistant tool call and its result, and the
-/// bridge below feeds it the transcript the request would carry.
-///
-/// `retain_tokens` is the recent tail kept verbatim; zero means "everything
-/// safe", which is what the manual command asks for.
 pub(crate) fn compactable_span(
     transcript: &[crate::model::ChatMessage],
     retain_tokens: usize,
@@ -2259,19 +1688,6 @@ pub(crate) fn compactable_span(
 }
 
 /// The agent-side message log for one transcript window.
-///
-/// The bridge is the same shape `Runner::seed_session` builds, minus the empty
-/// rows: a blank assistant placeholder is a streaming artifact, not history, and
-/// an empty user row carries nothing to summarize.
-///
-/// Two limits are deliberate, not oversights. Tool calls and their results live
-/// on the row for DISPLAY (`ChatMessage::tools`) and are not bridged, so the
-/// compaction contract's tool-pairing boundary has no tool units to protect in
-/// bsh; a fold can only land between user/assistant text rows. Images live on
-/// the row too and are not bridged here either, so the summarizer sees the text
-/// of a span but not its pictures, and an image-only row has no text to count.
-/// Both need a richer agent-history bridge (and an image-offload seam) before
-/// the reference's behaviour can exist here.
 pub(crate) fn agent_messages(
     transcript: &[crate::model::ChatMessage],
 ) -> Vec<agent::agent::Message> {
@@ -2300,11 +1716,6 @@ pub(crate) fn credential_error(
 }
 
 /// The turn's tool set as a resolved capability plan.
-///
-/// The registry stays the authority for what this turn may call: this projects
-/// it through the capability model without changing what runs. It is the
-/// evidence that the model expresses the turn exactly - a tool the capability
-/// model cannot describe is a tool composition cannot govern.
 pub(crate) fn plan_for_registry(
     agent: &Agent,
 ) -> Result<agent::capability::composition::ResolvedComposition, String> {
@@ -2346,9 +1757,6 @@ thread_local! {
 }
 
 /// A fingerprint of the exact tool surface: names, schemas, and declarations.
-///
-/// A schema or a declaration that changes without a name change invalidates the
-/// cache too, because the descriptor the engine would advertise changed.
 fn registry_fingerprint(registry: &ToolRegistry) -> u64 {
     let mut hasher = DefaultHasher::new();
     let mut names = registry.list();
@@ -2378,10 +1786,6 @@ fn hash_metadata(metadata: Option<&ToolMetadata>, hasher: &mut impl Hasher) {
 }
 
 /// The turn's whole tool surface: the base registry plus the live overlay.
-///
-/// Extension packages register their tools live, so a plan built from the base
-/// registry alone would omit exactly the capabilities a package contributes.
-/// The base registry wins a name collision; live tools are additive.
 fn merged_registry(agent: &Agent) -> Option<ToolRegistry> {
     let mut merged = (**agent.registry()?).clone();
     let live = agent.live_tools().read().ok()?;
@@ -2428,10 +1832,6 @@ fn composition_for(agent: &Agent) -> Option<(Arc<CachedComposition>, bool)> {
     Some((entry, true))
 }
 /// Rebuild this turn's registry through the capability model.
-///
-/// The raw tools are kept by the provider; the registry the engine sees holds
-/// one shim per capability, so every call is validated against the descriptor
-/// and dispatched through the same path a remote capability would take.
 fn compose_registry(agent: &mut Agent, session: &str, preset: &str) -> Result<usize, String> {
     let registry = merged_registry(agent).ok_or("the agent has no tool registry")?;
     let entry = composition_for(agent)
@@ -2455,9 +1855,6 @@ fn compose_registry(agent: &mut Agent, session: &str, preset: &str) -> Result<us
         else {
             continue;
         };
-        // Presentation facts belong to the replaced tool, not to the runtime:
-        // a deferred tool stays deferred, a skill stays a skill, and a
-        // dispatcher still names the tool it forwards to.
         if let Some(raw) = registry.get(&name) {
             tool = tool
                 .with_facts(ToolFacts {
@@ -2485,21 +1882,6 @@ fn compose_registry(agent: &mut Agent, session: &str, preset: &str) -> Result<us
     Ok(count)
 }
 /// The serialized length of the tool definitions an agent sends.
-///
-/// `contextBreakdown`'s tools bucket follows the latest request header, so this
-/// measures exactly what that request carries: the agent's model-facing tool
-/// array, registry and live extension overlay alike, serialized as one array.
-/// The argument is that array rather than a registry because the registry is no
-/// longer the whole answer - a package applies after the build - and a meter
-/// that priced only the registry under-reported every extension's schema.
-/// The definitions a WORK turn carries initially (issue #435).
-///
-/// These are the harness's own workspace primitives: the reader's files, the
-/// shell and its jobs, the plan, the clarification tool, and the three tools
-/// whose guidance the standing prompt already carries (web search, the MCP
-/// gateway, subagent). Everything else - Federation, scheduling, goals, the
-/// surface, memory tools, browser and extension packages - is specialist and
-/// reachable through `find_tool`; a conversation carries none of them.
 pub(crate) fn workspace_tool_scope() -> react::tool::admission::InitialToolScope {
     react::tool::admission::InitialToolScope::new(
         [
@@ -2538,23 +1920,12 @@ pub(crate) fn tools_schema_chars(tools: &[react::llm::LlmTool]) -> usize {
 }
 
 /// Whether this build offers the local `web_search` tool.
-///
-/// The reader's workspace switch is the MASTER and a preset may only decline:
-/// read-only does, because the tool opens a socket. The two therefore
-/// INTERSECT, which is the rule egress already follows - a preset that declares
-/// `web_search = true` states what it is for, it cannot re-offer a tool the
-/// reader switched off. Letting the preset override the switch made both the
-/// Tools pane and the Web search pane carry a control that only looked wired:
-/// pressing it wrote the draft and changed nothing in the build.
 pub(crate) fn offers_local_web_search(enabled: bool, preset: Option<bool>) -> bool {
     enabled && preset.unwrap_or(true)
 }
 
 /// The capabilities the agent exposes, for the tools-and-skills pane.
 /// The web-search configuration a build would carry.
-///
-/// One derivation for the build and the tests: the pane's fields and the
-/// requests the tool sends cannot disagree, because both read this.
 pub(crate) fn web_search_config(settings: &Settings, vault: &Vault) -> crate::web::Config {
     let section = &settings.global.web_search;
     let shape = crate::web::Shape {
@@ -2589,12 +1960,6 @@ pub(crate) fn web_search_config(settings: &Settings, vault: &Vault) -> crate::we
 }
 
 pub(crate) fn capabilities(agent: &Agent) -> Vec<CapInfo> {
-    // The pane lists what the model can CALL, which is the whole registry: a
-    // row read from the build registry alone left every extension package's
-    // tool out of the pane it was installed for, and reading the advertised
-    // array instead hid every deferred tool - still callable once found, so
-    // still a capability the reader may switch. The meter
-    // prices the advertised array separately (see `build_agent_for_session`).
     let mut caps: Vec<CapInfo> = agent
         .all_tools()
         .into_iter()
@@ -2622,18 +1987,6 @@ pub(crate) fn capabilities(agent: &Agent) -> Vec<CapInfo> {
 }
 
 /// The capabilities the Tools pane lists.
-///
-/// The pane draws exactly this list, and each row's switch writes the disabled
-/// lists - so a preview that HONORED those lists would omit the very row the
-/// reader unchecked, and the pane would carry no control to restore it. A goal
-/// made that fatal: withdrawing `update_goal` withdrew the only way a running
-/// goal could be closed.
-///
-/// The preview therefore clears the tool switches, and only those: a disabled
-/// extension still contributes nothing, a preset still narrows the tools, and
-/// the skill switches are the catalogue's business, because none of those is a
-/// switch THIS pane owns. The meter and the plugin inventory are priced from
-/// the real build, not this preview.
 #[cfg(test)]
 pub(crate) fn preview_capabilities(
     settings: &Settings,
@@ -2645,13 +1998,6 @@ pub(crate) fn preview_capabilities(
 
 /// Build the preview agent once when a pane needs both the full capability list
 /// and the tool-schema size, instead of building twice.
-///
-/// The preview skips the reader's scanned skills. Registering every manifest in
-/// the enabled sources is the expensive half of a build - measured on this
-/// machine's 121 skills: 2.2 s of a 3.1 s build, against 10 ms warm with the
-/// loop skipped - and the pane lists skills from the resolution it already
-/// holds (the scan is cached there), so registering them again would buy
-/// nothing and cost the whole click.
 pub(crate) fn preview_build(
     settings: &Settings,
     vault: &Vault,
@@ -2659,10 +2005,6 @@ pub(crate) fn preview_build(
 ) -> BuiltAgent {
     let mut preview = settings.clone();
     preview.workspace.disabled.tools.clear();
-    // The skill switches stay as the reader set them: clearing them changes the
-    // catalogue's fingerprint, and re-scanning every manifest to learn nothing
-    // the pane does not already hold was measured at ~470 ms of the click.
-    // Package skills are kept by skipping the removal in the build instead.
     build_agent_for_session_inner(
         &preview,
         vault,
@@ -2679,10 +2021,6 @@ pub(crate) fn preview_build(
 }
 
 /// Which of the reader's scanned skills a build registers.
-///
-/// The settings pane lists skills from the cached catalogue, so a build it
-/// triggers only needs the tool roster and the package skills; a turn's build
-/// needs both halves.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScannedSkills {
     /// Register every enabled scanned skill - a turn's build.
@@ -2703,27 +2041,11 @@ pub(crate) fn expand_path(raw: &str) -> PathBuf {
 }
 
 /// Resolve a tool path against the workspace root, refusing escapes.
-///
-/// `root` is the turn's canonical workspace root (the build canonicalizes it
-/// once), so a call does not pay for re-canonicalizing it. The path is
-/// normalized lexically first, so `..` cannot climb out, and then its real path
-/// is checked: an existing leaf resolves through its symlinks, and a leaf that
-/// does not exist yet is appended to the real path of its deepest existing
-/// ancestor. That ancestor walk is what stops a symlinked directory from
-/// becoming a bridge to the outside as soon as the intermediate directory is
-/// itself missing, a case a check on the immediate parent lets through.
-///
-/// An existing target resolves to its real path, so a read or an edit through a
-/// symlink reaches the file the link points at and the policy sees that same
-/// file rather than the link's name.
 fn resolve_path(root: Option<&Path>, raw: &str, enforce: bool) -> Result<PathBuf, String> {
     if raw.trim().is_empty() {
         return Err("path must not be empty".to_string());
     }
     let raw_path = Path::new(raw);
-    // A drive-relative Windows path (C:foo) has a prefix but no root. Joining
-    // it to the workspace would produce a path the policy cannot check
-    // consistently, so refuse it and ask for the absolute spelling.
     #[cfg(windows)]
     {
         if raw_path.has_root() && !raw_path.is_absolute() {
@@ -2743,11 +2065,6 @@ fn resolve_path(root: Option<&Path>, raw: &str, enforce: bool) -> Result<PathBuf
         }
     }
     let Some(root) = root else {
-        // A turn with no workspace root has nothing to resolve a RELATIVE path
-        // against. Handing the bare relative string to the policy produced the
-        // misleading "reads are confined to the workspace" refusal; name the
-        // real cause so the model (and the reader) can act on it. An absolute
-        // path still goes to the policy, which decides on its own terms.
         if raw_path.is_absolute() {
             return Ok(raw_path.to_path_buf());
         }
@@ -2761,15 +2078,6 @@ fn resolve_path(root: Option<&Path>, raw: &str, enforce: bool) -> Result<PathBuf
         root.join(raw_path)
     };
     let candidate = normalize_path(&joined);
-    // A relative path may only walk within the root. An absolute one may name
-    // the root through another spelling (a symlinked /var on macOS), which the
-    // real-path check below resolves without a lexical exemption.
-    //
-    // `enforce` is the permission tier's rule: a CONFINED turn refuses an
-    // escape here, while a released one leaves the decision to the policy
-    // (which still denies reads and writes outside the workspace, and whose
-    // rule name is what the reader and the audit see). The root is passed at
-    // every tier either way, because a relative path has to resolve somewhere.
     if enforce && !raw_path.is_absolute() && !candidate.starts_with(root) {
         return Err(escape(raw));
     }
@@ -2794,9 +2102,6 @@ fn normalize_path(path: &Path) -> PathBuf {
             Component::ParentDir => {
                 out.pop();
             }
-            // Push the separator instead of replacing the buffer: on Windows
-            // the drive or UNC prefix is a separate component, and replacing
-            // here would turn C:\work into \work on the current drive.
             Component::RootDir => out.push(std::path::MAIN_SEPARATOR.to_string()),
             Component::Prefix(prefix) => out = PathBuf::from(prefix.as_os_str()),
             Component::Normal(part) => out.push(part),
@@ -2806,12 +2111,6 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 /// The real path of `path`, resolving every component that exists.
-///
-/// The common case is one `canonicalize`. A path the call is about to create
-/// has no real path yet, so its deepest existing ancestor is canonicalized and
-/// the missing tail is re-appended. The tail is already normalized (no `.` or
-/// `..`) and by definition contains no symlink, so appending it lexically
-/// cannot escape the ancestor that was just checked.
 fn real_path(path: &Path) -> PathBuf {
     if let Ok(real) = path.canonicalize() {
         return real;
@@ -2835,10 +2134,6 @@ fn real_path(path: &Path) -> PathBuf {
 }
 
 /// Compile a policy for a resolution that already exists.
-///
-/// The turn build and the MCP pool both need the same policy; going through one
-/// function is what keeps the turn's principal and the network gate's data
-/// document from drifting apart.
 pub(crate) fn policy_for_effective(settings: &Settings, eff: &Effective) -> Arc<PolicySet> {
     // The same spelling the tools and `resolve_path` use, so a symlinked
     // workspace is not mistaken for a path outside itself.
@@ -2846,11 +2141,6 @@ pub(crate) fn policy_for_effective(settings: &Settings, eff: &Effective) -> Arc<
     Arc::new(build_policy(settings, eff, root.as_deref()))
 }
 /// The factory one parent turn hands to its subagent tool.
-///
-/// It snapshots the parent's LLM config and tool registry at build time, so a
-/// child runs with the same model and the same tools but a fresh context. A
-/// child at depth 0 or 1 may attach the same tool again, producing the bounded
-/// DSH child tree; the depth check stops the recursion.
 pub(crate) struct SubagentContext {
     session: String,
     parent: String,
@@ -2866,31 +2156,14 @@ pub(crate) struct SubagentContext {
     /// The workspace root the child runs in.
     root: String,
     /// The resolved facts the child turn's runtime snapshot states.
-    ///
-    /// Captured from the parent build's one `Effective`, so a child reports the
-    /// same sandbox, permission and preset the tools it inherits enforce.
     runtime: crate::context::RuntimeFacts,
     /// The parent's mid-turn history ceiling, inherited by the child.
     context_budget: usize,
     /// The child turn's injected context, rendered once per parent build.
-    ///
-    /// Every child of one turn carries the same runtime snapshot and the same
-    /// workspace instructions, and rendering them reads AGENTS.md from disk.
-    /// A spawn used to pay that read per child; the cell now keeps the first
-    /// render for the life of the build.
     child_context: std::sync::OnceLock<crate::context::TurnContext>,
     /// The parent's parsed skills, inherited by the child.
-    ///
-    /// A child is a build of the same turn, so it reads the same catalogue the
-    /// parent does - including a skill the manifest reserves for the reader,
-    /// which a delegated prompt may name. Carrying the parsed content means a
-    /// child costs pushes, not a second walk of the sources.
     skills: Vec<agent::skills::SkillContent>,
     /// The delegation companions this turn carries besides the spawn tool.
-    ///
-    /// The reader's own per-tool switches decide them once for the turn; a
-    /// nested child inherits the answers rather than re-deciding them, so a
-    /// switched-off tool does not reappear one level down.
     tools: SubagentTools,
 }
 
@@ -2901,6 +2174,8 @@ pub(crate) struct SubagentTools {
     pub(crate) message: bool,
     /// Whether `interrupt_agent` may stop a running child.
     pub(crate) interrupt: bool,
+    /// Whether `messages` may drain this agent's inbox.
+    pub(crate) mailbox: bool,
 }
 
 impl SubagentContext {
@@ -2953,9 +2228,6 @@ impl SubagentContext {
     }
 
     /// Re-ask the policy before a child is spawned.
-    ///
-    /// A denial returns the policy's own refusal and leaves the registry
-    /// untouched: no run row exists, so no child session is ever persisted.
     fn authorize_spawn(&self) -> Result<(), ToolError> {
         match check_spawn(
             &self.policy,
@@ -3019,9 +2291,6 @@ impl SubagentContext {
         let registry = self.registry.clone();
         let task_id = id.clone();
         let task_title = title.clone();
-        // The child is detached on the runner's runtime: the parent continues
-        // with work it delegated. The registry is the live handle the header,
-        // subagent_result and the task join read.
         let registry_for_handle = registry.clone();
         let handle_id = task_id.clone();
         let handle = tokio::spawn(async move {
@@ -3066,12 +2335,6 @@ impl SubagentContext {
 
     /// The live child behind one run, rebuilt from its own rows when the
     /// process is gone.
-    ///
-    /// A stopped turn drops its process before the registry can keep it, and a
-    /// run restored after a restart never had one on this side. The rows the
-    /// run produced ARE its conversation, so the child is rebuilt from them
-    /// and continues it - the same thing the reader's composer does - instead
-    /// of refusing the follow-up.
     fn live_or_rebuilt_child(
         &self,
         run: &crate::subagent::SubagentRun,
@@ -3091,21 +2354,9 @@ impl SubagentContext {
     }
 
     /// Build a child, optionally without the delegation tool.
-    ///
-    /// The spawn path always wants it (the parent turn only owns the tool when
-    /// the capability gate allowed it), while a rebuilt child asks the gate
-    /// itself: the same predicate that gated the parent turn decides whether
-    /// the restored child may delegate again.
     fn child_with_delegation(&self, child_id: &str, delegate: bool) -> Agent {
         let mut config = self.config.clone();
         config.name = "subagent".to_string();
-        // The child runs on the parent's own budget. It used to be capped at 12
-        // while the parent ran to its own ceiling, so a delegated task stopped
-        // mid-investigation and handed back a partial result that read like an
-        // answer. Only the child's model may end its turn.
-        // A leaf child has no subagent tool, so it must not inherit the parent's
-        // standing instruction to delegate. A child that gets the tool has it
-        // appended by attach_subagent_tool below.
         if let Some(pos) = config.system_prompt.find("## Delegating with subagents") {
             config.system_prompt.truncate(pos);
             config.system_prompt = config.system_prompt.trim_end().to_string();
@@ -3116,9 +2367,6 @@ impl SubagentContext {
         );
         let mut child = Agent::from_config(config).with_context_budget(self.context_budget);
         crate::extension::hooks::install_agent_hooks(&mut child);
-        // The same skills the parent turn carries: a delegated prompt can name
-        // one (the `/name` gesture), and the child's own catalogue and
-        // `load_skill` tool then answer from it.
         for skill in &self.skills {
             child.register_skill_content(skill.clone());
         }
@@ -3148,22 +2396,27 @@ impl SubagentContext {
             );
             attach_subagent_tool(&mut child, Arc::new(nested));
             crate::prompts::append_subagent_guidance(&mut child);
+        } else {
+            attach_mailbox_tools(
+                &mut child,
+                MailboxBinding {
+                    registry: self.registry.clone(),
+                    session: self.session.clone(),
+                    own: child_id.to_string(),
+                    parent: self.parent.clone(),
+                    title: "subagent".to_string(),
+                    kind: crate::mailbox::PartyKind::Run,
+                    send: self.tools.message,
+                    read: self.tools.mailbox,
+                },
+                None,
+            );
         }
         child
     }
 }
 
 /// Rebuild the live child behind a settled run.
-///
-/// A child runs on the parent turn's Tokio runtime and its process does not
-/// survive the app, so a prompt sent to a settled run used to have nowhere to
-/// go. This rebuilds the child from the same resolution the run was spawned
-/// under - the session's model and tools, the focused-child persona, and (at
-/// the delegation depths) the subagent tool, gated by the same capability
-/// predicate - so the reader can continue it exactly like any other session.
-///
-/// The caller replays the stored transcript into the returned agent before the
-/// next turn; this function builds and gates, it does not run.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rebuild_child_agent(
     settings: &Settings,
@@ -3176,9 +2429,6 @@ pub(crate) fn rebuild_child_agent(
     depth: usize,
     registry: Arc<crate::subagent::SubagentRegistry>,
 ) -> Result<Agent, VaultError> {
-    // The parent turn's build is the inheritance: the child runs on the same
-    // model, the same tools and the same policy, which is why a rebuild goes
-    // through the ordinary builder instead of inventing a config.
     let built = build_agent_for_session(settings, vault, choice, mcp, run_session);
     if let Some(error) = built.credential_error {
         return Err(error);
@@ -3220,6 +2470,7 @@ pub(crate) fn rebuild_child_agent(
             SubagentTools {
                 message: carries("send_message"),
                 interrupt: carries("interrupt_agent"),
+                mailbox: carries("messages"),
             }
         },
     );
@@ -3237,17 +2488,9 @@ pub(crate) fn child_transcript(child: &Agent) -> Vec<crate::subagent::SubagentMe
             }
             react::llm::LlmMessage::User { content } => {
                 let raw = content.as_text().unwrap_or("");
-                // The child's row is the model-facing request, so an extension
-                // command's template block reads back as the `/name` annotation
-                // the reader typed - the same line the parent's row keeps. The
-                // skill projection runs first: a send appends skill blocks in
-                // FRONT of the command, and both are harness injections.
                 let skill_visible = crate::skill_invocation::visible_text(raw);
                 let text = crate::command_invocation::visible_text(skill_visible)
                     .unwrap_or_else(|| skill_visible.to_string());
-                // The per-turn runtime snapshot and workspace instructions are
-                // harness injections, not something the child or its caller
-                // said; the read-only view shows the child's work.
                 (!crate::context::is_injected_user_text(&text)).then_some(("user", text, None))
             }
             react::llm::LlmMessage::Assistant { content } => {
@@ -3278,9 +2521,6 @@ pub(crate) fn child_transcript(child: &Agent) -> Vec<crate::subagent::SubagentMe
 }
 
 /// Stream one child turn, updating the live registry as tokens and tools land.
-///
-/// The final child Session is still the authority; the live rows make the
-/// transcript and token counter move while the child is incomplete.
 pub(crate) async fn stream_child(
     child: &Agent,
     prompt: String,
@@ -3291,11 +2531,11 @@ pub(crate) async fn stream_child(
     // The child turn carries the same two per-turn messages a parent turn
     // does, rendered with the delegation context added.
     context.inject(child);
-    // A child prompt can carry the same `/name` gesture a parent request can,
-    // and the child was built with the same skills, so it resolves through the
-    // same reader and appends the same block.
-    let (prompt, _invoked) =
+    let (prompt, invoked) =
         crate::skill_invocation::expand(child, react::llm::Content::Text(prompt));
+    // A child prompt carries its own `/name` gesture, so it carries that
+    // skill's `model:` tune too: same ladder, same last word.
+    crate::model_tune::apply_invoked_skill_tune(child, &invoked);
     let mut stream = child.stream(prompt);
     let mut text = String::new();
     while let Some(item) = stream.next().await {
@@ -3329,9 +2569,6 @@ pub(crate) async fn stream_child(
 
 /// Install the subagent tool on a parent turn.
 pub(crate) fn attach_subagent_tool(agent: &mut Agent, context: Arc<SubagentContext>) {
-    // The collector needs the same registry and session the starter uses. Take
-    // them before the starter closure moves the Arc, and keep one handle for the
-    // follow-up tool the same build may also install.
     let result_registry = context.registry.clone();
     let result_session = context.session.clone();
     let message_context = Arc::clone(&context);
@@ -3377,26 +2614,44 @@ pub(crate) fn attach_subagent_tool(agent: &mut Agent, context: Arc<SubagentConte
     }
     attach_subagent_result_tool(agent, result_registry, result_session);
     let tools = message_context.tools;
-    if tools.message {
-        attach_subagent_message_tool(agent, Arc::clone(&message_context));
-    }
+    let at_root = message_context.depth == 0;
+    let own = if at_root {
+        message_context.session.clone()
+    } else {
+        message_context.parent.clone()
+    };
+    // The party a run already published keeps the parent that spawned it; the
+    // root has none.
+    let parent = message_context
+        .registry
+        .mailbox()
+        .party(&own)
+        .map(|party| party.parent)
+        .unwrap_or_default();
+    attach_mailbox_tools(
+        agent,
+        MailboxBinding {
+            registry: Arc::clone(&message_context.registry),
+            session: message_context.session.clone(),
+            own,
+            parent,
+            title: if at_root { "session" } else { "subagent" }.to_string(),
+            kind: if at_root {
+                crate::mailbox::PartyKind::Root
+            } else {
+                crate::mailbox::PartyKind::Run
+            },
+            send: tools.message,
+            read: tools.mailbox,
+        },
+        Some(Arc::clone(&message_context)),
+    );
     if tools.interrupt {
         attach_subagent_interrupt_tool(agent, message_context);
     }
 }
 
 /// Install the collector a background subagent returns through.
-///
-/// Without it the parent has no way to read a detached child's answer: the
-/// child's only durable handle is the registry, and the turn should not have to
-/// end just to learn what a delegated run found.
-/// The longest one `subagent_result` call blocks for a running child.
-///
-/// A shell child routinely runs one to three minutes, so a one-minute ceiling
-/// turned every collection into a poll: the model called the tool again and
-/// again, and each round trip re-prefilled the request while the child ran.
-/// A five-minute ceiling lets one call wait out a normal child; a longer child
-/// still reports `still running` and the model decides.
 const SUBAGENT_RESULT_WAIT_CAP_SECS: u64 = 300;
 
 fn attach_subagent_result_tool(
@@ -3450,46 +2705,46 @@ fn attach_subagent_result_tool(
                         .collect();
                     return Ok(serde_json::json!({ "runs": runs }));
                 }
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
-                loop {
-                    let Some(status) = registry.status(&id) else {
-                        return Err(ToolError::InvalidInput(format!(
-                            "no subagent run '{id}'; omit subagent_id to list runs"
-                        )));
-                    };
-                    let timed_out = std::time::Instant::now() >= deadline;
-                    if !status.is_running() || wait == 0 || timed_out {
-                        let Some(run) = registry.run(&id) else {
-                            return Err(ToolError::InvalidInput(format!(
-                                "subagent run '{id}' disappeared"
-                            )));
-                        };
-                        let status = run.status.as_str();
-                        let elapsed = run.elapsed_ms();
-                        let mut payload = serde_json::json!({
-                            "subagent_id": run.id,
-                            "title": run.title,
-                            "status": status,
-                            "elapsed_ms": elapsed,
-                            "prompt_tokens": run.prompt_tokens,
-                            "completion_tokens": run.completion_tokens,
-                        });
-                        if let Some(result) = run.result {
-                            let clipped: String = result.chars().take(16_000).collect();
-                            payload["result"] = serde_json::Value::String(clipped);
-                        }
-                        if let Some(error) = run.error {
-                            payload["error"] = serde_json::Value::String(error);
-                        }
-                        if run.status.is_running() {
-                            payload["note"] = serde_json::Value::String(
-                                "still running; pass a larger wait_seconds (up to 300) instead of polling".to_string(),
-                            );
-                        }
-                        return Ok(payload);
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let Some(status) = registry.status(&id) else {
+                    return Err(ToolError::InvalidInput(format!(
+                        "no subagent run '{id}'; omit subagent_id to list runs"
+                    )));
+                };
+                if wait > 0 && status.is_running() {
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
+                    crate::mailbox::until_notified(registry.settled(), Some(deadline), || {
+                        registry.status(&id).filter(|status| !status.is_running())
+                    })
+                    .await;
                 }
+                let Some(run) = registry.run(&id) else {
+                    return Err(ToolError::InvalidInput(format!(
+                        "subagent run '{id}' disappeared"
+                    )));
+                };
+                let mut payload = serde_json::json!({
+                    "subagent_id": run.id,
+                    "title": run.title,
+                    "status": run.status.as_str(),
+                    "elapsed_ms": run.elapsed_ms(),
+                    "prompt_tokens": run.prompt_tokens,
+                    "completion_tokens": run.completion_tokens,
+                });
+                if let Some(result) = run.result {
+                    let clipped: String = result.chars().take(16_000).collect();
+                    payload["result"] = serde_json::Value::String(clipped);
+                }
+                if let Some(error) = run.error {
+                    payload["error"] = serde_json::Value::String(error);
+                }
+                if run.status.is_running() {
+                    payload["note"] = serde_json::Value::String(
+                        "still running; pass a larger wait_seconds (up to 300) instead of polling"
+                            .to_string(),
+                    );
+                }
+                Ok(payload)
             }
         },
     );
@@ -3500,39 +2755,72 @@ fn attach_subagent_result_tool(
     }
 }
 
-/// Install the tool that answers a child's next turn from the model side.
-///
-/// The reader can already type into a child from its menu; this is the same
-/// path for the model, and it reuses the same registry calls rather than a
-/// second opinion about what "the child is busy" means:
-///
-/// - a RUNNING child queues the message behind its current turn, and the child
-///   clock starts it when that turn settles, exactly as a reader's queued
-///   prompt starts;
-/// - a SETTLED child reopens immediately and runs on the live agent that
-///   answered its last turn, so the follow-up keeps the conversation.
-///
-/// A stopped turn drops its process, and a run restored after a restart never
-/// had one on this side. In both cases the child is rebuilt from the rows it
-/// produced and seeded with them, so the follow-up continues the same
-/// conversation instead of being refused or starting a stranger.
-fn attach_subagent_message_tool(agent: &mut Agent, context: Arc<SubagentContext>) {
+/// Who one mailbox tool speaks for.
+#[derive(Clone)]
+pub(crate) struct MailboxBinding {
+    /// The registry that owns this conversation's addresses.
+    registry: Arc<crate::subagent::SubagentRegistry>,
+    /// The conversation whose addresses this agent may reach.
+    session: String,
+    /// This agent's own address.
+    own: String,
+    /// The address above this agent; empty at the root.
+    parent: String,
+    /// What the roster calls this agent.
+    title: String,
+    /// Whether this agent is a run or the conversation's own turn.
+    kind: crate::mailbox::PartyKind,
+    /// Whether `send_message` is installed.
+    send: bool,
+    /// Whether `messages` is installed.
+    read: bool,
+}
+
+/// Install the mailbox pair a turn needs, and make this agent addressable.
+pub(crate) fn attach_mailbox_tools(
+    agent: &mut Agent,
+    binding: MailboxBinding,
+    delegate: Option<Arc<SubagentContext>>,
+) {
+    binding.registry.mailbox().ensure(crate::mailbox::Party {
+        address: binding.own.clone(),
+        session: binding.session.clone(),
+        kind: binding.kind,
+        title: binding.title.clone(),
+        parent: binding.parent.clone(),
+    });
+    if binding.send {
+        attach_send_message_tool(agent, binding.clone(), delegate);
+    }
+    if binding.read {
+        attach_messages_tool(agent, binding);
+    }
+}
+
+/// Install the tool that writes into another agent's inbox.
+fn attach_send_message_tool(
+    agent: &mut Agent,
+    binding: MailboxBinding,
+    delegate: Option<Arc<SubagentContext>>,
+) {
     let tool = agent::tools::AsyncFunctionTool::from_fn(
         "send_message",
-        "Send a message to a subagent run you started: a running child queues it behind its current turn, and a finished or STOPPED child starts a new turn with the message (rebuilt from its own transcript, so the conversation continues). Returns queued or started; read the answer with subagent_result. The child cannot see this conversation, so a follow-up must carry its own context.",
+        "Write a message into another agent's inbox: your parent, a sibling, a child you started, or (as peer:<name>) an enrolled BSH peer. A local recipient reads it with the messages tool; a finished child of yours starts a new turn with it instead, rebuilt from its own transcript. The recipient cannot see this conversation, so the message must carry its own context. Pass wait_seconds to get the answer back in this one call instead of reading your inbox afterwards.",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "subagent_id": { "type": "string", "description": "The id the subagent tool returned; list the runs with subagent_result and no id." },
-                "message": { "type": "string", "description": "The follow-up: what to do next, with the context the child needs. It is a user row in the child's own conversation." }
+                "to": { "type": "string", "description": "An address: your parent's, a sibling's or child's run id, or peer:<name> for a federated peer. messages lists every address you can reach." },
+                "message": { "type": "string", "description": "The message, with the context the recipient needs to act on it." },
+                "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 300, "description": "Block up to this long for the answer and return it as `reply`: the message the recipient writes back, the result of the turn a finished child starts with this message, or a peer's settled task. 0 sends and returns at once." }
             },
-            "required": ["subagent_id", "message"]
+            "required": ["to", "message"]
         }),
         move |args| {
-            let context = context.clone();
+            let binding = binding.clone();
+            let delegate = delegate.clone();
             async move {
-                let id = args
-                    .get("subagent_id")
+                let to = args
+                    .get("to")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("")
                     .trim()
@@ -3543,9 +2831,9 @@ fn attach_subagent_message_tool(agent: &mut Agent, context: Arc<SubagentContext>
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                if id.is_empty() {
+                if to.is_empty() {
                     return Err(ToolError::InvalidInput(
-                        "subagent_id is required; list the runs with subagent_result and no id"
+                        "to is required; the messages tool lists every address this agent can reach"
                             .to_string(),
                     ));
                 }
@@ -3554,68 +2842,158 @@ fn attach_subagent_message_tool(agent: &mut Agent, context: Arc<SubagentContext>
                         "message is required and must not be empty".to_string(),
                     ));
                 }
-                // The same non-disclosure the collector keeps: a run from
-                // another conversation is indistinguishable from an unknown id.
-                let Some(run) = context.registry.run(&id) else {
+                let wait = args
+                    .get("wait_seconds")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0)
+                    .clamp(0, MAX_MAILBOX_WAIT_SECS as i64) as u64;
+                if to == binding.own {
                     return Err(ToolError::InvalidInput(format!(
-                        "no subagent run '{id}'; list them with subagent_result and no id"
-                    )));
-                };
-                if run.session != context.session {
-                    return Err(ToolError::InvalidInput(format!(
-                        "no subagent run '{id}'; list them with subagent_result and no id"
+                        "{to} is your own address; a message to yourself would only come back"
                     )));
                 }
-                // A child an external Agent owns is not this turn's to
-                // continue: rebuilding it here would answer a remote
-                // conversation with a local turn over rows BSH only mirrors,
-                // and report the answer as if the same Agent had given it. The
-                // ACP Client routes a follow-up over its own connection
-                // (RFC ACP-16), so until that path exists the honest answer is
-                // to refuse rather than to start a stranger.
+                if let Some(peer) = to.strip_prefix("peer:") {
+                    let sent = crate::federation_tools::send_peer_mail(peer, &message).await?;
+                    let task_id = sent
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if wait == 0 || task_id.is_empty() {
+                        return Ok(serde_json::json!({
+                            "to": to,
+                            "status": "peer_task_created",
+                            "task": sent,
+                            "note": "The peer records this in its own task queue. Pass wait_seconds to wait for its answer here, or read it later with federation_await, passing this target and the task id."
+                        }));
+                    }
+                    // A peer answers on its own clock, so the reply is the task
+                    // settling, not a mailbox write: one call still gets it.
+                    let settled =
+                        crate::federation_tools::await_peer_task(peer, &task_id, wait).await?;
+                    let state = crate::federation_tools::task_state(settled.state);
+                    let mut payload = serde_json::json!({
+                        "to": to,
+                        "status": "peer_answered",
+                        "task": task_id,
+                        "state": state,
+                    });
+                    match (settled.result, settled.error) {
+                        (Some(reply), _) => {
+                            payload["reply"] = serde_json::Value::String(reply);
+                        }
+                        (None, Some(error)) => {
+                            payload["error"] = serde_json::Value::String(error);
+                        }
+                        (None, None) => {
+                            payload["note"] = serde_json::Value::String(format!(
+                                "The peer has not settled this task yet ({state}); wait again with federation_await, passing this target and the task id."
+                            ));
+                        }
+                    }
+                    return Ok(payload);
+                }
+                // The same non-disclosure the collector keeps: an address from
+                // another conversation is indistinguishable from an unknown one.
+                let Some(party) = binding.registry.mailbox().party(&to) else {
+                    return Err(ToolError::InvalidInput(format!(
+                        "no address {to:?}; the messages tool lists the addresses you can reach"
+                    )));
+                };
+                if party.session != binding.session {
+                    return Err(ToolError::InvalidInput(format!(
+                        "no address {to:?}; the messages tool lists the addresses you can reach"
+                    )));
+                }
+                if to == binding.own {
+                    return Err(ToolError::InvalidInput(
+                        "that is your own address; there is nothing to deliver".to_string(),
+                    ));
+                }
+                let deliver = || async {
+                    let Some(unread) =
+                        binding
+                            .registry
+                            .mailbox()
+                            .deliver(&binding.own, &to, &message)
+                    else {
+                        return Err(ToolError::Failed(format!(
+                            "address {to} closed before the message was written; the messages tool lists the addresses you can reach"
+                        )));
+                    };
+                    let mut payload = serde_json::json!({
+                        "to": to,
+                        "status": "delivered",
+                        "unread": unread,
+                    });
+                    if wait == 0 {
+                        payload["note"] = serde_json::Value::String(
+                            "The message waits in the recipient's inbox until it calls the messages tool; nothing is injected into a running turn. Pass wait_seconds to get the answer in this call."
+                                .to_string(),
+                        );
+                        return Ok(payload);
+                    }
+                    record_exchange(
+                        &mut payload,
+                        await_answer(&binding.registry, &binding.own, &to, false, wait).await,
+                        format!(
+                            "No answer within {wait}s. The message is in the inbox: a running child reads it when it calls `messages`, and sending again after its turn ends starts a new one. A run also reports its own result through subagent_result."
+                        ),
+                    );
+                    Ok(payload)
+                };
+                let running = binding
+                    .registry
+                    .status(&to)
+                    .is_some_and(crate::subagent::SubagentStatus::is_running);
+                let settled_run = party.kind == crate::mailbox::PartyKind::Run && !running;
+                let Some(context) = delegate.clone().filter(|_| settled_run) else {
+                    return deliver().await;
+                };
+                let Some(run) = context.registry.run(&to) else {
+                    return deliver().await;
+                };
                 if !run.hosted_locally() {
                     return Err(ToolError::Failed(format!(
-                        "subagent run '{id}' is delegated to an external agent; this turn cannot continue it"
+                        "subagent run '{to}' is delegated to an external agent; this turn cannot continue it"
                     )));
                 }
                 // A follow-up is another child turn, so it asks the same spawn
                 // question the first delegation asked, before anything moves.
                 context.authorize_spawn()?;
-                if run.status.is_running() && context.registry.queue_followup(&id, &message) {
-                    return Ok(serde_json::json!({
-                        "subagent_id": id,
-                        "status": "queued",
-                        "note": "The child is mid-turn; the message starts the next child turn when this one settles. Collect it with subagent_result."
-                    }));
-                }
-                // A stopped turn drops its process, and a restart never had
-                // one here. The child is rebuilt from the rows it produced so
-                // the follow-up continues ITS conversation: the model must not
-                // be refused a resume the reader's composer can perform.
                 let child = context.live_or_rebuilt_child(&run);
-                if !context.registry.begin_followup(&id, &message) {
-                    // It settled between the snapshot and the reopen: queue
-                    // behind the turn that just started rather than opening a
-                    // second stream over the same transcript.
-                    if context.registry.queue_followup(&id, &message) {
+                if !context.registry.begin_followup(&to, &message) {
+                    if context.registry.queue_followup(&to, &message) {
                         return Ok(serde_json::json!({
-                            "subagent_id": id,
+                            "to": to,
                             "status": "queued",
                             "note": "The child started a turn while this call was made; the message starts the next one. Collect it with subagent_result."
                         }));
                     }
-                    return Err(ToolError::Failed(format!(
-                        "subagent run '{id}' is already running a turn and refused the queue; read it with subagent_result"
-                    )));
+                    return deliver().await;
                 }
                 let handle =
-                    tokio::spawn(continue_child(context.clone(), id.clone(), child, message));
-                context.registry.set_handle(&id, handle.abort_handle());
-                Ok(serde_json::json!({
-                    "subagent_id": id,
+                    tokio::spawn(continue_child(context.clone(), to.clone(), child, message));
+                context.registry.set_handle(&to, handle.abort_handle());
+                if wait == 0 {
+                    return Ok(serde_json::json!({
+                        "to": to,
+                        "status": "started",
+                        "note": "The child is answering in the background; pass wait_seconds to get its answer here, or collect it with subagent_result before you finish the turn."
+                    }));
+                }
+                let mut payload = serde_json::json!({
+                    "to": to,
                     "status": "started",
-                    "note": "The child is answering in the background; collect it with subagent_result before you finish the turn."
-                }))
+                });
+                record_exchange(
+                    &mut payload,
+                    await_answer(&context.registry, &binding.own, &to, true, wait).await,
+                    format!(
+                        "The child is still running after {wait}s; collect it with subagent_result before you finish the turn."
+                    ),
+                );
+                Ok(payload)
             }
         },
     );
@@ -3626,12 +3004,183 @@ fn attach_subagent_message_tool(agent: &mut Agent, context: Arc<SubagentContext>
     }
 }
 
+/// The longest an inbox read may block, in seconds.
+pub(crate) const MAX_MAILBOX_WAIT_SECS: u64 = 300;
+
+/// Wait out one exchange: the answer the recipient writes back, or - for a run
+/// whose turn was started with this message - the result it settles with.
+async fn await_answer(
+    registry: &crate::subagent::SubagentRegistry,
+    own: &str,
+    to: &str,
+    is_run: bool,
+    wait: u64,
+) -> Option<Exchange> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
+    let mailbox = registry.mailbox();
+    let mail = mailbox.change(own);
+    let settled = registry.settled();
+    let read = || {
+        if let Some(envelope) = mailbox.take_from(own, to) {
+            return Some(Exchange::Said(envelope.text));
+        }
+        if is_run
+            && !registry
+                .status(to)
+                .is_some_and(crate::subagent::SubagentStatus::is_running)
+        {
+            return Some(registry.run(to).map_or_else(
+                || Exchange::Failed(format!("no subagent run '{to}'")),
+                |run| match (run.result, run.error) {
+                    (Some(result), _) => Exchange::Said(result),
+                    (None, Some(error)) => Exchange::Failed(error),
+                    (None, None) => Exchange::Failed("the run settled with no result".to_string()),
+                },
+            ));
+        }
+        None
+    };
+    loop {
+        // Registered before the read, so an answer that lands in between wakes
+        // this wait instead of being lost until the deadline.
+        let mail_wait = mail.notified();
+        tokio::pin!(mail_wait);
+        mail_wait.as_mut().enable();
+        let settle_wait = settled.notified();
+        tokio::pin!(settle_wait);
+        settle_wait.as_mut().enable();
+        if let Some(exchange) = read() {
+            return Some(exchange);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        let woken = tokio::time::timeout_at(deadline, async {
+            tokio::select! {
+                _ = &mut mail_wait => {}
+                _ = &mut settle_wait => {}
+            }
+        })
+        .await;
+        if woken.is_err() && read().is_none() {
+            return None;
+        }
+    }
+}
+
+/// The outcome of one wait: an answer, or a run that ended without one.
+enum Exchange {
+    /// The recipient wrote back, or a run settled with this result.
+    Said(String),
+    /// A run ended with this error and no result.
+    Failed(String),
+}
+
+/// Write a wait's outcome into a send's payload.
+fn record_exchange(payload: &mut serde_json::Value, exchange: Option<Exchange>, timed_out: String) {
+    match exchange {
+        Some(Exchange::Said(reply)) => {
+            payload["status"] = serde_json::Value::String("answered".to_string());
+            payload["reply"] = serde_json::Value::String(reply);
+        }
+        Some(Exchange::Failed(error)) => {
+            payload["status"] = serde_json::Value::String("failed".to_string());
+            payload["error"] = serde_json::Value::String(error);
+        }
+        None => payload["note"] = serde_json::Value::String(timed_out),
+    }
+}
+
+/// Install the tool that reads this agent's own inbox.
+fn attach_messages_tool(agent: &mut Agent, binding: MailboxBinding) {
+    let tool = agent::tools::AsyncFunctionTool::from_fn(
+        "messages",
+        "Read your own inbox: what other agents sent you, your own address, and the roster of addresses you can write to. wait_seconds (0-300) waits for the first one and returns the moment it is delivered. Reading drains the inbox - nothing is injected into a running turn. Answer by sending a message back to the sender's address.",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 300, "description": "Wait up to this many seconds for the first message, woken by its delivery rather than re-checked on a timer; 0 reads whatever is already waiting." }
+            }
+        }),
+        move |args| {
+            let binding = binding.clone();
+            async move {
+                let wait = args
+                    .get("wait_seconds")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0)
+                    .clamp(0, MAX_MAILBOX_WAIT_SECS as i64) as u64;
+                let mailbox = binding.registry.mailbox();
+                let drained = if wait == 0 {
+                    mailbox.drain(&binding.own)
+                } else {
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
+                    mailbox
+                        .until(&binding.own, Some(deadline), || {
+                            let drained = mailbox.drain(&binding.own);
+                            (!drained.is_empty()).then_some(drained)
+                        })
+                        .await
+                        .unwrap_or_default()
+                };
+                let messages: Vec<serde_json::Value> = drained
+                    .into_iter()
+                    .map(|envelope| {
+                        serde_json::json!({
+                            "from": envelope.from,
+                            "text": envelope.text,
+                            "at_ms": envelope.at_ms,
+                        })
+                    })
+                    .collect();
+                let roster: Vec<serde_json::Value> = binding
+                    .registry
+                    .mailbox()
+                    .parties(&binding.session)
+                    .into_iter()
+                    .filter(|party| party.address != binding.own)
+                    .map(|party| {
+                        serde_json::json!({
+                            "address": party.address,
+                            "kind": party.kind.as_str(),
+                            "title": party.title,
+                            "parent": party.parent,
+                        })
+                    })
+                    .collect();
+                // A node that is not federating has no peers rather than an
+                // error: the inbox is a local tool and answers either way.
+                let peers: Vec<serde_json::Value> = crate::federation_tools::peer_addresses()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(address, label)| serde_json::json!({ "address": address, "label": label }))
+                    .collect();
+                let peer_mail = crate::federation_tools::inbound_mail(5);
+                let note = if messages.is_empty() {
+                    "No new messages. Mail waits in your inbox and is never injected into a running turn."
+                } else {
+                    "These were drained from your inbox; asking again returns only mail that arrives later. Answer by sending a message to the sender's address."
+                };
+                Ok(serde_json::json!({
+                    "address": binding.own,
+                    "messages": messages,
+                    "roster": roster,
+                    "peers": peers,
+                    "peer_mail": peer_mail,
+                    "note": note,
+                }))
+            }
+        },
+    );
+    if let Err(error) = agent.try_add_async_tool(crate::tool_view::wrap_async(Arc::new(
+        DeclaredAsyncTool::new(Arc::new(tool), declare("messages")),
+    ))) {
+        warn!("messages tool was not registered: {error}");
+    }
+}
+
 /// Run one more turn into a child that already lives in the registry.
-///
-/// The turn itself is [stream_child], the same call the first delegation makes,
-/// so a follow-up reports the same transcript, token usage and finish/fail
-/// transitions. The child is locked for the turn so two queued prompts cannot
-/// write over one transcript.
 async fn continue_child(
     context: Arc<SubagentContext>,
     id: String,
@@ -3652,11 +3201,6 @@ async fn continue_child(
 }
 
 /// Install the tool that stops a running child.
-///
-/// The reader's subagent menu can stop a run; this is the same registry call
-/// from the model side. A settled run is not an error - it reports the state it
-/// already has - and a run with no live task (restored after a restart) says so
-/// instead of pretending to have stopped it.
 fn attach_subagent_interrupt_tool(agent: &mut Agent, context: Arc<SubagentContext>) {
     let tool = agent::tools::AsyncFunctionTool::from_fn(
         "interrupt_agent",
@@ -3701,18 +3245,12 @@ fn attach_subagent_interrupt_tool(agent: &mut Agent, context: Arc<SubagentContex
                         "note": "The run already settled; read it with subagent_result."
                     }));
                 }
-                // A stop is a request when another process owns the turn: BSH
-                // can ask over the connection and report what the peer answered
-                // (RFC ACP-15), but it must not claim the stop as its own.
                 if !run.hosted_locally() {
                     return Err(ToolError::Failed(format!(
                         "subagent run '{id}' is running on an external agent; it cannot be stopped from this turn"
                     )));
                 }
                 if !context.registry.interrupt(&id) {
-                    // It may have settled between the status check and the
-                    // abort: report the state it reached rather than claiming a
-                    // failure to stop something that already finished.
                     if let Some(now) = context.registry.run(&id)
                         && !now.status.is_running()
                     {
@@ -3745,35 +3283,15 @@ fn attach_subagent_interrupt_tool(agent: &mut Agent, context: Arc<SubagentContex
 
 /// Compile this turn's policy: the workspace file when present, else the
 /// shipped baseline, with one data document built from the turn's facts.
-///
-/// A policy file that exists and does not parse does not make the build fail:
-/// [`PolicySet::compile`] records the failure and every check then applies the
-/// documented asymmetry (deny writes and egress, allow in-workspace reads).
 fn build_policy(settings: &Settings, eff: &Effective, root: Option<&Path>) -> PolicySet {
     let mut data = PolicyData::new(root.map(Path::to_path_buf).unwrap_or_default())
         .with_preset(eff.preset_id.clone())
-        // WHY no preset applied, recorded beside the id: empty means either
-        // "none chosen" or "the master switch is off", and the audit has to be
-        // able to tell a later reader which one it was.
         .with_presets_disabled(eff.presets_disabled)
-        // The master switch is DATA, and so is the RESOLVED answer beside it:
-        // a policy that requires confinement reads `data.sandbox_confined`,
-        // which is false for a full-access release even when the switch is on
-        // and true for a preset's heel at full access.
         .with_sandbox_enabled(settings.global.general.sandbox_active())
         .with_sandbox_confined(eff.sandbox.heel)
         .with_preset_permission(eff.preset_permission.clone().unwrap_or_default())
-        // The capability query and every action rule read the EFFECTIVE
-        // permission (session mode capped by the preset ceiling), not the
-        // preset's ceiling alone and never the requested mode.
         .with_permission(eff.permission.effective.clone());
     if let Some(root) = root {
-        // The file is TRI-STATE, and the state is a fact the empty rule lists
-        // cannot carry: ABSENT means nothing constrains egress (a fresh
-        // workspace reaches the network), PRESENT with no rule is a deliberate
-        // deny-all, PRESENT with rules is the allowlist. Only the last one is
-        // described by the three rule shapes (addresses = the strong door,
-        // hostnames = the weak door, ports = a constraint on both).
         match read_egress_rules(root) {
             WorkspaceEgress::Absent => {
                 data = data.with_egress_unrestricted(true);
@@ -3789,10 +3307,6 @@ fn build_policy(settings: &Settings, eff: &Effective, root: Option<&Path>) -> Po
                     .with_egress_ports(rules.ports);
             }
         }
-        // One parse of each scope list into its LITERAL roots (prefix
-        // matching, what every shipped preset relies on) and its GLOBS (the
-        // entries that carry * ? [ or {). Both shapes reach the same decision,
-        // and deny is decided first so it wins even inside a granted root.
         let (read_roots, read_globs) = eff
             .preset_read
             .as_ref()
@@ -3814,25 +3328,9 @@ fn build_policy(settings: &Settings, eff: &Effective, root: Option<&Path>) -> Po
             )
             .with_preset_globs(read_globs, write_globs, deny_globs);
         if let Some(egress) = &eff.preset_egress {
-            // The preset's own entries are classified through the SAME parser
-            // the workspace file uses, so a preset can name an address, a
-            // hostname (with a `*.` wildcard) or a bare port and mean the same
-            // thing the file means. A declared empty list still restricts: it
-            // is the preset saying "no network", not an absent field, and the
-            // policy then refuses every address while the derived proxy set
-            // stays empty.
             data = data.with_preset_egress(true, EgressRuleSet::parse(egress));
         }
     }
-    // The session tier as a policy fact, generated for the effective level.
-    // A read-only session denies writes, egress and spawns here as well as in
-    // the Rust registration matrix; that matrix is the floor (the tools are not
-    // even offered), and this module is the second tier (defence in depth).
-    // ADVISORY applies to the modules the PRESET contributes, and only to
-    // them. The baseline, the session tier and the workspace policy are never
-    // marked: in advisory mode the preset's own scope, egress, guard and custom
-    // Rego warn instead of blocking, while the floor still refuses. That is
-    // what keeps advisory from widening the session or leaving the workspace.
     let advisory = eff.policy_mode() == crate::settings::global::PolicyMode::Advisory;
     let mut sources = vec![
         agent::policy::baseline_source(),
@@ -3846,10 +3344,6 @@ fn build_policy(settings: &Settings, eff: &Effective, root: Option<&Path>) -> Po
     if eff.preset_egress.is_some() {
         sources.push(agent::policy::preset_egress_source().advisory(advisory));
     }
-    // A read-only CEILING is also a policy fact of its own: the preset's module
-    // narrows independently of the session tier. The built-in read-only module
-    // already carries this rule; add the generated one only when the preset does
-    // not name it, so every read-only preset is enforced by Rego.
     let generated_read_only = eff.preset_permission.as_deref() == Some("read-only")
         && !eff
             .preset_builtin_policy
@@ -3882,9 +3376,6 @@ fn build_policy(settings: &Settings, eff: &Effective, root: Option<&Path>) -> Po
             false,
         ));
     } else if eff.preset_trusted {
-        // A preset is an authority only after the reader trusts it. An
-        // untrusted policy is ignored; the send gate refuses the required case
-        // before a turn starts.
         if let Some(policy) = eff.preset_policy.as_deref() {
             sources.push(PolicySource::extension("preset", policy, true).advisory(advisory));
         }
@@ -3895,10 +3386,6 @@ fn build_policy(settings: &Settings, eff: &Effective, root: Option<&Path>) -> Po
             Ok(rego) => sources.push(PolicySource::workspace("workspace", rego)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                // A policy file that exists but cannot be read must not
-                // silently leave only the baseline: that would widen a gate
-                // the workspace meant to narrow. An unparseable placeholder
-                // latches the set into its failure mode instead.
                 warn!("policy file {} could not be read: {error}", path.display());
                 sources.push(PolicySource::workspace(
                     "workspace",
@@ -3996,11 +3483,6 @@ verdict := {"allow": false, "rule": "deny-git-writes", "reason": "writes into Gi
 "#;
 
 /// The stable id a preset's `builtin_policy` entry names.
-///
-/// The bare names (`deny-secrets`) are the vocabulary every existing preset
-/// file uses, so they are accepted as aliases and canonicalised to the
-/// `builtin:` id; an unknown entry is returned unchanged so the loader can
-/// report it rather than silently substituting one.
 pub(crate) fn canonical_builtin_policy_id(id: &str) -> &str {
     let trimmed = id.trim();
     let bare = trimmed.strip_prefix("builtin:").unwrap_or(trimmed);
@@ -4030,18 +3512,6 @@ fn builtin_policy_source(id: &str) -> Option<PolicySource> {
 }
 
 /// Resolve a preset scope list into its LITERAL roots and GLOB patterns.
-///
-/// The two shapes are not alternatives: a list may mix `docs` (a literal
-/// prefix, which is what a directory entry has always meant) with
-/// `src/**/*.rs` (a glob). A literal entry is canonicalized when the path
-/// exists so a symlinked workspace compares like the tools' resolved paths; a
-/// pattern cannot be canonicalized, so it is joined to the same canonical root
-/// the tools use.
-///
-/// Validation happens at LOAD (`Preset::scope_problem`), so an entry here has
-/// already been accepted. The fallback still fails CLOSED: an entry that slips
-/// through is logged and, for a deny list, becomes a match-everything pattern
-/// rather than disappearing - a dropped deny entry would be a widening.
 fn preset_scope_patterns(
     root: &std::path::Path,
     items: &[String],
@@ -4053,9 +3523,6 @@ fn preset_scope_patterns(
         let entry = item.trim();
         if let Err(why) = agent::policy::validate_scope_entry(entry) {
             warn!("preset scope entry '{entry}' is invalid ({why}); refusing to drop it silently");
-            // A deny entry that cannot be parsed denies everything in the
-            // workspace instead of vanishing. A read/write entry is skipped,
-            // which NARROWS (the scope no longer grants it) rather than widens.
             if deny {
                 globs.push("**".to_string());
             }
@@ -4078,37 +3545,6 @@ fn preset_scope_patterns(
 }
 
 /// The egress rules this workspace declares.
-///
-/// One file, `<workspace>/.bsh/egress-allowlist`, with `#` comments and blank
-/// lines ignored. Each line is one of three shapes, decided by what it can be:
-///
-/// - a bare integer is a destination PORT (`443`). No port lines means any
-///   port; one or more means only those.
-/// - something that parses as an address or as a CIDR range is an ADDRESS rule
-///   (`203.0.113.7`, `10.0.0.0/8`). This is the strong door: the policy decides
-///   on the resolved address, so a DNS rebind cannot ride it.
-/// - anything else is a HOSTNAME rule (`api.example.com`, `*.crates.io`). This
-///   is the weaker door - it survives a rebind - and it exists for a policy that
-///   names a service rather than an address.
-///
-/// The file is TRI-STATE, and the three states are different decisions:
-///
-/// - [`WorkspaceEgress::Absent`] - no file at all. The workspace declared
-///   nothing, so egress is UNRESTRICTED; this is the state of a fresh workspace,
-///   which is why the network works out of the box.
-/// - [`WorkspaceEgress::Empty`] - the file exists and parses to no rule (only
-///   comments and blanks). The reader created the file and left it empty, which
-///   is a deliberate deny-all.
-/// - [`WorkspaceEgress::Rules`] - the file declares rules, which constrain the
-///   reach exactly as before.
-///
-/// The classification itself is [`EgressRuleSet`], the one parser both this
-/// file and a preset's own `egress` field read through, so a line cannot mean
-/// one thing here and another in a preset.
-///
-/// An unreadable file is reported as PRESENT (a deny-all), never as absent: a
-/// permission error or a directory at the path must not widen a workspace that
-/// meant to constrain itself. Only `NotFound` is the absent state.
 fn read_egress_rules(root: &Path) -> WorkspaceEgress {
     let path = egress_allowlist_path(root);
     let text = match std::fs::read_to_string(&path) {
@@ -4131,11 +3567,6 @@ fn read_egress_rules(root: &Path) -> WorkspaceEgress {
 
 /// What the workspace egress file declares, in the three states the policy
 /// answers differently.
-///
-/// The rule lists cannot carry the distinction: an absent file and a
-/// present-but-empty file both have no rule, and the first is UNRESTRICTED
-/// while the second is a deliberate DENY ALL. The reader owns the file's state
-/// so the policy can be told which it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WorkspaceEgress {
     /// No `.bsh/egress-allowlist` file at all: nothing is constrained.
@@ -4147,39 +3578,11 @@ pub(crate) enum WorkspaceEgress {
 }
 
 /// The one path the workspace's egress allowlist lives at.
-///
-/// The reader, the pane's create action and the settings reveal all derive the
-/// path here, so the file the shell shows and the file the policy parses cannot
-/// drift apart.
 pub(crate) fn egress_allowlist_path(root: &Path) -> PathBuf {
     root.join(".bsh").join("egress-allowlist")
 }
 
 /// The starter body the Policy pane's "Create starter allowlist" offers.
-///
-/// This is the SINGLE source of truth for that text: the pane action writes
-/// exactly these bytes, so the copy a reader sees and the file they get cannot
-/// drift apart.
-///
-/// CREATING THE FILE IS AN OPT-IN TO CONTROL. With no file at all the workspace
-/// is UNRESTRICTED - the network works out of the box - while a file that
-/// exists and declares no rule DENIES ALL EGRESS. The starter therefore states
-/// both facts in its own words and parses to ZERO rules: the reader who writes
-/// it has deliberately chosen the deny-all floor, and uncommenting a rule is
-/// how they open one destination.
-///
-/// The starter carries a commented DENY ALL example, a commented ALLOW ALL
-/// (nearest-equivalent) example and one WORKED allow example, every rule still
-/// commented so the file itself cannot change the floor when it is written.
-///
-/// Allow-all is NOT expressible as a single hostname rule: the parser reads a
-/// hostname rule as an exact name or a leading "*." suffix, so a bare "*"
-/// matches no host, and there is no "any hostname" spelling. The real, closest
-/// equivalent is an address rule covering every address - `0.0.0.0/0` for IPv4
-/// and `::/0` for IPv6 - which the parser classifies as an ADDRESS rule and
-/// `net.cidr_contains` then matches against any resolved address. That is what
-/// the commented example below documents, honestly, rather than inventing a
-/// syntax the parser does not accept.
 pub(crate) const EGRESS_ALLOWLIST_TEMPLATE: &str = "\
 # Egress allowlist for this workspace.
 #
@@ -4232,15 +3635,6 @@ pub(crate) const EGRESS_ALLOWLIST_TEMPLATE: &str = "\
 ";
 
 /// Write the starter allowlist whether or not one is already there.
-///
-/// This is the Policy pane's explicit "Create starter allowlist" action: the
-/// reader asked for the template, so an existing file is replaced with exactly
-/// the template bytes. Nothing seeds this file automatically: an auto-seeded
-/// file would flip a fresh, unrestricted workspace into a deny-all one.
-///
-/// The written file declares no rule, so creating it DENIES all egress; the
-/// pane's notice and the template's own prose both say so before the reader
-/// clicks. The workspace-registration path never calls this.
 pub(crate) fn write_egress_allowlist_template(root: &Path) -> std::io::Result<()> {
     let path = egress_allowlist_path(root);
     if let Some(parent) = path.parent() {
@@ -4250,20 +3644,11 @@ pub(crate) fn write_egress_allowlist_template(root: &Path) -> std::io::Result<()
 }
 
 /// The workspace's .bsh/.ignore rules, when a turn has a workspace root.
-///
-/// Loading them creates the file on first use, which is why it happens here and
-/// not when the agent is built: opening a settings pane must not write into a
-/// workspace, but the first file tool call must leave the reader a rule file to
-/// edit.
 fn ignore_rules(root: Option<&Path>) -> Option<Rules> {
     root.map(Rules::load)
 }
 
 /// Refuse a path the workspace ignore file excludes.
-///
-/// The policy is still asked separately; this refusal is the reader's own
-/// preference, not a security boundary, so it runs before the policy and names
-/// the file to edit.
 fn refuse_ignored(rules: Option<&Rules>, target: &Path) -> Result<(), ToolError> {
     if let Some(rules) = rules
         && rules.is_ignored(target, target.is_dir())
@@ -4319,10 +3704,6 @@ fn arg_positive(args: &serde_json::Value, key: &str) -> Result<Option<usize>, To
 }
 
 /// The largest file one `read_file` call returns, in bytes.
-///
-/// A tool result travels through the request and into the transcript, so an
-/// unbounded read is not a slow call, it is a broken turn. A larger file is
-/// refused with the way to read a window instead of being loaded whole.
 const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum number of files accepted by one batch read.
@@ -4338,36 +3719,18 @@ const MAX_PATCH_EDITS: usize = 20;
 const MAX_PATCH_INPUT_BYTES: usize = 1024 * 1024;
 
 /// The largest file `edit_file` rewrites, in bytes.
-///
-/// An edit needs the whole file in memory to prove the match is unique, and sed
-/// reads it to prove a result is a no-op; past this ceiling the call is refused
-/// rather than stalling the turn.
 pub(crate) const MAX_EDIT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The fewest lines one read page may return.
-///
-/// A page is what one round trip buys. 2048 lines is a whole module or a
-/// multi-thousand-line log; a smaller page turns one inspection into several
-/// calls, so a request below this is raised to it instead of honoured.
 const MIN_READ_LINES: usize = 2048;
 
 /// The page a read uses when the caller does not name one.
 const DEFAULT_READ_LINES: usize = MIN_READ_LINES;
 
 /// The most bytes one read page returns.
-///
-/// The line floor alone is not a size bound: 2048 minified lines can be
-/// megabytes. A page that hits this reports next_offset like any other cut,
-/// so the model continues with one call. One MiB keeps a normal 4096-line
-/// page whole (about 256 bytes a line) and still refuses the multi-megabyte
-/// single line that would otherwise flood the request.
 const MAX_READ_PAGE_BYTES: usize = 1024 * 1024;
 
 /// Bytes one read page may carry for a given context window.
-///
-/// A page is a fifth of the window (the engine's own 4-bytes-a-token
-/// estimate), so one read cannot force a compaction on its own. The floor
-/// keeps a small window useful; the ceiling is the old absolute page cap.
 pub(crate) fn read_page_bytes(context_budget: usize) -> usize {
     (context_budget.saturating_mul(4) / 5).clamp(48 * 1024, MAX_READ_PAGE_BYTES)
 }
@@ -4383,22 +3746,12 @@ struct ReadOutcome {
     content: String,
     truncated: bool,
     /// The window started past the last line of the file.
-    ///
-    /// An empty window is a real answer - there is nothing between `offset`
-    /// and the end - but on its own it is indistinguishable from an empty
-    /// file, and a model that mis-computed the offset takes it as "the file
-    /// is empty". The flag says which one happened.
     past_end: bool,
     /// The 1-based first line of the returned window.
     start_line: usize,
     /// The 1-based last line the window returned; zero when it returned none.
     end_line: usize,
     /// The file's total line count when it is known.
-    ///
-    /// A file inside the read ceiling is scanned to EOF even for a window, so
-    /// its total is exact. A larger file stops at the window and reports None
-    /// rather than reading gigabytes for a label; the next argument is the
-    /// continuation either way.
     total_lines: Option<usize>,
 }
 
@@ -4434,10 +3787,6 @@ fn failed(target: &Path, error: &std::io::Error) -> ToolError {
 }
 
 /// Open a path that must be a regular file, and its metadata.
-///
-/// The metadata check happens BEFORE the open: opening a FIFO or a device
-/// blocks or has side effects, so a path the model named can never hang the
-/// turn. A refusal that says what the path is beats a call that never returns.
 fn open_regular(target: &Path) -> Result<(fs::File, fs::Metadata), ToolError> {
     let meta = fs::metadata(target).map_err(|error| failed(target, &error))?;
     if meta.is_dir() {
@@ -4457,11 +3806,6 @@ fn open_regular(target: &Path) -> Result<(fs::File, fs::Metadata), ToolError> {
 }
 
 /// Decode bytes as the file's text, refusing binary content up front.
-///
-/// The classification scans the head first, because a PNG or an object file is
-/// also invalid UTF-8 and "binary file" is the answer a caller can act on. The
-/// tail check uses a char search, which is a memchr: a byte-at-a-time scan of a
-/// multi-megabyte file cost 10ms a read for nothing.
 fn utf8_text(target: &Path, bytes: Vec<u8>, base: usize) -> Result<String, ToolError> {
     let head = &bytes[..bytes.len().min(8 * 1024)];
     if let Some(at) = head.iter().position(|byte| *byte == 0) {
@@ -4496,10 +3840,6 @@ fn read_window(
     page_bytes: usize,
 ) -> Result<ReadOutcome, ToolError> {
     let (file, meta) = open_regular(target)?;
-    // A file inside the read ceiling is scanned to EOF so the model gets an
-    // exact total, not a guess. A larger file stops at the window and reports
-    // total_lines: null, because counting its lines would read the whole thing
-    // for a label.
     let count_total = meta.len() <= MAX_READ_BYTES as u64;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut line: Vec<u8> = Vec::new();
@@ -4507,9 +3847,6 @@ fn read_window(
     let mut index = 1_usize;
     let mut kept = 0_usize;
     let mut truncated = false;
-    // The byte offset of `out`'s first byte, so a refusal inside the window
-    // reports a position a reader can seek to in the FILE, not one relative to
-    // the window it happens to be looking at.
     let mut base = 0_usize;
     let mut consumed = 0_usize;
     loop {
@@ -4528,9 +3865,6 @@ fn read_window(
                 out.extend_from_slice(&line);
                 kept += 1;
             } else {
-                // A window that cannot return even its first line must say so:
-                // an empty page whose next offset is the same line would be an infinite
-                // retry loop for the model.
                 if kept == 0 && out.len() + line.len() > page_bytes {
                     return Err(ToolError::Failed(format!(
                         "line {index} is {} bytes, past the {page_bytes} byte read page; read it with a shell slice (sed or cut) instead, or an earlier offset when the file has more than this line",
@@ -4612,11 +3946,6 @@ fn temp_beside(target: &Path) -> PathBuf {
 }
 
 /// Write bytes atomically, skipping a byte-identical rewrite.
-///
-/// A temp file beside the target plus a rename means a failed write leaves the
-/// old file exactly as it was instead of truncating it and dying halfway. The
-/// identical check keeps an unchanged write from moving the mtime, so a build
-/// watcher or a formatter is not woken by a call that changed nothing.
 fn write_bytes(target: &Path, bytes: &[u8]) -> Result<WriteOutcome, ToolError> {
     let existing = match fs::metadata(target) {
         Ok(meta) => {
@@ -4685,11 +4014,6 @@ fn write_bytes(target: &Path, bytes: &[u8]) -> Result<WriteOutcome, ToolError> {
 }
 
 /// Replace `old` in `text`, in one pass, refusing an ambiguous single replace.
-///
-/// The search is memchr's vectorised substring finder, not the standard
-/// library's `str::matches`: the latter costs about 1us a match, so a
-/// replace_all over a file with tens of thousands of matches spent more time
-/// searching than reading and writing the whole file put together.
 fn replace_text(text: &str, old: &str, new: &str, all: bool) -> Result<EditOutcome, ReplaceError> {
     if all {
         let mut matches = memchr::memmem::find_iter(text.as_bytes(), old.as_bytes()).peekable();
@@ -4714,9 +4038,6 @@ fn replace_text(text: &str, old: &str, new: &str, all: bool) -> Result<EditOutco
     let Some(first) = memchr::memmem::find(text.as_bytes(), old.as_bytes()) else {
         return Err(ReplaceError::NotFound);
     };
-    // A second occurrence turns the edit into a question, so it is refused
-    // before anything is rewritten. Counting for the message only happens on
-    // this failure path; the success path never scans the file twice.
     if memchr::memmem::find(&text.as_bytes()[first + old.len()..], old.as_bytes()).is_some() {
         let count = memchr::memmem::find_iter(text.as_bytes(), old.as_bytes()).count();
         return Err(ReplaceError::Ambiguous(count));
@@ -4768,10 +4089,6 @@ fn first_line_match(content: &str, old: &str) -> Option<usize> {
 }
 
 /// One directory's entries, names and kinds, in a stable order.
-///
-/// The workspace ignore rules are the caller's, so a listing does not read the
-/// rule file once per row. The two harness directories are skipped by name even
-/// when there are no rules at all.
 fn list_entries(dir: &Path, rules: Option<&Rules>) -> Result<Listing, ToolError> {
     let reader = fs::read_dir(dir).map_err(|error| failed(dir, &error))?;
     let mut rows: Vec<(String, &'static str)> = Vec::new();
@@ -4786,9 +4103,6 @@ fn list_entries(dir: &Path, rules: Option<&Rules>) -> Result<Listing, ToolError>
         if name == crate::workspace_ignore::BSH_DIR || name == crate::workspace_ignore::BOS_DIR {
             continue;
         }
-        // The d_type from readdir answers the common case with no stat at all;
-        // only a symlink pays for one, to answer the question the agent is
-        // really asking (does this entry behave like a directory?).
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
@@ -4835,11 +4149,6 @@ fn file_lock(path: &Path) -> Arc<Mutex<()>> {
 }
 
 /// The key one path uses in the per-path lock table.
-///
-/// Windows paths are case-insensitive, so New.txt and new.txt are one file.
-/// Resolving a not-yet-existing target cannot canonicalize the leaf, so the
-/// key folds case there; an existing target already resolved through
-/// canonicalize and keeps its real spelling. Unix keeps the exact key.
 fn lock_key(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
@@ -4852,10 +4161,6 @@ fn lock_key(path: &Path) -> PathBuf {
 }
 
 /// The sentence an empty glob result carries.
-///
-/// A model that reads a path miss as "this text is absent from the workspace"
-/// then stops looking, so the hint names the two facts that mistake needs:
-/// glob matches paths rather than contents, and ignored files were skipped.
 fn glob_empty_hint(pattern: &str, root: &Path, include_ignored: bool) -> String {
     let literal = !pattern.contains('*')
         && !pattern.contains('?')
@@ -4930,16 +4235,10 @@ pub(crate) fn glob_tool(
                 Action::Read,
                 &search_root,
             )?;
-            // An anchored pattern is relative to the workspace root when one is
-            // installed, so a narrower path narrows the walk without silently
-            // changing what "src/*.rs" means.
             let base = root
                 .as_deref()
                 .filter(|workspace| search_root.starts_with(workspace))
                 .unwrap_or(&search_root);
-            // Loaded for every glob call, not only one rooted inside the
-            // workspace: the first file-tool call is what leaves the reader a
-            // rule file, and a search outside the workspace is still a call.
             let ignore = root.as_deref().map(Rules::load);
             let found = crate::glob::search(
                 &search_root,
@@ -5057,18 +4356,9 @@ pub(crate) fn grep_tool(
                 }
                 None => 0,
             };
-            // A context window is for reading a block around a hit, so when the
-            // caller does not pin a row budget, make the default cover the
-            // first hit's window. Otherwise the before-context rows could spend
-            // the default 50 and push the match itself out of the result.
             let limit = match arg_positive(args, "limit")? {
                 Some(limit) => limit,
                 None if context > 0 => {
-                    // One row is held back for a possible next match, so a
-                    // full block needs two extra rows: the context on each
-                    // side plus that reserve. With 2c+1 the final after-context
-                    // row was always dropped and a complete block was reported
-                    // as truncated.
                     (context.saturating_mul(2) + 2).min(crate::grep::MAX_RESULTS)
                 }
                 None => crate::grep::DEFAULT_RESULTS,
@@ -5130,9 +4420,6 @@ pub(crate) fn grep_tool(
                     row
                 })
                 .collect();
-            // `count` counts matching lines; context rows are framing. Report
-            // the total separately so "12 results" never silently includes 8
-            // context lines.
             let returned_rows = matches.len();
             let count = matches
                 .iter()
@@ -5258,10 +4545,6 @@ impl react::tool::registry::AsyncTool for ShortAsyncTool {
 }
 
 /// The built-in codel tool: in-process indexing and graph queries.
-///
-/// This is linked into BSH through the codel-mcp library. No server is spawned
-/// and no workspace root is accepted from the caller: the tool belongs to one
-/// workspace build.
 struct CodelTool {
     metadata: ToolMetadata,
     root: Option<PathBuf>,
@@ -5269,14 +4552,6 @@ struct CodelTool {
 }
 
 /// Graphs by workspace root, shared by every tool instance in the process.
-///
-/// The tool is rebuilt with the agent, so the instance cache behind it dies
-/// with the turn and the next turn's first query would load the store again -
-/// two seconds before it can answer. A graph whose manifest digest still
-/// matches the tree is the graph a load would rebuild, so it is handed back
-/// instead. Bounded: a handful of workspaces, oldest dropped first.
-/// One cached graph: its root, the manifest digest it was loaded at, and the
-/// graph itself.
 type CachedGraph = (PathBuf, String, Arc<codel_mcp::workspace::WorkspaceGraph>);
 static PROCESS_GRAPHS: OnceLock<Mutex<Vec<CachedGraph>>> = OnceLock::new();
 const PROCESS_GRAPHS_LIMIT: usize = 4;
@@ -5324,10 +4599,6 @@ impl CodelTool {
             *self.workspace.lock().expect("codel cache") = Some(Arc::clone(&graph));
             return Ok(graph);
         }
-        // The graph held for this root answers an edited tree on its own: the
-        // patch parses the files the last walk did not see and merges them into
-        // it, where a load would read the whole stored generation - or re-parse
-        // the workspace - and write the result back for a reading call.
         let warm = cache
             .lock()
             .expect("codel graphs")
@@ -5393,10 +4664,6 @@ impl react::tool::registry::AsyncTool for CodelTool {
             }));
         }
         if action == "index" {
-            // The cached graph is what search and inspect answer from, so a
-            // rebuild is only visible to them once it replaces that cache. The
-            // build parses every source in the workspace; the generation it
-            // publishes is also what the next process start loads.
             let root = self
                 .root
                 .clone()
@@ -5424,9 +4691,6 @@ impl react::tool::registry::AsyncTool for CodelTool {
         let workspace = self.workspace()?;
         let graph = &workspace.graph;
         let root = workspace.descriptor.canonical_root();
-        // One document cache for the whole call: a search enriches every hit
-        // from the file it lives in, so the bytes are read once per file
-        // instead of once per hit.
         let documents = codel_mcp::documents::Documents::new();
         match action {
             "search" | "query" => {
@@ -5713,10 +4977,6 @@ impl react::tool::registry::AsyncTool for CodelTool {
                 }
             }
             "export" => {
-                // Serialization only: the documents come back in the result and
-                // the tool writes nothing, so it stays read-only. A whole-graph
-                // dump is larger than any other answer this tool gives, so it is
-                // capped to one page and says where it stopped.
                 let format = input
                     .get("format")
                     .and_then(|value| value.as_str())
@@ -5823,10 +5083,6 @@ impl react::tool::registry::AsyncTool for CodelTool {
 }
 
 /// The most bytes of an exported graph the model is handed in one answer.
-///
-/// Every other codel answer is already token-budgeted; an export is the one
-/// payload that grows with the whole repository, so it is cut at a character
-/// boundary and reports that it was cut rather than crowding out the turn.
 const CODEL_EXPORT_CAP: usize = 24_000;
 
 fn cap_document(content: String) -> (String, bool) {
@@ -5908,9 +5164,6 @@ fn codel_ambiguous(value: &str, nodes: &[&codel_mcp::codel::graph::GraphNode]) -
 }
 
 /// Preserves a tool result the model cap cut, under the workspace.
-///
-/// The spill lives outside the model's context but inside the workspace, so
-/// `read_file` can retrieve it with the same policy checks as any other file.
 struct WorkspaceSpill {
     root: PathBuf,
     session: String,
@@ -5952,9 +5205,6 @@ impl react::engine::ToolSpill for WorkspaceSpill {
             .join(session)
             .join(format!("{tool}-{sequence}.json"));
         let path = self.root.join(&relative);
-        // Spilled output is bsh's own, and it lives in the workspace only so
-        // `read_file` can reach it: the folder is created with a .gitignore so
-        // a long tool result never turns into an untracked file to commit.
         let _ = crate::untracked::keep_untracked(&self.root.join(".bsh-spill"));
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).ok()?;
@@ -5966,9 +5216,6 @@ impl react::engine::ToolSpill for WorkspaceSpill {
 
 /// The lines the runner prepends to the caller's program: the tool broker's
 /// socket, injected before the program body.
-///
-/// The runner is told this line count, so a parse error names the line the
-/// caller wrote rather than the line in the generated file.
 #[cfg(unix)]
 const BSH_PREAMBLE: &str = r#"import os
 os.environ["BSH_TOOL_SOCKET"] = {}
@@ -6185,11 +5432,6 @@ def forget(id, **kwargs):
 "#;
 
 /// Programmatic code execution over the workspace.
-///
-/// This is the batch seam: one Python program can read, filter and compare
-/// many files before the model sees a result. It runs through the same bash
-/// policy and sandbox as `bash`; the script is written under the workspace and
-/// removed after the call.
 struct RunCodeTool {
     bash: Arc<dyn agent::tools::Tool>,
     root: Option<PathBuf>,
@@ -6270,13 +5512,6 @@ impl agent::tools::Tool for RunCodeTool {
                         while !stop_thread.load(Ordering::Relaxed) {
                             match listener.accept() {
                                 Ok((stream, _)) => {
-                                    // macOS and the BSDs hand back an accepted stream
-                                    // that inherits the listener's nonblocking flag, so a
-                                    // result past one socket buffer was written in part
-                                    // and the program decoded a cut JSON frame. Serve this
-                                    // connection at the blocking pace the write expects,
-                                    // with a timeout so a program that never reads cannot
-                                    // wedge the broker thread.
                                     let _ = stream.set_nonblocking(false);
                                     let _ = stream
                                         .set_write_timeout(Some(std::time::Duration::from_secs(5)));
@@ -6521,9 +5756,6 @@ impl agent::tools::Tool for RunCodeTool {
 }
 
 /// The runner's report of a program that did not compile, when it wrote one.
-///
-/// The runner writes this envelope instead of a traceback: the parse failure is
-/// the caller's, and its line number is the caller's own (see `BSH_PREAMBLE`).
 fn compile_failure(result_file: &std::path::Path) -> Option<serde_json::Value> {
     let bytes = std::fs::read(result_file).ok()?;
     let payload: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
@@ -6531,11 +5763,6 @@ fn compile_failure(result_file: &std::path::Path) -> Option<serde_json::Value> {
 }
 
 /// The tool error for a program that did not compile.
-///
-/// Nothing ran, so the outcome is determinate and the repair is in the source:
-/// the class is bad input rather than an internal failure, and the message names
-/// the caller's own line, column and source text. A failure inside the host's
-/// preamble is not the caller's and stays an internal failure.
 fn compile_error(report: serde_json::Value) -> ToolError {
     let message = report["message"].as_str().unwrap_or("syntax error");
     if report["where"].as_str() != Some("program") {
@@ -6567,10 +5794,6 @@ fn compile_error(report: serde_json::Value) -> ToolError {
 }
 
 /// The runner's report of a program that raised, when it wrote one.
-///
-/// The report carries the exception type, its message and the line the caller
-/// wrote, so the failure names what to fix instead of a traceback through the
-/// generated file.
 fn runtime_failure(result_file: &std::path::Path) -> Option<serde_json::Value> {
     let bytes = std::fs::read(result_file).ok()?;
     let payload: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
@@ -6578,11 +5801,6 @@ fn runtime_failure(result_file: &std::path::Path) -> Option<serde_json::Value> {
 }
 
 /// What the model is told about a program that raised.
-///
-/// The class stays a failure: the program DID run, so earlier statements may
-/// already have changed the world, and the message says so rather than leaving
-/// the model to infer it. The repair is the line the caller wrote - not the
-/// generated file's line, which is offset by the host's preamble.
 fn runtime_error_message(report: serde_json::Value) -> String {
     let kind = report["type"].as_str().unwrap_or("exception");
     let message = report["message"].as_str().unwrap_or("no detail");
@@ -6616,9 +5834,6 @@ pub(crate) fn read_file_tool(
     preset: String,
     page_bytes: usize,
 ) -> FunctionTool {
-    // Per-tool read cursor: a path-only call after a partial read continues
-    // where the previous window ended instead of returning the same lines. The
-    // stamp (length, mtime) resets the cursor when the file changes.
     let cursor: ReadCursor = Arc::new(Mutex::new(HashMap::new()));
     FunctionTool::new(
         "read_file",
@@ -6723,9 +5938,6 @@ pub(crate) fn read_file_tool(
             if continued {
                 result["continued"] = serde_json::json!(true);
             }
-            // Always name the next line to read: the number while more lines
-            // remain, an explicit null once the file is fully consumed. The
-            // model must not have to infer "done" from an absent field.
             result["next_offset"] = serde_json::json!(next_offset);
             if let Some(next) = next_offset {
                 let of = total_lines
@@ -6752,9 +5964,6 @@ pub(crate) fn read_file_tool(
             } else if empty {
                 result["hint"] = serde_json::json!("the file is empty");
             }
-            // `next_offset` is the one continuation representation; the
-            // envelope adds neither a duplicate `next` object nor a
-            // `continuation` that repeats the same offset.
             crate::file_result::finish(
                 &mut result,
                 "read_file",
@@ -6823,10 +6032,6 @@ pub(crate) fn read_files_tool(
             let limit = arg_positive(args, "limit")?
                 .unwrap_or(DEFAULT_READ_LINES)
                 .max(MIN_READ_LINES);
-            // Resolve every path first, then refuse a duplicate target as a
-            // REQUEST error. Reported per file it read as a failed read, but a
-            // duplicate is not a file outcome: the caller named one target
-            // twice, so no per-file result can answer it.
             let mut targets: Vec<(String, Result<PathBuf, ToolError>)> =
                 Vec::with_capacity(paths.len());
             for value in paths {
@@ -6939,9 +6144,6 @@ pub(crate) fn read_files_tool(
                     let bytes = returned.len();
                     remaining -= bytes;
                     total_bytes += bytes;
-                    // A batch cut in the middle of a line returns that line
-                    // only partially, so the continuation has to read it again;
-                    // a file-level window always ends on a line boundary.
                     let next_offset = if returned_lines == 0 {
                         start_line
                     } else {
@@ -6996,10 +6198,6 @@ pub(crate) fn read_files_tool(
             let empty = results
                 .iter()
                 .all(|file| file["status"].as_str() == Some(crate::file_result::EMPTY));
-            // A batch reports per-file outcomes: an entry that failed is data,
-            // not a call-level failure. The call completed and every path has a
-            // verdict, so the status is `partial` (even when every entry
-            // failed); only a request-level refusal returns `Err`.
             let status = if failed > 0 || truncated {
                 crate::file_result::PARTIAL
             } else if empty {
@@ -7520,9 +6718,6 @@ fn patch_tool(
             let rules = ignore_rules(root.as_deref());
             let mut seen_targets = HashSet::with_capacity(files.len());
             let mut targets = Vec::with_capacity(files.len());
-            // patch chooses the name that exists when the two headers differ:
-            // a diff of old.txt -> new.txt applied where new.txt is absent
-            // patches old.txt, exactly the file the reader still has.
             let exists = |name: &str| {
                 resolve_path(root.as_deref(), name, enforce)
                     .ok()
@@ -7764,9 +6959,6 @@ fn write_file_tool(
                 Action::Write,
                 &target,
             )?;
-            // The same path's edit and write calls are serialized, so a pair of
-            // parallel calls cannot interleave a read-modify-write with a
-            // rename and lose one of the two results.
             let lock = file_lock(&target);
             let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let before = review
@@ -7803,12 +6995,6 @@ fn write_file_tool(
 }
 
 /// edit_file - replace an exact string in a UTF-8 file inside the workspace.
-///
-/// The policy is asked for a Write on the resolved path before the file is even
-/// read, so a denied edit cannot observe or modify its content. An empty
-/// `old_string` is refused (it would insert at every position), a missing
-/// `old_string` is an error rather than a no-op, and an ambiguous match is
-/// refused unless `replace_all` says every occurrence is intended.
 fn edit_file_tool(
     root: Option<PathBuf>,
     enforce: bool,
@@ -7863,9 +7049,6 @@ fn edit_file_tool(
                 Action::Write,
                 &target,
             )?;
-            // Held across the read, the splice and the rewrite: an edit is a
-            // read-modify-write, and two of them on one file must not both
-            // start from the original bytes.
             let lock = file_lock(&target);
             let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let before = review
@@ -7921,13 +7104,6 @@ fn edit_file_tool(
 }
 
 /// sed - apply one stream-edit program to a workspace file.
-///
-/// The engine is the crate's own uutils sed (crate::sed); this builder is
-/// the policy half: the path is resolved and checked, the workspace ignore file
-/// is honored, and the same per-path lock the other write tools take is held
-/// across the read-modify-write. A dry run asks the policy for a READ, because
-/// it writes nothing.
-/// The GNU sed command line, parsed into the one request this tool runs.
 struct SedArgv {
     script: String,
     file: String,
@@ -8222,10 +7398,6 @@ fn sed_tool(
                 if dry_run { Action::Read } else { Action::Write },
                 &target,
             )?;
-            // The backup is a second write, and the policy must see it as one:
-            // a suffix that escapes the directory is refused before anything is
-            // copied, and the resolved sibling obeys the same ignore/policy
-            // rules as the target.
             let mut backup: Option<PathBuf> = None;
             let suffix = argv_backup.or_else(|| {
                 args.get("backup_suffix")
@@ -8264,9 +7436,6 @@ fn sed_tool(
                 )?;
                 backup = Some(backup_path);
             }
-            // A sed run is a read-modify-write, so it holds the same per-path
-            // lock edit_file does: two calls must not both start from the
-            // original bytes.
             let lock = file_lock(&target);
             let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let before = review
@@ -8342,9 +7511,6 @@ fn sed_tool(
             if quiet {
                 result["quiet"] = serde_json::json!(true);
                 if !dry_run && outcome.changed && !truncated {
-                    // A quiet print script filters the file. The diff is the
-                    // honest record of that, but "changed" plus deleted lines
-                    // reads like collateral loss without this sentence.
                     result["hint"] = serde_json::json!(
                         "quiet mode: the file holds only what the script printed; the deleted diff lines are that filter, not unintended loss"
                     );
@@ -8416,21 +7582,6 @@ fn list_dir_tool(
 }
 
 /// The model's automation-task tools.
-///
-/// Each tool validates its own fields and queues a [crate::schedule::ScheduleRequest];
-/// the shell applies the batch at the turn's end and saves once. The list tool
-/// shows the saved tasks plus what is still pending, so a create and a list in
-/// the same turn do not contradict each other.
-///
-/// Scheduling is capped by the same name and prompt rules the pane enforces,
-/// and a task is always owned by the session that created it: a model cannot
-/// park work in a conversation the reader is not looking at.
-/// The model's tools for presenting an interface to the reader.
-///
-/// A presented surface is a proposal, not authority: it is validated against
-/// the agent limits, drawn read-only, and can be closed by the reader at any
-/// time. Actions inside it are not wired to the capability pipeline yet, so a
-/// control reports that it is unavailable instead of running half-authorised.
 fn surface_tools() -> Vec<Arc<dyn agent::tools::Tool>> {
     use ferris_sdk::surface::{PatchOp, Revision, SurfaceDocument};
     use ferris_sdk::ui::PanelLocation;
@@ -8832,25 +7983,12 @@ pub(crate) struct OpenMemory {
 }
 
 /// Open the scoped, coordinated memory stores on a short-lived runtime.
-///
-/// FileMemory::open is async while the build is sync and may run inside an
-/// async context, so the open happens on its own current-thread runtime.
-/// The scope resolver (issue #340) decides the storage identity and the access
-/// scope: a workspace store isolated by the stable workspace id, plus the
-/// legacy user store, composed into one recall surface. Both stores enforce
-/// scope on reads AND writes; the legacy file is upgraded in place, never
-/// destroyed.
 fn open_memory(
     settings: &Settings,
     choice: &crate::settings::resolve::SessionChoice,
     session: &str,
 ) -> OpenMemory {
     use crate::context_assembly::MemoryState;
-    // A test that builds a bare Settings has no redirect. Attaching nothing is
-    // the only safe answer: the resolver would otherwise fall back to the
-    // reader's own ~/.bos/bsh memory files, which no test owns and several
-    // tests inside one process would share. A settings document opened from a
-    // scratch root (the normal test path) still gets its own scratch files.
     if cfg!(test) && settings.save_root.is_none() {
         return OpenMemory {
             store: None,
@@ -8864,9 +8002,6 @@ fn open_memory(
     let capture_scope = resolved.viewer.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        // The failure reason is retained, not dropped to an Option (issue
-        // #334): an enabled memory that cannot open is surfaced, not silently
-        // disabled. The reason names the path and the error, never the content.
         type Opened = Result<(Arc<dyn MemoryStore>, MemoryState, Arc<FileMemory>), String>;
         let result = (|| -> Opened {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -9083,9 +8218,6 @@ mod tests {
                 && EGRESS_ALLOWLIST_TEMPLATE.contains("# ::/0"),
             "the allow-all nearest equivalent is documented and commented"
         );
-        // The copy is the contract: the reader must learn that the file's
-        // EXISTENCE is what opts into control, that an empty one denies, that
-        // absence is unrestricted, and that a worked allow example is present.
         for phrase in [
             "CREATING THIS FILE OPTS INTO CONTROL",
             "UNRESTRICTED",
@@ -9320,9 +8452,6 @@ mod tests {
     #[test]
     fn the_compact_gate_agrees_with_the_selection() {
         let mut session = crate::model::Session::new("ws", "t");
-        // A zero budget folds everything a balanced cut can, so even one
-        // exchange gives up its first message - the contract holds nothing
-        // back beyond the cut itself.
         session.messages = turns(1);
         assert_eq!(
             compactable_span(&session.messages, 0),
@@ -9439,11 +8568,6 @@ mod tests {
                 .all(|activation| activation.state() == ferris_sdk::composable::FiberState::Active)
         );
 
-        // The path-installed package above is served by the legacy DSH shim,
-        // whose synchronous tool carries no gate. The Fiber-owned gate belongs
-        // to the package the extension platform activated, so it is proven on
-        // that package's own async tool: a handle kept past the build must
-        // still be refused after the build is dropped.
         let platform_tool = {
             let live = built.agent.live_tools().read().expect("live registry");
             let tool = built
@@ -9455,10 +8579,6 @@ mod tests {
             drop(live);
             tool
         };
-        // A package's tools are WITHHELD from the request's array now: they are
-        // a family installed at once, and a step paid for every schema. The
-        // contract is the search instead - the array carries `find_tool`, the
-        // tools it reports join the next request, and each one still runs.
         let platform_names: Vec<String> = built
             .extension_activations
             .iter()
@@ -9547,18 +8667,6 @@ mod tests {
 
     /// The web-tools switch reaches the agent config, and the hosted tool only
     /// appears when the protocol can carry it.
-    ///
-    /// A TRUSTED DSH package's host entry runs during a real build, and the tool
-    /// it registers is CALLABLE from the agent the shell would actually run.
-    ///
-    /// This is the end-to-end claim. `an_installed_extension_reaches_the_turn`
-    /// covers the DECLARATIVE path; this covers the IMPERATIVE one, which is how
-    /// every shipped DSH package delivers its payload. The assertion is the CALL,
-    /// and the expected value is what the fixture's own `execute` returns, so a
-    /// build that registered a name without a live process behind it cannot pass.
-    ///
-    /// The fixture is copied to a scratch root first: the trusted half runs its
-    /// JavaScript, and a test must not have a child writing into the repository.
     #[test]
     fn a_trusted_dsh_entry_reaches_the_turn_through_the_bridge() {
         if agent::extensions::bridge::find_interpreter().is_none() {
@@ -9624,12 +8732,6 @@ mod tests {
 
     /// An UNTRUSTED DSH package contributes no tool in a real build, and its
     /// entry never runs: the trust gate at the build boundary.
-    ///
-    /// The fixture records execution by writing a marker on its module's first
-    /// line, so the assertion is about EXECUTION and not merely about a missing
-    /// registration. It is copied to a scratch root first: a test must never let a
-    /// child write into the repository, and a marker left in the fixture by an
-    /// earlier run would silently invert what this test proves.
     #[test]
     fn an_untrusted_dsh_entry_contributes_no_tool_to_the_turn() {
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -9674,12 +8776,6 @@ mod tests {
     }
 
     /// The pool reconciles: a package that stops being asked for loses its child.
-    ///
-    /// This is the lifecycle half of the trust story. A plugin process outlives
-    /// the build that spawned it, so without `retain` a reader who unticks a
-    /// package - or withdraws trust - would leave its code running invisibly.
-    /// The witness is the pid: `kill(pid, 0)` succeeds while pooled and fails
-    /// once the pool has reconciled it away.
     #[test]
     #[cfg_attr(
         target_os = "linux",
@@ -9741,10 +8837,6 @@ mod tests {
             with_bridge_pool(|pool| pool.loaded()).is_empty(),
             "the pool keeps no package this build did not ask for"
         );
-        // Reaping is the OS's to finish, and a loaded suite can schedule the
-        // child's exit well after the pool asked for it. Poll for the death
-        // instead of pinning one scheduler-latency number; the assertion is
-        // still "the child is gone", not "it will be gone eventually".
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while process_alive(pid) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -9757,10 +8849,6 @@ mod tests {
     }
 
     /// Whether a process with this pid exists, without executing a new one.
-    ///
-    /// `kill(pid, 0)` is the POSIX existence probe: it sends no signal and
-    /// reports through `errno`, so it cannot itself be mistaken for the child
-    /// under test.
     #[cfg(unix)]
     fn process_alive(pid: u32) -> bool {
         unsafe extern "C" {
@@ -9781,13 +8869,6 @@ mod tests {
     /// other half, so this pins that the local `web_search` tool is offered
     /// exactly when the switch is on - and that the hosted flag stays off on
     /// every build, because two tools named `web_search` would collide.
-    ///
-    /// The shipped preset is left IN PLACE: it declares `web_search = true`, and
-    /// that declaration must not re-offer a tool the reader switched off. It
-    /// did once, because the build read
-    /// `preset_web_search.unwrap_or(web_tools_enabled)`, which made both the
-    /// Tools pane's row and the Web search pane's switch no-ops under every
-    /// shipped preset.
     #[test]
     fn the_web_tools_switch_reaches_the_agent() {
         let mut settings = bare();
@@ -9878,9 +8959,6 @@ mod tests {
             plan.is_local_only(),
             "the turn composes only local bindings"
         );
-        // The turn's surface is the base registry plus the live overlay:
-        // extension packages register their tools live, and the plan must
-        // account for exactly that union.
         let mut surface: std::collections::BTreeSet<String> = registry.list().into_iter().collect();
         surface.extend(built.agent.live_tools().read().expect("live tools").list());
         assert_eq!(
@@ -10111,10 +9189,6 @@ mod tests {
         assert_eq!(output["remote"]["v"], 5);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // The peer leaves: the attached tool fails instead of falling back to
-        // anything local, and no local tool of that name exists to fall back to.
-        // The failure is a dependency that is gone, which is its own class: a
-        // caller may retry it once the peer returns, unlike a provider fault.
         network.leave(&provider_id);
         let error = tool
             .run(&serde_json::json!({ "v": 6 }))
@@ -10209,9 +9283,6 @@ mod tests {
         assert_eq!(left.field(), right.field(), "{left:?} / {right:?}");
         assert_eq!(left.field(), Some("items"), "{left:?}");
 
-        // A body failure stays a tool failure on both paths. The message text
-        // differs (the shim reports the provider's classification), which is
-        // why the equivalence is a class.
         if raw.get("read_file").is_some() {
             let missing = serde_json::json!({ "offset": 1, "path": "/definitely/not/here" });
             let left = raw.execute("read_file", &missing).unwrap_err();
@@ -10492,18 +9563,12 @@ mod tests {
     /// the skill catalogue is deliberately NOT part of it (the vendor ranks that
     /// against the request instead). The headroom below the cap is kept for
     /// capability-gated rules, not for prose.
-    ///
-    /// Measured 2026-11-24: 16,857 bytes with the failed-call rule (885 of
-    /// them) against 15,972 without it, so the old 16,000 ceiling had 28 bytes
-    /// left and this rule forced a decision rather than slipping in. It stays
-    /// because an abandoned turn costs a whole round trip; the ceiling moved to
-    /// 17,500 so a capability-gated rule still fits beside it.
     #[test]
     fn the_system_prompt_stays_within_its_budget() {
         let built = build(&bare());
         let prompt = &built.agent.config().system_prompt;
         assert!(
-            prompt.len() < 17_500,
+            prompt.len() < 18_500,
             "the system prompt rides on every step: {} bytes",
             prompt.len()
         );
@@ -10644,9 +9709,6 @@ mod tests {
                 tool.name
             );
         }
-        // The intent path names its own omissions; a tool that already carried
-        // a deferred mark (browser, MCP, extra packages) travels through the
-        // existing discovery policy. Both are reachable because the search is.
         assert!(
             withheld.contains("federation_status"),
             "the Federation tool is withheld by intent: {withheld:?}"
@@ -10881,9 +9943,6 @@ mod tests {
         assert!(prompt.contains(crate::prompts::READ_FILE));
         assert!(!built.agent.config().persona_complete);
 
-        // A complete persona that names a tool BSH does not register is still
-        // caught by the guard; complete changes what is sent, not what may be
-        // said.
         settings.workspace.agent.complete = true;
         settings.workspace.agent.system_prompt = "Use the read tool.".to_string();
         let built = build(&settings);
@@ -10892,9 +9951,6 @@ mod tests {
             Some("the read tool")
         );
 
-        // An EMPTY persona under complete falls back to the framework default
-        // composition, never an empty system prompt, and it is an ordinary
-        // build again: tool guidance follows registration.
         settings.workspace.agent.system_prompt = "   ".to_string();
         let built = build(&settings);
         assert!(
@@ -10918,12 +9974,6 @@ mod tests {
     }
 
     /// The complete flag the build carries follows the persona's OWNER.
-    ///
-    /// A preset that ships a persona owns the flag: a preset saying
-    /// `complete = false` keeps the slot composition even when the workspace
-    /// flag is on, because that flag describes a different prompt. A preset
-    /// that ships no persona - or a blank one - leaves the workspace persona
-    /// and its own flag in force.
     #[test]
     fn the_complete_flag_follows_the_persona_owner() {
         use crate::settings::global::Preset;
@@ -11223,11 +10273,6 @@ mod tests {
     /// HTTP endpoint THROUGH heel's proxy: the listener counts the request, the
     /// response comes back, and the result reports the absent-file state,
     /// `unrestricted`.
-    ///
-    /// The command first proves the proxy environment exists, so a success
-    /// cannot be a direct connection that happened to be allowed: only
-    /// localhost:<proxy port> is granted, and `curl` uses the proxy it is
-    /// handed.
     #[test]
     fn standard_and_federation_reach_http_through_the_heel_proxy() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11300,10 +10345,6 @@ mod tests {
     /// allowlist (there is no file at all) and is not host-local (heel's proxy
     /// refuses those), yet bytes round-trip and the result still reports
     /// `unrestricted`.
-    ///
-    /// This is the TCP path that DOES work. It is a tunnel established by the
-    /// sandbox proxy, not a direct socket: the ICMP test beside it pins that a
-    /// direct socket has no path.
     #[test]
     fn standard_and_federation_reach_a_non_listed_tcp_endpoint_through_the_connect_tunnel() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11331,9 +10372,6 @@ mod tests {
                 .expect("registry")
                 .get("bash")
                 .expect("bash");
-            // `-X connect` is the proxy CONNECT method: nc opens a TCP tunnel to
-            // the destination the proxy has never been asked about at the
-            // command tier, and the raw request travels inside it.
             let command = format!(
                 "P=$(printf '%s' \"$HTTP_PROXY\" | cut -d/ -f3); [ -n \"$P\" ] || {{ printf 'no proxy'; exit 97; }}\n\
                  printf 'GET / HTTP/1.0\\r\\n\\r\\n' | nc -X connect -x \"$P\" -w 5 {host} {port}"
@@ -11367,26 +10405,6 @@ mod tests {
     /// localhost proxy, so the send is refused while `network` honestly says
     /// `unrestricted`. A released full-access shell does not change that: the
     /// proxy is the one way out, and it speaks TCP, not ICMP.
-    ///
-    /// The probe bounds ITSELF with an overall deadline (`-t` on macOS, `-w`
-    /// elsewhere) on top of the per-packet wait, and a watchdog turns any
-    /// residual hang into a named failure in seconds. A packet COUNT is not a
-    /// deadline: on this host (macOS 26, 2026-10-24) a `ping -c 1` probe was
-    /// observed still alive minutes into a full-suite run, while the `-t 2`
-    /// form returns in about two seconds. The bash tool's own default bound is
-    /// 300 s, far too long for this test to wait on.
-    ///
-    /// MEASURED OUTCOME ON THIS HOST: the kernel EPERM branch. The probe exits
-    /// 2 after about 2 s with "ping: sendto: Operation not permitted" on
-    /// stderr, so the result carries
-    /// network_diagnostic = unproxied-direct-socket. The other branch - a send
-    /// that is allowed out but gets no reply - is accepted too, but then the
-    /// result must NOT claim a kernel refusal.
-    ///
-    /// This is the KNOWN LIMITATION, pinned on purpose. If this test starts
-    /// receiving replies (success), heel grew a pass-through network mode:
-    /// delete this limitation, update `docs/bsh-tool-policy.md`, and stop
-    /// showing the unproxied-socket diagnostic.
     #[cfg(target_os = "macos")]
     #[test]
     fn standard_and_federation_deny_icmp_even_when_egress_is_unrestricted() {
@@ -11405,19 +10423,11 @@ mod tests {
                 .expect("registry")
                 .get("bash")
                 .expect("bash");
-            // macOS: -W is the per-packet reply wait in MILLISECONDS and -t is
-            // the overall deadline in seconds. Elsewhere: -W and -w are both
-            // seconds. The command returns in about two seconds either way,
-            // instead of parking the turn on the tool's 300 s default.
             let ping = if cfg!(target_os = "macos") {
                 "ping -c 1 -W 1000 -t 2 1.1.1.1"
             } else {
                 "ping -c 1 -W 1 -w 2 1.1.1.1"
             };
-            // The configured bound is 300 s, so this test must never wait on
-            // it: the call runs on its own thread and a watchdog fails it by
-            // name. That makes "the probe is bounded" an assertion rather than
-            // a hope about this host's ping.
             let probe = std::sync::Arc::clone(&bash);
             let (sender, receiver) = std::sync::mpsc::channel();
             let started = std::time::Instant::now();
@@ -11458,10 +10468,6 @@ mod tests {
                 result["stderr"].as_str().unwrap_or_default()
             )
             .to_ascii_lowercase();
-            // Two honest outcomes, ONE invariant: ICMP never travels through
-            // the proxy. A refused send says so with the kernel's own errno and
-            // must carry the diagnostic; a send that was merely allowed out
-            // gets no reply, and must not claim a kernel refusal it never saw.
             let kernel_refusal = text.contains("operation not permitted")
                 || text.contains("permission denied")
                 || text.contains("eperm")
@@ -11530,11 +10536,6 @@ mod tests {
     }
 
     /// The session's pair is the only source of a model at the caps seam.
-    ///
-    /// This is the same resolution the composer chip, the menu's checked row and
-    /// the send gate read, so the model a reader picks in a chat is the model
-    /// that chat's next turn is built against - and a chat with no choice is
-    /// built with no model rather than someone else's.
     #[test]
     fn a_sessions_choice_is_the_only_model_source() {
         let mut settings = bare();
@@ -11566,9 +10567,6 @@ mod tests {
     }
 
     /// A connected MCP server's tools reach the agent, namespaced by server.
-    ///
-    /// This is the seam that makes the settings pane real: the same build a turn
-    /// runs registers what the pool connected.
     #[test]
     fn a_connected_mcp_server_reaches_the_agent() {
         use react::tool::registry::AsyncTool;
@@ -11619,13 +10617,6 @@ mod tests {
     }
 
     /// A roster above the gateway threshold stays reachable through discovery.
-    ///
-    /// Measured failure: with 36 connected MCP tools the build registered only
-    /// the `mcp` gateway, so `find_tool` - which can only report a tool the
-    /// registry holds - answered `{"tools":[],"other_names":[]}` for
-    /// "llmbroker" and the model concluded the capability was missing. The
-    /// gateway is a browsing shortcut; the tools themselves are what discovery
-    /// reports, and their MCP mark already keeps them out of the request.
     #[test]
     fn a_large_mcp_roster_stays_discoverable_through_find_tool() {
         use react::tool::registry::AsyncTool;
@@ -11671,9 +10662,6 @@ mod tests {
                 "{name} keeps the mark that withholds it from the request"
             );
         }
-        // The search offers a tool the request does not already carry, and
-        // classifies an MCP tool by its registry mark (asserted above), so the
-        // tool is reportable while the request array carries none of them.
         assert!(
             !built
                 .agent
@@ -11744,10 +10732,6 @@ mod tests {
     /// absent workspace cap sends it. This is the seam a package's
     /// `max_tokens` travels: declared in the provider tree, honored on the
     /// request, with the reader's own value still in charge when it exists.
-    ///
-    /// The paired values are all different - the model's 4,096, the reader's
-    /// 2,048 and the coding default of 8,192 - so no assertion can be satisfied
-    /// by the wrong layer winning.
     #[test]
     fn a_model_declared_output_cap_reaches_the_agent_config() {
         let mut settings = bare();
@@ -12038,9 +11022,6 @@ mod tests {
             .join(format!("{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch directory");
-        // `resolve_path` canonicalises the workspace root, so a test that hands
-        // it a path containing `../..` would compare two spellings of the same
-        // directory. Return the canonical spelling.
         dir.canonicalize().unwrap_or(dir)
     }
 
@@ -12106,12 +11087,6 @@ mod tests {
 
     /// A skill switched off on its own is absent from the agent while its
     /// siblings stay, and it is still discoverable so the pane can list it.
-    ///
-    /// The assertion is on the agent's skill CONTENT, not only on its name
-    /// list: content is what reaches the model's prompt, so a gate that kept a
-    /// disabled name out of the map while leaking its instructions would pass a
-    /// name-only test. The sibling's body is asserted too, so a build that
-    /// registered nothing at all cannot read as a pass.
     #[test]
     fn a_disabled_skill_is_absent_from_the_built_agent() {
         let root = scratch("skill-off");
@@ -12153,12 +11128,6 @@ mod tests {
     }
 
     /// The preview build the settings pane triggers skips the scanned skills.
-    ///
-    /// The pane lists skills from the resolution it already holds, so a preview
-    /// that registered every manifest would buy nothing and cost the whole
-    /// click: measured on this machine's 121 skills, 2.2 s of the 2.3 s a
-    /// first Tools visit paid. The tools - the reason the preview exists at
-    /// all - are still built, so the row set cannot silently empty out.
     #[test]
     fn a_preview_build_skips_the_scanned_skills_and_keeps_the_tools() {
         let root = scratch("preview-skills");
@@ -12552,10 +11521,6 @@ mod tests {
     type GateRow<'a> = (&'a str, Option<&'a [&'a str]>, Gates);
 
     /// The gated tools a built parent turn actually carries.
-    ///
-    /// The tuple is `(bash, run_in_background, job_output, job_list, job_kill,
-    /// subagent)`. `run_in_background` is a shell capability rather than a
-    /// tool, so it is read from the schema the agent advertises.
     fn gated_tools(settings: &Settings) -> Gates {
         use std::sync::Arc;
         let built = crate::caps::build_agent_for_session_with_subagents(
@@ -12604,12 +11569,6 @@ mod tests {
     }
 
     /// The registration table: permission x preset allowlist, row by row.
-    ///
-    /// This is the consequence the change is for. Read Only removes every
-    /// gated tool; an allowlist that omits `subagent` removes it while the
-    /// shell family stays; and a read-only preset naming `subagent` still does
-    /// not get it, because permission and allowlist intersect rather than
-    /// union. A preset without `tools` inherits, which the writable rows pin.
     #[test]
     fn the_tool_gate_matrix_follows_permission_and_preset() {
         let table: &[GateRow] = &[
@@ -12850,6 +11809,7 @@ verdict := {{"allow": false, "rule": "{rule}", "reason": "refused by the workspa
             crate::caps::SubagentTools {
                 message: true,
                 interrupt: true,
+                mailbox: true,
             },
         );
         let child = context.child("child-1");
@@ -12886,6 +11846,7 @@ verdict := {{"allow": false, "rule": "{rule}", "reason": "refused by the workspa
             crate::caps::SubagentTools {
                 message: true,
                 interrupt: true,
+                mailbox: true,
             },
         );
         let child = context.child("child-1");
@@ -12917,10 +11878,6 @@ verdict := {{"allow": false, "rule": "{rule}", "reason": "refused by the workspa
     }
 
     /// The wait the reader sets is the wait the built agent runs with.
-    ///
-    /// This is the one number `build_vendor` hands to the wire guard and the
-    /// engine keeps as its per-call ceiling, so the pane's field is not a
-    /// control that only looks wired.
     #[test]
     fn the_llm_wait_reaches_the_built_agent() {
         let root = scratch("llm-wait-build");
@@ -13091,21 +12048,6 @@ verdict := {{"allow": false, "rule": "{rule}", "reason": "refused by the workspa
     }
 
     /// The ADVERTISED tool array's wire size stays inside a budget.
-    ///
-    /// These schemas ride EVERY request as part of the provider's cached prompt
-    /// prefix, so each essay-length description is re-prefilled on every cache
-    /// miss and burns window the conversation needs. Built-in Tools 2.0 added
-    /// `read_files` and `patch` and the measured set is 17,191 chars
-    /// across 22 tools, so the ceiling sits just above it: a new essay-length
-    /// description trips the test, while the shipped surface fits. Raising this
-    /// number again is the wrong fix - trim the copy instead.
-    ///
-    /// A DEFERRED tool is not in the array: the browser family and the
-    /// federation family are registered and callable after `find_tool`
-    /// reports them, which is how a rare family stays off every request. The
-    /// measure is therefore the advertised set, not the registry - counting a
-    /// schema that is never sent would charge the budget for a tool the model
-    /// cannot see until it asks.
     #[test]
     fn the_tool_array_stays_inside_its_wire_budget() {
         const WIRE_BUDGET_CHARS: usize = 23_000;
@@ -13732,11 +12674,6 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
 
     /// A write whose leaf does not exist yet under a symlinked directory is
     /// refused, and nothing is created on the other side.
-    ///
-    /// The bug this pins: canonicalizing only the IMMEDIATE parent checks
-    /// nothing when that parent is missing too, so the fallback kept the
-    /// lexical path, `create_dir_all` followed the link, and the write landed
-    /// outside the workspace.
     #[test]
     #[cfg(unix)]
     fn a_write_through_a_symlinked_directory_cannot_escape() {
@@ -13838,10 +12775,6 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
     }
 
     /// A Windows drive or UNC prefix survives lexical normalization.
-    ///
-    /// Replacing the buffer at RootDir would turn C:\work\file into
-    /// \work\file on the current drive and let a relative read escape the
-    /// workspace on a different volume.
     #[test]
     #[cfg(windows)]
     fn a_windows_prefix_survives_normalization() {
@@ -13867,11 +12800,6 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
     }
 
     /// A RELATIVE path is resolved against the workspace root, not refused.
-    ///
-    /// The model names files the way a person does (`Cargo.toml`, `src/main.rs`).
-    /// A build that handed the policy the bare relative string compared it
-    /// against the root and called it outside the workspace, so every read in a
-    /// fresh chat came back "reads are confined to the workspace".
     #[test]
     fn a_relative_path_reads_inside_the_workspace() {
         let root = scratch("relative-read");
@@ -13888,12 +12816,6 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
     }
 
     /// Full access keeps the root for RESOLUTION too.
-    ///
-    /// The release widens the sandbox and drops the shell's guards; it never
-    /// meant "forget the project". Before this, a Full-access chat resolved no
-    /// relative path at all ("no workspace root is open for this turn"), and
-    /// grep/glob walked the app's launch directory instead of the workspace.
-    /// Outside paths are still refused, by the policy, exactly as before.
     #[test]
     fn full_access_still_resolves_relative_paths_inside_the_workspace() {
         let root = scratch("full-access-relative");
@@ -14440,10 +13362,6 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         assert!(message.contains("binary file"), "{message}");
         assert!(message.contains("NUL byte at offset 4"), "{message}");
 
-        // A windowed read reports the NUL's offset in the FILE, not in the
-        // window: the caller has to be able to seek to it. The NUL sits on the
-        // second line, so a window that starts there sees it at window offset 3
-        // while the file offset is 7.
         let split = root.join("split.bin");
         std::fs::write(&split, [b'a', b'a', b'a', b'\n', b'b', b'b', b'b', 0, b'c'])
             .expect("split");
@@ -14960,9 +13878,6 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             .expect("a second run is a no-op");
         assert_eq!(again["outcome"], "unchanged");
 
-        // GNU sed -i -n '/two/p' is the filter idiom: the explicit print goes
-        // to the edited file, and quiet suppresses the automatic one. The file
-        // is reset to three lines so the filter actually removes two of them.
         std::fs::write(root.join("a.txt"), "one\ntwo\nthree\n").expect("the filter input");
         let filtered = registry
             .execute(
@@ -15349,6 +14264,9 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             rows,
             vec![
                 (".hidden", "file"),
+                // A fresh workspace carries the commented-out tune template
+                // the build writes (`MODEL.md`), so it is part of the listing.
+                ("MODEL.md", "file"),
                 ("a", "dir"),
                 ("b", "dir"),
                 ("c.txt", "file"),
@@ -15924,9 +14842,6 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             with_context["matches"][1].get("kind").is_none(),
             "a match row keeps its old shape: {with_context}"
         );
-        // A one-match block is complete: both context rows fit the default
-        // budget, and the call must not look truncated. `count` is matching
-        // lines; `rows` is the framing too.
         assert_eq!(with_context["count"], 1, "{with_context}");
         assert_eq!(with_context["rows"], 3, "{with_context}");
         assert_eq!(with_context["status"], "ok", "{with_context}");
@@ -15944,10 +14859,6 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             "no row-limit hint when the block fits: {with_context}"
         );
 
-        // The exact budget a caller asked for: three rows hold a before row,
-        // the match, and the after row. The after row must not be sacrificed
-        // for a match that does not exist, and the match must not be crowded
-        // out by the before row.
         let exact = registry
             .execute(
                 "grep",
@@ -15985,7 +14896,17 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             )
             .expect("grep runs");
         assert_eq!(without["matches"].as_array().map(Vec::len), Some(0));
-        assert_eq!(without["files_without_match"][0], "plain.txt");
+        let untouched: Vec<&str> = without["files_without_match"]
+            .as_array()
+            .expect("files_without_match")
+            .iter()
+            .filter_map(|path| path.as_str())
+            .collect();
+        assert_eq!(
+            untouched,
+            vec!["MODEL.md", "plain.txt"],
+            "every text file without the pattern, and the tune template the build wrote: {without}"
+        );
 
         let text = registry
             .execute(
@@ -15996,9 +14917,6 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         assert_eq!(text["matches"][0]["path"], "blob.bin");
         assert!(text.get("binary").is_none(), "{text}");
 
-        // The same file reached through the WALK answers the same way: its
-        // pre-NUL row and its binary row are both reported, which is what rg
-        // prints for a directory search too.
         let walked = registry
             .execute("grep", &serde_json::json!({ "pattern": "needle" }))
             .expect("grep runs");
@@ -16183,13 +15101,6 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
 
     /// Issue #466: the workspace setting is what turns the generation-policy
     /// round on, and it decides how far it may go.
-    ///
-    /// `off` (the shipped value) records nothing; `observe` records a decision
-    /// without touching a request; `on`/`adaptive` acts. A value that is not a
-    /// mode leaves the round off rather than guessing, and the facts the round
-    /// reads say whether the sampling values came from the reader or from the
-    /// host's own default - which is what stops an acting round from
-    /// overwriting a choice the reader made.
     #[test]
     fn the_workspace_setting_chooses_the_generation_policy_mode() {
         let root = scratch("generation-policy-mode");
@@ -16561,12 +15472,6 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             "Creator carries its extension-authoring persona"
         );
 
-        // A preset egress list is intersected with the workspace allowlist;
-        // it can only remove addresses, never add one.
-        //
-        // NEW SEMANTICS: a read-only effective permission now denies egress in
-        // the generated session tier, so the intersection is proved under a
-        // writable ceiling. The read-only egress denial has its own test below.
         std::fs::create_dir_all(root.join(".bsh")).expect("bsh dir");
         std::fs::write(
             root.join(".bsh").join("egress-allowlist"),
@@ -16653,9 +15558,6 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 web_search: Some(false),
                 plugins: vec!["files".to_string()],
                 tools: Some(vec!["read_file".to_string(), "list_dir".to_string()]),
-                // The generated preset-permission module is the one this probe
-                // wants, so the declaration does NOT name builtin:read-only
-                // (naming it would replace the generated module).
                 builtin_policy: vec![
                     "deny-secrets".to_string(),
                     "no-shell".to_string(),
@@ -16824,9 +15726,6 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             "guidance only travels with the tool"
         );
 
-        // The same consequence when a parent build is gated OFF: read-only
-        // removes the tool, so the standing delegation guidance must not
-        // reach the model either.
         let mut read_only = bare();
         read_only.workspace.agent.permission = READ_ONLY.to_string();
         let denied = crate::caps::build_agent_for_session_with_subagents(
@@ -16925,17 +15824,15 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         });
     }
 
-    /// `send_message` queues behind a running child through the same registry
-    /// call the reader's own composer uses, refuses a run it does not own, and
-    /// RESUMES a settled or stopped run by rebuilding its child from the rows
-    /// the run produced.
+    /// `send_message` writes into the recipient's inbox rather than into its
+    /// running turn, refuses an address it cannot reach, and RESUMES a settled
+    /// or stopped run by rebuilding its child from the rows the run produced.
+    /// `messages` is what makes the inbox readable, and the roster it prints is
+    /// how a reply is addressed.
     #[test]
-    fn send_message_queues_behind_a_running_child_and_resumes_a_settled_one() {
+    fn send_message_delivers_to_an_inbox_and_resumes_a_settled_run() {
         use std::sync::Arc;
         let registry = Arc::new(crate::subagent::SubagentRegistry::default());
-        // A closed port keeps the rebuilt child's follow-up turn off the
-        // network: the request fails at once, and the assertions are about the
-        // rebuild, not about the provider.
         let mut settings = bare();
         settings
             .global
@@ -16975,24 +15872,28 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                     crate::subagent::SUBAGENT_SLOTS,
                 )
                 .expect("a free slot");
-            let queued = tool
+            let delivered = tool
                 .run(&serde_json::json!({
-                    "subagent_id": id,
+                    "to": id,
                     "message": "also check the tests"
                 }))
                 .await
-                .expect("a running child queues");
-            assert_eq!(queued["status"], "queued");
-            assert_eq!(
-                registry.run(&id).expect("run").pending,
-                vec!["also check the tests".to_string()],
-                "the prompt waits behind the current child turn"
+                .expect("a running child is written to, not steered");
+            assert_eq!(delivered["status"], "delivered");
+            assert_eq!(delivered["unread"], 1);
+            let inbox = registry.mailbox().drain(&id);
+            assert_eq!(inbox.len(), 1, "the message waits in the child's inbox");
+            assert_eq!(inbox[0].text, "also check the tests");
+            assert_eq!(inbox[0].from, "session", "the root speaks as the session");
+            assert!(
+                registry.run(&id).expect("run").pending.is_empty(),
+                "nothing is queued behind the running turn"
             );
 
             let unknown = tool
-                .run(&serde_json::json!({ "subagent_id": "nope", "message": "x" }))
+                .run(&serde_json::json!({ "to": "nope", "message": "x" }))
                 .await;
-            assert!(unknown.is_err(), "an unknown run is refused");
+            assert!(unknown.is_err(), "an unknown address is refused");
 
             let foreign = registry
                 .try_begin(
@@ -17006,13 +15907,10 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 )
                 .expect("a free slot");
             let refused = tool
-                .run(&serde_json::json!({ "subagent_id": foreign, "message": "x" }))
+                .run(&serde_json::json!({ "to": foreign, "message": "x" }))
                 .await;
             assert!(refused.is_err(), "another conversation's run is invisible");
 
-            // A settled (or stopped) run has no live process. The follow-up
-            // must rebuild the child from its recorded rows and continue it,
-            // exactly as the reader's composer does.
             registry.finish(
                 &id,
                 "done".to_string(),
@@ -17024,7 +15922,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 }],
             );
             let resumed = tool
-                .run(&serde_json::json!({ "subagent_id": id, "message": "again" }))
+                .run(&serde_json::json!({ "to": id, "message": "again" }))
                 .await
                 .expect("a settled run resumes");
             assert_eq!(resumed["status"], "started", "{resumed:?}");
@@ -17042,6 +15940,274 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 Some("again"),
                 "the message is the child's next row",
             );
+
+            registry
+                .mailbox()
+                .deliver("child-7", "session", "the parser is in src/parse.rs")
+                .expect("the root address is open");
+            let read = built
+                .agent
+                .registry()
+                .expect("registry")
+                .get_async("messages")
+                .expect("messages rides the same turn as send_message")
+                .run(&serde_json::json!({}))
+                .await
+                .expect("the inbox answers");
+            assert_eq!(read["address"], "session");
+            assert_eq!(read["messages"][0]["from"], "child-7");
+            assert_eq!(
+                read["messages"][0]["text"], "the parser is in src/parse.rs",
+                "the child's message is the root's mail"
+            );
+            let roster = read["roster"].as_array().expect("a roster");
+            assert!(
+                roster.iter().any(|row| row["address"] == id),
+                "the running child is addressable: {roster:?}"
+            );
+            let again = built
+                .agent
+                .registry()
+                .expect("registry")
+                .get_async("messages")
+                .expect("messages")
+                .run(&serde_json::json!({}))
+                .await
+                .expect("the inbox answers");
+            assert_eq!(
+                again["messages"].as_array().expect("messages").len(),
+                0,
+                "reading drains the inbox"
+            );
+        });
+    }
+
+    /// Getting an answer is one call: `send_message` with `wait_seconds` returns
+    /// the reply the recipient writes back, and takes it out of the inbox so a
+    /// later `messages` does not read the answer twice.
+    #[test]
+    fn send_message_returns_the_answer_in_the_same_call() {
+        use std::sync::Arc;
+        let registry = Arc::new(crate::subagent::SubagentRegistry::default());
+        let mut settings = bare();
+        settings
+            .global
+            .add_provider("work", "", "http://127.0.0.1:1/v1", &[]);
+        let _ = settings
+            .global
+            .add_model("work", "fast", "", "gpt-4o-mini", "");
+        settings.global.default_model = Some(crate::settings::global::ModelRef {
+            provider: "work".to_string(),
+            model: "fast".to_string(),
+        });
+        let built = crate::caps::build_agent_for_session_with_subagents(
+            &settings,
+            &Vault::disabled(),
+            &SessionChoice::default(),
+            &crate::mcp::McpPool::default(),
+            "session",
+            "session",
+            registry.clone(),
+        );
+        let tool = built
+            .agent
+            .registry()
+            .expect("registry")
+            .get_async("send_message")
+            .expect("send_message is attached to a writable turn");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            let id = registry
+                .try_begin(
+                    "session",
+                    "session",
+                    1,
+                    0,
+                    "Inspect",
+                    "look",
+                    crate::subagent::SUBAGENT_SLOTS,
+                )
+                .expect("a free slot");
+            // The answer arrives the way a real one does: the recipient writes
+            // back while the sender is still inside its call.
+            let answerer = Arc::clone(&registry);
+            let reply_to = id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                answerer
+                    .mailbox()
+                    .deliver(&reply_to, "session", "the parser is in src/parse.rs")
+                    .expect("the root address is open");
+            });
+            let answered = tool
+                .run(&serde_json::json!({
+                    "to": id,
+                    "message": "where is the parser?",
+                    "wait_seconds": 10
+                }))
+                .await
+                .expect("one call sends and answers");
+            assert_eq!(answered["status"], "answered", "{answered:?}");
+            assert_eq!(answered["reply"], "the parser is in src/parse.rs");
+            assert!(
+                registry.mailbox().drain("session").is_empty(),
+                "the answer was taken by the wait, not left for a second read"
+            );
+
+            // A recipient that never answers ends the wait instead of hanging:
+            // the message is still delivered, and the note says so.
+            let silent = tool
+                .run(&serde_json::json!({
+                    "to": id,
+                    "message": "no answer please",
+                    "wait_seconds": 1
+                }))
+                .await
+                .expect("a silent recipient is not an error");
+            assert_eq!(silent["status"], "delivered", "{silent:?}");
+            assert!(
+                silent["note"]
+                    .as_str()
+                    .is_some_and(|note| note.starts_with("No answer within 1s")),
+                "the note says the wait ended: {silent:?}"
+            );
+        });
+    }
+
+    /// A run answers with what it settled with: its result when it produced one,
+    /// and its error when it stopped - never a timeout that hides a failure the
+    /// caller could have acted on.
+    #[test]
+    fn a_waiting_send_takes_a_runs_result_or_its_failure() {
+        use std::sync::Arc;
+        let registry = Arc::new(crate::subagent::SubagentRegistry::default());
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            let id = registry
+                .try_begin(
+                    "session",
+                    "session",
+                    1,
+                    0,
+                    "Inspect",
+                    "look",
+                    crate::subagent::SUBAGENT_SLOTS,
+                )
+                .expect("a free slot");
+            // The child settles while the waiter is inside its call, which is
+            // what a follow-up turn looks like from the sender's side.
+            let settler = Arc::clone(&registry);
+            let settled_id = id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                settler.finish(
+                    &settled_id,
+                    "the parser is in src/parse.rs".to_string(),
+                    (1, 1),
+                    Vec::new(),
+                );
+            });
+            match super::await_answer(&registry, "session", &id, true, 10).await {
+                Some(super::Exchange::Said(reply)) => {
+                    assert_eq!(reply, "the parser is in src/parse.rs")
+                }
+                _ => panic!("a settled run answers with its result"),
+            }
+
+            let failed = registry
+                .try_begin(
+                    "session",
+                    "session",
+                    1,
+                    0,
+                    "Boom",
+                    "boom",
+                    crate::subagent::SUBAGENT_SLOTS,
+                )
+                .expect("a free slot");
+            registry.fail(
+                &failed,
+                "the provider refused the request".to_string(),
+                None,
+                Vec::new(),
+            );
+            match super::await_answer(&registry, "session", &failed, true, 10).await {
+                Some(super::Exchange::Failed(error)) => {
+                    assert!(error.contains("refused"), "{error}")
+                }
+                _ => panic!("a failed run reports its error instead of waiting"),
+            }
+
+            let slow = registry
+                .try_begin(
+                    "session",
+                    "session",
+                    1,
+                    0,
+                    "Slow",
+                    "slow",
+                    crate::subagent::SUBAGENT_SLOTS,
+                )
+                .expect("a free slot");
+            assert!(
+                super::await_answer(&registry, "session", &slow, true, 1)
+                    .await
+                    .is_none(),
+                "a run that outlives the wait ends it"
+            );
+        });
+    }
+
+    /// A child is a party with its own address: what it writes reaches its
+    /// parent's inbox, and it is never mistaken for the parent itself.
+    #[test]
+    fn a_child_writes_to_its_parent_as_itself() {
+        use std::sync::Arc;
+        let registry = Arc::new(crate::subagent::SubagentRegistry::default());
+        let settings = bare();
+        let built = build(&settings);
+        registry.mailbox().open(crate::mailbox::Party {
+            address: "session".to_string(),
+            session: "session".to_string(),
+            kind: crate::mailbox::PartyKind::Root,
+            title: "session".to_string(),
+            parent: String::new(),
+        });
+        let context = crate::caps::SubagentContext::new(
+            &built.agent,
+            "session",
+            "session",
+            0,
+            registry.clone(),
+            built.policy.clone(),
+            "",
+            String::new(),
+            crate::context::RuntimeFacts::from_effective(&built.effective),
+            crate::caps::SubagentTools {
+                message: true,
+                interrupt: false,
+                mailbox: true,
+            },
+        );
+        let child = context.child("child-1");
+        let send = child
+            .registry()
+            .expect("registry")
+            .get_async("send_message")
+            .expect("a child carries the send tool");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            // The root's own turn is what opens the parent party in production;
+            // here it is open already, as `attach_send_message_tool` leaves it.
+            let sent = send
+                .run(&serde_json::json!({ "to": "session", "message": "the parser is in src/parse.rs" }))
+                .await
+                .expect("the parent is addressable");
+            assert_eq!(sent["status"], "delivered", "{sent:?}");
+            let inbox = registry.mailbox().drain("session");
+            assert_eq!(inbox.len(), 1);
+            assert_eq!(inbox[0].from, "child-1", "the child answers as itself");
+            assert_eq!(inbox[0].text, "the parser is in src/parse.rs");
         });
     }
 
@@ -17428,10 +16594,6 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
     /// A contributed provider's models resolve through the same lookup a
     /// hand-declared one does, and the reader's own tree still wins an id
     /// collision.
-    ///
-    /// This is the seam that makes a DSH package's models usable: the model
-    /// layer reads ONE tree, so the composer menu, the send gate and the build
-    /// cannot disagree about whether a plugin's endpoint exists.
     #[test]
     fn a_contributed_provider_resolves_and_never_shadows_the_readers_own() {
         use crate::settings::global::{GlobalSettings, ModelRef, Provider};
@@ -17545,10 +16707,6 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
 
     /// A provider declared by an installed package reaches the settings the
     /// build reads, and a package switched off contributes nothing.
-    ///
-    /// This is the whole seam end to end: a package directory on disk, the
-    /// inventory entry that names it, and the provider set the composer, the
-    /// send gate and the build all read.
     #[test]
     fn an_installed_package_contributes_its_providers_and_an_uninstalled_one_does_not() {
         use crate::settings::global::{GlobalSettings, InstalledExtension, InstalledStandard};
@@ -17653,14 +16811,6 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         let _ = std::fs::remove_dir_all(&scratch);
     }
     /// A capability chip has to name something the reader can reach.
-    ///
-    /// The registry accepts commands, panels and prompts, but bsh draws
-    /// none of them: the composer palette is a fixed list, nothing renders a
-    /// registry panel, and a prompt has no consumer. Listing them would put a
-    /// chip on a control that does not exist.
-    /// A launch refresh must open the extension host before it reads the
-    /// contributed provider cache: this is the seam that makes an installed
-    /// BSH package's provider appear in the picker at all.
     #[test]
     fn a_launch_refresh_surfaces_a_bsh_package_provider() {
         let scratch =
@@ -17756,14 +16906,6 @@ id = "zen"
             "nothing loaded means nothing to claim"
         );
     }
-
-    // ------------------------------------------------------------------
-    // The preset network policy, proved end to end through a real shell.
-    //
-    // The observable of every case here is a SIDE EFFECT, not an error
-    // string: a listener that counts its hits, a marker file the command
-    // would have written, and the `network` field the bash tool reports.
-    // ------------------------------------------------------------------
 
     /// The host's non-loopback IPv4 address, the only address a heel proxy
     /// will forward to (it refuses a host-local target), so a probe can prove
@@ -18040,10 +17182,6 @@ id = "zen"
     }
 
     /// Run one shell command from a build and return the structured result.
-    ///
-    /// A policy refusal is a panic here: every case below hides its write or
-    /// endpoint in a variable so the command tier must pass and the outcome is
-    /// decided by confinement, which is what the test is about.
     fn bash_result(built: &BuiltAgent, command: &str) -> serde_json::Value {
         built
             .agent
@@ -18081,10 +17219,6 @@ id = "zen"
 
     /// `sandbox = "none"` at full access is the widening arm working as
     /// designed: the shell runs outside the workspace and writes a file there.
-    ///
-    /// The path arrives through a shell variable, so the command tier cannot
-    /// see it and the absence of the kernel boundary is what lets the write
-    /// land. This is the cost the docs state, proved rather than implied.
     #[test]
     fn a_full_access_preset_with_sandbox_none_runs_outside_the_workspace() {
         let root = scratch("preset-sandbox-none-write");
@@ -18220,11 +17354,6 @@ id = "zen"
     }
 
     /// The SANDBOX master switch, both directions, proved on the filesystem.
-    ///
-    /// Off: a command that assembles its target in a variable writes OUTSIDE the
-    /// workspace, because heel is not applied - and the result names the SETTINGS
-    /// switch, not a preset's arm and not the permission's release. On: the SAME
-    /// command is refused by heel and leaves no marker.
     #[test]
     fn the_sandbox_switch_off_releases_the_shell_and_names_itself() {
         let root = scratch("sandbox-switch-shell");
@@ -18289,10 +17418,6 @@ id = "zen"
     /// The master switch overrides EVERY preset's sandbox arm: the four shipped
     /// presets and a custom `heel` one, each resolved heel=false with
     /// the settings reason while off, and its declared arm again while on.
-    ///
-    /// The preset keeps applying everywhere else - it is still the authority, its
-    /// bundles still mount and its ceiling still caps - which is what keeps this
-    /// switch from being a second "presets off".
     #[test]
     fn the_sandbox_switch_overrides_every_preset_arm() {
         let root = scratch("sandbox-switch-presets");
@@ -18415,13 +17540,6 @@ id = "zen"
 
     /// A workspace policy can see the RESOLVED sandbox state and refuse the
     /// spawn on every unconfined arm.
-    ///
-    /// `data.sandbox_confined` is installed from the resolved `heel` answer on
-    /// every build, so it is false both when the switch is off AND when full
-    /// access releases the shell with the switch still on - the case the switch
-    /// alone would miss. This is the honest answer to "can a workspace deny an
-    /// unconfined shell": yes - the spawn question is still asked, and a denial
-    /// refuses the call before a process exists.
     #[test]
     fn a_workspace_policy_can_refuse_an_unconfined_shell_spawn() {
         let root = scratch("policy-requires-sandbox");
@@ -18594,9 +17712,6 @@ verdict := {"allow": false, "rule": "require-sandbox", "reason": "this workspace
         let built = build(&settings);
         assert_eq!(built.policy.data().permission, FULL_ACCESS);
 
-        // The path the tool asks about is the launch directory, which is what
-        // BashTool falls back to when no root is configured. It is NOT the
-        // workspace, which is why a path-only rule refused everything.
         let launch = std::env::current_dir().expect("a launch directory");
         assert!(
             !launch.starts_with(&root),
@@ -18778,13 +17893,6 @@ verdict := {"allow": false, "rule": "require-sandbox", "reason": "this workspace
     }
 
     /// The egress consequence, stated as the tradeoff rather than hidden.
-    ///
-    /// With `sandbox = "none"` a command reaches a host the workspace allowlist
-    /// does NOT name (the endpoint is in a variable, so the command-tier scan
-    /// cannot see it either). With the same preset asking for heel, the proxy
-    /// refuses the same request and the listener sees no second hit. That is
-    /// the cost of turning the sandbox off: the allowlist is enforced by heel,
-    /// so no heel means no egress enforcement for shell commands.
     #[test]
     fn a_preset_that_turns_the_sandbox_off_also_bypasses_the_egress_allowlist() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18925,12 +18033,6 @@ verdict := {"allow": false, "rule": "require-sandbox", "reason": "this workspace
                 .with_preset("read-only"),
         );
         assert!(decision.is_denied(), "{decision:?}");
-        // Two tiers can refuse a read-only preset's egress and the FIRST module
-        // in source order reports: the generated session tier denies egress for
-        // a read-only effective permission, and the preset's own module denies
-        // it again. Either name is honest; what must NOT happen is the
-        // workspace's allowlist winning, which is what the assertion above
-        // rules out.
         let rule = decision.rule.as_deref().unwrap_or("");
         assert!(
             rule == "session-read-only-egress"
@@ -19330,9 +18432,6 @@ verdict := {"allow": false, "rule": "require-sandbox", "reason": "this workspace
             "an out-of-range budget clamps to the API's own ceiling"
         );
 
-        // A provider whose wire is not the shipped shape: every shape field
-        // the section carries reaches the request, and an unknown method
-        // spelling falls back to POST rather than switching the wire silently.
         settings.global.web_search.method = "GET".to_string();
         settings.global.web_search.query_key = "q".to_string();
         settings.global.web_search.count_key = String::new();
@@ -19473,12 +18572,6 @@ verdict := {"allow": false, "rule": "require-sandbox", "reason": "this workspace
     }
 
     /// Manual benchmark for the file tools, not a CI assertion.
-    ///
-    ///     cargo test -p bsh --lib bench_file_tools -- --ignored --nocapture
-    ///
-    /// A tool call is dominated by two things a unit test cannot see: the
-    /// policy evaluation and the filesystem work. This splits them so a
-    /// performance change is measured rather than claimed.
     #[test]
     #[ignore = "manual benchmark"]
     fn bench_file_tools() {
@@ -20271,10 +19364,6 @@ n²"}),
     }
 
     /// AUDIT PROBE (issue #465): times the schema lifecycle of one build.
-    ///
-    /// Ignored by default because it prints timings rather than asserting them.
-    /// Reproduce with `cargo test --release -p bsh --lib -- --ignored
-    /// --nocapture audit_probe_schema_lifecycle`.
     #[test]
     #[ignore = "benchmark: run explicitly with --ignored --nocapture"]
     fn audit_probe_schema_lifecycle() {

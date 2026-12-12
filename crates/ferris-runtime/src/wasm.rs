@@ -1,14 +1,4 @@
 //! The Wasmtime Component runtime.
-//!
-//! A component is compiled, validated and instantiated behind the same
-//! Runtime contract as a process. The host side of the WIT world is implemented
-//! here: every function authorizes against the package's capabilities, bounds
-//! its input and output, and reports failures as normalized extension errors.
-//!
-//! Limits are enforced by the store: linear memory by StoreLimits, CPU by fuel,
-//! wall clock by epoch interruption, and output bytes by the host wrapper.
-//! Cancellation advances the engine epoch; each Store's deadline callback
-//! decides whether that runtime should interrupt or continue.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -70,11 +60,6 @@ type ComponentKey = (PathBuf, u64, u64);
 type ComponentCache = Mutex<BTreeMap<ComponentKey, Arc<Component>>>;
 
 /// Compiled components, keyed by file identity (path, mtime, size).
-///
-/// A host rebuild creates a new runtime per package; recompiling an unchanged
-/// component on every activation costs far more than the call itself. A file
-/// that changed on disk has a new key, so an upgrade recompiles instead of
-/// running stale code.
 fn components() -> &'static ComponentCache {
     static COMPONENTS: OnceLock<ComponentCache> = OnceLock::new();
     COMPONENTS.get_or_init(|| Mutex::new(BTreeMap::new()))
@@ -97,10 +82,6 @@ fn compiled(path: &Path) -> Result<Arc<Component>, wasmtime::Error> {
     }
     let component = Arc::new(Component::from_file(engine(), path)?);
     if let Ok(mut cache) = components().lock() {
-        // The cache is a convenience, not an archive: a process that installs
-        // many versions should not hold every compiled body forever. Evict one
-        // entry rather than clearing, so a busy suite does not drop every
-        // warm component at once.
         if cache.len() >= 32
             && let Some(oldest) = cache.keys().next().cloned()
         {
@@ -284,10 +265,6 @@ impl HostState {
     }
 
     /// Resolve a guest path and prove it stays inside the workspace.
-    ///
-    /// Nothing is created here: containment is checked against the deepest
-    /// existing ancestor, so a denied write does not first create directories
-    /// and a symlinked parent is caught before it is followed.
     fn workspace_path(&self, raw: &str) -> Result<PathBuf, self::bsh::extension::types::HostError> {
         let Some(workspace) = &self.workspace else {
             return Err(self::bsh::extension::types::HostError::Denied(
@@ -358,11 +335,6 @@ impl HostState {
 }
 
 /// Whether an address is outside the range public egress may reach.
-///
-/// The list is the SSRF-sensitive set: loopback, private, link-local, CGNAT,
-/// multicast, unspecified, broadcast, and the documentation/benchmark ranges.
-/// A literal-IP grant is the only way to allow one of them, and only for the
-/// exact address it names.
 fn is_prohibited_destination(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(ip) => {
@@ -494,9 +466,6 @@ impl self::bsh::extension::host::Host for HostState {
 
     fn subscribe(&mut self, topic: String) -> Result<u64, self::bsh::extension::types::HostError> {
         self.check_alive()?;
-        // A subscription is a declared contribution, not an open tap: the
-        // topic must appear in contributes.events and pass the same
-        // events.subscribe decision the manifest requested.
         if !self.subscribes.iter().any(|pattern| {
             TopicPattern::parse(pattern, true)
                 .map(|pattern| pattern.matches(&topic))
@@ -551,25 +520,12 @@ impl self::bsh::extension::host::Host for HostState {
                 ..CallScope::default()
             },
         )?;
-        // Open BEFORE reading and never follow a final symlink: the check in
-        // workspace_path cannot bind the later read, so a leaf swapped for a
-        // symlink between the two would be followed. O_NOFOLLOW makes the open
-        // itself refuse it (ELOOP); the size ceiling is then taken from the
-        // opened handle, not a second (re-resolved) path lookup.
-        //
-        // The open walks the relative path one component at a time from the
-        // workspace handle (see open_beneath), so swapping a parent directory
-        // after workspace_path resolves it cannot redirect the read: every
-        // intermediate directory is pinned by its own handle.
         #[cfg(unix)]
         {
             use std::io::Read as _;
             let workspace = self.workspace.as_ref().ok_or_else(|| {
                 self::bsh::extension::types::HostError::Denied("no workspace is open".to_string())
             })?;
-            // Open one component at a time beneath the workspace handle. Each
-            // directory fd is pinned before the next component is resolved, so
-            // a parent swapped after the check cannot redirect the read.
             let mut file = open_beneath(workspace, &relative).map_err(|error| {
                 if matches!(
                     error.raw_os_error(),
@@ -689,9 +645,6 @@ impl self::bsh::extension::host::Host for HostState {
                 "method {method} is not allowed"
             )));
         }
-        // A blocking host fetch cannot be interrupted by the guest's cancel
-        // flag, so it must not outlive the call deadline: derive the client
-        // timeout from the remaining per-call budget.
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(self::bsh::extension::types::HostError::Timeout(
@@ -724,9 +677,6 @@ impl self::bsh::extension::host::Host for HostState {
             let addresses = resolve_destination(&host, port, &granted)?;
             let mut builder = reqwest::blocking::Client::builder()
                 .timeout(remaining)
-                // Every redirect is followed by hand so each hop is authorized
-                // against its own host. reqwest's default policy would follow
-                // up to ten hops on the strength of the first authorization.
                 .redirect(reqwest::redirect::Policy::none());
             if host.parse::<std::net::IpAddr>().is_err() {
                 // Pin the validated answers: a second DNS lookup at connect
@@ -830,9 +780,6 @@ impl self::bsh::extension::host::Host for HostState {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
-        // Read through a hard take: response.bytes() buffers the whole body
-        // before the ceiling is checked, so an unbounded response could be
-        // allocated in full before it was refused.
         use std::io::Read as _;
         let mut bytes = Vec::new();
         let mut limited = response.take((MAX_HOST_BODY as u64) + 1);
@@ -1105,9 +1052,6 @@ impl WasmRuntime {
                 extension: self.extension.to_string(),
                 message: error.to_string(),
             })?;
-        // Check cancellation and the wall-clock budget in a Store-local callback.
-        // The callback is evaluated on the guest thread, so cancellation never
-        // needs to acquire the Store mutex held by a running component.
         store.epoch_deadline_callback(|state| {
             if state.data().cancelled.load(Ordering::SeqCst)
                 || Instant::now() >= state.data().deadline
@@ -1118,12 +1062,6 @@ impl WasmRuntime {
             }
         });
         store.set_epoch_deadline(1);
-        // Instantiation and initialize are guest entry points too. A
-        // cancellation that dropped the previous instance is still set here,
-        // so without this reset the new store's epoch callback interrupts
-        // initialize's argument marshalling and the fresh instance traps in
-        // cabi_realloc. The scope is fresh: the call's own prepare_call below
-        // re-arms the deadline and fuel.
         self.cancelled.store(false, Ordering::SeqCst);
         let mut linker = Linker::new(engine);
         add_wasi_to_linker(&mut linker).map_err(|error| ExtensionError::Runtime {
@@ -1182,9 +1120,6 @@ impl WasmRuntime {
     }
 
     fn deliver_events(&self, instance: &mut Instance) -> Result<(), ExtensionError> {
-        // Deliver one queued event at a time. Draining the whole queue first
-        // lost every remaining event when one callback failed; now the failed
-        // event is dropped and the rest stay queued for the next pump.
         loop {
             let event = {
                 let state = instance.store.data_mut();
@@ -1242,11 +1177,6 @@ impl WasmRuntime {
     }
 
     /// Invoke one guest tool under the instance lock.
-    ///
-    /// The progress sender is installed and cleared inside the same lock
-    /// scope as the guest call; assigning it in a separate lock scope (the old
-    /// call_tool_progress) let a second caller overwrite the sender before the
-    /// first call reached the guest.
     fn run_tool(
         &self,
         name: &str,
@@ -1302,9 +1232,6 @@ impl WasmRuntime {
         let result = match outcome.expect("set above") {
             Ok(result) => result,
             Err(error) => {
-                // A trapped call leaves the component instance unusable; drop
-                // it so the next call re-instantiates instead of failing with
-                // "cannot enter component instance".
                 *guard = None;
                 return Err(ExtensionError::Runtime {
                     extension: self.extension.to_string(),
@@ -1338,10 +1265,6 @@ impl WasmRuntime {
     }
 
     /// List the component's tools synchronously, instantiating it if needed.
-    ///
-    /// The agent build is synchronous and needs descriptors before it can price
-    /// a request, so a wasm package is compiled at this point rather than on
-    /// its first call. That is the one runtime where "lazy" costs a compile.
     pub fn descriptors(&self) -> Result<Vec<ToolDescriptor>, ExtensionError> {
         self.ensure_instance()?;
         let mut guard = self.instance.lock().map_err(|_| ExtensionError::Corrupt {
@@ -1493,9 +1416,6 @@ impl Runtime for WasmRuntime {
 
     async fn cancel(&self) -> Result<(), ExtensionError> {
         self.cancelled.store(true, Ordering::SeqCst);
-        // Epochs are engine-global, but the callback above checks this Store's
-        // own cancellation flag. Other Stores that observe the same tick keep
-        // running by extending their own deadlines.
         engine().increment_epoch();
         Ok(())
     }
@@ -1579,12 +1499,6 @@ impl Runtime for WasmRuntime {
     }
 
     /// Deliver one observe-hook batch as a host event.
-    ///
-    /// The WIT world already has an event envelope and `on-event` export, so a
-    /// component observes hooks without a second contract: the batch arrives as
-    /// `event-type = "hook"` with the worker's `{point, batch}` payload. A
-    /// component that cannot take it reports a runtime error and the observe
-    /// worker logs it, exactly as an extism guest would.
     async fn hook(&self, point: &str, payload: Value) -> Result<(), ExtensionError> {
         off_worker(|| {
             self.ensure_instance()?;
@@ -2071,9 +1985,6 @@ mod tests {
                     .await
             })
         };
-        // The guest announces that it is inside the pure-compute loop; there
-        // are no further host calls, so only the epoch/fuel interrupt can stop
-        // it.
         let progress = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
             .await
             .expect("the guest started")
@@ -2103,12 +2014,6 @@ mod tests {
 }
 
 /// Open a file beneath `root` one component at a time.
-///
-/// Each intermediate directory is opened with O_DIRECTORY|O_NOFOLLOW and the
-/// next component is opened relative to that pinned handle, so a parent
-/// directory swapped after the check cannot redirect the read: every step is
-/// resolved against a handle the caller already holds. The final component uses
-/// O_NOFOLLOW as well.
 #[cfg(unix)]
 fn open_beneath(
     root: &std::path::Path,

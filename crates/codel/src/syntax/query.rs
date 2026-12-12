@@ -1,36 +1,4 @@
 //! Native Tree-sitter query registration and bounded execution.
-//!
-//! This module is TS-02: a thin syntax-access layer over the native
-//! Tree-sitter trees owned by [`ParsedDocument`]. It does not define a second
-//! syntax tree, AST, or language-specific declaration model.
-//!
-//! # Compatibility
-//!
-//! A query is compiled once, at setup time, against the grammar a
-//! [`LanguageProvider`] exposes through
-//! [`LanguageProvider::tree_sitter_language`]. Registry metadata pins the
-//! query to `(language, provider id, provider version, query id, query
-//! version)`. Execution rejects a document whose language, provider id, or
-//! provider version differs. A provider version must change whenever the
-//! grammar or query-relevant parser configuration changes.
-//!
-//! # Execution
-//!
-//! Every execution creates a fresh [`tree_sitter::QueryCursor`] and borrows
-//! the document's native tree. Captures are retained as generic metadata:
-//! capture index and source byte range in the document's original coordinate
-//! space. Output is bounded during streaming by match and capture caps; the
-//! result carries an explicit non-complete [`QueryExecutionStatus`] whenever
-//! the operation is cancelled, hits the shared deadline, reaches an output
-//! cap, or exhausts Tree-sitter's in-progress match limit.
-//!
-//! Cancellation is cooperative. The pinned Tree-sitter cursor exposes a
-//! progress callback, not hard wall-clock preemption, so a query can be
-//! computationally expensive even when its output is small. The shared
-//! [`ScanBudget`] remains the authority for cancellation and deadlines.
-//!
-//! A successful match is syntax evidence only. It is never a claim of
-//! compiler-resolved semantics.
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -57,26 +25,13 @@ pub const MIN_MATCH_LIMIT: u32 = 1;
 pub const MAX_MATCH_LIMIT: u32 = 65_536;
 
 /// Absolute maximum accepted value of [`QueryExecutionLimits::max_matches`].
-///
-/// Callers may configure any value from 1 through this constant. The default
-/// (10,000) is deliberately far lower so interactive retrieval stays small;
-/// batch indexing may raise the limit up to this documented ceiling.
 pub const MAX_RETAINED_MATCHES: usize = 1_000_000;
 
 /// Absolute maximum accepted value of [`QueryExecutionLimits::max_captures`].
-///
-/// Callers may configure any value from 1 through this constant. The default
-/// (100,000) is deliberately far lower so interactive retrieval stays small;
-/// batch indexing may raise the limit up to this documented ceiling.
 pub const MAX_RETAINED_CAPTURES: usize = 5_000_000;
 
 /// Absolute maximum accepted value of the query registry's per-query source
 /// limit.
-///
-/// Bounds the query source accepted for compilation before Tree-sitter sees
-/// it. The default (64 KiB) is far lower; this ceiling exists so a registry
-/// configured from external bundles cannot be handed an effectively
-/// unbounded definition.
 pub const MAX_QUERY_SOURCE_BYTES: usize = 1 << 20;
 
 /// Absolute maximum accepted value of the query registry's query-count limit.
@@ -86,12 +41,6 @@ pub const MAX_REGISTRY_QUERIES: usize = 4_096;
 pub const MAX_REGISTRY_TOTAL_SOURCE_BYTES: usize = 8 << 20;
 
 /// Validate a query identifier or version.
-///
-/// A valid identity is non-empty, no longer than the supplied byte maximum,
-/// starts with an ASCII letter or digit, and contains only ASCII
-/// alphanumerics, `.`, `_`, or `-`. Whitespace, separators, and
-/// filesystem-style paths are rejected so identities remain metadata rather
-/// than paths or shell fragments.
 fn valid_query_identity(value: &str, max_bytes: usize) -> bool {
     !value.is_empty()
         && value.len() <= max_bytes
@@ -165,9 +114,6 @@ pub enum QueryRegistrationError {
         provider_id: String,
     },
     /// Tree-sitter rejected the query source.
-    ///
-    /// The message and location come from the pinned Tree-sitter binding and
-    /// never include the complete query source.
     #[error(
         "query `{query_id}` failed to compile ({kind:?}) at row {row}, column {column}, \
          offset {offset}: {message}"
@@ -189,10 +135,6 @@ pub enum QueryRegistrationError {
 }
 
 /// A native Tree-sitter query bound to one provider and grammar version.
-///
-/// Registered queries are immutable after registration. The native
-/// [`Query`] is shared through an [`Arc`] so handles can be cloned and used
-/// concurrently. A handle never owns a cursor.
 #[derive(Clone)]
 pub struct RegisteredQuery {
     query_id: String,
@@ -276,10 +218,6 @@ impl RegisteredQuery {
 }
 
 /// Setup-time registry of compiled native Tree-sitter queries.
-///
-/// Registration requires exclusive mutable access. Lookup and execution only
-/// need a shared reference, so a registry can be shared across concurrent
-/// executions after setup. The registry never stores a [`QueryCursor`].
 #[derive(Debug, Default)]
 pub struct QueryRegistry {
     queries: Vec<RegisteredQuery>,
@@ -294,10 +232,6 @@ impl QueryRegistry {
     }
 
     /// Compile and register a query against the provider's native grammar.
-    ///
-    /// Query source is compiled here and not retained. Identities are
-    /// validated before duplication, grammar availability, or compilation is
-    /// checked, so every rejection is deterministic.
     pub fn register(
         &mut self,
         provider: &dyn LanguageProvider,
@@ -381,10 +315,6 @@ impl QueryRegistry {
 }
 
 /// Cooperative cancellation and deadline control shared with a workspace scan.
-///
-/// Query execution never creates its own timeout. The supplied budget is the
-/// same authority used by scanning and parsing, and it is observed both before
-/// execution and from Tree-sitter's cursor progress callback.
 pub struct QueryControl<'a> {
     budget: &'a ScanBudget,
 }
@@ -403,8 +333,6 @@ impl<'a> QueryControl<'a> {
 }
 
 /// Tree-sitter range-restriction mode.
-///
-/// The two modes are not interchangeable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QueryRangeMode {
     /// Restrict where the cursor executes, following Tree-sitter's
@@ -426,18 +354,12 @@ pub struct QueryRange {
 
 impl QueryRange {
     /// Restrict execution to a byte range using `set_byte_range` semantics.
-    ///
-    /// Returns `None` when the range is not a valid half-open range for
-    /// `source_len` or cannot be represented by the pinned Tree-sitter
-    /// binding.
     #[must_use]
     pub fn byte_range(start_byte: usize, end_byte: usize, source_len: usize) -> Option<Self> {
         Self::new(QueryRangeMode::ByteRange, start_byte, end_byte, source_len)
     }
 
     /// Require matches to be fully contained in a byte range.
-    ///
-    /// Returns `None` under the same conditions as [`Self::byte_range`].
     #[must_use]
     pub fn containing_byte_range(
         start_byte: usize,
@@ -493,22 +415,6 @@ impl QueryRange {
 }
 
 /// Bounds for one query execution.
-///
-/// `max_matches` and `max_captures` bound retained output. They are enforced
-/// while streaming and are not substitutes for Tree-sitter's in-progress
-/// match limit, which bounds the cursor's match state and is configured with
-/// `match_limit`.
-///
-/// # Hard ceilings
-///
-/// Retained-output limits are caller-configurable between 1 and documented
-/// absolute maximums: [`MAX_RETAINED_MATCHES`] for `max_matches` and
-/// [`MAX_RETAINED_CAPTURES`] for `max_captures`. Values of 0 or above the
-/// ceiling are rejected with [`QueryExecutionError::InvalidOutputLimit`]
-/// before a cursor is created; nothing is clamped silently. These ceilings
-/// bound *retained result records*, not native memory: Tree-sitter cursor
-/// state, the parse tree, and the source snapshot are outside this contract,
-/// so output ceilings do not constitute a hard native-memory or RSS sandbox.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QueryExecutionLimits {
     /// Maximum match records retained; 1 through [`MAX_RETAINED_MATCHES`].
@@ -522,9 +428,6 @@ pub struct QueryExecutionLimits {
 
 impl QueryExecutionLimits {
     /// Validate every limit against its documented range.
-    ///
-    /// Returns the first violated field. Zero values are invalid because a
-    /// caller that wants no output should not execute the query at all.
     pub fn validate(&self) -> Result<(), QueryExecutionError> {
         if self.max_matches == 0 || self.max_matches > MAX_RETAINED_MATCHES {
             return Err(QueryExecutionError::InvalidOutputLimit {
@@ -628,10 +531,6 @@ pub struct QueryExecution {
     /// Number of retained capture records across all matches.
     pub total_captures: usize,
     /// Parse coverage of the queried document.
-    ///
-    /// A recovered document remains queryable. This field preserves its
-    /// recovered status instead of presenting the query result as if the
-    /// document had parsed cleanly.
     pub document_status: ParsedDocumentStatus,
 }
 
@@ -675,9 +574,6 @@ pub enum QueryCompatibilityError {
 }
 
 /// Reasons query execution cannot start.
-///
-/// Cancellation or deadline expiry *during* execution is not an error: it is
-/// reported through [`QueryExecutionStatus`] with partial matches retained.
 #[derive(Debug, thiserror::Error)]
 pub enum QueryExecutionError {
     /// The registered query and the parsed document are incompatible.
@@ -692,8 +588,6 @@ pub enum QueryExecutionError {
     #[error("invalid Tree-sitter match limit {0}: expected 1 through 65,536")]
     InvalidMatchLimit(u32),
     /// A retained-output limit is outside its documented range.
-    ///
-    /// Rejected before the cursor is created; nothing is clamped.
     #[error("invalid output limit {field:?} = {value}: expected 1 through {max}")]
     InvalidOutputLimit {
         /// The rejected field.
@@ -753,20 +647,6 @@ fn ensure_compatible(
 }
 
 /// Execute a registered native query against a parsed document.
-///
-/// A fresh [`tree_sitter::QueryCursor`] is created for every call, so
-/// independent executions may run concurrently over shared immutable
-/// documents and registered queries. The document is validated for language,
-/// provider, and provider-version compatibility before the cursor exists.
-///
-/// Capture records contain only generic metadata and byte ranges. They never
-/// own or clone Tree-sitter nodes, and they are valid only against the
-/// document's source snapshot.
-///
-/// # Errors
-///
-/// Returns [`QueryExecutionError`] when compatibility, limits, or the range
-/// are invalid, or when the shared budget already rejects execution.
 pub fn execute_query(
     registered: &RegisteredQuery,
     document: &ParsedDocument,
@@ -841,9 +721,6 @@ pub fn execute_query(
                 }
                 let node = capture.node.byte_range();
                 let Some(range) = SourceRange::new(node.start, node.end, source_len) else {
-                    // The document source is exactly the snapshot Tree-sitter
-                    // parsed, so an out-of-bounds node would indicate a broken
-                    // invariant. Do not invent a range for it.
                     continue;
                 };
                 captures.push(QueryCaptureRecord {

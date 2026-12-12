@@ -1,23 +1,7 @@
 //! The @path reference grammar: the token a reader types, the text a pick
 //! inserts, and the guidance the model receives for it.
-//!
-//! The grammar is the reference's own (dsh-file-reference/lib/types/grammar.js):
-//! an @ at the start of input or after whitespace opens a reference; whitespace
-//! is only allowed inside the quoted form `@"path with spaces"`; a directory
-//! keeps a trailing slash. This build adds one suffix the reference's grammar
-//! does not carry yet: `#L12-L20` (or `#L12`) names a line range inside the
-//! file, so a reader can link an excerpt rather than a whole file.
-//!
-//! The guidance constant is the reference's FILE_REFERENCE_PROMPT, verbatim
-//! apart from one sentence describing the range suffix. It is what tells the
-//! model that an @token is a path the reader pointed at and that the file must
-//! be read before the model may claim to have inspected it.
 
 /// Model guidance for path-only references selected by the reader.
-///
-/// The first sentence through the quoted-path rule is the reference's own
-/// FILE_REFERENCE_PROMPT; the range and session sentences are this build's
-/// additions.
 pub(crate) const FILE_REFERENCE_PROMPT: &str = "Tokens prefixed with @ are paths the user explicitly referenced. Relative paths resolve from the workspace root; absolute paths identify files or directories on the host. A trailing slash marks a directory: list it when its contents matter. Anything else is a file: use the read tool when its contents are needed, and do not claim to have inspected it before reading. @\"...\" quotes a path containing spaces. A #L<start>-L<end> suffix (or #L<line> for one line) names a line range inside that file: read the file and treat only those lines as the referenced excerpt. A token of the form @[title](dsh-session:id) names another conversation, not a file.";
 
 /// One parsed reference: the path, whether it names a directory, and the line
@@ -33,10 +17,6 @@ pub(crate) struct FileRef {
 }
 
 /// Split a `#L12-L20` / `#L12` suffix off a query.
-///
-/// Returns the path part and the range. A malformed suffix (no digits, a zero
-/// line) is left in the path so a file whose name really contains a hash still
-/// matches.
 pub(crate) fn split_range(query: &str) -> (&str, Option<(u32, u32)>) {
     let Some(index) = query.rfind('#') else {
         return (query, None);
@@ -74,11 +54,6 @@ pub(crate) fn split_range(query: &str) -> (&str, Option<(u32, u32)>) {
 }
 
 /// Format a picked candidate as the canonical reference text.
-///
-/// This is the reference formatter plus the range suffix: whitespace quotes the
-/// path, a directory keeps its trailing slash, and a range follows the closed
-/// quote. `None` means the path cannot be represented safely (a control
-/// character or an embedded quote).
 pub(crate) fn format_mention(
     path: &str,
     directory: bool,
@@ -116,10 +91,6 @@ pub(crate) fn format_mention(
 }
 
 /// Every reference in a line of text, in source order.
-///
-/// The scanner mirrors the reference's `activeAtToken` rule: an @ opens a
-/// reference at the start of the text or after whitespace, and an @ inside
-/// another token (an email address) is not one.
 pub(crate) fn parse_references(text: &str) -> Vec<FileRef> {
     let mut found: Vec<FileRef> = Vec::new();
     let bytes = text.as_bytes();

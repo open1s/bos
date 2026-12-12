@@ -87,9 +87,6 @@ use tracing::warn;
 use super::wal::WalWriter;
 
 /// Upper bound on fsync worker threads for the entire process.
-///
-/// fsync on one device largely serialises in the kernel anyway, so a small
-/// pool is enough; the point is that this is a constant, not `O(indices)`.
 const MAX_WORKERS: usize = 8;
 const MIN_WORKERS: usize = 2;
 
@@ -105,10 +102,6 @@ fn worker_target() -> usize {
 }
 
 /// Registration token held by one `WalWriter`.
-///
-/// Owns the "already queued" flag so arming a shard that is already waiting
-/// for its fsync is a single atomic swap on the hot write path — no lock,
-/// no allocation.
 pub struct WalSyncHandle {
     /// True while this shard sits in the scheduler heap.
     armed: AtomicBool,
@@ -130,10 +123,6 @@ impl std::fmt::Debug for WalSyncHandle {
 
 impl WalSyncHandle {
     /// Queue this shard for an fsync `period` from now.
-    ///
-    /// Called from `WalWriter::mark_dirty` under the shard mutex.  Idempotent
-    /// while the shard is already queued: the first dirtying write after an
-    /// fsync sets the deadline, later writes in the same window are free.
     #[inline]
     pub(crate) fn arm(self: &Arc<Self>) {
         if self.armed.swap(true, Ordering::AcqRel) {
@@ -196,10 +185,6 @@ fn scheduler() -> &'static WalFsyncScheduler {
 }
 
 /// Register `target` for batched fsyncs every `period`.
-///
-/// Returns the handle to install on the writer with
-/// `WalWriter::set_sync_handle`.  No thread is started here — the pool is
-/// spawned by the first write that dirties any shard in the process.
 pub fn register(target: &Arc<Mutex<WalWriter>>, period: Duration) -> Arc<WalSyncHandle> {
     Arc::new(WalSyncHandle {
         armed: AtomicBool::new(false),
@@ -242,16 +227,6 @@ impl WalFsyncScheduler {
         }
         let mut spawned = 0usize;
         for _ in st.workers..want {
-            // #1122: `std::thread::Builder::spawn` panics inside the child
-            // when the alternate signal stack cannot be mapped, and the
-            // release profile is panic=abort. `try_spawn_unguarded` returns
-            // that failure as `Err` (the watermark gate is not consulted:
-            // this thread is what bounds the durability window, and a soft
-            // RSS watermark must not refuse it). The worker loop is
-            // infinite, so the job is dropped rather than run inline; the
-            // shard is still fsynced by flush / rotate / shutdown, and the
-            // next arm retries. Logged once so a write storm does not emit
-            // a line per attempt.
             match super::thread_spawn::try_spawn_unguarded("xerj-wal-fsync", move || {
                 self.worker_loop()
             }) {
@@ -277,10 +252,6 @@ impl WalFsyncScheduler {
 
     fn worker_loop(&'static self) {
         loop {
-            // ── take the next due entry ─────────────────────────────────
-            // The state lock is released before any fsync: the write path
-            // takes the shard lock and then this lock, so a worker must
-            // never hold this lock while reaching for a shard lock.
             let entry = {
                 let mut st = self.lock_state();
                 loop {
@@ -301,18 +272,11 @@ impl WalFsyncScheduler {
                 }
             };
 
-            // Disarm BEFORE the fsync so a write landing during it re-arms
-            // and gets its own deadline.  The fsync below may cover that
-            // write too — an early fsync is always safe, and the follow-up
-            // pass simply finds a clean shard.
             entry.handle.armed.store(false, Ordering::Release);
 
             let Some(shard) = entry.handle.target.upgrade() else {
                 continue; // store dropped
             };
-            // #3324 — only the buffer drain runs under the shard mutex; the
-            // fsync itself runs after it is released, on a second
-            // descriptor, so appends to this shard do not wait on the disk.
             let prepared = shard
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -327,13 +291,6 @@ impl WalFsyncScheduler {
                     self.synced.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(e) => {
-                    // The shard still holds un-fsynced bytes.  Mark it dirty
-                    // and re-arm so a transient failure (ENOSPC that later
-                    // frees, EIO on a retryable device) is retried one
-                    // period later instead of waiting for the next write —
-                    // the old per-index loop retried on every tick, and
-                    // dropping that would have been a silent durability
-                    // regression.
                     warn!("wal_batch_ms fsync failed: {e}");
                     shard
                         .lock()
@@ -451,9 +408,6 @@ mod tests {
             std::fs::create_dir_all(&d).unwrap();
             shards.push(open_writer(&d, 50));
         }
-        // Deliberately not asserting pending_count() == 0 or
-        // worker_count() == 0: other tests in the same process may already
-        // have armed shards.  What must hold is the bound.
         assert!(
             worker_count() <= MAX_WORKERS,
             "worker pool must be bounded, got {}",

@@ -1552,6 +1552,7 @@ dependencies = [
  "regorus 0.14.0",
  "reqwest",
  "resvg 0.46.0",
+ "rkyv",
  "rust-i18n",
  "sed",
  "semver",

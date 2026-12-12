@@ -22,12 +22,6 @@ pub struct LoadedPackage {
     /// Explicit refusals for parts that need a runtime this build does not have.
     pub refusals: Vec<Refusal>,
     /// The live bridge session, when a TRUSTED package's host entry ran.
-    ///
-    /// It is the only handle that keeps the plugin's process alive, so a host
-    /// that wants the tools it registered to stay CALLABLE must hold it: drop it
-    /// and the process exits and every bridged tool starts failing. A package
-    /// with no imperative entry, or an untrusted one, carries `None` and never
-    /// held a process at all.
     pub session: Option<std::sync::Arc<std::sync::Mutex<super::bridge::BridgeSession>>>,
 }
 
@@ -52,10 +46,6 @@ impl LoadedPackage {
     }
 
     /// Consume the package, failing on the first refusal.
-    ///
-    /// This is the strict path a caller uses when a partially loaded package is
-    /// not acceptable: the error is the named [`Refusal`], not a generic
-    /// failure.
     pub fn into_strict(self) -> Result<Extension, ExtensionError> {
         if let Some(refusal) = self.refusals.into_iter().next() {
             Err(ExtensionError::Refused(refusal))
@@ -112,18 +102,9 @@ impl ExtensionRegistry {
 
     /// Parse the package at `root`, reading its declared parts and deciding
     /// whether its imperative entry may be EXECUTED.
-    ///
-    /// This is the one entry point both trust states share. An
-    /// [`Trust::Untrusted`] package is parsed exactly like [`Self::load`]:
-    /// its declarative contributions load, its entry is refused by name, and
-    /// no process starts. A [`Trust::Trusted`] package's entry runs in the
-    /// bridge and its registrations land in the same contribution list.
     pub fn load_with_trust(root: &Path, trust: Trust) -> Result<LoadedPackage, ExtensionError> {
         match ExtensionStandard::detect(root)? {
             ExtensionStandard::DeepSeekHarness => dsh::load_with_trust(root, trust),
-            // The Codex standard has no imperative entry in its manifest, so
-            // trust changes nothing about how it is read; the decision still
-            // gates the MCP servers it declares, which the host applies.
             ExtensionStandard::Codex => codex::load(root),
         }
     }
@@ -140,10 +121,6 @@ impl ExtensionRegistry {
         self.get_required(&id)
     }
     /// Parse the package at `root` as `standard`.
-    ///
-    /// A package that is actually the other standard is refused with
-    /// [`ExtensionError::WrongStandard`] naming both sides; it is never
-    /// re-read under the wrong field names.
     pub fn load_as(
         root: &Path,
         standard: ExtensionStandard,
@@ -198,9 +175,6 @@ impl ExtensionRegistry {
     }
 
     /// Register one extension and all of its contributions atomically.
-    ///
-    /// Name collisions are checked before anything is inserted, so a failed
-    /// registration leaves the registry untouched.
     pub fn add(&mut self, extension: Extension) -> Result<(), ExtensionError> {
         if self.extensions.contains_key(&extension.id) {
             return Err(ExtensionError::DuplicateExtension {
@@ -253,10 +227,6 @@ impl ExtensionRegistry {
     }
 
     /// Load every package directly under `root`, installing each.
-    ///
-    /// Directories that carry neither standard marker are skipped; a package
-    /// that does carry a marker but fails to parse aborts the walk with its own
-    /// error.
     pub fn discover(&mut self, root: &Path) -> Result<Vec<String>, ExtensionError> {
         let mut directories = Vec::new();
         for entry in std::fs::read_dir(root).map_err(|source| ExtensionError::Io {
@@ -453,12 +423,6 @@ impl ExtensionRegistry {
     }
 
     /// Every model provider an installed package declares, with its owner.
-    ///
-    /// This is the seam a host reads to lower a package's LLM endpoints onto
-    /// its own provider tree. It is deliberately separate from
-    /// [`Self::apply_to_agent`]: a provider is not a tool or a hook, and the
-    /// model layer is a host surface like commands and panels, so a caller that
-    /// has no provider tree simply does not read it.
     pub fn providers(&self) -> Vec<(&Extension, &ProviderContribution)> {
         self.contributions()
             .into_iter()
@@ -488,13 +452,6 @@ impl ExtensionRegistry {
     }
 
     /// Install every tool, hook, and skill on `agent`.
-    ///
-    /// Tools go to the agent's own [`ToolRegistry`](crate::tools::ToolRegistry),
-    /// hooks to the existing [`AgentPlugin`](crate::agent::plugin::AgentPlugin) registry, and skills through the
-    /// agent's own [`SKILL.md`](crate::skills::SkillLoader) reader. Commands,
-    /// panels, and prompts are host surfaces and are installed by
-    /// [`ExtensionRegistry::install_host_items`] and [`ExtensionRegistry::prompts`]
-    /// instead.
     pub fn apply_to_agent(&self, agent: &mut Agent) -> Result<AppliedExtensions, ExtensionError> {
         let existing: HashSet<String> = agent
             .registry()
@@ -546,9 +503,6 @@ impl ExtensionRegistry {
                         })?;
                     applied.skill_dirs.push(dir.path.display().to_string());
                 }
-                // Host surfaces: commands, panels, prompts and model providers
-                // are installed by the host's own registries, not on the agent's
-                // tool registry.
                 Contribution::Command(_)
                 | Contribution::Panel(_)
                 | Contribution::Prompt(_)
@@ -560,10 +514,6 @@ impl ExtensionRegistry {
 
     /// Register commands and panels in the existing host
     /// [`PluginRegistry`](crate::plugins::PluginRegistry).
-    ///
-    /// The adapter implements the existing [`Plugin`] trait, so the host
-    /// registry's all-or-nothing install and its cross-kind collision check
-    /// apply unchanged.
     pub fn install_host_items(
         &self,
         registry: &mut PluginRegistry,

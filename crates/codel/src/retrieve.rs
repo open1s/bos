@@ -1,44 +1,4 @@
 //! Hybrid local-first retrieval: lexical, dense, structural, then remote.
-//!
-//! Retrieval runs over the units registered in a [`HybridIndex`]. Three local
-//! signals are fused by weighted reciprocal rank fusion (RRF):
-//!
-//! - **lexical** — Okapi BM25 over the unit's text
-//!   ([`LexicalIndex`]);
-//! - **vector** — cosine similarity against caller-supplied embeddings
-//!   ([`VectorIndex`]), so a host can back it with a dense index (zvec, ONNX, or
-//!   a board-side model) without this crate taking a dependency;
-//! - **structure** — an additive bonus for a [`UnitKind::Symbol`] whose declared
-//!   name matches the query, which is what makes an identifier query land on the
-//!   declaration rather than on every mention of it.
-//!
-//! # Local first
-//!
-//! A remote tier is never consulted unless the local ranking is *insufficient*:
-//! fewer than [`RetrievalConfig::min_local_hits`] visible local candidates, and
-//! the policy is [`Escalation::WhenInsufficient`]. The remote tier is a
-//! caller-supplied [`RemoteSearch`] object, so the engine itself performs no
-//! I/O, holds no credentials, and stays deterministic and testable. Remote hits
-//! are fused at a lower, configurable weight and by *rank*, so a remote service
-//! cannot displace a local match of the same rank by returning scores on a
-//! larger scale.
-//!
-//! # Access control
-//!
-//! Every candidate is filtered through [`AccessContext::allows`] against the
-//! [`Acl`] registered with the unit, *before* ranking, so a denied unit can
-//! neither appear nor consume a rank. Remote hits are filtered again on
-//! arrival: a remote service is not trusted to enforce this workspace's
-//! boundaries.
-//!
-//! # Incremental indexing
-//!
-//! [`HybridIndex::upsert_unit`] replaces a unit's postings, embedding and ACL in
-//! one step and bumps the generation counter, so an edit never leaves stale
-//! terms behind and a caller can tell which index generation produced a result.
-//! [`HybridIndex::remove_unit`] retires a unit from every signal at once.
-//!
-//! Ordering is deterministic: fused score descending, then stable unit key.
 
 use std::collections::BTreeMap;
 
@@ -47,9 +7,6 @@ use crate::model::{Provenance, UnitKind, UnitRef, tokenize};
 use crate::scope::{AccessContext, Acl};
 
 /// Default reciprocal-rank-fusion constant.
-///
-/// Matches the constant used by the original TREC RRF study: a one-based rank
-/// `r` contributes `weight / (rrf_k + r)`.
 pub const DEFAULT_RRF_K: f32 = 60.0;
 
 /// Default weight of the lexical ranking.
@@ -63,10 +20,6 @@ pub const DEFAULT_VECTOR_WEIGHT: f32 = 1.0;
 pub const DEFAULT_REMOTE_WEIGHT: f32 = 0.5;
 
 /// Additive bonus for a symbol whose declared name matches the query.
-///
-/// Sized at twice one rank-zero lexical contribution
-/// (`2 / (60 + 1)` ≈ `0.0328`) so an exact identifier match outranks a rank-zero
-/// lexical hit without erasing the ordering of everything else.
 pub const EXACT_NAME_BONUS: f32 = 0.03;
 
 /// Which tier produced a candidate.
@@ -162,13 +115,6 @@ pub struct RetrievalCandidate {
     /// Distinct query terms that occurred in the unit, in query order.
     pub matched_terms: Vec<String>,
     /// Source edge the unit was derived from, when it is source-backed.
-    ///
-    /// Local candidates registered through
-    /// [`HybridIndex::upsert_sourced_unit`] carry the exact document, snapshot
-    /// fingerprint, and byte range that produced them, so a caller can verify
-    /// the excerpt it quotes. Remote-only candidates and memory units registered
-    /// without provenance report `None`: a remote service is never trusted to
-    /// invent a local source edge.
     pub provenance: Option<Provenance>,
 }
 
@@ -182,9 +128,6 @@ pub struct RetrievalQuery {
     /// Override the configured candidate limit for this request.
     pub limit: Option<usize>,
     /// Embedding of the query, in the same space as the indexed vectors.
-    ///
-    /// The engine never computes an embedding: a host that has one supplies it,
-    /// and a host without one gets lexical and structural retrieval alone.
     pub vector: Option<Vec<f32>>,
 }
 
@@ -307,10 +250,6 @@ pub fn rrf_contribution(weight: f32, rrf_k: f32, rank: usize) -> f32 {
 }
 
 /// Request forwarded to a remote searcher.
-///
-/// It carries only what a remote service needs to answer: the query text, the
-/// number of candidates the caller can still use, and an optional kind filter.
-/// No source text of other units, no ACL identities and no local index handles.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RemoteQuery {
     /// Query text.
@@ -327,10 +266,6 @@ pub struct RemoteHit {
     /// Unit the remote service matched.
     pub unit: UnitRef,
     /// Remote relevance in `0.0..=1.0`.
-    ///
-    /// Retained for display and auditing only: fusion uses the remote *rank*, so
-    /// a remote service cannot outrank local results by returning scores on a
-    /// larger scale.
     pub score: f32,
 }
 
@@ -353,17 +288,8 @@ impl RemoteError {
 }
 
 /// Remote retrieval tier supplied by the host.
-///
-/// The engine calls [`RemoteSearch::search`] only when local coverage is
-/// insufficient.
 pub trait RemoteSearch {
     /// Answer one remote query.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RemoteError`] when the remote tier cannot answer; retrieval
-    /// then reports [`RetrievalCoverage::EscalationFailed`] and keeps its local
-    /// results instead of failing the request.
     fn search(&self, query: &RemoteQuery) -> Result<Vec<RemoteHit>, RemoteError>;
 }
 
@@ -449,11 +375,6 @@ pub enum VectorError {
 }
 
 /// Cosine-similarity index over unit embeddings.
-///
-/// Vectors are stored L2-normalized, so a search is a dot product over the
-/// visible vectors. This is an exact, brute-force scan: deterministic,
-/// dependency-free, and the seam an approximate (zvec- or HNSW-backed) index
-/// plugs into without changing [`HybridIndex`]'s fusion contract.
 #[derive(Clone, Debug, Default)]
 pub struct VectorIndex {
     dimension: Option<usize>,
@@ -495,14 +416,6 @@ impl VectorIndex {
     }
 
     /// Store the normalized form of `vector` for `key`.
-    ///
-    /// The first vector fixes the index dimension; every later vector must match
-    /// it, so cosine similarity is never computed across mismatched spaces.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VectorError`] when the vector is empty, has zero magnitude,
-    /// contains a non-finite component, or disagrees with the index dimension.
     pub fn upsert(&mut self, key: &str, vector: &[f32]) -> Result<(), VectorError> {
         if vector.is_empty() {
             return Err(VectorError::Empty);
@@ -538,11 +451,6 @@ impl VectorIndex {
     }
 
     /// Rank stored vectors by cosine similarity to `query`.
-    ///
-    /// Returns `(key, similarity)` pairs, best first, ties broken by key. Keys
-    /// rejected by `visible` are removed before ranking, so a filtered-out unit
-    /// cannot occupy a rank. A non-finite or zero-magnitude query, or one whose
-    /// length disagrees with the index, yields no results.
     #[must_use]
     pub fn search(&self, query: &[f32], visible: impl Fn(&str) -> bool) -> Vec<(String, f32)> {
         if self.vectors.is_empty() || query.is_empty() {
@@ -638,10 +546,6 @@ impl RankedCandidate {
 }
 
 /// Incremental hybrid index over retrievable units.
-///
-/// One index owns the lexical postings, the embeddings and the ACL of every
-/// unit, so an update is applied atomically per unit and no signal can go stale
-/// while another is refreshed.
 #[derive(Clone, Debug, Default)]
 pub struct HybridIndex {
     lexical: LexicalIndex,
@@ -700,15 +604,6 @@ impl HybridIndex {
     }
 
     /// Insert or replace one unsourced unit's text, embedding and ACL.
-    ///
-    /// This is [`Self::upsert_sourced_unit`] without a source edge: use it for
-    /// durable memory and for units whose source is not represented by a
-    /// fingerprint. Candidates for such units report no provenance.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VectorError`] when `vector` is unusable, exactly as
-    /// [`Self::upsert_sourced_unit`] does.
     pub fn upsert_unit(
         &mut self,
         unit: &UnitRef,
@@ -720,23 +615,6 @@ impl HybridIndex {
     }
 
     /// Insert or replace one unit's text, embedding, ACL and source edge.
-    ///
-    /// `provenance` is the verifiable source edge — document, exact snapshot
-    /// fingerprint, byte range, and parser identity — that retrieval returns on
-    /// every candidate for this unit. Use [`Self::upsert_unit`] for units with
-    /// no source file.
-    ///
-    /// Replacing a unit recomputes its lexical postings from scratch, replaces
-    /// its embedding when one is supplied, and adopts the new ACL, so a
-    /// visibility narrowing takes effect before the next search. Passing `None`
-    /// for `vector` leaves any stored embedding in place; use
-    /// [`Self::remove_unit`] to drop it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VectorError`] when `vector` is unusable. The unit's lexical
-    /// entry, ACL and symbol name are still updated, so a bad embedding never
-    /// makes a unit unsearchable by text.
     pub fn upsert_sourced_unit(
         &mut self,
         unit: &UnitRef,
@@ -751,9 +629,6 @@ impl HybridIndex {
             Some(vector) => self.vectors.upsert(&key, vector),
             None => Ok(()),
         };
-        // Only symbols have a declared name; the structural signal compares the
-        // name's tokens, not the body text, so a mention inside another unit's
-        // body cannot masquerade as a declaration.
         let name_tokens = match unit {
             UnitRef::Symbol(id) => tokenize(&id.name),
             _ => Vec::new(),
@@ -890,10 +765,6 @@ impl HybridIndex {
     }
 
     /// Filter a remote response and fuse it into `merged`.
-    ///
-    /// Returns the number of hits accepted; rejected hits still consume their
-    /// remote rank, so filtering cannot promote an unauthorised unit into a
-    /// higher fused position.
     fn accept_remote(
         &self,
         hits: Vec<RemoteHit>,
@@ -913,10 +784,6 @@ impl HybridIndex {
                 continue;
             }
             let key = hit.unit.key();
-            // A remote service is not trusted to enforce this workspace's
-            // boundaries: re-check the locally registered ACL. A unit this index
-            // has never seen (a remote-only memory) has no local ACL to check and
-            // is admitted, labelled as a remote hit.
             if let Some(meta) = self.units.get(&key)
                 && !access.allows(&meta.acl)
             {
@@ -1016,10 +883,6 @@ impl HybridIndex {
             }
         }
 
-        // Structural signal. A unit whose declared name is exactly the query is
-        // ranked even when neither its body text nor its embedding matched, which
-        // is what makes an identifier query find a declaration that never spells
-        // its own name out.
         for (key, meta) in &self.units {
             if !name_matches(&meta.name_tokens, &query_terms) {
                 continue;

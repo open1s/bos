@@ -1,8 +1,4 @@
 //! Host-side authorization seam (RFC-019).
-//!
-//! Authorization is evaluated in the Host, never in a client and never from a
-//! command payload. Stage 1 models one local OS principal; the same seam is
-//! where remote principals, devices and workspace membership will be checked.
 
 use super::contract::{PrincipalKind, PrincipalView, Rejection, RejectionCode, Target};
 use super::ids::WorkspaceId;

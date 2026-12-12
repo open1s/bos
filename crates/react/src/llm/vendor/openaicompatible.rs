@@ -196,11 +196,6 @@ impl ChatMessage {
     }
 
     /// Every reasoning block a non-OpenAI adapter attached, in provider order.
-    ///
-    /// A decoder that saw more than one signed or redacted block writes this
-    /// array instead of the single `_bos_reasoning_state` field, so no two
-    /// blocks are merged under one signature. Each entry is `{content, state}`;
-    /// an entry without opaque state carries `null`.
     pub fn attached_reasoning_blocks(
         &self,
     ) -> Option<Vec<(String, Option<crate::llm::ReasoningState>)>> {
@@ -306,9 +301,6 @@ impl StreamExtractor for OpenAIExtractor {
 }
 
 /// Check if raw SSE text contains the `[DONE]` stream termination signal.
-///
-/// The SSE protocol defines `[DONE]` as a standalone line: `data: [DONE]`.
-/// We check that after stripping `data:` and trimming, the payload is exactly `[DONE]`.
 pub fn sse_has_done_signal(text: &str) -> bool {
     text.lines().any(|line| {
         let trimmed = line.trim();
@@ -318,10 +310,6 @@ pub fn sse_has_done_signal(text: &str) -> bool {
 }
 
 /// Accumulates streaming tool call arguments that arrive as partial JSON fragments.
-///
-/// OpenAI-compatible streaming splits `tool_calls[N].function.arguments` across
-/// multiple SSE chunks. This accumulator concatenates the fragments by tool call
-/// index and emits the completed call once arguments form valid JSON.
 #[derive(Debug, Default)]
 pub struct StreamToolCallAccumulator {
     pending: HashMap<u32, PendingToolCall>,
@@ -331,11 +319,6 @@ pub struct StreamToolCallAccumulator {
 }
 
 /// Minimal JSON lexer state for the "is this value complete yet?" test.
-///
-/// Parsing the whole accumulated buffer on every fragment is quadratic for a
-/// large streamed argument (for example a file body split into many SSE
-/// chunks). Tracking depth and string/escape state costs one pass over the
-/// new fragment and lets the old parse attempts on partial JSON disappear.
 #[derive(Debug, Default)]
 struct JsonScanState {
     depth: usize,
@@ -392,9 +375,6 @@ impl StreamToolCallAccumulator {
     }
 
     /// Push one delta fragment for a tool call.
-    ///
-    /// Returns `Some((name, args_json, id))` when the accumulated arguments
-    /// parse as valid JSON. Once emitted, the entry is removed from pending.
     pub fn push_delta(
         &mut self,
         index: u32,

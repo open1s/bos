@@ -1,7 +1,4 @@
 //! Serialization backend implementations
-//!
-//! This module provides a pluggable backend system for serialization,
-//! supporting multiple formats: rkyv, serde/json, bincode, cbor, and postcard.
 
 #[cfg(feature = "bincode-backend")]
 mod bincode;

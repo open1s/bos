@@ -1,8 +1,4 @@
 //! Windows ownership: a kill-on-close Job Object is the boundary.
-//!
-//! The child is created SUSPENDED, assigned to the job, and only then
-//! resumed, so it cannot spawn a descendant before the boundary exists.
-//! Dropping the job handle terminates everything still inside it.
 
 use std::io;
 use std::mem::{size_of, zeroed};
@@ -162,9 +158,6 @@ impl Owner {
     pub(super) fn kill(&self, grace: Duration) -> bool {
         match self {
             Self::Job { job, forced, .. } => {
-                // Windows has no graceful stop for arbitrary processes; the
-                // job termination IS the stop, and the grace bounds the
-                // confirmation wait.
                 forced.store(true, Ordering::Relaxed);
                 job.terminate();
                 wait_empty(|| job.process_count() == Some(0), grace + FORCE_GRACE)
@@ -310,9 +303,6 @@ pub(super) fn pid_alive(pid: u32) -> bool {
     // SAFETY: query-limited rights only.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
-        // Access denied means the process exists but is protected; a missing
-        // pid fails with a different error. Conservatively report alive when
-        // the failure is not "not found".
         let err = io::Error::last_os_error().raw_os_error();
         return err != Some(87); // ERROR_INVALID_PARAMETER
     }
@@ -366,9 +356,6 @@ fn process_ppid(pid: u32) -> Option<u32> {
 }
 
 /// Read the target process's command line through its PEB.
-///
-/// Requires query + VM-read rights; returns None when the process is
-/// protected, gone, or raced — never a guess.
 fn read_command_line(pid: u32) -> Option<String> {
     // SAFETY: query and read rights only.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };

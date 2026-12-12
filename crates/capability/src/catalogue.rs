@@ -1,7 +1,4 @@
 //! The metadata authority: one entry per capability id, plus the surface index.
-//!
-//! A catalogue is not a dispatch registry. It answers what exists and what it
-//! promises; it never decides who may call it.
 
 use crate::descriptor::CapabilityDescriptor;
 use crate::error::CapabilityError;
@@ -22,9 +19,6 @@ impl Catalogue {
     }
 
     /// Register one descriptor.
-    ///
-    /// A duplicate id and a duplicate surface name are both refused: two
-    /// capabilities answering to one surface name make dispatch ambiguous.
     pub fn insert(&mut self, descriptor: CapabilityDescriptor) -> Result<(), CapabilityError> {
         let id = descriptor.id.clone();
         let surface = descriptor.surface.clone();

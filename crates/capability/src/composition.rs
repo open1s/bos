@@ -1,19 +1,4 @@
 //! Two-level composition: one spec, one resolver, two scopes.
-//!
-//! Local composition resolves a spec inside one Workspace against the local
-//! catalogue. Federated composition resolves the same spec across autonomous
-//! Nodes, and the only thing that changes is where a binding executes. The
-//! rules that keep the levels apart are enforced here, not by convention:
-//!
-//! - a local capability the Workspace view does not admit is refused; it is
-//!   never re-routed to a peer (a peer-only capability is authorized by the
-//!   spec's allowlist and grant, not by widening this view),
-//! - a requirement that forbids remote binding never reaches a peer,
-//! - a requirement that requires a named peer never silently falls back to a
-//!   local implementation, and the requirement's exclude list and the peer's
-//!   health still apply to it,
-//! - every remote binding names the peer and the grant it runs under,
-//! - the result has exactly one workspace id, however many peers it uses.
 
 use crate::catalogue::Catalogue;
 use crate::descriptor::CapabilityDescriptor;
@@ -281,12 +266,6 @@ impl PeerCatalogue {
 }
 
 /// The authorized subset of the catalogue for one workspace.
-///
-/// It is built from the local catalogue ([`LocalScope::admitting`]), so it
-/// decides which local implementations a workspace may use - not where a
-/// capability executes. A peer binding is authorized by the spec's allowlist
-/// and its grant (ADR-008): a Workspace that composes a peer-only capability
-/// must keep working, so this view never vetoes one.
 #[derive(Debug, Clone)]
 pub struct LocalScope {
     /// The workspace this view belongs to.
@@ -361,9 +340,6 @@ pub struct ProviderRejection {
 }
 
 /// How one remote capability's provider was chosen.
-///
-/// Recorded on the resolved capability so a snapshot can reproduce the decision
-/// and an operator can see which alternatives were considered and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderDecision {
     /// The selected peer.
@@ -491,12 +467,6 @@ pub enum CompositionError {
 
 /// Resolve a composition against a local catalogue and, when the spec allows
 /// it, the catalogues of the peers it names.
-///
-/// # Host-authored specs only
-///
-/// A specification that came from a model must pass
-/// `proposal::approve`/`proposal::resolve_approved` instead: the token makes
-/// the approval impossible to skip by accident.
 pub fn resolve_host(
     spec: &CompositionSpec,
     local: &Catalogue,
@@ -565,13 +535,6 @@ fn resolve_one(
     peers: &[PeerCatalogue],
     scope: &LocalScope,
 ) -> Result<Option<ResolvedCapability>, CompositionError> {
-    // A local implementation decides the requirement. It is never bypassed by
-    // a remote binding: refusing the local one and taking a peer's would let a
-    // workspace view widen itself through the federation. The one exception is
-    // the other direction: a requirement that names a peer is executed there,
-    // so a local implementation is not a substitute for it. The view governs
-    // local implementations only; a capability no Node implements here is
-    // authorized remotely by the spec's allowlist and the peer's grant.
     if !matches!(requirement.remote, RemotePolicy::Required(_))
         && let Some(descriptor) = local.get(&requirement.id)
     {
@@ -589,11 +552,6 @@ fn resolve_one(
     match &requirement.remote {
         RemotePolicy::Forbidden => missing(requirement),
         RemotePolicy::Allowed => {
-            // Every allowlisted peer is a candidate. A peer that publishes the
-            // capability but cannot satisfy the version, holds no grant, is
-            // unhealthy, or is excluded must not stop the scan: a later peer may
-            // be usable. Selection is deterministic: pinned peers first (in
-            // their listed order), then priority, then the node id.
             let mut version_error: Option<CompositionError> = None;
             let mut grant_error: Option<CompositionError> = None;
             let mut rejected: Vec<ProviderRejection> = Vec::new();
@@ -645,9 +603,6 @@ fn resolve_one(
                     .position(|node| node == &peer.node);
                 candidates.push((peer, descriptor, catalogue.priority, prefer_rank, index));
             }
-            // Spec order is the documented default preference, so it is the
-            // final tie-break: pinned peers first, then explicit priority, then
-            // the order the composition listed its peers in.
             candidates.sort_by_key(|candidate| {
                 (candidate.3.unwrap_or(usize::MAX), candidate.2, candidate.4)
             });
@@ -692,10 +647,6 @@ fn resolve_one(
                 .iter()
                 .find(|peer| &peer.node == node)
                 .ok_or_else(|| CompositionError::PeerNotAllowed { node: node.clone() })?;
-            // Naming a peer required does not cancel the requirement's own
-            // policy: a spec that requires a peer and excludes it contradicts
-            // itself, and a requirement that forbids an unhealthy peer cannot
-            // be satisfied by one. Both are refused instead of bound.
             if requirement.exclude.contains(node) {
                 return Err(CompositionError::Invalid {
                     message: format!(
@@ -742,9 +693,6 @@ fn resolve_one(
 }
 
 /// Refuse a local implementation the workspace view does not admit.
-///
-/// The refusal happens before the remote branches run, so a capability the
-/// view refuses is never executed somewhere else instead.
 fn ensure_admitted(
     requirement: &CapabilityRequirement,
     scope: &LocalScope,

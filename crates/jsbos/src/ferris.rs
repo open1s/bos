@@ -1,10 +1,4 @@
 //! Node.js bindings for the Ferris SDK authoring surface.
-//!
-//! A JavaScript object can implement the SDK's `Extension` trait: it declares a
-//! schema-2.0 manifest and supplies `start`, `invoke` and optional `shutdown`
-//! callbacks. `FerrisHarness` adapts those callbacks to the Rust
-//! `ExtensionRuntime`, so an extension written in JavaScript starts and answers
-//! calls exactly like one written in Rust.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -79,9 +73,6 @@ pub(crate) async fn call_js(
               Ok(())
             }) {
               Ok(chained) => {
-                // A rejected promise never reaches then; without catch the
-                // channel would stay open and every failed callback would hang
-                // the caller instead of surfacing the error.
                 let _ = chained.catch(move |ctx: CallbackContext<Unknown<'static>>| {
                   let message = extract_json_value(ctx.value)
                     .map(|value| value.to_string())
@@ -219,10 +210,6 @@ impl FerrisManifest {
 }
 
 /// An in-process Ferris extension harness.
-///
-/// This is the JavaScript equivalent of the SDK's `TestHarness`: it starts the
-/// extension, returns its contributions, and forwards `invoke` calls. It does
-/// not install or activate packages; that is the host runtime surface.
 #[napi]
 pub struct NativeFerrisHarness {
   inner: Arc<ExtensionRuntime<JsExtension>>,
@@ -232,10 +219,6 @@ pub struct NativeFerrisHarness {
 impl NativeFerrisHarness {
   #[napi(constructor)]
   /// Build a harness around JavaScript extension callbacks.
-  ///
-  /// `start(ctx)` receives the start context and returns an array of
-  /// `{ kind, id, payload }` contributions. `invoke(call)` receives
-  /// `{ contribution, input, context }` and returns the call result.
   pub fn new(
     manifest: String,
     root: String,
@@ -326,9 +309,6 @@ fn startup_policy(raw: &str) -> Result<ferris_sdk::StartupPolicy> {
 }
 
 /// A chainable builder for a schema-2.0 manifest.
-///
-/// Every method returns a new builder, so calls compose in JavaScript and
-/// Python without a second native object per step.
 #[napi]
 pub struct FerrisManifestBuilder {
   inner: ferris_sdk::ManifestBuilder,

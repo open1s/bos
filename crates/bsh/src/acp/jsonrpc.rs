@@ -1,14 +1,4 @@
 //! JSON-RPC 2.0 framing for the ACP stdio transport.
-//!
-//! ACP frames are newline-delimited JSON-RPC 2.0 messages: one object per line,
-//! requests and responses correlated by `id`, notifications carrying none. This
-//! module owns only that envelope - message classification, error codes and a
-//! bounded line reader - so the v1 method shapes stay in [`super::protocol::v1`]
-//! and the transport in [`super::transport`].
-//!
-//! Bounds matter here: the peer is untrusted, so one frame has a maximum size
-//! and an oversized line is drained and refused instead of being buffered until
-//! the process runs out of memory.
 
 use std::io::{self, BufRead, Write};
 
@@ -34,9 +24,6 @@ pub(crate) const INTERNAL_ERROR: i64 = -32603;
 pub(crate) const REFUSED: i64 = -32000;
 
 /// A JSON-RPC message identity.
-///
-/// The protocol allows a number or a string; the adapter echoes whichever the
-/// peer sent, so a client cannot lose its correlation by choosing one form.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(untagged)]
 pub(crate) enum Id {
@@ -130,9 +117,6 @@ impl std::fmt::Display for RpcError {
 }
 
 /// Classify one decoded JSON value into a JSON-RPC message.
-///
-/// Unknown top-level members are ignored, which is what lets a newer peer add
-/// fields inside a request without this adapter refusing the whole frame.
 pub(crate) fn classify(value: &Value) -> Result<Message, RpcError> {
     let Some(object) = value.as_object() else {
         return Err(RpcError::new(
@@ -200,10 +184,6 @@ pub(crate) fn classify(value: &Value) -> Result<Message, RpcError> {
 }
 
 /// The id of a malformed message, when it has one worth answering.
-///
-/// A frame that is not JSON-RPC at all is answered with `id: null`, as the
-/// specification requires; a request-shaped frame with a bad member keeps its
-/// own id so the peer can fail the right call.
 pub(crate) fn id_of(value: &Value) -> Option<Id> {
     value
         .get("id")
@@ -259,9 +239,6 @@ pub(crate) fn request(id: &Id, method: &str, params: Value) -> Value {
 }
 
 /// Write one frame as a single line and flush it.
-///
-/// The transport keeps exactly one writer, so frames cannot interleave; this
-/// function only spells the framing rule.
 pub(crate) fn write_frame(writer: &mut impl Write, value: &Value) -> io::Result<()> {
     let bytes = serde_json::to_vec(value)?;
     writer.write_all(&bytes)?;
@@ -295,10 +272,6 @@ impl<R: BufRead> FrameReader<R> {
     }
 
     /// The next frame, or `None` at a clean end of input.
-    ///
-    /// An oversized line is consumed to its newline and reported as
-    /// [`io::ErrorKind::InvalidData`], so the reader stays synchronized with
-    /// the peer instead of feeding half a frame to the next call.
     pub(crate) fn next_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
         loop {
             self.buffer.clear();
@@ -313,10 +286,6 @@ impl<R: BufRead> FrameReader<R> {
                 if let Some(newline) = available.iter().position(|byte| *byte == b'\n') {
                     self.buffer.extend_from_slice(&available[..newline]);
                     self.inner.consume(newline + 1);
-                    // The whole line is consumed either way, so refusing it here
-                    // needs no drain - but it must be refused here too: a reader
-                    // that hands out a long buffer would otherwise never see the
-                    // bound below.
                     if self.buffer.len() > self.max_frame_bytes {
                         return Err(oversized(self.buffer.len(), self.max_frame_bytes));
                     }
@@ -335,11 +304,6 @@ impl<R: BufRead> FrameReader<R> {
                 self.buffer.pop();
             }
             if self.buffer.is_empty() {
-                // An empty line carries no message; the peer may pad, and
-                // skipping keeps one stray newline from ending the session. The
-                // skip loops rather than recursing, because padding is the
-                // peer's to choose: a megabyte of blank lines would otherwise
-                // recurse until the stack is gone.
                 continue;
             }
             return Ok(Some(std::mem::take(&mut self.buffer)));
@@ -460,9 +424,6 @@ mod tests {
 
     #[test]
     fn a_peer_that_pads_with_blank_lines_still_reaches_its_frame() {
-        // The skip loops instead of recursing: a megabyte of padding is the
-        // peer's to send, and a recursive skip would end this process on the
-        // stack rather than on the frame.
         let mut input = vec![b'\n'; 200_000];
         input.extend_from_slice(b"{\"ok\":true}\n");
         let mut reader = FrameReader::new(Cursor::new(input), 1024);
@@ -474,9 +435,6 @@ mod tests {
 
     #[test]
     fn an_oversized_line_is_refused_and_drained() {
-        // The refused line is 20 bytes and the frame after it is 11, so the
-        // bound has to sit between them: the point of the test is that the
-        // reader recovers, not that every line is small.
         let input = Cursor::new(b"12345678901234567890\n{\"ok\":true}\n".to_vec());
         let mut reader = FrameReader::new(input, 12);
         let error = reader.next_frame().expect_err("too large");

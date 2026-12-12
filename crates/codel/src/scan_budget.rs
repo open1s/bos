@@ -74,11 +74,6 @@ pub struct ScanUsage {
 }
 
 /// Thread-safe budget shared by all workers in one workspace scan.
-///
-/// Entry and file/byte reservations are serialized together so concurrent
-/// workers cannot independently pass a limit and collectively exceed it.
-/// A reservation is intentionally not refunded: this keeps accounting
-/// conservative if a file changes or a worker is cancelled during reading.
 #[derive(Clone, Debug)]
 pub struct ScanBudget {
     limits: Arc<ScanLimits>,
@@ -115,8 +110,6 @@ impl ScanBudget {
     }
 
     /// Record one inspected directory entry at the supplied root-relative depth.
-    ///
-    /// Every entry counts, including ignored symlinks and special files.
     pub fn record_entry(&self, depth: usize) -> Result<(), ScanBudgetError> {
         self.check()?;
         if depth > self.limits.max_depth {
@@ -137,8 +130,6 @@ impl ScanBudget {
     }
 
     /// Record one accepted regular file without reserving its content bytes.
-    ///
-    /// This is used by inventory-only scans that do not read source contents.
     pub fn record_file(&self) -> Result<(), ScanBudgetError> {
         self.check()?;
         let mut usage = self
@@ -155,10 +146,6 @@ impl ScanBudget {
     }
 
     /// Reserve content bytes for a file already accepted by the scan.
-    ///
-    /// The caller must cap the actual read to the configured per-file limit
-    /// and remaining aggregate byte allowance. Reservations are conservative
-    /// and are not refunded when a read fails or a file changes.
     pub fn reserve_file_bytes(&self, size_bytes: u64) -> Result<(), ScanBudgetError> {
         self.check()?;
         if size_bytes > self.limits.max_file_bytes {
@@ -178,10 +165,6 @@ impl ScanBudget {
     }
 
     /// Reserve one regular file and its known size before reading it.
-    ///
-    /// This convenience method atomically records the file and reserves its
-    /// bytes. Use record_file plus reserve_file_bytes when inventory and content
-    /// retrieval are separate stages.
     pub fn reserve_file(&self, size_bytes: u64) -> Result<(), ScanBudgetError> {
         self.check()?;
         if size_bytes > self.limits.max_file_bytes {

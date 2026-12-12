@@ -1,9 +1,5 @@
 //! Host behaviour tests: lifecycle, projections, idempotency, approvals,
 //! cancellation and recovery.
-//!
-//! They drive [`RuntimeHost::handle_request`] exactly the way a transport
-//! adapter does, so the protocol surface a client sees is the surface tested
-//! here - no test-only request path exists.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -474,9 +470,6 @@ impl TurnExecutor for LongToolExecutor {
 }
 
 /// An executor that streams its answer in pieces before returning it.
-///
-/// The pieces are exactly the desktop's live token stream: the Host must
-/// broadcast them and the committed answer must remain the whole text.
 struct StreamingExecutor;
 
 #[async_trait::async_trait]
@@ -505,11 +498,6 @@ impl TurnExecutor for StreamingExecutor {
 }
 
 /// An executor that leaves a steer sink behind, the way the real one does.
-///
-/// The agent's steer mailbox carries a sink, and that sink holds a progress
-/// sender. The Host keeps the mailbox on the execution record, which outlives
-/// the turn - so an executor that returns without handing the slot back leaves
-/// the progress channel open forever and the turn can never settle.
 struct SteersAndLeavesSink;
 
 #[async_trait::async_trait]
@@ -531,13 +519,6 @@ impl TurnExecutor for SteersAndLeavesSink {
 }
 
 /// A finished turn settles even though its steer slot outlived it.
-///
-/// Measured: the real executor attaches the agent's mailbox and the Host keeps
-/// it on the execution record. The mailbox's sink holds a progress sender, so
-/// after the executor returned the pump's channel stayed open, `pump.await`
-/// never finished, and the turn sat at Running with a complete answer on screen
-/// until the reader cancelled it. The executor now detaches its slot when it
-/// ends.
 #[tokio::test]
 async fn a_turn_settles_even_though_its_steer_slot_outlives_it() {
     let fix = Fixture::open_with(Arc::new(SteersAndLeavesSink)).await;
@@ -598,12 +579,6 @@ impl TurnExecutor for HaltingStreamExecutor {
 }
 
 /// Cancelling a turn keeps the answer it had already streamed.
-///
-/// A live answer is activity, not a durable fact, so a stop used to throw away
-/// everything that had arrived: the transcript closed the row as "stopped" with
-/// no text, and the reply the reader had watched stream disappeared with the
-/// spinner. The Host now keeps the pieces it forwards and writes them into the
-/// answer row when the turn is stopped.
 #[tokio::test]
 async fn a_cancelled_turn_keeps_what_it_streamed() {
     let fix = Fixture::open_with(Arc::new(HaltingStreamExecutor)).await;
@@ -1722,11 +1697,6 @@ async fn tool_progress_is_journaled_before_the_turns_terminal_fact() {
 /// The shape the window replays a turn from: the timeline's Thinking/Content
 /// byte counts cover the row's own reasoning and text, and every Tool part
 /// names a call the row carries together with its result.
-///
-/// `ui::transcript::timeline_is_consistent` is the reader's own rule; a row
-/// that fails it falls back to listing the text and the tools flat. A turn
-/// written here must pass it, so a terminal turn and a window turn draw the
-/// same parts in the same order - tool cards included.
 fn assert_window_timeline(row: &crate::model::ChatMessage) {
     assert!(!row.parts.is_empty(), "the turn recorded its order");
     let mut thinking = 0usize;
@@ -1761,11 +1731,6 @@ fn assert_window_timeline(row: &crate::model::ChatMessage) {
 }
 
 /// The same turn into a chat longer than the loaded window.
-///
-/// A long conversation is held as its newest rows, so a turn into it was
-/// addressed by a global row index that landed past the end of the window: the
-/// answer, its text and every tool call it made were dropped, and the desktop
-/// - which reads the stored log - showed a turn with no steps at all.
 #[tokio::test]
 async fn a_turn_into_a_long_chat_stores_its_answer_and_tool_calls() {
     let dir = tempfile::tempdir().unwrap();
@@ -1864,9 +1829,6 @@ async fn a_turn_into_a_long_chat_stores_its_answer_and_tool_calls() {
         "the pair is adjacent"
     );
 
-    // The window's trajectory page - the call list under the chat - reads the
-    // log's tool side file, not the transcript rows. A turn is only "saved
-    // like the window saves it" when the call and its result are there too.
     let (calls, pages) = match fix.query(
         Some(session_id),
         QueryPayload::TrajectoryPage {
@@ -2150,12 +2112,6 @@ async fn a_memory_query_returns_the_executors_report() {
 
 /// A jobs query is the executor's live roster, scoped the way the desktop's
 /// header chip is scoped.
-///
-/// The roster lives in the executor's memory and is never journalled, so the
-/// Host's only role is to hand the question through: a client that opened a
-/// chat asks for that chat's jobs, `None` asks for every job the Host holds,
-/// and a build with no registry says `unsupported` rather than showing an
-/// empty list that reads like "nothing is running".
 #[tokio::test]
 async fn a_jobs_query_returns_the_executors_roster() {
     let executor = Arc::new(JobsExecutor::new());
@@ -3123,9 +3079,6 @@ async fn a_settings_query_and_write_are_the_executors_own() {
         "the Host handed the patch to the executor unchanged"
     );
 
-    // Settings belong to the workspace: a client that names a session is
-    // refused before the executor is asked, so a chat cannot configure the
-    // workspace as a side effect of its own target.
     let session = fix.create_session("settings");
     let outcome = fix.command(
         Some(session),
@@ -3151,10 +3104,6 @@ async fn a_settings_query_and_write_are_the_executors_own() {
         "a refused target never reaches the writer"
     );
 
-    // The default executor was not built from a shell configuration, and says
-    // so instead of reporting a write it could not make: a value the Host
-    // persisted but could not apply would make the next turn disagree with the
-    // pane that wrote it.
     let fix = Fixture::open().await;
     let outcome = fix.command(
         None,
@@ -3177,10 +3126,6 @@ async fn a_settings_query_and_write_are_the_executors_own() {
 }
 
 /// The chat a terminal wrote is a document the window's own store reads.
-///
-/// This is the unification's central promise: one session format, one
-/// directory. The test opens the desktop's Store over the same workspace the
-/// Host served and reads the turn the terminal ran.
 #[tokio::test]
 async fn a_terminal_turn_is_written_to_the_desktop_session_store() {
     let fix = Fixture::open().await;
@@ -3410,11 +3355,6 @@ async fn a_restarted_host_replays_the_store() {
 
 /// One turn, one clock: the prompt row and the answer row it opens carry the
 /// same start, so the transcript reads in order.
-///
-/// The Host used to leave both rows unstamped, so the prompt's heading fell
-/// back to the session's created_at while settlement stamped the answer with
-/// the turn's END - a chat whose two turns showed "made at 14:04:16, answered
-/// at 14:06:39, made at 14:04:16".
 #[tokio::test]
 async fn a_turn_stamps_its_clock_on_both_rows() {
     let fix = Fixture::open().await;
@@ -3470,13 +3410,6 @@ async fn a_turn_stamps_its_clock_on_both_rows() {
 }
 
 /// A chat the reader deleted is not re-created by the next launch.
-///
-/// The journal is a runtime record, not a second copy of the list: a session it
-/// folded whose document the store no longer holds was deleted, so recovery
-/// drops the row. Writing the document back ("the one-time migration") made
-/// every delete temporary - removing the workspace's `.bsh` brought the whole
-/// list back the moment a Host started, which is the sessions a reader saw
-/// appear on startup after a clean folder.
 #[tokio::test]
 async fn a_deleted_chat_is_not_recreated_by_the_next_launch() {
     let dir = tempfile::tempdir().unwrap();
@@ -3557,10 +3490,6 @@ async fn a_deleted_chat_is_not_recreated_by_the_next_launch() {
 }
 
 /// A parked chat is moved into the shared bin and comes back whole.
-///
-/// This is the desktop's delete, not a visibility flag: the store's document and
-/// its transcript pages move into the bin, and a restore returns the same
-/// conversation. The terminal drives the same two commands.
 #[tokio::test]
 async fn a_parked_chat_round_trips_through_the_shared_bin() {
     let fix = Fixture::open().await;
@@ -3629,12 +3558,6 @@ async fn a_parked_chat_round_trips_through_the_shared_bin() {
 }
 
 /// A turn whose answer carries the display rows a window draws.
-///
-/// The Host stores the reasoning trace and the block order on the transcript,
-/// so a chat a terminal ran is one the window opens with its Thinking block
-/// intact. The order names the call it made, and the call's own fact - with
-/// its result - is on the row beside it, which is what `timeline_is_consistent`
-/// asks before the window replays the parts instead of falling back.
 struct RichAnswerExecutor;
 
 #[async_trait::async_trait]
@@ -3755,12 +3678,6 @@ async fn a_turn_stores_the_rows_a_window_draws() {
 
 /// The terminal's first page is the journal's projection, and it must draw the
 /// same Thinking disclosure the window reads off the stored document.
-///
-/// The window opens the stored row; the terminal asks for the timeline form,
-/// which for a chat this Host has already projected is folded from the commit.
-/// A commit that carried only the text left that page without the reasoning
-/// until the Host restarted - one interface showed the turn's thinking and the
-/// other showed none of it.
 #[tokio::test]
 async fn a_terminal_page_draws_the_reasoning_the_window_draws() {
     let fix = Fixture::open_with(Arc::new(RichAnswerExecutor)).await;
@@ -3819,9 +3736,6 @@ async fn a_terminal_page_draws_the_reasoning_the_window_draws() {
         stored.messages.last().map(|row| row.reasoning.as_str()),
         Some(answer.reasoning.as_str())
     );
-    // And the order the turn produced its segments in, so the terminal paints
-    // a Think row, the call it made and the answer after it rather than one
-    // Thinking block above the whole turn.
     let stored_parts: Vec<MessagePart> = stored
         .messages
         .last()
@@ -3843,11 +3757,6 @@ async fn a_terminal_page_draws_the_reasoning_the_window_draws() {
 }
 
 /// A chat the WINDOW wrote opens in the terminal with the same reasoning.
-///
-/// The window keeps its own copy of the turn, so it paints Thinking from the
-/// row it just wrote. The terminal has no such copy: it opens the chat through
-/// the Host, and a row that arrives without its reasoning makes the same turn
-/// look like a model that never thought.
 #[tokio::test]
 async fn a_chat_the_window_wrote_opens_in_the_terminal_with_its_reasoning() {
     let fix = Fixture::open().await;
@@ -3996,10 +3905,6 @@ async fn a_running_turn_flushes_its_call_into_the_log() {
 /// A chat whose answer row lost its calls - the shape an older writer, or a
 /// crash at the end of a turn, left behind - gets them back when a Host opens
 /// over that directory.
-///
-/// The window reads the store, not the journal: a trail only the journal kept
-/// is a trail the window never draws. Recovery reconciles the two, and the
-/// calls a Host already ran are the fact it restores.
 #[tokio::test]
 async fn a_store_row_written_without_its_calls_is_repaired_from_the_journal() {
     let dir = tempfile::tempdir().unwrap();
@@ -4113,9 +4018,6 @@ async fn a_store_row_written_without_its_calls_is_repaired_from_the_journal() {
         1,
         "the window's trajectory draws the repaired call"
     );
-    // The paged trail ("load older") reads the log's tool side file, so the
-    // repair has to reach that too: a chat whose stored row is fixed but whose
-    // side file is not still pages a trail without the call.
     let store = crate::store::Store::open_at(crate::store::sessions_dir(&workspace));
     let (rows, pages) = store.trajectory_page(&id, 0);
     assert!(pages >= 1, "the trajectory log has its page");
@@ -4803,11 +4705,6 @@ async fn a_timeline_projection_and_a_call_detail_answer_their_queries() {
 
 /// A timeline page is the rows the load prepended, not the whole widened
 /// window.
-///
-/// A terminal that holds the rows below the page prepends it and never
-/// re-reads its own history: shipping the widened window every page is what
-/// made scrolling a long chat quadratic, and the client's old code kept the
-/// wrong slice of it anyway.
 #[tokio::test]
 async fn a_timeline_page_is_the_rows_the_load_prepended() {
     let dir = tempfile::tempdir().unwrap();
@@ -4901,12 +4798,6 @@ async fn a_timeline_page_is_the_rows_the_load_prepended() {
 }
 
 /// A timeline page cached before a command is not the answer after it.
-///
-/// The terminal refreshes by asking for the page it holds, naming the version
-/// it holds. A cached page wins that query only at the revision it was built
-/// from; otherwise a rename (or goal, model or feedback change) would be
-/// accepted by the Host and never appear - the client would keep receiving
-/// the pre-change rows on every refresh.
 #[tokio::test]
 async fn a_changed_session_is_not_answered_from_a_stale_timeline_page() {
     let fix = Fixture::open().await;
@@ -5016,9 +4907,6 @@ async fn a_terminal_turn_is_in_the_store_a_window_opens() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // The window's reader, opened over the workspace the Host served: the
-    // document is the row the sidebar lists, and the history is the transcript
-    // it opens.
     let root = fix._dir.path().join("workspace");
     let store = crate::store::Store::open_over(
         &[(

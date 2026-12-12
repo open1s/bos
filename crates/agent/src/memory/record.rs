@@ -1,16 +1,4 @@
 //! Versioned, evidence-backed memory records (issue #344).
-//!
-//! [`MemoryRecord`] is the storage unit of the durable record kernel: every
-//! record carries its kind, scope, provenance, confidence semantics, validity,
-//! lifecycle status, revision and relations, so governance, recall and context
-//! assembly can reason about WHAT a memory is instead of treating it as bare
-//! text. Legacy [`MemoryItem`] JSONL lines migrate on read through
-//! [`parse_record`]; nothing is destroyed and the legacy surface keeps working.
-//!
-//! Confidence is a documented HEURISTIC, never an objective probability: the
-//! levels order evidence quality for ranking and review, and no code may treat
-//! them as calibrated. Untrusted record content is data: no field of a record
-//! is ever read as host policy or capability authority.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,10 +7,6 @@ use uuid::Uuid;
 use super::MemoryItem;
 
 /// The schema version written by this code.
-///
-/// Version 1 is the legacy bare item (no schema field); version 2 is the full
-/// record. Readers accept both; writers always emit 2. A future version must
-/// keep [`parse_record`] able to read every older line.
 pub const RECORD_SCHEMA: u32 = 2;
 
 /// What a memory IS, so capture governance and recall can treat a decision
@@ -66,12 +50,6 @@ impl MemoryKind {
 }
 
 /// The access scope a record belongs to (issue #340).
-///
-/// Scopes form a chain: User is the widest identity, then Workspace, then
-/// Session, then Agent. A viewer sees records at its own level or wider in the
-/// SAME identity chain, and writes only at its own level or narrower. Storage
-/// identity (which file) is resolved separately; this type is the access rule
-/// enforced on both the recall and the write path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "level", rename_all = "snake_case")]
 pub enum MemoryScope {
@@ -142,9 +120,6 @@ impl MemoryScope {
     }
 
     /// Whether a viewer at `self` may READ a record scoped to `record`.
-    ///
-    /// The record must sit at the viewer's level or wider, in the same identity
-    /// chain: a session sees its workspace's records, never another session's.
     #[must_use]
     pub fn permits(&self, record: &MemoryScope) -> bool {
         match (self, record) {
@@ -215,10 +190,6 @@ impl MemoryScope {
     }
 
     /// Whether a writer at `self` may WRITE a record scoped to `record`.
-    ///
-    /// The record must sit at the writer's level or NARROWER in the same chain:
-    /// a session writer cannot publish workspace-wide records, and no writer
-    /// can cross into another identity.
     #[must_use]
     pub fn may_write(&self, record: &MemoryScope) -> bool {
         match (self, record) {
@@ -295,9 +266,6 @@ impl Default for Provenance {
 }
 
 /// Heuristic evidence-quality levels, NOT calibrated probabilities.
-///
-/// The ordering is for ranking and review only. No code may present a level as
-/// an objective probability of truth (issue #344).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfidenceLevel {
@@ -433,10 +401,6 @@ impl MemoryRecord {
     }
 
     /// Migrate a legacy bare item, preserving id, content, metadata and time.
-    ///
-    /// The kind is inferred (a `User: ... / Assistant: ...` note is an
-    /// Exchange), the scope is the store's default, and provenance is marked
-    /// Legacy so later governance can tell migrated data from captured data.
     #[must_use]
     pub fn from_legacy(item: &MemoryItem, default_scope: &MemoryScope) -> Self {
         let kind = if item.content.starts_with("User: ") && item.content.contains("\nAssistant: ") {
@@ -499,10 +463,6 @@ impl MemoryRecord {
 }
 
 /// Parse one JSONL line as a record, migrating legacy items on read.
-///
-/// A line carrying a `schema` field MUST parse as a full record: a malformed
-/// v2 line is an error, never a silent downgrade to a bare item. A line without
-/// `schema` is a legacy item and migrates with `default_scope`.
 pub fn parse_record(line: &str, default_scope: &MemoryScope) -> Result<MemoryRecord, String> {
     let value: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
     if value.get("schema").is_some() {

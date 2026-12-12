@@ -1,22 +1,4 @@
 //! One turn's streaming execution, shared by the window runner and the Host.
-//!
-//! The window ([crate::runner::Runner]) and the standalone Host
-//! ([super::agent_exec::AgentExecutor]) used to carry two copies of the same
-//! loop: auto-compaction, context preparation, streaming, tool pairing, usage
-//! accumulation, steering withdrawal and the action contract. The copies had
-//! already drifted in small ways (parts, first-output stamping), and a third
-//! interface would have made the drift permanent.
-//!
-//! [run_turn] is that one loop. It owns the model/tool work of exactly one turn
-//! and reports what happened through two typed results:
-//!
-//! - the facts an interface draws as they arrive, through [TurnObserver];
-//! - the structured [TurnOutcome] the interface persists or maps onto its own
-//!   transcript schema when the turn ends.
-//!
-//! Everything an interface owns stays with it: the window keeps journaling the
-//! transcript and captures memory; the Host keeps approvals, the review
-//! snapshot, goal settlement and Store writes. The loop touches neither.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -29,11 +11,6 @@ use crate::runtime::contract::TurnUsage;
 use crate::runtime::executor::AutoCompaction;
 
 /// Whether one streamed tool result reports a failure.
-///
-/// The window classifies a result for its action-contract status row; the
-/// engine's envelope is the shared vocabulary. A transcript written before the
-/// envelope is still recognized by its legacy `Error: ` prefix or a
-/// payload-level `"success":false`.
 pub(crate) fn tool_result_failed(output: &str) -> bool {
     react::tool::ToolResult::text_is_error(output)
 }
@@ -50,12 +27,6 @@ pub(crate) enum TurnTerminal {
 }
 
 /// Everything one streamed turn produced.
-///
-/// It carries the union of what the two interfaces persist, so neither has to
-/// re-derive a fact from the event stream: the window reads the text, tool
-/// counts and terminal verdict; the Host reads the reasoning trace, the turn's
-/// part order, the first-output stamp, summed usage, the injected rows and the
-/// automatic checkpoint.
 pub(crate) struct TurnOutcome {
     /// The answer's visible text.
     pub text: String,
@@ -84,11 +55,6 @@ pub(crate) struct TurnOutcome {
 }
 
 /// The one-way report of a turn's progress.
-///
-/// A method here is a fact, not a policy: the observer renders it in its own
-/// vocabulary (a window event, a Host progress fact) and never changes what the
-/// loop does. Every method has a no-op default so an interface implements only
-/// the facts it draws.
 #[allow(unused_variables)]
 pub(crate) trait TurnObserver {
     /// The context-pressure trigger folded the over-threshold history.
@@ -128,11 +94,6 @@ pub(crate) struct TurnSpec<'a> {
     /// Tokens the automatic pressure trigger retains, when it is armed.
     pub auto_retain: Option<usize>,
     /// The action-contract classification to install, when the interface has one.
-    ///
-    /// A window classifies the reader's own words (lexically, then with one
-    /// bounded model second opinion); a Host turn leaves the engine's default in
-    /// force. The loop applies whatever the interface decided, at the same point
-    /// the window always applied it: after the checkpoint, before the request.
     pub intent: Option<ActionIntent>,
     /// Usage an auxiliary classification request already billed, to report with
     /// the turn's own usage.
@@ -142,13 +103,6 @@ pub(crate) struct TurnSpec<'a> {
 }
 
 /// Run one turn's model/tool work and report it.
-///
-/// The caller seeds the agent's session and decides whether a turn may open at
-/// all; this owns the rest: the automatic checkpoint, the auxiliary usage
-/// report, the context preparation, the stream, tool-call/result pairing, usage
-/// accumulation and steering withdrawal. A stream failure is a
-/// [TurnTerminal::Failed] outcome rather than an error, so the caller can keep
-/// the partial answer the model already wrote.
 pub(crate) async fn run_turn<O: TurnObserver>(
     agent: &Agent,
     input: Content,
@@ -158,12 +112,6 @@ pub(crate) async fn run_turn<O: TurnObserver>(
     let no_stop = AtomicBool::new(false);
     let stop = spec.stop.unwrap_or(&no_stop);
 
-    // The reference's automatic trigger is an `agent/pre-step` listener that
-    // condenses the oldest balanced span before the request is derived. It runs
-    // here, after the window is seeded and before the turn streams, so the
-    // first request already carries the checkpoint. A failure or a no-op
-    // continues on the un-compacted history, exactly the reference's "log a
-    // warning and continue the turn" rule.
     let mut auto_compaction = None;
     if let Some(retain) = spec.auto_retain
         && let Ok(Some(folded)) = agent.compact_now(retain, stop).await
@@ -185,18 +133,10 @@ pub(crate) async fn run_turn<O: TurnObserver>(
     if let Some((prompt, completion, cached)) = spec.auxiliary_usage {
         observer.auxiliary_usage(prompt, completion, cached);
     }
-    // What this turn asks for, decided once from the reader's own words before
-    // the stream opens. The engine uses it for the action contract (one
-    // corrective retry when an actionable turn is answered with prose only) and
-    // reports it on the turn outcome; it is never serialized to the provider.
     if let Some(intent) = spec.intent {
         agent.set_action_intent(intent);
     }
 
-    // The turn's context is the one shared assembly: runtime facts, the working
-    // plan, workspace instructions, memory recall and extension prompts ride in
-    // front of the request. Injected after the checkpoint, so the fresh
-    // snapshot cannot be summarized into the history it supersedes.
     let injections = crate::runtime::context_prepare::prepare(
         agent,
         &input,
@@ -275,9 +215,6 @@ pub(crate) async fn run_turn<O: TurnObserver>(
                     observer.tool_call(steps, &name, &args);
                 }
                 Ok(StreamToken::ToolResult { name, output, ms }) => {
-                    // A result without a matching call still belongs to a step
-                    // of this turn: the engine may report a call the client
-                    // never saw because the call itself was dropped.
                     let step = pending
                         .iter()
                         .position(|(_, tool)| tool == &name)
@@ -328,9 +265,6 @@ pub(crate) async fn run_turn<O: TurnObserver>(
         }
     }
 
-    // The terminal verdict is held until the mailbox has been handed back: a
-    // steer the turn never reached another step for must be restored before the
-    // interface starts the next turn from the queue.
     for ticket in agent.take_undelivered_steers() {
         observer.steer_withdrawn(ticket);
     }

@@ -1,17 +1,4 @@
 //! Cached source documents and compiled Tree-sitter queries.
-//!
-//! Every syntax answer used to re-read and re-parse the file it was asked
-//! about: one `view=tree` read a file once per level it printed, and a second
-//! `ast_query` on the same file paid for the read, the parse and the query
-//! compilation again. A document is therefore memoized by the identity the
-//! workspace manifest already trusts - its length and modification time - and a
-//! compiled query by its language and text, so a repeated call re-uses the
-//! bytes, the tree and the compiled query instead of rebuilding them.
-//!
-//! The cache is interior-mutable on purpose: a host holds one `Documents`
-//! beside its graph cache and hands it out as `&Documents`, which keeps a
-//! borrow from a graph answer and a cache lookup from colliding. Both caches
-//! are bounded and evict the least recently used entry.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -85,10 +72,6 @@ struct Inner {
 }
 
 /// Source documents, parse trees and compiled queries, memoized by identity.
-///
-/// Cloning shares the cache: a host keeps one handle and hands a clone to a
-/// call that already borrows its graph, so the borrow checker never forces a
-/// second cache.
 #[derive(Clone)]
 pub struct Documents {
     inner: Arc<Mutex<Inner>>,
@@ -124,31 +107,15 @@ impl Documents {
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        // A poisoned lock means a previous holder panicked while the cache was
-        // borrowed; the entries are plain data, so the guard is still usable and
-        // a syntax question is not worth failing over it.
         self.inner.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     /// Bytes of one workspace-relative source file.
-    ///
-    /// # Errors
-    ///
-    /// Returns the filesystem error when the file cannot be read.
     pub fn source(&self, root: &Path, relative: &Path) -> Result<Arc<[u8]>, String> {
         Ok(self.parsed(root, relative)?.source)
     }
 
     /// Bytes and parse tree of one workspace-relative source file.
-    ///
-    /// The tree is `None` when no provider handles the classified language; the
-    /// bytes are still returned so a caller that only needs the source does not
-    /// have to ask twice.
-    ///
-    /// # Errors
-    ///
-    /// Returns the filesystem error when the file cannot be read, or the parser
-    /// error when the grammar rejects the input.
     pub fn parsed(&self, root: &Path, relative: &Path) -> Result<ParsedDocument, String> {
         let absolute = root.join(relative);
         let metadata = std::fs::metadata(&absolute).ok();
@@ -232,10 +199,6 @@ impl Documents {
     }
 
     /// A compiled Tree-sitter query for one language and query text.
-    ///
-    /// # Errors
-    ///
-    /// Returns the parser's message when the query does not compile.
     pub fn compiled_query(
         &self,
         language: &tree_sitter::Language,
@@ -328,10 +291,6 @@ impl Inner {
 }
 
 /// The Tree-sitter grammar one workspace-relative path is parsed with.
-///
-/// The bundled providers answer first, then the generic grammar set every other
-/// classified language comes from. Both `ast` and the document cache resolve a
-/// grammar here, so they cannot disagree about which one a file is parsed with.
 #[must_use]
 pub fn provider_language(path: &Path) -> Option<tree_sitter::Language> {
     let language = classify_path(path).language?;

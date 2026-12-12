@@ -1,69 +1,4 @@
 //! The admin-key vault: one encrypted file of confidential values.
-//!
-//! The file lives at the bsh data directory as '.vault.bin', and is the only place a value
-//! the settings file must not carry can live. Everything is sealed into one
-//! authenticated document: there is no plaintext fallback, no per-entry file and
-//! no environment variable in the path.
-//!
-//! Beside it sits '.vault.access': a 0600 file holding the derived key, written
-//! when the vault is created or unlocked. It is the app's own permission to read
-//! provider entries at launch without asking for the admin passphrase. The
-//! passphrase is never stored; deleting the access file revokes the app's
-//! passwordless access until the vault is unlocked again.
-//!
-//! # Format
-//!
-//! The file is a header followed by one AEAD ciphertext:
-//!
-//! | offset | bytes | meaning |
-//! |--------|-------|---------|
-//! | 0      | 4     | magic 'BSHV' |
-//! | 4      | 1     | format version, 1 |
-//! | 5      | 16    | Argon2id salt, random per file |
-//! | 21     | 24    | XChaCha20-Poly1305 nonce, random per write |
-//! | 45     | ..    | ciphertext, then the 16-byte Poly1305 tag |
-//!
-//! The associated data is the secret-independent header from offset 4 through
-//! offset 20: the version byte and the salt. It binds the ciphertext to the
-//! exact key-derivation parameters the file was written with, so a file whose
-//! salt was swapped fails the tag check instead of decrypting under a key the
-//! reader never derived.
-//!
-//! The plaintext is a length-prefixed table of name, value and created (unix
-//! seconds) records; see 'Unlocked::serialize'. Names namespaced as
-//! provider:ID:api_key carry provider credentials; any other
-//! non-empty name is legal and is used for values with no provider behind them.
-//!
-//! # Cryptography
-//!
-//! Argon2id (RFC 9106), version 0x13, with m_cost = 65536 KiB (64 MiB),
-//! t_cost = 3 passes, p_cost = 1 lane and a 32-byte output. The salt is 16
-//! random bytes generated from the operating system on creation and kept for the
-//! file's life. The derived key is held in a zeroize::Zeroizing allocation and
-//! used for the AEAD. It is also written to the 0600 '.vault.access' sidecar so
-//! the app can reopen its provider entries without the admin passphrase; the
-//! passphrase itself is never written. 'Vault::lock' only drops the ADMIN view:
-//! provider resolution keeps working while the Vault pane is locked.
-//!
-//! Sealing uses XChaCha20-Poly1305 with a fresh 24-byte nonce per write. A write
-//! re-encrypts the whole table, so the nonce is never reused even when the
-//! entries did not change.
-//!
-//! # Atomicity and permissions
-//!
-//! A write goes to a temporary file in the same directory with mode 0600, is
-//! flushed, and is then renamed over '.vault.bin', so a reader never observes a
-//! half-written document and an interrupted write leaves the previous file
-//! intact.
-//!
-//! # Errors
-//!
-//! Every failure is explicit: 'VaultError::NoVault', 'VaultError::Locked',
-//! 'VaultError::WrongKey' (an AEAD tag failure, including a wrong passphrase),
-//! 'VaultError::Io', 'VaultError::Parse', and the narrow argument refusals
-//! 'VaultError::EmptyPassphrase', 'VaultError::InvalidEntry' and
-//! 'VaultError::NotFound'. No error, and no Debug implementation in this
-//! module, ever contains a value or a passphrase.
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -173,10 +108,6 @@ impl VaultError {
     }
 
     /// The sentence to show, with a named entry's id filled in.
-    ///
-    /// Every other refusal is a fixed sentence; a named miss carries the id the
-    /// reader chose, so the pane says which entry is missing instead of a
-    /// generic absence.
     pub(crate) fn message(&self, lang: crate::i18n::Lang) -> String {
         match self {
             Self::MissingEntry(name) => {
@@ -227,25 +158,12 @@ pub(crate) struct EntryInfo {
 }
 
 /// The admin-key vault.
-///
-/// A Vault is a path plus, while unlocked, the derived key and the decrypted
-/// table. Cloning is deliberately not implemented: the in-memory key lives in
-/// exactly one place and dropping the vault drops it. The 0600 access sidecar is
-/// the app's separate permission to reopen without the admin passphrase.
 pub(crate) struct Vault {
     /// The file this vault owns; None for 'Vault::disabled'.
     path: Option<PathBuf>,
     /// The app-access key written beside the vault; None for 'Vault::disabled'.
-    ///
-    /// This is what lets a provider query its entry at launch without the admin
-    /// passphrase. The file is 0600 and holds only the derived key, never the
-    /// passphrase.
     access_path: Option<PathBuf>,
     /// Whether that file existed at launch or has since been created.
-    ///
-    /// Cached rather than stat-ed on each ask: the settings pane and every
-    /// provider card read this while drawing, and a metadata syscall per row per
-    /// frame is exactly the synchronous I/O the shell avoids on its input path.
     present: bool,
     /// The derived key and decrypted table, present when the app has access or
     /// the admin has unlocked.
@@ -269,27 +187,15 @@ impl std::fmt::Debug for Vault {
 }
 
 /// The name a provider credential is filed under.
-///
-/// The provider id is the registry key the wire model carries, so the name is
-/// stable across a display-name edit.
 pub(crate) fn provider_key(provider: &str) -> String {
     format!("provider:{provider}:api_key")
 }
 
 /// The vault entry the local web-search tool reads.
-///
-/// One fixed name, not a configurable reference: there is exactly one search
-/// endpoint, so a pointer to a pointer would only add a control that can be
-/// wrong. The Web search pane writes this entry; the build reads it.
 pub(crate) const WEB_SEARCH_KEY: &str = "web_search:api_key";
 
 impl Vault {
     /// A vault over one path, whether or not the file exists yet.
-    ///
-    /// An existing vault whose app-access key is present opens immediately, so
-    /// providers can resolve their entries without the admin passphrase. A
-    /// missing or invalid access file leaves the vault locked and the passphrase
-    /// path available.
     pub(crate) fn new(path: PathBuf) -> Self {
         let present = path.is_file();
         let access_path = Some(path.with_file_name(ACCESS_FILE));
@@ -307,9 +213,6 @@ impl Vault {
     }
 
     /// A vault with no file behind it.
-    ///
-    /// Used where a build must not consult a vault at all: the tools-schema
-    /// pricing path, and unit tests that exercise no credential.
     pub(crate) fn disabled() -> Self {
         Self {
             path: None,
@@ -326,23 +229,12 @@ impl Vault {
     }
 
     /// Whether the admin passphrase has been entered for this session.
-    ///
-    /// This is the Vault pane's lock: the app can still resolve provider
-    /// entries from the access key while this is false.
     pub(crate) fn is_unlocked(&self) -> bool {
         self.admin_unlocked
     }
 
     /// Whether the app holds a decrypted table, from either its access key or
     /// the admin passphrase.
-    ///
-    /// Provider resolution and the provider chooser use this; the Vault pane
-    /// uses [`Vault::is_unlocked`] so it still asks for the passphrase to list,
-    /// reveal, or edit entries.
-    /// The file this vault is read from and written to, when it has one.
-    ///
-    /// A settings report names the store's location so a reader knows which
-    /// file a key lands in; a vault assembled in memory alone has none.
     pub(crate) fn path(&self) -> Option<&std::path::Path> {
         self.path.as_deref()
     }
@@ -352,21 +244,11 @@ impl Vault {
     }
 
     /// Drop the admin view, keeping the app's access.
-    ///
-    /// The decrypted table stays so provider queries keep working; the Vault
-    /// pane is locked again because [`Vault::is_unlocked`] is false. The access
-    /// sidecar stays on disk, so a later launch also reopens for the app.
-    /// Deleting that file revokes passwordless app access until the passphrase
-    /// is entered again.
     pub(crate) fn lock(&mut self) {
         self.admin_unlocked = false;
     }
 
     /// Reopen the vault from the app-access sidecar, without the passphrase.
-    ///
-    /// Best-effort: a missing, unreadable, or stale key leaves the vault locked
-    /// rather than surfacing an error from construction. The explicit unlock
-    /// path still works and rewrites the sidecar.
     fn open_with_access_key(&mut self) {
         let Some(path) = self.path.clone() else {
             return;
@@ -411,9 +293,6 @@ impl Vault {
     }
 
     /// Create a new empty vault, sealed with the passphrase.
-    ///
-    /// Refuses to overwrite an existing file: creating is for a reader who has
-    /// no vault, and silently replacing one would destroy every value in it.
     pub(crate) fn create(&mut self, passphrase: &str) -> Result<(), VaultError> {
         if passphrase.is_empty() {
             return Err(VaultError::EmptyPassphrase);
@@ -437,9 +316,6 @@ impl Vault {
             entries: BTreeMap::new(),
         };
         write_document(&path, &unlocked, &unlocked.serialize(Pending::Keep))?;
-        // The sidecar is the app's permission, not part of the vault's
-        // integrity: a failed write leaves this session unlocked and lets the
-        // next explicit unlock retry it.
         let _ = self.write_access_key(&unlocked);
         self.present = true;
         self.unlocked = Some(unlocked);
@@ -448,9 +324,6 @@ impl Vault {
     }
 
     /// Derive the key from the passphrase and decrypt the file.
-    ///
-    /// A failed unlock leaves both the file and any previously unlocked state
-    /// untouched: the wrong passphrase changes nothing.
     pub(crate) fn unlock(&mut self, passphrase: &str) -> Result<(), VaultError> {
         if passphrase.is_empty() {
             return Err(VaultError::EmptyPassphrase);
@@ -478,9 +351,6 @@ impl Vault {
     }
 
     /// Write one entry and re-seal the file.
-    ///
-    /// The in-memory table changes only after the new file has landed, so a
-    /// write that fails leaves the unlocked state consistent with the disk.
     pub(crate) fn put(&mut self, name: &str, value: &str) -> Result<(), VaultError> {
         let name = name.trim();
         if name.is_empty() || value.is_empty() {
@@ -509,8 +379,6 @@ impl Vault {
     }
 
     /// Delete one entry and re-seal the file.
-    ///
-    /// Returns whether the entry existed; a missing name is not an error.
     pub(crate) fn remove(&mut self, name: &str) -> Result<bool, VaultError> {
         let path = self.path.clone().ok_or(VaultError::NoVault)?;
         if !self.admin_unlocked {
@@ -529,10 +397,6 @@ impl Vault {
     }
 
     /// The value under 'name', as an explicit refusal when it cannot be read.
-    ///
-    /// This is the admin read used by the Vault pane, so it needs the passphrase
-    /// even when the app access table is present. Provider resolution uses
-    /// [`Vault::resolve`] instead.
     pub(crate) fn get(&self, name: &str) -> Result<Zeroizing<String>, VaultError> {
         if !self.admin_unlocked {
             return if self.exists() {
@@ -553,9 +417,6 @@ impl Vault {
     }
 
     /// Whether the unlocked vault holds an entry under 'name'.
-    ///
-    /// A presence check, not a read: the settings pane asks this to draw a
-    /// provider's credential dot without copying the secret out.
     pub(crate) fn contains(&self, name: &str) -> bool {
         self.unlocked
             .as_ref()
@@ -564,11 +425,6 @@ impl Vault {
     }
 
     /// The in-app query seam: the value under 'name', or none.
-    ///
-    /// None covers both "the vault is locked" and "the entry is absent", so a
-    /// caller that must distinguish them asks 'Vault::exists' first and uses
-    /// 'Vault::get' for the refusal. The provider path does exactly that; this
-    /// is the cheap lookup for callers that only need the value.
     pub(crate) fn resolve(&self, name: &str) -> Option<Zeroizing<String>> {
         self.unlocked
             .as_ref()?
@@ -607,9 +463,6 @@ enum Pending<'a> {
 
 impl Unlocked {
     /// The plaintext table, with the pending change applied but not committed.
-    ///
-    /// Records are u32 big-endian lengths followed by the bytes, then a u64
-    /// timestamp; the table starts with its own record count.
     fn serialize(&self, pending: Pending<'_>) -> Zeroizing<Vec<u8>> {
         let mut out = Zeroizing::new(Vec::new());
         out.extend_from_slice(&0u32.to_be_bytes());
@@ -822,11 +675,6 @@ fn write_document(
 }
 
 /// Write bytes to 'path' owner-only and atomically, on every host.
-///
-/// The shared private-file policy (issue #299): Unix mode 0600, Windows a
-/// protected owner-only DACL, applied at creation AND after the rename so a
-/// pre-existing world-readable file cannot survive the replacement. Fails
-/// closed if the policy cannot be established.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     hostkit::fspriv::write_private(path, bytes).map_err(VaultError::Io)
 }

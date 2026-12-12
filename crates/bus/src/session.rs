@@ -36,10 +36,6 @@ impl Bus {
     }
 
     /// Every reason a subscription spawned by [`Bus::subscribe`] has stopped.
-    ///
-    /// The spawned tasks are kept private, so without this a task that ended
-    /// with an error - Zenoh closed the channel, or the topic stopped decoding -
-    /// looked exactly like one that was still delivering.
     pub fn subscription_failures(&self) -> Vec<String> {
         match self.subscription_failures.lock() {
             Ok(failures) => failures.clone(),
@@ -53,9 +49,6 @@ impl Bus {
     }
 
     fn abort_handles(&self) {
-        // The critical section only drains a Vec; no I/O happens while the
-        // lock is held, so a blocking std mutex is appropriate here and lets
-        // Drop abort deterministically.
         let mut handles = match self.handles.lock() {
             Ok(handles) => handles,
             Err(poisoned) => poisoned.into_inner(),
@@ -81,11 +74,6 @@ impl Bus {
     }
 
     /// Open a bus from config, reporting why Zenoh refused it.
-    ///
-    /// A configuration Zenoh rejects - a bad TLS path, a listen endpoint that
-    /// is already bound - is an error here rather than a silent fallback to
-    /// the defaults, because a node that asked for TLS must not quietly run
-    /// without it.
     pub async fn try_from(config: BusConfig) -> Result<Self, String> {
         let zenoh_config = zenoh::config::Config::from_json5(&config.to_zenoh_json())
             .map_err(|error| format!("zenoh rejected the generated config: {error}"))?;
@@ -100,12 +88,6 @@ impl Bus {
     }
 
     /// Open a bus from config.
-    ///
-    /// # Panics
-    ///
-    /// Panics if Zenoh cannot open a session with the resulting configuration
-    /// (for example when a listen endpoint is already bound). Prefer
-    /// [`Bus::try_from`] where the failure must be reported.
     pub async fn from(config: BusConfig) -> Self {
         Self::try_from(config)
             .await
@@ -113,14 +95,6 @@ impl Bus {
     }
 
     /// Subscribe to `topic`, calling `handler` for every decoded message.
-    ///
-    /// A payload that does not decode as `T` is skipped, not treated as the end
-    /// of the subscription: any writer on the shared key-space can publish one,
-    /// and ending the loop on it left the handler silently receiving nothing for
-    /// the rest of the process. The loop stops only when Zenoh closes the
-    /// subscription, or after [`MAX_CONSECUTIVE_DECODE_FAILURES`] undecodable
-    /// payloads in a row; either way the reason is recorded and readable from
-    /// [`Bus::subscription_failures`].
     pub async fn subscribe<T, F>(&self, topic: &str, mut handler: F)
     where
         F: FnMut(T) + Send + 'static,
@@ -190,10 +164,6 @@ impl Bus {
 
 impl Drop for Bus {
     fn drop(&mut self) {
-        // The handles are shared by every clone of this bus. Only the last
-        // owner may abort them: dropping a temporary clone (such as the
-        // bus.clone().into() pattern used to obtain a session) must not
-        // cancel subscriptions another owner still relies on.
         if Arc::strong_count(&self.handles) == 1 {
             self.abort_handles();
         }
@@ -219,10 +189,6 @@ impl From<Bus> for Session {
 }
 
 /// Transport TLS settings, rendered into Zenoh's `transport.link.tls`.
-///
-/// The same certificate and key are used for listening and connecting: a
-/// federation node usually presents one identity to its peers. Paths are
-/// passed through as written; Zenoh reads the files when the session opens.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct TlsConfig {
     /// CA bundle that verifies the peer.
@@ -246,8 +212,6 @@ pub struct BusConfig {
     /// Endpoints to listen on.
     pub listen: Option<Vec<String>>,
     /// Zenoh id override, emitted as id in the generated configuration.
-    ///
-    /// When set, the value must be a valid Zenoh id (at most 16 bytes).
     pub peer: Option<Option<String>>,
     /// Transport TLS settings, when the session must be encrypted.
     pub tls: Option<TlsConfig>,
@@ -344,9 +308,6 @@ impl BusConfig {
         }
 
         if let Some(Some(peer)) = &self.peer {
-            // Only emit a syntactically valid Zenoh id: an invalid value would
-            // make Zenoh reject the whole document and silently discard the
-            // listen/connect endpoints as well.
             if zenoh::config::ZenohId::from_str(peer).is_ok() {
                 json.push_str(&format!(
                     r#", "id": {}"#,

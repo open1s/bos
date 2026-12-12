@@ -1,8 +1,4 @@
 //! Model-facing tools for the federation node.
-//!
-//! These are deliberately coarse: the model lists peers, delegates one task,
-//! queries knowledge, cancels a delegation, or cleans artifacts. It never types
-//! peer ids or capability ids from memory; it reads them from federation_peers.
 
 use std::time::{Duration, Instant};
 
@@ -71,9 +67,6 @@ fn context() -> InvocationContext {
 }
 
 /// Send a delegation and return its record.
-///
-/// The model-facing tool and the task executor share this, so the request and
-/// its contract shape cannot drift between the two callers.
 pub(crate) async fn delegate_record(
     target: &str,
     objective: &str,
@@ -84,10 +77,6 @@ pub(crate) async fn delegate_record(
 }
 
 /// The same submission with an explicit execution bound.
-///
-/// The tool's own wait sets this bound: a delegation whose deadline expires
-/// while the caller is still waiting would settle as failed for a reason the
-/// caller never chose.
 pub(crate) async fn delegate_record_until(
     target: &str,
     objective: &str,
@@ -110,9 +99,6 @@ pub(crate) async fn delegate_record_until(
         .to_string()
     });
     let request = DelegationRequest {
-        // A millisecond stamp is not unique: two parallel tool calls in the
-        // same millisecond collided on one id and the peer refused the second
-        // as "already exists".
         id: DelegationId::new(agent_request_id("agent")),
         parent: None,
         target: target.clone(),
@@ -175,6 +161,41 @@ pub(crate) async fn cancel_peer_task(
         .map_err(|error| ToolError::Failed(error.to_string()))
 }
 
+/// Wait for a peer-owned task to settle and return its final record.
+pub(crate) async fn await_peer_task(
+    target: &str,
+    id: &str,
+    wait: u64,
+) -> Result<federation::FederatedTask, ToolError> {
+    let target = resolve_peer(target, &enrolled_peers()?)?;
+    await_peer_task_inner(&target, id, wait.saturating_mul(1_000)).await
+}
+
+/// The same wait over a peer already resolved, in the caller's milliseconds.
+async fn await_peer_task_inner(
+    target: &NodeId,
+    id: &str,
+    wait_ms: u64,
+) -> Result<federation::FederatedTask, ToolError> {
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let mut interval = Duration::from_millis(200);
+    loop {
+        let task = peer_task_status(target.as_str(), id).await?;
+        if matches!(
+            task.state,
+            federation::FederatedTaskState::Queued | federation::FederatedTaskState::Running
+        ) {
+            let now = Instant::now();
+            if now < deadline {
+                tokio::time::sleep(interval.min(deadline.saturating_duration_since(now))).await;
+                interval = interval.mul_f32(1.5).min(Duration::from_secs(2));
+                continue;
+            }
+        }
+        return Ok(task);
+    }
+}
+
 /// Cancel a delegation on its peer. The task executor uses this; the tool has
 /// its own arm because it returns the record.
 pub(crate) async fn cancel_delegation(target: &str, id: &str) -> Result<(), ToolError> {
@@ -186,6 +207,111 @@ pub(crate) async fn cancel_delegation(target: &str, id: &str) -> Result<(), Tool
         .await
         .map_err(|error| ToolError::Failed(error.to_string()))?;
     Ok(())
+}
+
+/// How much one delivered message may cost the peer's turn.
+const MAIL_BUDGET_STEPS: u32 = 24;
+const MAIL_BUDGET_TOKENS: u64 = 64_000;
+const MAIL_DEADLINE_MS: u64 = 120_000;
+
+/// The peers this agent may write to, as mailbox addresses.
+pub(crate) fn peer_addresses() -> Result<Vec<(String, String)>, ToolError> {
+    Ok(enrolled_peers()?
+        .into_iter()
+        .map(|(node, name)| {
+            let short = short_node(&node);
+            match name {
+                Some(name) => (format!("peer:{name}"), format!("{name} ({short})")),
+                None => (format!("peer:{short}"), short),
+            }
+        })
+        .collect())
+}
+
+/// Mail peers left on this node, newest first.
+pub(crate) fn inbound_mail(limit: usize) -> Vec<Value> {
+    let Some(runtime) = crate::federation_node::running() else {
+        return Vec::new();
+    };
+    let own = runtime.node_id();
+    let tasks = runtime.node().tasks();
+    let Ok(queue) = tasks.read() else {
+        return Vec::new();
+    };
+    let mut rows: Vec<&federation::FederatedTask> = queue
+        .iter()
+        .filter(|task| task.origin != own.as_str())
+        .collect();
+    rows.sort_by_key(|task| std::cmp::Reverse(task.created_ms));
+    rows.into_iter()
+        .take(limit)
+        .map(|task| {
+            json!({
+                "from": format!("peer:{}", short_id(&task.origin)),
+                "task": task.id,
+                "state": task_state(task.state),
+                "objective": clip(&task.objective, 600),
+                "result": task.result.as_deref().map(|text| clip(text, 1_200)),
+                "error": task.error.as_deref().map(|text| clip(text, 400)),
+                "created_ms": task.created_ms,
+            })
+        })
+        .collect()
+}
+
+/// Deliver one message to a peer as a task it owns.
+pub(crate) async fn send_peer_mail(target: &str, text: &str) -> Result<Value, ToolError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(ToolError::InvalidInput(
+            "message is required and must not be empty".to_string(),
+        ));
+    }
+    let request = federation::TaskCreateRequest {
+        id: agent_request_id("mail"),
+        objective: text.to_string(),
+        schedule: federation::TaskSchedule::At {
+            at_ms: crate::runtime::clock::now_ms(),
+        },
+        budget_steps: MAIL_BUDGET_STEPS,
+        budget_tokens: MAIL_BUDGET_TOKENS,
+        deadline_ms: MAIL_DEADLINE_MS,
+    };
+    let task = create_peer_task(target, request).await?;
+    Ok(json!({
+        "id": task.id,
+        "state": task_state(task.state),
+        "objective": task.objective,
+    }))
+}
+
+/// How a task state is spelled to a model.
+pub(crate) fn task_state(state: federation::FederatedTaskState) -> &'static str {
+    use federation::FederatedTaskState;
+    match state {
+        FederatedTaskState::Queued => "queued",
+        FederatedTaskState::Running => "running",
+        FederatedTaskState::Succeeded => "succeeded",
+        FederatedTaskState::Failed => "failed",
+        FederatedTaskState::Cancelled => "cancelled",
+    }
+}
+
+/// The short id a roster row shows instead of a full node id.
+fn short_id(id: &str) -> String {
+    id.chars().take(10).collect()
+}
+
+fn short_node(node: &NodeId) -> String {
+    short_id(node.as_str())
+}
+
+/// One bounded slice of agent-written text.
+fn clip(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    text.chars().take(limit).collect::<String>() + "…"
 }
 
 /// The delegation's snapshot for the task seam, when this node knows it.
@@ -224,10 +350,6 @@ pub(crate) fn delegation_snapshot(id: &str) -> Option<crate::extension::runs::Ru
 }
 
 /// Resolve a model-supplied target by id, name, unique id prefix, or "auto".
-///
-/// Models often know a peer by its announced name, not its base64 id. The tool
-/// resolves the same spelling a reader sees in the pane; an unknown target
-/// returns the enrolled names instead of an opaque "not enrolled".
 fn resolve_peer(raw: &str, peers: &[(NodeId, Option<String>)]) -> Result<NodeId, ToolError> {
     let raw = raw.trim();
     if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
@@ -334,13 +456,6 @@ fn wait_ms(input: &Value, default_ms: u64, cap_ms: u64) -> u64 {
 }
 
 /// Wait for one delegation to settle, asking less often as the wait grows.
-///
-/// A fixed 200 ms poll spent about a hundred round trips on one 20 s wait. The
-/// backoff starts fast enough to catch a quick capability invocation and grows
-/// to a two-second steady cadence, so a long wait costs a handful of RPCs. It
-/// never polls past the requested wait, and a status failure names the id and
-/// target so the caller can resume with federation_await instead of
-/// resubmitting the work.
 async fn await_delegation(
     node: &federation::FederationNode,
     mut record: federation::DelegationRecord,
@@ -377,10 +492,6 @@ fn is_executable(record: &federation::DelegationRecord) -> bool {
 }
 
 /// The tool-facing shape of one delegation.
-///
-/// The note is the model's next move: keep waiting by id, or learn that a
-/// prose objective is queued rather than run. Terminal stays false for the
-/// prose case, so the tool never claims a settled answer it does not have.
 fn delegation_result(record: &federation::DelegationRecord) -> Value {
     let executable = is_executable(record);
     let terminal = record.state.is_terminal();
@@ -421,7 +532,7 @@ impl Tool for FederationTool {
             "federation_status" => "Federation status: node identity, enrolled peers and outstanding delegations. The rest of the family (peers, delegate, query, cancel, cleanup) is reachable through find_tool.".to_string(),
             "federation_peers" => "List enrolled and discovered peers.".to_string(),
             "federation_delegate" => "Run work on another node by naming a capability and its input. Use this whenever the user asks a peer/node/other machine to do something executable. target may be omitted when exactly one trusted peer exists. A prose objective is only queued, not run, on a peer with no language-model executor; when the answer is not ready within wait_ms, call federation_await with the returned id instead of submitting again.".to_string(),
-            "federation_await" => "Keep waiting for a delegation you already submitted, by id. It reads the owner's record and never resubmits the work; use it when federation_delegate returned terminal:false.".to_string(),
+            "federation_await" => "Keep waiting for work you already handed a peer: a delegation by id, or a message by the task id its send returned. It reads the owner's record and never resubmits the work; use it when federation_delegate returned terminal:false, or when a peer mail answer was not waited for.".to_string(),
             "federation_cancel" => "Cancel a delegation.".to_string(),
             "federation_query" => "Ask a peer for knowledge.".to_string(),
             "federation_cleanup" => "Delete artifacts on a peer.".to_string(),
@@ -434,17 +545,6 @@ impl Tool for FederationTool {
     }
 
     /// The family is callable without being advertised, except its signpost.
-    ///
-    /// Six schemas ride every request for a surface most turns never touch, and
-    /// the tool array has a wire budget (see the budget test in `caps`). The
-    /// browser made the same call: `find_tool` names the withheld tools and
-    /// the reported tool runs directly, so a turn that needs a peer pays for
-    /// the discovery step and every other turn pays nothing.
-    ///
-    /// `federation_status` stays in the array on purpose: it is the one cheap
-    /// schema that tells the model the family EXISTS, so a prompt about peers
-    /// leads to `find_tool` instead of a claim that no such capability is
-    /// installed.
     fn deferred(&self) -> bool {
         self.name != "federation_status"
     }
@@ -468,11 +568,12 @@ impl Tool for FederationTool {
             }),
             "federation_await" => json!({
                 "type": "object",
-                "required": ["target", "delegation"],
+                "required": ["target"],
                 "properties": {
-                    "target": {"type": "string", "description": "peer id or name the delegation was sent to"},
+                    "target": {"type": "string", "description": "peer id or name the work was sent to"},
                     "delegation": {"type": "string", "description": "the id federation_delegate returned"},
-                    "wait_ms": {"type": "integer", "description": "how long to wait for a terminal state; the delegation's own deadline still wins"}
+                    "task": {"type": "string", "description": "the peer task id a message was recorded as; use this instead of delegation to read a mail answer"},
+                    "wait_ms": {"type": "integer", "description": "how long to wait for a terminal state; the work's own deadline still wins"}
                 }
             }),
             "federation_cancel" => json!({
@@ -559,9 +660,6 @@ impl FederationTool {
                 let capability = input.get("capability").and_then(Value::as_str);
                 let payload = input.get("input").cloned().unwrap_or(Value::Null);
                 let wait = wait_ms(input, 20_000, 60_000);
-                // The delegation's own bound must outlast the wait it is
-                // asked for, or the peer expires work the caller is still
-                // waiting on.
                 let deadline = unix_ms() + wait.saturating_add(5_000).max(30_000);
                 let record = delegate_record_until(
                     &target.to_string(),
@@ -571,10 +669,6 @@ impl FederationTool {
                     deadline,
                 )
                 .await?;
-                // A prose objective is recorded and left accepted: bsh has no
-                // language-model executor on the peer. Waiting on it would
-                // burn the whole request for a state that cannot move, so the
-                // note says so instead.
                 let record = if is_executable(&record) {
                     await_delegation(node.as_ref(), record, wait).await?
                 } else {
@@ -584,8 +678,27 @@ impl FederationTool {
             }
             "federation_await" => {
                 let target = target(input)?;
-                let id = DelegationId::new(string(input, "delegation")?);
                 let wait = wait_ms(input, 20_000, 300_000);
+                if let Some(id) = input.get("task").and_then(Value::as_str) {
+                    let task = await_peer_task_inner(&target, id, wait).await?;
+                    return Ok(json!({
+                        "target": target.to_string(),
+                        "task": task.id,
+                        "state": task_state(task.state),
+                        "objective": clip(&task.objective, 600),
+                        "result": task.result.as_deref().map(|text| clip(text, 4_000)),
+                        "error": task.error.as_deref().map(|text| clip(text, 600)),
+                    }));
+                }
+                let id = match input.get("delegation").and_then(Value::as_str) {
+                    Some(id) => DelegationId::new(id.to_string()),
+                    None => {
+                        return Err(ToolError::InvalidInput(
+                            "pass delegation (the id federation_delegate returned) or task (the id a message to a peer returned)"
+                                .to_string(),
+                        ));
+                    }
+                };
                 let record = node
                     .delegation_status(&target, &id, &context())
                     .await
@@ -774,13 +887,17 @@ mod tests {
     }
 
     #[test]
-    fn await_names_its_target_and_delegation() {
+    fn await_takes_a_delegation_or_a_mail_task() {
         let tool = FederationTool {
             name: "federation_await",
         };
         let schema = tool.json_schema();
-        assert_eq!(schema["required"][0], "target");
-        assert_eq!(schema["required"][1], "delegation");
+        assert_eq!(schema["required"], json!(["target"]));
+        assert!(
+            schema["properties"]["delegation"].is_object()
+                && schema["properties"]["task"].is_object(),
+            "both ids settle the same tool: {schema}"
+        );
     }
 
     #[test]

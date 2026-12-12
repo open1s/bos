@@ -1,37 +1,4 @@
 //! The composer's slash menu, mirrored from the reference's input-trigger menu.
-//!
-//! The reference registers TWO sources on the slash trigger: the command source
-//! (whose rows carry an Add or Commands section) and the skill source (whose
-//! rows form the Skills group). Its MenuView.module.css is the specification
-//! this file follows, measured from dsh-client-ui-input-trigger:
-//!
-//! - card: padding 4, bottom calc(100% + 4px), max-height 400, no border,
-//!   prominent elevation, overflow hidden;
-//! - row: min-height 34, radius md, gap 6, padding 6/8, 13px/20px primary;
-//!   a 14px glyph, the name ellipsised at 40%, the description flex-1,
-//!   right-aligned, 12px/18px tertiary;
-//! - section title: 11px/16px weight 500, tertiary, min-height 23,
-//!   padding 5/8/2, 3px above a later section;
-//! - group title: 11px/15px tertiary, padding 6/8.
-//!
-//! The rows are the reference's own catalog: Add = file, goal, plan, feedback;
-//! Commands = compact, permission, model, export, plus this build's index row,
-//! which has no counterpart in the reference. The skill source supplies the
-//! Skills group, and a skill whose manifest restricts it to user invocation
-//! carries the user-only marker as a DESCRIPTION PREFIX, exactly the way the
-//! reference's skill source does. Two commands open a child option list in the
-//! same card (the permission presets and the model catalogue), which is what
-//! makes switch and select real choices instead of a cycle.
-//!
-//! Every row runs a handler this build backs: the Export row downloads the
-//! Session log as a ZIP archive, the same contract as the reference's row.
-//!
-//! The item list is a VIEW MODEL with two caches, because a keystroke must be
-//! O(keystroke), not O(catalogue). The catalogue's rows are built once per
-//! settings generation and language; a query then SCORES them (a fuzzy pass over
-//! the name, a substring test over the one-liner) and returns matches carrying
-//! the byte ranges to paint. A frame reads what the last query change computed
-//! rather than walking or copying the catalogue on every paint.
 
 use std::time::Duration;
 
@@ -143,18 +110,8 @@ pub(crate) enum SlashAction {
     /// Run a command this build backs.
     Command(SlashCommand),
     /// Put one extension command's `/name ` annotation into the draft.
-    ///
-    /// The template is NOT draft text: it heads the request the send
-    /// composes ([`crate::command_invocation`]), so the reader sees the
-    /// command they chose and keeps their own words beside it.
     Extension(String),
     /// Put the skill's name in the prompt, after its slash.
-    ///
-    /// The load itself belongs to the SEND: the runner's turn task resolves
-    /// the gesture against the skills that build registered and appends the
-    /// skill's instructions, so a click never reads a file and a name the
-    /// settings switched off loads nothing. See
-    /// [`crate::skill_invocation`].
     Insert(String),
     /// Switch to one permission preset.
     Permission(&'static str),
@@ -168,10 +125,6 @@ pub(crate) enum SlashAction {
 }
 
 /// One row a query matched, with the characters that matched.
-///
-/// `index` addresses the palette's active row list (the root catalogue, or a
-/// child list). The runs are BYTE ranges into the drawn label and description,
-/// so the renderer needs no second match pass.
 pub(crate) struct SlashMatch {
     /// The row's index in the active list.
     pub(crate) index: usize,
@@ -194,10 +147,6 @@ impl SlashMatch {
 }
 
 /// One section or group of the card.
-///
-/// `items` are MATCHES into the palette's active row list, not copies of the
-/// rows: a query change re-derives these without re-allocating a catalogue
-/// entry.
 pub(crate) struct SlashGroup {
     /// Which section this is.
     pub(crate) kind: SlashKind,
@@ -250,11 +199,6 @@ pub(crate) enum SlashCommand {
     /// Download the Session log as a ZIP archive.
     Export,
     /// Rebuild the workspace's code index now.
-    ///
-    /// The `codel` tool indexes a workspace the first time a session asks and
-    /// then keeps the stored graph while the sources still match; this row is
-    /// the manual trigger, for a reader who wants the index refreshed (or
-    /// built) without waiting for a tool call to need it.
     Index,
 }
 
@@ -367,17 +311,10 @@ impl SlashCommand {
     ) -> SlashEffect {
         match self {
             SlashCommand::File => {
-                // File LINKS a workspace file (or a line range) instead of
-                // attaching a copy: one picker and one grammar own every
-                // reference, and the model is told to read what it points at.
                 shell.begin_file_reference(window, cx);
                 SlashEffect::Kept
             }
             SlashCommand::Goal => {
-                // The reference's /goal command CLAIMS the composer: the row
-                // leaves `/goal ` in the draft with the command's hint as the
-                // placeholder, and Enter runs the grammar (objective, edit,
-                // pause, resume, clear). Direct output stays in the UI.
                 shell.begin_command_claim("/goal", window, cx);
                 SlashEffect::Kept
             }
@@ -396,9 +333,6 @@ impl SlashCommand {
                 SlashEffect::Done
             }
             SlashCommand::Permission => {
-                // The row marked current is the mode the tools obey, not a
-                // request a preset already narrowed: the chip and this picker
-                // answer the same question the same way.
                 let current = shell.state.effective().permission.effective;
                 let lang = shell.state.lang;
                 shell.slash.show_permissions(&current, lang);
@@ -429,11 +363,6 @@ impl SlashCommand {
 
 /// The leading-slash trigger: a slash as the FIRST character, with everything
 /// after it as the query.
-///
-/// The reference's trigger is a draft token; for this build the token has to be
-/// the whole draft (the menu opens over the composer) and the same whitespace
-/// rule applies: a space ends the token, which closes the menu and leaves the
-/// text.
 pub(crate) fn slash_palette_query(text: &str) -> Option<&str> {
     let rest = text.strip_prefix('/')?;
     if rest.contains(char::is_whitespace) {
@@ -455,10 +384,6 @@ pub(crate) fn slash_skills(state: &crate::state::AppState) -> Vec<SlashSkill> {
             user_only: skill.user_only,
         })
         .collect();
-    // A package's SKILL.md files load after the build, so the settings scan
-    // above cannot see them. The build records them on the state; merging them
-    // here is what makes an active extension's skill appear in the menu it is
-    // typed into, instead of only answering a hand-typed `/name`.
     let scanned: std::collections::HashSet<&str> = effective
         .skills
         .iter()
@@ -492,12 +417,6 @@ pub(crate) fn slash_skills(state: &crate::state::AppState) -> Vec<SlashSkill> {
 }
 
 /// The root card's rows, built once per settings generation and language.
-///
-/// The rows and their lowercased haystacks are the expensive part of the list
-/// (a 120-skill install is 120 owned labels and descriptions), and they are
-/// built when the catalogue MOVES, not when the query does. A query then walks
-/// the cached rows and returns indices, so a keystroke costs its needle plus
-/// one `usize` per match: O(keystroke), not O(catalogue).
 #[derive(Default)]
 pub(crate) struct SlashCatalogue {
     /// Every row, in draw order: the Add section, the Commands section, then
@@ -547,14 +466,6 @@ impl SlashCatalogue {
     }
 
     /// The groups one query matches, best row first inside each section.
-    ///
-    /// The composer's one fuzzy rule ([crate::fuzzy]) replaces the reference's
-    /// substring test: a needle matches as a subsequence, the label is tried
-    /// first and the description second, and rows are score-ordered WITHIN
-    /// their section - the Add / Commands / Skills headers never move, so the
-    /// card keeps the reader's map. An empty group is left out; a query that
-    /// matches nothing returns no groups, which the renderer treats as the
-    /// reference's own auto-close condition.
     pub(crate) fn groups(&self, query: &str, lang: Lang) -> Vec<SlashGroup> {
         let needle = query.trim();
         let adds = SlashCommand::adds().len();
@@ -585,10 +496,6 @@ impl SlashCatalogue {
                     }
                     let runs = fuzzy::substring_runs(&row.description, needle);
                     if !runs.is_empty() {
-                        // A description is prose: a substring, not a scattered
-                        // subsequence. The drawn description carries the
-                        // user-only marker as a prefix, and the matched bytes
-                        // belong to the bare text.
                         let drawn = marked_description(row, lang);
                         let offset = drawn.len().saturating_sub(row.description.len());
                         scored.push((
@@ -644,10 +551,6 @@ fn command_item(kind: SlashKind, command: SlashCommand, lang: Lang) -> SlashItem
 }
 
 /// The description a row draws.
-///
-/// The reference's skill source PREFIXES a restricted skill's description with
-/// the user-only marker; it is not a badge of its own, so the rule lives here
-/// where both the list and a test can read it.
 pub(crate) fn marked_description(item: &SlashItem, lang: Lang) -> String {
     if item.kind == SlashKind::Skill && item.user_only {
         format!("{} · {}", lang.tr("slash.userOnly"), item.description)
@@ -657,10 +560,6 @@ pub(crate) fn marked_description(item: &SlashItem, lang: Lang) -> String {
 }
 
 /// The end of `text` as the editor's (line, character) position.
-///
-/// `Position.character` counts CHARACTERS in its line, not bytes - the
-/// editor maps it to a byte offset itself - so a draft holding CJK text ends
-/// at the same caret a reader sees.
 pub(crate) fn text_end_position(text: &str) -> gpui_kit::component::input::Position {
     match text.rfind('\n') {
         Some(index) => gpui_kit::component::input::Position::new(
@@ -685,11 +584,6 @@ pub(crate) enum SlashPane {
 
 /// The palette's own state: open, the live query, the rows that query computed,
 /// the cached rows they index, and the highlight.
-///
-/// Nothing here is recomputed by a frame, and a KEYSTROKE costs only what its
-/// own query needs: SlashPalette::sync runs from the draft's change event, the
-/// catalogue is built once per settings generation and language, and a query
-/// change re-derives indices into it rather than rebuilding rows.
 #[derive(Default)]
 pub(crate) struct SlashPalette {
     /// Whether the card is on screen.
@@ -731,11 +625,6 @@ pub(crate) struct SlashPalette {
 
 impl SlashPalette {
     /// Follow the draft.
-    ///
-    /// A leading slash opens the menu and a changed query rebuilds the rows; a
-    /// query that matches nothing CLOSES it, which is the reference's
-    /// all-ready-and-empty rule, and leaves the typed text alone. The trigger is
-    /// never touched here: Esc closes and leaves the slash exactly as typed.
     pub(crate) fn sync(
         &mut self,
         text: &str,
@@ -747,11 +636,6 @@ impl SlashPalette {
             return;
         };
         let lang = state.lang;
-        // The catalogue is the expensive half, so it is rebuilt only when the
-        // settings it was scanned from moved (their generation), the language
-        // did, or the extension command list changed. Reading the generation
-        // first is a fingerprint compare inside the settings cache - no
-        // filesystem work, no catalogue copy.
         let generation = state.settings.skill_generation();
         // The build's own skill set moves independently of the settings scan:
         // an extension switched on does not rescan sources, it rebuilds.
@@ -774,9 +658,6 @@ impl SlashPalette {
             let skills = slash_skills(state);
             self.catalogue = SlashCatalogue::build(&skills, commands, lang);
             self.catalogue_commands = command_signature;
-            // Read the generation AFTER the build: the scan it may have run
-            // bumps it, and storing the pre-scan value would rebuild on every
-            // keystroke.
             self.catalogue_generation = Some(state.settings.skill_generation());
             self.catalogue_lang = Some(lang);
             self.catalogue_skills_generation = Some(agent_skills_generation);
@@ -798,10 +679,6 @@ impl SlashPalette {
     }
 
     /// Drop the card and its transient rows.
-    ///
-    /// The ROOT CATALOGUE survives: it is keyed by the settings generation and
-    /// the language, so reopening the card on the same settings is a filter
-    /// over rows that are already built, not a rescan.
     pub(crate) fn close(&mut self) {
         self.open = false;
         self.pane = SlashPane::Root;
@@ -912,9 +789,6 @@ impl SlashPalette {
     }
 
     /// The row an index addresses.
-    ///
-    /// The root list indexes the cached catalogue; a child list indexes its own
-    /// rows. Both are shared by reference, so drawing a row copies nothing.
     pub(crate) fn row(&self, index: usize) -> Option<&SlashItem> {
         match self.pane {
             SlashPane::Root => self.catalogue.row(index),
@@ -1137,13 +1011,6 @@ impl Shell {
         match action {
             SlashAction::Command(command) => match command.run(self, window, cx) {
                 SlashEffect::Chooser => {
-                    // The child list stays in the card and the draft is kept.
-                    // The write is still a write, not a no-op: the kit's
-                    // submit-on-enter path propagates the keystroke, and a row
-                    // that did not rewrite the draft would receive that
-                    // newline as text (which closes the card). This is the
-                    // same cancellation the inserting rows get from their own
-                    // write.
                     self.slash.active = 0;
                     let text = self.composer_value.clone();
                     self.set_composer_text(&text, window, cx);
@@ -1158,18 +1025,9 @@ impl Shell {
                     self.set_composer_text("", window, cx);
                 }
             },
-            // The annotation, not the template. The template is the command's
-            // prompt body and belongs to the request the send composes, so a
-            // one-row choice never pastes a paragraph into the reader's draft.
             SlashAction::Extension(name) => {
                 self.insert_extension_command(&name, window, cx);
             }
-            // The reference inserts the picked skill's name as the prompt's
-            // slash invocation; it never runs a tool on the reader's behalf.
-            // The send is what loads it: the runner's turn task resolves the
-            // gesture against the skills that build registered and appends
-            // the instructions (crate::skill_invocation), which is exactly
-            // the reference's pre-step skill listener.
             SlashAction::Insert(name) => {
                 self.slash.close();
                 self.set_composer_text(&format!("/{name} "), window, cx);
@@ -1201,9 +1059,6 @@ impl Shell {
             return;
         };
         let next = format!("/{label}");
-        // The key path has no window, so the editor is updated on the next
-        // frame; the query moves NOW, so the rows the reader sees match what
-        // they will be typing.
         self.slash.pending = Some(next.clone());
         self.slash
             .sync(&next, &self.state, &self.extension_commands);
@@ -1211,11 +1066,6 @@ impl Shell {
 
     /// Escape on the slash palette: close it and take its trigger out of the
     /// draft.
-    ///
-    /// The palette's query is the WHOLE draft (a leading slash), so clearing
-    /// leaves an empty composer: dismissing the picker must leave no picker
-    /// text, exactly as the reference card does. A child list (permissions or
-    /// models) is the same picker, so the same rule applies there.
     pub(crate) fn dismiss_slash_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.slash.close();
         if self.composer_value.starts_with('/') {
@@ -1262,17 +1112,6 @@ impl Shell {
 
     /// Replace the whole draft, keeping the mirror and the editor in step, and
     /// leave the caret at the END of the new text.
-    ///
-    /// `TextareaState::set_value` resets a MULTI-LINE editor's selection to
-    /// `0..0`. That is right for restoring a document and wrong for an INSERT:
-    /// a Tab completion, a command row, a command claim and an `@` mention all
-    /// write text the reader is about to continue typing, and the caret was
-    /// landing in front of it. The position is expressed as (line, character),
-    /// which is the editor's own mapping and stays exact for non-ASCII text.
-    ///
-    /// The caret is only moved while the composer already holds the keys: a
-    /// write whose command hands focus to another surface (the Feedback row
-    /// opens the note editor) must not steal that focus back.
     pub(crate) fn set_composer_text(
         &mut self,
         text: &str,
@@ -1281,10 +1120,6 @@ impl Shell {
     ) {
         self.composer_value = text.to_string();
         let end = text_end_position(text);
-        // The draft goes in as CONTENT, not as a string: every `@path` the
-        // grammar finds rides as an atomic token, which is what lets the
-        // editor paint the reference's chip while still holding one run of
-        // text for editing, undo and selection.
         let content = super::reference_chip::content(text);
         self.composer.update(cx, |state, cx| {
             let holds_keys = state.focus_handle(cx).is_focused(window);
@@ -1296,20 +1131,9 @@ impl Shell {
     }
 
     /// Turn every finished `@reference` in the draft into a chip.
-    ///
-    /// `set_value` replaces the whole document, so this runs ONLY when the
-    /// draft has a reference that is not already a token: ordinary typing,
-    /// where nothing is at stake, never pays for it and never moves the caret.
-    /// A reference still being typed is left alone - the reader has not
-    /// finished naming the file, and chipping a half-typed path would fight
-    /// them - which the scanner already handles by not matching an unfinished
-    /// quoted form.
     pub(crate) fn chip_open_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer_value.clone();
         let wanted = super::reference_chip::content(&text);
-        // Compared by the run of text the tokens would cover: a draft whose
-        // references are already chipped is left untouched, so this cannot
-        // loop on its own rewrite.
         let held: Vec<(usize, usize)> = self
             .composer
             .read(cx)
@@ -1336,9 +1160,6 @@ impl Shell {
     }
 
     /// Open the file a reference chip names, in the right pane's editor.
-    ///
-    /// The token carries the path as its id, so this never re-parses the draft:
-    /// the chip the reader pressed is the file that opens.
     pub(crate) fn open_reference_chip(
         &mut self,
         event: &gpui_kit::component::input::InlineTokenClickEvent,
@@ -1349,11 +1170,6 @@ impl Shell {
     }
 
     /// Open one reference path in the right pane's editor.
-    ///
-    /// Split from the listener so the decision is testable: the kit builds
-    /// `InlineTokenClickEvent` itself and offers no constructor, so a test
-    /// cannot synthesise the press - it drives this instead, and the listener
-    /// above is a one-line adapter over it.
     pub(crate) fn open_reference_path(
         &mut self,
         path: &str,
@@ -1417,12 +1233,6 @@ impl Shell {
     }
 
     /// Commit the note editor: a goal objective or a feedback note, persisted.
-    ///
-    /// The goal editor is the reference's inline edit form: it rewrites the
-    /// objective in place (a completed goal is replaced with a fresh identity)
-    /// and never clears - its own Save control is disabled on an empty draft, so
-    /// a blank line is a no-op that leaves the editor open. The goal domain's
-    /// clear verb is the strip's Clear control.
     pub(crate) fn commit_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(kind) = self.note else {
             return;
@@ -1543,11 +1353,6 @@ impl Shell {
 
     /// The reference's plan slot: a mode chip that exists ONLY while plan mode
     /// is on.
-    ///
-    /// The reference shows it as entered-and-marked state, not as a switch that
-    /// is always sitting in the footer: entering plan mode (the `/plan` row or
-    /// command) draws it, and pressing it - its circled-x glyph - leaves plan
-    /// mode, which removes the chip and the plan-specific placeholder with it.
     pub(crate) fn plan_chip(
         &self,
         lang: crate::i18n::Lang,
@@ -1559,11 +1364,6 @@ impl Shell {
         let colour = theme::accent();
         let label = lang.tr("input.plan");
         let hint = lang.tr("plan.onHint");
-        // Measured from PlanModeControl.module.css: .chip{min-width:34px;
-        // height:28px;color:state-business-primary;background:state-business-
-        // tertiary;border:none;gap:4px;padding:0 8px;font:500 13px/20px;
-        // border-radius:radius-sm} with a 14px rest glyph (plan outline) that
-        // the enabled hover/focus swaps for a filled circled cross.
         Some(
             div()
                 .debug_selector(|| String::from("composer-plan"))
@@ -1671,15 +1471,6 @@ impl Shell {
     }
 
     /// Apply one /goal request and report only what the goal bar cannot.
-    ///
-    /// A state change is reported by the goal bar above the composer, which
-    /// already carries the phase, the objective and the valid actions. The
-    /// multi-line status dump is not repeated on the status bar, which speaks
-    /// only in the one-line refusals and errors it exists for. A bare /goal is
-    /// the one explicit query, so it keeps the reference command's own output -
-    /// a title, Status, an optional Blocker, Objective, Rounds, Activation, a
-    /// blank line and the commands meaningful from the live state - as a UI
-    /// notice that never enters a model request.
     fn run_goal_line(
         &mut self,
         request: crate::runtime::grammar::GoalRequest,
@@ -1693,9 +1484,6 @@ impl Shell {
         let lang = self.state.lang;
         let usage = lang.tr("goal.usage");
         let noun_objective = matches!(request, GoalRequest::Create(_) | GoalRequest::Edit(_));
-        // Attachments accompany only an objective. Every other verb refuses
-        // BEFORE any mutation and leaves the composer's cards intact, which is
-        // the reference's command contract.
         if !self.state.attachments.is_empty() && !noun_objective {
             self.state.notice(lang.tr("goal.attachmentsOnly"));
             cx.notify();
@@ -1776,10 +1564,6 @@ impl Shell {
                 )),
                 Err(_) => Some(lang.tr("goal.invalid")),
             },
-            // `run` is the driver said out loud: an armed goal starts its next
-            // round now, and a paused or blocked one is re-armed first. An
-            // already-armed goal refuses `resume` as a no-op rather than a
-            // failure, so that refusal still runs the round.
             GoalRequest::Run => match self.state.resume_goal(&id) {
                 Ok(()) | Err(GoalRefusal::InvalidTransition) => {
                     self.continue_goal(&id, cx);
@@ -1870,13 +1654,6 @@ impl Shell {
     }
 
     /// Keep an armed goal going: one finished round starts the next.
-    ///
-    /// The gate is the reference driver's: idle, active, armed, and room left
-    /// under the round cap. No model means no round; the goal stays armed and a
-    /// later idle edge tries again. The round instruction is the reference's
-    /// exact goal_round prompt, and the transcript grows only the assistant
-    /// placeholder - bsh has no goal-sourced user row, and the parity table says
-    /// so rather than faking one.
     pub(crate) fn continue_goal(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.state.is_streaming(id) {
             return;
@@ -1884,15 +1661,7 @@ impl Shell {
         let Some(goal) = self.state.goal(id) else {
             return;
         };
-        // The reference driver's cap edge: an armed active goal with no rounds
-        // left is BLOCKED with the stable code round-limit, not left active and
-        // silently stalled.
         if goal.state.is_open() && goal.activation.is_armed() && goal.exhausted() {
-            // The blocker CODE is the stable, locale-independent contract; the
-            // message is localized in the locale active when the block is
-            // created and persisted with it. A later locale switch does not
-            // rewrite stored history, so the code remains what policy and
-            // tests route on.
             let message = crate::i18n::tr_args(
                 self.state.lang,
                 "goal.roundLimit",
@@ -1926,10 +1695,6 @@ impl Shell {
     }
 
     /// A failed round disarms the goal instead of retrying forever.
-    ///
-    /// The phase stays active, so the strip offers resume - which is the
-    /// reference driver's rule (a cancellation disarms continuation; it does
-    /// not change the durable lifecycle).
     pub(crate) fn disarm_goal_on_error(&mut self, id: &str, cx: &mut Context<Self>) {
         if !self.state.goal_can_advance(id) {
             return;
@@ -2025,10 +1790,6 @@ fn goal_phase_label(lang: Lang, state: agent::goal::GoalState) -> String {
 }
 
 /// The commands that are meaningful from one live state.
-///
-/// The reference's rule: an armed active goal can pause; an active-but-disarmed,
-/// paused or blocked goal can resume; a completed goal can only be replaced or
-/// cleared.
 fn goal_command_hint(lang: Lang, goal: &crate::model::Goal) -> String {
     use agent::goal::GoalState;
     let key = match goal.state {
@@ -2040,10 +1801,6 @@ fn goal_command_hint(lang: Lang, goal: &crate::model::Goal) -> String {
 }
 
 /// Render the reference command's direct output for one goal view.
-///
-/// The line order is the reference's own, byte for byte in English:
-/// title, Status, the Blocker line (blocked goals only), Objective, Rounds,
-/// Activation, a blank line, Commands.
 fn goal_report(lang: Lang, title: &str, goal: &crate::model::Goal) -> String {
     let mut lines = vec![
         title.to_string(),

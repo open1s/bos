@@ -1,15 +1,4 @@
 //! Lowering registered tools into the capability catalogue.
-//!
-//! This is the seam between the engine's dispatch registry and the capability
-//! model: it reads names, descriptions, schemas, flags, and any declared
-//! metadata from the tools that are actually registered, so a catalogue cannot
-//! describe a tool the registry does not have.
-//!
-//! A tool that declares metadata is trusted for exactly what it declares: the
-//! declaration is validated (an unknown risk class is an error, not a silent
-//! default), but it is not independently verified against the body's behavior.
-//! A tool that declares nothing gets conservative defaults and an Unknown
-//! version source, which is what makes the gap visible.
 
 use ::capability::{
     CapabilityDescriptor, CapabilityError, CapabilityId, CapabilityKind, Catalogue, FeatureSet,
@@ -22,9 +11,6 @@ use semver::Version;
 use crate::tools::ToolRegistry;
 
 /// The contract version a built-in tool is described at until it declares one.
-///
-/// The version source is Derived, so a range check against it is known to be
-/// advisory rather than a promise.
 pub fn builtin_contract_version() -> Version {
     Version::new(0, 1, 0)
 }
@@ -35,11 +21,6 @@ pub fn builtin_provider() -> ProviderId {
 }
 
 /// Describe every registered tool as one capability catalogue.
-///
-/// Both the synchronous and the asynchronous registry are walked. A tool whose
-/// name cannot form a capability id is an error rather than a silently dropped
-/// entry, because a dropped entry is a capability the model is told exists and
-/// the catalogue does not know about.
 pub fn catalogue_from_registry(registry: &ToolRegistry) -> Result<Catalogue, CapabilityError> {
     let mut catalogue = Catalogue::new();
     for name in registry.list() {
@@ -80,10 +61,6 @@ fn describe(
             message: error.to_string(),
         })?;
 
-    // A declaration that names no version is Unknown, not Derived: an MCP tool
-    // has no version of its own, and a range check against a made-up one is a
-    // promise the provider never made. A tool with no declaration at all is
-    // Derived, because the host read it from the tool the model calls.
     let (version, version_source) = match metadata {
         Some(meta) => match meta.version.as_deref() {
             Some(raw) => {

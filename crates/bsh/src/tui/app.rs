@@ -1,10 +1,4 @@
 //! Client-side state and renderer of the terminal interface.
-//!
-//! Every field here is derived from the Host: the session list, the open
-//! transcript and the approvals all come from Queries, and every action is a
-//! Command or Control. Nothing in this file can mark a turn finished, retry a
-//! failed one or wake an executor - a client only describes what the Host
-//! already decided.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -71,42 +65,18 @@ const PAGE: usize = 10;
 const SCROLL: usize = 3;
 
 /// Rows one arrow key moves through a listing.
-///
-/// The scroll keys carry a notch's lines, which is what a document wants, but a
-/// listing has rows: a press that passed three of them would land Down on the
-/// fourth row and Up back on the first, skipping the rows in between. So the
-/// arrows step one row and the wheel and page keys keep their own steps.
 const ROW: isize = 1;
 
 /// Painted frames between two re-reads of an open child-run roster.
-///
-/// A child's state changes inside the Host's process and no committed event
-/// carries it here, so the pane asks again; asking on every frame would spend a
-/// query per paint for a roster that moves on the scale of a turn.
 const SUBAGENT_POLL_EVERY: u32 = 15;
 
 /// Painted frames between two re-reads of an open job roster.
-///
-/// A process settles inside the Host and no committed event carries that here,
-/// so the pane asks again; asking on every paint would spend a query per frame
-/// for a roster that moves on the scale of a command. Faster than the child-run
-/// cadence because a job's output ring keeps changing while its row is open.
 const JOB_POLL_EVERY: u32 = 10;
 
 /// Pumps between session-list refreshes.
-///
-/// The Host and the window share one session store, so a chat either created is
-/// a document the other can discover. A refresh every few seconds - not every
-/// frame - is what makes the terminal list it without a restart.
 const SESSION_POLL_EVERY: u32 = 50;
 
 /// The command reference `/help` shows in the status row.
-///
-/// Every command the terminal parses is named here exactly once, grouped by
-/// what it acts on. The usage details live in the `/` completion list (and in
-/// each command's own usage line when it is typed wrong), because a help sheet
-/// that repeats them cannot fit the rows a terminal can spare. The lines are
-/// groups, not formatting: the renderer wraps each one to the frame.
 const COMMANDS: &str = "\
 sessions  /new /sessions /older /fork /rename
 session   /model /preset /permission /plan /goal /compact /cancel /queue /steer /copy /export /usage
@@ -180,22 +150,12 @@ const COMMAND_NAMES: &[&str] = &[
 const LOADING_HISTORY: &str = "loading this session's history";
 
 /// Wide layouts get a session rail; narrow ones show only the transcript.
-///
-/// The concept's adaptive table puts the rail's floor at eighty cells: under
-/// that width the rail would leave the transcript too narrow to read, so a
-/// narrow frame navigates with the palette instead of a column.
 const SIDEBAR_MIN_WIDTH: usize = 80;
 
 /// The rows above the body: the header line and the rule under it.
-///
-/// The rail's click hit test measures from here, so it is named once rather
-/// than counted at two call sites.
 const BODY_TOP: usize = 3;
 
 /// The session rail's width, when the frame is wide enough for two columns.
-///
-/// The frame paints the rail with this width and the pointer hit-tests
-/// against it, so a click can never name a column the rail does not own.
 fn rail_width(width: usize) -> Option<usize> {
     (width >= SIDEBAR_MIN_WIDTH).then(|| (width / 4).clamp(22, 30))
 }
@@ -252,9 +212,6 @@ fn transcript_width_for(width: usize, collapsed: bool) -> usize {
 
 /// The transcript column's width: the frame minus the rail, its separator and
 /// the inspector column when the frame is wide enough to carry one.
-///
-/// The painter and the pointer both measure the column here, so a click can
-/// never name a row the transcript does not paint.
 fn transcript_width(width: usize) -> usize {
     transcript_width_between(rail_width(width), board::width(width), width)
 }
@@ -269,10 +226,6 @@ fn transcript_width_between(rail: Option<usize>, board: Option<usize>, width: us
 
 /// The transcript row a click at `(row, column)` names, as an offset into the
 /// document the frame painted, or `None` when the click missed the column.
-///
-/// The separator between the two columns belongs to neither, and the rows
-/// above the body are chrome: neither names a tool call. A frame with no width
-/// has painted no column at all, so nothing there is a row either.
 fn transcript_offset(row: usize, column: usize, width: usize, body_rows: usize) -> Option<usize> {
     if row < BODY_TOP || row >= BODY_TOP + body_rows {
         return None;
@@ -281,9 +234,6 @@ fn transcript_offset(row: usize, column: usize, width: usize, body_rows: usize) 
         Some(rail) => rail + 4,
         None => 1,
     };
-    // The column has to fall inside the transcript's own cells: left of it is
-    // the rail or its separator, and past it is a column the frame never
-    // painted.
     if column < left || column >= left + transcript_width(width) {
         return None;
     }
@@ -337,13 +287,6 @@ fn push_painted(
 
 /// The choice row a click on screen row `row` names, or `None` when the click
 /// missed every choice.
-///
-/// A list is painted from `top` down: first `header` rows that belong to the
-/// list but name nothing (the choice list's title and key line), then the rows
-/// in `start..start + visible`. The pointer's row is the slot it stands in, so a
-/// click on a header row, or past the last row the list drew, names no choice -
-/// which is why a filter that hides rows can never make a click pick a row that
-/// is not drawn.
 fn list_offset(
     row: usize,
     top: usize,
@@ -379,19 +322,12 @@ enum ComposerAction {
 
 /// The row a click named, counted from the approval card's top edge, when the
 /// click landed on the card at all.
-///
-/// A click above the card or past its last row names nothing: those rows belong
-/// to the transcript or to the composer, and neither is the card's to answer.
 fn card_offset(paint: ApprovalPaint, row: usize) -> Option<usize> {
     row.checked_sub(paint.top)
         .filter(|offset| *offset < paint.rows)
 }
 
 /// The choice a click named, from the row's offset inside the card.
-///
-/// `None` means the click was inside the card but between its choices - the
-/// title, the call, a wrapped part or the foot - which names no verdict while
-/// still being the card's row.
 fn choice_offset(paint: ApprovalPaint, offset: usize) -> Option<usize> {
     offset
         .checked_sub(paint.choices)
@@ -399,10 +335,6 @@ fn choice_offset(paint: ApprovalPaint, offset: usize) -> Option<usize> {
 }
 
 /// The choice a walking key lands on, clamped at both ends.
-///
-/// The card never wraps a press meant for one verdict around to the other: the
-/// reader who presses Up on the first choice stays where they are, the way they
-/// do in the list the popup draws.
 fn walk_choice(choice: usize, delta: isize) -> usize {
     choice
         .saturating_add_signed(delta)
@@ -411,24 +343,11 @@ fn walk_choice(choice: usize, delta: isize) -> usize {
 
 /// The rows of a transcript a body `rows` tall shows, and the tool call each
 /// shown row names.
-///
-/// The document is bottom-aligned: its newest row sits directly above the
-/// input row, and `scroll` lifts older rows into view. The hits are cut with
-/// the same window, so a click opens the call the frame painted there rather
-/// than the call at that index before the scroll.
-/// How many rows one PageUp/PageDown moves: the body less the row that stays.
-///
-/// The reader keeps one row across the turn of the page, so the line their eye
-/// was on is still there; a body of one row still moves by one.
 fn page_step(body_rows: usize) -> isize {
     body_rows.saturating_sub(1).max(1) as isize
 }
 
 /// Apply one scroll notch while keeping the offset inside the document's range.
-///
-/// Wheel events must be clamped individually, in arrival order. Combining a
-/// burst before clamping lets no-op notches at an edge cancel the first notch
-/// that reverses direction.
 fn clamp_scroll_offset(offset: usize, delta: isize, max: usize) -> usize {
     (offset as i128 + delta as i128).clamp(0, max as i128) as usize
 }
@@ -440,9 +359,6 @@ fn rail_scroll(total: usize, rows: usize, doc: usize) -> usize {
 }
 
 /// One row as text: control characters dropped but for a tab.
-///
-/// An escape written into a row would reach the emulator and could change its
-/// modes, including the mouse report the wheel depends on.
 pub(crate) fn without_controls(line: &str) -> String {
     line.chars()
         .filter(|c| !c.is_control() || *c == '\t')
@@ -462,12 +378,6 @@ fn set_pane_len(total: usize) {
 
 /// The content length of the pane in the last frame.
 /// The step one navigating key carries into a pane.
-///
-/// The arrows walk one row, the wheel keeps a notch's lines and the page keys
-/// keep a page. A pane that lists rows takes the smaller step even where it
-/// would scroll a document, because a listing that stepped three rows would
-/// jump Down from the first row to the fourth and Up straight back, skipping
-/// every row in between.
 fn walk_delta(key: &Key) -> isize {
     match key {
         Key::Up => -ROW,
@@ -530,11 +440,6 @@ fn window_rows(
 }
 
 /// The window that starts at a pinned row, blank above and below it.
-///
-/// [`window_rows`] puts a document shorter than the window at its foot so the
-/// newest row stays visible. A pinned window is the other way round: the row
-/// the reader clicked keeps its screen row and `fill` blank rows stand above
-/// it, while rows the document does not reach are blank under it.
 fn window_at(
     lines: &[(String, Option<usize>)],
     rows: usize,
@@ -560,13 +465,6 @@ fn window_at(
 }
 
 /// The screen row a card's top keeps when its record opens.
-///
-/// The record opens under the card, so the card keeps the row the pointer
-/// found it on for as long as the card and its record fit under it. The rows
-/// the record needs past the window's foot move the card up by exactly those
-/// rows - never down, and never further than keeping the record in the window
-/// takes - so a click at the foot of a long transcript reads the record
-/// instead of opening it under the window's bottom edge.
 fn opened_card_screen(screen: usize, rows: usize, card: usize) -> usize {
     let screen = screen.min(rows.saturating_sub(1));
     screen.saturating_sub(card.saturating_sub(rows - screen))
@@ -580,13 +478,6 @@ const MAX_COMPOSER_ROWS: usize = 6;
 const COMPOSER_HINT: &str = "Send a message to BSH...";
 
 /// The row that marks a projection the Host is no longer answering for.
-///
-/// A dropped connection leaves the last projection on screen, and a still frame
-/// is indistinguishable from a quiet workspace unless the frame says so. This
-/// row says the rows are stale and names the two gestures that ask the Host
-/// again, and it is drawn above the status row rather than in it so the status
-/// row keeps the reason the Host went away.
-/// How long a session load may wait for the Host.
 const SESSION_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// How many changed rows of a landed patch a transcript row draws.
@@ -594,25 +485,12 @@ const PATCH_ROWS: usize = 10;
 
 /// How many rows one tool call's detail may draw before it folds the rest into
 /// one counted row.
-///
-/// The desktop's own detail panes cap at [`crate::ui::diff_pane::TURN_MAX_ROWS`]
-/// for the same reason: a call can carry a whole file, and a client that paints
-/// thousands of rows per frame stops being a terminal. Unlike the transcript's
-/// [`PATCH_ROWS`], this budget is the reader's explicit request to see the call,
-/// so it is generous.
 const DETAIL_ROWS: usize = 400;
 
 /// How deep the Tasks graph nests one parent chain before it folds the rest.
-///
-/// A record's `parent` is model-written, so a long chain must not be able to
-/// grow one frame's work without a bound; the fold is counted, never silent.
 const GRAPH_DEPTH: usize = 12;
 
 /// How many characters of one remembered text a Memory pane row carries.
-///
-/// The desktop card truncates each record at the same figure: a memory can
-/// hold a whole document, and a terminal must not paint it as one transcript
-/// row.
 const MEMORY_CONTENT_CHARS: usize = 280;
 
 /// How many queued lines the dock above the composer previews before folding
@@ -624,17 +502,9 @@ const MAX_QUEUE_ROWS: usize = 3;
 const QUEUE_PREVIEW_CHARS: usize = 200;
 
 /// How many options of one question the card draws.
-///
-/// The tool refuses more than six, so this is the tool's own ceiling rather
-/// than a terminal budget: every option the model offered is on screen.
 const MAX_QUESTION_OPTIONS: usize = 6;
 
 /// How many rows of an approval's summary the card draws.
-///
-/// A summary is the operator-facing "why", usually one line; a long one wraps,
-/// and the card caps it so an approval cannot take the transcript's rows. The
-/// row the cap cuts says so, so a summary that continues is never read as a
-/// summary that ended.
 const MAX_APPROVAL_SUMMARY: usize = 4;
 
 /// Severity of the last status message.
@@ -645,13 +515,6 @@ enum Level {
 }
 
 /// One tab of the inspector pane a tool call opens.
-///
-/// The desktop splits a tool call across panels - its request, its output, the
-/// execution that made it and the approval behind it - because one screen that
-/// carried all of that would be a wall rather than an answer. The terminal has
-/// the same facts in one projection, so `/detail` keeps them as tabs and the
-/// keys walk them. Each tab renders only data the Host recorded; nothing is
-/// derived from a call's output text.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum DetailTab {
     /// What the call is, its verdict, and the execution it belongs to.
@@ -738,11 +601,6 @@ pub(crate) struct App {
     host: Option<HostStatus>,
     status: Option<(Level, String)>,
     /// The Host's last refusal to answer, while the connection is gone.
-    ///
-    /// A dropped socket is not a reason to close the frame: what is on screen
-    /// is the last thing the Host said, and a reader who lost the connection
-    /// mid-turn still needs to read it. This field is what marks those rows
-    /// stale, and `/reconnect` - or `Alt-R` - is what clears it.
     offline: Option<String>,
     /// How this terminal paints: the hues the reader's profile accepts,
     /// resolved once when the client attaches so every frame draws the same
@@ -751,27 +609,12 @@ pub(crate) struct App {
     /// Client-local display preferences, persisted in the Host data directory.
     preferences: Preferences,
     /// The session the composer's current text belongs to.
-    ///
-    /// The draft is per session, so switching sessions has to store the line
-    /// under the session it was typed for before loading the next one. `None`
-    /// is a client with no session open, where the composer is the first
-    /// message rather than a draft of an existing chat.
     draft_session: Option<SessionId>,
     /// Whether the wide-layout navigation rail is reduced to its icon strip.
     /// The size of the frame last painted.
-    ///
-    /// A click arrives in screen cells, and only the layout that painted those
-    /// cells knows which row is which session. Recording the size here lets the
-    /// pointer use the same arithmetic as the frame rather than a guess at the
-    /// terminal's dimensions.
     frame: Cell<(usize, usize)>,
     input: String,
     /// Pictures attached to this draft and not yet sent.
-    ///
-    /// The window's composer rail holds the same list. A paste of a picture
-    /// path, `Ctrl-V` on a copied picture and `/attach` all append here, Enter
-    /// sends the whole set with the words, and a turn that carries pictures
-    /// and no words is a turn like any other. Empty for a text-only draft.
     attachments: Vec<ImageAttachment>,
     /// Lines this client submitted, recalled with Up/Down the way a shell
     /// recalls them.
@@ -833,12 +676,6 @@ pub(crate) struct App {
     /// finishes without any event this client subscribed to.
     subagents: Option<SubagentsPane>,
     /// The conversation's delegation roster as the inspector column reads it.
-    ///
-    /// The concept's third column lists the agents behind the work, so the
-    /// rail carries the same roster the pane reads: cached here because a
-    /// column painted every frame cannot ask the Host every frame, and re-read
-    /// on the pane's cadence because a child finishes without an event this
-    /// client subscribed to.
     agents: Option<SubagentReport>,
     /// Paints since the rail's roster was last read, on the same slow cadence
     /// as the pane's own poll.
@@ -846,10 +683,6 @@ pub(crate) struct App {
     /// Pumps since the session list was last re-read from the Host.
     sessions_ticks: u32,
     /// The conversation's job roster as the tab line's chip states it.
-    ///
-    /// The desktop counts running jobs in its session header; a terminal has no
-    /// header row to spare, so the count rides at the right of the tab line
-    /// instead, read on the rail's same slow cadence rather than per frame.
     job_chip: Option<JobReport>,
     /// The open session's trajectory, when the reader asked for it: every turn
     /// the Host ran with the messages and calls it produced. Derived from the
@@ -871,19 +704,9 @@ pub(crate) struct App {
     expanded_calls: RefCell<std::collections::HashSet<usize>>,
     /// A disclosure's window, pinned by the click that opened it: the
     /// document row it starts at and the blank rows above it.
-    ///
-    /// A disclosure grows under the row the reader clicked, so that row has
-    /// to stay where it was. A scroll offset cannot say that - it is
-    /// measured from the document's end, so it saturates at the tail (and at
-    /// the head of a chat shorter than the record) - which moved the card
-    /// somewhere else instead of leaving it under the pointer.
     pinned: Cell<Option<(usize, usize)>>,
     /// Reasoning disclosures expanded in place, by the message's global row and
     /// the segment of its timeline the disclosure draws.
-    ///
-    /// A turn writes one thinking block per stretch of reasoning, and the
-    /// window opens them one at a time; keying the row alone would open forty
-    /// blocks on one click.
     expanded_think: RefCell<std::collections::HashSet<(usize, usize)>>,
     /// The reasoning row in the document and the disclosure it belongs to.
     think_hits: RefCell<std::collections::HashMap<usize, (usize, usize)>>,
@@ -894,22 +717,10 @@ pub(crate) struct App {
     inject_hits: RefCell<std::collections::HashMap<usize, (usize, usize)>>,
     /// Each painted picture row and the stored picture it names: the global row
     /// of the turn, and the picture's place on that row.
-    ///
-    /// A row carries the name and the size of a picture and never its bytes, so
-    /// the row a reader clicks is the name of the picture the Host is asked for.
     image_hits: RefCell<std::collections::HashMap<usize, (usize, usize)>>,
     /// The picture the reader opened, painted over the transcript.
-    ///
-    /// Read once, when the row is clicked, and drawn from what was read: a
-    /// photograph decoded again on every frame would make one open picture the
-    /// slowest thing in the terminal. It is also encoded once per size, so the
-    /// terminal's own protocol transmits the picture rather than re-encoding it
-    /// under every keystroke.
     picture: Option<Picture>,
     /// The terminal's own image protocol, asked for once on the way in.
-    ///
-    /// A terminal that speaks none paints the picture as half blocks, which is
-    /// what this drew before there was anything to ask.
     graphics: images::Graphics,
     /// The composer row the draft's picture rail starts on, when it draws one.
     rail_at: Cell<Option<usize>>,
@@ -923,10 +734,6 @@ pub(crate) struct App {
 
     /// The prompt waiting for the reader's own editor, when `/editor` or `^X`
     /// asked for it.
-    ///
-    /// The event loop owns the terminal, so the app cannot open an editor
-    /// itself: it leaves the text here, the loop hands the screen over, and the
-    /// answer comes back through [`App::after_edit`].
     edit_request: Option<String>,
     /// What the Host's settings resolve to, when the reader asked to read them.
     /// The desktop's settings dialog is the editor; this pane is its read side,
@@ -949,49 +756,19 @@ pub(crate) struct App {
     /// desktop's own picker, instead of a row of names to retype from.
     picker: Option<picker::Picker>,
     /// The screen row the open choice list's title was painted on.
-    ///
-    /// A click names a screen row, and only the frame that painted the list
-    /// knows which of its rows that is, so the frame records the block's top
-    /// here the same way it records its size in `frame`.
     picker_at: Cell<Option<usize>>,
     /// The screen row the open completion popup was painted on, and which
     /// candidate each of its rows stands for.
-    ///
-    /// The popup is a card: a title, a heading per block, the candidate rows
-    /// and a footer of keys. Only the frame that painted it knows which screen
-    /// row carried which candidate, so the frame records the block's top row
-    /// and its per-row map together, and a click reads them back - a heading is
-    /// a row no click can name, rather than a row that silently commits the
-    /// candidate under it.
     menu_slots: RefCell<Option<(usize, Vec<Option<usize>>)>>,
     /// What each row of the navigation rail's column stands for, as the last
     /// frame painted it.
-    ///
-    /// The rail is a document of its own: a click arrives in screen cells and
-    /// only the layout that painted the column knows which destination or
-    /// which session stood on the row under the pointer. A row carrying no
-    /// name - a heading, the column's own air - is a row a click learns
-    /// nothing from.
     rail_slots: RefCell<Vec<Option<nav::Hit>>>,
     /// The document row the body's first painted row stands for, while the
     /// body is the timeline.
-    ///
-    /// A `/find` hit is a document row, and the frame paints a window of the
-    /// document, so the offset between the two is the only way the frame can
-    /// reverse the row the reader picked. A pane scrolls its own way, so it
-    /// records nothing here and the highlight simply is not painted.
     body_start: Cell<Option<usize>>,
     /// The blank rows a short document leaves above its first painted row.
-    ///
-    /// Styles are keyed by document row, so the frame must know how many
-    /// leading rows belong to no document row at all.
     body_fill: Cell<usize>,
     /// The call each painted transcript row names, as the last frame drew it.
-    ///
-    /// A click is answered from the rows the reader saw. Laying the document
-    /// out again to ask would answer from a window whose height can differ from
-    /// the painted one - the pager dock appears on the frame after the growth
-    /// - and one row of that difference is a click that names its neighbour.
     body_hits: RefCell<Vec<Option<usize>>>,
     /// The transcript width and row budget the last frame used, so a paged
     /// history can measure the rows it prepended before the next render.
@@ -1001,17 +778,8 @@ pub(crate) struct App {
     /// screen. Cleared when the conversation it numbered is replaced.
     focus: Option<usize>,
     /// The rows the last painted frame drew in the transcript column.
-    ///
-    /// `/find` searches exactly what the reader can see: the wrapping, the
-    /// tones and the call each row names are the frame's, so a hit is a row of
-    /// the screen and not a row of some other layout. A pane paints itself
-    /// instead, so this is empty while one is open and no row is named.
     document: RefCell<Vec<(String, Option<usize>)>>,
     /// The styled spans of the transcript's card rows, keyed by document row.
-    ///
-    /// Cards carry several inks on one row - a green verdict, the action, a
-    /// muted argument, the clock - so a row is painted from the spans the card
-    /// builder wrote rather than from one tone guessed from its first glyph.
     card_styles: RefCell<std::collections::HashMap<usize, Vec<Span<'static>>>>,
     /// Each turn's header row in the document, oldest first.
     turn_docs: RefCell<Vec<usize>>,
@@ -1023,11 +791,6 @@ pub(crate) struct App {
     /// The turn under the pointer, when the pointer is on the rail.
     hover_turn: Cell<Option<usize>>,
     /// The fingerprint of the state the document's rows were laid out from.
-    ///
-    /// A frame that only moves the cursor, scrolls or repaints the same state
-    /// reuses the rows: on a long history the full re-wrap was the difference
-    /// between a smooth terminal and a lagging one. `None` means the document
-    /// is not a timeline (a pane drew it) and the next timeline frame lays out.
     transcript_key: RefCell<Option<u64>>,
     /// Turns typed while the open session was running, waiting their turn.
     queue: DraftQueue,
@@ -1041,11 +804,6 @@ pub(crate) struct App {
     queue_at: Cell<Option<usize>>,
     /// Turns this client has sent but whose execution has not reached the
     /// projection yet.
-    ///
-    /// A quick second Enter can arrive before the Host's TurnRequested event:
-    /// without this record the client sees an idle projection and sends again,
-    /// and the Host refuses the second turn. The entry keeps the composer
-    /// queueing until the execution it names becomes visible.
     pending_sends: std::collections::HashMap<SessionId, ExecutionId>,
     /// The ask_user card, when a turn asked questions this client has not
     /// settled. Client state: the projection carries the call's arguments and
@@ -1056,20 +814,12 @@ pub(crate) struct App {
     question_dismissed: Option<usize>,
     /// Which of the approval card's choices the reader is standing on, and the
     /// request the choice belongs to.
-    ///
-    /// The id rides beside the index because a highlight that outlived its
-    /// card would answer the next request with a key press meant for the last
-    /// one - and the next request is not always the milder of the two.
     approval_choice: Option<(ApprovalId, usize)>,
     /// The composer's chips in the last painted frame: their row, and each
     /// chip's columns with the action it runs.
     composer_slots: std::cell::RefCell<Option<ComposerPaint>>,
 
     /// Where the approval card stood in the last painted frame.
-    ///
-    /// The card is built from the projection as it is painted, so the frame is
-    /// the only record of which screen row carried which choice - and a click
-    /// names a screen row.
     approval_paint: Cell<Option<ApprovalPaint>>,
     /// The composer rows the last frame drew, used to route its quick actions
     /// and send control to the same commands the keyboard uses.
@@ -1077,37 +827,19 @@ pub(crate) struct App {
     /// dispatch from a nested refresh would race that line.
     flushing: bool,
     /// The goal being pursued, if the reader asked for one here.
-    ///
-    /// Setting a goal is an instruction to work until it is done, so `/goal`
-    /// starts the rounds and this keeps them coming; every stopping phase the
-    /// Host journals - paused, blocked, completed - ends the pursuit.
     pursuit: Option<Pursuit>,
     /// A turn whose Host acknowledgement was lost; retried with its original key.
-    ///
-    /// The pictures travel with the idempotency key: a retry that dropped them
-    /// would submit the same command id with a different payload, which the
-    /// Host refuses as a reuse of the key rather than silently sending half
-    /// the turn.
     uncertain_send: Option<(SessionId, String, Vec<ImageAttachment>, CommandId)>,
     /// A cancellation awaiting explicit confirmation; Ctrl-C never cancels a
     /// Host job on its own.
     cancel_pending: Option<(SessionId, ExecutionId)>,
     /// A session's history being read off the frame.
-    ///
-    /// The window loads a chat's store on a worker and keeps painting; the
-    /// terminal does the same, so a long history can never stop a frame or a
-    /// key. The handle is replaced on every switch, and a reply from a switch
-    /// the reader already left is dropped by its generation.
     loading: Option<SessionLoad>,
     /// An older transcript page being read without blocking input or painting.
     older_load: Option<OlderPageLoad>,
     /// The generation the next load is stamped with.
     load_generation: u64,
     /// Whether Ctrl-O has armed the rail for the next keystroke.
-    ///
-    /// The rail's letters normally ride `Alt`; a terminal that composes
-    /// `Option` into characters never sends that chord, so `Ctrl-O` opens the
-    /// same door for one key.
     go_pending: bool,
     quit: bool,
 }
@@ -1130,11 +862,6 @@ struct OlderPageLoad {
 }
 
 /// Where the approval card stood in one painted frame.
-///
-/// Its top row, how many rows it spent, and which of those rows the first
-/// choice stands on. A card is built from the projection as it is painted, so
-/// nothing else in this client can reverse a screen row back to the verdict
-/// that row carried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ApprovalPaint {
     /// The screen row the card's top edge was painted on.
@@ -1146,11 +873,6 @@ struct ApprovalPaint {
 }
 
 /// The answer a running turn has streamed so far.
-///
-/// It is keyed by session and execution because activity arrives for whichever
-/// turn the Host is running, and the open session only shows its own. The
-/// reasoning is held apart from the answer because the reader sees one above
-/// the other, not one stream that mixes them.
 struct LiveText {
     session: SessionId,
     execution: ExecutionId,
@@ -1159,10 +881,6 @@ struct LiveText {
 }
 
 /// One question an `ask_user` call asked, as the card draws it.
-///
-/// The shape is the tool's own - the model passes `question`, `options` and
-/// `multi_select` - so a client shows what the model asked rather than a
-/// second reading of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AskedQuestion {
     /// The question, in the model's own words.
@@ -1174,13 +892,6 @@ struct AskedQuestion {
 }
 
 /// The ask_user card: the questions one turn asked, and the picks so far.
-///
-/// The desktop draws the same questions as a card in the transcript and sends
-/// the reader's choices as the next user message. A terminal has no buttons,
-/// so the card sits above the prompt and walks one step at a time: Up/Down walk
-/// the options, Enter picks, Ctrl-J moves a multi-select step on, Escape puts it
-/// away. The text it sends is the desktop's own shape - `question: pick, pick`
-/// per step - so the model receives the same message whichever interface asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct QuestionCard {
     /// The call's index in the projection: what keeps one card per call and
@@ -1225,10 +936,6 @@ impl QuestionCard {
     }
 
     /// Put the highlight on the option a pressed digit names, one-based.
-    ///
-    /// A digit past the last option moves nothing: the row a reader aimed at
-    /// does not exist, and guessing a neighbour would be worse than ignoring
-    /// the press.
     fn jump(&mut self, digit: char) {
         let Some(question) = self.current() else {
             return;
@@ -1244,10 +951,6 @@ impl QuestionCard {
 
     /// Take the highlighted option. Returns whether the step is multi-select,
     /// which is what tells the caller to toggle and wait rather than advance.
-    ///
-    /// A multi-select step toggles the option in and out; a single-select step
-    /// replaces its one pick, because the desktop's card also lets a reader
-    /// change their mind before the last step sends.
     fn pick(&mut self) -> Option<bool> {
         let step = self.step;
         let multi = self.questions.get(step)?.multi_select;
@@ -1296,13 +999,6 @@ impl QuestionCard {
 }
 
 /// The terminal's Memory pane: what the workspace's durable store holds.
-///
-/// The desktop's Memory pane is the reader's surface over the Durable Record
-/// Kernel. A terminal has the same store behind the same Host query, so this
-/// pane lists the same rows - text, kind, scope, lifecycle, revision and age -
-/// and runs the same hybrid recall when the reader types a search. Like the
-/// detail pane it replaces the transcript's rows, and its own title row keeps
-/// "what am I looking at?" answered while it scrolls.
 struct MemoryPane {
     /// The report the Host answered with: records newest first when listing,
     /// best first when searching.
@@ -1314,19 +1010,6 @@ struct MemoryPane {
 }
 
 /// The terminal's Diff pane: the desktop's Diff tab.
-///
-/// The window opens that tab two ways - on the working copy's changed files,
-/// and on one file's comparison - and a terminal carries the same two: the
-/// rows are the changed paths with the letter the Files tree badges them with,
-/// Enter opens the highlighted row's unified patch, and a typed path opens one
-/// directly. Nothing here computes a diff: the Host asks the VCS and this pane
-/// draws what it answered, so a terminal and a window cannot disagree about
-/// what changed.
-///
-/// Escape climbs the tree those two answers live in, the way the Files pane
-/// does: a comparison steps out to the folder that holds it, that folder steps
-/// out to its parent, and the whole change list - the one place with nothing
-/// above it - closes the pane.
 struct DiffPane {
     /// What the Host answered: the change list, one patch, or the reason it
     /// could not be either.
@@ -1346,12 +1029,6 @@ struct DiffPane {
 }
 
 /// The terminal's Workspace Files pane: the desktop's right-panel browser.
-///
-/// The desktop lists one directory at a time and opens a file in its editor
-/// area; a terminal has the same tree behind the same Host query, so this pane
-/// lists one directory - directories first - and pages one file's text. Item
-/// selection is the terminal's pointer: Up and Down walk the rows and Enter
-/// descends, which is the one interaction a click cannot carry here.
 struct FilesPane {
     /// What the Host answered: a listing, a document, or the reason it could
     /// not be either.
@@ -1365,15 +1042,6 @@ struct FilesPane {
 }
 
 /// The terminal's Extensions pane: the desktop's settings > extensions list.
-///
-/// The desktop draws that list as a market with a search box and one card per
-/// package carrying its state, its health and what it contributed. A terminal
-/// can neither install a package nor switch one on without the confirmation
-/// flow that belongs to a window, so this pane is the installed half: the
-/// roster the extension host reports, one row per package, with the reason a
-/// failed package keeps. That is the same roster the desktop filters with
-/// "installed", read from the same host, so the two can never disagree about
-/// which tools a turn can call.
 struct ExtensionsPane {
     /// What the Host answered: the roster, or why it could not be read.
     report: ExtensionsReport,
@@ -1385,12 +1053,6 @@ struct ExtensionsPane {
 }
 
 /// The terminal's Review pane: the desktop's Review tab.
-///
-/// The desktop draws a change list and a diff beside it. A terminal has one
-/// column, so the list and the diff take turns: a bare `/review` lists the
-/// changeset, and naming a change - its id, or the path a reader typed -
-/// replaces the list with that file's prepared diff, which is the row a click
-/// opens on the desktop.
 struct ReviewPane {
     /// What the Host answered: the changeset, its reading, and - when the
     /// request named a change - its prepared diff.
@@ -1404,14 +1066,6 @@ struct ReviewPane {
 }
 
 /// The terminal's Settings pane: the desktop settings rail, read-only.
-///
-/// The desktop's settings dialog edits the two documents a turn resolves from;
-/// a terminal cannot type into those forms yet, so this pane shows the same
-/// resolution the turn uses - the model, its credential source, the workspace
-/// root and permission, the tool switches, the search endpoint, the vault and
-/// the machine preferences - under the rail's section names. Opening it asks
-/// the Host, so the rows are the values the next turn will use rather than a
-/// second read of the file.
 struct SettingsPane {
     /// What the Host answered: the sections, the state and any refusal.
     report: SettingsReport,
@@ -1422,19 +1076,6 @@ struct SettingsPane {
 }
 
 /// The terminal's Tasks pane: the desktop's durable task board.
-///
-/// The desktop's right panel draws four sections - running, queued, scheduled
-/// and history - from the workspace's task records, and the Host projects the
-/// same records through the same board function, so this pane lists the sections
-/// a desktop window lists rather than a second opinion about what is running.
-/// The read is a Host query on open: a turn's task tools write those records
-/// while the client is attached, so a cached board would show the work from
-/// before the turn that changed it.
-/// Which tasks the board shows.
-///
-/// The specification's Jobs view is a list with its own filters, and this is
-/// that list's foot: the rows are the Host's, so a filter is a window over a
-/// snapshot this client already holds rather than a second query.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum TaskFilter {
     /// Everything the board holds, section by section.
@@ -1477,10 +1118,6 @@ impl TaskFilter {
     }
 
     /// The filter a `/tasks` word names, when it names one at all.
-    ///
-    /// A filter word is a fixed spelling the specification lists, so a word
-    /// this build does not know stays what it was before: an argument to look
-    /// up as a task id.
     fn from_word(word: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
@@ -1488,11 +1125,6 @@ impl TaskFilter {
     }
 
     /// Whether a row of `section` belongs in this view.
-    ///
-    /// The state words are the record's own snake_case lifecycle spellings, so
-    /// a status this build has no rule for shows under `all` and nothing else:
-    /// guessing that an unknown word means "active" would put a finished task
-    /// under a heading that claims it is running.
     fn keeps(self, section: &str, status: &str) -> bool {
         let status = status.trim().to_ascii_lowercase();
         let one_of = |words: &[&str]| words.contains(&status.as_str());
@@ -1525,12 +1157,6 @@ struct TasksPane {
 }
 
 /// The terminal's Federation pane: the desktop's Federation tab.
-///
-/// The desktop draws a hero row naming the node, then one card per trusted peer
-/// and the capabilities each may invoke. A terminal has the same two facts
-/// behind the same Host query - the node id and name, and the roster with its
-/// grants - so this pane lists the peers a window lists rather than a second
-/// opinion about who is trusted for what.
 struct FederationPane {
     /// What the Host answered: the node, its roster, or why neither could be
     /// read.
@@ -1540,14 +1166,6 @@ struct FederationPane {
 }
 
 /// The conversation's delegated child runs: the desktop's task-graph children.
-///
-/// The desktop draws these as nodes under the conversation in its Tasks graph
-/// and as rows in the header, from the in-process registry the `subagent` tool
-/// writes. A client that attached to the Host cannot see that registry, so the
-/// Host answers for it and this pane draws the same rows: the title the model
-/// gave the child, its state, its depth, its token use and its answer. A run
-/// outlives the turn that started it, so the pane is read from the Host rather
-/// than counted from the transcript, and re-read while a child still works.
 struct SubagentsPane {
     /// What the Host answered: the runs, or the state that explains none.
     report: SubagentReport,
@@ -1570,12 +1188,6 @@ struct SubagentsPane {
 }
 
 /// The terminal's Jobs pane: the desktop's header chip and its popover.
-///
-/// A background job is a process the model started and walked away from: the
-/// Host keeps its output in a bounded ring and its identity in a registry, and
-/// the desktop draws the roster in the header. A terminal draws the same
-/// roster from the same query, so the jobs a reader sees here are the jobs the
-/// window sees, including the ones started before this client attached.
 struct JobsPane {
     /// What the Host answered: the roster, or the state that explains none.
     report: JobReport,
@@ -1586,11 +1198,6 @@ struct JobsPane {
     /// tail, which a terminal cannot read from a popover.
     open: Option<usize>,
     /// What the Host answered for the open job's output.
-    ///
-    /// Held beside the roster rather than folded into it: the output is read
-    /// when the row is opened, then again on the pane's tick whenever the roster
-    /// says the ring grew, so a running job's tail keeps up without this client
-    /// reading the same bytes on every frame.
     output: Option<JobOutputView>,
     /// Rows scrolled down from the pane's first body row.
     scroll: usize,
@@ -1612,12 +1219,6 @@ enum JobsRequest {
 }
 
 /// The terminal's Browser pane: the desktop's Browser tab.
-///
-/// The desktop pane is a text view of the page the agent's browser tools read:
-/// the address bar, the navigation state, the loading or failure line, and the
-/// extracted title, URL, text and interactive elements. A terminal draws the
-/// same facts from the same Host query, so the page a turn read is the page the
-/// reader sees - no terminal here paints a page the browser did not load.
 struct BrowserPane {
     /// What the Host answered: the page, or why the browser cannot be read.
     view: BrowserView,
@@ -1626,12 +1227,6 @@ struct BrowserPane {
 }
 
 /// The session's trajectory, open when the reader asked to see it.
-///
-/// Unlike the federation pane this is derived from the projection the client
-/// already holds, so opening it costs nothing and it grows as the turn it
-/// describes streams in. Scrolling is measured from the newest row, the way a
-/// log's tail works: `back` is how many rows above the end the window sits, and
-/// zero means the pane follows the live end of the trajectory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PagerAction {
     First,
@@ -1761,15 +1356,6 @@ struct TrajectoryPane {
 
 /// The workspace's capabilities: what this Host can do on the reader's behalf,
 /// and whose declaration says so.
-///
-/// The concept lists Capabilities as a workspace destination, and the desktop
-/// answers it with the tools a turn may call and the scope each runs under. A
-/// terminal answers from the catalogue it already asked for: the approval mode
-/// the open session runs under, and the servers that carry the tools - each
-/// with the exact tools it offers and whether it is connected. The pane lists;
-/// it never authorises. A capability a pane shows is a fact about this build,
-/// not a grant, and the gates that decide are the Host's.
-/// The tools the Host's MCP servers offer.
 struct ToolsPane {
     filter: Option<String>,
     scroll: usize,
@@ -1783,12 +1369,6 @@ struct CapabilitiesPane {
 }
 
 /// The picture the reader opened, and the terminal's way of painting it.
-///
-/// The preview is what the row's click read: pixels already reduced to what a
-/// card can paint, plus the name and the size its caption states. The paint is
-/// what a terminal with a graphics protocol owns - the encoded picture and the
-/// cells the last frame put it in - and stays `None` on a terminal that has
-/// none, where the card paints half blocks instead.
 struct Picture {
     /// The picture's own pixels, its name and its facts.
     preview: images::Preview,
@@ -1937,41 +1517,18 @@ impl App {
     }
 
     /// Adopt the terminal's own image protocol, asked for on the way in.
-    ///
-    /// The query reads the terminal's reply from the standard input the keys
-    /// come from, so it runs before the event loop reads a key and the answer is
-    /// handed here rather than asked for again: a second query would swallow
-    /// whatever the reader was typing when the picture opened.
     pub(crate) fn use_graphics(&mut self, graphics: images::Graphics) {
         self.graphics = graphics;
     }
 
     /// Adopt everything a client takes from a Host when it attaches.
-    ///
-    /// The status read takes the journal head, and the subscription resumes
-    /// from it, so no committed event can fall between the two calls. The
-    /// snapshot query carries every full transcript and can exceed the frame
-    /// limit once a workspace has a few long chats; the terminal only needs the
-    /// head, then the ordinary session lists below. Reconnecting runs exactly
-    /// this sequence, which is why it lives in one place rather than being
-    /// spelled twice.
     fn attach(&mut self) -> Result<(), ClientError> {
         self.applied = self.client.status()?.journal_head;
         self.catalogue = self.client.catalogue()?;
-        // The Host names the folder it serves. In the common case that is the
-        // directory this terminal was launched in; when the client attached to
-        // a Host another process started, the Host's answer is the one that
-        // decides where turns run, so `@`, the shell and every workspace read
-        // follow it instead of pointing at a tree no turn can reach. A
-        // reconnect keeps the tree it already follows: the answer can only
-        // replace a workspace this client never had.
         self.workspace = host_workspace(&self.catalogue.workspace_root, self.workspace.take());
         // Subscribe before the first read starts a session load.
         self.subscribe()?;
         self.refresh()?;
-        // A session the refresh opened is being built on the Host; its lock is
-        // held until the load lands, and a read here would wait behind it
-        // before the first frame ever paints. The rail's slow reads wait too.
         if self.loading.is_none() {
             self.poll_agents();
             self.poll_job_chip();
@@ -1980,12 +1537,6 @@ impl App {
     }
 
     /// Ask the Host again: the gesture a dropped connection leaves the reader.
-    ///
-    /// A new connection replaces the dead one and the projection is adopted
-    /// afresh, so a client that missed events while the socket was down comes
-    /// back on the Host's head rather than on its own guess. Nothing on screen
-    /// is cleared first: a failed attempt leaves the stale projection readable
-    /// and the offline row explaining why.
     fn reconnect(&mut self) {
         let (client, frames) = match RuntimeClient::connect(&self.data_dir, tui_info()) {
             Ok(attached) => attached,
@@ -2048,23 +1599,11 @@ impl App {
 
     /// The prompt waiting for the reader's editor, when a command asked for
     /// one.
-    ///
-    /// The event loop polls this after every key instead of the app opening the
-    /// editor itself: an editor needs the terminal, and the terminal is the
-    /// loop's to give away.
     pub(crate) fn take_edit_request(&mut self) -> Option<String> {
         self.edit_request.take()
     }
 
     /// Take back what the reader's editor left in its buffer.
-    ///
-    /// `Ok(Some(text))` is the buffer they wrote, and it replaces the prompt
-    /// whether they added a line or cut the whole draft. `Ok(None)` is a
-    /// cancelled edit - an editor that exited in failure, which is what `:cq`
-    /// and a closed window both do - so the prompt stays word for word as it
-    /// was. `Err` is an editor that never ran: the reader has to be told,
-    /// because an editor that fails to start looks exactly like one that
-    /// opened and saved nothing.
     pub(crate) fn after_edit(&mut self, outcome: Result<Option<String>, String>) {
         match outcome {
             Ok(Some(text)) => {
@@ -2101,9 +1640,6 @@ impl App {
         // an event arrives: a quiet Host and a slow store must still resolve.
         self.poll_session_load();
         self.poll_older_load();
-        // The offset never outlives a frame: the document in hand says how far
-        // it may go, so the next move back never spends itself unwinding a
-        // distance the view never travelled.
         let document = self.document.borrow().len();
         let max = document.saturating_sub(self.page_rows.get().max(1));
         if self.scroll > max {
@@ -2119,9 +1655,6 @@ impl App {
                 }) if self.subscription == Some(subscription_id) => {
                     self.applied = event.sequence;
                     changed = true;
-                    // A compaction is a model call the client did not wait on,
-                    // so its outcome arrives here: the reader learns why the
-                    // transcript moved from the same stream as everything else.
                     match &event.payload {
                         EventPayload::SessionCompacted {
                             summary, folded, ..
@@ -2152,9 +1685,6 @@ impl App {
                     }
                 }
                 Ok(ServerFrame::Event { .. }) => {}
-                // A running turn's live answer. It is shown as it arrives and
-                // abandoned the moment the turn commits, because the commit
-                // carries the whole text and is the only durable truth.
                 Ok(ServerFrame::Activity {
                     subscription_id,
                     session_id,
@@ -2213,19 +1743,9 @@ impl App {
         let quiet = self.loading.is_none() && self.offline.is_none();
         if changed && quiet {
             self.refresh()?;
-            // A turn that just ended frees the session for the next queued
-            // line; this is the only place the queue drains, so one dispatch
-            // per committed event and never two overlapping turns.
             self.flush_queue();
-            // The goal keeps going the same way a queued line does: one round
-            // per settled turn, decided here so a round never overlaps the turn
-            // the reader is watching.
             self.pursue_goal();
         }
-        // A steer whose turn ended without a withdrawal fact goes back to the
-        // queue instead of sitting in the dock forever. The Host normally
-        // sends SteerWithdrawn first; this covers a disconnect or an older
-        // Host.
         if quiet {
             self.restore_pending_steers();
         }
@@ -2245,9 +1765,6 @@ impl App {
             }
             Some(SubscriptionClosedReason::ClientUnsubscribed) | None => {}
         }
-        // A chat another interface created or changed is a document in the
-        // shared store; the Host discovers it on the next session-bearing query,
-        // so a periodic read is what makes this client list it while both run.
         self.sessions_ticks = self.sessions_ticks.wrapping_add(1);
         if quiet
             && self.sessions_ticks.is_multiple_of(SESSION_POLL_EVERY)
@@ -2255,9 +1772,6 @@ impl App {
         {
             self.client_error(error);
         }
-        // An open roster follows its runs while the reader watches: a child
-        // that finishes shows the answer it produced without the pane being
-        // re-opened, and a dropped re-read keeps the rows already on screen.
         if let Some(pane) = self.jobs.as_mut() {
             pane.ticks = pane.ticks.wrapping_add(1);
         }
@@ -2280,10 +1794,6 @@ impl App {
         {
             self.poll_subagents();
         }
-        // The rail's Agents block follows the same roster on the same cadence:
-        // the concept's third column names the agents behind the work, and a
-        // reader watching the workspace sees a child appear and finish there
-        // without opening a pane for it.
         self.agents_ticks = self.agents_ticks.wrapping_add(1);
         if quiet && self.agents_ticks.is_multiple_of(SUBAGENT_POLL_EVERY) {
             self.poll_agents();
@@ -2291,10 +1801,6 @@ impl App {
         if quiet && self.agents_ticks.is_multiple_of(SUBAGENT_POLL_EVERY) {
             self.poll_job_chip();
         }
-        // A queued line can outlive the event that freed its session: the
-        // quick-input burst can push it after the turn already committed, and
-        // then no committed event follows. The check is cheap and only runs
-        // while a line waits, so the queue never strands on a quiet Host.
         if quiet && !self.queue.is_empty() {
             self.flush_queue();
         }
@@ -2329,10 +1835,6 @@ impl App {
                 self.queue.len()
             ));
         }
-        // Ctrl-O arms the rail for one keystroke. The rail's letters normally
-        // ride `Alt`, a chord a terminal that composes `Option` into
-        // characters (macOS's default) never sends; this is the same table
-        // behind a door every terminal can open.
         if self.go_pending {
             self.go_pending = false;
             if let Some(letter) = rail_chord(&key) {
@@ -2340,26 +1842,12 @@ impl App {
             }
             return;
         }
-        // An open picture closes on Escape, the gesture every other floating
-        // card in this client answers to. Every other key still reaches the
-        // composer, so a reader can type the next turn with the picture up
-        // rather than putting it away first.
         if matches!(key, Key::Escape) && self.picture.take().is_some() {
             return;
         }
-        // A choice list is modal: while it is up it owns every printable key as
-        // filter text and the arrows as its highlight, because a reader
-        // narrowing a list of models is not typing a turn. The chords it does
-        // not claim - Ctrl-D to quit - fall
-        // through, so a turn that needs stopping is never held hostage by a
-        // list.
         if self.picker_key(&key) {
             return;
         }
-        // The trajectory pane owns the scrolling keys while it is open, the way
-        // the other documents do: Escape returns to the transcript and the
-        // page keys walk the log. Its offset is measured from the newest row,
-        // so Up scrolls back in time and Down returns toward the tail.
         if self.trajectory.is_some() {
             match &key {
                 Key::Escape => {
@@ -2392,11 +1880,6 @@ impl App {
                 _ => {}
             }
         }
-        // The settings pane owns the scrolling keys while it is open, the way
-        // the board does: the rail is a document the reader asked for, so
-        // Escape returns to the transcript and the page keys walk its rows.
-        // Typing still reaches the composer, so `/settings model` re-reads the
-        // Host's resolution without closing the pane first.
         if self.settings.is_some() {
             match &key {
                 Key::Escape => {
@@ -2422,11 +1905,6 @@ impl App {
                 _ => {}
             }
         }
-        // The tasks pane owns the scrolling keys while it is open, the way the
-        // memory pane does: the board is a document the reader asked for, so
-        // Escape returns to the transcript and the page keys walk its rows.
-        // Typing still reaches the composer, so `/tasks` re-reads the store
-        // without closing the pane first.
         if self.tasks.is_some() {
             match &key {
                 Key::Escape => {
@@ -2452,10 +1930,6 @@ impl App {
                 _ => {}
             }
         }
-        // The federation pane owns the scrolling keys while it is open, the way
-        // the board does: Escape returns to the transcript and the page keys
-        // walk the roster. Typing still reaches the composer, so `/federation`
-        // re-reads the store without closing the pane first.
         if self.federation.is_some() {
             match &key {
                 Key::Escape => {
@@ -2481,10 +1955,6 @@ impl App {
                 _ => {}
             }
         }
-        // The browser pane owns the scrolling keys while it is open, the way
-        // the federation pane does: Escape returns to the transcript and the
-        // page keys walk the page. Typing still reaches the composer, so
-        // `/browser` re-reads the Host without closing the pane first.
         if self.browser.is_some() {
             match &key {
                 Key::Escape => {
@@ -2510,13 +1980,6 @@ impl App {
                 _ => {}
             }
         }
-        // The files pane owns the navigating keys while it is open: Up and Down
-        // walk the listing, Enter opens the highlighted row and Escape climbs to
-        // the directory above the one on screen - the step back the desktop gets
-        // from its breadcrumb - rather than discarding the draft the reader came
-        // back to. Only the Host root, which has no parent to climb to, still
-        // closes the pane. Typing still reaches the composer, so `/files src`
-        // opens another directory without closing the pane first.
         if self.files.is_some() {
             match &key {
                 Key::Escape => {
@@ -2539,14 +2002,6 @@ impl App {
                 _ => {}
             }
         }
-        // The diff pane owns the same keys while it is open: Up and Down walk
-        // the change rows, Enter opens the highlighted row's comparison and
-        // Escape climbs to the folder above the one on screen - the step back
-        // the desktop gets from its breadcrumb - rather than discarding the pane
-        // the reader came back to. Only the whole change list, which has no
-        // parent left, still closes the pane. A patch has no rows to walk, so
-        // there Up and Down scroll it instead - the pane decides which, the way
-        // the files pane decides between a listing and a document.
         if self.diff.is_some() {
             match &key {
                 Key::Escape => {
@@ -2569,10 +2024,6 @@ impl App {
                 _ => {}
             }
         }
-        // The extensions pane owns the scrolling keys while it is open, like the
-        // memory pane: Escape returns to the transcript, Up/Down walk the rows,
-        // and typing still reaches the composer so `/extensions <text>`
-        // narrows the roster without closing it first.
         if self.extensions.is_some() {
             match &key {
                 Key::Escape => {
@@ -2598,11 +2049,6 @@ impl App {
                 _ => {}
             }
         }
-        // The review pane owns the navigating keys while it is open, like the
-        // files pane: Up/Down walk the change list, Enter opens the highlighted
-        // change's diff, and a diff is a document that only scrolls. Escape
-        // steps back to the list before it closes the pane, which is the
-        // desktop's breadcrumb out of a diff.
         if self.review.is_some() {
             match &key {
                 Key::Escape => {
@@ -2625,10 +2071,6 @@ impl App {
                 _ => {}
             }
         }
-        // The memory pane owns the scrolling keys while it is open, the way the
-        // detail pane does: Escape returns to the transcript and Up/Down walk
-        // the rows. Typing still reaches the composer, so `/memory <text>`
-        // refines the search without closing the pane first.
         if self.memory.is_some() {
             match &key {
                 Key::Escape => {
@@ -2654,14 +2096,6 @@ impl App {
                 _ => {}
             }
         }
-        // The child-run pane walks its roster with the arrow keys and opens one
-        // run with Enter, the way the review pane walks its changed files.
-        // Escape unwinds one document at a time - the open run first, then the
-        // roster - so reading an answer never throws the list away.
-        // The job pane owns the scrolling keys and the kill chord while it is
-        // open, the way the child-run pane does: Escape returns to the
-        // transcript, Enter opens one job's output, and `k` stops a job that
-        // would otherwise outlive the reader's interest in it.
         if self.jobs.is_some() {
             match &key {
                 Key::Escape => {
@@ -2706,10 +2140,6 @@ impl App {
                 _ => {}
             }
         }
-        // The capabilities pane owns the scrolling keys while it is open: a
-        // roster of servers and their tools is
-        // taller than the body, so Escape returns to the transcript and the
-        // page keys walk the list.
         if self.capabilities.is_some() {
             match &key {
                 Key::Escape => {
@@ -2761,20 +2191,12 @@ impl App {
                 _ => {}
             }
         }
-        // An open detail pane owns the scrolling keys: the reader is inside a
-        // tool call, so Up and Down walk its rows rather than the prompt
-        // history, and Escape closes the pane instead of discarding the draft
-        // the reader came back to. Typing still reaches the composer.
         if self.detail.is_some() {
             match &key {
                 Key::Escape => {
                     self.close_detail();
                     return;
                 }
-                // The inspector is tabbed: Tab walks forward and Shift-Tab
-                // back, provided the completion list is not the surface that
-                // means to accept Tab. Switching tabs returns to the top of the
-                // new document, the way opening a document does.
                 Key::Tab if !self.menu.open() => {
                     self.detail_tab = self.detail_tab.next();
                     self.detail_scroll = 0;
@@ -2804,10 +2226,6 @@ impl App {
                 _ => {}
             }
         }
-        // The completion list, while it is open, owns the navigating keys: Up
-        // and Down walk its rows instead of the prompt history, Enter and Tab
-        // accept the highlighted row, and Escape closes the list before it
-        // reaches the composer.
         if self.menu.open() {
             match &key {
                 Key::Up => {
@@ -2829,21 +2247,9 @@ impl App {
                 _ => {}
             }
         }
-        // An approval is the frame's one blocking question, so its card owns the
-        // walking keys while the prompt is empty: Up/Down step between the
-        // verdicts, Enter sends the highlighted one, and the horizontal pair
-        // does the same for a reader reaching for the two buttons the desktop
-        // puts side by side. Typing hands every key back to the composer, which
-        // is how a reader refuses with a reason.
         if self.approval_key(&key) {
             return;
         }
-        // The question card owns the walking keys while the prompt is empty:
-        // Up/Down step through its options instead of the prompt history, and
-        // Enter answers the highlighted one. The moment the reader types, the
-        // composer takes every key back - which is the reader answering in
-        // their own words - so the card never swallows a keystroke they meant
-        // to type.
         if self.question_key(&key) {
             return;
         }
@@ -2853,17 +2259,10 @@ impl App {
             self.hover(row, column);
             return;
         }
-        // The design's quit chord. The configurable quit binding still works
-        // beside it, so a reader on an older preference keeps Ctrl-D and the
-        // footer teaches the chord the design prints.
         if key == Key::Ctrl('q') || key == Key::Ctrl('d') {
             self.quit = true;
             return;
         }
-        // The client's keymap owns the actions a preference may rebind. The
-        // modal panes above have already had the key: a remapped submit chord
-        // still lands in the composer below, and Enter still opens a file row
-        // while the files pane owns the screen.
         if let Some(action) = self.preferences.keymap.action(&key) {
             match action {
                 KeyAction::Quit => {
@@ -2899,10 +2298,6 @@ impl App {
             // Ctrl-Enter steers the draft instead of queueing it; with no
             // running turn it is the ordinary submit it always was.
             Key::CtrlEnter => self.steer_input(),
-            // `?` on an empty prompt asks what the reader can press. The answer
-            // is the status row, the same place `/help` puts the commands: a
-            // terminal has no popup to spare for a reference the reader reads
-            // once and then types over.
             Key::Char('?') if self.input.is_empty() => {
                 self.set_status(Level::Info, self.keymap_text());
             }
@@ -2919,17 +2314,11 @@ impl App {
                 self.cursor += character.len_utf8();
                 self.sync_menu();
             }
-            // Ctrl-J is the terminal's other line break: some terminals never
-            // deliver Shift-Enter, and opencode binds the same chord. It stays
-            // an alias even when the newline chord is rebound.
             Key::Ctrl('j') => {
                 self.newline();
                 self.sync_menu();
             }
             Key::Backspace => {
-                // With no words to erase, Backspace takes back the last
-                // picture: the rail is part of the draft, and the same key
-                // that undoes typing has to undo attaching.
                 if self.input.is_empty() && self.cursor == 0 {
                     self.detach_last_picture();
                 } else {
@@ -2957,9 +2346,6 @@ impl App {
                 }
                 self.sync_menu();
             }
-            // The line and word steps a terminal reader already has in their
-            // fingers: Home/End and Ctrl-A/Ctrl-E for the line, the modifier
-            // arrows for a word.
             Key::Home | Key::Ctrl('a') => {
                 self.cursor = line_start(&self.input, self.cursor);
                 self.sync_menu();
@@ -3013,14 +2399,7 @@ impl App {
             Key::PageUp => self.page_scroll(true),
             Key::PageDown => self.page_scroll(false),
             Key::Tab => self.toggle_plan(),
-            // The palette itself, the session walk, creation, quitting and
-            // cancellation are the keymap's; the defaults stay Ctrl-P, Ctrl-N,
-            // Ctrl-B, Ctrl-T, Ctrl-Q and Ctrl-C so nothing a reader already
-            // knows stops working.
             Key::Ctrl('y') => self.decide_approval(true, None),
-            // Ctrl-R rejects an approval while one waits; on the ordinary
-            // screen it is the design's global search, which lists every chat
-            // in the workspace with the picker's search box.
             Key::Ctrl('r') => {
                 if self.pending_approval().is_some() {
                     self.decide_approval(false, None);
@@ -3029,9 +2408,6 @@ impl App {
                 }
             }
             Key::Ctrl('l') => self.refresh_all(),
-            // The Option-free door to the rail's letters: the next key names a
-            // destination, the way `Alt` plus that letter does where the
-            // terminal delivers it.
             Key::Ctrl('o') => {
                 self.go_pending = true;
                 self.set_status(
@@ -3042,13 +2418,6 @@ impl App {
             // The chord every shell has carried for this gesture: hand the
             // prompt to the editor the reader already types in.
             Key::Ctrl('x') => self.edit_composer(),
-            // A paste lands in the composer whole: its newlines are text, not
-            // submits, so a multi-line block arrives as one edit.
-            //
-            // A block that names picture files is the terminal's drop target:
-            // dragging a file into a terminal pastes its path, and that path
-            // attaches the picture the window's drop would have attached. The
-            // words in the same block still land in the composer.
             Key::Paste(text) => {
                 let (paths, words) = images::split_paste(text);
                 if paths.is_empty() {
@@ -3063,36 +2432,17 @@ impl App {
                 }
                 self.sync_menu();
             }
-            // The chord a window's paste carries: read the native clipboard
-            // and attach the picture it holds. Text on the clipboard is not
-            // this chord's business - the terminal pastes that itself - so a
-            // clipboard with no picture is reported rather than guessed at.
             Key::Ctrl('v') => self.paste_picture(),
-            // A click is the session rail's gesture: the pointer picks the
-            // row the rail painted, and the frame's own layout is what maps
-            // those cells back to a session.
             Key::Click { row, column } => self.click(*row, *column),
             Key::Ctrl(_) => {}
-            // The rail's own chords: `Alt` plus the letter each destination
-            // prints. A chord no destination claims falls through as nothing,
-            // which is what the terminal did with it before the rail existed.
             Key::Alt('r') => self.reconnect(),
             Key::Alt('v') => self.toggle_sidebar(),
             Key::Alt(character) => self.open_destination(*character),
-            // A chord whose action was rebound elsewhere reaches here only
-            // when no pane claimed it; it does nothing rather than falling
-            // back to the binding the reader replaced.
             Key::Enter | Key::Newline | Key::BackTab | Key::Move { .. } => {}
         }
     }
 
     /// The frame this client paints, plus where the terminal cursor belongs.
-    ///
-    /// Rows leave here painted rather than plain: [`Painter`] decides what each
-    /// row is *about*, so a tone is never guessed at a call site and a reader
-    /// whose terminal takes no colour keeps every shape the tone implies.
-    /// The tab strip: the four documents the client shows, each with the glyph
-    /// the design gives it. The open one wears the accent and an underline.
     fn tab_line(&self, width: usize) -> Vec<Span<'static>> {
         let chat = self.trajectory.is_none() && self.files.is_none() && self.diff.is_none();
         let tabs = [
@@ -3115,12 +2465,6 @@ impl App {
         }
         let used: usize = spans.iter().map(|span| cells(&span.content)).sum();
         let room = width.saturating_sub(used);
-        // The desktop header shows the goal and the job count in the row above
-        // the transcript; a terminal has one row for both, so they are chips at
-        // its right end. The goal leads because its rounds are what the reader
-        // is watching, and it is the chip that carries the verb that starts
-        // them again - so when the frame is too narrow for both, the jobs count
-        // is the one that goes.
         let pursuing = self
             .pursuit
             .is_some_and(|pursuit| Some(pursuit.session) == self.current_session());
@@ -3147,9 +2491,6 @@ impl App {
             } else {
                 cells(&chip) + CHIP_GAP
             };
-            // Two cells of air beside the tabs and one before the card's
-            // border: a chip pressed against either edge reads as a clipped
-            // row rather than as a fact in the corner of the strip.
             if right + extra + CHIP_GAP > room {
                 break;
             }
@@ -3221,9 +2562,6 @@ impl App {
         let height = height.max(8);
         self.frame.set((width, height));
 
-        // The three cards: the rail, the conversation and the inspector. The
-        // inspector starts one row down, leaving the design its agent-mode
-        // line above the card.
         let rail_inner = rail_width_for(width, self.sidebar_collapsed);
         let board_inner = rail_inner.and_then(|_| board::width(width));
         let text_width = transcript_width_for(width, self.sidebar_collapsed);
@@ -3272,9 +2610,6 @@ impl App {
         body.resize(transcript_rows, String::new());
         body.truncate(transcript_rows);
 
-        // The turn rail: one mark per user turn, the turn at the top of the
-        // viewport (or the newest when following the tail) picked out. More
-        // turns than rows scrolls a window of marks around the active one.
         let (turn_docs, rail_first, rail_top, rail_stride, rail_active) = {
             let docs = self.turn_docs.borrow();
             let count = docs.len();
@@ -3282,17 +2617,11 @@ impl App {
                 (Vec::new(), 0, 0, 1, 0)
             } else {
                 let start = self.body_start.get().unwrap_or(0);
-                // A click pins the window to a row instead of an offset, so
-                // following the tail is the offset's fact only: while pinned,
-                // the turn at the top of the window is the one to mark.
                 let active = if self.pinned.get().is_none() && self.scroll == 0 {
                     count - 1
                 } else {
                     docs.iter().position(|doc| *doc >= start).unwrap_or(0)
                 };
-                // The marks stack tightly, one row apart. A stack that fits
-                // is centred in the rail; one that overflows scrolls a window
-                // around the active turn.
                 let (first, top) = if count <= transcript_rows {
                     (0, (transcript_rows - count) / 2)
                 } else {
@@ -3395,9 +2724,6 @@ impl App {
                     let at = offset - question_rows.len();
                     let row = &queue_rows[at];
                     let tone = tone_of_row(row);
-                    // The right-aligned arrow is an action, not part of the
-                    // prompt: paint it in the accent ink every other clickable
-                    // control uses.
                     if let Some(button) = row.rfind('↑') {
                         let mut spans = vec![
                             Span::styled(row[..button].to_string(), self.skin.style(tone)),
@@ -3451,9 +2777,6 @@ impl App {
                 }
             };
             if index < transcript_rows {
-                // The rail's marks are rounded pills: the idle turns in a deep
-                // blue, the current turn in cyan and the turn under the
-                // pointer on the raised fill. A thin line threads the gaps.
                 let at = index
                     .checked_sub(rail_top)
                     .filter(|relative| relative % rail_stride == 0)
@@ -3508,10 +2831,6 @@ impl App {
             format!("╭{}╮", "─".repeat(mid_outer.saturating_sub(2))),
             composer_border,
         )]);
-        // The rail's rows come first, then the words: the pictures a turn will
-        // carry are what a reader checks before pressing Enter, so they sit
-        // where the window's composer tiles sit - above the words, inside the
-        // same card.
         let rail_len = self
             .attachment_rail(comp_content)
             .len()
@@ -3591,9 +2910,6 @@ impl App {
         )]);
         *self.composer_slots.borrow_mut() =
             (!chip_slots.is_empty()).then_some((comp_top + 1 + rail_len, chip_slots));
-        // The rail's rows are the pictures a click can open, so the frame
-        // records where the rail starts: the pointer then names the picture the
-        // reader saw rather than a row counted again on the next click.
         self.rail_at.set((rail_len > 0).then_some(comp_top + 1));
 
         // Compose the three cards row by row.
@@ -3659,10 +2975,6 @@ impl App {
                 spans.push(Span::raw(" "));
             }
             if let Some(outer) = board_outer {
-                // The agent-mode strip is its own card above the inspector,
-                // exactly as the design draws it: a rounded band holding the
-                // host verdict and the workspace, then the inspector card
-                // directly under it with both cards sharing their edges.
                 if r == 0 || r == 2 || r == 3 {
                     let (left, right) = if r == 2 {
                         ('╰', '╯')
@@ -3744,9 +3056,6 @@ impl App {
                         .saturating_sub(height / 2)
                         .clamp(3, mid_h.saturating_sub(height + 1));
                     let left = middle_left + 1 + content_width.saturating_sub(card_w);
-                    // Clear one cell of air around the card first: the
-                    // transcript behind it must not read as part of its
-                    // border.
                     let clear = card_w + 1;
                     let clear_left = left.saturating_sub(1);
                     let clear_width = clear.min(width.saturating_sub(clear_left));
@@ -3771,27 +3080,11 @@ impl App {
                 }
             }
         }
-        // The picture the reader opened floats over the transcript, the way the
-        // turn rail's hover card does. It is a card the reader asked for and
-        // will put away, so the rows behind it must not read as part of it: the
-        // card is laid on the page's own fill before its border is drawn.
         if let Some(picture) = self.picture.as_ref() {
-            // A picture is looked at, not glanced at. The transcript's own
-            // column is the right width for words, and on a wide frame it
-            // leaves a screenshot a few dozen cells across - the grey smear a
-            // reader cannot find a menu in. The card therefore takes the frame
-            // it floats on, less a margin, and the depth the transcript has;
-            // Escape puts it away again, so covering the other cards costs
-            // nothing.
             let room = mid_h.saturating_sub(4);
             // The card's own four rows - its edges, the name and the size - are
             // taken before the picture is fitted to what is left.
             let max_rows = room.saturating_sub(4).clamp(1, images::PREVIEW_ROWS);
-            // The body the picture goes in: the widest the card can be once its
-            // own four cells of edge and air are taken, and the depth that is
-            // left. A terminal with a protocol of its own paints its pixels
-            // there; one without gets the picture as half blocks, laid out to
-            // the same body by `picture_card`.
             let body = Size::new(
                 u16::try_from(width.saturating_sub(8).max(1)).unwrap_or(u16::MAX),
                 u16::try_from(max_rows).unwrap_or(u16::MAX),
@@ -3831,15 +3124,8 @@ impl App {
                         overlay_line(line, left, card_w, spans);
                     }
                 }
-                // The picture's body starts under the card's three heading rows
-                // and inside its edge and air: a terminal with a protocol of
-                // its own paints those cells once the words are drawn, and
-                // nothing else in the frame moves for it.
                 self.place_picture(picture, body_at, top, left);
             } else {
-                // A card that does not fit the room paints nothing, and neither
-                // does a picture whose pixels were never encoded: an area of
-                // zero leaves the terminal's own protocol with nothing to do.
                 self.hide_picture(picture);
             }
         }
@@ -3848,12 +3134,6 @@ impl App {
         (lines, Some((cursor_row, column)))
     }
     /// The cells one open picture paints, encoding it when its body resized.
-    ///
-    /// `None` for a terminal without a protocol of its own: the card lays the
-    /// picture out as half blocks there, which needs no encoding at all. The
-    /// first frame and a resize are the only two times this encodes, because
-    /// the stored picture is reused for as long as the body keeps its size -
-    /// one transmit per picture, not one per keystroke.
     fn picture_cells(&self, picture: &Picture, body: Size) -> Option<Size> {
         let stored = picture.paint.borrow().as_ref().map(images::Painted::size);
         if let Some(cells) = stored
@@ -3869,11 +3149,6 @@ impl App {
     }
 
     /// Put the open picture's body where the card drew its blank rows.
-    ///
-    /// The frame's words are laid out first, so the picture's cell is only known
-    /// once the card has been centred; this is where the last frame's answer is
-    /// replaced with this one's. A terminal without a protocol of its own has
-    /// nothing stored and nothing to place.
     fn place_picture(
         &self,
         picture: &Picture,
@@ -3902,10 +3177,6 @@ impl App {
     }
 
     /// Leave the terminal's own protocol with nothing to paint.
-    ///
-    /// A card that did not fit the room draws nothing, so its picture must draw
-    /// nothing either: the cells the last frame painted are no longer the ones
-    /// this frame left blank.
     fn hide_picture(&self, picture: &Picture) {
         if let Some(painted) = picture.paint.borrow_mut().as_mut() {
             painted.area = Rect::ZERO;
@@ -3913,11 +3184,6 @@ impl App {
     }
 
     /// Paint the open picture's pixels with the terminal's own protocol.
-    ///
-    /// The frame draws the card's words and its blank body first; this puts the
-    /// picture in that body. It runs after the paragraph of rows and only after
-    /// it, because that paragraph passes the rows through the control-character
-    /// filter - which must never see the picture's own escape sequences.
     pub(crate) fn paint_picture(&self, frame: &mut ratatui::Frame) {
         let Some(picture) = self.picture.as_ref() else {
             return;
@@ -3929,18 +3195,7 @@ impl App {
     }
 
     /// Read what the Host's settings resolve to and open the Settings pane.
-    ///
-    /// The query is asked on every open rather than cached from attach: the
-    /// desktop can save a model, a permission or a vault entry while this
-    /// terminal is attached, and a reader who opened the pane asked what a turn
-    /// runs with now. A section narrows the rail to one cell; an unknown name
-    /// still opens the pane, because the Host answers with the names it has and
-    /// that answer belongs in front of the reader rather than in one status line
-    /// that scrolls the transcript away.
     fn settings_command(&mut self, argument: Option<&str>) {
-        // The Host compares section ids case-insensitively, so the name is
-        // folded here too: otherwise `Model` would ask for the right cell and
-        // then filter the answer out by its own spelling.
         let section = argument
             .map(str::trim)
             .filter(|argument| !argument.is_empty())
@@ -3984,24 +3239,11 @@ impl App {
 
     /// Write one settings field through the Host, or open the rail that lists
     /// the writable ones.
-    ///
-    /// The Host owns what a value may be: this client sends the key and the
-    /// text exactly as it was typed and reports whatever comes back, so a
-    /// spelling the desktop's form refuses is refused here too, with the same
-    /// reason. On success the pane is replaced by the report the Host
-    /// returned, which is the resolution the NEXT turn will use, instead of a
-    /// guess about what was stored.
     fn set_command(&mut self, key: Option<&str>, value: Option<&str>) {
         let Some(key) = key else {
-            // No argument is the discovery path: open the rail, then say how
-            // many rows a write can address instead of making the reader count
-            // the stars in the body.
             self.settings_command(None);
             if let Some(pane) = self.settings.as_ref() {
                 let editable = editable_rows(&pane.report).len();
-                // Which fields a bare `/set <key>` can clear is a fact the
-                // writer owns, so the hint is read from that table instead of
-                // from a second list kept here that would drift from it.
                 let clearable = editable_rows(&pane.report)
                     .into_iter()
                     .filter_map(|row| row.key.as_deref())
@@ -4025,9 +3267,6 @@ impl App {
         };
         match self.client.update_settings(vec![edit]) {
             Ok(report) => {
-                // Keep the section the reader narrowed to, and the scroll: a
-                // write refreshes values in place instead of throwing the
-                // reader back to the top of a rail they were reading.
                 if let Some(pane) = self.settings.as_ref() {
                     let section = pane.section.clone();
                     let scroll = pane.scroll;
@@ -4054,16 +3293,6 @@ impl App {
     /// Follow the composer into the completion list.
     fn sync_menu(&mut self) {
         let root = self.workspace.as_deref();
-        // The skills the Host advertises are the rows a `/` query ranks, so the
-        // terminal offers the same catalogue the desktop palette does without
-        // keeping a second copy of the build's skill resolution.
-        // Borrowed rather than cloned: a 120-skill catalogue must not copy its
-        // names on every keystroke, and the two fields are disjoint.
-        //
-        // The `@` card's session block is the same list the sidebar draws: an
-        // open chat from the picker is a conversation a reader can already
-        // reach with Ctrl-N, so the rows are read from the snapshot rather than
-        // queried again on every keystroke.
         let workspace = workspace_label(root);
         let sessions: Vec<menu::SessionChoice> = self
             .sessions
@@ -4084,11 +3313,6 @@ impl App {
     }
 
     /// Accept the highlighted completion row.
-    ///
-    /// A bare command's row is the line the reader would have typed, so it
-    /// runs now; every other row leaves completed text in the composer. A
-    /// session row is the desktop card's third gesture: it opens the chat it
-    /// names and sends nothing.
     fn accept(&mut self) {
         match self.menu.accept(&mut self.input, &mut self.cursor) {
             Some(menu::Accepted::Insert(true)) => self.submit(),
@@ -4104,16 +3328,7 @@ impl App {
     }
 
     /// Open the list a choice-taking command names, or say why there is none.
-    ///
-    /// The rows come from the catalogue this client already holds, so opening a
-    /// list costs no query and no settings read. A command with nothing to
-    /// offer leaves the reader the sentence it always gave instead of an empty
-    /// box: a marker with no choice under it asks the reader to walk rows that
-    /// are not there.
     fn open_picker(&mut self, kind: picker::Kind) {
-        // `/sessions`, `/trash` and `/sessions archived` list this workspace,
-        // not the catalogue: their rows come from the snapshot the printed
-        // listing reads, so the list and the numbers agree.
         let mut items = match kind {
             picker::Kind::Session => {
                 session_items(&self.sessions, Some(self.selected), picker::Kind::Session)
@@ -4127,20 +3342,11 @@ impl App {
             self.set_status(Level::Error, kind.empty());
             return;
         }
-        // The row the session already runs is ticked, the way the desktop
-        // ticks the active model: the list then answers "what do I have" and
-        // "what might I pick" at once. A client with no session open ticks
-        // nothing rather than guessing at the machine default. A session list
-        // is ticked by its own builder, against the chat that is open.
         if matches!(
             kind,
             picker::Kind::Session | picker::Kind::Trash | picker::Kind::Archived
         ) {
             let mut picker = picker::Picker::new(kind.title(), items);
-            // `/sessions` opened with the row that is already open under the
-            // highlight, so Enter reopened it and looked like a failed switch.
-            // Start on the next chat; Up returns to the active row when the
-            // reader deliberately wants it.
             if matches!(kind, picker::Kind::Session) && picker.len() > 1 {
                 let next = (self.selected + 1) % picker.len();
                 picker.select(next);
@@ -4152,9 +3358,6 @@ impl App {
             kind.mark(&mut items, config);
         }
         let mut picker = picker::Picker::new(kind.title(), items);
-        // A value list opens on the value in force: Enter on an untouched list
-        // confirms what the session already runs instead of switching it to the
-        // menu's first row.
         picker.select_active();
         self.picker = Some(picker);
     }
@@ -4165,10 +3368,6 @@ impl App {
     }
 
     /// Commit the row under the highlight: the same command a typed name sends.
-    ///
-    /// A pick is not a second path to the Host: it becomes the command the
-    /// parser would have produced from `/model provider model`, so a chosen
-    /// pair and a typed one make the identical call.
     fn commit_picker(&mut self) {
         let Some(choice) = self.picker.as_ref().and_then(picker::Picker::choice) else {
             return;
@@ -4186,9 +3385,6 @@ impl App {
             self.set_status(Level::Info, format!("already open: {title}"));
             return;
         }
-        // A session row opens the chat it names directly, the way the
-        // completion row does: routing it back through /sessions would re-read
-        // the list and the open chat before the switch even starts.
         if let picker::Choice::Session(index) = choice
             && let Some(session) = self.sessions.get(index)
         {
@@ -4200,10 +3396,6 @@ impl App {
     }
 
     /// The list's keys, while it is open.
-    ///
-    /// Returns whether the list consumed the key. Up and Down walk the rows, a
-    /// page key walks a page, Enter commits and Escape puts it away without
-    /// sending anything; every other chord reaches the client.
     fn picker_key(&mut self, key: &Key) -> bool {
         if self.picker.is_none() {
             return false;
@@ -4261,17 +3453,6 @@ impl App {
     }
 
     /// The status bar's left half: what this frame is set to.
-    ///
-    /// The concept names its mode and its column count there. The mode is the
-    /// same adaptive one - the rail appears when the width holds it - and the
-    /// count is the columns this frame actually painted at the width it was
-    /// handed, never the mock's, so the bar cannot claim a column that is not on
-    /// screen.
-    /// The facts the inspector column paints.
-    ///
-    /// Every one of them is already on this client - the host's status, the
-    /// session list, the open projection - so the column costs the Host no
-    /// request and cannot disagree with the panes beside it.
     fn board(&self) -> board::Board {
         let mut plan = Vec::new();
         let mut task = None;
@@ -4353,10 +3534,6 @@ impl App {
     }
     /// The navigation rail's document: the destinations the concept names, the
     /// workspace's sessions under them, and the verdict at the foot.
-    ///
-    /// Everything here is state the client already holds - which pane is open,
-    /// the session list the Host sent, the host's phase - so the rail costs the
-    /// Host no request and cannot disagree with the panes beside it.
     fn nav(&self) -> nav::Nav {
         let workspace = self.workspace_name();
         let current = self.current_session();
@@ -4374,12 +3551,6 @@ impl App {
     }
 
     /// Open the destination a rail chord names.
-    ///
-    /// The rail advertises a letter and this binds `Alt` plus it: the composer
-    /// owns the plain keys, so a bare `j` has to stay a `j`. The destination
-    /// runs the command a reader could have typed - one navigation path with
-    /// two faces - and an unbound chord reaches the composer as nothing, which
-    /// is what the terminal did with it before the rail existed.
     fn open_destination(&mut self, chord: char) {
         let Some(index) = nav::WORKSPACE
             .iter()
@@ -4433,15 +3604,6 @@ impl App {
     }
 
     /// The rows between the last rule and the input.
-    ///
-    /// A pending approval takes the place of the status line: the reader is
-    /// being asked to authorise an action, and that question outranks whatever
-    /// the last command said. It is drawn as the card it is - the call, the
-    /// resource, the reason, the deadline and the two verdicts - because Enter
-    /// authorises what the highlighted row says and nothing else.
-    ///
-    /// The second half of the answer is where the card's first choice stands,
-    /// which is what a click needs to name the verdict it landed on.
     fn prompt_lines(
         &self,
         skin: Skin,
@@ -4463,12 +3625,6 @@ impl App {
             );
             return (rows, Some(choices));
         }
-        // The pager keeps the row it has always had - the frame's pointer
-        // arithmetic reads that row - and the status is painted UNDER it, as
-        // the feedback the command just gave. A status that only a failed
-        // command could see was the bug this split fixes: an informational
-        // answer from a command (a help list, a usage total, a copied id) used
-        // to be drawn over by the pager and the reader saw nothing happen.
         let mut rows: Vec<Line<'static>> = Vec::new();
         if let Some(mut pager) = self.pager_line(width.saturating_sub(TURN_RAIL), skin) {
             // The pager is centred in the writing column; the row still fills
@@ -4490,10 +3646,6 @@ impl App {
             Some(Level::Error) => Tone::Error,
             Some(Level::Info) | None => Tone::Muted,
         };
-        // The status is a short notice most of the time; a reference list
-        // (/help, ?) is the one that wraps. The pager already took a row, so
-        // cheap notices stay one row and the list is allowed the rest. The
-        // cap keeps a help sheet from eating the conversation it explains.
         let budget = height.saturating_sub(BODY_TOP + 2).clamp(1, 14);
         for (index, line) in prompt.iter().take(budget).enumerate() {
             let cut = if index + 1 == budget && prompt.len() > budget {
@@ -4501,9 +3653,6 @@ impl App {
             } else {
                 line.clone()
             };
-            // The row fills the writing column, like the pager above it: a
-            // short span would leave the card's right border to the line's own
-            // style instead of the card's.
             let used = cells(&cut);
             let mut spans = vec![Span::styled(cut, skin.style(tone))];
             if used < width {
@@ -4558,9 +3707,6 @@ impl App {
         }
         let rows = self.page_rows.get().max(1);
         let total = self.document.borrow().len();
-        // The pager speaks the reader's offset, and a click pinned a window
-        // instead: turn it into the offset of the rows on screen so the page
-        // the reader asks for is the one they see.
         if let Some((start, fill)) = self.pinned.take() {
             self.scroll = total.saturating_sub(start.saturating_add(rows.saturating_sub(fill)));
         }
@@ -4583,10 +3729,6 @@ impl App {
     }
 
     /// The bottom pagination bar: first, previous, page number, next, last.
-    ///
-    /// Chat measures pages from its document and scroll; Trajectory from its
-    /// event body and tail offset. The bar uses the status row, so it costs no
-    /// transcript line.
     fn pager_line(&self, width: usize, skin: Skin) -> Option<Line<'static>> {
         let (total, rows, start) = if let Some(pane) = self.trajectory.as_ref() {
             let rows = pane.view_rows.get().max(1);
@@ -4654,20 +3796,11 @@ impl App {
     }
 
     /// The last status, wrapped to the frame it is painted into.
-    ///
-    /// A command's answer is a sentence most of the time and a reference list
-    /// when the reader asked for one, so the notice wraps instead of being cut:
-    /// `/help` and `?` are only useful when every row they name is on
-    /// screen. The caller caps how many rows it will spend.
     fn status_rows(&self, width: usize) -> Vec<String> {
         status_rows(self.status.as_ref(), width)
     }
 
     /// How many approvals the open session is waiting on.
-    ///
-    /// One card asks for one verdict, so the count is what its foot states
-    /// beside the approval it belongs to: a reader who settles this one is told
-    /// another waits behind it instead of meeting a second card as a surprise.
     fn pending_approval_count(&self) -> usize {
         self.session
             .as_ref()
@@ -4683,12 +3816,6 @@ impl App {
     }
 
     /// The queue dock: the lines the reader typed while a turn was running.
-    ///
-    /// The desktop keeps those lines in its queue dock above the composer
-    /// instead of starting a second execution, and the terminal draws the same
-    /// inbox in the same place. It is client state, not projection state: the
-    /// Host journals the turns it accepted, so a line waiting here is text the
-    /// reader has not sent yet.
     fn queue_lines(&self, width: usize) -> Vec<String> {
         let (rows, slots) = queue_block(
             &self.queue,
@@ -4701,12 +3828,6 @@ impl App {
     }
 
     /// The composer rows and the row and column the terminal cursor sits on.
-    ///
-    /// The rail of attached pictures comes first, then the words: the rail is
-    /// where the window's composer draws its tiles, so the row a reader looks
-    /// at while typing says what the turn will carry. The cursor's row counts
-    /// past the rail, so the frame places it with the same arithmetic the card
-    /// height uses.
     fn input_block(&self, width: usize) -> (Vec<String>, (usize, usize)) {
         let mut rows = self.attachment_rail(width);
         let shift = rows.len();
@@ -4722,10 +3843,6 @@ impl App {
     }
 
     /// Attach one picture to the draft, or say why it stays out of it.
-    ///
-    /// Every intake - a clipboard paste, a dropped path and `/attach` - ends
-    /// here, so the ceiling is enforced in one place and the status row always
-    /// answers the same way. Returns whether the picture joined the draft.
     fn attach_picture(&mut self, image: ImageAttachment) -> bool {
         let name = image.name.clone();
         match images::attach(&mut self.attachments, image) {
@@ -4751,10 +3868,6 @@ impl App {
     }
 
     /// Take the last picture off the draft, the composer rail's undo.
-    ///
-    /// The window's rail has a control per tile; a terminal's Backspace on an
-    /// empty composer is the same gesture, and it never eats a word, because a
-    /// composer with words in it is a composer with something else to erase.
     fn detach_last_picture(&mut self) {
         let Some(image) = self.attachments.pop() else {
             return;
@@ -4770,10 +3883,6 @@ impl App {
     }
 
     /// Open one draft picture over the transcript.
-    ///
-    /// The rail names a picture the composer already holds, so the preview is
-    /// read from the attachment itself: no Host query, and no round trip for a
-    /// picture this client just read off the clipboard.
     fn open_draft_picture(&mut self, index: usize) {
         let Some(image) = self.attachments.get(index) else {
             return;
@@ -4785,10 +3894,6 @@ impl App {
     }
 
     /// Open one picture a turn carried, which the timeline only labels.
-    ///
-    /// The row ships a name and a size and never the bytes, so this asks the
-    /// Host for that one picture - the query the window's stored-picture view
-    /// makes - and decodes the data URL it answers with.
     fn open_turn_picture(&mut self, row: usize, index: usize) {
         let Some(session_id) = self.session.as_ref().map(|session| session.session_id) else {
             return;
@@ -4826,14 +3931,6 @@ impl App {
     }
 
     /// Attach the picture the native clipboard holds, if it holds one.
-    ///
-    /// `Ctrl-V` in a terminal cannot deliver binary through bracketed paste -
-    /// the terminal sends text - so this is the one way the chord a window
-    /// uses for pasting can reach a copied picture. The pasteboard read is the
-    /// platform's, which means it is the pasteboard of the machine the
-    /// terminal runs on: over SSH that is the remote one, and a reader who
-    /// copied a picture on their own laptop is told the clipboard holds none
-    /// instead of being left to wonder.
     fn paste_picture(&mut self) {
         let Some(image) = images::clipboard() else {
             self.set_status(
@@ -4846,10 +3943,6 @@ impl App {
     }
 
     /// Attach the picture files one pasted path or `/attach` argument names.
-    ///
-    /// Returns whether every named file joined the draft. A name that is not a
-    /// picture, or one the ceilings refuse, already put its reason in the
-    /// status row; the caller then leaves the line where the reader typed it.
     fn attach_paths(&mut self, paths: &[PathBuf]) -> bool {
         let mut joined = 0usize;
         let mut all = !paths.is_empty();
@@ -4873,10 +3966,6 @@ impl App {
 
     /// The rows the body gets once the composer and every dock around it have
     /// taken theirs.
-    ///
-    /// The frame and the pointer both measure with this: a click is tested
-    /// against the same arithmetic that painted the row under it, even while
-    /// a plan block, a queued line or a question card is up.
     fn body_rows(&self, width: usize, height: usize) -> usize {
         let text_width = transcript_width_for(width, self.sidebar_collapsed);
         let mid_outer = text_width + 2;
@@ -4929,10 +4018,6 @@ impl App {
 
     /// The transcript column: the rows it paints and, for each row, the tool
     /// call that row stands for.
-    ///
-    /// A pane is a document the reader asked to read, so its rows name
-    /// nothing; a timeline row that draws a call does, because the desktop
-    /// opens that call's detail when its row is clicked.
     fn transcript(&self, width: usize, rows: usize) -> (Vec<String>, Vec<Option<usize>>) {
         // A pane answers with the rows it drew and no targets, and it is not
         // the timeline: nothing on it is a document row `/find` could name.
@@ -5004,9 +4089,6 @@ impl App {
         if let Some(pane) = self.federation.as_ref() {
             return quiet(federation_pane(pane, width, rows));
         }
-        // The job pane replaces it the same way: the reader asked what this
-        // Host is running in the background, so the roster is what the body
-        // shows.
         if let Some(pane) = self.jobs.as_ref() {
             return quiet(jobs_pane(pane, width, rows));
         }
@@ -5020,9 +4102,6 @@ impl App {
         if let Some(pane) = self.browser.as_ref() {
             return quiet(browser_pane(pane, width, rows));
         }
-        // The files pane replaces the timeline while it is open, the way the
-        // other panes do: the reader asked to browse the workspace, so the
-        // workspace is what the body shows.
         if let Some(pane) = self.files.as_ref() {
             return quiet(files_pane(pane, width, rows));
         }
@@ -5042,9 +4121,6 @@ impl App {
         if let Some(pane) = self.memory.as_ref() {
             return quiet(memory_pane(pane, width, rows));
         }
-        // A reader who asked for one call sees that call instead of the
-        // timeline: the pane carries its own title row, so the session, the
-        // call's ordinal and the way back stay visible while it scrolls.
         if let Some(index) = self.detail {
             return quiet(detail_pane(
                 self.session.as_ref(),
@@ -5055,17 +4131,9 @@ impl App {
                 self.detail_scroll,
             ));
         }
-        // The timeline is laid out once per change. A frame that only moves
-        // the cursor or scrolls keeps the rows the last one built, so a long
-        // history stops costing a full re-wrap on every keystroke and repaint.
         let key = self.timeline_key(width);
         if self.transcript_key.borrow().as_ref() == Some(&key) {
             let document = self.document.borrow();
-            // The live answer is not a document row - the commit replaces it -
-            // so a cached frame has to append it too. Returning the document
-            // alone drew the tail for exactly one frame (the one whose key
-            // changed when the text arrived) and then dropped it, which is a
-            // reply that exists and never appears.
             let tail = self.live_tail(width, rows);
             let live_rows = tail.as_ref().map_or(0, |(count, _)| *count);
             let doc_rows = rows.saturating_sub(live_rows);
@@ -5102,11 +4170,6 @@ impl App {
         self.image_hits.borrow_mut().clear();
         let skin = self.skin;
         match &self.session {
-            // No session is the same card with the other first fact: the
-            // folder still names where a turn would run, and the key that
-            // opens one is the answer to "why is nothing here?".
-            // The session the reader opened is still being read: say so
-            // instead of drawing the previous chat's rows under a new title.
             None if self.loading.is_some() => lines.extend(targets(
                 wrap("… ", "loading this session's history", width),
                 None,
@@ -5116,15 +4179,6 @@ impl App {
                 None,
             )),
             Some(session) => {
-                // One timeline: a tool call belongs between the user turn that
-                // caused it and the assistant text that follows, so the
-                // transcript orders by committed time rather than by kind. Every
-                // row of a call names the call it draws: the name, a failed
-                // output or a changed patch row all open the same detail pane
-                // the desktop opens.
-                // Stored order wins over the clock: every message keeps its
-                // position, and a call is drawn after the assistant turn that
-                // opened it, not wherever its timestamp happens to sort.
                 let mut entries: Vec<RowEntry<'_>> = Vec::new();
                 for (index, message) in session.messages.iter().enumerate() {
                     entries.push((index, 0, message.at, Entry::Message(message), None));
@@ -5151,9 +4205,6 @@ impl App {
                 } else {
                     format!("{:.1}s", patch_ms as f64 / 1000.0)
                 };
-                // The calls a turn's own timeline places are drawn by the
-                // message that owns them, in plan order; their anchored rows
-                // are skipped so nothing is painted twice.
                 let planned_calls = calls_on_plan(session);
                 for (message_index, _, _, entry, hit) in entries {
                     match entry {
@@ -5192,18 +4243,9 @@ impl App {
                                     None,
                                 );
                             }
-                            // The context the harness auto-injected is what the
-                            // request that answered this prompt carried, so it
-                            // sits above the prompt the way the window draws
-                            // it. One disclosure per source, opened by a click
-                            // on any of its rows.
                             if message.role == MessageRole::User {
                                 let key = session.loaded_from as usize + message_index;
                                 for (slot, injection) in message.injections.iter().enumerate() {
-                                    // An empty persona block is a dedup
-                                    // reference: resolve it back to the last
-                                    // stored persona so the event still shows
-                                    // the text the model received.
                                     let content = if injection.kind == "persona"
                                         && injection.content.is_empty()
                                     {
@@ -5228,20 +4270,11 @@ impl App {
                                 // A checkpoint is a rule, not a speaker.
                                 (true, _) => lines
                                     .extend(targets(checkpoint_rows(&message.text, width), None)),
-                                // The user's own words sit in the raised bubble
-                                // the design draws under the name. The pictures
-                                // the turn carried ride above it, the way the
-                                // window draws its attachment row above the
-                                // bubble: the picture is what the turn opened
-                                // with, and the prompt reads under it.
                                 (false, MessageRole::User) => {
                                     if !message.images.is_empty() {
                                         let rows = images::turn_rows(&message.images, width);
                                         let global = session.loaded_from as usize + message_index;
                                         for (slot, row) in rows.into_iter().enumerate() {
-                                            // A row that names one picture opens
-                                            // that picture; the folded "+N more"
-                                            // row names several and opens none.
                                             if slot < message.images.len() {
                                                 self.image_hits
                                                     .borrow_mut()
@@ -5272,15 +4305,6 @@ impl App {
                                     {
                                         lines.push((note, None));
                                     }
-                                    // The turn's own order, when the record
-                                    // carries it: the window draws a Think row,
-                                    // the text it wrote, a call, the next Think
-                                    // row, and the terminal paints the same
-                                    // segments in the same order. A row written
-                                    // before the timeline existed carries none,
-                                    // and the older reading - one Thinking block
-                                    // above the answer, its calls on their own
-                                    // rows - is what there is.
                                     let row = session.loaded_from as usize + message_index;
                                     let changes = || {
                                         card_inset(
@@ -5295,9 +4319,6 @@ impl App {
                                         )
                                     };
                                     if message.parts.is_empty() {
-                                        // Reasoning is a disclosure in place:
-                                        // the header toggles, the body opens
-                                        // under it.
                                         let key = (row, 0);
                                         let expanded = self.expanded_think.borrow().contains(&key);
                                         push_thinking(
@@ -5310,10 +4331,6 @@ impl App {
                                             width,
                                             skin,
                                         );
-                                        // The closing apply-changes card sits
-                                        // between the calls and the answer that
-                                        // summarises them, exactly where the
-                                        // design puts it.
                                         if !changes_emitted
                                             && !files.is_empty()
                                             && seen_calls >= session.tool_calls.len()
@@ -5377,10 +4394,6 @@ impl App {
                                                         self.fold_steps,
                                                         &self.expanded_folds,
                                                     );
-                                                    // The apply-changes card
-                                                    // belongs between the calls
-                                                    // and the answer that
-                                                    // summarises them.
                                                     if !changes_emitted
                                                         && !files.is_empty()
                                                         && seen_calls >= session.tool_calls.len()
@@ -5401,10 +4414,6 @@ impl App {
                                                         skin,
                                                     );
                                                 }
-                                                // A call the window draws here
-                                                // is drawn here too, instead of
-                                                // on the anchored row above the
-                                                // answer.
                                                 MessagePart::Tool(step) => {
                                                     let Some(index) =
                                                         call_index(session, message, step)
@@ -5444,9 +4453,6 @@ impl App {
                             lines.push((String::new(), None));
                         }
                         Entry::Tool(call) => {
-                            // A call the turn's own timeline placed is drawn
-                            // between the rows that surround it; its anchored
-                            // row must not draw it a second time.
                             if hit.is_some_and(|index| planned_calls.contains(&index)) {
                                 continue;
                             }
@@ -5519,11 +4525,6 @@ impl App {
                                 None,
                             ));
                         }
-                        // A Host drain/restart interrupts executions that the
-                        // reader did not fail: three restarts would otherwise
-                        // paint three identical red rows over the transcript.
-                        // The task board and the execution detail still carry
-                        // the fact for anyone diagnosing it.
                         ExecutionStatus::Interrupted => {}
                         ExecutionStatus::Queued | ExecutionStatus::Running => {
                             let live = self.live.as_ref().filter(|live| {
@@ -5567,9 +4568,6 @@ impl App {
                 }
             }
         }
-        // The document is kept for `/find`: the rows the reader searches are
-        // exactly the rows this frame painted, so a hit names a row of the
-        // screen rather than a row of some other wrapping.
         let tail = self.live_tail(width, rows);
         let live_rows = tail.as_ref().map_or(0, |(count, _)| *count);
         let doc_rows = rows.saturating_sub(live_rows);
@@ -5585,10 +4583,6 @@ impl App {
         self.body_fill.set(fill);
         *self.card_styles.borrow_mut() = paints.into_iter().collect();
         *self.transcript_key.borrow_mut() = Some(key);
-        // Paint the document this frame just built, then keep it for the
-        // cached frames and for `/find`. `RefCell::replace` hands back the
-        // PREVIOUS rows, so a first frame - or the frame a commit lands on -
-        // painted the transcript as it stood before the change.
         let mut window = match pin {
             Some(_) => window_at(&lines, doc_rows, start, fill),
             None => window_rows(&lines, doc_rows, self.scroll),
@@ -5603,13 +4597,6 @@ impl App {
 
     /// The live answer as the tail block a running turn paints, with its row
     /// count.
-    ///
-    /// One gate for both the rebuilt and the cached frame: the text belongs to
-    /// the open session's live execution, it is not the document's, and a
-    /// reader who scrolled back is not shown it (the tail is the newest row).
-    /// The block is bounded to the rows the frame can paint ([`stream_rows`]),
-    /// so a reply that streams past the screen keeps its newest lines visible
-    /// instead of vanishing until the turn commits.
     fn live_tail(&self, width: usize, rows: usize) -> Option<(usize, Vec<String>)> {
         let live = self.live.as_ref().filter(|live| {
             (!live.text.is_empty() || !live.reasoning.trim().is_empty())
@@ -5633,11 +4620,6 @@ impl App {
     }
 
     /// A fingerprint of everything the timeline's rows are built from.
-    ///
-    /// Identities, lengths and states only - never the text itself - so a
-    /// long history costs a walk over its rows rather than another layout.
-    /// A commit, a status change, grown streaming text or a resolved approval
-    /// all move the fingerprint; a cursor move, a scroll or a repaint do not.
     fn timeline_key(&self, width: usize) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -5647,10 +4629,6 @@ impl App {
             Some(session) => {
                 1u8.hash(&mut hasher);
                 session.session_id.hash(&mut hasher);
-                // The projection's version moves on every committed event, and
-                // a foreign store change installs a bumped version, so the
-                // counts plus the version identify the rows without walking
-                // a long history on every frame.
                 session.version.hash(&mut hasher);
                 session.loaded_from.hash(&mut hasher);
                 session.messages.len().hash(&mut hasher);
@@ -5678,11 +4656,6 @@ impl App {
 
     /// Move the composer between sessions, storing the old draft and loading
     /// the new one.
-    ///
-    /// The guard is the session identity: a refresh that keeps the same chat
-    /// must not overwrite what the reader is typing with the stored draft. The
-    /// store is written when the switch happens, so a draft survives a quit
-    /// even if the process is closed before the next frame.
     fn sync_draft_session(&mut self) {
         let active = self.current_session();
         if self.draft_session == active {
@@ -5750,10 +4723,6 @@ impl App {
         // A reveal numbers a row of the conversation that was open, so the bar
         // it drew means nothing in the next one.
         self.focus = None;
-        // A call index belongs to the session that made it, so switching
-        // sessions returns to the transcript instead of opening another
-        // session's call under the same number. The question card is the same
-        // kind of row: it belongs to the call that asked it.
         self.close_detail();
         self.question = None;
         self.question_dismissed = None;
@@ -5763,23 +4732,12 @@ impl App {
         // The window a click pinned belongs to the session that was open.
         self.pinned.set(None);
         self.refresh_session();
-        // Coming back to the chat a pursuit was armed in picks the rounds up at
-        // once: the loop waits for an idle turn to ask the Host, and a session
-        // the reader just opened has no turn to wait for. A goal whose pursuit
-        // did not survive - a restarted terminal, or one opened on yesterday's
-        // goal - stays idle and shows the verb instead of spending a round the
-        // reader did not ask for.
         if self.current_session() != before {
             self.pursue_goal();
         }
     }
 
     /// Open the session a completion row names, the `@` card's own gesture.
-    ///
-    /// The picker ranks titles the client already holds, so the id is resolved
-    /// against that snapshot: it names a row `/sessions` would also have
-    /// offered, and a stale id is reported rather than silently opening the
-    /// nearest chat.
     fn open_session(&mut self, id: &str) {
         let Some(index) = session_index(&self.sessions, id) else {
             self.set_status(
@@ -5830,10 +4788,6 @@ impl App {
 
     /// Open the session a click on the rail names, or the call a click on a
     /// transcript row names.
-    ///
-    /// The pointer arrives in screen cells. The rail's rows address a session;
-    /// the transcript's rows address a tool call, the way the desktop's do,
-    /// while its prose and blank rows address nothing.
     fn click(&mut self, row: usize, column: usize) {
         // An open picture is modal the way the turn rail's hover card is not: it
         // was opened by a click, so the next click anywhere puts it away.
@@ -5845,9 +4799,6 @@ impl App {
         if self.click_picker(row) {
             return;
         }
-        // The approval card stands above the list, and its rows name the
-        // verdict that stands on each of them: a click on one decides the
-        // request exactly as Enter on the highlight does.
         if self.click_approval(row) {
             return;
         }
@@ -5856,9 +4807,6 @@ impl App {
         if self.click_menu(row) {
             return;
         }
-        // The composer's picture rail: a click on one attached picture opens it,
-        // the way the window's tile opens its own. The rail draws above the
-        // words, so the row a reader clicked is the picture's place on it.
         if let Some(top) = self.rail_at.get()
             && let Some(index) = row.checked_sub(top)
             && index < self.attachments.len().min(images::RAIL_ROWS)
@@ -5900,9 +4848,6 @@ impl App {
                 return;
             }
         }
-        // A queue row's right-aligned button steers that one line. The frame
-        // records where it painted each button, so a click names the same row
-        // the reader saw even while the queue above it is moving.
         if let Some(top) = self.queue_at.get() {
             let slots = self.queue_slots.borrow().clone();
             if let Some(&(_, _, _, index)) = slots.iter().find(|&&(offset, start, end, _)| {
@@ -5925,11 +4870,6 @@ impl App {
                 return;
             }
         }
-        // A trajectory tool group opens or closes in place: every row of the
-        // call and its result names the same group. Opening one asks the Host
-        // for the call's record - the pane was drawing the timeline's preview,
-        // which omits a settled call's output - so an expanded result shows
-        // what the tool returned instead of the marker standing in for it.
         if self.trajectory.is_some()
             && let Some(key) = self.trajectory_tool_hit(row)
         {
@@ -5971,10 +4911,6 @@ impl App {
                 return;
             }
         }
-        // The rail's rows name sessions and the brand, and the frame that
-        // painted them is the only thing that knows which is which: a row it
-        // recorded as carrying no name - a heading, the column's air - answers
-        // a click with nothing.
         if let Some(sidebar) = rail_width_for(width, self.sidebar_collapsed)
             && column >= 1
             && column <= sidebar
@@ -6022,9 +4958,6 @@ impl App {
                 return;
             }
         }
-        // The transcript card's last two cells are the turn rail: a click on
-        // a mark scrolls the turn it marks to the top, the way the GUI's turn
-        // navigator does.
         let text_width = transcript_width_for(width, self.sidebar_collapsed);
         let content_width = text_width.saturating_sub(TURN_RAIL);
         let middle_left = rail_width_for(width, self.sidebar_collapsed).map_or(0, |rail| rail + 3);
@@ -6053,11 +4986,6 @@ impl App {
         ) else {
             return;
         };
-        // A reasoning disclosure owns its rows: clicking the header or the
-        // body opens or closes it in place. The transcript is laid out at the
-        // writing width, the card width less the turn rail: using the full
-        // inner width here would rebuild different wrapping and shift every
-        // hit by a row.
         let content_width =
             transcript_width_for(width, self.sidebar_collapsed).saturating_sub(TURN_RAIL);
         let fill = self.body_fill.get();
@@ -6073,9 +5001,6 @@ impl App {
                 }
                 drop(expanded);
                 *self.transcript_key.borrow_mut() = None;
-                // The disclosure's rows are laid down one after another, so
-                // its header is the earliest row still naming it - and the
-                // header is what the reader keeps in view.
                 let mut top = doc;
                 while let Some(previous) = top.checked_sub(1) {
                     if self.think_hits.borrow().get(&previous).copied() != Some(key) {
@@ -6122,10 +5047,6 @@ impl App {
         let Some(index) = hit else {
             return;
         };
-        // A folded run's summary row opens the run instead of a call. The
-        // summary can wrap, and every row of it names the same run, so the run
-        // is pinned at the summary's first row: the steps open under the row
-        // the reader clicked instead of pushing it out of the window.
         if let Some(anchor) = index.checked_sub(FOLD_BASE) {
             self.expanded_folds.insert(anchor);
             *self.transcript_key.borrow_mut() = None;
@@ -6140,9 +5061,6 @@ impl App {
             }
             return;
         }
-        // The card's own top is measured on the frame the reader clicked,
-        // before the toggle lays a different document out: the record opens
-        // where the pointer found the card, not where the new document puts it.
         let card = self.card_top(offset).zip(doc);
         let open = self.call_open(index);
         let Some((top, doc)) = card else {
@@ -6150,9 +5068,6 @@ impl App {
             return;
         };
         let screen = offset.saturating_sub(doc.saturating_sub(top));
-        // An open record's header and border fold it back; its input and
-        // output are the content the reader opened it to read, and a click in
-        // them must not close what it is reading.
         if open && offset > screen + 1 {
             return;
         }
@@ -6173,23 +5088,6 @@ impl App {
     }
 
     /// Keep the row the reader clicked on the row they clicked it on.
-    ///
-    /// The timeline is anchored to its newest row, so a disclosure that grows
-    /// pushes the row it was opened from up and out of the window - the record
-    /// the reader asked for moves away instead of opening under the pointer.
-    /// A scroll offset cannot hold a row in place: it is measured from the
-    /// document's end, so it saturates at the tail (and at the head of a chat
-    /// shorter than the record), and a click near the end of the transcript
-    /// landed the record at the window's foot or jumped the chat to its last
-    /// page rather than staying under the card.
-    ///
-    /// The pin is a window, not an offset: the document row it starts at and
-    /// the blank rows above it. The card keeps the screen row the pointer
-    /// found it on while the record fits under it; a record taller than the
-    /// room below the click moves the card up by exactly the rows it lacks,
-    /// so the record opens in the window instead of running off its foot. A
-    /// fold is the other way round - the document only gets shorter, so the
-    /// card keeps its row and the rows under it come up to meet it.
     fn pin_card(&mut self, index: usize, screen: usize, content_width: usize, grow: bool) {
         // Lay the toggled document out first: the record's rows are what the
         // click added, and the room the card needs is read from them.
@@ -6199,9 +5097,6 @@ impl App {
         let Some(top) = document.iter().position(|(_, hit)| *hit == Some(index)) else {
             return;
         };
-        // A card's rows all name the call they draw, so the run from its
-        // first row is the whole card: its edges, its header and the record
-        // the click opened under it.
         let card = document[top..]
             .iter()
             .take_while(|(_, hit)| *hit == Some(index))
@@ -6216,10 +5111,6 @@ impl App {
     }
 
     /// Pin document row `doc` to the window's row `screen`.
-    ///
-    /// A row above the window's first row cannot be shown there, so the
-    /// difference becomes blank rows above the document's first row instead:
-    /// the row still lands on the screen row the pointer found it on.
     fn pin(&mut self, doc: usize, screen: usize) {
         self.pinned.set(Some(if doc >= screen {
             (doc - screen, 0)
@@ -6229,10 +5120,6 @@ impl App {
     }
 
     /// Put the disclosure row `doc` under the window row the reader clicked.
-    ///
-    /// A disclosure's rows all name it, so the click can land anywhere in it:
-    /// its header keeps the screen row the pointer found it on and the rows it
-    /// opens run under it, rather than the chat jumping to the row's page.
     fn pin_row(&mut self, doc: usize, screen: usize, content_width: usize) {
         let _ = self.transcript(content_width, self.page_rows.get().max(1));
         self.pin(doc, screen);
@@ -6240,14 +5127,6 @@ impl App {
 
     /// The document row that opens the card a click on body row `offset` landed
     /// in, or `None` when the frame painted no row there.
-    ///
-    /// A card starts at its own border, so the row above the one the pointer
-    /// hit is where the frame begins: a click on the header, the status line or
-    /// the input box all name the same card, and all of them keep the card whole
-    /// when the record opens under it. The card's top edge is the only row that
-    /// opens with a corner in the first column - a record's own frame opens with
-    /// the card's border, not a corner - so the search walks back to it without
-    /// mistaking a nested frame for the card.
     fn card_top(&self, offset: usize) -> Option<usize> {
         let fill = self.body_fill.get();
         let doc = self
@@ -6265,13 +5144,6 @@ impl App {
 
     /// Route a click to the approval card, and report whether it was the
     /// card's to take.
-    ///
-    /// The frame that painted the card is the only record of which screen row
-    /// carried which verdict, so a click is answered from what the reader saw -
-    /// the same choice Enter sends, through the same commit path. A click on
-    /// the card's edges, its call or its foot names no verdict but is still the
-    /// card's: the rows it covers are covered, so nothing else may answer for
-    /// them.
     fn click_approval(&mut self, row: usize) -> bool {
         let Some(paint) = self.approval_paint.get() else {
             return false;
@@ -6294,11 +5166,6 @@ impl App {
 
     /// Route a click to the open choice list, and report whether it was the
     /// list's to take.
-    ///
-    /// The list is drawn as the rows above the composer, so a pointer on one of
-    /// them means the choice that row paints - the same choice Enter commits.
-    /// A click outside the list's rows leaves it open and answers `false`, so
-    /// the rail beside it still opens a session.
     fn click_picker(&mut self, row: usize) -> bool {
         if self.picker.is_none() {
             return false;
@@ -6313,34 +5180,18 @@ impl App {
         };
         if let Some(index) = list_offset(row, top, 1, start, visible, shown) {
             picker.select(index);
-            // The commit reads the highlight, so the two gestures share one
-            // path: a pick is the choice the row names, not a second code path
-            // that could resolve it differently.
             self.commit_picker();
             return true;
         }
-        // A click on the list's title or its key line names no choice, but it
-        // is still the list's: the transcript under it has no row there to
-        // open, and the list must not close under a reader who missed a row.
         row >= top
     }
 
     /// Route a click to the open completion popup, and report whether it was
     /// the popup's to take.
-    ///
-    /// The card the popup was painted as names the candidate standing on each
-    /// of its rows, so a pointer means the row the reader saw - the same row
-    /// the arrow keys land on and Enter accepts. A click on the card's title,
-    /// on a heading or on its key row names no candidate but is still the
-    /// card's: it answers `true` and nothing under it opens, because the rows
-    /// it covers are covered by the card.
     fn click_menu(&mut self, row: usize) -> bool {
         if !self.menu.open() {
             return false;
         }
-        // The frame that painted the card is the only thing that knows which
-        // screen row carried which candidate, so the click is answered from
-        // that record and from nothing else.
         let (slot, covered) = {
             let painted = self.menu_slots.borrow();
             let Some((top, slots)) = painted.as_ref() else {
@@ -6355,18 +5206,11 @@ impl App {
             return covered;
         };
         self.menu.select(index);
-        // The accept reads the highlight, so the two gestures share one path:
-        // a pick is the row the pointer named, not a second code path that
-        // could resolve it differently.
         self.accept();
         true
     }
 
     /// Ask for the reader's own editor on the prompt as it stands.
-    ///
-    /// The text is written to a file by the loop that owns the terminal, so
-    /// this only records the request: a key handler that blocked on a program
-    /// the reader is typing into would be the wrong side of the redraw.
     fn edit_composer(&mut self) {
         self.edit_request = Some(self.input.clone());
         self.set_status(Level::Info, "opening the editor the reader configured");
@@ -6381,45 +5225,18 @@ impl App {
             self.current_session(),
             self.uncertain_send.is_some()
         ));
-        // A turn may be pictures alone: the window sends an attachment with no
-        // words, and the Host accepts one (its text check is "empty AND no
-        // pictures"). A draft with neither is not a turn.
         if text.is_empty() && self.attachments.is_empty() {
             return;
         }
-        // Every submitted line is recalled with Up/Down, commands included:
-        // retyping a slash line is the same nuisance as retyping a turn. A
-        // picture-only turn has no line to recall.
         if !text.is_empty() {
             self.history.record(&text);
         }
-        // A terminal opened on a folder with no session still has to take the
-        // first line it is given: the desktop's window starts a conversation
-        // from the message the reader sends, so the terminal creates the
-        // session it is about to send into rather than answering that first
-        // message with a chord to press first. A slash line is not a turn - it
-        // configures a session - so it is left to the parser below.
-        //
-        // The line goes into a chat the reader already has whenever there is
-        // one: a launch that mints a chat here is what put a fresh row at the
-        // top of the list for every start whose first line arrived before the
-        // projection did. Only a workspace with no chat at all creates one, and
-        // then a create that is not adopted leaves the prompt where the reader
-        // typed it instead of letting the next Enter mint a second chat. The
-        // new chat is left untitled, so the Host names it from this first
-        // prompt once the turn runs (`Session::title_from`), exactly as the
-        // window's own first send does.
         if !text.starts_with('/') && !self.open_or_create_session() {
             return;
         }
         // A slash line changes the session's configuration; it is never sent
         // to the model, the way the desktop's own commands are not.
         if let Some(command) = SlashCommand::parse(&text) {
-            // A skill's gesture is a `/name` line too, and the send path - not
-            // this parser - is what loads it: the token leaves the request and
-            // the manifest's instructions ride in the same turn. So a line no
-            // command owns, whose name the catalogue registers, is a turn -
-            // exactly the line the completion list's skill row inserted.
             if let SlashCommand::Unknown(_) = command
                 && invoked_skill(&text, &self.catalogue.skills).is_some()
             {
@@ -6434,10 +5251,6 @@ impl App {
     }
 
     /// Send the composer's draft: the words, and the pictures attached to it.
-    ///
-    /// The pictures are taken off the draft only when the send is accepted. A
-    /// refusal puts them back where the reader attached them, so a retry is the
-    /// same turn instead of a turn that quietly lost its pictures.
     fn send_draft(&mut self, text: &str) -> bool {
         let pictures = std::mem::take(&mut self.attachments);
         let accepted = self.deliver(text, &pictures);
@@ -6452,11 +5265,6 @@ impl App {
     /// Send one line to the open session, or hold it in the queue while a turn
     /// runs. Returns whether the Host (or the queue) took it; a refusal leaves
     /// the caller's text in place so a retry is possible.
-    ///
-    /// `pictures` are the images the line carries, empty for a text-only turn.
-    /// The composer and the question card both end here: a choice the reader
-    /// picked becomes the same text as one they typed, so the two gestures
-    /// share one send path rather than two that could drift apart.
     fn deliver(&mut self, text: &str, pictures: &[ImageAttachment]) -> bool {
         if self.uncertain_send.is_some() {
             // Reattach and replay the uncertain turn with its key.
@@ -6474,14 +5282,6 @@ impl App {
             self.set_status(Level::Error, "no session to send to; Ctrl-T creates one");
             return false;
         };
-        // The desktop holds the lines typed during a turn in its queue dock
-        // rather than starting a second execution; the terminal keeps the same
-        // inbox and sends the head of it when the Host reports the session idle.
-        // The projection can keep a turn Running after the Host has already
-        // finished it (a page cached before the last event, a restarted Host).
-        // HostStatus is workspace-wide and authoritative, so an empty count is
-        // proof that nothing is running: the line goes out instead of waiting
-        // in a queue no turn will ever drain.
         let host_idle = self
             .host
             .as_ref()
@@ -6500,9 +5300,6 @@ impl App {
             self.queue.len(),
             text.len()
         ));
-        // A quick second Enter can beat the first turn's projection update.
-        // The pending execution record and the Host's own active count both
-        // make that second line wait instead of racing the running turn.
         if queue_before_sending(self.busy(), host_idle, host_busy, awaiting) {
             if !self.queue.push(session_id, text, pictures) {
                 self.set_status(
@@ -6541,9 +5338,6 @@ impl App {
                 self.pinned.set(None);
                 self.scroll = 0;
                 self.refresh_all();
-                // A turn that is parked on an approval has not reached the
-                // model yet; saying so is the difference between "nothing
-                // happened" and "press ^Y".
                 let pending = self.session.as_ref().is_some_and(|session| {
                     session.executions.iter().any(|execution| {
                         matches!(execution.status, ExecutionStatus::WaitingApproval)
@@ -6576,10 +5370,6 @@ impl App {
 
     /// Open the card the newest `ask_user` call left unanswered, or put it
     /// away once the reader's own turn answered it.
-    ///
-    /// The projection decides, not an event: the call's arguments are the
-    /// questions, and a user message after the call is the answer - the same
-    /// two facts the desktop settles its card on.
     fn sync_question(&mut self) {
         let Some(session) = self.session.as_ref() else {
             self.question = None;
@@ -6610,11 +5400,6 @@ impl App {
     }
 
     /// The card's keys, while it is open and the prompt is empty.
-    ///
-    /// Returns whether the card consumed the key. An empty prompt is the
-    /// reader's focus on the card; the moment anything is typed the composer
-    /// takes every key back, so a reader answering in their own words is never
-    /// competing with a highlight.
     fn question_key(&mut self, key: &Key) -> bool {
         if self.question.is_none() || !self.input.is_empty() {
             return false;
@@ -6632,9 +5417,6 @@ impl App {
                 }
                 true
             }
-            // A digit moves the highlight instead of picking: a reader typing
-            // the first character of an answer must never send one it did not
-            // choose, so the pick always takes one more key press.
             Key::Char(digit) if digit.is_ascii_digit() => {
                 if let Some(card) = self.question.as_mut() {
                     card.jump(*digit);
@@ -6679,10 +5461,6 @@ impl App {
     }
 
     /// Move to the next step, or send the answers when this was the last one.
-    ///
-    /// A multi-select step with no pick is refused, the way the desktop's own
-    /// Next button stays disabled until the reader picks something: an empty
-    /// step would tell the model nothing about the question it asked.
     fn advance_question(&mut self) {
         let blocked = match self.question.as_ref() {
             Some(card) => {
@@ -6703,10 +5481,6 @@ impl App {
     }
 
     /// Send every step's picks as one message and put the card away.
-    ///
-    /// The answers are the desktop's own shape, so the model receives the same
-    /// text whichever interface asked. A line the Host refuses brings the card
-    /// back with its picks: retyping an answer is worse than it waiting.
     fn settle_question(&mut self) {
         let Some(card) = self.question.take() else {
             return;
@@ -6722,10 +5496,6 @@ impl App {
     }
 
     /// Put the card away without answering it.
-    ///
-    /// The transcript keeps the tool call, so the questions stay readable, and
-    /// the reader can answer in their own words; `/questions` brings the card
-    /// back while the call is still unanswered.
     fn dismiss_question(&mut self) {
         let Some(card) = self.question.take() else {
             return;
@@ -6757,11 +5527,6 @@ impl App {
 
     /// Run one configuration command against the Host.
     fn run_command(&mut self, command: SlashCommand) {
-        // A command that opens a document replaces whatever document is open.
-        // The body is one column, so a pane left behind a newer one would come
-        // back - stale - when the newer one closed. The invariant lives here so
-        // every opening command inherits it, rather than each one remembering
-        // the full list of panes.
         if command.opens_pane() {
             self.close_panes();
         }
@@ -6775,9 +5540,6 @@ impl App {
             // The prompt goes to the reader's own editor, which is a change to
             // client state only: nothing is sent until Enter sends it.
             SlashCommand::Editor => self.edit_composer(),
-            // A typed path resolves the way a pasted one does: `~`, quotes,
-            // `file://` and escaped spaces are the same names a drag produces,
-            // so one resolver serves both doors into the draft.
             SlashCommand::Attach(argument) => {
                 let (paths, _) = images::split_paste(&argument);
                 if paths.is_empty() {
@@ -6802,10 +5564,6 @@ impl App {
                 self.set_status(Level::Error, unknown_line(&head));
             }
             SlashCommand::Usage(usage) => self.set_status(Level::Error, usage),
-            // The three commands whose argument is one of a fixed set answer a
-            // reader who typed only the command with a list. The desktop opens
-            // a picker for each of them; a terminal's names-in-a-row asked the
-            // reader to retype one, which is the work a list should do.
             SlashCommand::Model(None, _) => self.open_picker(picker::Kind::Model),
             SlashCommand::Model(Some(provider), Some(model)) => self.configure(
                 SessionConfigChange {
@@ -6831,9 +5589,6 @@ impl App {
             ),
             SlashCommand::Permission(None) => self.open_picker(picker::Kind::Permission),
             SlashCommand::Permission(Some(permission)) => {
-                // The menu offers only the modes the contract names; a typo is
-                // answered here instead of being sent as a permission the
-                // Host would have to refuse.
                 if !PERMISSION_MODES.contains(&permission.as_str()) {
                     self.set_status(
                         Level::Error,
@@ -6860,11 +5615,6 @@ impl App {
                 |config| config.plan_mode == plan,
             ),
             SlashCommand::PlanTask(task) => {
-                // The desktop's `/plan <task>` enters plan mode AND sends the
-                // task, so the model receives a plan-first request rather than
-                // a mode switch the reader has to send again. A terminal with
-                // no session yet opens the newest one, or creates the chat it
-                // is about to configure when the workspace has none.
                 if !self.open_or_create_session() {
                     return;
                 }
@@ -6933,9 +5683,6 @@ impl App {
             }
             SlashCommand::Steps => {
                 self.fold_steps = !self.fold_steps;
-                // The transcript's rows are built once per change; folding the
-                // steps is one, so the timeline is laid out again rather than
-                // left as the cached frame the last commit drew.
                 *self.transcript_key.borrow_mut() = None;
                 let state = if self.fold_steps {
                     "folded"
@@ -6963,12 +5710,6 @@ impl App {
     }
 
     /// The MCP servers this Host's build connected, and what each offers.
-    ///
-    /// The roster is the Host's, not this client's guess: the query is asked
-    /// again here so a server an operator fixed in the settings a moment ago is
-    /// reported from the Host's pool rather than from the copy this client
-    /// fetched when it attached. Every state the desktop pane distinguishes is
-    /// named: disabled, connected with its tools, or not connected and why.
     fn mcp_command(&mut self, argument: Option<&str>) {
         match self.client.catalogue() {
             Ok(catalogue) => self.catalogue = catalogue,
@@ -7018,12 +5759,6 @@ impl App {
     /// The capabilities this workspace holds: the approval mode the open
     /// session runs under, and the servers that carry the tools a model can
     /// call.
-    ///
-    /// The roster is the Host's, so the catalogue is asked again here rather
-    /// than trusting the copy this client fetched when it attached: a server an
-    /// operator fixed in the settings a moment ago is reported from the pool.
-    /// The pane is a listing, not an authorisation - the mode and the gates
-    /// decide what a turn may do, and this screen only says what they say.
     fn capabilities_command(&mut self) {
         match self.client.catalogue() {
             Ok(catalogue) => self.catalogue = catalogue,
@@ -7100,12 +5835,6 @@ impl App {
     }
 
     /// The skills this build registered, and what each one does.
-    ///
-    /// The catalogue is asked again, like the MCP roster beside it: the rows the
-    /// `/` list ranks and the gesture a turn resolves are one resolution, so a
-    /// skill installed while the terminal was open is listed from the Host
-    /// rather than from the copy this client attached with. A workspace that
-    /// installed none says so; the desktop palette draws no section for it.
     fn skills_command(&mut self, argument: Option<&str>) {
         match self.client.catalogue() {
             Ok(catalogue) => self.catalogue = catalogue,
@@ -7123,9 +5852,6 @@ impl App {
             self.set_status(Level::Info, skills_preview(skills));
             return;
         };
-        // One exact name opens the skill; anything else is a search of the
-        // palette's own kind, because a reader remembers a name but may only
-        // half-remember what it does.
         if let Some(skill) = skills
             .iter()
             .find(|skill| skill.name.eq_ignore_ascii_case(filter))
@@ -7168,11 +5894,6 @@ impl App {
 
     /// The session's token buckets, with the exact figures the desktop's token
     /// dialog prints under its usage pill.
-    ///
-    /// The figures are summed from the projection, not counted here: every
-    /// assistant row the Host committed carries the usage its turn reported, so
-    /// a client that attached after the turn reads the same total a client that
-    /// watched it does.
     fn usage_command(&mut self) {
         let Some(session) = self.session.as_ref() else {
             self.set_status(Level::Error, "no session to total");
@@ -7203,13 +5924,6 @@ impl App {
 
     /// Open or descend the Files pane: the terminal's form of the desktop's
     /// Workspace Files browser.
-    ///
-    /// One query answers both a directory and a file, so the Host's root stays
-    /// the only thing a path is resolved against: this client never joins a path
-    /// itself, and a file the desktop editor refuses for being binary or
-    /// oversized is refused here by the same rule. The report is asked for on
-    /// every call rather than cached, because a turn writes files while the
-    /// reader is browsing.
     fn files_command(&mut self, argument: Option<&str>) {
         let path = argument.map(str::trim).unwrap_or_default();
         match self.client.files(path) {
@@ -7243,11 +5957,6 @@ impl App {
     }
 
     /// Walk the highlighted row, or scroll a document.
-    ///
-    /// The pane clamps both: a selection never points past the last row of a
-    /// directory that shrank under it, and a short file never scrolls away from
-    /// its first line. A listing walks one row per arrow key, so every row
-    /// between two presses is one the reader passed rather than skipped.
     fn move_files(&mut self, delta: isize) {
         let Some(pane) = self.files.as_mut() else {
             return;
@@ -7289,13 +5998,6 @@ impl App {
     }
 
     /// Step back out of the Files pane: Escape climbs one directory.
-    ///
-    /// The reader navigates a tree, so leaving a directory has to mean the one
-    /// above it before it can mean leaving the pane - otherwise a walk two levels
-    /// deep costs the whole browser. The Host root is its own parent, so that is
-    /// where Escape keeps its old meaning and closes the pane. The row the reader
-    /// came out of keeps the cursor when the parent lists it, so climbing reads
-    /// the way a file manager's "up" does.
     fn escape_files(&mut self) {
         let Some(path) = self.files.as_ref().map(|pane| pane.report.path.clone()) else {
             return;
@@ -7330,13 +6032,6 @@ impl App {
 
     /// Open or walk the Diff pane: the terminal's form of the desktop Diff
     /// tab.
-    ///
-    /// No argument asks the Host what the working copy changed; a path asks for
-    /// that file's comparison. The query is sent on every call rather than
-    /// cached, because a turn writes files while the reader is looking at them,
-    /// so the list a reader opens is the list the Host holds now. One pane at a
-    /// time, like `/files`: the reader asked what changed, so whatever they had
-    /// open yields.
     fn diff_command(&mut self, argument: Option<&str>) {
         let path = argument.map(str::trim).unwrap_or_default();
         match self.client.diff(path) {
@@ -7347,9 +6042,6 @@ impl App {
                     view,
                     selection: 0,
                     scroll: 0,
-                    // A typed path names one file's comparison, and no
-                    // argument names the whole working copy: neither is
-                    // narrowed to a folder, so the pane opens at the top.
                     scope: String::new(),
                 });
                 // One pane at a time, like `/files` and `/review`: the reader
@@ -7372,16 +6064,6 @@ impl App {
     }
 
     /// Step back out of the Diff pane: Escape climbs one folder.
-    ///
-    /// The reader navigates a tree - changed paths live in folders - so leaving
-    /// a comparison has to mean the folder that holds it before it can mean
-    /// anything else, and leaving a folder has to mean the one above it.
-    /// Otherwise a reader three levels into a change list pays the whole pane to
-    /// go up one level, which is the bug this climb fixes. The whole change list
-    /// is the one place with nothing above it, so that is where Escape keeps its
-    /// old meaning and closes the pane. The row the reader came out of keeps the
-    /// cursor when the folder's list holds it, so climbing reads the way a file
-    /// manager's "up" does.
     fn escape_diff(&mut self) {
         let Some(pane) = self.diff.as_ref() else {
             return;
@@ -7413,12 +6095,6 @@ impl App {
     }
 
     /// Walk the highlighted change, or scroll a patch.
-    ///
-    /// A listing has rows, so Up and Down walk them and the selection is
-    /// clamped against the rows the pane shows after its folder narrowed them.
-    /// A patch has no rows, so the same keys scroll it. The arrows step one row
-    /// at a time: a change list of four rows must not answer Down with its last
-    /// row and Up with its first.
     fn move_diff(&mut self, delta: isize) {
         let Some(pane) = self.diff.as_mut() else {
             return;
@@ -7466,9 +6142,6 @@ impl App {
     /// toward the live tail. Zero follows the tail again, which is where a
     /// reader who scrolled all the way down expects to land.
     fn scroll_trajectory(&mut self, delta: isize) {
-        // At the first event an upward key asks the timeline for its next
-        // older page. The page is read off the event loop, and the pane stays
-        // at the top of what it holds until the merge lands.
         let at_top = self
             .trajectory
             .as_ref()
@@ -7483,9 +6156,6 @@ impl App {
             .body_len
             .get()
             .saturating_sub(pane.view_rows.get().max(1));
-        // The pane opens at the first event, where `back` is unbounded. A
-        // downward key starts from the top and moves toward the newer end;
-        // an upward key is already there.
         if pane.back == usize::MAX {
             pane.back = if delta < 0 {
                 max.saturating_sub(delta.unsigned_abs())
@@ -7502,10 +6172,6 @@ impl App {
     /// Build the painted event body once per projection, filter and width.
     /// The turn still running in the open session, with the text it has
     /// streamed so far.
-    ///
-    /// A running turn is not in the projection's transcript yet, so without
-    /// this the trajectory body showed only the prompt and the calls that had
-    /// already settled, and said nothing about the turn in progress.
     fn running_turn(&self) -> Option<RunningTurn<'_>> {
         let session = self.session.as_ref()?;
         let execution = session.executions.iter().rev().find(|execution| {
@@ -7696,12 +6362,6 @@ impl App {
     }
 
     /// Open the session's trajectory.
-    ///
-    /// The rows are derived from the projection this client already holds, the
-    /// way the desktop's Trajectory tab is built from the same transcript and
-    /// call records: no query is sent, and a turn that is still running keeps
-    /// appending to the log as its events are committed. One pane at a time,
-    /// like `/detail`.
     fn trajectory_command(&mut self) {
         if self.session.is_none() {
             self.set_status(Level::Info, "no session open — Ctrl-T creates one");
@@ -7746,22 +6406,10 @@ impl App {
     }
 
     /// Read the workspace's durable task board and open the Tasks pane.
-    ///
-    /// The query is asked on every open rather than cached from attach: the
-    /// board is the platform's live record set (a turn's task tools write it
-    /// while this client is attached), and a reader who opened the pane asked
-    /// what is running now. One pane at a time, like `/memory` and `/files`.
-    ///
-    /// The argument names a task, or the word `graph`: the desktop's Tasks pane
-    /// has two views - the board and the graph over it - and a terminal reaches
-    /// the second by naming it, because a terminal has no tab strip to click.
     fn tasks_command(&mut self, argument: Option<&str>) {
         let argument = argument
             .map(str::trim)
             .filter(|argument| !argument.is_empty());
-        // A task id is never the word, so the keywords win over a lookup: the
-        // graph tab and the board's filters are both words a `/tasks` argument
-        // can be, and neither can name a record.
         let graph = argument.is_some_and(|argument| argument.eq_ignore_ascii_case("graph"));
         let filter = argument.and_then(TaskFilter::from_word);
         let id = argument.filter(|_| !graph && filter.is_none());
@@ -7777,9 +6425,6 @@ impl App {
         };
         match self.client.tasks() {
             Ok(report) => {
-                // A reader who re-reads the board without naming a filter is
-                // still looking through the one they chose: the pane is state
-                // the Host query refreshes, not one it resets.
                 let filter = filter
                     .or_else(|| self.tasks.as_ref().map(|pane| pane.filter))
                     .unwrap_or_default();
@@ -7821,14 +6466,6 @@ impl App {
     }
 
     /// Read the node's identity and peer roster and open the Federation pane.
-    ///
-    /// The query is asked on every open rather than cached from attach: a peer
-    /// can be enrolled, revoked or expire while this client is attached, and a
-    /// reader who opened the pane asked who is trusted now. The rows are the
-    /// executor's own view of the node and the peer store, so the peer a
-    /// terminal names and the grants it lists are the ones the desktop's
-    /// Federation tab draws. One pane at a time, like `/tasks` and
-    /// `/extensions`.
     fn federation_command(&mut self) {
         match self.client.federation() {
             Ok(report) => {
@@ -7864,12 +6501,6 @@ impl App {
     }
 
     /// Read the Host browser's page and open the Browser pane.
-    ///
-    /// The page is the one the agent's browser tools left behind: a turn that
-    /// visited a page and read it is what this shows, the same document the
-    /// desktop's Browser tab draws as text. Asking on every open rather than
-    /// caching is what makes a turn's page appear under a client that was
-    /// attached while it ran. One pane at a time, like `/federation`.
     fn browser_command(&mut self) {
         match self.client.browser() {
             Ok(view) => {
@@ -7892,11 +6523,6 @@ impl App {
     }
 
     /// Close every pane the body can show.
-    ///
-    /// The body is one column, so opening a document replaces whatever was
-    /// there. Keeping that invariant in one place is what stops a pane from
-    /// surviving behind a newer one and reappearing - stale - when the newer
-    /// one closes.
     fn close_panes(&mut self) {
         self.settings = None;
         self.trajectory = None;
@@ -7932,26 +6558,9 @@ impl App {
     }
 
     /// The live background jobs this view answers for.
-    ///
-    /// The desktop draws these in the header - a chip that counts what is
-    /// running and a popover that lists it - from the registry the `bash` tool
-    /// writes inside the turn's own process. A client attached to the Host has
-    /// no registry to read, so this pane is a query, and the query is the
-    /// executor's own roster rather than a second reading of the transcript.
-    ///
-    /// No argument reads the open conversation's jobs, the way the desktop
-    /// header chip counts the conversation on screen, `all` reads every job the
-    /// Host holds, a number opens one job's captured output, and `kill` stops
-    /// one - or `kill all` the processes the whole Host still runs. The roster is
-    /// re-read while a job still runs ([`Self::poll_jobs`]), because a process
-    /// settles without any event this client subscribed to.
     fn jobs_command(&mut self, argument: Option<&str>) {
         let argument = argument.map(str::trim).filter(|text| !text.is_empty());
         let all = argument.is_some_and(|text| text.eq_ignore_ascii_case("all"));
-        // `k` is not a pane key: the composer owns letters, so a reader types a
-        // command instead of losing a keypress while they write a message. The
-        // command spells out what it stops - `kill 2`, `kill all` - because a
-        // kill is not a default.
         let request = match argument {
             None => JobsRequest::List(None),
             Some(_) if all => JobsRequest::List(None),
@@ -7986,11 +6595,6 @@ impl App {
                 }
             }
         };
-        // The conversation is the filter the desktop chip uses: a reader who
-        // opened a chat asked about that chat's jobs, and only `all` asks the
-        // Host for every job it holds. `kill all` is the wide hammer a reader
-        // needs once the conversation a job belonged to is gone, so it reads the
-        // Host's whole roster and stops whatever still runs there.
         let scope = match request {
             JobsRequest::Kill(None) => None,
             _ if all => None,
@@ -8041,10 +6645,6 @@ impl App {
     }
 
     /// Read one job's captured tail, or the state that explains why none came.
-    ///
-    /// The ring is bounded, so a read answers with what the bound kept: the
-    /// pane says how many bytes it dropped rather than printing a fragment as
-    /// if it were the whole output.
     fn job_output(&self, id: &str) -> Option<JobOutputView> {
         match self.client.job_output(id, None) {
             Ok(output) => Some(output),
@@ -8056,10 +6656,6 @@ impl App {
     }
 
     /// Leave the job pane, closing the output opened inside it first.
-    ///
-    /// One Escape unwinds one document, the way the files pane climbs out of a
-    /// file into its directory: a reader who opened a job to read its output is
-    /// not also asking for the roster to go away.
     fn close_jobs(&mut self) {
         let Some(pane) = self.jobs.as_mut() else {
             return;
@@ -8093,9 +6689,6 @@ impl App {
     /// Open the highlighted job: the command it runs and the tail it wrote,
     /// which a terminal has no popover to show.
     fn open_jobs_selection(&mut self) {
-        // The row is read before the output is fetched: the read is the pane's
-        // and the fetch is the Host's, and holding a mutable borrow across it
-        // would make the pane borrow itself.
         let Some((index, id, status)) = self.jobs.as_ref().and_then(|pane| {
             let index = pane.selection.min(pane.report.jobs.len().checked_sub(1)?);
             let job = &pane.report.jobs[index];
@@ -8121,14 +6714,6 @@ impl App {
     }
 
     /// Stop the job `/jobs kill` named, then show the roster that action left.
-    ///
-    /// The desktop popover's kill button is the same command on the same
-    /// registry: a process the model started can outlive the turn that asked
-    /// for it, and a terminal that could only watch it would leave the reader
-    /// with no way to free their machine. A refused kill states why - the job
-    /// settled, or the roster never held it - rather than reporting a stop that
-    /// never happened, and the roster is re-read afterwards so the row the
-    /// reader acted on shows the state their action produced.
     fn kill_jobs(&mut self, report: &JobReport, scope: Option<SessionId>, target: Option<usize>) {
         let doomed: Vec<(usize, String)> = match target {
             Some(number) => {
@@ -8180,9 +6765,6 @@ impl App {
                 }
             }
         }
-        // The commands were accepted by the Host, so the roster read before them
-        // is stale: read it again and leave it on screen, because the reader who
-        // stopped a process usually wants to see what is left running.
         let summary = match self.client.jobs(scope) {
             Ok(report) => {
                 let summary = format!(
@@ -8191,9 +6773,6 @@ impl App {
                     report.jobs.len(),
                     jobs_counts(&report)
                 );
-                // Leave the highlight on the row that was stopped when the
-                // roster still holds it, so the reader's next Enter opens what
-                // they just acted on rather than the row above it.
                 let selection = target.unwrap_or(1).saturating_sub(1);
                 let mut pane = JobsPane {
                     report,
@@ -8223,13 +6802,6 @@ impl App {
 
     /// Re-read an open roster while a job still runs, and the tail of the one
     /// book the reader opened.
-    ///
-    /// A job's state moves inside the Host's process and no event carries it to
-    /// this client, so the pane asks again on a slow tick: a job that finished
-    /// shows its outcome without the reader re-opening the pane, and a job that
-    /// kept writing shows the bytes it wrote. A dropped re-read keeps the rows
-    /// that are on screen - the next tick asks again, and a refused query is not
-    /// a reason to blank a document the reader is reading.
     fn poll_jobs(&mut self) {
         let Some(scope) = self.jobs.as_ref().map(|pane| pane.scope) else {
             return;
@@ -8237,9 +6809,6 @@ impl App {
         let Ok(report) = self.client.jobs(scope) else {
             return;
         };
-        // The open row is remembered by its job, not by its index: a roster that
-        // dropped its oldest entry moves every row up one, and following the
-        // index would silently open the neighbour's output.
         let open_id = self.jobs.as_ref().and_then(|pane| {
             let index = pane.open?;
             pane.report.jobs.get(index).map(|job| job.job_id.clone())
@@ -8256,18 +6825,9 @@ impl App {
                 pane.scroll = 0;
             }
         }
-        // An open output is a tail: a running job keeps writing into its ring, so
-        // the pane re-reads it whenever the roster says the ring holds a
-        // different count. A settled job answers the same size twice and stops
-        // costing a query.
         let stale = self.jobs.as_ref().and_then(|pane| {
             let index = pane.open?;
             let job = pane.report.jobs.get(index)?;
-            // The ring's held bytes alone stop changing once it is full, so the
-            // dropped count is half the fingerprint: a full ring that keeps
-            // writing is still a tail the reader should see move. A read that
-            // failed last tick is retried, and a job the roster dropped is
-            // re-pointed by the block above.
             let changed = pane.output.as_ref().is_none_or(|output| {
                 job.output_len != output.bytes || job.output_dropped != output.dropped
             });
@@ -8289,18 +6849,6 @@ impl App {
     }
 
     /// The delegated child runs this view answers for.
-    ///
-    /// The desktop draws these as nodes under the conversation in its Tasks
-    /// graph and counts them in the header, from the registry the `subagent`
-    /// tool writes inside the turn's own process. A client that attached to the
-    /// Host has no registry to read, so this pane is a query rather than a
-    /// count of the transcript.
-    ///
-    /// No argument reads the open session's lineage - the children this
-    /// conversation delegated - `all` reads every run the Host holds, and a
-    /// number opens one row's prompt and answer. The roster is re-read while a
-    /// child still runs ([`Self::poll_subagents`]), because a run finishes
-    /// without any event this client subscribed to.
     fn subagents_command(&mut self, argument: Option<&str>) {
         let argument = argument.map(str::trim).filter(|text| !text.is_empty());
         let all = argument.is_some_and(|text| text.eq_ignore_ascii_case("all"));
@@ -8318,9 +6866,6 @@ impl App {
                 }
             },
         };
-        // The conversation is the filter the desktop's graph uses: a reader who
-        // opened a chat asked about that chat's children, and only `all` asks
-        // the Host for every run it holds.
         let scope = if all {
             None
         } else {
@@ -8360,10 +6905,6 @@ impl App {
     }
 
     /// Leave the child-run pane, closing the run opened inside it first.
-    ///
-    /// One Escape unwinds one document, the way the files pane climbs out of a
-    /// file into its directory: a reader who opened a run to read its answer is
-    /// not also asking for the roster to go away.
     fn close_subagents(&mut self) {
         let Some(pane) = self.subagents.as_mut() else {
             return;
@@ -8412,13 +6953,6 @@ impl App {
     }
 
     /// Re-read an open roster while a child still runs.
-    ///
-    /// A child's state moves inside the Host's process and no event carries it
-    /// to this client, so the pane asks again on a slow tick: a run that
-    /// finished shows the answer it produced without the reader re-opening the
-    /// pane. A dropped re-read keeps the rows that are on screen - the next
-    /// tick asks again, and a refused query is not a reason to blank a document
-    /// the reader is reading.
     fn poll_subagents(&mut self) {
         let Some(scope) = self.subagents.as_ref().map(|pane| pane.scope) else {
             return;
@@ -8436,10 +6970,6 @@ impl App {
     }
 
     /// Re-read the open conversation's delegation roster for the rail.
-    ///
-    /// A failed read keeps the rows already there: the column is a summary, and
-    /// the session's own state - which the panes and the title already report -
-    /// is a better fact than an empty Agents block that says nothing happened.
     fn poll_agents(&mut self) {
         let scope = self.session.as_ref().map(|session| session.session_id);
         if let Ok(mut report) = self.client.subagents(scope) {
@@ -8449,11 +6979,6 @@ impl App {
     }
 
     /// Re-read the open conversation's job roster for the tab line's chip.
-    ///
-    /// The chip is the desktop header's count in the one place a terminal has
-    /// for it, and it reads the pane's own query: a chip that disagreed with
-    /// `/jobs` would be the worse surface. A failed read keeps the count that is
-    /// already there, the way the rail keeps its agent rows.
     fn poll_job_chip(&mut self) {
         let scope = self.session.as_ref().map(|session| session.session_id);
         if let Ok(report) = self.client.jobs(scope) {
@@ -8463,14 +6988,6 @@ impl App {
 
     /// List the workspace's bin, or park one of the sessions `/sessions`
     /// numbers.
-    ///
-    /// The desktop parks a chat from its session menu; a terminal has no menu,
-    /// so the session list's own row number is the handle: `a bare `/trash`
-    /// lists what is parked, and `/trash 3` parks the third row `/sessions`
-    /// shows. The number is read against a freshly queried list, so a session a
-    /// turn created or renamed since the last `/sessions` cannot be missed.
-    /// Parking is durable Host state, so the client only asks for it: the chat
-    /// leaves every list and the snapshot, and a second client sees it go.
     fn trash_command(&mut self, argument: Option<&str>) {
         if let Err(error) = self.refresh() {
             self.client_error(error);
@@ -8481,10 +6998,6 @@ impl App {
                 self.client_error(error);
                 return;
             }
-            // The desktop's bin is a list whose rows carry a Restore action; a
-            // terminal opens the same list, and Enter is that action, so a pick
-            // and `/restore <n>` reach the Host by one path. A bin with nothing
-            // parked keeps the sentence instead of an empty box.
             self.open_picker(picker::Kind::Trash);
             if self.picker.is_none() {
                 let rows = self.trash_rows(Utc::now());
@@ -8517,9 +7030,6 @@ impl App {
                 if let Err(error) = self.refresh_trash() {
                     self.client_error(error);
                 }
-                // The answer is written after the refresh: parking the open
-                // chat selects another one, and that load's own note must not
-                // outlive the command the reader just ran.
                 self.set_status(
                     Level::Info,
                     format!(
@@ -8535,10 +7045,6 @@ impl App {
     }
 
     /// Re-read the bin from the Host.
-    ///
-    /// The list is asked for on every use rather than kept from the last
-    /// listing: another client, or this client's own turn, can park or restore
-    /// a chat between one command and the next.
     fn refresh_trash(&mut self) -> Result<(), ClientError> {
         self.trash = self.client.trash()?;
         Ok(())
@@ -8555,9 +7061,6 @@ impl App {
     }
 
     /// Resolve one bin row by the number `/trash` printed.
-    ///
-    /// The bin is re-read first, so the number is checked against the rows the
-    /// Host holds now; `command` names the gesture to repeat in the usage line.
     fn trash_target(&mut self, argument: Option<&str>, command: &str) -> Option<SessionSummary> {
         if let Err(error) = self.refresh_trash() {
             self.client_error(error);
@@ -8614,10 +7117,6 @@ impl App {
     }
 
     /// Drop one parked chat for good.
-    ///
-    /// There is no undo after this fact, which is why it takes the explicit
-    /// number `/trash` printed rather than a filter or a name: the reader has
-    /// to read the row it names.
     fn purge_command(&mut self, argument: Option<&str>) {
         let Some(session) = self.trash_target(argument, "/purge") else {
             return;
@@ -8647,14 +7146,6 @@ impl App {
     }
 
     /// Read the extension host's roster and open the Extensions pane.
-    ///
-    /// The query is asked on every open rather than cached from attach: a
-    /// package can be installed, switched off or fail while this client is
-    /// attached, and the reader opened the pane to see what is in force now.
-    /// The rows are the host's own status roster, so the package a terminal
-    /// names, its state and the tools it added are the ones the desktop's
-    /// settings list shows. A filter narrows the rows without asking the Host
-    /// again, because the roster already carries every field a search reads.
     fn extensions_command(&mut self, argument: Option<&str>) {
         let filter = argument
             .map(str::trim)
@@ -8699,16 +7190,6 @@ impl App {
     }
 
     /// Read the open session's latest sealed review and open the Review pane.
-    ///
-    /// The store is the desktop's: a turn captures its changes at the tool
-    /// boundary and seals them when it lands, so the reader sees exactly what
-    /// the desktop's Review tab shows. Asking on every open rather than caching
-    /// from attach is deliberate - a turn running beside this client seals its
-    /// changeset at any moment, and the reader asked what it changed now.
-    ///
-    /// A change is named by the id the list printed or by the path the reader
-    /// typed; the Host resolves both against the same changeset, so a diff is
-    /// never built from a change another turn owns.
     fn review_command(&mut self, argument: Option<&str>) {
         let Some(session) = self.session.as_ref().map(|session| session.session_id) else {
             self.set_status(
@@ -8729,9 +7210,6 @@ impl App {
                     selection: 0,
                     scroll: 0,
                 });
-                // One pane at a time, like `/extensions` and `/files`: the
-                // reader asked what a turn changed, so whatever they had open
-                // yields rather than hiding the answer.
                 self.memory = None;
                 self.files = None;
                 self.diff = None;
@@ -8747,12 +7225,6 @@ impl App {
     }
 
     /// Step out of a diff, or out of the pane.
-    ///
-    /// A diff is one level down from the list, so the first Escape goes back
-    /// to the list - the desktop's breadcrumb - and the second closes the pane.
-    /// Going back asks the Host again rather than keeping the previous report:
-    /// the changeset may have been sealed by a turn that landed while the diff
-    /// was open.
     fn back_review(&mut self) {
         let showing_diff = self
             .review
@@ -8768,10 +7240,6 @@ impl App {
     }
 
     /// Walk the change list, or scroll a diff.
-    ///
-    /// The pane clamps both: a selection never points past the last row of a
-    /// changeset that shrank under it, and a short diff never scrolls away
-    /// from its header.
     fn move_review(&mut self, delta: isize) {
         let Some(pane) = self.review.as_mut() else {
             return;
@@ -8787,9 +7255,6 @@ impl App {
     }
 
     /// Open the highlighted change's diff, or step back from a diff.
-    ///
-    /// A diff has nothing to open, so Enter there is the same gesture as the
-    /// breadcrumb: it returns to the list the reader came from.
     fn open_review_selection(&mut self) {
         let Some(pane) = self.review.as_ref() else {
             return;
@@ -8812,13 +7277,6 @@ impl App {
     }
 
     /// Open, close or scroll one tool call's detail pane.
-    ///
-    /// The pane is the terminal's form of the desktop's tool-output views: the
-    /// transcript keeps one line per call, and a reader who needs the arguments
-    /// or the whole output had no way to ask for them. The calls are addressed
-    /// one-based, the same numbering the session list uses, and the index is
-    /// always resolved against the projection this client holds - so a stale
-    /// number is refused with the count instead of opening nothing.
     fn detail_command(&mut self, argument: Option<&str>) {
         let Some(session) = self.session.as_ref() else {
             self.set_status(Level::Error, "no session to read a tool call from");
@@ -8865,15 +7323,6 @@ impl App {
     }
 
     /// Show one call's detail, closing any pane that was in the way.
-    ///
-    /// `/detail` and a click on the call's transcript row reach the same pane,
-    /// so the close, the scroll reset and the status line are written once.
-    /// Fill in one call's full record for the pane that shows it.
-    ///
-    /// The timeline carries a preview of every call; the reader opened this
-    /// one, so its arguments and output are fetched complete. The fetch is
-    /// skipped when the record is already whole, and a failed fetch leaves the
-    /// preview in place - the pane still says what the call was.
     fn fetch_call_detail(&mut self, index: usize) {
         let Some((session_id, offset)) = self
             .session
@@ -8906,10 +7355,6 @@ impl App {
     }
 
     /// Expand or collapse one tool call in place on the timeline.
-    ///
-    /// The card grows into its own record - state, input and output - instead
-    /// of replacing the conversation with the Inspector. The Inspector stays
-    /// one command away for the full, scrollable record.
     fn toggle_call(&mut self, index: usize) -> bool {
         let Some(offset) = self
             .session
@@ -8974,12 +7419,6 @@ impl App {
 
     /// Open or search the Memory pane: the terminal's view of the durable
     /// store the desktop's Memory pane browses.
-    ///
-    /// The report is asked for on every call rather than cached from attach: a
-    /// turn commits memories while this client is attached, and the reader
-    /// opened the pane to see what the workspace remembers now. A search runs
-    /// the Host's hybrid recall - the same ranking a turn's context assembly
-    /// asks for - so the rows a reader finds are the rows a turn would use.
     fn memory_command(&mut self, argument: Option<&str>) {
         let query = argument
             .map(str::trim)
@@ -9024,15 +7463,6 @@ impl App {
     }
 
     /// Move the transcript by `delta` rows, newest-first.
-    ///
-    /// A `/find` bar marks where a search landed, so the reader taking the
-    /// document into their own hands is them leaving it: the reveal is spent.
-    /// Move the transcript by one screen, the way a pager's PageUp/PageDown
-    /// does.
-    ///
-    /// A page is the body the frame last painted, less the row the reader is
-    /// reading when it turns: a full screen with no shared row would hide the
-    /// line the eye was on.
     fn page_scroll(&mut self, up: bool) {
         let step = page_step(self.page_rows.get());
         self.scroll_transcript(if up { step } else { -step });
@@ -9041,23 +7471,13 @@ impl App {
     fn scroll_transcript(&mut self, delta: isize) -> bool {
         let rows = self.page_rows.get().max(1);
         let total = self.document.borrow().len();
-        // Taking the transcript into the reader's own hands ends the window a
-        // click pinned: the rows on screen become an ordinary offset, so the
-        // move starts from where the reader is looking instead of snapping
-        // back to the row the click pinned.
         if let Some((start, fill)) = self.pinned.take() {
             self.scroll = total.saturating_sub(start.saturating_add(rows.saturating_sub(fill)));
         }
-        // Reaching the oldest row asks the Host for the next stored page, the
-        // way the window asks its own Store when the reader reaches the top.
-        // The loaded window is the same history file in both interfaces.
         if delta > 0 && self.at_oldest_transcript_row() && self.load_older() {
             self.focus = None;
             return true;
         }
-        // The offset is clamped at both ends: otherwise a key pressed against
-        // the head or tail keeps growing it, and the next move back has to
-        // unwind that phantom distance before the view moves at all.
         let max = total.saturating_sub(rows);
         self.scroll = clamp_scroll_offset(self.scroll, delta, max);
         self.focus = None;
@@ -9067,18 +7487,11 @@ impl App {
     /// Whether the transcript is painted at its oldest row.
     fn at_oldest_transcript_row(&self) -> bool {
         let total = self.document.borrow().len();
-        // The body, not the whole terminal: the header, the composer and the
-        // status rows are not part of the document, and counting them made the
-        // oldest row look further away than it is.
         let rows = self.page_rows.get().max(1);
         total > 0 && self.start_row(total, rows) == 0
     }
 
     /// Load one older page of the stored transcript.
-    ///
-    /// The Host applies the same Store page the desktop's transcript loads; the
-    /// reply carries the widened projection, and the scroll grows by the rows
-    /// added above so the reader keeps the place they were reading.
     fn load_older(&mut self) -> bool {
         if self.older_load.is_some() {
             return true;
@@ -9102,13 +7515,6 @@ impl App {
         let old_rows = self.document.borrow().len();
         let client = self.client.clone();
         let (tx, rx) = channel();
-        // Store I/O must never run on the event-loop thread: touchpad reports
-        // continue arriving while a page is read, and reverse scrolling must
-        // remain actionable during that read.
-        //
-        // One page is the Store's own window, not a screen: the reply carries
-        // the whole widened window either way, so asking for sixteen rows at a
-        // time would ship a few hundred rows sixteen times to add them once.
         std::thread::spawn(move || {
             let _ = tx.send(client.load_older_timeline(session_id, 0));
         });
@@ -9130,9 +7536,6 @@ impl App {
                 if self.current_session() != Some(load.session_id) {
                     return;
                 }
-                // What the page added is the rows above the held window: the
-                // reply carries the whole widened window, so its length is the
-                // window's size, not the number of rows the reader just gained.
                 let added = match self.session.as_ref() {
                     Some(held) => {
                         usize::try_from(held.loaded_from.saturating_sub(page.loaded_from))
@@ -9141,11 +7544,6 @@ impl App {
                     None => page.messages.len(),
                 };
                 let session = match self.session.as_ref() {
-                    // The page begins where the held window begins, so it is
-                    // the rows above it: one document, not two overlapping
-                    // windows. A page that does not adjoin the held rows (the
-                    // transcript changed while the read ran) is dropped rather
-                    // than stitched to rows it never met.
                     Some(held) => match prepend_older_page(held, &page) {
                         Some(merged) => merged,
                         None => {
@@ -9190,16 +7588,6 @@ impl App {
     }
 
     /// Reveal the rows of this conversation that contain `text`.
-    ///
-    /// A conversation is a document a terminal walks a screen at a time, and no
-    /// chord reaches a row that has scrolled past, so a reader who remembers a
-    /// word but not where it is gets a list of the rows that carry it and lands
-    /// on the row they pick.
-    ///
-    /// The document searched is the one the last frame painted, so a hit is a
-    /// row of the screen. A `#12` argument names the numbered row a list row
-    /// carries, which is the line the pick of that row commits: the pick and
-    /// the typed number end in the same place.
     fn find_command(&mut self, argument: &str) {
         let text = argument.trim();
         if let Some(number) = text.strip_prefix('#').and_then(|row| row.parse().ok()) {
@@ -9240,10 +7628,6 @@ impl App {
 
     /// Scroll the transcript to numbered row `number`, and paint it as a bar
     /// while it stays on screen.
-    ///
-    /// The scroll is measured against the frame this client painted last,
-    /// because the body's height is what decides where a row lands; a row
-    /// revealed into a window nobody sized would move on the next event.
     fn reveal_row(&mut self, number: usize) {
         let total = self.document.borrow().len();
         if number == 0 || number > total {
@@ -9263,12 +7647,6 @@ impl App {
     }
 
     /// Read or write the session's feedback note: the terminal's `/feedback`.
-    ///
-    /// The note is durable Host state, so no argument prints what the projection
-    /// already holds rather than what this client last sent, and a write asks the
-    /// Host and then re-reads the session. The desktop clears a note by
-    /// submitting an empty draft; a terminal cannot send an empty line, so
-    /// `clear` is that verb here.
     fn feedback_command(&mut self, argument: Option<&str>) {
         let Some(session_id) = self.current_session() else {
             self.set_status(Level::Error, "no session to record feedback on");
@@ -9368,9 +7746,6 @@ impl App {
     }
 
     /// The live execution of the open session, when one is still running.
-    ///
-    /// Steering is addressed by execution identity, not by session: a queued
-    /// line belongs to the turn that was running when the reader typed it.
     fn live_execution(&self) -> Option<(SessionId, ExecutionId)> {
         let session = self.session.as_ref()?;
         let execution = session
@@ -9382,11 +7757,6 @@ impl App {
     }
 
     /// Put one typed line into the running turn's next step.
-    ///
-    /// This is the typed form of the desktop queue dock's Steer row: the line
-    /// leaves the queue and is handed to the live execution, which journals it
-    /// as a user row at the step that takes it. With no live turn the command
-    /// refuses rather than pretending a new turn was steered.
     fn steer_command(&mut self, text: &str) {
         let text = text.trim();
         if text.is_empty() {
@@ -9419,10 +7789,6 @@ impl App {
     }
 
     /// Ctrl-Enter: steer the draft, or the queue when the draft is empty.
-    ///
-    /// With no running turn this is a normal submit, so the chord a reader
-    /// already uses for "send" keeps working when there is nothing to steer
-    /// into.
     fn steer_input(&mut self) {
         // The chord is a submit-like gesture, so a half-typed completion card
         // must not stay over a line that is about to leave.
@@ -9436,10 +7802,6 @@ impl App {
             self.send_draft(&text);
             return;
         }
-        // A steer is a text control: the running turn's request was built when
-        // it started, so there is nowhere for a picture to go. The pictures
-        // stay on the draft, and the status row says why the chord did nothing
-        // rather than sending half a turn.
         if !self.attachments.is_empty() {
             self.set_status(
                 Level::Error,
@@ -9455,15 +7817,6 @@ impl App {
     }
 
     /// Hand every waiting queue line to the running turn, oldest first.
-    ///
-    /// A line the Host refuses goes back to the head of the queue, so a full
-    /// inbox or a turn that ended between the pop and the control never loses
-    /// the reader's text. The queue belongs to one session, so this refuses a
-    /// queue that belongs elsewhere rather than moving another chat's lines.
-    /// Steer one row of the dock, addressed by its queue index.
-    ///
-    /// A refused line goes back at the same position: the reader aimed at
-    /// that row, and a failure must not silently reorder the queue under them.
     fn steer_queue_item(&mut self, index: usize) {
         let Some((session_id, execution_id)) = self.live_execution() else {
             self.set_status(
@@ -9486,10 +7839,6 @@ impl App {
             );
             return;
         };
-        // A steer is text: the running turn's request was built when it
-        // started, so a picture attached to a waiting line has nowhere to go.
-        // Refusing the row leaves it queued as a whole turn instead of sending
-        // half of it and dropping the pictures on the floor.
         if !line.pictures.is_empty() {
             let count = line.pictures.len();
             self.queue.insert_at(index, line);
@@ -9576,9 +7925,6 @@ impl App {
                 }
             }
         }
-        // Put the refused lines back in their original order. Requeue inserts
-        // at the head, so walking backwards restores the order the reader
-        // typed them in.
         for line in failed.into_iter().rev() {
             self.queue.requeue(session_id, line);
         }
@@ -9647,10 +7993,6 @@ impl App {
     }
 
     /// Return every pending steer to the queue when its turn is gone.
-    ///
-    /// The normal path is the Host's SteerWithdrawn event; this is the safety
-    /// net for a disconnected or older Host that never sent it, so a line is
-    /// never stranded in the dock.
     fn restore_pending_steers(&mut self) {
         if self.live_execution().is_some() {
             return;
@@ -9688,13 +8030,6 @@ impl App {
     }
 
     /// List the workspace's sessions, or open one by number or by a filter.
-    ///
-    /// The desktop's session menu is a picker with a search box; the terminal
-    /// has no dialog, so the same rows ride on the status row and the number in
-    /// front of a row is what opens it. A non-numeric argument filters the
-    /// rows over the title and the newest message, the two fields the desktop
-    /// searches, so `/sessions release` narrows the list the way typing in its
-    /// search box does.
     fn sessions_command(&mut self, argument: Option<&str>) {
         if let Err(error) = self.refresh() {
             self.client_error(error);
@@ -9705,10 +8040,6 @@ impl App {
         self.close_panes();
         let now = Utc::now();
         let Some(argument) = argument.map(str::trim).filter(|text| !text.is_empty()) else {
-            // The desktop answers its session menu with a list, so a bare
-            // `/sessions` opens one. Enter sends `/sessions <number>`, so a
-            // pick and a typed number make the same Host call, and a workspace
-            // with nothing to open keeps the sentence instead of an empty box.
             let rows = self.session_rows(None, now);
             self.open_picker(picker::Kind::Session);
             if self.picker.is_none() {
@@ -9717,12 +8048,6 @@ impl App {
             }
             return;
         };
-        // The desktop's session menu is one popup whose rows pin, archive and
-        // unarchive; a terminal names the row's action and the number the
-        // listing printed, so `/sessions pin 2` is the same click as its Pin
-        // row. A verb is only a verb when it carries that number: `/sessions
-        // pin release` searches for a chat whose title says pin, which is what
-        // the desktop's search box would do, and neither reading is guessed.
         let mut words = argument.split_whitespace();
         let head = words.next().unwrap_or_default();
         let number = words.next().and_then(|word| word.parse::<usize>().ok());
@@ -9779,16 +8104,7 @@ impl App {
     }
 
     /// The session menu's flag rows, as a terminal spells them.
-    ///
-    /// The four verbs act on one number from the list they are printed
-    /// against. Pin and archive name the state they want, not a toggle, so a
-    /// repeated `/sessions pin 2` is the Host's refusal rather than an
-    /// accidental unpin.
     fn session_flag_command(&mut self, verb: &str, number: usize) {
-        // Unarchiving names a row of the Archived filter, because that is the
-        // listing that printed the number; the other three name a row of the
-        // session list. Reading the wrong list would act on a chat the reader
-        // never pointed at.
         let target = if verb == "unarchive" {
             // The filter is re-read first so the number is checked against the
             // rows the Host holds now, the way `/restore` re-reads the bin.
@@ -9859,10 +8175,6 @@ impl App {
     }
 
     /// Re-read the Archived filter from the Host.
-    ///
-    /// The list is asked for on every use rather than kept from the last
-    /// listing: another client, or this client's own turn, can archive or
-    /// unarchive a chat between one command and the next.
     fn refresh_archived(&mut self) -> Result<(), ClientError> {
         self.archived = self.client.archived()?;
         Ok(())
@@ -9880,10 +8192,6 @@ impl App {
     }
 
     /// List the Archived filter, narrowed by a search when one is given.
-    ///
-    /// The rows keep the number they hold in the whole filter, so
-    /// `/sessions unarchive 4` still names the fourth archived chat while a
-    /// search narrows what is on screen - the same rule `/sessions` follows.
     fn archived_command(&mut self, filter: &str, now: DateTime<Utc>) {
         if let Err(error) = self.refresh_archived() {
             self.client_error(error);
@@ -9891,9 +8199,6 @@ impl App {
         }
         let query = Some(filter).filter(|filter| !filter.is_empty());
         if query.is_none() {
-            // A bare `/sessions archived` opens the list the desktop draws in
-            // its sidebar; Enter there is the Unarchive row of that list's own
-            // menu, so a pick and `/sessions unarchive <n>` make one call.
             self.open_picker(picker::Kind::Archived);
             if self.picker.is_some() {
                 return;
@@ -9910,15 +8215,6 @@ impl App {
     }
 
     /// Write the open session as Markdown, the terminal's `/export`.
-    ///
-    /// The desktop's Export row saves a ZIP through a native file dialog; a
-    /// terminal has no dialog, so the path is the command's argument and a
-    /// bare `/export` writes under the Host's data directory where the next
-    /// export, or the desktop, can find the conversation.
-    ///
-    /// Nothing about this is durable Host state: the file is built from the
-    /// projection this client already holds, so an export asks the Host for
-    /// nothing and changes nothing a second client would see.
     fn export(&mut self, path: Option<String>) {
         let Some(session) = self.session.clone() else {
             self.set_status(Level::Error, "no session to export; Ctrl-T creates one");
@@ -9941,22 +8237,11 @@ impl App {
     }
 
     /// Put one answer on the reader's clipboard, the terminal's `/copy`.
-    ///
-    /// A terminal client cannot reach a native clipboard, so the copy leaves
-    /// through OSC 52 ([`term::copy`]): the emulator in front of the reader
-    /// sets its selection, which is what makes the gesture work in the same
-    /// places the terminal does - over SSH, in tmux, behind a screen. The text
-    /// is the projection's, not the frame's: a wrapped row, an answer scrolled
-    /// out of view and the markers a row carries are not part of the message,
-    /// so what lands on the clipboard is what the model wrote.
     fn copy_message(&mut self, from_end: usize) {
         let Some(session) = self.session.as_ref() else {
             self.set_status(Level::Error, "no session to copy from; Ctrl-T creates one");
             return;
         };
-        // The message is taken out of the projection before the status row is
-        // written: the copy is owned text, so the frame and the Host are not
-        // borrowed while the terminal is written to.
         let Some(text) = copy_text(session, from_end).map(str::to_string) else {
             let missing = match from_end {
                 1 => "no answer in this session to copy".to_string(),
@@ -9982,11 +8267,6 @@ impl App {
     }
 
     /// Put the open session's id on the reader's clipboard.
-    ///
-    /// The desktop's session menu carries the same row. The id comes from the
-    /// projection - the Host's durable fact - not from the rail's label, so
-    /// what lands on the clipboard is the string another client's
-    /// `/sessions <number>` or a journal lookup would accept.
     fn copy_session_id(&mut self) {
         let Some(id) = self.current_session() else {
             self.set_status(Level::Error, "no session to copy from; Ctrl-T creates one");
@@ -10000,10 +8280,6 @@ impl App {
     }
 
     /// Rename the open session through the Host.
-    ///
-    /// The title is a durable Host fact, so the terminal never renames one
-    /// locally: the projection is re-read, and the reader sees the name land
-    /// the same way a second client would.
     fn rename(&mut self, title: String) {
         let Some(session_id) = self.current_session() else {
             self.set_status(Level::Error, "no session to rename; Ctrl-T creates one");
@@ -10034,10 +8310,6 @@ impl App {
     }
 
     /// Ask the Host to fold this session's older history.
-    ///
-    /// The summary is written by the Host's executor, so this only reports
-    /// that the request landed: the checkpoint arrives as an event, the same
-    /// way a turn's answer does.
     fn compact(&mut self) {
         let Some(session_id) = self.current_session() else {
             self.set_status(Level::Error, "no session to compact; Ctrl-T creates one");
@@ -10053,9 +8325,6 @@ impl App {
     }
 
     /// Report what this session is pursuing, as the Host last journalled it.
-    ///
-    /// The goal is durable Host state, so the terminal reads it from the
-    /// projection rather than remembering what `/goal` sent a moment earlier.
     fn show_goal(&mut self) {
         match self
             .session
@@ -10073,10 +8342,6 @@ impl App {
                     .as_deref()
                     .map(|reason| format!(" · blocked: {reason}"))
                     .unwrap_or_default();
-                // Whether the rounds are actually coming is the half of a goal
-                // a durable state cannot state: `active` and `active, and this
-                // terminal is driving it` look the same in the Host. The line
-                // says which one the reader has.
                 let pursuing = self
                     .pursuit
                     .is_some_and(|pursuit| Some(pursuit.session) == self.current_session());
@@ -10100,10 +8365,6 @@ impl App {
     }
 
     /// Run one goal verb through the Host and report the projection it left.
-    ///
-    /// Every verb travels as a whole `GoalChanged` fact, so the terminal re-reads
-    /// the session instead of remembering what it sent: a verb landed when the
-    /// projection says so, not when the command came back accepted.
     fn commit_goal(
         &mut self,
         verb: &str,
@@ -10118,9 +8379,6 @@ impl App {
             return;
         };
         match command(session_id) {
-            // A refusal is an outcome, not a transport error: the Host says why
-            // it kept the state it had, and that reason is what the reader
-            // needs - not a verdict about a projection that never moved.
             Ok(outcome) => {
                 if let Err(error) = crate::runtime::client::accepted(&outcome) {
                     self.client_error(error);
@@ -10146,10 +8404,6 @@ impl App {
     }
 
     /// Replace the open session's goal with one statement.
-    ///
-    /// A goal set here lands in the Host, so a second client sees it the same
-    /// way the desktop's goal panel does; the terminal only reports what the
-    /// projection shows.
     fn set_goal(&mut self, objective: String) {
         let client = self.client.clone();
         let expected = objective.clone();
@@ -10166,9 +8420,6 @@ impl App {
         // A goal is an instruction to work until it is done, not a note: the
         // rounds start the moment the Host has it.
         self.start_pursuit();
-        // Say that the rounds are coming, not only that the goal landed: the
-        // durable state is the half the Host keeps, and "pursuing" is the half
-        // this terminal added to it.
         let cap = self
             .session
             .as_ref()
@@ -10248,12 +8499,6 @@ impl App {
     }
 
     /// Keep pursuing the goal: start a round now, and the next as each ends.
-    ///
-    /// Setting a goal is an instruction to work until it is done, so `/goal
-    /// <objective>` already starts the pursuit; this is the same thing said out
-    /// loud, which is what a reader needs after a `/goal pause` or after a
-    /// blocked round left the goal stopped. A goal only takes rounds while it is
-    /// active, so a stopped one is re-armed first.
     fn run_goal(&mut self) {
         let state = self
             .session
@@ -10282,10 +8527,6 @@ impl App {
     }
 
     /// Mark the open session's goal as one this client pursues.
-    ///
-    /// A stopped goal is not pursued: the reader's `/goal run` is what arms one
-    /// again, and until they say so the terminal starts nothing behind their
-    /// back.
     fn start_pursuit(&mut self) {
         let active = self
             .session
@@ -10302,22 +8543,11 @@ impl App {
     }
 
     /// Ask the Host for the goal's next round while the chat is idle.
-    ///
-    /// The Host owns the goal: its round cap and its `no-progress` block are what
-    /// end a long pursuit, and this loop only decides when to ask again. It asks
-    /// once per settled round - the round it requested is counted by the Host
-    /// before the model runs, so an unchanged count means the round is already
-    /// on its way - and it never starts one while the reader's own turn runs.
     fn pursue_goal(&mut self) {
         let Some(pursuit) = self.pursuit else {
             return;
         };
         if self.current_session() != Some(pursuit.session) {
-            // Another chat is open: the goal belongs to the session the reader
-            // set it in, and a round started from here would stream into a
-            // conversation they are not looking at. The pursuit is kept - the
-            // desktop's goal stays armed while the reader walks away from it -
-            // so coming back to the chat picks the rounds up again.
             return;
         }
         if self.busy() {
@@ -10362,9 +8592,6 @@ impl App {
         match client.advance_goal(session_id) {
             Ok(outcome) => {
                 if let Err(error) = crate::runtime::client::accepted(&outcome) {
-                    // A refusal is the Host saying why it will not start the
-                    // round - another interface holds the chat, or the goal
-                    // moved under this one. Repeating it would only ask again.
                     self.pursuit = None;
                     self.client_error(error);
                 }
@@ -10389,10 +8616,6 @@ impl App {
             std::time::Duration::from_secs(10),
         ) {
             Ok(Some(session)) => {
-                // The page carries the newest rows; the window this client
-                // holds stays, the way the ordinary poll stitches it. Replacing
-                // outright would drop the history the reader paged back to
-                // every time a command they just ran was accepted.
                 let merged = match self.session.as_ref() {
                     Some(held) => merge_tail_page(held, &session),
                     None => session,
@@ -10485,22 +8708,11 @@ impl App {
     }
 
     /// Put the reader in a chat, creating one only when the workspace has none.
-    ///
-    /// The newest row is the chat the sidebar draws first, so a terminal that
-    /// holds chats but has none open lands on the row the reader would have
-    /// clicked instead of starting another conversation. Creating a chat while
-    /// one already existed is what gave a start its own row the moment the first
-    /// line beat the projection; a mint here is reserved for a workspace with
-    /// nothing to open. `false` only when the Host would not give the client a
-    /// chat at all, which the caller reports by leaving the prompt where it is.
     fn open_or_create_session(&mut self) -> bool {
         if self.current_session().is_some() {
             return true;
         }
         if !self.sessions.is_empty() {
-            // The newest row, not whichever one the list happens to start
-            // with: it is the chat the restore would have opened, and the one
-            // the reader last worked in.
             let newest = self
                 .sessions
                 .iter()
@@ -10520,13 +8732,6 @@ impl App {
     /// the untitled-chat label, which is what `Ctrl-T` and bare `/new` take.
     /// Either way the row is what the Host created: the client refreshes and
     /// opens the session it was handed rather than inventing one locally.
-    ///
-    /// Returns whether a chat is open afterwards. An unadopted create used to
-    /// return silently, and the next line the reader typed minted another chat
-    /// because `current_session` still answered `None` - so one conversation
-    /// that failed to open a turn left a row per attempt. A list that has not
-    /// caught up with the command is read once more before that is believed,
-    /// and a create this client still cannot list is said out loud instead.
     fn create_session(&mut self, title: Option<String>) -> bool {
         let title = session_title(title.as_deref());
         match self.client.create_session(title) {
@@ -10564,11 +8769,6 @@ impl App {
     }
 
     /// Branch the open session into a new chat.
-    ///
-    /// The fork is the Host's, so the client does nothing but ask for it and
-    /// open the chat the Host names: the rows the fork opens with are read back
-    /// from the projection the same way every other client reads them, rather
-    /// than copied here where a reconnect would lose them.
     fn fork_session(&mut self) {
         let Some(session_id) = self.current_session() else {
             self.set_status(Level::Error, "no session to fork; Ctrl-T creates one");
@@ -10594,10 +8794,6 @@ impl App {
     }
 
     /// The keymap's cancel gesture.
-    ///
-    /// It is `/cancel` with a confirmation, never a silent kill: the first
-    /// press asks, the second press of the same chord confirms. A reader whose
-    /// keymap moved cancellation elsewhere still gets the same two-step rule.
     fn cancel_binding(&mut self) {
         let matching = self
             .cancel_pending
@@ -10687,11 +8883,6 @@ impl App {
     }
 
     /// The choice the approval card is standing on.
-    ///
-    /// A highlight recorded against a request that is no longer pending names
-    /// nothing: the card opens on [`APPROVAL_DEFAULT`], so the reader is never
-    /// asked to decide a fresh request with a bar that was left over - and a
-    /// card that opens on the refusal cannot be approved by a stray Enter.
     fn approval_choice(&self) -> usize {
         match (self.pending_approval(), self.approval_choice) {
             (Some(approval), Some((id, choice))) if id == approval.approval_id => {
@@ -10702,11 +8893,6 @@ impl App {
     }
 
     /// The approval card's keys, while it is up and the prompt is empty.
-    ///
-    /// Returns whether the card took the key, so the composer below never sees
-    /// a key the card already answered. The prompt being empty is the reader's
-    /// focus on the card: the moment anything is typed the composer takes every
-    /// key back, which is the reader refusing in their own words.
     fn approval_key(&mut self, key: &Key) -> bool {
         if self.pending_approval().is_none() || !self.input.is_empty() {
             return false;
@@ -10749,9 +8935,6 @@ impl App {
             self.set_status(Level::Info, "no pending approval in this session");
             return;
         };
-        // The note is the operator's reason, and the Host records it beside the
-        // verdict: a reader who typed one is told it went, not just that the
-        // action stopped.
         let sent = note
             .as_deref()
             .map(str::trim)
@@ -10775,13 +8958,6 @@ impl App {
     }
 
     /// Whether the open session still has a turn the Host has not finished.
-    ///
-    /// The projection is the only authority: a streamed delta can arrive after
-    /// the commit that ended the turn, so a client that trusted the stream
-    /// would queue behind a turn that no longer exists.
-    /// Drop the optimistic send record once the projection carries the
-    /// execution it names. A terminal execution counts too: the turn is over,
-    /// and the queue may drain.
     fn settle_pending_send(&mut self, session: &SessionProjection) {
         if self
             .pending_sends
@@ -10821,11 +8997,6 @@ impl App {
     }
 
     /// Send the head of the queue once its session is idle again.
-    ///
-    /// One line per call, and only while the queued session is the open one:
-    /// this client holds one projection at a time, so it can prove a session
-    /// idle only when it is looking at it. A line that fails to send goes back
-    /// to the head of the queue instead of being lost.
     fn flush_queue(&mut self) {
         if self.flushing || self.queue.is_empty() || self.uncertain_send.is_some() {
             return;
@@ -10861,9 +9032,6 @@ impl App {
                 self.scroll = 0;
             }
             Err(error @ ClientError::OutcomeUnknown { .. }) => {
-                // It may have been accepted: keep it for the reconnect replay
-                // instead of queueing a second copy. The pictures ride along so
-                // a replay is the same turn rather than the words alone.
                 self.uncertain_send = Some((session_id, text, pictures, command_id));
                 self.client_error(error);
             }
@@ -10884,9 +9052,6 @@ impl App {
     /// Re-read the projections. A query is a snapshot of committed state, so
     /// this never shows a half-applied command.
     fn refresh(&mut self) -> Result<(), ClientError> {
-        // A periodic refresh can see the list reordered by another writer; the
-        // reader's open chat is an identity, not a row number, so the selection
-        // follows its id rather than pointing at whichever chat took the index.
         let selected = self.current_session();
         self.sessions = self.client.sessions()?;
         self.host = Some(self.client.status()?);
@@ -10915,10 +9080,6 @@ impl App {
             self.sync_draft_session();
             return;
         };
-        // A session this client does not hold yet - the one the reader just
-        // opened, or the one it reconnects into - is read off the frame: the
-        // store's window is decoded on a worker while the terminal keeps
-        // painting and reading keys, the way the window does it.
         let held = self.session.as_ref().map(|session| session.session_id);
         if held != Some(session_id) {
             let pending = self
@@ -10942,10 +9103,6 @@ impl App {
         ) {
             Ok(Some(session)) => {
                 self.settle_pending_send(&session);
-                // A refresh carries the newest rows, not the rows above them.
-                // The window this client holds stays and only the tail is
-                // stitched on, so the rows the reader scrolled back to do not
-                // vanish under the cursor on the next event.
                 let merged = match self.session.as_ref() {
                     Some(held) => merge_tail_page(held, &session),
                     None => session,
@@ -10962,9 +9119,6 @@ impl App {
 
     /// Start reading one session's history on a worker thread.
     fn start_session_load(&mut self, session_id: SessionId) {
-        // A page reply belongs to the session it was requested for; dropping
-        // the receiver here prevents an old session's worker from holding the
-        // new session's pagination slot.
         self.older_load = None;
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
@@ -10972,11 +9126,6 @@ impl App {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             trace_state(format!("worker start id={session_id:?}"));
-            // The whole stored window in one frame. `count: 0` asks for what
-            // the Store opened - a few hundred rows, not the whole transcript
-            // of a long chat - and the reader pages older rows from the tail
-            // the way the desktop transcript does. A 32-row first frame read
-            // like a broken scroll: fresh open, already at the oldest row.
             let result = client.session_timeline_page(session_id, 0, None, SESSION_LOAD_TIMEOUT);
             trace_state(format!("worker done id={session_id:?}"));
             let _ = tx.send((session_id, result));
@@ -11014,10 +9163,6 @@ impl App {
                             "load landed id={session_id:?} msgs={:?}",
                             self.session.as_ref().map(|session| session.messages.len())
                         ));
-                        // The loading note was this load's own; the transcript
-                        // on screen is the answer, so the note goes with it.
-                        // A command that answered while the worker ran owns
-                        // the row now, so only the note itself is cleared.
                         if matches!(
                             self.status.as_ref(),
                             Some((Level::Info, message)) if message == LOADING_HISTORY
@@ -11042,9 +9187,6 @@ impl App {
 
     /// Reconcile everything that hangs off the open projection.
     fn after_session_refresh(&mut self) {
-        // The projection is the only truth about which calls exist, so a pane
-        // that outlived its call (a resumed session, a cleared transcript) is
-        // closed rather than left pointing at a row that is gone.
         if let Some(index) = self.detail
             && self
                 .session
@@ -11054,21 +9196,10 @@ impl App {
             self.close_detail();
         }
         self.reconcile_live();
-        // A turn that asked a question via `ask_user` leaves a card the reader
-        // answers next; the projection carries the call, so every refresh looks
-        // for one rather than trusting a stream event to have reported it.
         self.sync_question();
-        // A timeline refresh replaces every call's text with its preview; a
-        // pane that is open over one call asks for that call again so the
-        // reader keeps the full record they opened.
         if let Some(index) = self.detail {
             self.fetch_call_detail(index);
         }
-        // A card opened in place is the same kind of record as the pane: the
-        // refresh replaced its text with the preview, so the call is asked for
-        // again too. The rows the reader opened keep their height, and the
-        // window the click pinned keeps naming the card it was anchored to
-        // instead of drifting onto the newest rows.
         let open: Vec<usize> = {
             let (offset, calls) = self.session.as_ref().map_or((0, 0), |session| {
                 (session.tool_offset as usize, session.tool_calls.len())
@@ -11085,9 +9216,6 @@ impl App {
     }
 
     /// Drop streamed text once the Host has committed that turn.
-    ///
-    /// The projection, not the stream, decides when a turn stopped running: a
-    /// delta can arrive after the commit that already carries the full answer.
     fn reconcile_live(&mut self) {
         let Some(live) = &self.live else {
             return;
@@ -11142,10 +9270,6 @@ impl App {
     }
 
     /// Drop an informational notice as soon as the reader acts again.
-    ///
-    /// The status row is a dialog with one dismiss gesture: typing the next
-    /// line, submitting it, or pressing Escape. A failure stays until another
-    /// line replaces it, because the reader has to see what went wrong.
     fn clear_info_status(&mut self) {
         if matches!(
             self.status.as_ref().map(|(level, _)| *level),
@@ -11156,11 +9280,6 @@ impl App {
     }
 
     fn client_error(&mut self, error: ClientError) {
-        // A dropped connection closes the socket, not the frame: what is on
-        // screen is the last thing the Host said, and a reader who lost the
-        // connection mid-turn still has the transcript to read. The rows are
-        // marked stale until `/reconnect` or `Alt-R` asks the Host again, which
-        // is also why a disconnect never reads as a cancelled job.
         if error.is_disconnected() {
             self.offline = Some(error.to_string());
         }
@@ -11223,14 +9342,6 @@ impl App {
 }
 
 /// The newest rows stitched under the window a client holds.
-///
-/// A refresh answers with the newest `count` rows, not with the rows above
-/// them: a terminal that holds a scrolled-back window must keep it and take
-/// only what is new below. The tail is stitched on when it begins at a row
-/// the held window already covers, so the two are one contiguous span. A tail
-/// that begins below the held end leaves a gap, and one that ends above it
-/// means the transcript got shorter; both replace the held window rather than
-/// joining rows that do not adjoin.
 fn merge_tail_page(held: &SessionProjection, incoming: &SessionProjection) -> SessionProjection {
     let mut merged = incoming.clone();
     if held.session_id != incoming.session_id {
@@ -11276,9 +9387,6 @@ fn merge_tail_page(held: &SessionProjection, incoming: &SessionProjection) -> Se
     messages.extend(incoming.messages.iter().cloned());
     merged.messages = messages;
     merged.loaded_from = held_start;
-    // The tail's own offset counts the calls before its first row; the kept
-    // rows' calls are those between the held start and the tail, so they come
-    // out of the count.
     merged.tool_offset = incoming.tool_offset.saturating_sub(kept_calls.len() as u64);
     merged.tool_calls = kept_calls
         .into_iter()
@@ -11289,12 +9397,6 @@ fn merge_tail_page(held: &SessionProjection, incoming: &SessionProjection) -> Se
 
 /// One older page stitched above the window a client holds, or `None` when the
 /// page no longer adjoins it.
-///
-/// The page is the rows above the held window, so the two form one document
-/// again: the page's rows and calls come first and the page's own offset is
-/// the merged window's offset, because the merged window begins where the page
-/// begins. A page that ends anywhere but the held start (the transcript moved
-/// while the read ran) is not stitched on.
 fn prepend_older_page(
     held: &SessionProjection,
     page: &SessionProjection,
@@ -11344,12 +9446,6 @@ fn interrupted_note(
 }
 
 /// The message a call belongs to.
-///
-/// A call carries the execution that made it; using that first keeps an old
-/// call from surfacing under a new turn when the two clocks disagree (or when
-/// the new turn has only its empty assistant header). Time is the fallback
-/// for records written before executions were tagged, and a legacy call is
-/// never attached to a tagged turn that began after its own.
 fn tool_anchor(session: &SessionProjection, call: &ToolCallView) -> usize {
     let user_before = |index: usize| {
         session.messages[..index]
@@ -11357,10 +9453,6 @@ fn tool_anchor(session: &SessionProjection, call: &ToolCallView) -> usize {
             .rposition(|message| message.role == MessageRole::User)
     };
     if let Some(parent) = &call.message_id {
-        // The stored parent is exact even when every message clock is the
-        // session's creation time - which is the case for older records. A
-        // parent outside the loaded page must not fall through to a clock
-        // comparison, or it would join the newest assistant again.
         if let Some(index) = session
             .messages
             .iter()
@@ -11396,9 +9488,6 @@ fn tool_anchor(session: &SessionProjection, call: &ToolCallView) -> usize {
             }
             return index;
         }
-        // The execution is known but its assistant message is not in the
-        // loaded page yet. The call still follows the user turn that asked
-        // for it, rather than jumping above that turn.
         if let Some(user) = session
             .messages
             .iter()
@@ -11465,10 +9554,6 @@ fn tool_anchor(session: &SessionProjection, call: &ToolCallView) -> usize {
 }
 
 /// The session's call for one step of a message's timeline.
-///
-/// A projected call carries the message it belongs to and its step there, so a
-/// plan's `Tool` segment resolves to the row an expansion opens - and to the
-/// index the call's card is drawn and clicked under.
 fn call_index(session: &SessionProjection, message: &MessageView, step: usize) -> Option<usize> {
     session.tool_calls.iter().position(|call| {
         call.message_id.as_ref() == Some(&message.message_id) && call.step == step as u64
@@ -11476,10 +9561,6 @@ fn call_index(session: &SessionProjection, message: &MessageView, step: usize) -
 }
 
 /// The calls some turn's timeline places itself.
-///
-/// The transcript walks a turn's segments when the store recorded them, and a
-/// call named by one is drawn between the rows that surround it. Its anchored
-/// row is then a duplicate, so the walk collects the indices it has claimed.
 fn calls_on_plan(session: &SessionProjection) -> std::collections::HashSet<usize> {
     let mut claimed = std::collections::HashSet::new();
     for message in &session.messages {
@@ -11495,10 +9576,6 @@ fn calls_on_plan(session: &SessionProjection) -> std::collections::HashSet<usize
 }
 
 /// One segment's byte range in a body.
-///
-/// Clamped to the body and to its character boundaries: a redacted or
-/// hand-edited record must never panic a frame, and a boundary that falls
-/// inside a character can only mean the row no longer matches its timeline.
 fn segment_range(body: &str, at: usize, bytes: usize) -> (usize, usize) {
     let floor = |mut at: usize| {
         at = at.min(body.len());
@@ -11569,12 +9646,6 @@ fn push_answer(
 }
 
 /// Draw one call where the timeline reached it.
-///
-/// Shared by the anchored step rows and by a turn's own timeline, so a call
-/// reads the same whichever of the two places paints it: the plan card the
-/// first call triggers, then the call's card - or a folded row, when the reader
-/// asked for the steps to be folded - and never the patch call whose files the
-/// closing card already lists.
 #[allow(clippy::too_many_arguments)]
 fn push_call(
     session: &SessionProjection,
@@ -11631,10 +9702,6 @@ enum Entry<'a> {
 type RowEntry<'a> = (usize, u8, DateTime<Utc>, Entry<'a>, Option<usize>);
 
 /// One client-side command typed into the prompt.
-///
-/// A command is the terminal's form of a desktop picker: it changes the
-/// session's configuration through the Host and never locally, so a second
-/// client sees the same chips a moment later.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SlashCommand {
     Help,
@@ -11656,10 +9723,6 @@ enum SlashCommand {
     /// copies the newest, and `n` counts answers back from it.
     Copy(Option<usize>),
     /// Put the open session's id on the reader's clipboard.
-    ///
-    /// The desktop's session menu has the same row: an id is what a reader
-    /// pastes into a bug report or a journal lookup, and a terminal's own
-    /// selection cannot always reach a row the frame cut.
     CopyId,
     /// What the session is pursuing, read from the projection.
     GoalShow,
@@ -11682,26 +9745,13 @@ enum SlashCommand {
     Export(Option<String>),
     /// Write the prompt in the editor the reader already uses, and take the
     /// buffer back as the prompt.
-    ///
-    /// A terminal's composer is the few rows between the transcript and the
-    /// footer, and a long prompt written there scrolls away from its own
-    /// beginning. `^X` is the same gesture, and the chord opencode and every
-    /// shell bind for it.
     Editor,
     /// Attach the picture file at this path to the draft, exactly what the
     /// window's attach control and its drop target do.
-    ///
-    /// A terminal's paste carries text only, so a path is what a reader can
-    /// hand it most easily - and it is the same path a drag into a terminal
-    /// produces. The ceilings are checked here, before a turn is sent, so a
-    /// refusal is a status row rather than a failed turn.
     Attach(String),
     /// Create a session; no title names one after the clock.
     New(Option<String>),
     /// Branch the open session: a new chat that opens with its transcript.
-    ///
-    /// The desktop session menu's fork row, reached from the prompt: the fork
-    /// is a Host fact, so the branch a terminal makes is one the desktop sees.
     Fork,
     /// List the workspace's sessions; a number opens one, text filters them.
     Sessions(Option<String>),
@@ -11716,16 +9766,8 @@ enum SlashCommand {
     /// The session's feedback note; no argument reads it, `clear` drops it.
     Feedback(Option<String>),
     /// Settle the pending approval in favour of the action.
-    ///
-    /// `^Y` is the chord a reader presses while a turn waits; the command names
-    /// the same verdict for the reader who is looking at `/help` instead of the
-    /// footer, and for the one whose terminal never delivers the chord.
     Approve,
     /// Refuse the pending approval, with the reader's reason when they gave one.
-    ///
-    /// The desktop dialog's deny box writes a note the Host records beside the
-    /// verdict. A terminal has no box to open, so the rest of the line is that
-    /// note: `/deny the target is production` refuses and says why.
     Deny(Option<String>),
     /// Open one tool call's arguments and full output; no argument opens the
     /// newest call, `close` returns to the transcript.
@@ -11737,12 +9779,6 @@ enum SlashCommand {
     /// The workspace's durable memories; text runs the hybrid recall.
     Memory(Option<String>),
     /// Reveal the rows of this conversation that contain the text.
-    ///
-    /// A long conversation is a document a terminal can only walk a screen at
-    /// a time, so the reader who remembers a word but not where it is gets a
-    /// list of the rows that carry it and lands on the one they pick. It is
-    /// client-side: the rows are the transcript the projection already gave
-    /// this client, so nothing is asked of the Host to search it.
     Find(String),
     /// The workspace the Host serves; a path lists that directory or reads
     /// that file, and no path opens the root.
@@ -11752,10 +9788,6 @@ enum SlashCommand {
     /// file's unified patch.
     Diff(Option<String>),
     /// The workspace's durable task board: the desktop Tasks card's sections.
-    ///
-    /// One id opens that task's record the way expanding its card does; the
-    /// board itself is the default, because a reader who typed the command
-    /// without a name asked what is on the board.
     Tasks(Option<String>),
     /// The extensions this build installed; text searches ids and names.
     Extensions(Option<String>),
@@ -11831,11 +9863,6 @@ enum TuiPreference {
 
 impl SlashCommand {
     /// Whether this command swaps the body for a document.
-    ///
-    /// The body is one column, so a command that shows a pane replaces whatever
-    /// pane is open instead of layering over it: the reader's newest request is
-    /// what the screen answers. The list is kept beside [`App::close_panes`],
-    /// which it triggers.
     fn opens_pane(&self) -> bool {
         matches!(
             self,
@@ -11949,17 +9976,10 @@ impl SlashCommand {
                 }
                 _ => Some(Self::Usage("usage: /cancel [confirm]")),
             },
-            // The branch is of the open session and the Host names it, so there
-            // is nothing to spell here: a title would be a second decision the
-            // desktop's fork row does not ask for either.
             "/fork" => match words.next() {
                 None => Some(Self::Fork),
                 _ => Some(Self::Usage("usage: /fork")),
             },
-            // A count is one number: 0 would name a message before the newest
-            // one, so it is refused here rather than answered with "no answer".
-            // `id` names the session itself, which is the desktop session
-            // menu's other clipboard row.
             "/copy" => match (words.next(), words.next()) {
                 (None, None) => Some(Self::Copy(None)),
                 (Some(word), None) if word.eq_ignore_ascii_case("id") => Some(Self::CopyId),
@@ -11973,9 +9993,6 @@ impl SlashCommand {
                     "usage: /copy [number|id] — no number copies the newest answer, `id` the session",
                 )),
             },
-            // The verdict the footer's chords spell out. Approving takes no
-            // argument; refusing takes the reader's reason as free text, the
-            // way `/feedback` takes a sentence.
             "/approve" => match rest {
                 "" => Some(Self::Approve),
                 _ => Some(Self::Usage("usage: /approve — `^Y` is the same verdict")),
@@ -12001,9 +10018,6 @@ impl SlashCommand {
                 "" => Some(Self::Memory(None)),
                 query => Some(Self::Memory(Some(query.to_string()))),
             },
-            // A search is free text and it is required: an empty `/find` would
-            // list every row, which is the transcript the reader is already
-            // looking at.
             "/find" => match rest {
                 "" => Some(Self::Usage("usage: /find <text>")),
                 text => Some(Self::Find(text.to_string())),
@@ -12014,9 +10028,6 @@ impl SlashCommand {
                 "" => Some(Self::Files(None)),
                 path => Some(Self::Files(Some(path.to_string()))),
             },
-            // A path is free text here for the same reason it is in `/files`: a
-            // comparison may name a file with spaces in it, and an empty
-            // argument lists the changes the desktop's Diff tab opens on.
             "/diff" => match rest {
                 "" => Some(Self::Diff(None)),
                 path => Some(Self::Diff(Some(path.to_string()))),
@@ -12042,10 +10053,6 @@ impl SlashCommand {
                 None => Some(Self::Browser),
                 _ => Some(Self::Usage("usage: /browser")),
             },
-            // The argument is a row number, `all`, or `kill` plus the row it
-            // stops, and both are judged where the roster is at hand rather than
-            // here: a job that settled while the reader typed still answers with
-            // the count.
             "/jobs" => match words.next() {
                 None => Some(Self::Jobs(None)),
                 Some(argument) if argument.eq_ignore_ascii_case("kill") => match words.next() {
@@ -12059,9 +10066,6 @@ impl SlashCommand {
                 }
                 _ => Some(Self::Usage("usage: /jobs [number|all|kill <number|all>]")),
             },
-            // The argument is a row number or `all`, and the number is judged
-            // where the roster is at hand rather than here: a run that finished
-            // while the reader typed still answers with the count.
             "/subagents" => match words.next() {
                 None => Some(Self::Subagents(None)),
                 Some(argument) if !argument.starts_with('-') => {
@@ -12075,9 +10079,6 @@ impl SlashCommand {
                 None => Some(Self::Trajectory),
                 _ => Some(Self::Usage("usage: /trajectory")),
             },
-            // The roster is the whole workspace's, so it takes no argument: the
-            // servers carry what they carry, and the mode is the open
-            // session's.
             "/capabilities" => match words.next() {
                 None => Some(Self::Capabilities),
                 _ => Some(Self::Usage("usage: /capabilities")),
@@ -12107,16 +10108,10 @@ impl SlashCommand {
                 "" => Some(Self::Extensions(None)),
                 filter => Some(Self::Extensions(Some(filter.to_string()))),
             },
-            // A change is addressed by id or by path, both free text: a path
-            // may carry spaces, and the Host resolves either against the same
-            // changeset. An empty argument lists without building a diff.
             "/review" => match rest {
                 "" => Some(Self::Review(None)),
                 change => Some(Self::Review(Some(change.to_string()))),
             },
-            // A number is the whole argument, but the parse does not judge it:
-            // a row number is checked where the list it numbers is at hand, so
-            // a stale or impossible number is answered with the count.
             "/trash" => match rest {
                 "" => Some(Self::Trash(None)),
                 number => Some(Self::Trash(Some(number.to_string()))),
@@ -12129,10 +10124,6 @@ impl SlashCommand {
                 "" => Some(Self::Purge(None)),
                 number => Some(Self::Purge(Some(number.to_string()))),
             },
-            // The `/goal` grammar is the shared command registry's, not a
-            // terminal invention: the same control words, matched case-
-            // insensitively and only when they fill the whole argument, the
-            // same `edit <objective>` prefix and the same verbatim objective.
             "/goal" => Some(goal_command(rest)),
             "/editor" => match words.next() {
                 None => Some(Self::Editor),
@@ -12169,9 +10160,6 @@ impl SlashCommand {
                 "" => Some(Self::Usage("usage: /steer <text>")),
                 text => Some(Self::Steer(text.to_string())),
             },
-            // A title is free text, like `/rename`'s: the rest of the line
-            // names the new session, and an empty one leaves it untitled so the
-            // Host names it from the first prompt.
             "/new" => match rest {
                 "" => Some(Self::New(None)),
                 title => Some(Self::New(Some(title.to_string()))),
@@ -12183,9 +10171,6 @@ impl SlashCommand {
                 "" => Some(Self::Sessions(None)),
                 argument => Some(Self::Sessions(Some(argument.to_string()))),
             },
-            // A search filter is free text, not a name: the palette's skill
-            // field searches names and descriptions, and one exact name is
-            // the skill a reader asked to read.
             "/skills" => match rest {
                 "" => Some(Self::Skills(None)),
                 filter => Some(Self::Skills(Some(filter.to_string()))),
@@ -12197,21 +10182,10 @@ impl SlashCommand {
                 "clear" => Some(Self::Feedback(Some("clear".to_string()))),
                 note => Some(Self::Feedback(Some(note.to_string()))),
             },
-            // The argument is a call number or the one control word, both read
-            // where the projection is at hand rather than here: a line that
-            // names a call this session never made has to be answered with
-            // the count, not by the parser.
             "/detail" => match rest {
                 "" => Some(Self::Detail(None)),
                 argument => Some(Self::Detail(Some(argument.to_string()))),
             },
-            // The pane is the client's own shell, so it takes no argument: the
-            // program is whatever the reader's login shell is.
-            // A section is a name, and an empty argument lists the whole rail:
-            // the pane redraws itself from the Host either way, because the
-            // settings a turn uses move when the desktop edits them.
-            // The settings pane reads the whole rail when it is asked with no
-            // argument; `/questions` takes none either way.
             "/questions" => match words.next() {
                 None => Some(Self::Questions),
                 Some(_) => Some(Self::Usage("usage: /questions")),
@@ -12223,10 +10197,6 @@ impl SlashCommand {
                 }
                 Some(_) => Some(Self::Usage("usage: /settings [section]")),
             },
-            // The key is one word - it is the row id the Host reports - while
-            // the value is the rest of the line, because a verify command or a
-            // base URL carries spaces and quotes that no argument splitter
-            // should decide about.
             "/set" => match rest {
                 "" => Some(Self::Set {
                     key: None,
@@ -12251,13 +10221,6 @@ impl SlashCommand {
 }
 
 /// The `/goal` grammar, from the shared command registry.
-///
-/// The control words count only when they fill the whole argument, so
-/// `/goal pause after verification` creates that literal objective; `edit` is
-/// a prefix that takes the rest of the line, and anything else is the
-/// objective verbatim. The parse itself lives in
-/// [`crate::runtime::grammar`], so the two interfaces cannot drift apart on
-/// what a goal line means.
 fn goal_command(rest: &str) -> SlashCommand {
     match crate::runtime::grammar::parse_goal_request(rest) {
         crate::runtime::grammar::GoalRequest::Show => SlashCommand::GoalShow,
@@ -12274,9 +10237,6 @@ fn goal_command(rest: &str) -> SlashCommand {
 }
 
 /// The lines this client submitted, kept the way a shell keeps its history.
-///
-/// It is client-side on purpose: the Host journals the turns it accepted as
-/// durable state, while a recalled line is only text waiting in the composer.
 #[derive(Debug, Default)]
 struct PromptHistory {
     /// Submitted lines, oldest first.
@@ -12303,9 +10263,6 @@ impl PromptHistory {
     }
 
     /// The line one step further back, or `None` when already at the oldest.
-    ///
-    /// The first step saves what was being typed so the last step forward can
-    /// restore it.
     fn older(&mut self, current: &str) -> Option<String> {
         let last = self.lines.len().checked_sub(1)?;
         let index = match self.at {
@@ -12333,10 +10290,6 @@ impl PromptHistory {
 }
 
 /// One line handed to the running turn, not yet taken or handed back.
-///
-/// The session is kept so a switch does not show one chat's steer in another
-/// chat's dock; the text is what the Host's SteerTaken/SteerWithdrawn events
-/// name.
 #[derive(Debug, Clone)]
 struct PendingSteer {
     session: SessionId,
@@ -12344,11 +10297,6 @@ struct PendingSteer {
 }
 
 /// The goal this terminal is pursuing.
-///
-/// The Host owns the goal and counts its rounds; the loop is the client's, the
-/// way the desktop's own goal driver is a client loop. `asked` is the round
-/// count read when the last round was requested, so one settled round asks
-/// exactly once more and a round already running never asks twice.
 #[derive(Debug, Clone, Copy)]
 struct Pursuit {
     /// The chat whose goal is being pursued.
@@ -12358,13 +10306,6 @@ struct Pursuit {
 }
 
 /// The lines typed while a turn was running, waiting their turn.
-///
-/// The desktop holds them in its queue dock and drains one per finished turn;
-/// the terminal keeps the same inbox client-side. It belongs to one session at
-/// a time: the terminal shows one session's turns, so a line queued for another
-/// session could never be sent from here, and [`App::flush_queue`] proves a
-/// session idle only while it is the open one. A queue that belongs to another
-/// session refuses a push rather than silently moving the inbox.
 #[derive(Debug, Default)]
 struct DraftQueue {
     /// The session these lines are waiting for; `None` while the queue is empty.
@@ -12375,12 +10316,6 @@ struct DraftQueue {
 
 /// One waiting line: the words a reader typed, and the pictures attached to
 /// them.
-///
-/// A queued line is a whole turn, not the text half of one. The pictures travel
-/// with the words they were attached to, so a picture-only turn queues like a
-/// sentence does and reaches the model carrying the attachments the reader
-/// chose rather than whatever happened to be on the prompt when the dock
-/// drained.
 #[derive(Debug, Clone, Default)]
 struct QueuedLine {
     text: String,
@@ -12480,11 +10415,6 @@ impl DraftQueue {
 
     /// Put a line back at the head after a send the Host refused, so a failed
     /// dispatch never loses the reader's text or the pictures that went with it.
-    ///
-    /// The session rides along because [`DraftQueue::pop`] forgets it when it
-    /// takes the last line: a queue that holds a line but names no session
-    /// could never be flushed again, and the reader's turn would sit in the
-    /// dock until they cleared it by hand.
     fn requeue(&mut self, session: SessionId, line: QueuedLine) {
         self.session = Some(session);
         self.lines.insert(0, line);
@@ -12492,20 +10422,12 @@ impl DraftQueue {
 }
 
 /// Whether a submitted line waits for the running turn instead of sending.
-///
-/// The pending execution record is what makes a quick second Enter queue even
-/// when the Host status still says idle; the Host's own active count covers a
-/// projection that has not caught up; the projection covers a stale Host
-/// status. Only a definitively idle projection plus an idle Host sends at once.
 fn queue_before_sending(busy: bool, host_idle: bool, host_busy: bool, awaiting: bool) -> bool {
     awaiting || host_busy || (busy && !host_idle)
 }
 
 /// Whether an execution still holds its session, the one predicate both
 /// [`App::busy`] and the live-text reconciliation read.
-///
-/// A terminal state means the Host will not run that execution again; only the
-/// three live states can still emit activity or take an approval.
 fn unfinished(status: ExecutionStatus) -> bool {
     matches!(
         status,
@@ -12514,11 +10436,6 @@ fn unfinished(status: ExecutionStatus) -> bool {
 }
 
 /// The byte offset where the line holding `cursor` starts.
-///
-/// The composer holds several lines - Shift-Enter, Ctrl-J and a pasted block
-/// all insert one - so Home and Ctrl-A are line gestures rather than draft
-/// ones: a reader fixing the second line of a prompt does not want the cursor
-/// back at the top of it.
 fn line_start(input: &str, cursor: usize) -> usize {
     let cursor = cursor.min(input.len());
     input[..cursor].rfind('\n').map_or(0, |index| index + 1)
@@ -12545,9 +10462,6 @@ fn word_start(input: &str, cursor: usize) -> usize {
 
 /// The byte offset just past the next word: the whitespace the cursor sits in
 /// is skipped, then the run of non-whitespace.
-///
-/// Landing after the word rather than on the space that follows it is what
-/// makes a repeated step move instead of stalling in the gap.
 fn word_end(input: &str, cursor: usize) -> usize {
     let cursor = cursor.min(input.len());
     let mut end = 0;
@@ -12577,9 +10491,6 @@ fn delete_forward(input: &mut String, cursor: &mut usize) {
 }
 
 /// Kill from the cursor to the end of its line (Ctrl-K).
-///
-/// At a line's end there is nothing to the right but the newline, and joining
-/// the two lines is what readline does there: the chord is never a no-op.
 fn kill_to_line_end(input: &mut String, cursor: &mut usize) {
     let at = (*cursor).min(input.len());
     let end = line_end(input, at);
@@ -12618,12 +10529,6 @@ fn kill_word(input: &mut String, cursor: &mut usize) {
 
 /// The composer block: the prompt wrapped to `width`, plus the row and column
 /// inside that block the terminal cursor belongs on.
-///
-/// A prompt carries explicit line breaks (Shift-Enter inserts one) and a line
-/// longer than the window wraps, so the block grows the way the desktop
-/// composer does instead of hiding its tail off the right edge. Past
-/// [`MAX_COMPOSER_ROWS`] the block scrolls within itself and the window always
-/// keeps the cursor's row in view.
 fn composer(input: &str, cursor: usize, width: usize) -> (Vec<String>, (usize, usize)) {
     let room = width.saturating_sub(2).max(1);
     // The cursor is a byte offset; the walk below counts characters.
@@ -12687,10 +10592,6 @@ fn composer_hint(width: usize) -> Vec<(String, Tone)> {
 }
 
 /// The plan as the inspector column paints it.
-///
-/// The column's vocabulary is its own - three marks and a progress figure - but
-/// the states are the agent's: a step is untouched, being worked on, or
-/// finished, and the client never invents a fourth.
 fn plan_steps(plan: &[PlanItemView]) -> Vec<board::Step> {
     plan.iter()
         .map(|item| board::Step {
@@ -12704,15 +10605,6 @@ fn plan_steps(plan: &[PlanItemView]) -> Vec<board::Step> {
 }
 
 /// One plan step's glyph, the terminal's form of the desktop panel's marks.
-///
-/// The three states are the model's own vocabulary: a step is untouched, being
-/// worked on, or finished, and a reader scanning the block reads the glyph
-/// before the words.
-/// Whether a `/feedback` argument drops the note rather than writing one.
-///
-/// Case does not matter, the way every other control word in the slash
-/// grammar is matched; a note that happens to begin with the word is a note,
-/// because the control word fills the whole argument.
 fn clears_feedback(argument: &str) -> bool {
     argument.to_lowercase() == "clear"
 }
@@ -12720,13 +10612,6 @@ fn clears_feedback(argument: &str) -> bool {
 /// The model, preset, permission and plan the session runs with, as one line.
 /// One row of `/sessions`: the number that opens it, its title, the newest
 /// message, and the marks the desktop's session menu draws.
-///
-/// The number is the row's index in the whole list, not in a filtered one: a
-/// filter narrows what is shown, and a row keeps the number that opens it.
-/// The row a completion row's id names in the snapshot the picker ranked.
-///
-/// `None` means the draft named a chat this client no longer lists - a session
-/// another client parked, or a list that has moved since the picker opened.
 fn session_index(sessions: &[SessionSummary], id: &str) -> Option<usize> {
     let id = id.parse::<SessionId>().ok()?;
     sessions.iter().position(|session| session.session_id == id)
@@ -12734,14 +10619,6 @@ fn session_index(sessions: &[SessionSummary], id: &str) -> Option<usize> {
 
 /// The folder this client's workspace reads follow: the Host's answer when the
 /// Host named one, the launching directory otherwise.
-///
-/// One Host serves one workspace, so when the terminal attached to a Host
-/// another process started, the folder this terminal was launched in is not
-/// necessarily the folder turns run in. The Host's catalogue names the root
-/// every turn resolves, and that answer wins; only a Host that names no root
-/// (an executor with no workspace surface) falls back to the directory this
-/// client opened with, so `@`, `/files` and the shell never point at a tree no
-/// turn can reach.
 fn host_workspace(host_root: &str, launched: Option<PathBuf>) -> Option<PathBuf> {
     let root = host_root.trim();
     if root.is_empty() {
@@ -12752,10 +10629,6 @@ fn host_workspace(host_root: &str, launched: Option<PathBuf>) -> Option<PathBuf>
 
 /// The workspace's display name, the detail the desktop's `@` card draws on a
 /// session row.
-///
-/// The terminal client is attached to one Host, and the Host names one
-/// workspace directory, so the directory's own name is the honest label; a
-/// client that names no directory says so rather than inventing a title.
 fn workspace_label(root: Option<&Path>) -> String {
     root.and_then(Path::file_name)
         .map(|name| name.to_string_lossy().into_owned())
@@ -12769,9 +10642,6 @@ fn session_row(
     now: DateTime<Utc>,
 ) -> String {
     let marker = if current { "›" } else { " " };
-    // The desktop sidebar marks a pinned chat with a star; a terminal spells
-    // the same state as a word beside the age, because a glyph that means
-    // nothing to a monochrome screen would be the only place it is said.
     let pinned = if session.pinned { " · pinned" } else { "" };
     let state = match session.active_execution {
         Some(ExecutionStatus::WaitingApproval) => " · waiting approval",
@@ -12800,18 +10670,10 @@ fn session_row(
 }
 
 /// How many rows one `/find` list offers.
-///
-/// A common word sits on more rows than a list a reader has to walk is worth,
-/// so the list is a window: the status row says how many matched, and the row a
-/// reader wants is usually in the newest part of the conversation.
 const MAX_FIND_ROWS: usize = 20;
 
 /// The rows of `document` that contain `text`, numbered from one, with the text
 /// a list row shows.
-///
-/// A match ignores case, because a reader remembering a word rarely remembers
-/// how it was capitalised, and the number counts from one the way every other
-/// listing in this client numbers its rows.
 fn find_rows(document: &[(String, Option<usize>)], text: &str) -> Vec<(usize, String)> {
     let needle = text.to_lowercase();
     document
@@ -12838,11 +10700,6 @@ fn find_items(hits: &[(usize, String)]) -> Vec<picker::Item> {
 
 /// The scroll that leaves document row `row` in the middle of a body `rows`
 /// tall, for a document that is bottom-aligned.
-///
-/// The window is the last `rows` rows of the document, `scroll` above its end,
-/// so landing on a row means choosing where that end sits: half a screen past
-/// the hit puts it near the middle, which is where a reader wants a line they
-/// jumped to rather than against the edge of the screen.
 fn reveal_scroll(total: usize, row: usize, rows: usize) -> usize {
     let end = (row + 1 + rows / 2).min(total);
     total.saturating_sub(end)
@@ -12850,10 +10707,6 @@ fn reveal_scroll(total: usize, row: usize, rows: usize) -> usize {
 
 /// The rows `/sessions` offers as a list: one per session of the snapshot, in
 /// the order the printed listing numbers them.
-///
-/// A row's `active` tick marks the chat that is already open, which is the
-/// question the desktop's session menu answers with its highlight: the list
-/// then says both where the reader is and where they might go.
 fn session_items(
     sessions: &[SessionSummary],
     tick: Option<usize>,
@@ -12866,9 +10719,6 @@ fn session_items(
         .map(|(index, session)| picker::Item {
             label: session.title.clone(),
             detail: session_detail(session, now),
-            // The list the row came from decides which command its number is:
-            // the same index opens a session, takes one out of the bin, or
-            // brings one back from the archive.
             choice: match kind {
                 picker::Kind::Trash => picker::Choice::Trash(index),
                 picker::Kind::Archived => picker::Choice::Archived(index),
@@ -12881,9 +10731,6 @@ fn session_items(
 
 /// The facts beside a session's title: how recent it is, how much it holds,
 /// and what it is doing.
-///
-/// The same four the printed row carries in words, kept to the right edge of a
-/// list row so they read as one column down the screen.
 fn session_detail(session: &SessionSummary, now: DateTime<Utc>) -> String {
     let mut detail = format!(
         "{} · {} msg",
@@ -12907,10 +10754,6 @@ fn session_detail(session: &SessionSummary, now: DateTime<Utc>) -> String {
 }
 
 /// A relative age, the way the desktop's session menu shows one.
-///
-/// Seconds only up to a minute, then minutes, hours and days: a list row has
-/// to say which session is recent, not hand the reader a timestamp to
-/// subtract.
 fn age(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let seconds = (now - then).num_seconds().max(0);
     match seconds {
@@ -12922,10 +10765,6 @@ fn age(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
 }
 
 /// The `/trash` status line: what is parked, or how to park something.
-///
-/// The bin is a list the reader acts on by number, so the line carries the
-/// rows and the two gestures that address them. An empty bin says where a chat
-/// comes from instead of printing nothing: parking starts at `/sessions`.
 fn trash_summary(rows: &[String], total: usize) -> String {
     if rows.is_empty() {
         return "the bin is empty · /trash <number> parks the row /sessions numbers".to_string();
@@ -12957,9 +10796,6 @@ fn session_matches(session: &SessionSummary, query: &str) -> bool {
 }
 
 /// The `/sessions archived` status line, the Archived filter's rows.
-///
-/// A separate line from `/sessions`: the two lists answer different questions,
-/// and the archived one says which verb takes a row back out.
 fn archived_summary(rows: &[String], total: usize, query: Option<&str>) -> String {
     match (rows.is_empty(), query) {
         (true, Some(query)) => format!("no archived session matches '{query}' · {total} archived"),
@@ -12986,10 +10822,6 @@ fn archived_summary(rows: &[String], total: usize, query: Option<&str>) -> Strin
 }
 
 /// The `/sessions` status line: how many rows matched, then the rows.
-///
-/// The status row is one line, so at most ten rows ride on it and the rest
-/// fold into a count. Filtering never renumbers the rows, so a number a reader
-/// read here still opens the session it named after the next listing.
 fn session_summary(rows: &[String], total: usize, query: Option<&str>) -> String {
     match (rows.is_empty(), query) {
         (true, Some(query)) => {
@@ -13014,11 +10846,6 @@ fn session_summary(rows: &[String], total: usize, query: Option<&str>) -> String
 }
 
 /// One queued line's preview, the terminal's form of the desktop's `previewOf`.
-///
-/// Blocks join with a space, runs of whitespace collapse to one, and the first
-/// [`QUEUE_PREVIEW_CHARS`] characters survive; anything longer gets an ellipsis.
-/// The budget counts characters rather than bytes, so a preview never splits a
-/// multi-byte character.
 fn queue_preview(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let chars: Vec<char> = flat.chars().collect();
@@ -13033,12 +10860,6 @@ fn queue_preview(text: &str) -> String {
 }
 
 /// The queue dock as the frame draws it, or nothing while no line waits.
-///
-/// The desktop draws a count header only when more than one message waits, and
-/// the terminal does the same: a single waiting line reads as itself. Rows are
-/// numbered so `/queue` and `/queue clear` can name them, and past
-/// [`MAX_QUEUE_ROWS`] the rest fold into one counted row so the dock can never
-/// take the transcript's rows.
 fn queue_block(
     queue: &DraftQueue,
     steering: &[PendingSteer],
@@ -13100,14 +10921,7 @@ fn queue_block(
 }
 
 /// One queued line with its per-row steer button: an arrow, no word.
-///
-/// The button is right-aligned so the prompt text never moves it: a reader
-/// aiming at the same column in every row finds the same target. A frame too
-/// narrow for both drops the button rather than truncating the prompt into it.
 fn queue_row(index: usize, line: &QueuedLine, width: usize) -> (String, Option<(usize, usize)>) {
-    // The leading cell is hit area, not label: the row says what it is, so the
-    // button only has to be findable and clickable - one printed glyph, two
-    // cells to aim at, ending flush with the row.
     const BUTTON: &str = " ↑";
     let button = cells(BUTTON);
     let label = format!("  {}. {}", index + 1, line.preview());
@@ -13125,18 +10939,6 @@ fn queue_row(index: usize, line: &QueuedLine, width: usize) -> (String, Option<(
 
 /// The title a new session carries: the reader's own words, trimmed, or the
 /// untitled-chat label when nothing was typed.
-///
-/// The Host refuses an empty title, so whitespace is no title here rather than
-/// a command the Host would reject; a title's own inner spaces stay where the
-/// reader put them, the same as `/rename`'s.
-///
-/// No clock name. A chat titled after the minute it was opened is one the
-/// reader cannot recognise, and every launch that opened one left another such
-/// row in the list: the labels `Session 10:35` piling up beside real chats were
-/// all this sentence. The fallback is the window's own placeholder, which the
-/// Host already replaces with the first prompt
-/// (`Session::title_is_placeholder`), so a chat still gains the reader's own
-/// name as soon as a turn runs.
 fn session_title(title: Option<&str>) -> String {
     title
         .map(str::trim)
@@ -13157,10 +10959,6 @@ fn skill_row(skill: &SkillView) -> String {
 
 /// One skill in full: the gesture, its one-line description and who may invoke
 /// it.
-///
-/// The marker is the manifest's `disable-model-invocation` fact, which is the
-/// one thing a reader has to know before typing the gesture into a turn: a
-/// model-chosen skill runs without the reader naming it.
 fn skill_detail(skill: &SkillView) -> String {
     let invocation = if skill.user_only {
         "user-invoked only"
@@ -13174,14 +10972,6 @@ fn skill_detail(skill: &SkillView) -> String {
 }
 
 /// Whether a palette search matches one skill.
-///
-/// The desktop's skill field ranks by name and description; the terminal has
-/// one status row instead of a list, so a case-insensitive substring of either
-/// half is what it can honour - and it stays predictable enough to type.
-/// The most skill names one status line carries before it says how many more
-/// there are. The `/` completion list is the place a reader searches the whole
-/// catalogue; a listing that joins every name into one status line costs more
-/// rows than a terminal can spare and is cut before its end anyway.
 const SKILLS_PREVIEW: usize = 12;
 
 /// The bare `/skills` answer: how many the workspace has, the first names, and
@@ -13204,30 +10994,14 @@ fn skill_matches(skill: &SkillView, filter: &str) -> bool {
 
 /// The skill a slash line's leading `/name` gesture names, when the catalogue
 /// registers one.
-///
-/// A skill's gesture and the terminal's own command prefix are the same `/`, so
-/// one line has two readings, and the catalogue is what decides between them: a
-/// name the Host advertises is a name the turn task can load, and a name it does
-/// not is a command the terminal does not own. The grammar is the send path's
-/// own - a leading token only, `[a-z0-9]+` groups joined by single hyphens - so
-/// `/usr/bin` and `5/8` stay prose rather than becoming turns.
 fn invoked_skill<'a>(text: &str, skills: &'a [SkillView]) -> Option<&'a SkillView> {
     let name = crate::skill_invocation::leading_skill_name(text)?;
     skills.iter().find(|skill| skill.name == name)
 }
 
 /// The status row a slash line no command owns gets.
-///
-/// A head that fits the gesture's shape is most often a skill the catalogue
-/// does not hold - a typo, or one installed after this client read the
-/// catalogue - so the row names the list that would settle it instead of the
-/// whole command reference. Anything else is a command typo, and the reference
-/// is exactly what that reader needs.
 fn unknown_line(head: &str) -> String {
     match crate::skill_invocation::leading_skill_name(head) {
-        // A name this client deliberately retired is a command typo, not a
-        // misspelt skill, so it goes to the command sheet rather than the
-        // skill list.
         Some(name) if !RETIRED_COMMANDS.contains(&name.as_str()) => {
             format!("no skill '{name}' is registered — /skills lists them, /help the commands")
         }
@@ -13236,10 +11010,6 @@ fn unknown_line(head: &str) -> String {
 }
 
 /// Slash names this client deliberately retired.
-///
-/// They are still shaped like a skill gesture, so without this list the
-/// unknown-line reader would answer a removed command with "no skill ... is
-/// registered" instead of pointing at the command sheet.
 const RETIRED_COMMANDS: [&str; 3] = ["activity", "audit", "terminal"];
 
 /// One roster row: a server's name and its state.
@@ -13249,10 +11019,6 @@ fn mcp_row(server: &McpServerView) -> String {
 
 /// One server in full: where it came from, how it is reached, its state and -
 /// once connected - the exact tools the model can call.
-///
-/// The transport is the launch description the settings carry, minus
-/// credentials; the source separates a settings entry from a server an installed
-/// extension declares, which is the one distinction an operator has to act on.
 fn mcp_detail(server: &McpServerView) -> String {
     let source = if server.extension {
         "extension"
@@ -13272,11 +11038,6 @@ fn mcp_detail(server: &McpServerView) -> String {
 }
 
 /// How one MCP server's state reads in the terminal's roster.
-///
-/// The same three facts the desktop's pane separates: switched off, connected
-/// with the tools it offers, or not connected and the reason why. A server that
-/// connected and advertises nothing says exactly that instead of reading as
-/// ready, which is the difference a reader needs when a tool is missing.
 fn mcp_state(server: &McpServerView) -> String {
     if let Some(error) = server.error.as_deref() {
         return format!("not connected: {error}");
@@ -13291,11 +11052,6 @@ fn mcp_state(server: &McpServerView) -> String {
 }
 
 /// What an approval mode lets a turn do, in the words the pane uses.
-///
-/// The mode is the scope every call of the session runs under, so the pane
-/// names it beside the tools: a roster of tools alone leaves open what those
-/// tools are allowed to touch, which is the half of the question an operator
-/// came to this screen for.
 fn permission_scope(permission: &str) -> String {
     match permission {
         "read-only" => "read-only · side-effecting tools are withheld".to_string(),
@@ -13346,12 +11102,6 @@ fn capabilities_body(
 }
 
 /// The five states the capability browser distinguishes.
-///
-/// They are separate because a reader's next action differs: an available
-/// capability needs a grant, a granted one is already in force, a requested
-/// one waits on the operator, and a denied or expired one needs policy or a
-/// new request. The browser never paints a listed tool as granted merely
-/// because the catalogue names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CapabilityState {
     /// Policy would allow it, but nothing has exercised or granted it yet.
@@ -13730,11 +11480,6 @@ fn capabilities_pane(
 
 /// One record as the Memory pane lists it: the text, then the facts the
 /// desktop card carries in its pills and footer.
-///
-/// A recall hit also carries its score and named contributions, drawn between
-/// the text and the footer where the desktop's hit card puts them; a record
-/// whose lifecycle is not `active` names that state, because a record that no
-/// longer steers a turn is exactly what a reader browsing history asks about.
 fn memory_row(view: &MemoryView, width: usize, now: DateTime<Utc>) -> Vec<String> {
     let content: String = view.content.chars().take(MEMORY_CONTENT_CHARS).collect();
     let mut rows = wrap("• ", content.trim(), width);
@@ -13764,12 +11509,6 @@ fn memory_row(view: &MemoryView, width: usize, now: DateTime<Utc>) -> Vec<String
 
 /// The Memory pane's body: the store's lifecycle, every row, and the one line
 /// that explains an empty report.
-///
-/// The state is stated rather than inferred from an empty list: memory that is
-/// switched off and memory that holds nothing are different answers, and the
-/// desktop pane distinguishes them the same way. A search that the store
-/// skipped for a reason says so, because "no match" and "never searched" are
-/// not the same answer either.
 fn memory_body(
     report: &MemoryReport,
     query: Option<&str>,
@@ -13807,9 +11546,6 @@ fn memory_body(
     for view in &report.memories {
         lines.extend(memory_row(view, width, now));
     }
-    // A search can be skipped before it runs - a store without a recall
-    // backend, or one still indexing. The reason is the difference between an
-    // empty answer and an answer that was never computed.
     if report.memories.is_empty()
         && let Some(skip) = report
             .error
@@ -13835,10 +11571,6 @@ fn memory_title(pane: &MemoryPane) -> String {
 }
 
 /// The Memory pane: its title, then the body windowed to `rows`.
-///
-/// The title stays on the first row while the body scrolls, so a reader who
-/// scrolled into a long listing still knows what they are reading and how to
-/// get back to the transcript.
 fn memory_pane(pane: &MemoryPane, width: usize, rows: usize) -> Vec<String> {
     let rows = rows.max(1);
     let body_rows = rows.saturating_sub(1);
@@ -13881,13 +11613,6 @@ fn memory_summary(report: &MemoryReport, query: Option<&str>) -> String {
 }
 
 /// The Settings pane's body: the rail's sections, each under its own header.
-///
-/// The rows are the Host's own resolution, not a second read of the settings
-/// files: a label, the effective value and a one-word provenance are all a
-/// terminal row has space for, and the provenance is what lets "settings",
-/// "workspace" and "vault" tell apart. A named section narrows the body; an
-/// unknown name is answered with the names the Host does have, so a typo gets
-/// the rail instead of an empty frame.
 fn settings_body(report: &SettingsReport, section: Option<&str>, width: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     if let Some(reason) = report
@@ -13917,9 +11642,6 @@ fn settings_body(report: &SettingsReport, section: Option<&str>, width: usize) -
         None => report.sections.iter().collect(),
     };
     if sections.is_empty() {
-        // A refused name already travels in the error, which names the cells
-        // the Host does have; only a report with no error needs this pane's
-        // own wording.
         if let Some(name) = section {
             if report.error.is_none() {
                 lines.extend(wrap(
@@ -13971,9 +11693,6 @@ fn settings_body(report: &SettingsReport, section: Option<&str>, width: usize) -
 fn settings_row(row: &SettingsRowView, label_width: usize, width: usize) -> String {
     let value = row.value.trim();
     let value = if value.is_empty() { "—" } else { value };
-    // A star is this pane's only affordance: the row a write can address is the
-    // row that carries a key, so marking it here is what tells a reader which
-    // of the dozens of values they may change.
     let marker = if row.key.is_some() { "* " } else { "  " };
     let mut line = format!(
         "{marker}{}{}  {value}",
@@ -13998,10 +11717,6 @@ fn editable_rows(report: &SettingsReport) -> Vec<&SettingsRowView> {
 }
 
 /// What one write changed, as the row the Host reports now.
-///
-/// The summary is read back from the report rather than from the text that was
-/// typed: a capacity of `8K` is a write of 8192, and the reader should see the
-/// value the next turn will actually use.
 fn setting_summary(report: &SettingsReport, key: &str) -> String {
     let row = report
         .sections
@@ -14106,10 +11821,6 @@ fn settings_summary(report: &SettingsReport, section: Option<&str>) -> String {
                 section.section,
                 section.rows.len()
             ),
-            // The status line's first words are what the command reads to pick
-            // the level, so a refused name states itself plainly. The Host's
-            // own refusal already names the cells it has, so it is used when
-            // present instead of a second roster that may have none.
             None => report
                 .error
                 .as_deref()
@@ -14156,10 +11867,6 @@ fn files_place(report: &WorkspaceReport) -> &str {
 }
 
 /// Join one listing row onto the directory the Host answered with.
-///
-/// The client sends what the Host gave it plus one name, and the Host resolves
-/// that against its own root. An empty parent is the root, so its child is the
-/// bare name.
 fn join_path(parent: &str, name: &str) -> String {
     let parent = parent.trim();
     if parent.is_empty() {
@@ -14180,11 +11887,6 @@ fn parent_path(path: &str) -> String {
 }
 
 /// Where Escape climbs to from `path`, or nothing when there is no parent left.
-///
-/// The desktop's breadcrumb walks out one directory per step, and a terminal
-/// Escape does the same: `docs/rfc/x.md` climbs to `docs/rfc`, `docs` climbs to
-/// the Host root, and the root - the one place with nothing above it - returns
-/// `None`, which is what closes the pane.
 fn files_escape_target(path: &str) -> Option<String> {
     let path = path.trim().trim_end_matches('/');
     if path.is_empty() {
@@ -14239,11 +11941,6 @@ fn files_row(entry: &WorkspaceEntryView, selected: bool, width: usize) -> String
 
 /// The Files pane's rows: one directory's listing, one file's text, or the
 /// reason the Host could not answer.
-///
-/// A listing row carries the cursor, because a terminal selects a row instead of
-/// clicking one; a document carries its own lines and nothing else, which is
-/// what a reader opened it to see, with tabs expanded so a source row lands in
-/// the same columns it would in the desktop editor.
 fn files_body(report: &WorkspaceReport, selection: usize, width: usize) -> Vec<String> {
     match report.state.as_str() {
         "dir" => {
@@ -14330,11 +12027,6 @@ fn files_title(pane: &FilesPane) -> String {
 }
 
 /// The Files pane: its title, then the body windowed to `rows`.
-///
-/// A listing windows on the cursor, the way a file manager does: walking down
-/// keeps the highlighted row in the last visible slot instead of scrolling past
-/// it. A document windows on its own offset, so Enter-up and `/files` return to
-/// the top of the directory.
 fn files_pane(pane: &FilesPane, width: usize, rows: usize) -> Vec<String> {
     let rows = rows.max(1);
     let body_rows = rows.saturating_sub(1);
@@ -14393,11 +12085,6 @@ fn diff_is_patch(view: &WorkspaceDiffView) -> bool {
 }
 
 /// The change rows the pane shows: every change, or the ones under its folder.
-///
-/// A folder narrows the list the Host answered instead of asking for a folder
-/// comparison, so the rows keep the changed paths a list holds - a folder whose
-/// only change is a new file still shows that file - and a reader walks the same
-/// paths a bare `/diff` lists, only fewer of them.
 fn diff_changes<'a>(view: &'a WorkspaceDiffView, scope: &str) -> Vec<&'a WorkspaceChangeView> {
     let scope = scope.trim().trim_end_matches('/');
     if scope.is_empty() {
@@ -14426,13 +12113,6 @@ fn diff_pane_place(pane: &DiffPane) -> String {
 
 /// Where Escape climbs to from what the pane shows, or nothing when it already
 /// lists the whole working copy.
-///
-/// A comparison names one file: `src/tui/app.rs` climbs to `src/tui`, and a file
-/// at the root climbs to the whole list. A narrowed list names the folder it
-/// covers: `src/tui` climbs to `src`, and `src` climbs to the whole list. The
-/// list has no parent, so it returns `None`, which is what closes the pane. The
-/// climb reads the same path helper the Files pane climbs with, so both panes
-/// leave a document the same way.
 fn diff_escape_target(pane: &DiffPane) -> Option<String> {
     let path = pane.view.path.trim();
     if path.is_empty() {
@@ -14468,10 +12148,6 @@ fn diff_came_from(pane: &DiffPane) -> String {
 /// own row, or the first change under it when the reader came out of a folder.
 /// Nothing when the list no longer holds it, which is where the top row is the
 /// honest answer.
-///
-/// Each row is read as the pane spells it, which is its path under `scope`:
-/// leaving `src/tui` lands in `src`, where `src/tui/app.rs` reads `tui/app.rs`,
-/// and that is the row the name `tui` matches.
 fn diff_came_from_row(
     changes: &[&WorkspaceChangeView],
     scope: &str,
@@ -14488,10 +12164,6 @@ fn diff_came_from_row(
 }
 
 /// Whether the view is the Host saying it could not compare anything.
-///
-/// The four refusals are kept apart from `clean` and `listed` because they say
-/// nothing about the working copy: a client that drew "nothing changed" for a
-/// root that is not a checkout would be answering a question nobody asked.
 fn diff_refusal(view: &WorkspaceDiffView) -> bool {
     matches!(
         view.state.as_str(),
@@ -14515,11 +12187,6 @@ fn diff_place(view: &WorkspaceDiffView) -> String {
 }
 
 /// The patch's own tally: lines it adds and lines it removes.
-///
-/// The three-character markers are headers rather than content, so they are
-/// counted out the way the desktop pane counts them: `+++` and `---` name the
-/// files being compared, and a reader's plus count would be off by two for
-/// every file in the patch if they were charged.
 fn diff_counts(view: &WorkspaceDiffView) -> (usize, usize) {
     let Some(patch) = view.patch.as_deref() else {
         return (0, 0);
@@ -14577,9 +12244,6 @@ fn diff_row_path<'a>(scope: &str, path: &'a str) -> &'a str {
 }
 
 /// The Diff pane's body: the change list, one patch, or the reason for neither.
-///
-/// `scope` is the folder the rows are narrowed to, so a pane that climbed into
-/// one lists that folder's changes and a pane that did not lists them all.
 fn diff_body(view: &WorkspaceDiffView, scope: &str, selection: usize, width: usize) -> Vec<String> {
     match view.state.as_str() {
         "patch" => {
@@ -14607,17 +12271,11 @@ fn diff_body(view: &WorkspaceDiffView, scope: &str, selection: usize, width: usi
                 .enumerate()
                 .map(|(index, change)| diff_row(scope, change, index == selection, width))
                 .collect();
-            // A folder the Host no longer lists a change under holds no rows;
-            // saying so beats drawing an empty pane under a title that counts
-            // changes somewhere else.
             if rows.is_empty() {
                 return wrap("  ", &diff_empty_scope(scope), width);
             }
             rows
         }
-        // A clean answer with a path names the file that matches its baseline;
-        // with no path it is the whole working copy, or the folder the pane
-        // climbed into.
         "clean" => {
             let path = view.path.trim();
             let what = if !path.is_empty() {
@@ -14665,9 +12323,6 @@ fn diff_title(pane: &DiffPane) -> String {
 }
 
 /// The Diff pane: its title, then the body windowed to `rows`.
-///
-/// A list windows on the cursor the way the Files pane does, and a patch
-/// windows on its own offset, so Enter back to the list returns to its top.
 fn diff_pane(pane: &DiffPane, width: usize, rows: usize) -> Vec<String> {
     let rows = rows.max(1);
     let body_rows = rows.saturating_sub(1);
@@ -14737,9 +12392,6 @@ fn tasks_count(report: &TaskBoardReport) -> usize {
 }
 
 /// The rows one filter keeps, across every section of the board.
-///
-/// The title pairs it with [`tasks_count`] so a narrowed board says how many
-/// of the board's rows it is showing rather than how many there are.
 fn tasks_kept_count(report: &TaskBoardReport, filter: TaskFilter) -> usize {
     report
         .sections
@@ -14767,11 +12419,6 @@ fn tasks_section_count(report: &TaskBoardReport, name: &str) -> usize {
 /// One task row, the way the desktop board draws it: the label first, then the
 /// facts a reader decides on - state, tier, attempts, verification - and the age
 /// last, so a column of rows sorts itself by recency at a glance.
-///
-/// A peer-owned task says so: it is a mirror plus a command channel, not work
-/// this node runs, and a reader who took it for local progress would be wrong.
-/// Verification is named only when one was requested, because "not requested"
-/// on every row would bury the rows that do have a contract.
 fn tasks_row(row: &TaskRowView, width: usize, now: DateTime<Utc>) -> String {
     tasks_row_with(row, width, now, &[])
 }
@@ -14826,10 +12473,6 @@ fn due_in(ms: u64, now: DateTime<Utc>) -> String {
 }
 
 /// The Tasks pane's body: one open task's record, or the four board sections.
-///
-/// A reader who named an id asked for that task, so the record replaces the
-/// list until the pane is closed or `/tasks` is typed again - the same
-/// narrowing a desktop click on a row makes, without a second pane to dismiss.
 fn tasks_body(pane: &TasksPane, width: usize, now: DateTime<Utc>) -> Vec<String> {
     if let Some(detail) = pane.detail.as_ref() {
         return task_detail_body(detail, width, now);
@@ -14841,11 +12484,6 @@ fn tasks_body(pane: &TasksPane, width: usize, now: DateTime<Utc>) -> Vec<String>
 }
 
 /// One task's record, laid out as the desktop's expanded card reads it.
-///
-/// The intent comes first because it is what the task is for; the facts a row
-/// could not fit follow in their own blocks instead of one wide line a terminal
-/// would have to truncate. Every block is named, so a block that is absent
-/// (no command, no dependencies) is visibly absent rather than an empty row.
 fn task_detail_body(detail: &TaskDetailReport, width: usize, now: DateTime<Utc>) -> Vec<String> {
     if detail.state != "ready" {
         let why = detail
@@ -14947,11 +12585,6 @@ fn task_detail_body(detail: &TaskDetailReport, width: usize, now: DateTime<Utc>)
 
 /// One attempt of the open task, the shape the desktop's card prints: the id,
 /// the state, when it started, then what it produced.
-///
-/// A settled attempt carries a result or an error, never both; an attempt that
-/// produced a change set names it so a reader knows there is a diff to open with
-/// `/review`. The result is cut to a readable length here because the record's
-/// bounded result can still be a whole report, and the pane is one screen.
 fn task_attempt_row(attempt: &TaskAttemptView, width: usize, now: DateTime<Utc>) -> String {
     let mut line = format!("• {} · {}", attempt.id.trim(), attempt.status.trim());
     if !attempt.tier.trim().is_empty() {
@@ -15006,11 +12639,6 @@ fn tasks_board_body(
     }
     let mut lines: Vec<String> = Vec::new();
     for section in &report.sections {
-        // The filter is a window over the board this client already holds, so
-        // under a filter a section with nothing kept is absent rather than an
-        // empty heading: "QUEUED · 0 task(s)" would say the filter found a
-        // section, which is exactly what it did not do. Unfiltered, the zero
-        // stays - what the board holds and holds nothing of is a fact.
         let rows: Vec<&TaskRowView> = section
             .rows
             .iter()
@@ -15048,9 +12676,6 @@ fn tasks_board_body(
 }
 
 /// Why the board could not be read, as the body explains it.
-///
-/// One explanation for both views: the board and the graph are two readings of
-/// the same report, so they must not differ about why there is nothing to read.
 fn tasks_unready_body(report: &TaskBoardReport, width: usize) -> Vec<String> {
     let why = report
         .error
@@ -15062,12 +12687,6 @@ fn tasks_unready_body(report: &TaskBoardReport, width: usize) -> Vec<String> {
 }
 
 /// The graph's trunk and its tree, as the desktop's graph tab draws them.
-///
-/// The desktop places a card per durable task under the conversation and draws
-/// a connector for each edge. A terminal has neither the canvas nor the curves,
-/// so the same edges become the tree's branches, and a dependency a branch
-/// cannot show is spelled out on the row that waits on it. The rows are the
-/// Host's own, so the graph and the board cannot disagree about what exists.
 fn tasks_graph_body(report: &TaskBoardReport, width: usize, now: DateTime<Utc>) -> Vec<String> {
     if !tasks_ready(report) {
         return tasks_unready_body(report, width);
@@ -15124,9 +12743,6 @@ fn tasks_edge_count(report: &TaskBoardReport) -> usize {
 }
 
 /// One row's edges as words: the parent it hangs under, and what it waits on.
-///
-/// A dep is an edge the tree cannot express - the dependency order is not the
-/// parent order - so it travels on the row itself rather than as a branch.
 fn tasks_edge_notes(row: &TaskRowView, rows: &[&TaskRowView]) -> Vec<String> {
     let mut notes: Vec<String> = Vec::new();
     let parent = row.parent.trim();
@@ -15175,9 +12791,6 @@ fn tasks_tree(rows: &[&TaskRowView], width: usize, now: DateTime<Utc>) -> Vec<St
     for (position, root) in roots.iter().enumerate() {
         tree.walk(*root, "", position + 1 == roots.len(), 0);
     }
-    // Two records naming each other as parent are a cycle, not a tree: every
-    // row is still a row the board holds, so a cycle is drawn at the trunk
-    // rather than dropped.
     for index in 0..rows.len() {
         if !tree.seen[index] {
             tree.walk(index, "", true, 0);
@@ -15212,10 +12825,6 @@ struct TaskTree<'a> {
 
 impl TaskTree<'_> {
     /// Draw one row and its subtree at `indent`, one level per parent edge.
-    ///
-    /// The walk keeps an explicit stack of frames rather than recursing: a
-    /// parent chain is model-written, and a deep one must cost rows, never the
-    /// process stack.
     fn walk(&mut self, index: usize, indent: &str, last: bool, depth: usize) {
         if self.seen[index] {
             return;
@@ -15507,11 +13116,6 @@ fn trail_events(
     let final_idx = session.messages.iter().rposition(|message| {
         message.role == MessageRole::Assistant && !message.text.trim().is_empty()
     });
-    // When each call ran, by the step the message it belongs to names it by.
-    // A stored message keeps one clock for the whole turn, so it cannot say
-    // when a stretch of thinking happened; the call the thinking asked for
-    // can, and that is what puts a disclosure above the call it reasoned up
-    // to instead of lumping a turn's thinking at the top of it.
     let mut calls_by_message: std::collections::HashMap<
         crate::runtime::ids::MessageId,
         std::collections::HashMap<u64, &ToolCallView>,
@@ -15543,10 +13147,6 @@ fn trail_events(
                     }
                 }
                 if filter == TrajectoryFilter::All {
-                    // Prose is timeline material like thinking: a turn that
-                    // said something, called a tool and then said more wrote
-                    // two stretches, and the closing one is only the verdict
-                    // when nothing came after it.
                     for (at, text, closing) in text_segments(message, calls) {
                         if closing && Some(index) == final_idx {
                             events.push(TrailEvent::Final {
@@ -15592,9 +13192,6 @@ fn trail_events(
         filter,
         TrajectoryFilter::All | TrajectoryFilter::Tool | TrajectoryFilter::Error
     ) {
-        // The Host's trajectory page and the projection's call list are both
-        // in call order. Queue one row per tool name so a previewed call can
-        // borrow the matching page row without guessing from timestamps.
         let mut row_queues: std::collections::HashMap<
             String,
             std::collections::VecDeque<&crate::runtime::contract::TrajectoryRowView>,
@@ -15682,9 +13279,6 @@ fn trail_events(
     // Collected by kind, shown by clock: the pane is a timeline, and the
     // closing verdict's reasoning happened after every call above it.
     order_trail_events(&mut events);
-    // The turn still running is the live end of the timeline: it goes last,
-    // after the sort, and it carries the answer as it arrives - the pane used
-    // to show nothing about a running turn until it committed.
     if let Some(running) = running
         && filter == TrajectoryFilter::All
     {
@@ -15699,23 +13293,6 @@ fn trail_events(
 }
 
 /// The prose one message wrote, split where the turn's timeline splits it.
-///
-/// A turn is not one block of thinking followed by one block of prose: it
-/// thinks, says something, calls a tool, reads the result, and says more. The
-/// stored row keeps that order in `parts`, but its `text` is the stretches
-/// concatenated, so drawing the text as one block put the whole turn's prose -
-/// including what was said before the first call - under the last result, with
-/// everything the turn did in between sitting above it.
-///
-/// Each stretch is stamped with the call it preceded and drawn above that
-/// call, which is where it was written. The last one, with no call after it,
-/// is stamped at the row's end and is the [TrailEvent::Final]; `closing` says
-/// which one that is, so a row that ends on a call keeps all of its prose on
-/// the timeline and none of it repeated below.
-///
-/// A row whose timeline does not describe its text - written before the parts
-/// existed, redacted, hand-edited - keeps one stretch: nothing in it says where
-/// a cut belongs, and a guess would slice prose at the wrong byte.
 fn text_segments<'a>(
     message: &'a MessageView,
     calls: Option<&std::collections::HashMap<u64, &ToolCallView>>,
@@ -15776,15 +13353,6 @@ fn text_segments<'a>(
 }
 
 /// The clock a row's own prose sorts on: after every call the row made.
-///
-/// A stored row carries the instant its turn opened - the prompt, the thinking
-/// and the answer all share it - while the calls the turn made land minutes
-/// later. Sorting the closing prose on the row's clock put the answer at the
-/// top of its own turn, above every call it reported on, and left the timeline
-/// ending on a tool result with the chat's last message nowhere near it. One
-/// millisecond past the last result keeps the prose under the call it closes
-/// instead of tied with it, where the pane's stable sort would read it as
-/// having happened first.
 fn row_end_at(
     at: DateTime<Utc>,
     calls: Option<&std::collections::HashMap<u64, &ToolCallView>>,
@@ -15803,18 +13371,6 @@ fn row_end_at(
 
 /// The reasoning one message produced, split where the turn's timeline splits
 /// it, each stretch stamped with the clock it happened at.
-///
-/// A turn writes one stretch of thinking per model step, and the window draws
-/// them in that order - each above the call it asked for. The stored message
-/// carries that order in `parts`; the calls carry their own clocks, so a
-/// stretch takes the clock of the call that followed it and sorts directly
-/// above that call. A stretch with no call after it - the closing verdict's
-/// thinking - takes the clock of the last call's end, because it happened
-/// after every call and not when the turn opened.
-///
-/// A message with no usable timeline keeps the older reading: one block at the
-/// row's own clock. That is what a row written before the parts existed holds,
-/// and what a row whose parts no longer describe it falls back to.
 fn reasoning_segments<'a>(
     message: &'a MessageView,
     calls: Option<&std::collections::HashMap<u64, &ToolCallView>>,
@@ -15887,14 +13443,6 @@ fn trail_event_at(event: &TrailEvent) -> DateTime<Utc> {
 }
 
 /// Put the collected facts in the order they happened.
-///
-/// The pane reads as a timeline, and collecting walks the projection by kind -
-/// messages, then the plan, then tool calls, then the closing verdict - which
-/// is not the order the turn happened in: the final answer's reasoning is
-/// written on the last message yet happened after every tool call, so it used
-/// to open the body with a clock later than everything under it. Sorting by the
-/// clock is stable, so a prompt, its reasoning and its answer that share one
-/// turn clock keep the order they were read in.
 fn order_trail_events(events: &mut [TrailEvent]) {
     events.sort_by_key(trail_event_at);
 }
@@ -15911,9 +13459,6 @@ const CALL_GLYPH: &str = "▸";
 
 /// The mark a tool result closes on: the arrow while it is still running, the
 /// tick once it landed, the cross when it did not.
-///
-/// The tone is the verdict's own ink wherever it is painted - a card's header,
-/// a step row, a timeline group - so a call reads the same on every surface.
 fn verdict_glyph(status: ToolCallStatus) -> (&'static str, Tone) {
     match status {
         ToolCallStatus::Running => (CALL_GLYPH, Tone::Accent),
@@ -16064,12 +13609,6 @@ fn trail_event_rows(
             let lines = output
                 .as_deref()
                 .map(|output| match call_preview_text(output) {
-                    // The pane draws the timeline's preview, and the record it
-                    // cuts is fetched when the reader opens the group. A
-                    // marker still here means that fetch did not answer, so
-                    // the row shows the head the preview kept and the line
-                    // that names the cut - never "unavailable" for output the
-                    // reader can in fact read.
                     true => preview_rows(output, width.saturating_sub(5)),
                     false => text_rows(output, width.saturating_sub(5), Tone::Body)
                         .into_iter()
@@ -16156,9 +13695,6 @@ fn trail_event_rows(
                 Vec::new(),
                 skin,
             ));
-            // The thinking a running turn has shown so far, above the answer
-            // it is about to write: that is the order the turn happened in,
-            // and it is the one thing the pane used to lose until the commit.
             if !reasoning.trim().is_empty() {
                 rows.extend(trail_reasoning_rows(*at, reasoning, width, skin));
             }
@@ -16194,10 +13730,6 @@ fn trail_event_rows(
 /// One stretch of the model's thinking as the pane paints it: a header naming
 /// the block and its clock, its first lines, and a muted row naming what the
 /// pane left out.
-///
-/// The pane has no room to print a whole trace inside a timeline, and a turn
-/// writes one of these per model step now, so the block keeps the head and
-/// says how much it cut instead of silently ending mid-thought.
 fn trail_reasoning_rows(
     at: DateTime<Utc>,
     text: &str,
@@ -16278,24 +13810,12 @@ fn call_preview_text(output: &str) -> bool {
 }
 
 /// The projection index a trajectory group names.
-///
-/// The pane stamps each group with the call's position in the stored
-/// transcript, while the record query is addressed by its position in the
-/// window this client holds; the projection's `tool_offset` is that
-/// difference. A key outside the window names no call the client can ask for.
 fn trail_group_index(session: &SessionProjection, key: usize) -> Option<usize> {
     key.checked_sub(session.tool_offset as usize)
         .filter(|index| *index < session.tool_calls.len())
 }
 
 /// The rows a previewed result can show for itself.
-///
-/// A timeline preview cuts a settled call's output and marks the cut: the
-/// head it kept is real output, while the marker line names how much of the
-/// record it stands for. Both are drawn, the head as body and the marker
-/// muted, so a preview reads as a preview instead of the whole result being
-/// reported unavailable. The record behind it is one fetch away, made when
-/// the reader opens the group.
 fn preview_rows(output: &str, width: usize) -> Vec<Vec<(String, Tone)>> {
     let marker = output.find(TOOL_PREVIEW_MARKER).unwrap_or(output.len());
     let mut rows = text_rows(output[..marker].trim_end(), width, Tone::Body);
@@ -16304,15 +13824,6 @@ fn preview_rows(output: &str, width: usize) -> Vec<Vec<(String, Tone)>> {
 }
 
 /// The whole input a call carried, wrapped to the pane.
-///
-/// The card's header names the tool and the row under it stops at the first
-/// argument, sliding anything past the pane's edge off the row, so the body is
-/// where the input lives whole: the same text the chat's step body shows for
-/// the same call - a command behind its prompt, a run_code source on its own
-/// lines, any other tool's arguments. Nothing here cuts, because the result
-/// beside it is drawn whole: a call the projection previewed carries the head
-/// of its arguments and the line naming the cut, and both are drawn, so the cut
-/// reads as a cut.
 fn trail_input_rows(
     tool: &str,
     args: &str,
@@ -16350,13 +13861,6 @@ fn trail_input_rows(
 
 /// Text as body rows: its own lines kept, indentation kept, tabs given room,
 /// and every line wrapped to the width rather than clipped at it.
-///
-/// [`text_rows`] runs its input through [`block_text`], which reads a tool
-/// result's envelope and hands back the field it carries. An argument document
-/// is not a result: it has no envelope to unwrap, and a write_file call read
-/// that way loses the path it named. So the body wraps the arguments exactly as
-/// the model sent them - source keeps the column it starts in, because a
-/// script's indentation is part of what it says.
 fn wrapped_rows(text: &str, width: usize, tone: Tone) -> Vec<Vec<(String, Tone)>> {
     let mut rows = Vec::new();
     for line in text.replace('\t', "    ").lines() {
@@ -16515,10 +14019,6 @@ fn trajectory_summary(session: Option<&SessionProjection>) -> String {
 
 /// The `/tasks <id>` status line: the record the pane opened, or the Host's own
 /// reason for opening nothing.
-///
-/// The refusal is the Host's text, not a second opinion about why a record is
-/// missing, so a reader who mistyped an id is told exactly what the store was
-/// asked for.
 fn task_detail_summary(detail: &TaskDetailReport) -> String {
     let id = detail.id.trim();
     let id = if id.is_empty() { "no id" } else { id };
@@ -16557,9 +14057,6 @@ fn tasks_summary(report: &TaskBoardReport, filter: TaskFilter) -> String {
         tasks_section_count(report, "scheduled"),
         tasks_section_count(report, "history")
     );
-    // The filter is the frame's own window, so the line names the one in force
-    // and the word that lifts it: a reader who narrowed the board and forgot
-    // would otherwise read these counts as the whole board's.
     if filter != TaskFilter::All {
         line.push_str(&format!(
             " · {} only · /tasks all lifts the filter",
@@ -16600,10 +14097,6 @@ fn tasks_unready_status(report: &TaskBoardReport, head: &str) -> String {
 }
 
 /// Whether a federation report read the store.
-///
-/// `off` still reads the roster - a node can be switched off after its peers
-/// trusted it, and the desktop keeps drawing those rows - so only `no_node`,
-/// `unsupported` and `unreadable` leave nothing to list.
 fn federation_read(report: &FederationReport) -> bool {
     matches!(report.state.as_str(), "ready" | "off")
 }
@@ -16624,9 +14117,6 @@ fn federation_grants(report: &FederationReport) -> usize {
 
 /// A node id cut to the prefix the desktop shows beside an enrolled peer's
 /// name, so a reader can match the row against an id they pasted elsewhere.
-///
-/// An unnamed peer keeps its full id instead: it is the only way to tell two
-/// unnamed peers apart, and a terminal has no clip that would hide the rest.
 fn federation_short(node: &str) -> String {
     node.chars().take(10).collect()
 }
@@ -16706,11 +14196,6 @@ fn federation_grant_row(grant: &FederationGrantView, width: usize, now: DateTime
 
 /// The Federation pane's body: the node's hero row, then the peer roster with
 /// one row per grant.
-///
-/// The roster travels even when federation is off or empty, the way the desktop
-/// tab keeps its cards: "off" beside a peer's grants is an answer, and a pane
-/// that showed nothing would leave a reader unable to tell a switched-off node
-/// from an unread store.
 fn federation_body(report: &FederationReport, width: usize, now: DateTime<Utc>) -> Vec<String> {
     if !federation_read(report) {
         let why = report
@@ -16824,10 +14309,6 @@ fn federation_summary(report: &FederationReport) -> String {
 
 /// One child run's lifecycle word, as the roster row and the run's head show
 /// it.
-///
-/// The Host states the state rather than leaving the reader to infer it from a
-/// missing answer, so the pane passes the word through; a run whose state came
-/// back empty is named as unknown instead of being drawn as finished.
 fn subagent_state(run: &SubagentRunView) -> &str {
     let phase = run.phase.trim();
     if !phase.is_empty() {
@@ -16856,9 +14337,6 @@ fn subagent_tokens(run: &SubagentRunView) -> u64 {
 }
 
 /// How long one child run took, or how long it has been running.
-///
-/// A finished run is measured to its finish and a live one to now, so a row a
-/// reader watches grows instead of showing the instant it started.
 fn subagent_elapsed(run: &SubagentRunView, now: DateTime<Utc>) -> String {
     let end = run
         .finished_at_ms
@@ -16870,10 +14348,6 @@ fn subagent_elapsed(run: &SubagentRunView, now: DateTime<Utc>) -> String {
 }
 
 /// The roster counted by lifecycle word, as the pane's header says it.
-///
-/// The desktop's header summarises its child rows the same way: a reader who
-/// opened the roster asked how much of it is still working, so running runs lead
-/// and the settled ones follow.
 fn subagent_counts(runs: &[SubagentRunView]) -> String {
     const PHASES: [&str; 6] = [
         "planning",
@@ -16900,13 +14374,6 @@ fn subagent_counts(runs: &[SubagentRunView]) -> String {
 }
 
 /// The run indices in parent-before-child order.
-///
-/// The roster arrives oldest first, which is a flat list. A reader supervising
-/// a delegation asked for the tree, so the children of each run are drawn under
-/// it: a depth-first walk from every root (a run whose parent is not another
-/// row) gives that order. A cycle a model wrote cannot be followed twice, so a
-/// visited set bounds the walk; a run left out by a cycle is appended in its
-/// original order rather than dropped.
 fn subagent_tree_order(runs: &[SubagentRunView]) -> Vec<usize> {
     let ids: std::collections::HashMap<&str, usize> = runs
         .iter()
@@ -16962,9 +14429,6 @@ fn order_subagent_runs(report: &mut SubagentReport) {
 
 /// One roster row: the run's place in the lineage, what it is called, how it
 /// stands, and what it has spent.
-///
-/// The indentation is the desktop graph's: a run nested under a parent is drawn
-/// under it, capped so a deep tree cannot push its titles off the frame.
 fn subagent_row(
     index: usize,
     run: &SubagentRunView,
@@ -17001,10 +14465,6 @@ fn subagent_row(
 }
 
 /// One child run as a document: the task it was given and what came back.
-///
-/// A terminal has no hover card to open on a node and no answer bubble under
-/// it, so the run a reader picked is drawn as the task and its answer, the way
-/// the detail pane draws a tool call.
 fn subagent_detail(
     run: &SubagentRunView,
     report: &SubagentReport,
@@ -17186,9 +14646,6 @@ fn jobs_body(pane: &JobsPane, width: usize) -> Vec<String> {
         return job_detail(job, output, width);
     }
     let report = &pane.report;
-    // A build whose executor carries no job registry is not a Host with
-    // nothing running: the pane says which of the two it is looking at, so a
-    // reader does not wait for a command this build never started.
     if report.state.trim() != "ready" {
         return wrap(
             "  ",
@@ -17262,16 +14719,8 @@ fn jobs_pane(pane: &JobsPane, width: usize, rows: usize) -> Vec<String> {
 }
 
 /// The rows a live answer paints: its newest `keep` wrapped rows.
-///
-/// A stream that grows past the screen is the case a terminal has to survive
-/// without either dropping the answer or re-wrapping megabytes on every frame,
-/// so only the newest rows are built - from a bounded tail of the text, not the
-/// whole of it. The newest row is the one a reader watching the answer reads.
 fn stream_rows(text: &str, width: usize, keep: usize) -> Vec<String> {
     let keep = keep.max(1);
-    // A row holds no more than `width` cells and a cell no more than two
-    // characters, so `keep * width * 2` bytes of the tail are enough to fill
-    // `keep` rows once wrapped, with slack for the row prefixes.
     let budget = keep.saturating_mul(width.max(1)).saturating_mul(2);
     let mut painted = message_rows("  ", bounded_tail(text, budget), width);
     if painted.len() > keep {
@@ -17282,11 +14731,6 @@ fn stream_rows(text: &str, width: usize, keep: usize) -> Vec<String> {
 
 /// The rows a running turn adds below the document: the thinking it has shown
 /// so far, then the answer it has written.
-///
-/// The trace is bounded to a share of the frame - a long one is the model
-/// talking to itself, while the answer under it is what the reader is waiting
-/// for - and the answer keeps the rest. That is the order the turn happened
-/// in, so a reader watching it sees the model think before it speaks.
 fn live_tail_rows(reasoning: &str, text: &str, width: usize, keep: usize) -> Vec<String> {
     let mut painted: Vec<String> = Vec::new();
     if !reasoning.trim().is_empty() {
@@ -17306,9 +14750,6 @@ fn live_tail_rows(reasoning: &str, text: &str, width: usize, keep: usize) -> Vec
 }
 
 /// The header a running turn's thinking is drawn under.
-///
-/// It is the committed disclosure's wording - the mark, the word, and the
-/// first line of the trace - on a row the live tail can paint as plain text.
 fn live_thinking_header(reasoning: &str, width: usize) -> String {
     let summary = reasoning
         .lines()
@@ -17343,15 +14784,6 @@ const CHIP_GAP: usize = 3;
 const CHIP_MARGIN: usize = 1;
 
 /// The tab line's goal chip, or `None` when the open session pursues nothing.
-///
-/// It is the desktop GoalBar's one line: the phase, and the rounds spent
-/// against the cap the Host will hold the goal to. The rounds are the point -
-/// a goal at 1/256 is new work and one at 254/256 is nearly out of fuel, and
-/// the phase alone cannot tell those apart. `pursuing` says whether *this*
-/// terminal is driving the pursuit, because a goal is durable Host state that
-/// outlives the process which armed it: a terminal opened on yesterday's goal
-/// shows `active` with nothing running, and that reads as idle, not as work in
-/// flight.
 fn goal_chip(goal: Option<&SessionGoalView>, pursuing: bool) -> Option<(String, Tone)> {
     let goal = goal?;
     Some(match goal.state {
@@ -17376,10 +14808,6 @@ fn goal_chip(goal: Option<&SessionGoalView>, pursuing: bool) -> Option<(String, 
 }
 
 /// The verb that continues a goal this terminal is not pursuing.
-///
-/// It is a chip of its own so a narrow frame drops the advice and keeps the
-/// phase: the round count is the fact, `/goal run` is what to do about it, and
-/// the tab strip spends its last cells on facts first.
 fn goal_verb_chip(goal: Option<&SessionGoalView>, pursuing: bool) -> Option<(String, Tone)> {
     let goal = goal?;
     let stopped = match goal.state {
@@ -17391,10 +14819,6 @@ fn goal_verb_chip(goal: Option<&SessionGoalView>, pursuing: bool) -> Option<(Str
 }
 
 /// Why the pursuit of a goal ends, in the words the reader needs next.
-///
-/// The Host ends a long pursuit itself - a spent cap, a `no-progress` round, a
-/// failed turn - so the stopping phase is the Host's fact and this only says
-/// what it means and which verb continues it.
 fn goal_stop_reason(
     state: GoalState,
     rounds: u32,
@@ -17418,12 +14842,6 @@ fn goal_stop_reason(
 
 /// The tab line's background-jobs chip, or `None` when the roster counts
 /// nothing worth a chip.
-///
-/// It mirrors the desktop header: running jobs first, because that is what a
-/// reader can still stop, and the settled roster after them - a job that
-/// finished while they were reading elsewhere is a fact the pane explains, and
-/// the chip is a pointer to it. A Host whose executor carries no registry
-/// states nothing, since a chip reading zero would claim a count it never had.
 fn jobs_chip(report: Option<&JobReport>) -> Option<String> {
     let report = report.filter(|report| report.state.trim() == "ready")?;
     let running = report
@@ -17471,10 +14889,6 @@ fn jobs_bounds(report: &JobReport) -> String {
 }
 
 /// One job as a document: what it runs, when, and the tail it wrote.
-///
-/// A terminal has no popover to hover, so the job a reader picked is drawn as
-/// its header facts and its captured output, the way the detail pane draws a
-/// tool call.
 fn job_detail(job: &JobRowView, output: &JobOutputView, width: usize) -> Vec<String> {
     let mut lines = vec![
         truncate(
@@ -17503,9 +14917,6 @@ fn job_detail(job: &JobRowView, output: &JobOutputView, width: usize) -> Vec<Str
     ));
     lines.push(String::new());
     if output.state.trim() != "ready" {
-        // Two absences, two sentences: a roster that dropped the job and a
-        // build that never had a registry are different answers, and the
-        // second one is not something the reader can fix by looking again.
         let why = if output.state.trim() == "unsupported" {
             "this Host's executor carries no background-job registry, so it holds no output at all"
                 .to_string()
@@ -17545,9 +14956,6 @@ fn subagents_body(pane: &SubagentsPane, width: usize, now: DateTime<Utc>) -> Vec
         return subagent_detail(run, &pane.report, width, now);
     }
     let report = &pane.report;
-    // A build whose executor carries no subagent registry is not a workspace
-    // with no delegation: the pane says which of the two it is looking at, so
-    // a reader does not hunt for a tool that was never loaded.
     if report.state.trim() != "ready" {
         return wrap(
             "  ",
@@ -17650,10 +15058,6 @@ fn subagents_summary(report: &SubagentReport, all: bool) -> String {
 
 /// The browser's state in one word, as the pane's title and status line show
 /// it.
-///
-/// The Host states the state rather than leaving the reader to infer it from an
-/// empty page: an empty browser, a page in flight and a refused host are three
-/// answers, and the desktop pane draws each of them differently.
 fn browser_state(view: &BrowserView) -> &str {
     let state = view.status.trim();
     if state == "unsupported" {
@@ -17669,10 +15073,6 @@ fn browser_state(view: &BrowserView) -> &str {
 }
 
 /// The address row: where the browser is, and which way it can walk.
-///
-/// The desktop's address bar carries the URL and the back/forward controls; a
-/// terminal has no clickable arrow, so the two directions are stated as words
-/// beside the URL instead of drawn as icons that could not be pressed.
 fn browser_address(view: &BrowserView) -> String {
     let address = view.address.trim();
     let address = if address.is_empty() {
@@ -17692,10 +15092,6 @@ fn browser_address(view: &BrowserView) -> String {
 
 /// One interactive element as a row: the ref the model would pass back, what
 /// it is, its label and the target or value the page gave it.
-///
-/// The ref leads the row because it is the handle: a reader can see what the
-/// turn could click before it clicks it, which is the whole point of the
-/// desktop pane listing the elements a page exposes.
 fn browser_element_row(element: &BrowserElementView) -> String {
     let kind = element.kind.trim();
     let kind = if kind.is_empty() { "element" } else { kind };
@@ -17730,11 +15126,6 @@ fn browser_element_row(element: &BrowserElementView) -> String {
 
 /// The Browser pane's body: the state line, the page, and the elements under
 /// it.
-///
-/// Every row comes from the Host's view: nothing here fetches a page, so a pane
-/// that shows a URL shows it because a turn's browser tool visited it. A cut
-/// page says so with its own numbers rather than ending mid-sentence, and a
-/// refusal names the rule that blocked the host instead of blaming the network.
 fn browser_body(view: &BrowserView, width: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     lines.push(truncate(&browser_address(view), width));
@@ -17825,10 +15216,6 @@ fn browser_title(pane: &BrowserPane) -> String {
 }
 
 /// The Browser pane: its title, then the body windowed to `rows`.
-///
-/// The title stays on the first row while the page scrolls, so a reader who
-/// scrolled into a long page still knows what they are reading and how to get
-/// back to the transcript.
 fn browser_pane(pane: &BrowserPane, width: usize, rows: usize) -> Vec<String> {
     let rows = rows.max(1);
     let body_rows = rows.saturating_sub(1);
@@ -17871,10 +15258,6 @@ fn browser_summary(view: &BrowserView) -> String {
 }
 
 /// Whether one installed package answers the reader's search text.
-///
-/// The desktop's search box reads the display name and the id; a terminal
-/// reads the contributed names too, because "which package gave me this tool?"
-/// is the question a row with twelve tools makes.
 fn extension_matches(view: &ExtensionView, filter: &str) -> bool {
     let needle = filter.to_lowercase();
     let haystack = |text: &str| text.to_lowercase().contains(&needle);
@@ -17886,12 +15269,6 @@ fn extension_matches(view: &ExtensionView, filter: &str) -> bool {
 
 /// One installed package's rows: what the desktop's list names it, then what
 /// it contributes and why it is or is not in force.
-///
-/// A desktop card carries the version, the state and the contributions; a
-/// terminal row keeps the same facts in three lines that answer "is this on?"
-/// before "what does it give me?". A package that is switched on but not
-/// applied is stated as such: that pair is the one a reader has to act on, and
-/// an empty state would read as healthy.
 fn extension_row(view: &ExtensionView, width: usize) -> Vec<String> {
     let mut head = format!("• {}", view.name.trim());
     if !view.version.trim().is_empty() {
@@ -17936,9 +15313,6 @@ fn extension_row(view: &ExtensionView, width: usize) -> Vec<String> {
         contributed.push("contributes nothing this Host can call".to_string());
     }
     rows.push(truncate(&format!("  {}", contributed.join(" · ")), width));
-    // The failure is the row a reader cannot get anywhere else: a package that
-    // did not load still lists its contributions, and this line says why none
-    // of them is in force.
     if let Some(error) = view
         .error
         .as_deref()
@@ -17951,10 +15325,6 @@ fn extension_row(view: &ExtensionView, width: usize) -> Vec<String> {
 }
 
 /// The Extensions pane's body: the roster's state, then one block per package.
-///
-/// A roster that could not be read is stated with its reason rather than
-/// drawn as an empty list: "no package is installed" and "the host did not
-/// answer" are different answers, and only the second one needs an operator.
 fn extensions_body(report: &ExtensionsReport, filter: Option<&str>, width: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     if report.state != "ready" {
@@ -18014,10 +15384,6 @@ fn extensions_title(pane: &ExtensionsPane) -> String {
 }
 
 /// The Extensions pane: its title, then the body windowed to `rows`.
-///
-/// The title stays on the first row while the body scrolls, so a reader who
-/// scrolled into a long roster still knows what they are reading and how to
-/// get back to the transcript.
 fn extensions_pane(pane: &ExtensionsPane, width: usize, rows: usize) -> Vec<String> {
     let rows = rows.max(1);
     let body_rows = rows.saturating_sub(1);
@@ -18034,19 +15400,12 @@ fn extensions_pane(pane: &ExtensionsPane, width: usize, rows: usize) -> Vec<Stri
 }
 
 /// The Review pane: its title, then the body windowed to `rows`.
-///
-/// The title stays on the first row while the body moves, so a reader who
-/// scrolled to the end of a diff still knows whose diff it is.
 fn review_pane(pane: &ReviewPane, width: usize, rows: usize) -> Vec<String> {
     let rows = rows.max(1);
     let body_rows = rows.saturating_sub(1);
     let (body, focus) = review_body(pane, width);
     let total = body.len();
     set_pane_len(total);
-    // A diff opens at its top and moves only when the reader scrolls; the list
-    // follows its highlight, so walking the rows never leaves the selected
-    // change off screen - the desktop's list scrolls to its selected row for
-    // the same reason.
     let start = match focus {
         Some(focus) => focus
             .saturating_sub(body_rows.saturating_sub(1))
@@ -18062,10 +15421,6 @@ fn review_pane(pane: &ReviewPane, width: usize, rows: usize) -> Vec<String> {
 }
 
 /// The Review pane's body, with the line its highlight sits on in list mode.
-///
-/// A report that named a change carries that change's diff instead of the
-/// list: the desktop draws the two side by side, and one terminal column shows
-/// them in turn rather than half a diff.
 fn review_body(pane: &ReviewPane, width: usize) -> (Vec<String>, Option<usize>) {
     let report = &pane.report;
     if let Some(diff) = &report.diff {
@@ -18105,10 +15460,6 @@ fn review_body(pane: &ReviewPane, width: usize) -> (Vec<String>, Option<usize>) 
 }
 
 /// The rows above the change list: what the changeset is and how it read.
-///
-/// These are the chips the desktop draws across its Review header - status,
-/// risk, capture and digest - plus the turn that produced the changeset, kept
-/// on their own rows so a narrow terminal never loses one to truncation.
 fn review_head(report: &ReviewReport, width: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     if report.state != "ready" {
@@ -18159,10 +15510,6 @@ fn review_status_word(report: &ReviewReport) -> String {
 }
 
 /// One change row, and the detail rows that explain it.
-///
-/// The desktop's row carries the path, the net effect, the tools that touched
-/// it and its revision count; a terminal row carries the same fields in one
-/// line, and the highlighted row is marked the way its lists mark a selection.
 fn review_change_rows(change: &ReviewChangeView, selected: bool, width: usize) -> Vec<String> {
     let marker = if selected { "› " } else { "  " };
     let tool_label = match change.tools.first() {
@@ -18185,10 +15532,6 @@ fn review_change_rows(change: &ReviewChangeView, selected: bool, width: usize) -
 }
 
 /// The deterministic findings attached to the changeset.
-///
-/// They are the review's own rows, not a client's guess: the desk's risk level
-/// comes from them, so a reader who sees `risk high` can read which finding
-/// said so.
 fn review_findings_rows(report: &ReviewReport, width: usize) -> Vec<String> {
     if report.findings.is_empty() {
         return Vec::new();
@@ -18265,11 +15608,6 @@ fn review_decisions_rows(report: &ReviewReport, width: usize) -> Vec<String> {
 
 /// One change's prepared diff: its net effect, the definitions it moved and the
 /// unified text rows.
-///
-/// The rows are the ones the desktop's diff pane draws - the same prepared
-/// comparison, so a hunk reads at the same place in both interfaces. The
-/// structural block comes first because a reader asked for this file to see
-/// what it did to its code, not only which lines moved.
 fn review_diff_rows(diff: &ReviewDiffView, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     lines.push(truncate(
@@ -18316,9 +15654,6 @@ fn review_diff_rows(diff: &ReviewDiffView, width: usize) -> Vec<String> {
         return lines;
     }
     for line in &diff.lines {
-        // One gutter cell of mark and one of the number the row sits at in the
-        // file it now belongs to: the old line for a removal, the new one
-        // otherwise. The desktop's pane labels the same side.
         let number = match line.mark.as_str() {
             "-" => line.old_line,
             _ => line.new_line.or(line.old_line),
@@ -18335,9 +15670,6 @@ fn review_diff_rows(diff: &ReviewDiffView, width: usize) -> Vec<String> {
 }
 
 /// The Review pane's title row: what it shows and how to leave.
-///
-/// The list offers the gestures it accepts - walk the rows and open one - and
-/// a diff offers only the way back, because a diff has no rows to walk.
 fn review_title(pane: &ReviewPane) -> String {
     let report = &pane.report;
     if let Some(diff) = &report.diff {
@@ -18452,21 +15784,11 @@ fn extensions_summary(report: &ExtensionsReport, filter: Option<&str>) -> String
 }
 
 /// The card an empty session opens on: the desktop's hero, as terminal rows.
-///
-/// A window opens on a hero that says where the reader is - the folder the
-/// Host serves, the model the open turn will resolve from, and the two
-/// gestures the composer answers - so an empty terminal draws the same three
-/// facts inside the transcript's own box instead of one grey sentence. The
-/// rows reuse the fence markers, so the skin paints the card without a new
-/// vocabulary, and every row is cut to the frame's width.
 fn hero_rows(
     session: Option<&SessionProjection>,
     workspace: Option<&Path>,
     width: usize,
 ) -> Vec<String> {
-    // The title is the folder's own name, the way the desktop hero and its
-    // workspace rail open. A Host serving no workspace says so rather than
-    // letting the reader guess which folder a turn would run in.
     let folder = match workspace.and_then(Path::file_name) {
         Some(name) => name.to_string_lossy().into_owned(),
         None => "no workspace".to_string(),
@@ -18479,10 +15801,6 @@ fn hero_rows(
             rows.extend(wrap("│ ", &session.title, width));
             rows.extend(wrap("│ ", &config_summary(&session.config), width));
         }
-        // Nothing to resolve yet: the Host answers the catalogue before it
-        // answers a session list, so the card names the key that starts one.
-        // The chords are the two the footer keeps for walking sessions, which
-        // leaves `^P` to the palette.
         None => rows.extend(wrap(
             "│ ",
             "no session open · ^T starts one · ^N/^B walk them",
@@ -18513,15 +15831,6 @@ fn config_summary(config: &SessionConfig) -> String {
 }
 
 /// The session's token buckets, summed from the turns that reported one.
-///
-/// The desktop's usage pill sums its chat's turns; the Host journals each
-/// turn's figures onto the assistant message it committed, so a client adds
-/// the same rows rather than keeping a counter that a reload would lose. A
-/// provider that reports more cached tokens than prompt tokens is reporting
-/// nonsense, and the desktop's own sum clamps that rather than carrying it.
-/// The files the session patched, with the rows each patch added and removed.
-/// What the turn spent its time on: planning before the first call, the tools
-/// themselves, the patches, and the wait after the last one.
 fn turn_phases(
     session: &SessionProjection,
     last: &crate::runtime::contract::ExecutionView,
@@ -18563,9 +15872,6 @@ fn turn_phases(
         ("Applying Changes".to_string(), span(patched)),
         ("Review & Finalize".to_string(), span(review)),
     ];
-    // The design marks finished phases green and the one in flight blue. A
-    // terminal run is finished; a live one has its last phase in flight and
-    // everything before it done; an abandoned run leaves the rest pending.
     let live = matches!(
         last.status,
         ExecutionStatus::Queued | ExecutionStatus::Running | ExecutionStatus::WaitingApproval
@@ -18661,11 +15967,6 @@ fn session_usage(session: &SessionProjection) -> Option<TurnUsage> {
 /// The answer `/copy` puts on the clipboard: the `from_end`-th message the
 /// model wrote, counting the newest as one, or `None` when the session holds
 /// fewer answers than that.
-///
-/// The reader's own turns and compaction checkpoints are skipped: both are
-/// rows the transcript shows, but what a reader copies out of a conversation
-/// is what the model answered. A checkpoint is condensed history the Host
-/// wrote, so copying it would read as an answer nobody gave.
 fn copy_text(session: &SessionProjection, from_end: usize) -> Option<&str> {
     session
         .messages
@@ -18679,10 +15980,6 @@ fn copy_text(session: &SessionProjection, from_end: usize) -> Option<&str> {
 
 /// At most ten entries of a listing, marked when more exist.
 /// The command a picker's choice commits.
-///
-/// A pick becomes the line the reader could have typed: the two gestures end at
-/// the same `SlashCommand`, so a chosen model can never take a different path
-/// to the Host than a named one.
 fn pick_command(choice: picker::Choice) -> SlashCommand {
     match choice {
         picker::Choice::Model { provider, model } => {
@@ -18702,10 +15999,6 @@ fn pick_command(choice: picker::Choice) -> SlashCommand {
         // A hit's row is numbered from one, and `/find #12` is the line that
         // reveals the row this pick reveals.
         picker::Choice::Find(row) => SlashCommand::Find(format!("#{}", row + 1)),
-        // The palette's row prints the line it runs, so the pick is that line
-        // parsed by the composer's own reader. A row the parser does not know
-        // says so, exactly as typing it would: the palette cannot invent a
-        // command the client does not answer.
         picker::Choice::Command(line) => {
             SlashCommand::parse(&line).unwrap_or(SlashCommand::Unknown(line))
         }
@@ -18714,10 +16007,6 @@ fn pick_command(choice: picker::Choice) -> SlashCommand {
 
 /// The rows a choice list paints: what it chooses, the rows around the
 /// highlight, and one row saying what the list holds and how to commit it.
-///
-/// The detail is right-aligned the way the desktop's picker draws it - the
-/// provider beside every model, on the same column for every row - so a reader
-/// scans one fact down the list instead of reading it off the end of each row.
 fn picker_lines(picker: &picker::Picker, width: usize) -> Vec<String> {
     let rows = picker.rows();
     if rows.is_empty() {
@@ -18747,9 +16036,6 @@ fn picker_lines(picker: &picker::Picker, width: usize) -> Vec<String> {
     // the rows a click addresses are the same ones.
     let (start, visible) = picker.window();
     for (offset, item) in rows.iter().enumerate().skip(start).take(visible) {
-        // Two columns, so the marks never move the names: the pointer says
-        // where the reader is, the tick says what the session already runs,
-        // and a row can be both without either mark covering the other.
         let pointer = format!(
             "{}{}",
             if offset == picker.selected() {
@@ -18769,9 +16055,6 @@ fn picker_lines(picker: &picker::Picker, width: usize) -> Vec<String> {
         format!("{shown} of {total} match")
     };
     let more = if start + visible < shown { "… " } else { "" };
-    // The tick only explains one of the marks, so it is named only on a list
-    // that carries one: the bin and the archive have nothing to mark, and a key
-    // to a mark no row shows would be noise on the row that says how to commit.
     let ticked = if picker.any_active() {
         " · ✓ marks the active row"
     } else {
@@ -18792,26 +16075,10 @@ fn picker_row(label: &str, detail: &str, width: usize, pointer: &str) -> String 
     if detail.is_empty() || cells(&head) + cells(detail) + 2 > width {
         return truncate(&head, width);
     }
-    // The gap the fit test above guarantees is what the pad fills: padding to
-    // the width minus the fact lands the fact on the last column of every row,
-    // so the column reads straight down instead of ending one cell short.
     format!("{}{detail}", pad(&head, width - cells(detail)))
 }
 
 /// The command menu, drawn as the card every other panel of the frame is.
-///
-/// A slash list is read while the reader is typing, so it is drawn the way the
-/// desktop draws its own menu: a titled card, one row per candidate with the
-/// name on the left and what the row is on the right, the highlighted row
-/// reversed across the card's whole width, a heading whenever the list spans
-/// more than one block, and a key row that says what the card accepts.
-///
-/// The candidate the screen row `row` names, under the card's painted top row.
-///
-/// The frame that drew the card recorded one slot per row it painted, so a
-/// pointer is answered from the same record the reader saw: a `None` slot is
-/// the title, a heading or the key row, and a row above or below the card
-/// names nothing at all.
 fn menu_offset(row: usize, top: usize, slots: &[Option<usize>]) -> Option<usize> {
     row.checked_sub(top)
         .and_then(|offset| slots.get(offset))
@@ -18835,10 +16102,6 @@ fn menu_lines(
     let inner = width.saturating_sub(2);
     let mut lines = Vec::with_capacity(rows.len() + 6);
     let mut slots = Vec::with_capacity(rows.len() + 6);
-    // The card's top edge carries the title: what the list is belongs in the
-    // frame the list is drawn in, not on a row a candidate could be mistaken
-    // for. The query narrows it, so a card that answers "why three rows?" says
-    // what was typed.
     let title = {
         let title = menu.title();
         match menu.query().trim() {
@@ -18855,10 +16118,6 @@ fn menu_lines(
     let mixed = menu.mixed();
     let mut drawn: Option<menu::Group> = None;
     for (offset, row) in rows.iter().enumerate().take(end).skip(start) {
-        // A heading names the block beneath it, and only a list that holds
-        // more than one block needs one. The list's own title is already on
-        // the card's edge, so a block the title already names is not named
-        // twice.
         if mixed && drawn != Some(row.group) && row.group.heading() != title {
             lines.push(card_row(
                 &format!(" {}", row.group.heading()),
@@ -18874,18 +16133,12 @@ fn menu_lines(
         lines.push(menu_row(row, offset == menu.active(), skin, width));
         slots.push(Some(offset));
     }
-    // One row says where the highlight stands and what the card accepts. A
-    // command list runs the line and a file list only lands it in the
-    // composer, so the verb is the list's own, not a guess.
     let (active, total) = menu.position();
     let verb = if rows.iter().any(|row| row.submit) {
         "Enter runs"
     } else {
         "Enter picks"
     };
-    // The count is the list's own, so a window that shows six of forty-one
-    // still says forty-one; `+` says the walk that built the list stopped
-    // early, which makes the total itself a floor.
     let walk = if menu.truncated() { "+" } else { "" };
     let count = format!("{active}/{total}{walk} ");
     lines.push(card_row(
@@ -18907,9 +16160,6 @@ fn menu_lines(
 
 /// The card's top edge: the corner, a stub of the edge, the title, and the
 /// edge closed round to the other corner.
-///
-/// The title is the one part of the edge that is not a rule, and it is
-/// truncated rather than allowed to push the corner off the frame.
 fn menu_top(title: &str, skin: Skin, width: usize) -> Line<'static> {
     let inner = width.saturating_sub(2);
     let title = format!(" {} ", truncate(title.trim(), inner.saturating_sub(3)));
@@ -18923,11 +16173,6 @@ fn menu_top(title: &str, skin: Skin, width: usize) -> Line<'static> {
 
 /// One card row: what stands on the left, and what stands against the right
 /// edge.
-///
-/// Both are truncated to fit the card, so a heading or a key row never pushes
-/// the right border off the frame. The fact on the right gives way before the
-/// one on the left is cut: a row that says what it is still says what it is on
-/// a narrow frame.
 fn card_row(
     left: &str,
     right: &str,
@@ -18956,24 +16201,13 @@ fn card_row(
 
 /// One candidate row: the pointer, the name with the characters the query
 /// matched marked, and the detail against the right edge.
-///
-/// The highlighted row is reversed for the card's whole inner width rather
-/// than for the length of its text, so the bar reads as one row of the list
-/// instead of as a highlight that stops mid-word.
 fn menu_row(row: &menu::Row, active: bool, skin: Skin, width: usize) -> Line<'static> {
     let inner = width.saturating_sub(2);
     let base = if active { Tone::Select } else { Tone::Body };
-    // The name takes the card before the detail does, and the detail keeps at
-    // most two cells in five of it - the share the desktop's palette gives its
-    // right-hand description. A name is therefore never cut to its first two
-    // letters so that a description can be whole.
     let label = truncate(
         &row.label,
         inner.saturating_sub(4 + cells(row.detail.trim()).min(inner * 2 / 5)),
     );
-    // What is left after the pointer, the name and the gap. A detail that does
-    // not fit is cut at the card's edge rather than dropped: half a description
-    // still says what the row is, and an empty column never does.
     let room = inner.saturating_sub(4 + cells(&label));
     let detail = if room >= 8 {
         truncate(row.detail.trim(), room)
@@ -19021,21 +16255,6 @@ fn menu_row(row: &menu::Row, active: bool, skin: Skin, width: usize) -> Line<'st
 }
 
 /// The approval card: the whole action a keystroke would authorise.
-///
-/// The desktop asks with a permission card, and this client used to ask with
-/// one truncated line - `Ctrl-Y` on an action whose resource had already been
-/// cut at the frame's edge. So the card states the call, the resource it
-/// touches and the operator's summary in full, wrapping them instead of cutting
-/// them, and says how long the request stays open and how many wait behind it.
-///
-/// Colour is not the only thing that separates the parts: the call is the first
-/// row, the resource the second, the summary the third, and a reader whose
-/// terminal takes no colour still reads the card in that order.
-///
-/// `budget` is the most rows the card may spend - see [`approval_budget`]. The
-/// call, the edges and the foot always fit; what the budget leaves is what the
-/// resource and the summary may wrap into, and a part the budget cut says so
-/// instead of ending a path or a reason mid-sentence without a mark.
 fn approval_card(
     approval: &ApprovalView,
     pending: usize,
@@ -19050,11 +16269,6 @@ fn approval_card(
     // The edges, the call and the choices are the card's own shape; what they
     // leave is room the foot and the wrapped parts take.
     let elastic = budget.saturating_sub(APPROVAL_SHAPE);
-    // The foot is the card's record of which request this is and what waits
-    // behind it; the wrapped parts are what is being authorised. With only one
-    // row left to spend, the resource takes it and the foot gives way - a card
-    // that names the request but not its path would be asking the reader to
-    // authorise an action they cannot read.
     let foot = elastic >= 2;
     let elastic = elastic.saturating_sub(usize::from(foot));
     rows.push(menu_top(
@@ -19062,11 +16276,6 @@ fn approval_card(
         skin,
         width,
     ));
-    // The call first: what would run, and the action it takes. A path cut at
-    // the frame's edge names no resource, and the resource is half of what is
-    // being authorised - so on a frame with no row to spare for it, the call
-    // row carries it rather than the reader being asked to authorise an action
-    // they cannot name.
     let call = format!(
         " {}.{}",
         approval.action.tool.trim(),
@@ -19077,15 +16286,6 @@ fn approval_card(
         _ => call,
     };
     rows.push(card_row(&call, "", Tone::Heading, Tone::Muted, skin, width));
-    // Then what it touches and why. A path cut at the frame's edge names no
-    // resource, and the resource is half of what is being authorised, so both
-    // parts wrap instead of being cut - and on a short frame they take a row
-    // each in turn, because a card that answers "which path" and never "what
-    // for" is half an answer.
-    // What the operator is deciding, in the order the request was made: the
-    // scope it asks for, the capability class, who asked and how risky the
-    // action is. A frame with no room skips these before it skips the call or
-    // the resource, because an unreadable scope is worse than an unnamed one.
     let mut fact_rows: Vec<String> = Vec::new();
     for (label, value) in [
         ("scope", approval.scope.as_deref()),
@@ -19116,9 +16316,6 @@ fn approval_card(
             wrap(" ", summary, inner)
         }
     };
-    // The decision is bound to this exact canonical reference. It is more
-    // important than explanatory prose: a short terminal may omit part of the
-    // summary, but must show which immutable action the Host will decide.
     let digest_rows = wrap(" digest ", approval.action_digest.as_str(), inner);
     let mut shown_facts = 0usize;
     let mut shown_resource = 0usize;
@@ -19184,11 +16381,6 @@ fn approval_card(
         );
         rows.push(card_row(&text, "", Tone::Body, Tone::Muted, skin, width));
     }
-    // The choices, last before the foot: the two verdicts the Host accepts, one
-    // row each, so a reader who has never used this client can see what the
-    // card is asking for and press Enter instead of hunting the footer for a
-    // chord. `choices_at` is where the first of them stands, which is what the
-    // pointer needs to name the row a click landed on.
     let choices_at = rows.len();
     for (index, option) in APPROVAL_CHOICES.iter().enumerate() {
         rows.push(choice_row(option, index == choice, skin, width));
@@ -19217,10 +16409,6 @@ fn approval_card(
 }
 
 /// One verdict the approval card offers.
-///
-/// The word the choice is, what pressing it does, and the chord that presses it
-/// without walking there first - the card is the list, and the chord is what a
-/// reader who has answered one of these before still reaches for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ApprovalChoice {
     /// The verdict, in one word.
@@ -19234,11 +16422,6 @@ struct ApprovalChoice {
 }
 
 /// The choices the card draws, in the order it draws them.
-///
-/// The verdicts are ordered as they are weighed - what the action would do
-/// first, then the refusal - because a reader scanning the card reads the
-/// consequence before the escape. The card does *not* open on that first row:
-/// see [`APPROVAL_DEFAULT`].
 const APPROVAL_CHOICES: &[ApprovalChoice] = &[
     ApprovalChoice {
         label: "approve",
@@ -19255,36 +16438,18 @@ const APPROVAL_CHOICES: &[ApprovalChoice] = &[
 ];
 
 /// The row a fresh card opens on: the refusal.
-///
-/// The specification is explicit that the default focus must not be the
-/// approval - a reader has to inspect the target, the scope and the expiry
-/// before a keystroke can authorise a side effect, and a card that opens on
-/// `approve` turns a stray Enter into one. Consent stays a single keystroke:
-/// the approving chord is `^Y`, and the row is one press down.
 const APPROVAL_DEFAULT: usize = 1;
 
 /// The rows the approval card draws before any wrapped part: two edges, the
 /// call, and one row per choice.
-///
-/// A card shorter than this would be a card a reader cannot answer, so this is
-/// what the budget never goes below.
 const APPROVAL_SHAPE: usize = 3 + APPROVAL_CHOICES.len();
 
 /// The rows the approval card's budget never goes below: its own shape plus the
 /// row the resource takes.
-///
-/// The resource is half of what is being authorised, so even the shortest card
-/// spends a row on it - the reason and the foot are what a frame with no room
-/// left gives up instead.
 const APPROVAL_FLOOR: usize = APPROVAL_SHAPE + 1;
 
 /// One choice row: the pointer, the verdict, what it does, and the chord that
 /// sends it.
-///
-/// The highlighted row is reversed across the card's whole inner width, so the
-/// choice Enter would take reads as one bar rather than as a word coloured
-/// inside a line - the shape the completion popup gives the row it stands on,
-/// and one that survives a terminal with no colour at all.
 fn choice_row(option: &ApprovalChoice, active: bool, skin: Skin, width: usize) -> Line<'static> {
     let inner = width.saturating_sub(2);
     let pointer = if active { "› " } else { "  " };
@@ -19317,18 +16482,10 @@ fn choice_row(option: &ApprovalChoice, active: bool, skin: Skin, width: usize) -
 }
 
 /// A wrapped row whose part the card could not finish, marked so.
-///
-/// The mark is added only when it fits: a row already full to the edge is cut
-/// by the card itself, which puts its own ellipsis at the end, so the reader
-/// always sees that something was left off - and never sees a mark that pushed
-/// a character of the text off instead.
 fn cut_mark(row: &str, cut: bool, inner: usize) -> String {
     if !cut {
         return row.to_string();
     }
-    // A cell for the space, a cell for the mark, and one more so the mark does
-    // not touch the card's edge: the part is cut a little earlier than it has
-    // to be, and the mark always lands on the row.
     let room = inner.saturating_sub(3);
     let head = break_cells(row, room)
         .into_iter()
@@ -19338,23 +16495,11 @@ fn cut_mark(row: &str, cut: bool, inner: usize) -> String {
 }
 
 /// How many rows an approval card may spend.
-///
-/// The card sits above the composer and takes its rows from the body, so a
-/// terminal too short for it would push the line the reader types on off the
-/// frame - the one row the card exists to answer. What the rest of the layout
-/// always needs is four chrome rows (header, two rules, footer), one transcript
-/// row and one composer row; the card gets what is left, and a frame with no
-/// room to spare gets its floor - the call, the resource, the choices and the
-/// two edges - rather than a card that cannot be answered.
 fn approval_budget(height: usize) -> usize {
     height.saturating_sub(6).max(APPROVAL_FLOOR)
 }
 
 /// How long an approval stays open, in the words a reader reads at a glance.
-///
-/// A deadline that has passed says so: a card still asking for a verdict on a
-/// lapsed request would be asking for a keypress the Host has stopped waiting
-/// for.
 fn deadline(expires_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let seconds = (expires_at - now).num_seconds();
     if seconds <= 0 {
@@ -19369,11 +16514,6 @@ fn deadline(expires_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
 
 /// The card a projected `ask_user` call is still waiting on: its index in the
 /// projection and the questions it asked.
-///
-/// A call is pending when it is the newest `ask_user` call, it completed, its
-/// arguments name at least one question, and no reader turn came after it. A
-/// user message after the call is the answer, which is exactly how the
-/// desktop's card settles: the reader's words arrive as their next message.
 fn pending_question(session: &SessionProjection) -> Option<(usize, Vec<AskedQuestion>)> {
     let (index, call) = session
         .tool_calls
@@ -19384,9 +16524,6 @@ fn pending_question(session: &SessionProjection) -> Option<(usize, Vec<AskedQues
     if call.status != ToolCallStatus::Completed {
         return None;
     }
-    // An ask ends its turn. Work after the call means the turn moved on -
-    // the model continued on its own, or the reader answered and the next
-    // step began - so the card is history, not a live question.
     if index + 1 < session.tool_calls.len() {
         return None;
     }
@@ -19429,10 +16566,6 @@ fn pending_question(session: &SessionProjection) -> Option<(usize, Vec<AskedQues
 
 /// The questions one `ask_user` call carried, or `None` when its arguments
 /// name none.
-///
-/// The parse is the shared [`crate::model::QuestionBlock::from_tool_args`], so
-/// the terminal's card and the window's row agree about what was asked; this
-/// only maps it onto the terminal's own row shape.
 fn asked_questions(args: &str) -> Option<Vec<AskedQuestion>> {
     let block = crate::model::QuestionBlock::from_tool_args(args)?;
     Some(
@@ -19450,11 +16583,6 @@ fn asked_questions(args: &str) -> Option<Vec<AskedQuestion>> {
 
 /// The ask_user card's rows: which step, the question, its options and how to
 /// answer.
-///
-/// The desktop draws the same questions as a card inside the transcript with
-/// one button per option. A terminal has no buttons, so the card sits where the
-/// answer is typed and each option carries the digit that puts the highlight on
-/// it.
 fn question_lines(card: &QuestionCard, width: usize) -> Vec<String> {
     let Some(question) = card.current() else {
         return Vec::new();
@@ -19516,14 +16644,6 @@ fn call_is_preview(call: &ToolCallView) -> bool {
 }
 
 /// Put a call's complete record where its preview was drawn.
-///
-/// The card is anchored by the record's parent message and the layout is
-/// rebuilt from the calls on every refresh, so a full record that arrives
-/// without the preview's anchor moves the card the reader just opened to the
-/// turn the clock puts it under - on a chat whose rows all carry the session's
-/// instant, the newest turn, which reads as the card jumping to the end.
-/// The anchor the reader is looking at wins over one the record did not
-/// carry.
 fn adopt_call(preview: &mut ToolCallView, mut full: ToolCallView) {
     if full.message_id.is_none() {
         full.message_id = preview.message_id;
@@ -19581,9 +16701,6 @@ fn tone_of_row(text: &str) -> Tone {
     if body.starts_with('…') || body.starts_with('?') {
         return Tone::Warn;
     }
-    // A call opens on its kind's icon, or on the timeline's arrow for a
-    // folded group; the desktop paints those blue, so the whole step row reads
-    // as one accent row.
     if body.starts_with(CALL_GLYPH) || CALL_MARKS.contains(&body.chars().next().unwrap_or('\0')) {
         return Tone::Accent;
     }
@@ -19689,18 +16806,6 @@ struct PictureCard {
 }
 
 /// The card one picture is painted in: its name, its size, and the picture.
-///
-/// The body rows carry the inks their own pixels chose, which is what makes a
-/// photograph a photograph and not a block of text, so the card helpers that
-/// paint one tone of the skin do not apply to them. The border, the name and
-/// the size are the same card the rest of the transcript draws, so an opened
-/// picture reads as part of the transcript rather than as a pane over it.
-///
-/// `body` is the cell size the terminal's own image protocol paints. `Some`
-/// leaves the picture's rows blank for the terminal to paint over, and `None`
-/// lays the picture out here as half blocks - what a terminal with no protocol
-/// of its own gets, and what a mono profile prints. The card's chrome is the
-/// same either way.
 fn picture_card(
     picture: &images::Preview,
     max_width: usize,
@@ -19708,10 +16813,6 @@ fn picture_card(
     skin: Skin,
     body: Option<Size>,
 ) -> PictureCard {
-    // The card is the picture's own size, inside the room it was given: the
-    // picture is what the reader opened the row for, so the card is fitted to
-    // it rather than the picture to a card of some fixed width. Four cells go
-    // to the two edges and their air before the picture gets any.
     let widest = max_width.saturating_sub(4).max(1);
     let painted = match body {
         Some(_) => Vec::new(),
@@ -19730,10 +16831,6 @@ fn picture_card(
         ),
     };
     let width = (painted_w + 4)
-        // A card row is its two edges, one cell of air inside each, and the
-        // cell the line keeps between its left run and its right: a size that
-        // does not fit is clipped to `60…`, and the facts are what the reader
-        // opened the row to read.
         .max(cells(&picture.facts) + CARD_CHROME)
         .max(cells(&picture.name) + cells(hint) + CARD_CHROME)
         .min(max_width)
@@ -19754,10 +16851,6 @@ fn picture_card(
             skin,
         ),
     ];
-    // A picture narrower than the card - a picture that folded short of the
-    // name's own row, or the body the terminal paints pixels in - is held in the
-    // middle rather than against the left edge, so the rows still read as one
-    // picture.
     let air = inner.saturating_sub(painted_w);
     let (before, after) = (air / 2, air - air / 2);
     let mut body_at = None;
@@ -19881,11 +16974,6 @@ fn card_span(call: &ToolCallView) -> String {
 
 /// The design's kind word for a tool call: what the card leads with, beside
 /// its icon.
-///
-/// The desktop labels a step by what it DID - Bash, Read, Edit - rather than
-/// by the registry name of the tool that did it, so two providers'
-/// differently-named file writers read as one kind. A name this switch does
-/// not know keeps its own identity instead of disappearing behind "Other".
 fn tool_kind(tool: &str) -> String {
     let kind = match tool {
         "read_file" | "read" | "read_many_files" => "Read",
@@ -19906,18 +16994,9 @@ fn tool_kind(tool: &str) -> String {
 }
 
 /// Every mark a call can wear, so a plain step row's ink can recognise one.
-///
-/// Kept beside [`tool_glyph`] because the two are read together: the match
-/// decides which mark a tool gets, this list decides which marks read as a
-/// call when a row arrives as text.
 const CALL_MARKS: [char; 11] = ['⌕', '▤', '✎', '▶', '⌨', '⇣', '✦', '☑', '?', '⇉', '⚙'];
 
 /// The node a tool call wears on the transcript's execution rail.
-///
-/// The glyph names what the call does - search, read, update, run - before the
-/// reader reaches the kind word. A terminal cannot draw the filled icon the
-/// design uses, so this is the icon; the call's verdict sits on the card's
-/// right edge, where the desktop puts its status.
 fn tool_glyph(tool: &str) -> &'static str {
     match tool {
         "search" | "grep" | "rg" | "search_files" | "web_search" | "find" => "⌕",
@@ -20061,10 +17140,6 @@ fn nested_width(width: usize) -> usize {
 }
 
 /// A block of text under its own thin frame, laid inside a card.
-///
-/// Every row keeps the card's own borders: an opened record is a recessed
-/// panel of the card it belongs to, not a box that leaves it, so the card
-/// stays one shape from its top edge to its foot.
 fn nested_box(
     width: usize,
     rows: Vec<Vec<(String, Tone)>>,
@@ -20308,9 +17383,6 @@ fn call_card(
         ));
     }
     if expanded {
-        // The call's own record, in place: its state and clock, then the
-        // input and the output behind the card. The full Inspector stays one
-        // command away for a scrollable read.
         let started = call
             .started_at
             .with_timezone(&chrono::Local)
@@ -20572,11 +17644,6 @@ fn changes_card(
 }
 
 fn tool_lines(call: &ToolCallView, width: usize) -> Vec<String> {
-    // The verdict opens the compact row, so its ink can carry the state; the
-    // kind says what the call did in words, the way the desktop's trace labels
-    // a step Bash or Read instead of by the registry name. The clock and the
-    // disclosure sit on the right, where the design puts the duration across
-    // from the action.
     let (mark, _) = verdict_glyph(call.status);
     let kind = tool_kind(&call.tool);
     let summary = if call.summary.trim().is_empty() {
@@ -20609,9 +17676,6 @@ fn tool_lines(call: &ToolCallView, width: usize) -> Vec<String> {
             lines.extend(wrap("  ", line.trim_end(), width));
         }
     }
-    // A landed patch is the change itself. The desktop transcript shows the
-    // rows a patch added and removed; a terminal reader gets the same
-    // evidence instead of only the one-line summary of the call.
     if call.status == ToolCallStatus::Completed
         && let Some(rows) = patch_rows(&call.args, width)
     {
@@ -20621,11 +17685,6 @@ fn tool_lines(call: &ToolCallView, width: usize) -> Vec<String> {
 }
 
 /// The changed rows of a landed `patch` call, if its arguments carry one.
-///
-/// Only added and removed lines are drawn: a unified diff's file headers are
-/// noise in a transcript row, and a long patch is capped so one call cannot
-/// take the whole frame. `None` means this call is not a patch, which is the
-/// common case and never an error.
 fn patch_rows(args: &str, width: usize) -> Option<Vec<String>> {
     let patch = serde_json::from_str::<serde_json::Value>(args)
         .ok()?
@@ -20656,13 +17715,6 @@ fn patch_rows(args: &str, width: usize) -> Option<Vec<String>> {
 }
 
 /// The detail pane: one tool call's title and body, windowed to `rows`.
-///
-/// The title stays on the first row while the body scrolls, because the title
-/// is the pane's own answer to "which call am I looking at?" - a reader who
-/// scrolled into the middle of a long output must still be able to tell.
-/// The body opens at its first row and `scroll` walks towards its end: a
-/// detail is a document the reader asked for, not a log to catch up on, so it
-/// reads top-down the way every other pager does.
 fn detail_pane(
     session: Option<&SessionProjection>,
     index: usize,
@@ -20719,11 +17771,6 @@ fn detail_pane(
 }
 
 /// The inspector's tab strip: every tab with the open one bracketed.
-///
-/// The strip is a row of the pane rather than a separate widget, so a narrow
-/// frame cuts the tail at the edge instead of wrapping the title away. The
-/// title repeats the open tab's name, which is why a cut tail never hides
-/// where the reader is.
 fn detail_tab_strip(tab: DetailTab) -> String {
     DETAIL_TABS
         .iter()
@@ -20739,11 +17786,6 @@ fn detail_tab_strip(tab: DetailTab) -> String {
 }
 
 /// The body of one tool call's detail, on the tab the reader is standing on.
-///
-/// Every tab reads the same projection: the arguments and output the Host
-/// recorded, the execution and approvals bound to the call, and the counters
-/// the projection carries. Nothing is inferred from the output text, so a tab
-/// cannot claim a fact the Host never stored.
 fn detail_block(
     session: &SessionProjection,
     call: &ToolCallView,
@@ -20824,19 +17866,11 @@ fn detail_output(call: &ToolCallView, width: usize) -> Vec<String> {
             lines.extend(indented("  ", output, width));
             lines
         }
-        // A call still running has no output yet; one that finished with an
-        // empty result has an empty one. The verdict already says which, so
-        // this row only records that there is nothing to read.
         _ => vec![format!("output · none · {}", status_word(call.status))],
     }
 }
 
 /// The Timeline tab: the execution's recorded events, oldest first.
-///
-/// A projection stores timestamps, not an ordered event log, so the rows are
-/// the instants the Host actually recorded: when the execution started and
-/// ended, when each of its calls started and returned, and the deadline of each
-/// approval. Sorting those instants is the timeline; no event is invented.
 fn detail_timeline(session: &SessionProjection, call: &ToolCallView, width: usize) -> Vec<String> {
     let mut events: Vec<(DateTime<Utc>, String)> = Vec::new();
     if let Some(execution_id) = call.execution_id {
@@ -21039,11 +18073,6 @@ fn approval_status_word(status: ApprovalStatus) -> &'static str {
 }
 
 /// One text block with a two-cell gutter, breaking wide rows at the pane.
-///
-/// Unlike the transcript's [`wrap`], this keeps a source line's own leading
-/// space: arguments are JSON and output is often a patch or a table, and
-/// collapsing their indentation would change what the reader is reading. A row
-/// narrower than the pane is kept whole; a wider one is split at the edge.
 fn indented(prefix: &str, text: &str, width: usize) -> Vec<String> {
     let gutter = cells(prefix);
     let room = width.saturating_sub(gutter).max(8);
@@ -21066,8 +18095,6 @@ fn indented(prefix: &str, text: &str, width: usize) -> Vec<String> {
 }
 
 /// Fold a detail body past `cap` rows into one counted row.
-///
-/// The counted row is itself a row, so the result never exceeds `cap`.
 fn fold_rows(mut lines: Vec<String>, cap: usize) -> Vec<String> {
     if lines.len() <= cap {
         return lines;
@@ -21091,23 +18118,11 @@ fn status_word(status: ToolCallStatus) -> &'static str {
 
 /// One horizontal rule, exactly `width` cells.
 /// The width of `text` in terminal cells.
-///
-/// A row is measured in the cells the terminal paints, not in characters: a
-/// CJK ideograph or an emoji takes two columns and a combining mark none, so
-/// counting characters lands a Chinese title one column past the frame's right
-/// border and wraps a paragraph a cell too wide. Every writer in this module
-/// measures with this, so a title, a wrapped paragraph, the composer's cursor
-/// and the frame's borders all agree on what fits.
 pub(crate) fn cells(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
 /// Clip a composed row to the frame width.
-///
-/// A column builder that missed one truncation must not turn the whole frame
-/// into wrapped terminal output: the terminal would paint the overflow on the
-/// next line and shift every row under it, which breaks the click map. The row
-/// keeps its spans and styling; only the cells past the edge are cut.
 fn clip_line(line: &mut Line<'static>, width: usize) {
     let total: usize = line.spans.iter().map(|span| cells(&span.content)).sum();
     if total <= width {
@@ -21155,9 +18170,6 @@ fn break_cells(text: &str, room: usize) -> Vec<String> {
 }
 
 pub(crate) fn truncate(text: &str, width: usize) -> String {
-    // The width is measured on what the row will actually show: a control
-    // character becomes a space before anything is counted, so a title that
-    // arrived with a line break in it is still one row of `width` cells.
     let flat = crate::tui::skin::flatten(text);
     let text: &str = flat.as_ref();
     if cells(text) <= width {
@@ -21206,10 +18218,6 @@ fn short(value: &str) -> String {
 /// Wrap `text` to `width` cells under `prefix`, breaking at spaces first and
 /// mid-word only when a single word cannot fit.
 /// One status message as the rows the frame paints, wrapped to its width.
-///
-/// The projection is a free function so a test can prove a reference list fits
-/// without constructing a connected client; [`App::status_rows`] is the thin
-/// reader of the live field.
 fn status_rows(status: Option<&(Level, String)>, width: usize) -> Vec<String> {
     let Some((level, message)) = status else {
         return Vec::new();
@@ -21227,9 +18235,6 @@ fn wrap(prefix: &str, text: &str, width: usize) -> Vec<String> {
 }
 
 /// [`wrap`], with a different prefix for every row after the first.
-///
-/// A list item's words hang under the item's first word rather than under its
-/// glyph: the reader scans the items' left edge, not the bullets.
 fn wrap_hanging(prefix: &str, hang: &str, text: &str, width: usize) -> Vec<String> {
     wrap_rows(prefix, hang, text, width)
 }
@@ -21295,19 +18300,6 @@ const FENCE_GUTTER: &str = "│";
 
 /// One message's rows: its prose wrapped under the speaker's prefix, and every
 /// fenced block drawn as a box that keeps the lines it was written in.
-///
-/// The desktop renders an answer as markdown, so a fenced block there is a
-/// block. A terminal that reflowed it as prose would collapse the indentation
-/// that makes code readable, so inside a fence the text is handed to the frame
-/// as it was written - a tab becomes four spaces, and only a line wider than
-/// the frame is broken, under the same gutter, so a reader can still copy a
-/// line off the screen and run it. Outside a fence the same answer is drawn
-/// through [`prose`], so a heading and a list arrive as a heading and a list
-/// instead of as the marks that wrote them.
-/// The user's turn: right-aligned rows, capped at the desktop's 82% bubble.
-/// The model's reasoning as the desktop's disclosure row: a header naming
-/// the part and its first line, then, when the reader opens it, the text
-/// indented under it.
 fn thinking_rows(
     reasoning: &str,
     expanded: bool,
@@ -21375,9 +18367,6 @@ fn thinking_rows(
 }
 
 /// The localised name of one injected block kind.
-///
-/// The producer's own label (`AGENTS.md`, `runtime-context`) wins when the row
-/// carries one; a row written before sources existed falls back to this.
 fn injection_kind_label(kind: &str) -> String {
     let key = match kind {
         "persona" => "inject.persona",
@@ -21389,11 +18378,6 @@ fn injection_kind_label(kind: &str) -> String {
 }
 
 /// The text of the last persona block stored at or before `index`.
-///
-/// The stored session writes the full persona once and then an EMPTY persona
-/// block on every later turn, so the transcript resolves the dedup reference
-/// back to the text the model was actually given. A window that pages older
-/// rows in has the same rows, so the walk sees the same regression.
 fn persona_injection(session: &SessionProjection, index: usize) -> String {
     for message in session
         .messages
@@ -21412,11 +18396,6 @@ fn persona_injection(session: &SessionProjection, index: usize) -> String {
 
 /// The rows one injected context block paints: a collapsed disclosure naming
 /// the producer, and the text the request carried once the reader opens it.
-///
-/// The window draws the same event as a disclosure over a bounded code block;
-/// the terminal has no code block chrome to weigh a block that is often a
-/// whole persona, so the body is indented and cut to a readable page of rows
-/// with the rest counted.
 fn injection_rows(
     injection: &ContextInjectionView,
     content: &str,
@@ -21549,10 +18528,6 @@ fn message_rows(speaker: &str, text: &str, width: usize) -> Vec<String> {
 }
 
 /// Whether a line opens or closes a fence, and the language it names.
-///
-/// A fence is three backticks or three tildes at the start of a line, which is
-/// the whole rule markdown uses; the info string's first word is the language,
-/// and any further words are options this client does not draw.
 fn fence_open(line: &str) -> Option<&str> {
     let trimmed = line.trim_start();
     let rest = trimmed
@@ -21589,9 +18564,6 @@ fn code_rows(line: &str, width: usize) -> Vec<String> {
     if line.is_empty() {
         return vec![FENCE_GUTTER.to_string()];
     }
-    // Two cells belong to the gutter, so the code gets the rest. A code line
-    // is broken at a cell boundary, not a character count: a Chinese comment
-    // in a block must not push the gutter out of its column.
     let room = width.saturating_sub(2).max(8);
     break_cells(line, room)
         .into_iter()
@@ -21600,10 +18572,6 @@ fn code_rows(line: &str, width: usize) -> Vec<String> {
 }
 
 /// The bar a heading opens with.
-///
-/// The desktop makes a heading bold and larger; a terminal's weights are the
-/// terminal's own, so a heading is marked by the bar beside it, inside the
-/// message's own indent.
 const HEADING_MARK: &str = "▌";
 /// The bar a quoted line opens with, one per `>` it was written under.
 const QUOTE_MARK: &str = "▏";
@@ -21615,11 +18583,6 @@ const TASK_OPEN: &str = "☐";
 const TASK_DONE: &str = "☑";
 
 /// What one line of a message's prose is, as markdown writes it.
-///
-/// The desktop hands an answer to a markdown renderer, so a heading there is a
-/// heading and a list is a list. A terminal draws those shapes with the glyphs
-/// the rest of this client uses, and anything unrecognised stays the text it
-/// was.
 #[derive(Debug, PartialEq, Eq)]
 enum Prose<'a> {
     /// A blank line: the reader's paragraph break.
@@ -21703,9 +18666,6 @@ fn prose(line: &str) -> Prose<'_> {
 }
 
 /// A heading's words, when the line opens with one to six `#`s and a space.
-///
-/// `#tag` is a word, not a heading: markdown wants the space, so a line that
-/// skips it stays the text it was.
 fn heading(body: &str) -> Option<&str> {
     let hashes = body
         .chars()
@@ -21786,9 +18746,6 @@ fn push_line(
             let bar = format!("{} ", QUOTE_MARK.repeat(depth));
             block(rows, first, indent, &bar, text, width);
         }
-        // A rule is a row of its own at the frame's full width, without the
-        // speaker's indent: it separates the message from itself, and the
-        // frame paints a row of `─` as the rule it is.
         Prose::Rule => rows.push("─".repeat(width)),
     }
     *named = true;
@@ -22210,9 +19167,6 @@ mod tests {
 
     #[test]
     fn wide_text_fills_the_columns_it_occupies_not_the_characters_it_has() {
-        // Ten ideographs are twenty cells. Counting characters would put them
-        // on one row of "ten" and paint it past the frame's right border, which
-        // is what a Chinese paragraph looked like before this measured cells.
         let text = "日本語の説明文です。";
         let rows = wrap("› ", text, 12);
         assert!(
@@ -22271,9 +19225,6 @@ mod tests {
             output_cap: 65536,
         };
         assert_eq!(jobs_chip(Some(&settled)).as_deref(), Some("● 2 settled"));
-        // Nothing to count is no chip, and a Host with no registry is not a
-        // Host with an empty roster: the chip never claims a count it cannot
-        // back.
         let empty = JobReport {
             state: "ready".to_string(),
             ..JobReport::default()
@@ -22306,10 +19257,6 @@ mod tests {
             None,
             "a pursuit in flight needs no verb beside it"
         );
-        // The same durable state with no pursuit behind it: a goal outlives the
-        // process that armed it, so this is what a terminal opened on one shows
-        // - and the chip has to say that nothing is running, plus how to
-        // continue it.
         assert_eq!(
             goal_chip(Some(&active), false),
             Some(("◎ goal 3/256 idle".to_string(), Tone::Warn))
@@ -22389,9 +19336,6 @@ mod tests {
 
     #[test]
     fn a_stream_longer_than_the_screen_keeps_its_newest_rows() {
-        // A long answer streams word by word and the frame paints its tail: the
-        // newest lines stay on screen instead of vanishing until the commit, and
-        // the wrap is bounded by the rows the frame can show.
         let mut text = String::new();
         for line in 0..4000 {
             text.push_str(&format!("line {line} of a long answer\n"));
@@ -23359,9 +20303,6 @@ mod tests {
         assert_eq!(line_start(draft, inside), second);
         assert_eq!(line_end(draft, 0), "first line".len());
         assert_eq!(line_end(draft, draft.len()), draft.len());
-        // A cursor past the end is clamped rather than panicking: the draft can
-        // shrink under a key the frame already read, and the clamp lands on the
-        // last line, which is the one the reader was typing into.
         assert_eq!(
             line_start(draft, draft.len() + 40),
             draft.find("third").expect("third line")
@@ -23375,9 +20316,6 @@ mod tests {
         let draft = "fix the  parser bug";
         let parser = draft.find("parser").expect("parser");
         let bug = draft.find("bug").expect("bug");
-        // Backwards: the last word, the one before it, and the one before that
-        // - the double space between "the" and "parser" is crossed, not landed
-        // in.
         assert_eq!(word_start(draft, draft.len()), bug);
         assert_eq!(word_start(draft, bug), parser);
         assert_eq!(word_start(draft, parser), draft.find("the").expect("the"));
@@ -23537,9 +20475,6 @@ mod tests {
         );
         assert_eq!(slots, vec![(0, 58, 60, 0)]);
 
-        // A steered line sits in the same dock, under the queue, with its own
-        // header: it is no longer waiting, and it must not be flushed as if it
-        // were.
         let steering = [PendingSteer {
             session: two,
             text: "take this turn".to_string(),
@@ -23560,9 +20495,6 @@ mod tests {
             "another session's steer is not drawn in this dock"
         );
 
-        // Past its cap the dock folds the rest into one counted row. A single
-        // waiting line plus the five pushed above is three rows and three
-        // folded away.
         for index in 0..MAX_QUEUE_ROWS + 2 {
             assert!(queue.push(two, &format!("line {index}"), &[]));
         }
@@ -23629,11 +20561,6 @@ mod tests {
     }
 
     /// The one line a refused dispatch took has to come back sendable.
-    ///
-    /// `pop` forgets the session when it empties the queue, so a requeue that
-    /// did not name it again would leave a line the dock draws and no flush
-    /// will ever send: the reader's turn would sit there until they cleared
-    /// the queue by hand.
     #[test]
     fn a_refused_dispatch_keeps_the_last_line_sendable() {
         let session = SessionId::new();
@@ -23717,9 +20644,6 @@ mod tests {
 
     #[test]
     fn every_command_the_menu_offers_is_one_the_terminal_runs() {
-        // The list draws its rows from its own catalogue, so a row no parser
-        // arm owns would offer the reader a line that answers only with
-        // "unknown command".
         for (name, bare) in super::menu::command_rows_for_test() {
             match SlashCommand::parse(name) {
                 // A row the parser has never heard of is a promise the list
@@ -23727,17 +20651,9 @@ mod tests {
                 None | Some(SlashCommand::Unknown(_)) => {
                     panic!("the menu offers '{name}', which the parser does not know")
                 }
-                // A row that runs the moment it is accepted has to run when
-                // the same line is typed with no argument: answering with a
-                // usage line would leave the reader staring at a command that
-                // did nothing.
                 Some(SlashCommand::Usage(_)) if bare => {
                     panic!("the menu runs '{name}' on accept, but the parser asks for an argument")
                 }
-                // A row that leaves the composer open for its argument is
-                // allowed to answer with its usage line: `/find` alone names
-                // no text to search for, and the row's job was to put the
-                // cursor where the argument is typed.
                 Some(_) => {}
             }
         }
@@ -23895,9 +20811,6 @@ mod tests {
             "an empty description draws no empty field"
         );
 
-        // A workspace with a catalogue larger than one status line names the
-        // first rows and says how many the search can still find; joining
-        // every name into the row would be cut before its end.
         let many: Vec<SkillView> = (0..30)
             .map(|index| catalogued(&format!("skill-{index}"), "does a thing", false))
             .collect();
@@ -23914,9 +20827,6 @@ mod tests {
             "the rest stays reachable: {preview}"
         );
 
-        // The search reads both halves without case, like the palette field:
-        // a reader who remembers the name and one who remembers the sentence
-        // both find the row.
         assert!(skill_matches(&release, "RELEASE"));
         assert!(skill_matches(&grill, "plan"));
         assert!(!skill_matches(&grill, "release"));
@@ -23942,10 +20852,6 @@ mod tests {
             "the title keeps its spaces and drops the padding"
         );
 
-        // The Host refuses an empty title, so the terminal never sends one: a
-        // blank or whitespace title falls back to the window's untitled label,
-        // never to a clock name. A chat called "Session 10:35" is one the
-        // reader cannot recognise, and one was left in the list per launch.
         assert_eq!(session_title(Some("  ship it  ")), "ship it");
         let untitled = crate::i18n::tr(crate::i18n::Lang::En, "row.newChat");
         assert_eq!(
@@ -23985,16 +20891,10 @@ mod tests {
         // A name nothing registers keeps the error: sending it would put a
         // slash line in front of the model that no manifest answers.
         assert!(invoked_skill("/grill", &skills).is_none());
-        // The grammar is the send path's, so what the terminal calls a
-        // gesture is what the turn task expands: a path and a fraction stay
-        // prose, and only the LEADING token is a gesture at all.
         assert!(invoked_skill("/usr/bin/release", &skills).is_none());
         assert!(invoked_skill("run /release", &skills).is_none());
         assert!(invoked_skill("5/8", &skills).is_none());
 
-        // A command keeps its own line: `/skills` parses before the catalogue
-        // is asked, so a skill that borrowed a command's name could not take
-        // the command's line away from it.
         let shadow = vec![skill("skills", false)];
         assert!(invoked_skill("/skills", &shadow).is_some());
         assert_eq!(
@@ -24089,9 +20989,6 @@ mod tests {
         for width in [128, 159, 160, 200] {
             let rail = rail_width(width).expect("the widest band keeps its rail");
             let board = board::width(width).expect("a wide frame carries the inspector");
-            // Each column keeps the mock's own floor and the two separators are
-            // paid for once, so the transcript is the rest of the frame - and
-            // the rest is still a readable document.
             let used = rail + board + 8;
             assert_eq!(transcript_width(width), width - used, "{width}");
             assert!(
@@ -24361,9 +21258,6 @@ mod tests {
 
     #[test]
     fn the_archived_filter_lists_its_rows_and_names_the_way_back() {
-        // The filter has its own status line: it answers a different question
-        // from `/sessions`, so it says how many of the archived chats a search
-        // matched and which verb takes a row back out.
         let rows = vec!["row".to_string(); 12];
         let listed = archived_summary(&rows, 20, None);
         assert!(listed.starts_with("archived: 12 of 20 · row"), "{listed}");
@@ -24391,9 +21285,6 @@ mod tests {
             archived: false,
         };
 
-        // A bin row is the number `/restore` and `/purge` take, drawn by the
-        // same row builder `/sessions` uses, so the two lists cannot disagree
-        // about what a row says.
         let rows = vec![session_row(0, &parked("keep me", 5), false, now)];
         assert_eq!(rows[0], " 1. keep me · 5m · 4 msg");
         let listed = trash_summary(&rows, 1);
@@ -24408,9 +21299,6 @@ mod tests {
         assert!(empty.contains("the bin is empty"), "{empty}");
         assert!(empty.contains("/trash <number>"), "{empty}");
 
-        // The grammar: a bare `/trash` lists, a number parks a `/sessions`
-        // row, and restore and purge address a bin row. No number is judged
-        // here; the command checks it against the list the Host holds.
         assert_eq!(
             SlashCommand::parse("/trash"),
             Some(SlashCommand::Trash(None))
@@ -24453,9 +21341,6 @@ mod tests {
         assert!(!asked[0].multi_select);
         assert!(asked[1].multi_select);
 
-        // Anything that is not an answerable question is no card at all: a call
-        // with no arguments, arguments that are not JSON, an empty list, and a
-        // question with one option - which the tool itself refuses.
         assert!(asked_questions("{}").is_none());
         assert!(asked_questions("not json").is_none());
         assert!(asked_questions("{\"questions\":[]}").is_none());
@@ -24496,10 +21381,6 @@ mod tests {
     }
 
     /// The approval card's painted rows, with its first choice highlighted.
-    ///
-    /// Every check below reads the card the frame paints, at the budget the
-    /// frame grants: the width and the height the reader's terminal has are the
-    /// two facts the card's shape follows.
     fn approval_rows(
         approval: &ApprovalView,
         pending: usize,
@@ -24575,9 +21456,6 @@ mod tests {
 
     #[test]
     fn a_wide_card_spends_its_room_on_the_name_before_the_detail() {
-        // `/copy` is a short name with a long description, and `/fork` the
-        // same. At forty columns the detail has to give way; at a hundred the
-        // name must still be whole, and only the description is cut.
         let mut menu = menu::Menu::default();
         menu.sync("/co", 3, None, &[], &[]);
         for width in [40, 72, 100] {
@@ -24642,10 +21520,6 @@ mod tests {
 
     #[test]
     fn a_click_names_the_candidate_under_the_card_not_under_the_frame() {
-        // The card paints its title, its rows and its key row, and the frame
-        // records one slot for each. A click on a chrome row is the card's but
-        // names no candidate, and a click outside the card names nothing at
-        // all, so the rail and the transcript beside it still answer.
         let slots = [None, None, Some(0), Some(1), None, None];
         assert_eq!(menu_offset(0, 0, &slots), None, "the title is no candidate");
         assert_eq!(menu_offset(2, 0, &slots), Some(0));
@@ -24875,9 +21749,6 @@ mod tests {
 
     #[test]
     fn the_job_pane_says_which_absence_it_is_looking_at() {
-        // A build with no registry and a Host with nothing running are two
-        // different answers; a pane that painted both the same would send the
-        // reader looking for a tool that was never loaded.
         let unsupported = JobsPane {
             report: JobReport {
                 state: "unsupported".to_string(),
@@ -24981,9 +21852,6 @@ mod tests {
 
     #[test]
     fn a_job_whose_output_is_gone_says_so() {
-        // The roster drops the oldest job and the bytes it kept with it, so an
-        // expanded row can outlive its output. That is a fact to print, not a
-        // blank document that looks like the process wrote nothing.
         let pane = JobsPane {
             report: JobReport {
                 state: "ready".to_string(),
@@ -25653,9 +22521,6 @@ mod tests {
             reasons: String::new(),
         };
 
-        // A listed record is its text plus one footer: kind, the scope and the
-        // shortened scope id, provenance, revision and age - the desktop
-        // card's pills and its `rev N · age` row in one terminal line.
         let kept = record(
             "m1",
             "the release checklist lives in docs/release.md",
@@ -25745,9 +22610,6 @@ mod tests {
             "a section name is one word"
         );
 
-        // `/set` is the write side of the same rail: a bare command opens it,
-        // a key alone clears what the Host allows to be emptied, and the value
-        // is the rest of the line so a verify command keeps its spaces.
         assert_eq!(
             SlashCommand::parse("/set"),
             Some(SlashCommand::Set {
@@ -26019,10 +22881,6 @@ mod tests {
         assert_eq!(parent_path("docs/rfc"), "docs");
         assert_eq!(parent_path("README.md"), "");
 
-        // Escape is the breadcrumb's step back: one directory at a time, from a
-        // document as well as from a listing, and only the Host root - the one
-        // path with nothing above it - leaves the pane. That is also what the
-        // footer says, so the keys the pane advertises are the keys it honours.
         assert_eq!(
             files_escape_target("docs/rfc/x.md").as_deref(),
             Some("docs/rfc")
@@ -26325,9 +23183,6 @@ mod tests {
             scope: scope.to_string(),
         };
 
-        // A comparison steps out to the folder that holds it, and that folder
-        // steps out to its parent; the whole list has nothing above it, which is
-        // where Escape keeps its old meaning and closes the pane.
         assert_eq!(
             diff_escape_target(&pane_showing(patch_of("src/tui/app.rs"), 0)).as_deref(),
             Some("src/tui")
@@ -26521,9 +23376,6 @@ mod tests {
         assert_eq!(rows.len(), 6, "the pane fills the body exactly");
         assert!(rows[0].contains("memory · 12 record(s)"));
 
-        // Scrolled past the end, the window stops on the last body row instead
-        // of opening on a blank frame - and the title stays on top, so the
-        // reader still knows what they are looking at.
         let bottom = MemoryPane {
             scroll: usize::MAX,
             ..pane
@@ -27991,9 +24843,6 @@ mod tests {
         let message = timed_message(MessageRole::Assistant, "", start, Some(execution));
         let note = interrupted_note(&session, &message, 80).expect("a note");
         assert!(note.contains("the provider refused"), "{note}");
-        // A Host drain is lifecycle noise, not the turn's failure: the
-        // transcript stays quiet about it, so a restart does not paint a red
-        // row for every execution it interrupted.
         session.executions[0].status = ExecutionStatus::Interrupted;
         session.executions[0].detail = Some(
             "Host drained after its in-flight grace; external side effects are unknown".into(),
@@ -28233,9 +25082,6 @@ mod tests {
     #[test]
     fn an_opened_call_shows_every_line_of_its_input() {
         let start = Utc::now();
-        // A run_code call's arguments carry a whole script: the card's summary
-        // clips it at the first field, so the body under it is the only place
-        // the reader can see what actually ran.
         let args = r#"{"code":"import random, sys, time\n\ndef show(p):\n    print(p)\n"}"#;
         let events = vec![TrailEvent::ToolCall {
             key: 3,
@@ -28401,11 +25247,6 @@ mod tests {
     }
 
     /// A running turn's thinking is drawn above the answer it precedes.
-    ///
-    /// The Host reports both streams as activity, and the chat used to draw
-    /// only the answer: a reader watching a thinking model saw a still screen
-    /// until the first token of the reply. The trace now sits above the
-    /// answer, bounded so a long one cannot push the reply off the frame.
     #[test]
     fn a_running_turn_draws_its_thinking_above_the_answer() {
         let rows = live_tail_rows(
@@ -28441,11 +25282,6 @@ mod tests {
     }
 
     /// Every stretch of thinking keeps the place it happened in.
-    ///
-    /// A stored turn keeps one clock, so the pane used to draw a whole turn's
-    /// reasoning as one block at the turn's start and cut it short - while the
-    /// window drew one disclosure per model step. The message's timeline and
-    /// the clock of the call each stretch asked for put them back in order.
     #[test]
     fn the_trajectory_places_each_stretch_of_thinking_before_its_call() {
         let start = Utc::now();
@@ -28505,14 +25341,6 @@ mod tests {
 
     /// A stored turn's prose keeps the place it was written, not all of it at
     /// the end.
-    ///
-    /// A row's `text` is every stretch it wrote concatenated, so drawing it as
-    /// one block put what the turn said *before* its first call under the last
-    /// result - the pane read "… and re-validating the checker against a
-    /// known-unstable sort first. Done. Here's the full picture" as one
-    /// paragraph, with the six calls made in between nowhere near it. Each
-    /// stretch now sits above the call it preceded, and only the closing
-    /// stretch is the verdict.
     #[test]
     fn the_trajectory_places_each_stretch_of_prose_before_its_call() {
         let start = Utc::now();
@@ -28592,11 +25420,6 @@ mod tests {
     }
 
     /// A row whose timeline does not describe its text keeps it whole.
-    ///
-    /// A row written before `parts` existed, a redacted one, a hand-edited one:
-    /// no part says where a cut belongs, and the byte counts either disagree
-    /// with the text or are missing. Cutting there would draw fragments of the
-    /// answer, so the row stays one closing stretch.
     #[test]
     fn a_row_with_no_usable_timeline_keeps_its_prose_whole() {
         let start = Utc::now();
@@ -28613,10 +25436,6 @@ mod tests {
     }
 
     /// A turn that ends on a call has no closing stretch to draw twice.
-    ///
-    /// The last thing it wrote came before the call, so that stretch is already
-    /// on the timeline above it; a verdict row would repeat the same words at
-    /// the bottom and read as an answer the turn never gave at the end.
     #[test]
     fn a_turn_that_ends_on_a_call_adds_no_verdict() {
         let start = Utc::now();
@@ -28646,13 +25465,6 @@ mod tests {
     }
 
     /// A stored turn's answer closes the timeline instead of opening it.
-    ///
-    /// A stored row keeps the clock its turn opened on - prompt, thinking and
-    /// answer share it - so the closing answer sorted above every call the
-    /// turn made. The pane then opened a turn with the answer and ended on a
-    /// tool result, which reads exactly like the chat's last message missing
-    /// from the trajectory. The answer now takes the clock of the last result
-    /// behind it.
     #[test]
     fn a_stored_turns_answer_closes_the_timeline() {
         let start = Utc::now();
@@ -28704,11 +25516,6 @@ mod tests {
     }
 
     /// The trajectory paints the turn that is still running.
-    ///
-    /// A running turn is not in the projection: its prompt is, its calls are,
-    /// its answer is not. The pane used to show nothing about the turn in
-    /// progress until it committed, so the body now ends with a Running row
-    /// carrying the answer as it arrives.
     #[test]
     fn the_trajectory_paints_the_turn_that_is_still_running() {
         let mut session = projection(Vec::new());
@@ -28758,11 +25565,6 @@ mod tests {
     }
 
     /// An expanded result paints the output the preview holds.
-    ///
-    /// The pane drew "output unavailable" for every text carrying the cut
-    /// marker - and a settled call's output is omitted behind exactly that
-    /// marker - so the one row the reader opened was the row the pane refused
-    /// to show, while the head a preview kept was in the payload all along.
     #[test]
     fn an_expanded_result_paints_the_output_the_preview_holds() {
         let head = "src/app.rs:12: fn trail_event_rows";
@@ -28793,10 +25595,6 @@ mod tests {
     }
 
     /// A group's key names a call the client can fetch.
-    ///
-    /// The pane addresses a group by its position in the stored transcript,
-    /// and the record query by its position in the window this client holds;
-    /// a key outside the window must name no call rather than a wrong one.
     #[test]
     fn a_trajectory_group_names_the_call_the_window_holds() {
         let mut session = projection(vec![
@@ -28873,10 +25671,6 @@ mod tests {
     /// The palette is the rail made typeable: every destination and panel the
     /// rail carries is a row, the row prints the line the rail's chord runs,
     /// and picking it runs that same line.
-    ///
-    /// This is the keyboard reachability the concept asks for - a frame under
-    /// two columns has no rail to walk, so a destination that the palette does
-    /// not carry is a destination that frame cannot reach at all.
     #[test]
     fn the_palette_carries_every_destination_the_rail_carries() {
         let rows = picker::Kind::Command.items(&picker_catalogue());
@@ -29050,9 +25844,6 @@ mod tests {
 
     #[test]
     fn a_picked_row_commits_the_command_the_reader_could_have_typed() {
-        // A pick and a typed name are the same gesture in the end: both land on
-        // one `SlashCommand`, so a chosen row cannot take a different path to
-        // the Host than the name it stands for.
         let models = list_of(picker::Kind::Model);
         assert_eq!(
             pick_command(models.choice().expect("the first row is highlighted")),
@@ -29213,9 +26004,6 @@ mod tests {
 
     #[test]
     fn a_click_on_a_drawn_choice_is_the_row_it_stands_in() {
-        // The list's title is at `top`, so its first choice is one row below:
-        // the pointer names a slot, and only a slot inside the window that was
-        // actually drawn names a row.
         assert_eq!(
             list_offset(10, 10, 1, 0, 3, 12),
             None,
@@ -29266,9 +26054,6 @@ mod tests {
 
     #[test]
     fn a_narrow_frame_keeps_the_choice_and_drops_the_fact() {
-        // The choice is why the list is open; the fact beside it is what a
-        // narrow frame can spend on it, so the fact goes first and the row
-        // still fits.
         let narrow = picker_row("deepseek-v4-pro", "deepseek", 12, "› ");
         assert!(cells(&narrow) <= 12, "{narrow:?}");
         assert!(narrow.contains("deepseek"), "{narrow:?}");
@@ -29711,10 +26496,6 @@ second line",
         call.summary = command.to_string();
         let card = call_card(&call, 90, Skin::plain(), true);
         let text = rows_text(&card);
-        // The block wraps to the width it is drawn at: its frame, its padding
-        // and the card's borders are taken out of the row before the text is
-        // wrapped, so no character of a long argument is lost between a wrap
-        // and the clip that follows it.
         let drawn: String = card
             .iter()
             .skip_while(|(row, _)| !row.contains(" input"))
@@ -29843,11 +26624,6 @@ second line",
 
     #[test]
     fn a_terminal_that_paints_pixels_is_left_a_body_to_paint_in() {
-        // Where the terminal has a protocol of its own the card keeps its chrome
-        // - the name and the size are what the reader opened the row to read -
-        // and leaves the picture's own cells blank: its pixels are painted over
-        // them once the frame's words are drawn. Half blocks there would be
-        // painted and then covered.
         let preview = screen_preview(60, 40);
         let card = picture_card(&preview, 80, 20, Skin::mock(), Some(Size::new(40, 10)));
         let text = rows_text(&card.rows);
@@ -29871,10 +26647,6 @@ second line",
 
     #[test]
     fn a_wide_picture_takes_the_room_it_is_given() {
-        // A screenshot is looked at rather than glanced at: given a wide frame
-        // the card is the picture's own size rather than a thumbnail of it,
-        // because a preview a few dozen cells across is the grey smear a reader
-        // cannot find a menu in.
         let mut bytes = Vec::new();
         let mut raster = image::RgbaImage::new(800, 200);
         for (x, y, pixel) in raster.enumerate_pixels_mut() {
@@ -30020,11 +26792,6 @@ fn the_transcript_draws_injected_context_above_the_prompt() {
 }
 
 /// A running turn paints the answer it has already streamed.
-///
-/// The live text is not a durable row: it lives only in the client's buffer
-/// until the turn commits. A turn that keeps working after its reply arrived
-/// is therefore the case where the reader sees nothing at all unless this
-/// path paints - exactly the report of a reply that exists but never shows.
 #[test]
 fn a_running_turn_paints_the_text_it_streams() {
     use crate::runtime::config::RuntimeConfig;
@@ -30113,9 +26880,6 @@ fn a_running_turn_paints_the_text_it_streams() {
         "the client holds the streamed text"
     );
 
-    // A frame that changes nothing is served from the cached document; the
-    // live tail must still be appended, or the answer is on screen for one
-    // frame and gone for every frame after it.
     let (lines, _) = app.render(80, 24);
     let again = lines
         .iter()
@@ -30137,13 +26901,6 @@ fn a_running_turn_paints_the_text_it_streams() {
 }
 
 /// A chat the terminal REOPENS draws the Thinking the window shows.
-///
-/// The window paints Thinking from the row it reads off the store. The
-/// terminal's cold open asks the Host for the chat it is already projecting,
-/// and the commit carried only the answer's text: the same chat showed a long
-/// reasoning in the window and none of it in the terminal. This runs the turn
-/// once, closes that terminal, and opens the chat in a fresh one - collapsed
-/// and then opened.
 #[test]
 fn a_chat_the_terminal_reopens_draws_the_thinking_the_window_shows() {
     use crate::runtime::config::RuntimeConfig;
@@ -30204,9 +26961,6 @@ fn a_chat_the_terminal_reopens_draws_the_thinking_the_window_shows() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let session_id = session_id.expect("the turn opened a chat");
-    // The window's turn runs on the same Host and reads the chat's full
-    // projection, so the Host holds it from then on: that is the page the
-    // terminal's cold open asks for.
     let _ = writer.client.session(session_id);
     drop(writer);
 
@@ -30298,13 +27052,6 @@ fn a_chat_the_terminal_reopens_draws_the_thinking_the_window_shows() {
 }
 
 /// Opening a trajectory group loads the record behind its preview.
-///
-/// The pane is built from the session's timeline, which omits a settled
-/// call's output and leaves the cut marker in its place; the text itself is
-/// one query away. The group used to print "output unavailable" for exactly
-/// that marker. A click on the group is the reader asking for the record, so
-/// it is fetched then - and the row a call above the stored page gets is the
-/// output the tool returned, not the marker that stood in for it.
 #[test]
 fn opening_a_trajectory_group_loads_the_record_behind_the_preview() {
     use crate::runtime::config::RuntimeConfig;
@@ -30466,12 +27213,6 @@ fn an_empty_subagent_roster_still_draws_its_title() {
 }
 
 /// Starting the terminal must not mint a chat.
-///
-/// The reported bug was one new row per `bsh tui` start: the list grew with
-/// `Session 10:35`, `Session 14:01`, ... until the sidebar was mostly rows the
-/// reader never made. A launch attaches to what the Host already holds, so the
-/// only chat a start may add is one the reader asked for - and a line typed into
-/// an empty workspace opens exactly one chat, not one per line.
 #[test]
 fn attaching_and_writing_opens_at_most_one_chat() {
     use crate::runtime::config::RuntimeConfig;
@@ -30522,10 +27263,6 @@ fn attaching_and_writing_opens_at_most_one_chat() {
     drop(app);
     host.stop();
 
-    // The next start must find that chat where the last one left it. A launch
-    // that lists nothing opens a new chat for the first line typed, so a reader
-    // who quits and comes back gets one more row every time - the pile in the
-    // reported screenshot.
     let mut config = RuntimeConfig::with_data_dir(&data_dir);
     config.workspace_root = workspace.clone();
     config.echo = true;
@@ -30554,9 +27291,6 @@ fn attaching_and_writing_opens_at_most_one_chat() {
         "a restart does not mint a chat for the first line"
     );
 
-    // A chat the store already holds is never traded for a new one: a selection
-    // pointing past the list - the state a start is in before a refresh
-    // re-anchors it - opens the newest row instead.
     app.selected = app.sessions.len() + 3;
     assert_eq!(
         app.current_session(),
@@ -30575,10 +27309,6 @@ fn attaching_and_writing_opens_at_most_one_chat() {
     drop(app);
     host.stop();
 
-    // Deleting the workspace's state is the reader's clean start. The Host's
-    // journal still folds those chats, and writing them back from it was what
-    // made a fresh folder sprout the old list on the first `bsh tui`; a start
-    // after the delete lists nothing and mints nothing until a line is typed.
     std::fs::remove_dir_all(workspace.join(".bsh")).expect("the state folder");
     let mut config = RuntimeConfig::with_data_dir(&data_dir);
     config.workspace_root = workspace.clone();
@@ -30611,12 +27341,6 @@ fn attaching_and_writing_opens_at_most_one_chat() {
 }
 
 /// A picture attached in the terminal reaches the model.
-///
-/// The window and the terminal differ in how a picture gets INTO the draft -
-/// a pasteboard read instead of a paste event - and they must not differ in
-/// what happens after: the same attachment on the same turn, on the request
-/// the model reads, drawn on the prompt row the way the window draws its
-/// attachment row above the bubble.
 #[test]
 fn a_picture_attached_in_the_terminal_reaches_the_turn() {
     use crate::runtime::config::RuntimeConfig;
@@ -30662,9 +27386,6 @@ fn a_picture_attached_in_the_terminal_reaches_the_turn() {
         "one line opens the chat it sends into"
     );
 
-    // The turn commits asynchronously; the prompt row is where its pictures
-    // land, and the row is what a later turn replays and what the transcript
-    // draws.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut prompt: Option<MessageView> = None;
     while std::time::Instant::now() < deadline {
@@ -30744,9 +27465,6 @@ fn a_picture_attached_in_the_terminal_reaches_the_turn() {
         assert!(cells(row) <= 90, "a frame row over 90 cells: {row:?}");
     }
 
-    // The pixels, not the shades: the card is drawn for a picture's own cells,
-    // and what the terminal with a protocol receives is the picture itself. The
-    // frame is where that lands, so the test draws one.
     app.use_graphics(images::Graphics::kitty());
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 40))
         .expect("a frame in memory");
@@ -30813,11 +27531,6 @@ fn a_picture_attached_in_the_terminal_reaches_the_turn() {
 }
 
 /// The trajectory body reads in the order things happened.
-///
-/// The facts are collected by kind, so the last message's reasoning used to
-/// open the pane with a clock a whole answer later than the tool calls under
-/// it. The body is a timeline, so it is ordered by that clock - and the sort is
-/// stable, so one turn's prompt, reasoning and answer keep their read order.
 #[test]
 fn the_trajectory_body_reads_in_time_order() {
     let base = Utc::now();
@@ -30868,11 +27581,6 @@ fn the_trajectory_body_reads_in_time_order() {
 }
 
 /// A turn draws each Think row where it happened, not one above the turn.
-///
-/// The window walks the stored segments - think, call a tool, think again,
-/// answer - and the terminal used to paint the whole reasoning as one block
-/// above the turn's calls. A row written before the timeline existed still
-/// draws that older way; a record that carries one is followed.
 #[test]
 fn a_turns_timeline_draws_each_think_row_where_it_happened() {
     use crate::runtime::config::RuntimeConfig;
@@ -31024,9 +27732,6 @@ fn a_turns_timeline_draws_each_think_row_where_it_happened() {
 }
 
 /// A click on a call card opens its record where the reader clicked it.
-///
-/// The card grows in place, so the row that was clicked - the header - has
-/// to stay on screen with the record under it.
 #[test]
 fn a_clicked_card_keeps_its_header_and_record_on_screen() {
     use crate::runtime::config::RuntimeConfig;
@@ -31173,9 +27878,6 @@ fn a_clicked_card_keeps_its_header_and_record_on_screen() {
 
     let after = frame_text(&app);
     let drew = after.join("\n");
-    // The record is what the reader asked for: the card gives up the rows the
-    // record needs past the window's foot - no more - so the record is drawn
-    // in the window instead of opening under its bottom edge.
     let header = after
         .iter()
         .position(|line| line.contains("Bash · ls -R"))
@@ -31240,11 +27942,6 @@ fn a_clicked_card_keeps_its_header_and_record_on_screen() {
 
 /// A click opens the record where the card is, not on the transcript's last
 /// page.
-///
-/// The window is anchored to its newest row, so a card that grows above it
-/// pushes its own header out of view; pinning the header to the window's top
-/// instead jumped the whole conversation to the document's end. The record
-/// opens under the row the reader clicked, and the turn around it stays.
 #[test]
 fn an_opened_record_keeps_the_row_it_was_clicked_on() {
     use crate::runtime::config::RuntimeConfig;
@@ -31409,14 +28106,6 @@ fn an_opened_record_keeps_the_row_it_was_clicked_on() {
 }
 
 /// The record opens under the card the reader clicked, and it is read there.
-///
-/// The timeline is anchored to its newest row: a record that grows under a
-/// card pushes that card out of the window, and the scroll that answered the
-/// click could only put the card at the window's top or at its foot. This is
-/// the reported case - the card sat at the foot of the window when its record
-/// opened, and the record showed up at the tail instead of under the card.
-/// The card gives up the rows its record needs past the window's foot, so the
-/// record's own rows are drawn in the window.
 #[test]
 fn an_opened_record_keeps_the_card_under_the_pointer() {
     use crate::runtime::config::RuntimeConfig;
@@ -31616,12 +28305,6 @@ fn a_card_keeps_its_row_until_the_record_needs_the_room() {
 }
 
 /// An opened card's record keeps the turn the card was drawn in.
-///
-/// The card is anchored by its parent message. The record fetched for it is
-/// complete but not anchored, and a clock-only anchor on a transcript whose
-/// rows all carry one instant reads as "the newest turn" - the reported bug:
-/// a click on an older card appended its record at the end of the chat.
-/// `adopt_call` puts the record on the preview's anchor instead.
 #[test]
 fn an_opened_cards_record_keeps_the_turn_its_card_was_drawn_in() {
     let at = Utc::now();

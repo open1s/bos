@@ -1,15 +1,4 @@
 //! External command hooks: an event matcher plus an argv command.
-//!
-//! An [`ExternalHook`](crate::agent::hooks::external::ExternalHook) pairs an [`EventMatcher`](crate::agent::hooks::external::EventMatcher) with a command line. A
-//! [`HookDispatcher`](crate::agent::hooks::external::HookDispatcher) runs every hook whose matcher accepts the fired event and
-//! reports one [`HookOutcome`](crate::agent::hooks::external::HookOutcome) per command, including the process exit status.
-//! A command that cannot be spawned (for example a non-existent program) yields
-//! an outcome with `exit_code: None` and a populated `error`; it never panics
-//! and never prevents the remaining hooks from running.
-//!
-//! Context data is exported to the child process environment: the agent id is
-//! available as `BOS_AGENT_ID`, and each context key becomes `BOS_HOOK_<KEY>`
-//! with the key upper-cased and non-alphanumeric characters replaced by `_`.
 
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -88,10 +77,6 @@ pub struct HookOutcome {
 }
 
 /// Runs external hook commands for matching events.
-///
-/// Every command runs through the shared cross-platform process runtime with
-/// a bounded execution time: a hung hook is terminated together with its
-/// whole process tree, and the remaining hooks still run (issue #319).
 #[derive(Debug, Clone)]
 pub struct HookDispatcher {
     hooks: Vec<ExternalHook>,
@@ -164,10 +149,6 @@ impl HookDispatcher {
     }
 
     /// Spawn argv through the shared process runtime and wait, bounded.
-    ///
-    /// argv semantics are preserved: the program is spawned directly, never
-    /// wrapped in a shell. The child owns its process tree, so a timeout
-    /// terminates every descendant, not just the direct child (issue #319).
     fn run_bounded(argv: &[String], context: &HookContext, timeout: Duration) -> HookOutcome {
         let failure = |error: String| HookOutcome {
             argv: argv.to_vec(),

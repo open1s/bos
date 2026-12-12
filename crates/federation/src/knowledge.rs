@@ -1,10 +1,4 @@
 //! Knowledge Federation: governed knowledge exchange over the Federation envelope.
-//!
-//! This is a separate protocol, not an extension of capability invocation. A
-//! query carries its purpose, classification ceiling, scope, and minimisation
-//! budget; a publication carries provenance and integrity metadata. Remote
-//! knowledge is always returned as remote provenance, never merged into local
-//! trusted memory, so a consumer can evaluate it independently.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -427,9 +421,6 @@ pub enum KnowledgeError {
         id: String,
     },
     /// The knowledge snapshot could not be durably committed (issue #339).
-    ///
-    /// The previous file is intact and the live store was not changed; a
-    /// retryable failure may succeed once storage recovers.
     #[error("cannot commit the knowledge store at {path}: {detail}")]
     Storage {
         /// The file the commit targeted.
@@ -440,9 +431,6 @@ pub enum KnowledgeError {
         retryable: bool,
     },
     /// An existing knowledge file is not a readable snapshot (issue #339).
-    ///
-    /// Distinct from an invalid request: a host loading this at startup must
-    /// fail closed and preserve the file, never substitute an empty store.
     #[error("the knowledge store is not a valid snapshot: {message}")]
     InvalidStore {
         /// What the parser said.
@@ -451,11 +439,6 @@ pub enum KnowledgeError {
 }
 
 /// The host decision for one knowledge query or publication.
-///
-/// The default is deny: a Node without an authorizer does not answer or accept
-/// knowledge messages. The callback sees the authenticated peer, requested
-/// class, purpose, and scope, so a grant revocation takes effect on the next
-/// query.
 pub trait KnowledgeAuthorizer: Send + Sync {
     /// Whether this peer may run this query.
     fn may_query(
@@ -512,10 +495,6 @@ impl From<KnowledgeError> for capability::CapabilityError {
 }
 
 /// The local authoritative knowledge store.
-///
-/// Cloning is cheap enough to be the publication seam (issue #339): a
-/// publication is applied to a clone, committed, and only then published as
-/// the live store, so a failed commit cannot leave uncommitted items behind.
 #[derive(Debug, Clone, Default)]
 pub struct KnowledgeService {
     items: BTreeMap<String, KnowledgeItem>,
@@ -548,10 +527,6 @@ impl KnowledgeService {
     }
 
     /// Load a snapshot written by to_json.
-    ///
-    /// A parse failure is a typed `KnowledgeError::InvalidStore`, distinct
-    /// from an invalid request, so a host can fail closed on a corrupt store
-    /// instead of treating it as empty (issue #339).
     pub fn from_json(text: &str) -> Result<Self, KnowledgeError> {
         #[derive(Deserialize)]
         struct Snapshot {
@@ -571,20 +546,12 @@ impl KnowledgeService {
     }
 
     /// Write the snapshot atomically, creating the parent directory.
-    ///
-    /// The store can carry governed material, so it is kept owner-only on
-    /// every host (issue #299), the same private policy as the peer store.
     pub fn save(&self, path: &std::path::Path) -> Result<(), KnowledgeError> {
         self.save_with_gate(path, &hostkit::durable::NoFaults)
     }
 
     /// Commit the snapshot through the durable kernel with a fault-injection
     /// gate (issue #339).
-    ///
-    /// A failure at any commit stage leaves the previous file intact and is
-    /// reported as a typed `KnowledgeError::Storage` naming the stage and
-    /// whether a retry can succeed. Production callers pass
-    /// `hostkit::durable::NoFaults`; tests inject a stage failure.
     pub fn save_with_gate(
         &self,
         path: &std::path::Path,
@@ -687,11 +654,6 @@ impl KnowledgeService {
     }
 
     /// Answer a query under an authorization callback.
-    ///
-    /// The callback receives the peer, requested class, purpose, and scope; a
-    /// grant revocation makes it return false, which refuses the whole query.
-    /// Expired items, revoked items, and items above the class ceiling are
-    /// dropped. At most max_items fresh items are returned.
     pub fn query(
         &self,
         responder: &NodeId,
@@ -736,9 +698,6 @@ impl KnowledgeService {
             .items
             .values()
             .filter(|item| item.class.allowed_by(query.max_class))
-            // A workspace-bound item answers only a query for that workspace; a
-            // query without a scope sees only unscoped items. Never another
-            // workspace's knowledge.
             .filter(|item| match (&query.scope, &item.workspace) {
                 (Some(scope), Some(owner)) => owner == scope,
                 (Some(_), None) | (None, None) => true,

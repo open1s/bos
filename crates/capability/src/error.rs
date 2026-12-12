@@ -1,18 +1,10 @@
 //! The capability error taxonomy.
-//!
-//! A denial, a provider fault, and a transport failure are different facts and
-//! stay different here. Collapsing them into one "failed" string is what makes
-//! retry safety undecidable later.
 
 use crate::context::PolicyDecisionRef;
 use crate::id::CapabilityId;
 use serde::{Deserialize, Serialize};
 
 /// Whether a message left this Node.
-///
-/// The distinction decides whether a retry is safe. A request that was never
-/// sent may be retried; one that was sent and not answered has an unknown
-/// outcome and must not be replayed blindly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryState {

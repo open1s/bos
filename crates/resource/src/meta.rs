@@ -60,8 +60,6 @@ pub enum ResourceStateLabel {
 }
 
 /// Stable, serializable metadata describing a registered resource.
-///
-/// `uri` is the canonical address (e.g. `file:///tmp/x`, `proc://1234`).
 #[derive(Debug, Clone, SerdeSerialize, SerdeDeserialize)]
 pub struct ResourceMeta {
     /// Canonical URI used for addressing and routing.

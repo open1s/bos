@@ -1,15 +1,4 @@
 //! The reference's to-do panel: the agent's working plan over the composer.
-//!
-//! Measured from TodoPanel.module.css and TodoPanel.js in
-//! dsh-client-ui-conversation, plus the shared StateDot primitive: a radius-lg
-//! menu surface 64px narrower than its container, holding a 13/24 weight-500
-//! "To-dos" title, a 13/20 per-status progress summary, a 14px chevron and one
-//! 16px glyph per item beside its 13/20 label. The reference starts the list
-//! collapsed and renders nothing at all with no plan.
-//!
-//! The data is the agent's own plan store, which its update_plan tool writes
-//! through: a running turn reads live and the finished copy is saved onto the
-//! session, which is also what the trajectory pane reads.
 
 use gpui_kit::*;
 
@@ -46,12 +35,6 @@ pub(crate) fn progress(items: &[PlanItem], lang: Lang) -> String {
 }
 
 /// One item's glyph, in the reference's shared StateDot language.
-///
-/// Measured: a 10px slot painting a 6px core - the static green-500 when the
-/// step is done, state-idle-primary while it waits - and a 14px ring with a 2px
-/// viewBox stroke in label-tertiary while the step runs. The running ring is
-/// [`spinner`], the shared ongoing mark, so the composer's busy chip, the job
-/// rows and the trajectory all turn and breathe on the same measured cycle.
 fn glyph(status: PlanStatus) -> Div {
     let slot = div()
         .w(px(theme::TODO_GLYPH))
@@ -88,11 +71,6 @@ fn glyph(status: PlanStatus) -> Div {
 }
 
 /// The reference's ongoing cycle, measured from StateDot.module.css.
-///
-/// `dsh-state-dot-spin` is `1.5s linear infinite` on a `rotate(360deg)`
-/// transform, and `dsh-state-dot-dash` is `1.5s ease-in-out infinite` on the
-/// arc's dash pair. Both carry that one period so pinning their start times
-/// aligns them, which is why a single phase drives both here.
 pub(crate) const SPIN_PERIOD: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// The dash pattern's own length space: one circumference of the reference's
@@ -102,12 +80,6 @@ pub(crate) const SPIN_CIRCUMFERENCE: f32 = 59.690_26;
 
 /// The running arc's start and sweep in turns of the ring, for a phase in
 /// `0..1` of [`SPIN_PERIOD`].
-///
-/// Measured keyframes: the dash runs `12 150` at offset 0, `24 150` at -6 and
-/// back to `12 150` at 0, so the arc both grows and walks forward. A negative
-/// `stroke-dashoffset` starts the dash that many units into the path. The
-/// sheet's `ease-in-out` is the kit's quadratic S-curve, which departs from
-/// CSS's `cubic-bezier(.42, 0, .58, 1)` by under 0.5% of the sweep.
 pub(crate) fn spin_sweep(phase: f32) -> (f32, f32) {
     let phase = if phase.is_finite() {
         phase.rem_euclid(1.0)
@@ -169,9 +141,6 @@ fn spinner_at(phase: f32) -> Div {
                     if let Ok(path) = ring.build() {
                         window.paint_path(path, track);
                     }
-                    // The ring turns once per cycle under the arc's own
-                    // breathing; reduced motion freezes both, as the sheet's
-                    // media query does.
                     let (start, sweep) = if cx.reduce_motion() {
                         spin_rest()
                     } else {
@@ -195,19 +164,9 @@ fn spinner_at(phase: f32) -> Div {
 }
 
 /// How often the ring redraws.
-///
-/// The reference's cycle is a composited CSS animation, which costs it no
-/// layout; a GPUI animation frame rebuilds the view, so the mark samples at
-/// half the display rate. The ring still turns 8 degrees a frame, which reads
-/// as motion, and a window with no mark in it pays nothing at all.
 pub(crate) const SPIN_FPS: f32 = 30.0;
 
 /// The shared ongoing mark: the reference's turn-and-breathe ring.
-///
-/// `AnimationExt::with_animation` is the frame seam the canvas path lacked, and
-/// it is where the reference's media query lands too: with reduce motion on it
-/// renders the cycle's start once and schedules no frames, while the paint
-/// closure sees `reduce_motion()` and draws the sheet's own still dash.
 pub(crate) fn spinner() -> impl IntoElement {
     spinner_at(0.0).with_animation(
         "state-dot-spinner",
@@ -321,9 +280,6 @@ impl Shell {
                         )
                     }),
             );
-        // The reference lifts the panel with elevation-panel, whose ring is
-        // elevation-stroke at border-l1; a GPUI shadow carries no ring, so the
-        // stroke is drawn as a 0.5px hairline.
         Some(hairline_all(panel).border_color(rgb(theme::border_soft())))
     }
 }

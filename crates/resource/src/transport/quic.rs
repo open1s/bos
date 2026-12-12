@@ -1,9 +1,4 @@
 //! QUIC transport (remote resources) built on `quinn` + `rustls`.
-//!
-//! - One connection per peer, multiplexed with bidirectional streams.
-//! - `invoke`/`list`/`resolve` use request/response streams.
-//! - `subscribe` uses a long-lived stream the server pumps events into.
-//! - Peer certificate CN is the authenticated `agent` identity (mTLS).
 
 use std::io::Cursor;
 use std::net::SocketAddr;
@@ -952,9 +947,6 @@ fn parse_uri_events(payload: &[u8]) -> Result<(String, Vec<String>)> {
     }
     let n = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
     pos += 4;
-    // Each event needs at least a 4-byte length prefix. Checking the count
-    // against the remaining bytes keeps a hostile `n` from pre-allocating
-    // gigabytes before the loop reads its first element.
     if n > (payload.len() - pos) / 4 {
         return Err(ResourceError::Transport("bad sub event count".into()));
     }

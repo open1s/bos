@@ -1,15 +1,4 @@
 //! The reader's own editor, for a prompt too long for the composer.
-//!
-//! The desktop's composer grows with whatever is typed into it; a terminal's is
-//! the few rows between the transcript and the footer, and a long prompt
-//! written there scrolls away from its own beginning. Every terminal reader
-//! already has the answer: `$EDITOR`. opencode binds the same gesture, and so
-//! does every shell that has carried `^X^E` for forty years.
-//!
-//! So `/editor` and `^X` write the prompt to a file, run the editor the reader
-//! has already configured, and take the buffer back as the prompt. Nothing here
-//! touches the Host: the prompt is client state until Enter sends it, and an
-//! edit that is cancelled leaves it word for word as it was.
 
 use std::io;
 use std::path::PathBuf;
@@ -18,12 +7,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Open the reader's editor on `text`, and answer what the buffer holds when
 /// they leave it.
-///
-/// `Ok(None)` is a reader who cancelled: an editor that exits in failure is the
-/// same change of mind `:cq` spells, so the caller keeps the prompt it had. A
-/// program that could not be started is an error instead, because an editor
-/// that never opened would otherwise look exactly like one that opened and
-/// saved nothing.
 pub(crate) fn run(text: &str) -> io::Result<Option<String>> {
     run_with(&program(), text)
 }
@@ -38,13 +21,6 @@ fn program() -> Vec<String> {
 }
 
 /// The editor `$VISUAL` names, else the one `$EDITOR` names, else the fallback.
-///
-/// `$VISUAL` wins because it is the variable for a full-screen editor, which is
-/// what this gesture opens. A variable that names a program *and* its arguments
-/// keeps both - `code --wait` is one editor, and half of it would return before
-/// the reader had typed anything. A variable set to nothing is not a choice, so
-/// a shell that exports `EDITOR=` still leaves the reader with a working editor
-/// rather than one called `""`.
 fn program_from(visual: Option<&str>, editor: Option<&str>) -> Vec<String> {
     visual
         .and_then(words)
@@ -93,11 +69,6 @@ fn run_with(program: &[String], text: &str) -> io::Result<Option<String>> {
 }
 
 /// A file in the system's temporary directory, named for this process.
-///
-/// The name carries the process id and a tally so two prompts edited in a row -
-/// or two terminals of this build on the same machine - never share a buffer. A
-/// `.md` suffix is what tells the reader's editor to highlight the prompt as
-/// prose instead of as plain text.
 fn temp_path() -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let tally = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -105,10 +76,6 @@ fn temp_path() -> PathBuf {
 }
 
 /// The buffer as a prompt.
-///
-/// An editor's final newline is its own punctuation rather than a blank line
-/// the reader typed, so one is dropped and the rest are kept: a reader who left
-/// two means the blank line they see.
 fn trimmed(buffer: &str) -> String {
     let buffer = buffer.strip_suffix('\n').unwrap_or(buffer);
     let buffer = buffer.strip_suffix('\r').unwrap_or(buffer);

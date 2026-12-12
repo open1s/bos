@@ -9,15 +9,6 @@ use tree_sitter::{Language, Node, QueryCursor, StreamingIterator, Tree};
 use crate::documents::Documents;
 
 /// Parse a file and return its S-expression and a bounded JSON tree.
-///
-/// The bytes and the tree come from the document cache, so a second `ast` or
-/// `ast_query` on a file that has not moved pays for neither the read nor the
-/// parse.
-///
-/// # Errors
-///
-/// Returns a message when the path has no provider, the file cannot be read, or
-/// the parser rejects the source.
 pub fn parse(
     documents: &Documents,
     root: &Path,
@@ -54,11 +45,6 @@ fn parse_tree(
 }
 
 /// Run a Tree-sitter query against one file.
-///
-/// # Errors
-///
-/// Returns a message when the path has no provider, the file cannot be read,
-/// the parser rejects the source, or the query is invalid.
 pub fn query(
     documents: &Documents,
     root: &Path,
@@ -80,9 +66,6 @@ pub fn query(
         language_id.map_or_else(|| "unknown".to_owned(), |language| format!("{language:?}"));
     let language_id =
         language_id.ok_or_else(|| format!("no language for {}", relative.display()))?;
-    // A compiled query is immutable and reusable, so the cache hands back the
-    // one this language and this text already produced instead of compiling it
-    // again for every call.
     let query = documents
         .compiled_query(&language, language_id, query_text)
         .map_err(|error| {
@@ -133,10 +116,6 @@ pub fn query(
 }
 
 /// Run a language-aware preset query.
-///
-/// # Errors
-///
-/// Returns a message when the language has no preset or the query fails.
 pub fn query_preset(
     documents: &Documents,
     root: &Path,

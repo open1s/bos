@@ -1,11 +1,4 @@
 //! The Extism runtime.
-//!
-//! Extism plugins are core Wasm modules using the Extism PDK. BSH keeps its
-//! own contribution contract: a plugin exports bsh_tools, bsh_call_tool,
-//! bsh_command, bsh_panel, bsh_event, and optional lifecycle functions. Host
-//! access goes through one bsh_host function carrying a JSON request; every
-//! operation is authorized by the same policy engine as the WASM and process
-//! runtimes.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -95,9 +88,6 @@ impl Bridge {
     }
 
     /// Resolve a guest path and prove it stays inside the workspace.
-    ///
-    /// Creation happens after authorization, against the deepest existing
-    /// ancestor, so a denied write cannot first create directories.
     fn path(&self, raw: &str) -> Result<PathBuf, String> {
         let Some(workspace) = &self.workspace else {
             return Err("no workspace is open".to_string());
@@ -683,10 +673,6 @@ impl ExtismRuntime {
                     };
                     let response = bridge.dispatch(&request);
                     let text = response.to_string();
-                    // The bridge answer is serialized once and measured before
-                    // it crosses into guest memory: storage and file values can
-                    // expand through base64, so the per-value caps alone do not
-                    // bound the envelope.
                     let text = if text.len() > MAX_BRIDGE_BODY {
                         json!({"ok": false, "error": "host response is too large"}).to_string()
                     } else {
@@ -747,9 +733,6 @@ impl ExtismRuntime {
                     "Extism call state is not idle".to_string()
                 },
             })?;
-        // Install the guard immediately after the state transition. Every
-        // subsequent early return (including serialization and plugin lookup)
-        // must release CALL_RUNNING back to CALL_IDLE.
         let _call_state = CallStateGuard(&self.call_state);
         drop(cancel_gate);
         let plugin = guard.as_mut().ok_or_else(|| ExtensionError::Runtime {
@@ -902,9 +885,6 @@ impl Runtime for ExtismRuntime {
                         message: "Extism cancel-handle lock is poisoned".to_string(),
                     })?;
             *cancel_handle = None;
-            // Subscriptions and queued outbound events belong to the plugin that
-            // just went away. Keeping them would double each delivery after a
-            // reactivation and let a dead plugin's queue leak into the next one.
             if let Ok(mut subscriptions) = self.bridge.subscriptions.lock() {
                 subscriptions.clear();
             }
@@ -916,9 +896,6 @@ impl Runtime for ExtismRuntime {
     }
 
     async fn cancel(&self) -> Result<(), ExtensionError> {
-        // Cancellation is meaningful only after a caller has acquired the
-        // plugin mutex and transitioned IDLE -> RUNNING. A cancel arriving
-        // while idle must not poison the next queued call.
         let _cancel_gate = self
             .cancel_gate
             .lock()
@@ -939,9 +916,6 @@ impl Runtime for ExtismRuntime {
             return Ok(());
         }
         let result = self.interrupt_active_call();
-        // Keep the runtime unavailable to queued callers until the native
-        // cancellation request completes, so a late cancel cannot leak into
-        // the next guest invocation.
         let _ = self.call_state.compare_exchange(
             CALL_CANCELLED,
             CALL_IDLE,
@@ -956,9 +930,6 @@ impl Runtime for ExtismRuntime {
     }
 
     async fn hook(&self, point: &str, payload: Value) -> Result<(), ExtensionError> {
-        // Observe batches arrive already shaped as {point, batch}; the guest
-        // export is only required for packages that declared a hook point,
-        // which manifest validation enforces.
         let _ = point;
         let _ = off_worker(|| self.call::<_, Value>("bsh_hook", &payload))?;
         Ok(())
@@ -1467,12 +1438,6 @@ mod tests {
                     .await
             })
         };
-        // Wait deterministically for the worker to enter CALL_RUNNING: a
-        // cancel before the call acquires the plugin is cleared by the call's
-        // own idle transition.
-        // A loaded CI runner can take seconds to instantiate the plugin and
-        // enter CALL_RUNNING; two seconds was too tight and failed the gate
-        // before the cancellation this test exists to prove could run.
         let mut running = false;
         for _ in 0..2000 {
             if runtime.call_state.load(Ordering::SeqCst) == CALL_RUNNING {

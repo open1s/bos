@@ -1,9 +1,4 @@
 //! End-to-end local IPC tests: a real Host, a real endpoint, a real client.
-//!
-//! The client here is the same blocking [`RuntimeClient`] the terminal
-//! interface uses, so these tests cover the discovery record, the handshake,
-//! peer-principal derivation, commands, queries, live events and shutdown in
-//! one run rather than exercising the transport in pieces.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -97,9 +92,6 @@ fn a_terminal_client_creates_a_session_and_reads_a_turn_over_local_ipc() {
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].session_id, session);
 
-    // The bin travels over the same socket, in the facts the terminal's
-    // `/trash` and `/restore` ask for: parking hides the chat from the list, the
-    // bin is the one reader that shows it, and a restore brings it back.
     match client.trash_session(session).expect("park the session") {
         CommandOutcome::Accepted { .. } => {}
         other => panic!("parking rejected: {other:?}"),
@@ -125,10 +117,6 @@ fn a_terminal_client_creates_a_session_and_reads_a_turn_over_local_ipc() {
     );
     assert!(client.trash().expect("the bin").is_empty());
 
-    // The Review query travels over the same socket, listing and naming alike:
-    // the terminal's `/review` asks this. An echo Host has no review surface,
-    // and it says so rather than answering "nothing changed" - which is the
-    // answer a client must not read as "your files are untouched".
     let listed = client.review(session, None).expect("review query");
     assert_eq!(listed.state, "unsupported");
     assert!(listed.changes.is_empty());
@@ -248,9 +236,6 @@ fn the_connection_directory_is_cleared_of_what_a_killed_host_left() {
     let dir = tempfile::tempdir().unwrap();
     let ipc = dir.path().join("ipc");
     std::fs::create_dir_all(&ipc).unwrap();
-    // A connection file whose client is gone, and the scratch file of a create
-    // that died before it could be renamed: both are the half-megabyte garbage
-    // this directory must not accumulate across runs.
     let queue = crate::runtime::queue::Queue::create_in(&ipc).expect("a connection file");
     let queued = queue.path().to_path_buf();
     let scratch = ipc.join("client-1-0.tmp");

@@ -1,17 +1,4 @@
 //! The policy audit: a bounded ring of denials and counted allows.
-//!
-//! The shape follows the existing approval audit in
-//! [`crate::security::rules`]: a [`std::sync::Mutex`]-guarded
-//! [`std::collections::VecDeque`], oldest first, capped on insert, with a
-//! snapshot accessor. What differs is the payload, because a policy decision is
-//! about an action and a target rather than an argument digest.
-//!
-//! Denials are recorded **verbatim** - the rule that refused, the policy's
-//! reason, the tool, the principal and the target - because a refused action is
-//! the one a reader will ask about later. Allows are only counted: a turn makes
-//! thousands of them and none is interesting unless it is missing. No
-//! environment value, credential or file content is ever recorded; a target is
-//! a path or a host and resolved address.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -34,10 +21,6 @@ pub struct PolicyAuditEntry {
     /// Tool that asked.
     pub tool: String,
     /// The effective permission in force when the decision was made.
-    ///
-    /// The session mode capped by the preset ceiling, copied from
-    /// `data.permission` so an audit row can distinguish a read-only floor
-    /// from a narrower policy on the same tool.
     pub permission: String,
     /// What it wanted to do.
     pub action: Action,
@@ -49,10 +32,6 @@ pub struct PolicyAuditEntry {
     pub reason: Option<String>,
     /// Whether the refusal was ADVISORY: recorded and reported, and the call
     /// proceeded because the preset's `policy_mode = advisory`.
-    ///
-    /// The row is kept verbatim either way, because an advisory refusal is
-    /// still a refusal the reader asked to be told about; this flag is what
-    /// tells the audit which ones did not stop the call.
     pub advisory: bool,
 }
 
@@ -135,11 +114,6 @@ impl PolicyAudit {
     }
 
     /// Record one ADVISORY refusal: the rule refused, the call still proceeded.
-    ///
-    /// It is a denial for every purpose except stopping the call, so it counts
-    /// in `denials_total` and lands in the same ring; the advisory counter and
-    /// the entry's flag are what the pane uses to separate "refused" from
-    /// "warned and allowed".
     pub(crate) fn record_advisory(
         &self,
         input: &PolicyInput,

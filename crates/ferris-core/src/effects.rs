@@ -1,14 +1,4 @@
 //! Revertible effect scopes.
-//!
-//! An effect is an owned registration with an inverse. A component registers
-//! effects instead of mutating global state directly, and disposing the scope
-//! runs every inverse in reverse registration order. Child scopes dispose before
-//! their parent, which is the ownership rule Cordis calls temporal
-//! composability.
-//!
-//! The scope is deliberately independent of any runtime: sync cleanups are the
-//! common case, async cleanups cover process/WASM/service teardown, and a late
-//! registration runs immediately instead of being silently lost.
 
 use std::any::Any;
 use std::future::Future;
@@ -157,9 +147,6 @@ impl EffectScope {
     }
 
     /// Register a synchronous cleanup.
-    ///
-    /// An effect registered after disposal runs immediately. That is the same
-    /// rule Cordis applies: a late registration is not a silent leak.
     pub fn push_sync(
         &self,
         label: impl Into<String>,
@@ -209,9 +196,6 @@ impl EffectScope {
     }
 
     /// Create a child scope whose disposal is an effect of this scope.
-    ///
-    /// Child effects therefore always run before effects this scope registered
-    /// earlier. The child can be disposed independently as well.
     pub fn child(&self, label: impl Into<String>) -> EffectScope {
         let child = EffectScope::new();
         let cleanup = child.clone();
@@ -224,9 +208,6 @@ impl EffectScope {
     }
 
     /// Dispose every effect in reverse order, awaiting async cleanups.
-    ///
-    /// Panics and timeouts are isolated: one effect cannot prevent the rest of
-    /// the scope from unwinding.
     pub async fn dispose(&self) -> DisposalReport {
         if self.inner.disposed.swap(true, Ordering::AcqRel) {
             return DisposalReport::default();
@@ -268,9 +249,6 @@ impl EffectScope {
     }
 
     /// Dispose synchronously, spawning async cleanups that cannot be awaited.
-    ///
-    /// This is the compatibility path for existing Fiber::unload callers.
-    /// Correct async code calls EffectScope::dispose instead.
     pub fn dispose_sync(&self) -> DisposalReport {
         if self.inner.disposed.swap(true, Ordering::AcqRel) {
             return DisposalReport::default();

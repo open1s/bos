@@ -103,10 +103,6 @@ pub fn new_segment_id() -> SegmentId {
 // ── SectionType ───────────────────────────────────────────────────────────────
 
 /// Identifies the kind of data stored in a segment section.
-///
-/// Unknown section types are **skipped** (forward compatibility: a reader built
-/// against an older version of the format will silently skip sections it does
-/// not understand).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SectionType {
@@ -154,27 +150,6 @@ impl SectionType {
         }
     }
 }
-
-// ── Seq-aware tombstone section codec (RC4 W2 #14) ───────────────────────────
-//
-// `SectionType::Tombstones` payload, version 2:
-//
-//   "ZTB2"   4 bytes magic
-//   u32      pair count
-//   lz4_flex::compress_prepend_size(body) where body repeats:
-//     u64  delete seq_no (LE)
-//     u16  id_len (LE)
-//     id_len bytes UTF-8 doc_id
-//
-// V2 makes acked deletes SEGMENT-DURABLE: reopen applies these pairs
-// max-seq-wins against the doc entries rebuilt from `.ids`/stored, so a
-// delete survives restart without its WAL entry — which is what finally
-// lets WAL maintenance unpin delete-bearing shards (the pre-fix pinning
-// retained one WAL generation per shard FOREVER after a single plain
-// delete).  The legacy payload (a bare JSON array of doc_id strings,
-// written since the 2026-07 delete-durability fix but never read) has no
-// seq information and is IGNORED by `decode_tombstones_v2` — those
-// deletes remain protected by WAL pinning exactly as before.
 
 /// Encode `(delete_seq_no, doc_id)` pairs as a ZTB2 tombstone section.
 pub fn encode_tombstones_v2(pairs: &[(u64, &str)]) -> Vec<u8> {
@@ -332,22 +307,6 @@ impl SectionEntry {
 // ── SegmentMeta ───────────────────────────────────────────────────────────────
 
 /// Lightweight metadata kept in memory for a segment.
-///
-/// ## Upgrade hygiene (RC4 W3 #10)
-///
-/// This struct is serialized into the on-disk `snapshot.json` manifest that
-/// makes flushed segments discoverable on restart. To keep that manifest
-/// forward/backward compatible across xerj versions, every *descriptive*
-/// field carries `#[serde(default)]` so that a newer field added in a later
-/// release does not break an older snapshot open, and an older snapshot
-/// missing a field written by a newer release still loads (the field takes
-/// its default). serde already ignores unknown fields, so the reverse
-/// direction (older binary, newer manifest) works too.
-///
-/// The identity/locator fields (`id`, `seg_path`) are deliberately left
-/// REQUIRED: a segment entry that lacks them is meaningless, so a manifest
-/// missing them is treated as corruption (deserialization fails) rather than
-/// silently loading a broken entry.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SegmentMeta {
     pub id: SegmentId,
@@ -373,18 +332,9 @@ pub struct SegmentMeta {
 // ── SkipIndex ────────────────────────────────────────────────────────────────
 
 /// Magic that opens a document-id skip index.
-///
-/// A side-car without it is the 16-byte stub an earlier build wrote, and
-/// decodes as "no index" rather than as corruption.
 const SIDX_MAGIC: [u8; 4] = *b"XSDX";
 /// `.sidx` layout this build writes: a table of `(id hash, ordinal)` records
 /// sorted by hash, which a point read binary-searches in place.
-///
-/// Version 2 stored the ids themselves, variable length, so answering "where
-/// is this id" meant decoding the whole file: a 63 MB side-car and a few
-/// hundred milliseconds of allocation per point read on a half-million-doc
-/// segment. The records are fixed width, so a lookup is about twenty seeks and
-/// never allocates.
 const SIDX_FORMAT_VERSION: u16 = 3;
 /// The id table version 2 wrote. Still decoded, for a store an older build
 /// left behind; nothing writes it.
@@ -398,17 +348,6 @@ const SIDX_MIN_ENTRY_LEN: u64 = 4 + 8;
 
 /// A segment's `.sidx` side-car while it is being built:
 /// `doc_id -> segment-local ordinal`.
-///
-/// Entries ascend by id and hold each id once — of several copies of an id in
-/// one segment the highest ordinal survives, which is the newest copy because
-/// ordinals follow write order.  [`SkipIndex::encode`] folds them into the
-/// sorted `(id hash, ordinal)` records the file actually holds; reading one
-/// back is [`StoredSkipIndex`], which never decodes the entries.
-///
-/// Built by [`SegmentWriter::finish`] from the index set with
-/// [`SegmentWriter::set_doc_index`], and read by a shard's point-read path.
-/// The file is advisory: a missing, older or unreadable side-car only costs
-/// the scan that this index was added to remove.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SkipIndex {
     stored_offset: u64,
@@ -438,10 +377,6 @@ impl SkipIndex {
     }
 
     /// Read the side-car at `path`.
-    ///
-    /// `Ok(None)` when the file is absent, was written by a build older than
-    /// this layout, or records a format version this build does not decode:
-    /// none of those is an error, because the caller can still scan.
     pub fn open(path: impl AsRef<Path>) -> Result<Option<Self>> {
         match std::fs::read(path.as_ref()) {
             Ok(bytes) => Self::decode(&bytes),
@@ -453,9 +388,6 @@ impl SkipIndex {
     /// Decode a version-2 side-car already in memory. Same `None` policy as
     /// [`SkipIndex::open`]; a file that claims that layout but is truncated or
     /// out of order is an error.
-    ///
-    /// A side-car this build wrote carries hashes, not ids, and decodes as
-    /// `None` here: [`StoredSkipIndex`] searches it without decoding it.
     pub fn decode(bytes: &[u8]) -> Result<Option<Self>> {
         if !bytes.starts_with(&SIDX_MAGIC) {
             return Ok(None);
@@ -514,10 +446,6 @@ impl SkipIndex {
 
     /// Encode to the `.sidx` byte layout: `(id hash, ordinal)` records,
     /// ascending by hash.
-    ///
-    /// The ids themselves are not written. A reader never needed them - it
-    /// has the id it is looking for and only wants the ordinal - and dropping
-    /// them is what makes the file small and a lookup one binary search.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut records: Vec<(u64, u32)> = self
@@ -584,9 +512,6 @@ impl SkipIndex {
 }
 
 /// A `.sidx` file as it sits on disk, searched without decoding it.
-///
-/// Holds the header and the record count, nothing else, so opening one is a
-/// single 24-byte read per segment rather than a parse of the whole side-car.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoredSkipIndex {
     stored_offset: u64,
@@ -595,10 +520,6 @@ pub struct StoredSkipIndex {
 
 impl StoredSkipIndex {
     /// Read the header of the side-car at `path`.
-    ///
-    /// `Ok(None)` when the file is absent, shorter than a header, or in a
-    /// layout this build does not search - all of which only cost the caller
-    /// the scan this index was added to remove.
     pub fn open(path: impl AsRef<Path>) -> Result<Option<Self>> {
         let mut file = match File::open(path.as_ref()) {
             Ok(file) => file,
@@ -641,9 +562,6 @@ impl StoredSkipIndex {
     }
 
     /// Segment-local ordinal whose id hashes to `id`'s, if the table holds it.
-    ///
-    /// The caller still compares the document it finds with the id it wanted:
-    /// a hash collision lands on a record, not on the right document.
     pub fn lookup(&self, file: &mut File, id: &str) -> Option<u32> {
         let target = sidx_id_hash(id);
         let mut record = [0u8; SIDX_RECORD_LEN];
@@ -665,11 +583,6 @@ impl StoredSkipIndex {
     }
 
     /// Ordinal of `id` in the side-car at `path`, `None` when there is none.
-    ///
-    /// A file in this layout is searched in place. Anything else - the
-    /// version-2 id table an older build wrote, a 16-byte stub, no file - goes
-    /// to [`SkipIndex::open`], which at worst decodes the old table and at
-    /// best reports "no index" without reading a page.
     #[must_use]
     pub fn lookup_in_path(path: impl AsRef<Path>, id: &str) -> Option<u32> {
         let path = path.as_ref();
@@ -703,9 +616,6 @@ impl StoredSkipIndex {
 }
 
 /// 64-bit FNV-1a of a doc id: the key the side-car records are sorted by.
-///
-/// Not a hash map key - the table is a sorted array - so only equality and
-/// order matter, and both are stable across runs and platforms.
 fn sidx_id_hash(id: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in id.as_bytes() {
@@ -778,20 +688,11 @@ impl SegmentWriter {
     }
 
     /// Record `doc_id -> ordinal` rows in the `.sidx` side-car.
-    ///
-    /// Ordinals are segment-local and follow the order the rows were added to
-    /// the `Stored` section. Entries naming an ordinal at or past the
-    /// `doc_count` given to [`SegmentWriter::finish`] are dropped there, so a
-    /// drifted row count can only make a lookup miss, never answer with a row
-    /// that is not the document's.
     pub fn set_doc_index(&mut self, entries: impl IntoIterator<Item = (String, u32)>) {
         self.doc_index = entries.into_iter().collect();
     }
 
     /// Finalise, write, and return metadata.
-    ///
-    /// Files are written to tmp paths then `rename`d so crashes leave no
-    /// partial state.
     #[instrument(skip(self), fields(id = %self.id, doc_count, min_seq_no, max_seq_no))]
     pub fn finish(
         &self,
@@ -882,13 +783,6 @@ impl SegmentWriter {
             f
         };
 
-        // Write .sidx side-car: `(id hash, ordinal)` records sorted by hash,
-        // so a point read binary-searches the fixed-width records instead of
-        // decoding the segment's identity columns to find a row. The file
-        // stays advisory — `SegmentReader` addresses sections through the
-        // in-file section table — so a reader that finds it missing or in an
-        // older layout scans and answers the same (see the module-level
-        // ".sidx file layout" note).
         let sidx_filename = format!("{}.sidx", self.id);
         let sidx_path = self.dir.join(&sidx_filename);
         // Not `with_extension("tmp")`: that is `<id>.tmp`, the name the
@@ -909,16 +803,6 @@ impl SegmentWriter {
             f.write_all(&sidx.encode())?;
             f.flush()?;
             let sidx_file = f.into_inner().map_err(|e| e.into_error())?;
-            // #3324: sync both temps at once. Two concurrent fsyncs on ext4
-            // join one journal commit; back to back they waited for two, and
-            // the flush finalize holds its gate permit across both. Both are
-            // still durable before either rename.
-            // #1122: a helper the OS refuses (or a std scoped spawn whose
-            // child panics on signal-stack ENOMEM, which aborts the node)
-            // must not take the flush down. `map_on_threads_with` syncs the
-            // `.sidx` on the calling thread instead; both are still durable
-            // before either rename. Not gated on the memory watermark: a
-            // flush is how the node sheds memory.
             sync_files_concurrently(
                 &crate::storage::thread_spawn::StdScopedSpawn,
                 &[&seg_file, &sidx_file],
@@ -927,11 +811,6 @@ impl SegmentWriter {
         std::fs::rename(&seg_tmp, &seg_path)?;
         std::fs::rename(&sidx_tmp, &sidx_path)?;
 
-        // RC4 W1 #10 — make the renames themselves power-loss durable.
-        // The file CONTENTS were fsynced above, but a rename only becomes
-        // durable when the parent directory is fsynced; without this a
-        // power loss could leave a fully-written segment invisible in the
-        // directory while the WAL entries it covers were already pruned.
         crate::storage::fsync_dir(&self.dir)?;
 
         debug!(id = %self.id, size = buf.len(), doc_count, "segment written");
@@ -953,11 +832,6 @@ impl SegmentWriter {
 // ── SegmentReader ─────────────────────────────────────────────────────────────
 
 /// Segment reader.
-///
-/// Unlike upstream xerj this reads the file into one heap buffer instead of
-/// `mmap`-ing it: `Mmap::map` is an `unsafe` fn and codel forbids unsafe code
-/// crate-wide. The bytes are validated once at open (whole-file CRC32C), and a
-/// section is handed out as a slice of that buffer.
 pub struct SegmentReader {
     bytes: Arc<[u8]>,
     header: SegmentHeader,
@@ -1034,15 +908,6 @@ impl SegmentReader {
 
     /// Return the raw bytes of a section, or `None` if that section type is
     /// not present in this segment.
-    ///
-    /// M5.20 — section CRC is NO LONGER re-validated on every call.
-    /// The whole-file CRC is validated once at open time (in
-    /// `from_bytes`); individual section CRCs were verifying the same
-    /// immutable bytes on every query, which was a significant share
-    /// of CPU time on concurrent-search benchmarks (197 segments ×
-    /// ~500 KB stored = ~100 MB of CRC32 per query, 50 ms per query
-    /// just in checksum work).  If you want strict per-section CRC
-    /// checking, use `section_checked` below.
     pub fn section(&self, kind: SectionType) -> Result<Option<&[u8]>> {
         let entry = match self.sections.iter().find(|e| e.section_type == kind) {
             Some(e) => e,

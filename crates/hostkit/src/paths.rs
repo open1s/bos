@@ -1,21 +1,4 @@
 //! Untrusted path safety: one validator for every package-relative path.
-//!
-//! Extension manifests, registry indexes and market URLs all name paths that
-//! an attacker controls. Before this module each call site joined the string
-//! to a root and hoped (issues #305, #321, #322); Rust's join semantics let an
-//! absolute path REPLACE the root, and .. / symlinks walk out of it. The
-//! contract here is:
-//!
-//! 1. [validate_relative] rejects every rooted or traversing form BEFORE any
-//!    filesystem access: absolute Unix paths, Windows drive paths (absolute
-//!    and drive-relative), UNC and device namespaces, alternate data streams,
-//!    parent traversal, control characters and Windows reserved names.
-//! 2. [resolve_within] proves the resolved target stays inside a canonical
-//!    root, including symlink escapes, and handles write targets that do not
-//!    exist yet by canonicalizing the deepest existing ancestor.
-//!
-//! The same rules apply on every host: a package path is a Git-style relative
-//! path, so a form that is only dangerous on Windows is rejected everywhere.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -77,10 +60,6 @@ fn is_reserved(component: &str) -> bool {
 }
 
 /// Validate an untrusted package-relative path and return its components.
-///
-/// Accepts / and \ as separators (Git writes /; Windows users write \),
-/// normalizes away single-dot components, and refuses everything that could
-/// root or traverse the path on ANY supported host.
 pub fn validate_relative(input: &str) -> Result<Vec<String>, PathError> {
     if input.is_empty() {
         return Err(PathError::Empty);
@@ -107,10 +86,6 @@ pub fn validate_relative(input: &str) -> Result<Vec<String>, PathError> {
             return Err(PathError::Traversal);
         }
         for c in raw.chars() {
-            // Control characters, and the characters Windows forbids in a
-            // component. ':' also blocks alternate data streams; '*' '?'
-            // '"' '<' '>' '|' are invalid on Windows and never needed in a
-            // package path.
             if c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') {
                 return Err(PathError::InvalidChar(c));
             }
@@ -130,11 +105,6 @@ pub fn validate_relative(input: &str) -> Result<Vec<String>, PathError> {
 }
 
 /// Resolve an untrusted relative path inside a root, proving containment.
-///
-/// Existing targets are canonicalized whole (which resolves symlinks) and
-/// must stay under the canonical root. Non-existing write targets are
-/// resolved against their deepest existing ancestor, which must itself stay
-/// inside the root; the remaining components are already validated.
 pub fn resolve_within(root: &Path, input: &str) -> Result<PathBuf, PathError> {
     let components = validate_relative(input)?;
     let canonical_root = root.canonicalize().map_err(|_| PathError::BadRoot)?;

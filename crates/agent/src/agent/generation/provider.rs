@@ -1,11 +1,5 @@
 //! Policy providers and the immutable set the coordinator dispatches over
 //! (issue #466).
-//!
-//! First phase ships builtin Rust providers only: `propose` runs synchronously
-//! on the request's critical path, so it must not start a thread, wait on I/O,
-//! reach the network or read a file. An external runtime (Extism/Wasm/Process/
-//! Cordis) is deliberately out of scope: its serialization cost and cancellation
-//! story have to be measured before it may sit in front of every request.
 
 use std::sync::Arc;
 
@@ -13,9 +7,6 @@ use super::context::PolicyContext;
 use super::proposal::PolicyProposal;
 
 /// One generation-policy implementation.
-///
-/// A provider reads the context and returns advice. It never holds a provider
-/// client, never touches the agent, and never mutates the request.
 pub trait GenerationPolicyProvider: Send + Sync {
     /// The policy's stable id; it is the audit identity and the tie-breaker in
     /// the merge order.
@@ -33,11 +24,6 @@ pub trait GenerationPolicyProvider: Send + Sync {
 }
 
 /// An immutable, deterministically ordered snapshot of the active policies.
-///
-/// Ordering is `(priority desc, id asc)` and is applied here, once, when the
-/// set is built. That is what makes "the same policies give the same answer"
-/// true regardless of registration order, of `HashMap` iteration or of which
-/// extension happened to activate first.
 #[derive(Clone, Default)]
 pub struct PolicySet {
     policies: Vec<Arc<dyn GenerationPolicyProvider>>,
@@ -45,10 +31,6 @@ pub struct PolicySet {
 
 impl PolicySet {
     /// Build the snapshot, ordering it deterministically.
-    ///
-    /// Two entries claiming one id are one policy loaded twice: the sort puts
-    /// the higher-priority copy first and the duplicate is dropped, so a
-    /// duplicated registration cannot double-count votes.
     pub fn new(mut policies: Vec<Arc<dyn GenerationPolicyProvider>>) -> Self {
         policies.sort_by(|a, b| {
             b.priority()

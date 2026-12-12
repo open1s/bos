@@ -1,8 +1,4 @@
 //! Cross-platform regression tests for workspace filesystem boundaries.
-//!
-//! Windows directory symlinks are reparse points. These tests exercise the
-//! same no-follow contract on Windows and Unix; on Windows hosts without
-//! permission to create symlinks, the affected test is skipped.
 
 use std::path::Path;
 

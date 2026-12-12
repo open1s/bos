@@ -72,9 +72,6 @@ impl ResourceManager {
     /// List all registered resources, bypassing policy. Used internally for
     /// bus-based discovery announcements.
     pub async fn list_all(&self) -> Vec<crate::meta::ResourceInfo> {
-        // Snapshot the slots and release the registry lock before taking any
-        // per-handler lock: a busy handler must not stall registration or
-        // auto-binding for the whole listing.
         let slots: Vec<HandlerSlot> = {
             let handlers = self.handlers.read().await;
             handlers.values().cloned().collect()
@@ -114,9 +111,6 @@ impl ResourceManager {
         let (scheme, path) = uri
             .split_once("://")
             .ok_or_else(|| ResourceError::NotFound(uri.to_string()))?;
-        // `vnode://<name>/<subpath>`: prefix routes to the base vnode, which
-        // mints a handler owning the sub-path (`sub_handler`). The handler is
-        // created without being registered — it serves this one dispatch.
         if scheme == "vnode" {
             let (base, rest) = match path.split_once('/') {
                 Some((b, r)) => (b, r),
@@ -132,9 +126,6 @@ impl ResourceManager {
             }
             return Err(ResourceError::NotFound(uri.to_string()));
         }
-        // Auto-bind a URI against what's actually on the filesystem. A URI is
-        // only a valid handle if the scheme matches the on-disk kind, so a
-        // file never accidentally binds as a folder handle (or vice versa).
         let kind_matches = match scheme {
             "file" => tokio::fs::metadata(path)
                 .await
@@ -171,9 +162,6 @@ impl Dispatcher for ResourceManager {
         uri: &str,
         action: ResourceAction,
     ) -> Result<ResourceOutput> {
-        // Policy administration is gated by admin identity: an admin may update
-        // the policy without a per-action allow rule. Non-admin agents are
-        // denied outright.
         if action.is_policy_admin() {
             if !self.policy.is_admin(agent) {
                 return Err(ResourceError::PolicyDenied {
@@ -252,9 +240,6 @@ impl Dispatcher for ResourceManager {
         // Policy gates discovery: a resource the agent may not touch must not
         // even be visible via resolve.
         self.policy.authorize(agent, uri, "resolve")?;
-        // `resolve` may add a filesystem handler for `file://`/`folder://`
-        // URIs that name an existing path, so discovery is consistent with
-        // dispatch: anything the dispatcher can reach can also be resolved.
         let slot = match self.slot_or_bind(uri).await {
             Ok(s) => s,
             Err(ResourceError::NotFound(_)) => return Ok(None),

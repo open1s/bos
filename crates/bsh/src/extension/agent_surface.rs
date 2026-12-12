@@ -1,14 +1,4 @@
 //! Agent-authored surfaces.
-//!
-//! A tool call stores a validated schema 1.1 document here; the panel list
-//! draws it as a read-only surface under an agent badge. The store is the same
-//! one the surface host validates and owns, so an agent cannot ship a document
-//! the framework would refuse, and closing a surface disposes its panel.
-//!
-//! Actions inside an agent surface are not wired to the capability pipeline
-//! yet: the panel is presented with no tools, so a control reports that the
-//! action is unavailable rather than pretending to run. That is deliberate -
-//! a half-authorised action is worse than a disabled one.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -296,9 +286,6 @@ mod tests {
 
     #[tokio::test]
     async fn the_runtime_serves_the_current_document() {
-        // The lock covers the shared-store mutations only; holding a sync
-        // MutexGuard across the await would serialise the runtime on a lock
-        // the async executor cannot see.
         let (id, view) = {
             let _guard = LOCK.lock().expect("test lock");
             let id = present("Served", PanelLocation::Right, document("live")).expect("present");

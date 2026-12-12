@@ -1,37 +1,4 @@
 //! One result envelope for every tool, whatever the tool returns.
-//!
-//! A model reads a tool result as data, and the runtime reads it as a verdict.
-//! Before this module existed the verdict was prose: the engine prefixed a
-//! failure with `Error: ` and a host guessed from that prefix, while a tool that
-//! returned `{"success": false}` was a success to every caller that only looked
-//! at the `Result`. The envelope makes the verdict explicit and keeps the
-//! tool's own payload untouched underneath it.
-//!
-//! ~~~json
-//! {
-//!   "status": "partial",
-//!   "summary": "read_file returned a partial result",
-//!   "data": { "content": "...", "truncated": true },
-//!   "continuation": { "tool": "read_file", "args": { "offset": 401 } },
-//!   "truncated": true
-//! }
-//! ~~~
-//!
-//! Invariants:
-//!
-//! - Every result has a valid `status` and a one-sentence `summary`.
-//! - `error` is present exactly when `status` is `error`.
-//! - `pending` is not completion and `partial` is not failure; both keep the
-//!   context needed to continue.
-//! - `data` is the tool's own payload, unmodified: the envelope adds
-//!   semantics, it never discards domain data.
-//! - A result too large for the context is cut explicitly, stays valid JSON,
-//!   and says so with `truncated`.
-//!
-//! `effects` is declared in the contract but no producer fills it yet: the
-//! runtime knows a tool's declared side effects, not what one call actually
-//! did. It stays empty until an observation seam exists, rather than being
-//! filled with a guess.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -39,11 +6,6 @@ use serde_json::{Map, Value};
 use super::error::{ToolError, ToolErrorCode};
 
 /// The default ceiling for one serialized result.
-///
-/// A tool that prints a megabyte (a build log, a base64 dump) must not become
-/// the next request. The head and tail are kept because the failure and the
-/// summary usually sit at opposite ends; the middle is the part a model can
-/// ask for again with a narrower call.
 pub const DEFAULT_RESULT_CAP: usize = 48 * 1024;
 
 /// How far an operation got.
@@ -84,30 +46,16 @@ impl ToolStatus {
 
 /// Whether a payload speaks the tool result contract rather than carrying
 /// domain state that happens to use the word `status`.
-///
-/// The built-in file tools declare it through `bsh::file_result::finish`, which
-/// writes the tool name beside the status; the engine's own synthetic
-/// cancellation record does the same.
 fn is_result_contract(object: &Map<String, Value>) -> bool {
     object.get("status").is_some() && object.get("tool").and_then(Value::as_str).is_some()
 }
 
 /// Whether a payload reports a process the tool ran, rather than the tool call.
-///
-/// A shell result carries `exit_code`, and its `success` restates that code.
-/// The process failing is the answer the caller asked for — `grep` finding
-/// nothing exits 1 — not the tool call failing. The bash tool's own contract
-/// says so (`TOOL_BASH`: "a non-zero exit is reported, not failed"), so the
-/// envelope must not turn it into an `internal` failure.
 fn is_process_report(object: &Map<String, Value>) -> bool {
     object.get("exit_code").is_some()
 }
 
 /// Classify a status word a tool put in its own payload.
-///
-/// Tools predate the envelope and some speak their own vocabulary ("ok",
-/// "empty", "running"); that vocabulary is translated here instead of being
-/// rewritten in every tool, so one table owns the mapping.
 fn parse_status(raw: &str) -> Option<ToolStatus> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "ok" | "success" | "succeeded" | "complete" | "completed" | "done" | "empty"
@@ -129,15 +77,8 @@ pub struct ToolErrorInfo {
     /// What happened, in one sentence.
     pub message: String,
     /// Whether the turn can recover by calling again after applying `hint`.
-    ///
-    /// This is the flag a model reads first. A malformed argument is
-    /// recoverable after a correction, so it is true even though repeating the
-    /// unchanged call would fail again.
     pub retryable: bool,
     /// Whether an unchanged retry may succeed, with no correction.
-    ///
-    /// Only a temporarily unavailable dependency answers true; the model must
-    /// change the call when this is false.
     #[serde(default)]
     pub retry_same_call: bool,
     /// Whether the world may already have changed despite the failure.
@@ -194,10 +135,6 @@ impl ToolErrorInfo {
 }
 
 /// How to continue an incomplete result.
-///
-/// The continuation names the same tool and the exact arguments for the next
-/// call. It never invents a new operation: a tool that has no continuation
-/// omits the field, which is what tells the model the result is all there is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolContinuation {
     /// The tool to call again.
@@ -256,14 +193,6 @@ impl ToolResult {
     }
 
     /// Wrap a tool's payload.
-    ///
-    /// A tool that reports `"success": false`, or one that speaks the result
-    /// contract (`"tool"` plus `"status"`) and says `partial` or `error`, is
-    /// telling the truth about the call; the envelope reads that verdict
-    /// instead of assuming a returned value means success. The exception is a
-    /// process report (a payload with `exit_code`): a non-zero exit is the
-    /// command's answer, not a failed tool call. A bare `status` is domain
-    /// state and stays inside `data`.
     pub fn from_value(tool: &str, value: Value) -> Self {
         let mut status = ToolStatus::Success;
         let mut summary: Option<String> = None;
@@ -272,11 +201,6 @@ impl ToolResult {
         let mut truncated = false;
 
         if let Some(object) = value.as_object() {
-            // Only a payload that names its tool AND a status word is speaking
-            // the result contract. A bare `status` is domain state - a job's
-            // state, a task's - and mistaking it for the call's outcome would
-            // report a successful `job_output` as a failure because the job it
-            // described failed.
             if is_result_contract(object)
                 && let Some(raw) = object.get("status").and_then(Value::as_str)
                 && let Some(parsed) = parse_status(raw)
@@ -327,14 +251,6 @@ impl ToolResult {
     }
 
     /// Serialize the envelope, cutting it to `cap` bytes when it does not fit.
-    ///
-    /// A cut result keeps both ends of the payload, marks `truncated`, and
-    /// leaves `status` alone: how far the operation got and whether the report
-    /// fits are different facts.
-    ///
-    /// The output is always valid JSON. A cap too small to hold even a minimal
-    /// envelope (a few dozen bytes) cannot also bound the document, so the
-    /// minimal envelope wins over the cap at that floor.
     pub fn to_text(&self, cap: usize) -> String {
         let cap = if cap == 0 { DEFAULT_RESULT_CAP } else { cap };
         if let Ok(text) = serde_json::to_string(self)
@@ -378,32 +294,11 @@ impl ToolResult {
     }
 
     /// The document a model reads for this result.
-    ///
-    /// The runtime keeps the full payload; this is the projection the model
-    /// sees. It carries the verdict and the tool's model-facing fields, and
-    /// nothing that repeats them:
-    ///
-    /// - success and partial: `{"status", "data"}`, plus `continuation`
-    ///   when the result is incomplete and `truncated` when the report was
-    ///   cut;
-    /// - failure: `{"status", "error"}` with the class, the message and the
-    ///   two recovery flags. There is no `data`, so a failure can never be
-    ///   mistaken for a payload.
-    ///
-    /// `summary` is deliberately absent: it is derived from the tool name and
-    /// the status, so it adds no fact. The runtime keeps it for the UI.
-    ///
-    /// The document is always valid JSON and never exceeds `cap` bytes unless
-    /// even the minimal document would.
     pub fn to_model_text(&self, projected: Option<Value>, cap: usize) -> String {
         self.to_model_text_cut(projected, cap).0
     }
 
     /// [`Self::to_model_text`] plus whether this call cut the report.
-    ///
-    /// The engine needs the flag: a cut report stays inside the cap, so size
-    /// alone no longer tells it that the full result must be preserved and
-    /// named.
     pub(crate) fn to_model_text_cut(&self, projected: Option<Value>, cap: usize) -> (String, bool) {
         let cap = if cap == 0 { DEFAULT_RESULT_CAP } else { cap };
         let mut object = Map::new();
@@ -480,10 +375,6 @@ impl ToolResult {
     }
 
     /// Whether serialized result text reports a failure.
-    ///
-    /// The envelope is authoritative; the legacy `Error: ` prefix and a
-    /// payload-level `"success":false` are still recognized so a transcript
-    /// written before the envelope keeps its verdict.
     pub fn text_is_error(text: &str) -> bool {
         if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(text) {
             if let Some(raw) = object.get("status").and_then(Value::as_str) {
@@ -491,9 +382,6 @@ impl ToolResult {
                     .map(ToolStatus::is_error)
                     .unwrap_or(matches!(raw, "error" | "failed" | "failure"));
             }
-            // A process report's own `success` is the command's verdict; the
-            // tool call completed. This is the same exception `from_value`
-            // makes, kept here so a stored raw result reads the same way.
             return object.get("success").and_then(Value::as_bool) == Some(false)
                 && !is_process_report(&object);
         }
@@ -536,10 +424,6 @@ fn hint_for_code(code: ToolErrorCode) -> String {
 }
 
 /// The failure document a model reads.
-///
-/// `missing` is left out because `invalid_input` plus a `field` already says
-/// which argument was wrong and that it was absent; the recovery flags and the
-/// hint are kept because they decide correct-and-retry versus report.
 fn model_error(error: Option<&ToolErrorInfo>, summary: &str) -> Value {
     let mut object = Map::new();
     match error {
@@ -618,9 +502,6 @@ fn continuation_of(tool: &str, object: &Map<String, Value>) -> Option<ToolContin
 }
 
 fn error_of(object: &Map<String, Value>, status: Option<&str>) -> Option<ToolErrorInfo> {
-    // A payload that only says "cancelled" names the class in its status word;
-    // reporting that as an internal failure would hide the one distinction a
-    // recovery decision depends on.
     let (fallback_code, fallback_message) = match status {
         Some("cancelled" | "canceled") => (ToolErrorCode::Cancelled, "the call was cancelled"),
         _ => (ToolErrorCode::Internal, "the tool reported failure"),
@@ -674,9 +555,6 @@ fn error_of(object: &Map<String, Value>, status: Option<&str>) -> Option<ToolErr
 }
 
 /// Cut `text` to `cap` bytes, keeping both ends and naming the omission.
-///
-/// The marker is inside the budget, so the result never exceeds `cap`. Byte
-/// boundaries are respected, so a multi-byte character is never split.
 pub(crate) fn cap_text(text: &str, cap: usize) -> String {
     let cap = if cap == 0 { DEFAULT_RESULT_CAP } else { cap };
     if text.len() <= cap {

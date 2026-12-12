@@ -36,9 +36,6 @@ fn lease(id: &str, holder: &NodeId, max_bytes: Option<u64>) -> ResourceLease {
 }
 
 /// Bytes, optionally stalling every read past the data.
-///
-/// A stalled read never completes, so only a cancellation or the injected
-/// deadline can end the producer.
 struct GatedBytes {
     data: Vec<u8>,
     entered: AtomicUsize,

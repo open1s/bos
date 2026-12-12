@@ -1,9 +1,4 @@
 //! A dispatcher reports the tool it forwarded to.
-//!
-//! `proxy_tool` is one advertised tool that runs many: the provider still sees
-//! one name (the transcript has to pair the call it emitted), but hooks, bus
-//! events and the repeated-failure guard must see the tool that actually ran.
-//! The engine resolves the proxy before dispatch; this test pins that.
 
 use async_trait::async_trait;
 use std::sync::{Arc, Mutex};

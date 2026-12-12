@@ -1,9 +1,4 @@
 //! Executable long-horizon reliability harness (issue #431).
-//!
-//! Every scenario in `tests/data/reliability_long_horizon.json` is executed by
-//! `long_horizon_reliability_corpus_executes`. The harness uses real session
-//! checkpoint persistence, task stores, task retries and controlled shells; it
-//! never calls a live model or the network.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

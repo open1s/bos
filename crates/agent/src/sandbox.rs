@@ -1,130 +1,4 @@
 //! One sandbox specification for every confined process an agent turn starts.
-//!
-//! # Why one type
-//!
-//! The shell tool and the right-pane terminal are two processes with one
-//! question - what may this turn touch - and had two answers before this
-//! module: the tool built a profile from a root path, the terminal spawned a
-//! bare PTY. [SandboxSpec] is that answer, built once from the effective
-//! permission and the regorus policy, and consumed by both spawn paths, so the
-//! two cannot diverge by construction. heel is the one sandbox implementation,
-//! and a normal (required) dependency.
-//!
-//! # The mapping
-//!
-//! | permission | backend | working dir | workspace | build cache | host temp | .git / .bsh | egress |
-//! |---|---|---|---|---|---|---|---|
-//! | read-only | heel | private scratch (rw, no exec) | read (policy read scope) | not granted | denied | denied by the policy tier | allowlist |
-//! | workspace-write | heel | private scratch (rw, no exec) | read+write (policy write scope) | write+exec when the policy permits the write | denied | denied by the policy tier | allowlist |
-//! | danger-full-access | none | the workspace | full | full | full | writable | unrestricted |
-//!
-//! Three entries in that table are deliberate and each one is measured:
-//!
-//! - **The working directory is a private scratch, not the workspace.** heel's
-//!   profile grants its working directory write and then denies execute under
-//!   it, and those rules are emitted AFTER every configured grant. A build
-//!   cache inside the working directory therefore can never be executed, so
-//!   "cargo test" - which writes a binary under target/ and runs it
-//!   immediately - cannot work when the workspace is the working directory.
-//!   Making the working directory a scratch and the workspace a grant is what
-//!   lets the cache be the one writable-and-executable path. The command still
-//!   starts in the workspace through Command::current_dir, and TMPDIR points at
-//!   the scratch, so temp files never land in the repository.
-//! - **.git and .bsh cannot be denied by the kernel.** heel's model has one
-//!   grant per path and no deny; a grant naming the workspace covers its whole
-//!   tree, and granting each child instead would forbid creating a new file at
-//!   the workspace root. The deny stays a policy-tier decision (the baseline's
-//!   write-forbidden-directory rule), recorded in [SandboxSpec::denied_writes]
-//!   and enforced by the shell tool before it spawns. A write reached through a
-//!   shell variable is out of that tier's reach; heel is the only sandbox
-//!   implementation, so there is no kernel deny to catch it.
-//! - **Full access is no sandbox at all**, not a permissive sandbox: the
-//!   permission already means the reader released confinement, and wrapping it
-//!   in heel's permissive level would only make the release slower.
-//!
-//! # What regorus decides
-//!
-//! The grant list is DERIVED, not written down. [SandboxSpec::for_policy] asks
-//! the compiled policy one question per candidate, with the same [PolicyInput]
-//! document every tool builds, and records every answer:
-//!
-//! | candidate | question | consequence |
-//! |---|---|---|
-//! | workspace write | write on the workspace write probe | writable grant, or none |
-//! | preset write scope | write on each scoped root | writable grant per root the policy allows |
-//! | workspace / scoped read | read on the workspace and each read root | readable grant, or none |
-//! | .git, .bsh, preset deny roots | write on the path | denied-writes entry |
-//! | host temp | write on the temp probe | host temp writable, or denied |
-//! | build cache | write under the cache | write+exec grant, or none |
-//! | toolchain | read on each candidate | grant, unless a narrowing module refused it |
-//! | egress | egress on each allowlist entry | Unrestricted, a proxy, or kernel deny |
-//!
-//! Two properties of that derivation matter:
-//!
-//! - Every question is a PROBE, not an audited check. A grant candidate is the
-//!   host's question, and every turn asks about .git, .bsh and the host temp
-//!   dir; auditing those would fill the denial ring with paths no tool touched.
-//!   The answer is the same policy's answer, so a spec can never be derived from
-//!   a weaker policy than the one that gates the tools.
-//! - The preset's own scopes are CANDIDATES, not branches taken here. A preset
-//!   that confines writes to one directory comes out as "the workspace was asked
-//!   about and refused, the scoped root was allowed", and the kernel grant list
-//!   follows the policy's answer rather than a flag read beside it.
-//!
-//! The egress half has three answers, mirroring the workspace file's tri-state:
-//!
-//! - **No file at all** derives [Egress::Unrestricted]. The workspace has not
-//!   declared a reach, so nothing is constrained by a rule list; heel runs its
-//!   allow-all policy. heel has no pass-through network mode, so this still runs
-//!   heel's proxy and the kernel still refuses ICMP and host-local targets - the
-//!   state means "no allowlist", not "no sandbox".
-//! - **A present file with no parsed rule** derives [Egress::DenyAll]: the
-//!   reader created the file and left it empty, which is a deliberate lockdown.
-//! - **A present file with rules** derives [Egress::Allow], and the shell runs
-//!   under a proxy whose policy is the RegoEgress type below. That proxy asks
-//!   the same policy PER CONNECTION for the address it resolved; the static set
-//!   only decides that a proxy exists.
-//!
-//! Every candidate is still a POLICY QUESTION, so a preset can only narrow the
-//! reach: a preset that declares `[]` derives DenyAll even on an unrestricted
-//! workspace, and a preset list intersects the workspace's own rules.
-//!
-//! # The terminal
-//!
-//! The right pane's shell runs under the SAME spec. [SandboxSpec::spawn_terminal]
-//! starts it with the pane's tty granted, which is what makes an interactive
-//! shell possible inside the sandbox: the shell opens the caller's tty by path
-//! (portable-pty exposes the slave's name, not its fd) and the profile grants
-//! that device write and ioctl. Measured end to end: a real prompt, echo, line
-//! editing, a resize the shell reports back, an outside write refused by the
-//! kernel, and exit. A shell that cannot run without a controlling terminal
-//! (fish) is replaced, and the pane says so in one line.
-//!
-//! # Platforms
-//!
-//! The shell tool is the same on all three: heel builds an SBPL profile on
-//! macOS, a Landlock rule set on Linux and an AppContainer on Windows, and the
-//! spec's grants are what it reports. The TERMINAL differs, and the difference
-//! is [TerminalPlatform]:
-//!
-//! | platform | pane's shell | why |
-//! |---|---|---|
-//! | macOS | confined, interactive | heel's SBPL profile can grant the pane's tty device (allow_tty_write) and the shell opens it by name |
-//! | Linux | confined, interactive | heel's Landlock ruleset grants /dev/tty, /dev/ptmx and /dev/pts when allow_tty_write is on, so the same by-path door opens |
-//! | Windows | interactive, not confined | heel launches through CreateProcessW with its own stdio pipes; a ConPTY is attached as a process attribute at creation, not a handle the sandbox could be given |
-//!
-//! On Windows the pane still works: it spawns the shell on its own ConPTY
-//! through portable-pty, which is the only path that performs that handshake.
-//! [TerminalSandbox::PtyNotHostable] says so in the pane instead of implying a
-//! confinement. heel is required on every platform, so macOS and Linux both
-//! claim the sandbox and only Windows states that it cannot.
-//!
-//! # What this module cannot do
-//!
-//! A .git or .bsh write reached through a shell variable is refused by the
-//! policy tier only where the command line names the path; heel has no deny
-//! inside a granted tree, so the kernel does not stop it. There is no second
-//! backend to catch it: heel is the one sandbox implementation.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -132,25 +6,12 @@ use std::sync::Arc;
 use crate::policy::{Action, Decision, PolicyInput, PolicySet, Target};
 
 /// The probe name used to ask the policy about a directory write.
-///
-/// A write question needs a path; naming a file that is never created keeps the
-/// question concrete without touching the filesystem.
 const WRITE_PROBE: &str = ".bsh-sandbox-probe";
 
 /// Directory names inside the workspace that are build caches.
-///
-/// These are the paths a build writes to and then executes from, so they are
-/// the only candidates for a write+execute grant. Everything else writable is
-/// denied execute, which is the write-then-execute guarantee.
 const BUILD_CACHES: &[&str] = &["target", "node_modules", ".venv"];
 
 /// Toolchain paths a shell needs in order to run a build.
-///
-/// Reads are opt-in above heel's baseline. System paths stay readable in the
-/// baseline and /usr/bin stays executable, so only what lives under the user's
-/// home - a Rust or Node toolchain - has to be named. The list is filtered to
-/// paths that exist (heel refuses a grant naming a missing path) and to paths
-/// the policy does not narrow away.
 const TOOLCHAIN_PATHS: &[ToolchainPath] = &[
     ToolchainPath::home(".cargo/bin", true),
     ToolchainPath::home(".cargo/registry", false),
@@ -159,10 +20,6 @@ const TOOLCHAIN_PATHS: &[ToolchainPath] = &[
     ToolchainPath::home(".local/bin", true),
     ToolchainPath::home(".bun/bin", true),
     ToolchainPath::home(".nvm", true),
-    // Version managers. Their shims sit on PATH and exec a real binary under
-    // one of these roots, so granting the shim alone leaves the command
-    // resolvable but unrunnable: mise keeps Rust under
-    // ~/.local/share/mise/installs, outside the baseline.
     ToolchainPath::home(".local/share/mise", true),
     ToolchainPath::home(".asdf", true),
     ToolchainPath::home(".volta", true),
@@ -173,10 +30,6 @@ const TOOLCHAIN_PATHS: &[ToolchainPath] = &[
     ToolchainPath::absolute("/usr/local", true),
     ToolchainPath::absolute("/usr/share", false),
     ToolchainPath::absolute("/Library/Developer/CommandLineTools", true),
-    // Windows user toolchains live under the profile and the local app-data
-    // directory, resolved from the native environment rather than a hardcoded
-    // drive (issue #309). The same candidates resolve through the platform
-    // data directory on Unix, where they simply do not exist and are skipped.
     ToolchainPath::local_app_data("pnpm", true),
     ToolchainPath::local_app_data("Volta", true),
     ToolchainPath::local_app_data("Programs/Git", true),
@@ -240,16 +93,6 @@ impl ToolchainPath {
 }
 
 /// Environment variables a sandbox sets, and that nothing else may inherit.
-///
-/// TMPDIR is the sandbox's own scratch and a forwarded value would point it
-/// back at a directory the policy denies. The proxy variables are the
-/// confinement's egress path: an inherited HTTP_PROXY would route around the
-/// sandbox's own proxy and the policy behind it.
-///
-/// Public because a process that deliberately runs OUTSIDE the sandbox - the
-/// Browser pane's engine, which has its own egress gate and must not inherit
-/// heel's proxy - has to know the same list. One list, two readers, so the
-/// scrub cannot drift from the reservation.
 pub const RESERVED_ENV: &[&str] = &[
     "TMPDIR",
     "TEMP",
@@ -265,10 +108,6 @@ pub const RESERVED_ENV: &[&str] = &[
 ];
 
 /// The permission tier a spec was built for.
-///
-/// These are the three values the settings tree carries, resolved to the
-/// effective level (the session's request capped by the preset's ceiling)
-/// before they reach this module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SandboxMode {
     /// Nothing may be written.
@@ -281,9 +120,6 @@ pub enum SandboxMode {
 
 impl SandboxMode {
     /// The mode an effective permission string names.
-    ///
-    /// Unknown text resolves to [SandboxMode::ReadOnly]: a typo must not select
-    /// the unconfined build.
     pub fn from_permission(permission: &str) -> Self {
         match permission.trim() {
             "workspace-write" => Self::WorkspaceWrite,
@@ -342,10 +178,6 @@ impl GrantKind {
 }
 
 /// One candidate the policy was asked about, and what it answered.
-///
-/// The whole list is kept on the spec rather than discarded after use: a
-/// refusal that cannot name the rule behind it is indistinguishable from a
-/// grant that was never asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantDecision {
     /// What was asked about.
@@ -377,33 +209,13 @@ pub enum Egress {
     DenyAll,
     /// No workspace allowlist was declared at all: the turn's egress is not
     /// constrained by a rule list.
-    ///
-    /// This is the ABSENT arm of the workspace file's tri-state, and it is why a
-    /// fresh workspace can reach the network without its reader writing a file
-    /// first. A present file that parses to no rule is `DenyAll` instead, and a
-    /// present file with rules is `Allow`: the lists being empty cannot tell
-    /// those apart, so the derivation carries the file's own state.
-    ///
-    /// The backend has no pass-through network mode (heel 0.5 always either
-    /// denies in the kernel or runs its forward proxy), so this state runs heel
-    /// under its allow-all policy: a proxy still exists and the kernel still
-    /// refuses ICMP and host-local destinations. The state means "no allowlist
-    /// constrains this turn", not "the process is unconfined".
     Unrestricted,
     /// The rules the policy allowlisted: addresses (and CIDRs) plus hostnames.
-    ///
-    /// A non-empty set starts heel's proxy, which asks the RegoEgress policy
-    /// per connection with the host, the resolved address AND the port; the set
-    /// itself is used only to decide that a proxy exists, so its contents are
-    /// the rationale rather than the enforcement.
     Allow(Vec<String>),
 }
 
 impl Egress {
     /// Whether the network reach is not deny-all.
-    ///
-    /// A non-empty allowlist and the unrestricted state both answer true; an
-    /// allowlist with no entry is a deny-all and answers false.
     pub fn is_allowed(&self) -> bool {
         match self {
             Self::DenyAll => false,
@@ -432,10 +244,6 @@ impl Egress {
 }
 
 /// Who is asking, for the policy questions the spec builds.
-///
-/// The principal is the same four facts every tool sends: the session, the
-/// preset, the tool name and the action. The spec fixes the tool (it is the
-/// shell or the terminal) and carries the other three.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Principal {
     /// The session id, empty when the caller has none.
@@ -462,12 +270,6 @@ impl Principal {
 }
 
 /// Everything one confined process may do, decided once.
-///
-/// Build it with [SandboxSpec::for_policy] when a compiled policy is available
-/// (the normal path) or with [SandboxSpec::workspace_write] when only a root is
-/// (the shell tool's public constructor). The fields are read by the spawn path
-/// in this module and by callers that want to explain themselves; see the
-/// module documentation for the mapping table.
 #[derive(Clone)]
 pub struct SandboxSpec {
     mode: SandboxMode,
@@ -506,9 +308,6 @@ impl std::fmt::Debug for SandboxSpec {
 
 impl SandboxSpec {
     /// The spec for one permission, derived from a compiled policy.
-    ///
-    /// Every candidate is asked as the principal's tool, so a preset scope or a
-    /// session tier narrows the grant list exactly as it narrows a tool call.
     pub fn for_policy(policy: &Arc<PolicySet>, permission: &str, principal: Principal) -> Self {
         let mode = SandboxMode::from_permission(permission);
         let root = policy.data().workspace_root.clone();
@@ -536,34 +335,14 @@ impl SandboxSpec {
             // deny-all default stands rather than becoming a silent allow.
             return spec;
         }
-        // Two spellings, on purpose: every QUESTION uses the policy's own root
-        // (a policy compares prefixes, so a canonicalized path against a
-        // symlinked root answers "outside the workspace"), while every GRANT
-        // uses the resolved path the kernel matches profiles against.
         let asked_root = root.clone();
         let root = canonical(&root);
 
-        // The preset's scopes are policy DATA, and the kernel grants follow
-        // them: a preset that confines writes to one directory must not be handed
-        // the whole workspace, and a preset that confines reads to one directory
-        // must not have the whole tree readable inside the sandbox. Both are read
-        // here and each candidate is still asked, so the modules that narrow the
-        // answer keep the last word.
-        // 1. The writable roots. The workspace is always a CANDIDATE, and the
-        //    preset's write scope adds its roots to the same list: whether any of
-        //    them is granted is the policy's answer, never a decision taken here
-        //    from the data flags. A restricted scope therefore comes out as "the
-        //    workspace was asked about and refused", which is what the rationale
-        //    then shows.
         let mut write_candidates: Vec<PathBuf> = vec![asked_root.clone()];
         if policy.data().preset_write_restricted {
             write_candidates.extend(policy.data().preset_write_roots.iter().map(PathBuf::from));
         }
         for candidate in &write_candidates {
-            // heel refuses a grant naming a path that does not resolve, so a
-            // scope naming a directory that does not exist yet is not granted:
-            // the sandbox fails CLOSED there and the policy tier still refuses
-            // the write, which is visible rather than silently widened.
             if !candidate.exists() {
                 continue;
             }
@@ -575,10 +354,6 @@ impl SandboxSpec {
             }
         }
 
-        // 2. The readable roots, asked the same way: the workspace plus the
-        //    preset's read scope when it declares one. A writable root is not
-        //    repeated (write implies read), and a read-only tier needs this to
-        //    see its tree at all: heel's strict mode denies the user's home.
         let mut read_candidates: Vec<PathBuf> = vec![asked_root.clone()];
         if policy.data().preset_read_restricted {
             read_candidates.extend(policy.data().preset_read_roots.iter().map(PathBuf::from));
@@ -602,9 +377,6 @@ impl SandboxSpec {
             }
         }
 
-        // 3. The directories the policy forbids: the baseline's .git/.bsh, plus
-        //    every root the preset denies. Asked, not assumed: a policy that
-        //    allows them gets the same answer here that a tool call would get.
         let mut forbidden: Vec<PathBuf> = vec![asked_root.join(".git"), asked_root.join(".bsh")];
         forbidden.extend(policy.data().preset_deny_roots.iter().map(PathBuf::from));
         for asked in forbidden {
@@ -641,9 +413,6 @@ impl SandboxSpec {
             spec.writable.push(std::env::temp_dir());
         }
 
-        // 5. The toolchain. A read question the baseline refuses by design (it
-        //    confines every tool read to the workspace), so only a NARROWING
-        //    refusal removes a candidate; see narrowed_read.
         for candidate in TOOLCHAIN_PATHS {
             let Some((path, executable)) = candidate.resolve() else {
                 continue;
@@ -664,14 +433,6 @@ impl SandboxSpec {
             }
         }
 
-        // 5b. Every directory on the reader's PATH. A version manager puts the
-        //     directory its shim resolves into there, and that path is not one a
-        //     static list can know (mise installs per tool version). A directory
-        //     the reader chose to run commands from is an execution grant, not a
-        //     read of the home tree, so the same narrowing rule applies: only a
-        //     policy refusal removes it. The home directory and its ancestors are
-        //     never candidates - a PATH entry of / or ~ would hand back the tree
-        //     the sandbox exists to close.
         let path_var = crate::shell_env::login_environment()
             .get("PATH")
             .cloned()
@@ -703,22 +464,6 @@ impl SandboxSpec {
             }
         }
 
-        // 6. Egress. Every rule EITHER tier names is a CANDIDATE: an address
-        //    entry is asked as its own address (the strong door), a hostname
-        //    entry as a name with no address (the weak door, which the policy
-        //    names as such). The port list is a constraint on both, so a probe
-        //    uses one of its ports - the policy's port rule then answers exactly
-        //    as it will per request. What survives is the set that makes a proxy
-        //    exist at all; each request is still decided live by RegoEgress.
-        //
-        //    The candidates are the UNION of the workspace list and the preset
-        //    list, because a preset may name an entry the workspace list does
-        //    not and that pair still has to be discovered. Union here is not a
-        //    widening: every candidate is still asked, and the baseline consults
-        //    only the WORKSPACE lists, so a preset-only entry is refused by the
-        //    baseline and never survives. A preset that narrows to an empty list
-        //    therefore leaves this set empty, and an empty set is what tells the
-        //    backend not to start a proxy at all - the kernel denies.
         let data = policy.data();
         let probe_port = data.egress_ports.first().copied();
         let mut allowed: Vec<String> = Vec::new();
@@ -746,27 +491,14 @@ impl SandboxSpec {
             }
         }
         if data.egress_unrestricted && !data.preset_egress_restricted {
-            // No workspace file AND no preset narrowing: nothing constrains the
-            // reach, so the spec reports the absent-file state instead of an
-            // empty allowlist, which would be a deliberate deny-all.
             spec.egress = Egress::Unrestricted;
         } else if !allowed.is_empty() {
             spec.egress = Egress::Allow(allowed);
         }
-        // An empty candidate set under a PRESENT file, or under a preset that
-        // declares no reach, stays DenyAll: no entry justifies a proxy, and the
-        // kernel deny is the stronger guarantee. A preset that narrows to ports
-        // ALONE fails closed here even though the policy would allow those
-        // ports, because there is no address or hostname to name.
         spec
     }
 
     /// The default Workspace Write spec for a root, with no policy.
-    ///
-    /// This is what the shell tool's public with_sandbox constructor builds:
-    /// the same grant set the policy-derived default produces, minus the
-    /// questions. A caller that has a compiled policy should use
-    /// [SandboxSpec::for_policy] so the policy - not this default - decides.
     pub fn workspace_write(root: impl Into<PathBuf>) -> Self {
         let root = canonical(&root.into());
         let mut spec = Self {
@@ -806,10 +538,6 @@ impl SandboxSpec {
     }
 
     /// The spec for a permission with no policy at all.
-    ///
-    /// Only Full access and Read only are reachable this way; a caller that
-    /// wants a workspace write grant must say what its policy permits, which is
-    /// what [SandboxSpec::workspace_write] or a policy-derived spec does.
     pub fn bare(mode: SandboxMode, root: impl Into<PathBuf>) -> Self {
         let root = canonical(&root.into());
         let readable = if mode == SandboxMode::ReadOnly {
@@ -833,11 +561,6 @@ impl SandboxSpec {
     }
 
     /// Ask the policy one question as this spec's principal.
-    ///
-    /// PROBE, not check: a grant candidate is the host's question, and putting
-    /// it through the auditing path would fill the denial ring with paths no
-    /// tool touched (every turn asks about .git, .bsh and the host temp dir).
-    /// The answer is the same policy's answer; only the audit row is skipped.
     fn ask(&self, policy: &PolicySet, action: Action, target: Target) -> Decision {
         let input = PolicyInput::new(self.principal.tool.clone(), action, target)
             .with_session(self.principal.session.clone())
@@ -876,9 +599,6 @@ impl SandboxSpec {
     }
 
     /// Every answer the policy gave, rendered one per line.
-    ///
-    /// A refusal that cannot name the rule behind it is indistinguishable from
-    /// a grant nobody asked for, so this is what the pane and the log show.
     pub fn rationale(&self) -> Vec<String> {
         self.decisions.iter().map(GrantDecision::describe).collect()
     }
@@ -889,10 +609,6 @@ impl SandboxSpec {
     }
 
     /// Paths granted write AND execute: the build caches.
-    ///
-    /// Granting one gives up the write-then-execute guarantee for that path
-    /// alone, which is what a build cache needs and why the list is derived
-    /// from a policy question rather than being a constant.
     pub fn writable_executable(&self) -> &[PathBuf] {
         &self.writable_executable
     }
@@ -908,10 +624,6 @@ impl SandboxSpec {
     }
 
     /// Paths the policy refuses writes to.
-    ///
-    /// Enforced before a process exists: a command whose own write target is
-    /// one of these is refused, and the spec is also what a caller without the
-    /// policy checks against.
     pub fn denied_writes(&self) -> &[PathBuf] {
         &self.denied_writes
     }
@@ -932,11 +644,6 @@ impl SandboxSpec {
     }
 
     /// The deny decision covering a path, when the policy forbids writing it.
-    ///
-    /// Every spelling of the path is compared, because a write target usually
-    /// does not exist yet: /var/folders and /private/var/folders are the same
-    /// directory and a repo under a symlinked temp root must not slip past a
-    /// deny that names the other spelling.
     pub fn denies_write(&self, path: &Path) -> Option<&GrantDecision> {
         let spellings = write_spellings(path);
         self.decisions.iter().find(|decision| {
@@ -951,36 +658,11 @@ impl SandboxSpec {
     }
 
     /// What the terminal pane may do with this spec.
-    ///
-    /// Measured, not assumed. heel's own interactive entry point cannot be used:
-    /// Sandbox::run_interactive allocates its OWN pty and relays this process's
-    /// stdin/stdout, with no way to hand it the pane's terminal and no
-    /// current_dir. What DOES work is a tool heel already offers: a normal
-    /// Command whose standard streams are the null device, with the shell
-    /// opening the pane's tty BY PATH (portable-pty exposes the slave's name,
-    /// not its fd). heel's profile grants the tty write and ioctl when
-    /// allow_tty_write is on, so the shell is interactive AND confined.
-    /// Measured end to end: a real zsh prompt, echo, line editing, a resize the
-    /// shell reports back, an outside write refused by the kernel, and exit.
     pub fn terminal(&self) -> TerminalSandbox {
         self.terminal_for(TerminalPlatform::current())
     }
 
     /// The same answer for a named platform, so the table is testable.
-    ///
-    /// heel can host the pane's tty on macOS and Linux, and both use the same
-    /// by-path door:
-    ///
-    /// - **macOS**: heel's SBPL profile can grant the pane's device with
-    ///   allow_tty_write, and the shell opens it by name.
-    /// - **Linux**: heel's Landlock ruleset grants /dev/tty, /dev/ptmx and
-    ///   /dev/pts when allow_tty_write is on, so the same door opens.
-    /// - **Windows**: heel spawns through its own pipes and cannot be handed the
-    ///   pane's ConPTY, and ConPTY has no path to open.
-    ///
-    /// On Windows the pane still works: it spawns the shell on its own pty
-    /// through portable-pty (which performs the ConPTY handshake), and the pane
-    /// says why the shell is not confined.
     pub fn terminal_for(&self, platform: TerminalPlatform) -> TerminalSandbox {
         if !self.is_confined() {
             return TerminalSandbox::Unconfined;
@@ -989,16 +671,7 @@ impl SandboxSpec {
             // heel's SBPL profile grants the pane's tty device, and the shell
             // opens it by name: see SandboxSpec::spawn_terminal.
             TerminalPlatform::MacOs => TerminalSandbox::Sandboxed,
-            // heel's Landlock backend handles this: with allow_tty_write(true)
-            // its ruleset grants /dev/tty, /dev/ptmx and /dev/pts every
-            // filesystem right, which is exactly the door spawn_terminal uses
-            // (the shell opens /dev/pts/N by path).
             TerminalPlatform::Linux => TerminalSandbox::Sandboxed,
-            // heel's Windows backend builds its own stdio pipes and launches
-            // through CreateProcessW with AppContainer attributes; a ConPTY is
-            // attached with PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE at creation and
-            // there is no handle to inherit, so the pane's console cannot be
-            // joined. The pane therefore runs its own ConPTY spawn, unconfined.
             TerminalPlatform::Windows => TerminalSandbox::PtyNotHostable {
                 reason: "heel's AppContainer backend spawns through its own pipes \
                          and cannot be handed the pane's ConPTY",
@@ -1011,9 +684,6 @@ impl SandboxSpec {
 }
 
 /// The platform a terminal spawn is planned for.
-///
-/// A value rather than a `cfg` so the decision table can be tested for all
-/// three platforms from any one of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalPlatform {
     /// sandbox-exec with SBPL profiles.
@@ -1090,9 +760,6 @@ impl TerminalSandbox {
 }
 
 /// Canonicalize a path when it exists, and lexically normalize it otherwise.
-///
-/// heel refuses a grant naming a path that does not resolve, and macOS matches
-/// profiles against resolved paths, so /tmp/x must reach it as /private/tmp/x.
 fn canonical(path: &Path) -> PathBuf {
     path.canonicalize()
         .unwrap_or_else(|_| canonical_lexical(path))
@@ -1124,9 +791,6 @@ fn canonical_lexical(path: &Path) -> PathBuf {
 }
 
 /// Every spelling of a write target a comparison might see.
-///
-/// A target that does not exist yet cannot be canonicalized, so its directory
-/// is resolved instead: that is the spelling the kernel and the profile use.
 fn write_spellings(path: &Path) -> Vec<PathBuf> {
     let lexical = canonical_lexical(path);
     let mut spellings = vec![lexical.clone()];
@@ -1142,22 +806,11 @@ fn write_spellings(path: &Path) -> Vec<PathBuf> {
 }
 
 /// Whether a read refusal came from a module that NARROWS the baseline.
-///
-/// The baseline answers a read with "inside the workspace or nothing" for every
-/// tool, which would remove every toolchain path from the grant list and leave
-/// a shell that can start and run nothing. A preset scope or a deny list is a
-/// narrowing and is honoured here; the baseline's own workspace confinement is
-/// not, because a process loading a shared library is not a tool read.
 fn narrowed_read(decision: &Decision) -> bool {
     decision.is_denied() && decision.rule.as_deref() != Some("read-outside-workspace")
 }
 
 /// The union of two rule lists, in order, without a repeat.
-///
-/// Used to build the egress CANDIDATE list from the workspace rules and the
-/// preset's own: a pair an entry appears in on both sides is probed once. The
-/// union is not a widening - every candidate is still put to the policy, and
-/// the baseline only consults the workspace lists.
 fn union_entries(first: &[String], second: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(first.len() + second.len());
     for entry in first.iter().chain(second.iter()) {
@@ -1168,18 +821,7 @@ fn union_entries(first: &[String], second: &[String]) -> Vec<String> {
     out
 }
 
-//
-// The spawn half.
-//
-
 /// One running process, whichever backend started it.
-///
-/// The sandbox that owns the process is held here rather than by the caller:
-/// heel kills every process a sandbox started when the sandbox is dropped, so a
-/// child that outlived its sandbox would be a process nobody can explain. The
-/// shell tool moves this value into its waiter thread for a background job, and
-/// the terminal pane holds one for the shell's whole life; in both cases the
-/// confinement lives exactly as long as the process it confines.
 pub struct SandboxedChild {
     inner: ChildKind,
     /// What started it: "heel" or "none". A field rather than a function of the
@@ -1193,9 +835,6 @@ enum ChildKind {
     Heel {
         /// Declared before the child so it is dropped after it: dropping the
         /// engine kills the child, and the child must already be reaped.
-        ///
-        /// Boxed because the engine is large (a backend, a tracker and an
-        /// optional proxy) while every other field here is a few words.
         _engine: Box<Engine>,
         child: heel::Child,
     },
@@ -1211,9 +850,6 @@ impl SandboxedChild {
     }
 
     /// Which backend started the process: "heel" or "none".
-    ///
-    /// It is reported in the tool's result so a reader can tell a refused write
-    /// from a command that simply failed.
     pub fn backend(&self) -> &'static str {
         self.backend
     }
@@ -1229,21 +865,12 @@ impl SandboxedChild {
     }
 
     /// Kill the process and everything it started.
-    ///
-    /// The confined backend's kill already signals the process group it created
-    /// at spawn. The released backend spawns into its own group too
-    /// (configure_plain), but std::process::Child::kill signals only the shell,
-    /// so it is signalled by the NEGATIVE pid here: a timed-out released
-    /// command must not leave a background child running behind the turn.
     pub fn kill(&mut self) {
         match &mut self.inner {
             ChildKind::Plain(child) => {
                 #[cfg(unix)]
                 {
                     // SAFETY: the pid is this process's own unreaped child and
-                    // the negative form targets the group created for it at
-                    // spawn. The child is reaped by the caller's wait; a group
-                    // that has already exited is not an error here.
                     unsafe {
                         libc::kill(-(child.id() as i32), libc::SIGKILL);
                     }
@@ -1297,17 +924,6 @@ impl SandboxedChild {
 
 impl SandboxSpec {
     /// Start the pane's shell on a terminal the CALLER owns.
-    ///
-    /// This is what makes the right pane's shell run inside the same sandbox as
-    /// the shell tool. heel's own interactive entry point cannot host a pty it
-    /// did not allocate, but a normal heel Command can still start the shell:
-    /// the shell opens the caller's tty BY PATH (portable-pty exposes the slave's
-    /// name, not its fd), and the profile grants that tty's write and ioctl
-    /// because the engine sets allow_tty_write. Standard streams go to the null
-    /// device so nothing of the application's own stdio leaks into the shell.
-    ///
-    /// The command is sh -c with the shell path as $0, so a path containing
-    /// spaces needs no quoting of its own.
     pub fn spawn_terminal(
         &self,
         program: &Path,
@@ -1315,10 +931,6 @@ impl SandboxSpec {
         cwd: &Path,
         envs: &[(String, String)],
     ) -> Result<SandboxedChild, String> {
-        // The door is POSIX: a shell redirects its own streams onto the device
-        // node. Windows has no such node (ConPTY is an object handle), and heel
-        // cannot be handed one, so a Windows caller is told to spawn on the pane's
-        // own pty instead of being run through /bin/sh that does not exist.
         #[cfg(not(unix))]
         {
             let _ = (program, tty, cwd, envs);
@@ -1336,9 +948,6 @@ impl SandboxSpec {
             // not get the chance to interpret one if that ever changes.
             let tty = tty.replace('\'', "'\\''");
             let script = match Self::tty_exec_helper() {
-                // The helper claims the tty as the shell's controlling terminal
-                // before the shell starts - the login_tty handshake the pane
-                // cannot perform for its child (see bsh-tty-exec).
                 Some(helper) => format!(
                     "exec '{}' '{tty}' \"$0\" -i",
                     helper.display().to_string().replace('\'', "'\\''")
@@ -1353,9 +962,6 @@ impl SandboxSpec {
     }
 
     /// The login_tty helper that ships beside the running binary.
-    ///
-    /// Tests run from `target/<profile>/deps`, so the parent directory is
-    /// checked as well; a missing helper falls back to the old spawn shape.
     fn tty_exec_helper() -> Option<std::path::PathBuf> {
         let exe = std::env::current_exe().ok()?;
         let dir = exe.parent()?;
@@ -1366,9 +972,6 @@ impl SandboxSpec {
     }
 
     /// Start the pane's shell with no sandbox at all.
-    ///
-    /// The same tty-by-path door, so the pane has ONE spawn shape and the
-    /// difference between a released and a confined turn is only the boundary.
     fn spawn_terminal_plain(
         &self,
         script: &str,
@@ -1431,11 +1034,6 @@ impl SandboxSpec {
     }
 
     /// Start a shell command under this spec, with its output piped.
-    ///
-    /// Standard input is the null device: a command that reads an inherited
-    /// stream would block until that stream closed, which for a long-lived
-    /// parent means forever. The child starts in the workspace, not in the
-    /// sandbox's scratch; see the module documentation for why those differ.
     pub(crate) fn spawn(&self, command: &str, cwd: &Path) -> Result<SandboxedChild, String> {
         if self.mode.is_confined() {
             return self.spawn_heel(command, cwd);
@@ -1463,15 +1061,7 @@ impl SandboxSpec {
     }
 
     /// Start the command under heel: the one sandbox implementation.
-    ///
-    /// The engine is built per call. That is one binary probe (heel checks the
-    /// macOS version), a scratch directory and a profile string - small next to
-    /// the command it wraps - and it keeps a process's sandbox and its grants
-    /// from outliving the call that made them.
     fn spawn_heel(&self, command: &str, cwd: &Path) -> Result<SandboxedChild, String> {
-        // The same resolved Bash runtime as the plain path, and a confinement
-        // refusal for a runtime the sandbox cannot wrap: a confined turn never
-        // falls back to an unconfined launch (issue #311).
         let runtime = crate::shell_backend::resolve()?;
         if !runtime.confinable() {
             return Err(
@@ -1509,10 +1099,6 @@ impl SandboxSpec {
 
 /// The environment a command runs with: the app's own, overlayed with the
 /// reader's login shell.
-///
-/// The reserved keys stay the sandbox's (a proxy or temp redirect it sets must
-/// not be undone by a profile that exports one), and `shell_env` keeps the
-/// capturing shell's own state out of the result.
 fn tool_environment() -> Vec<(String, String)> {
     let reserved = |key: &str| {
         RESERVED_ENV
@@ -1543,10 +1129,6 @@ fn configure_plain(process: &mut std::process::Command) {
 }
 
 /// Hand the pane's shell to the sandbox and return its child.
-///
-/// The shell is sh -c with the program as $0 and the tty redirect in the
-/// script; the three standard streams are the null device so the application's
-/// own stdio is never the pane's terminal.
 fn spawn_terminal_command(
     command: heel::Command<'_>,
     script: &str,
@@ -1607,16 +1189,9 @@ enum Engine {
 async fn build_engine(spec: &SandboxSpec, allow_tty: bool) -> Result<Engine, String> {
     use heel::{Access, Sandbox, SandboxConfig};
 
-    // The terminal's engine is the SAME grants plus the one thing a shell on a
-    // pty needs: permission to write and ioctl its own terminal device. Without
-    // it the shell opens the tty and every write to it is refused, which is a
-    // dead pane rather than a confined one.
     let mut builder = SandboxConfig::builder()
         .filesystem_strict(true)
         .allow_tty_write(allow_tty);
-    // Order is load-bearing: SBPL resolves an operation with the last matching
-    // rule, so a build cache granted write+execute must come AFTER the
-    // workspace's write grant.
     for path in &spec.writable {
         builder = builder.writable(path);
     }
@@ -1653,16 +1228,6 @@ async fn build_engine(spec: &SandboxSpec, allow_tty: bool) -> Result<Engine, Str
 }
 
 /// The egress policy a sandboxed shell runs under: regorus, asked live.
-///
-/// heel calls this per request with the hostname and port the process asked
-/// for. The policy's unit is the RESOLVED ADDRESS, so this resolves the name
-/// here and asks the same [PolicySet] the tools ask, once per address. Two
-/// limits are stated rather than hidden: the lookup is blocking (it runs on a
-/// proxy worker thread, and a slow resolver delays only that request), and the
-/// proxy resolves the name a second time to connect, so a name that rebinds
-/// between the two lookups could reach an address this check did not see. That
-/// gap is the reason the static allowlist still exists: it decides whether a
-/// proxy runs at all.
 pub struct RegoEgress {
     policy: std::sync::Arc<PolicySet>,
     principal: Principal,
@@ -1702,9 +1267,6 @@ impl heel::NetworkPolicy for RegoEgress {
 /// The egress allowlist this policy derived, for a caller that wants to log it.
 impl RegoEgress {
     /// The policy every request is asked about, as the turn's own principal.
-    ///
-    /// The allowlist is carried only so the set that made a proxy necessary is
-    /// readable; the decision itself is the policy's.
     pub fn new(policy: Arc<PolicySet>, principal: Principal, allowlist: Vec<String>) -> Self {
         Self {
             policy,
@@ -2429,9 +1991,6 @@ mod tests {
     #[test]
     fn a_preset_port_list_is_a_constraint_on_the_derived_set() {
         let dir = workspace();
-        // The workspace allows the address at any port; the preset narrows to
-        // 443. The probe uses the workspace's first port (none), so the preset
-        // module refuses the unstated port exactly as it will per request.
         let policy =
             policy_with_preset_egress(dir.path(), &["203.0.113.7"], &[], &[], &["443"], true);
         let narrow_ports = policy.data().preset_egress_ports.clone();

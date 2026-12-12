@@ -1,7 +1,4 @@
 //! Preset path-scope, built-in-id and advisory-mode tests.
-//!
-//! These live beside the main policy tests rather than inside them so the
-//! concurrent round editing `tests.rs` cannot collide with this work.
 
 use std::path::Path;
 

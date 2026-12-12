@@ -1,8 +1,4 @@
 //! The app's federation node: assembled once and kept for the process.
-//!
-//! The node is only started when the settings enable it. Assembly is split
-//! from transport so the tests can run the whole path over the in-memory
-//! transport: identity file, persisted peers, router task.
 
 use std::collections::BTreeMap;
 use std::net::ToSocketAddrs as _;
@@ -146,13 +142,6 @@ async fn start_tls_terminator(
 const DISCOVERY_STALE_MS: u64 = 30_000;
 
 /// The directory the exposed read-only tools are confined to.
-///
-/// A deployment may pin one in the federation section's expose_root. When it
-/// does not, the active workspace's root is the natural boundary: the reader
-/// already chose that directory, and the pane no longer asks them to type a
-/// path next to the capability list. A process with no workspace root has
-/// nothing to expose, so assembly refuses rather than serving an unbounded
-/// filesystem.
 pub(crate) fn expose_root(settings: &crate::settings::Settings) -> Option<PathBuf> {
     settings
         .global
@@ -169,11 +158,6 @@ pub(crate) fn expose_root(settings: &crate::settings::Settings) -> Option<PathBu
 }
 
 /// The read-only capabilities this node can serve to peers.
-///
-/// One list, shared by the composer that builds the tools and the pane that
-/// offers them, so a capability the node cannot serve never appears as a row a
-/// reader can check. Keep it in step with the match in the local provider: the
-/// ids are the tool names under `builtin/`.
 const EXPOSABLE: [&str; 6] = [
     "read_file",
     "read_files",
@@ -189,13 +173,6 @@ pub(crate) fn exposable_capabilities() -> &'static [&'static str] {
 }
 
 /// The built-in capabilities a peer may be granted on this node.
-///
-/// A grant is a permission the PEER holds to call something HERE, so the menu
-/// is the node's own surface: the read-only tools it can expose plus the two
-/// knowledge-service permissions. The pane appends the extension tools the
-/// installed manifests declare; it is deliberately not the peer's advertised
-/// catalogue - that is what the peer offers us, and it can be empty whenever
-/// the peer is offline or exposes nothing.
 pub(crate) fn grantable_capabilities() -> Vec<String> {
     let mut ids: Vec<String> = EXPOSABLE
         .iter()
@@ -352,10 +329,6 @@ impl FederationRuntime {
     }
 
     /// How many delegations this node is currently performing or awaiting.
-    ///
-    /// The store is authoritative; a finished or cancelled delegation stops
-    /// counting the moment its state changes, so the row cannot report work
-    /// that already settled.
     pub(crate) fn active_delegations(&self) -> usize {
         self.node
             .delegations()
@@ -370,16 +343,6 @@ impl FederationRuntime {
     }
 
     /// One line for the startup log and the headless node.
-    ///
-    /// Read-only and cheap: it reports the node id and what discovery has
-    /// cached, and never composes a workspace, because this is called while a
-    /// pane renders.
-    ///
-    /// `peers` is PRESENCE: nodes whose announcement has been seen and has not
-    /// expired. `catalogues` is how many of those published capabilities this
-    /// node has fetched - a linked pair of default nodes has one peer and no
-    /// catalogues, and reporting only the catalogue count made a healthy link
-    /// read as "0 peers".
     pub(crate) fn status(&self) -> String {
         format!(
             "node {} peers={} catalogues={} remote_capabilities={}",
@@ -391,10 +354,6 @@ impl FederationRuntime {
     }
 
     /// Refresh every trusted peer's catalogue now.
-    ///
-    /// Startup runs one pass and then refreshes periodically; a caller that
-    /// just enrolled a peer can ask for the pass immediately. Today that caller
-    /// is the test suite; the UI and the CLI reach it through `status`.
     #[cfg(test)]
     pub(crate) async fn refresh_peers(&self) {
         refresh(&self.node, &self.peer_capabilities).await;
@@ -410,11 +369,6 @@ pub(crate) struct ComposedWorkspace {
 }
 
 /// Compose the local catalogue with every discovered peer catalogue.
-///
-/// A capability id is bound once: a remote capability whose id is also local
-/// is skipped rather than shadowed, because one workspace cannot dispatch one
-/// id two ways. Everything else resolves to the first peer in the spec's peer
-/// order that offers it, which is the order the cache sorts by node id.
 pub(crate) fn compose(
     local: &ToolRegistry,
     federation: &FederationRuntime,
@@ -483,11 +437,6 @@ pub(crate) fn compose(
     })
 }
 /// Every node this process runs, by profile.
-///
-/// One process may host several nodes (profiles) at once: each has its own
-/// identity, peer store, locks and transport session. The app starts the
-/// profile it launched with; `bsh federation serve --profile a --profile b`
-/// starts several headless nodes in one process.
 static RUNTIMES: OnceLock<std::sync::RwLock<BTreeMap<String, Arc<FederationRuntime>>>> =
     OnceLock::new();
 
@@ -539,12 +488,6 @@ fn has_tls(config: &crate::settings::global::FederationSection) -> bool {
 }
 
 /// Replace the running listener so it rereads the configured TLS material.
-///
-/// Zenoh builds its TLS `ServerConfig` when a listener starts, so replacing
-/// certificate files cannot affect a live listener. This stops the node and
-/// starts it again from the current settings; established sessions reconnect,
-/// which is a supervised restart rather than a zero-interruption handoff.
-/// Returns whether a node is running afterwards.
 pub(crate) fn reload_tls(settings: &crate::settings::Settings) -> bool {
     if let Ok(slot) = terminator_slot().lock()
         && let Some(terminator) = slot.as_ref()
@@ -577,9 +520,6 @@ pub(crate) fn reload_tls(settings: &crate::settings::Settings) -> bool {
 }
 
 /// Stop the node and release its data directory lock.
-///
-/// The peer store is on disk, so a stop loses no state; the next start (or the
-/// next launch) loads it again. Returns whether a node was running.
 pub(crate) fn stop() -> bool {
     let profile = PRIMARY.get().cloned().or_else(|| {
         nodes()
@@ -608,9 +548,6 @@ pub(crate) fn stop_profile(profile: &str) -> bool {
     if let Some(reconciler) = runtime.reconciler.as_ref() {
         reconciler.abort();
     }
-    // The TLS terminators are process-wide, so they are stopped only when no
-    // node is left: a plaintext profile may still be serving beside the one
-    // that owned them.
     let empty = nodes().read().map(|nodes| nodes.is_empty()).unwrap_or(true);
     if empty {
         if let Ok(mut slot) = terminator_slot().lock()
@@ -658,11 +595,6 @@ async fn announce_once(
 }
 
 /// Apply one announcement frame. Returns whether the map changed.
-///
-/// The announcement is subject to the same envelope checks as any other frame:
-/// protocol, schema, signature, and expiry. On top of that the record must
-/// carry its own signature, must name the envelope's sender, and must not be
-/// this node. A failure is a silently ignored frame, never a state change.
 pub(crate) fn apply_announce(
     discovered: &mut BTreeMap<NodeId, DiscoveryRecord>,
     own: &NodeId,
@@ -692,10 +624,6 @@ pub(crate) fn apply_announce(
 }
 
 /// Start the node once per process, when the settings enable it.
-///
-/// Returns whether a node is running. A failure is logged and the app keeps
-/// working without federation: a node that cannot start must not stop the
-/// window from opening.
 pub(crate) fn start_from_settings(settings: &crate::settings::Settings) -> bool {
     let profile = crate::federation::resolve_profile(Some(&settings.global.federation.profile));
     start_profile(settings, &profile, true)
@@ -719,9 +647,6 @@ pub(crate) fn start_profile(
     if running_profile(profile).is_some() {
         return true;
     }
-    // One TLS terminator exists per process, and every profile shares this
-    // settings document, so a second node while TLS is on would replace the
-    // first one's listener. One TLS node per process is the honest limit.
     if has_tls(config)
         && nodes()
             .read()
@@ -733,9 +658,6 @@ pub(crate) fn start_profile(
         );
         return false;
     }
-    // One profile is one node. The default profile keeps the old layout, so an
-    // existing node is not moved; every other profile is its own directory and
-    // therefore its own key, peer store, delegations and audit log.
     let dir = crate::federation::node_dir_for(profile);
     let identity_path = config
         .identity_path
@@ -800,11 +722,6 @@ pub(crate) fn start_profile(
 }
 
 /// Offer the composed remote capabilities to the model for this turn.
-///
-/// Local tools keep their existing path; only capabilities bound to a peer are
-/// registered, as tool shims that dispatch through the composed runtime. A name
-/// the live registry already holds is skipped rather than replaced: the local
-/// tool the reader already has wins.
 pub(crate) fn attach_remote_tools(
     agent: &agent::Agent,
     federation: &FederationRuntime,
@@ -844,16 +761,6 @@ pub(crate) fn attach_remote_tools(
 }
 
 /// Build the node's exposed capability runtime, if any are configured.
-///
-/// Only the read-only file tools are accepted: a node that answers strangers
-/// must not be handed the shell. The tools are confined to `expose_root`, and
-/// the exposed descriptors are made Public so discovery can publish them.
-/// One extension tool, served through the process-global extension host.
-///
-/// The host may be reopened by a UI build with a different preset allowlist,
-/// so the handle is just the qualified name: every call looks the runtime up
-/// again. The federation grant is the gate in front of this tool; the
-/// extension's own capability policy still authorizes the call.
 struct HostedExtensionTool {
     qualified: String,
     description: String,
@@ -1035,9 +942,6 @@ pub(crate) fn node_runtime(
     let session = "federation:node".to_string();
     let preset = eff.preset_id.clone();
     let mut registry = ToolRegistry::new();
-    // Extension tools are runtime-owned: they are served through the same
-    // process-global host the agent builds use, not through the read-only
-    // file tools above. Only the ids the reader checked are registered.
     let mut extension_tools: BTreeMap<String, Arc<dyn AsyncTool>> = BTreeMap::new();
     let extension_ids: Vec<String> = config
         .expose
@@ -1208,11 +1112,6 @@ fn delegation_store_path(peers_path: &std::path::Path) -> PathBuf {
 }
 
 /// The endpoint a node listens on when the settings name none.
-///
-/// A fixed local port is what makes a second node on the same machine
-/// connectable without configuration: the first node owns it and the second
-/// links to it. LAN peers still reach the first node through scouting; a
-/// deployment that needs another address sets `listen`.
 const DEFAULT_FEDERATION_ENDPOINT: &str = "tcp/[::]:7447";
 
 /// Where the second node on this machine links to the first.
@@ -1220,11 +1119,6 @@ const LOCAL_FEDERATION_ENDPOINT: &str = "tcp/127.0.0.1:7447";
 
 /// Open the federation transport, falling back to a loopback ephemeral port
 /// when the default listen endpoint is taken.
-///
-/// Two nodes on one machine cannot share one fixed listen port. The second node
-/// taking a loopback port keeps local scouting working - the port it actually
-/// bound is what scouting advertises - so a pair of local nodes find each other
-/// with no configuration.
 async fn open_bus(mut config: BusConfig, explicit_listen: bool) -> Result<Bus, String> {
     if config.listen.is_none() {
         config.listen = Some(vec![DEFAULT_FEDERATION_ENDPOINT.to_string()]);
@@ -1242,9 +1136,6 @@ async fn open_bus(mut config: BusConfig, explicit_listen: bool) -> Result<Bus, S
             })?;
             let mut fallback = config;
             fallback.listen = Some(vec![format!("tcp/127.0.0.1:{port}")]);
-            // The node that owns the default port is a local peer, so link to
-            // it directly instead of waiting for scouting to find an ephemeral
-            // port. One link is enough: peers exchange their other locators.
             let mut connect = fallback.connect.take().unwrap_or_default();
             if !connect
                 .iter()
@@ -1266,10 +1157,6 @@ async fn open_bus(mut config: BusConfig, explicit_listen: bool) -> Result<Bus, S
 }
 
 /// A currently free loopback port.
-///
-/// The probe is released before Zenoh binds it, so this is a best-effort
-/// choice: a collision between the two is a bind failure the caller reports,
-/// not a silent fallback to a shared port.
 fn free_loopback_port() -> Result<u16, String> {
     let listener =
         std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|error| error.to_string())?;
@@ -1280,9 +1167,6 @@ fn free_loopback_port() -> Result<u16, String> {
 }
 
 /// Load (or create) the node identity through the configured custody backend.
-///
-/// A keychain read error is returned, never papered over: falling back on a
-/// read error would silently replace a node's identity with a new one.
 fn load_identity(path: &std::path::Path, custody: &str) -> Result<NodeIdentity, String> {
     if custody == "keychain" {
         if federation::custody::KeychainCustody::available() {
@@ -1313,11 +1197,6 @@ async fn build(
     peers_path: PathBuf,
     config: BusConfig,
 ) -> Result<FederationRuntime, String> {
-    // One writer per directory: a second instance must not start a node whose
-    // in-memory peer store would diverge from this one's. The identity and the
-    // peer store may live in different directories, so both are locked in one
-    // sorted pass - a shared peer store with two keys is the shape that would
-    // otherwise corrupt it.
     let lock = crate::federation_lock::NodeLocks::acquire(&identity_path, &peers_path)?;
     let identity = load_identity(&identity_path, &settings.global.federation.identity_custody)?;
     let peers = PeerStore::load(&peers_path).map_err(|error| error.to_string())?;
@@ -1448,10 +1327,6 @@ pub(crate) fn assemble_with_federation(
         let knowledge_path = peer_file
             .as_ref()
             .map(|path| path.with_file_name("knowledge.json"));
-        // Fail closed (issue #339): a missing store is genuinely empty, but an
-        // unreadable or malformed one is a FAILED state, never an empty
-        // fallback. Publication against a failed load would let the next
-        // snapshot overwrite the original file with empty-derived state.
         match load_knowledge_service(knowledge_path.as_deref()) {
             KnowledgeLoad::Missing => {
                 log::info!(
@@ -1471,9 +1346,6 @@ pub(crate) fn assemble_with_federation(
             }
             KnowledgeLoad::Failed(reason) => {
                 if knowledge_recovery_enabled() {
-                    // Explicit, visible recovery: the operator chose to start
-                    // from an empty store. The original file is still replaced
-                    // only by a later durable commit, never by the load itself.
                     log::warn!(
                         target: "bsh::federation",
                         "knowledge store: RECOVERY mode (BSH_KNOWLEDGE_RECOVERY=reset) after failed load: {reason}"
@@ -1489,9 +1361,6 @@ pub(crate) fn assemble_with_federation(
                         target: "bsh::federation",
                         "knowledge store: failed to load ({reason}); knowledge federation is disabled (fail closed).                          Set BSH_KNOWLEDGE_RECOVERY=reset to start from an empty store."
                     );
-                    // No knowledge service and no persistence attached: the
-                    // publication handler answers Unavailable, and the original
-                    // file stays untouched for inspection.
                 }
             }
         }
@@ -1514,9 +1383,6 @@ pub(crate) fn assemble_with_federation(
         node = node.with_delegation_persistence(path);
     }
     if let Some(path) = audit {
-        // The ledger is the authoritative record; the bounded tail stays the
-        // diagnostic view. If the ledger cannot open, the node keeps the tail
-        // rather than failing to start, and the warning names the reason.
         match crate::federation_audit::DurableAudit::new(path.clone()) {
             Ok(sink) => node = node.with_audit(Arc::new(sink)),
             Err(error) => {
@@ -1679,10 +1545,6 @@ pub(crate) fn assemble_with_federation(
 }
 
 /// Deliver a pending signed rotation record to every currently enrolled peer.
-///
-/// The file is produced by the federation rotate command; sending is idempotent,
-/// so a peer that was offline receives it on a later launch. Delivery failures
-/// are logged, never fatal to startup.
 fn notify_rotation(node: &Arc<FederationNode>, peers_path: &std::path::Path) {
     let Some(directory) = peers_path.parent() else {
         return;
@@ -1773,9 +1635,6 @@ async fn refresh(node: &Arc<FederationNode>, cache: &Arc<RwLock<BTreeMap<NodeId,
 }
 
 /// The fail-closed knowledge load outcome (issue #339).
-///
-/// Missing is a genuinely empty store; Failed is an unreadable or malformed
-/// existing store, which must never be replaced by an empty-derived snapshot.
 #[derive(Debug)]
 pub(crate) enum KnowledgeLoad {
     /// No file exists (or no persistence path is configured).
@@ -3219,9 +3078,6 @@ mod tests {
         settings.global.federation.enabled = true;
         settings.global.federation.expose = vec!["builtin/read_file".to_string()];
         settings.global.federation.expose_root = Some(docs.to_string_lossy().to_string());
-        // The exposed tool's policy is the workspace policy, so the exposed root
-        // must ALSO be the active workspace; otherwise the read is refused by
-        // the baseline as "outside the workspace" before any peer is involved.
         settings.global.workspaces = vec![crate::settings::global::WorkspaceRef {
             id: "ws-e2e".to_string(),
             name: "e2e".to_string(),

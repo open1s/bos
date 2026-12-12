@@ -4,9 +4,6 @@ use logging::auto_init_tracing;
 use react::llm::vendor::DeepSeekVendor;
 use std::sync::Arc;
 
-// Self-contained DeepSeek Responses-API test. Override the credentials via
-// env when running outside of CI/local test so the secret is not committed:
-//   BOS_BASE_URL, BOS_API_KEY, BOS_MODEL
 fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
 }

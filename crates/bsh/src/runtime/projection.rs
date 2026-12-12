@@ -1,8 +1,4 @@
 //! Deterministic read-model projection over the durable journal.
-//!
-//! The same fold runs at startup (recovery) and is the only place projections
-//! are derived, so a client's query and a reconnecting client's snapshot never
-//! diverge from committed facts.
 
 use std::collections::{HashMap, HashSet};
 
@@ -16,10 +12,6 @@ use super::contract::{
 use super::ids::{ExecutionId, MessageId, OperationId, SessionId};
 
 /// The source rows a fork opens with.
-///
-/// They are copied out of the source projection before the fork's own entry
-/// takes its mutable borrow, so the fold never holds two borrows of the
-/// session map at once.
 struct Inherited {
     messages: Vec<MessageView>,
     tool_calls: Vec<ToolCallView>,
@@ -29,22 +21,6 @@ struct Inherited {
 }
 
 /// Copy the history a fork opens with, ready to install on the fork.
-///
-/// A fork starts where its source stopped, so the rows it opens with are the
-/// source's: the same messages, tool calls, plan, compaction outcome and
-/// feedback note, at the same instants. They are copied here - not journalled
-/// twice - because the source's events already precede the branch in the same
-/// journal, which is what keeps a fork one durable fact.
-///
-/// The copy keeps the message ids it had. The fold has to stay a pure function
-/// of the journal, so minting ids here would hand a reconnecting client rows it
-/// never saw; a row that is the same row in both chats is the honest answer.
-///
-/// What a fork does NOT inherit is the source's running state: its executions,
-/// approvals and goal belong to the chat that is doing that work. A fork that
-/// carried an unfinished goal would run every round of it twice, and one that
-/// carried a pending approval would offer a decision about work the fork never
-/// asked for.
 fn inherited(source: &SessionProjection) -> Inherited {
     Inherited {
         messages: source.messages.clone(),
@@ -56,11 +32,6 @@ fn inherited(source: &SessionProjection) -> Inherited {
 }
 
 /// The row that opened one execution's turn.
-///
-/// The injected context belongs to the reader's own prompt: not to the answer,
-/// and not to a steer the turn took later. A turn's rows are the tail of the
-/// projection, so walking back while the execution matches lands on the
-/// earliest user row it owns.
 fn opening_prompt_row(session: &SessionProjection, execution: ExecutionId) -> Option<usize> {
     let mut opening = None;
     for (index, message) in session.messages.iter().enumerate().rev() {
@@ -75,11 +46,6 @@ fn opening_prompt_row(session: &SessionProjection, execution: ExecutionId) -> Op
 }
 
 /// The prompt row a live `ContextInjected` fact belongs to.
-///
-/// The fact names the row it was journaled against. A projection rebuilt from
-/// the shared store's snapshot mints its own message ids, so the name can miss;
-/// then the rule that finds the turn's opening prompt is the honest fallback,
-/// because the row it lands on is the row the fact is about either way.
 fn injected_prompt_row(
     session: &SessionProjection,
     execution: Option<ExecutionId>,
@@ -127,11 +93,6 @@ impl Projections {
     }
 
     /// Copy the stored audit counters onto one session projection.
-    ///
-    /// Audit is folded from the Store's transcript, not journaled, so a turn
-    /// that commits to the Store has to refresh this one field without
-    /// replacing the journal-derived projection (which carries execution ids
-    /// and other event facts the Store document does not).
     pub(crate) fn set_audit(
         &mut self,
         session_id: SessionId,
@@ -174,9 +135,6 @@ impl Projections {
                 forked_from,
                 ..
             } => {
-                // Whether this event is what creates the projection decides
-                // whether the fork inherits: a creation replayed twice must not
-                // copy the source's rows twice.
                 let fresh = !self.sessions.contains_key(&session_id);
                 let inherited = if fresh {
                     forked_from
@@ -264,11 +222,6 @@ impl Projections {
                 let Some(projection) = self.sessions.get_mut(&session_id) else {
                     return;
                 };
-                // A session may run more than one turn at a time, and each
-                // turn numbers its calls from one: the execution, not the
-                // step alone, says which call this answer belongs to.
-                // Resolve the index first: two `iter_mut` probes joined by
-                // `or_else` would hold two mutable borrows at once.
                 let by_identity = projection
                     .tool_calls
                     .iter()
@@ -305,9 +258,6 @@ impl Projections {
             }
             EventPayload::PlanUpdated { plan } => {
                 if let Some(projection) = self.sessions.get_mut(&session_id) {
-                    // The model replaces the whole list in one call, so the
-                    // fold replaces it too: an appended step would outlive a
-                    // plan the model already rewrote.
                     projection.plan = plan.clone();
                     projection.version = event.sequence;
                     projection.updated_at = event.occurred_at;
@@ -324,9 +274,6 @@ impl Projections {
                 let Some(projection) = self.sessions.get_mut(&session_id) else {
                     return;
                 };
-                // A steered message is the reader's own row at the step the
-                // running turn took it: it sits after the tool calls that
-                // preceded that step and before the answer it influenced.
                 projection.messages.push(MessageView {
                     message_id: *message_id,
                     role: MessageRole::User,
@@ -345,9 +292,6 @@ impl Projections {
                 projection.version = event.sequence;
                 projection.updated_at = event.occurred_at;
             }
-            // A withdrawal never reached the model, so the projection has no
-            // row for it; the event is what hands the text back to the client's
-            // queue.
             EventPayload::SteerWithdrawn { .. } => {}
             EventPayload::TurnRequested {
                 message_id,
@@ -359,10 +303,6 @@ impl Projections {
                 let Some(projection) = self.sessions.get_mut(&session_id) else {
                     return;
                 };
-                // A goal round is the agent continuing its own work, so it has
-                // no prompt row: the answer row below is the whole turn. A
-                // round with a row here would read as somebody typing
-                // `<goal_round>` at the model.
                 if !*goal_round {
                     projection.messages.push(MessageView {
                         message_id: *message_id,
@@ -373,14 +313,7 @@ impl Projections {
                         execution_id: event.execution_id,
                         compaction: false,
                         usage: None,
-                        // The turn's injections are known only once the request
-                        // is assembled; `ContextInjected` lands them on this row
-                        // while the turn runs, and the commit repeats the same
-                        // list.
                         injections: Vec::new(),
-                        // Named while the turn runs, so a transcript drawn
-                        // before the answer exists already shows what was
-                        // attached.
                         images: images.clone(),
                         parts: Vec::new(),
                     });
@@ -438,19 +371,10 @@ impl Projections {
                     images: Vec::new(),
                     parts: parts.clone(),
                 });
-                // The injected context belongs to the row that OPENED the
-                // turn - the reader's own prompt - not to the answer, and not
-                // to a steer the turn took later. This turn's rows are the
-                // tail of the projection, so walking back while the execution
-                // matches lands on the earliest of its prompt rows.
                 if let Some(execution) = event.execution_id
                     && let Some(index) = opening_prompt_row(projection, execution)
                     && !injections.is_empty()
                 {
-                    // A commit repeats what the live fact already landed, and
-                    // a journal written before that fact existed carries the
-                    // only copy. An empty list is neither: it says nothing
-                    // about the request, so it must not erase the live rows.
                     projection.messages[index].injections = injections.clone();
                 }
                 if let Some(execution) = event.execution_id.and_then(|id| {
@@ -613,11 +537,6 @@ impl Projections {
                 let Some(projection) = self.sessions.get_mut(&session_id) else {
                     return;
                 };
-                // The checkpoint replaces the rows it folded: dropping them
-                // here is what makes a resumed turn read the checkpoint
-                // instead of the transcript it condensed. The checkpoint row
-                // stays visible, marked as one, so a client can say that
-                // history got shorter on purpose.
                 let folded = usize::try_from(*folded).unwrap_or(usize::MAX);
                 let removed = folded.min(projection.messages.len());
                 projection.messages.drain(..removed);
@@ -668,9 +587,6 @@ impl Projections {
             }
             EventPayload::GoalChanged { goal, .. } => {
                 if let Some(projection) = self.sessions.get_mut(&session_id) {
-                    // A clear travels as `None`: the projection holds no goal
-                    // rather than a goal with an empty objective, so a client
-                    // can tell "no goal" from "a goal with no text".
                     projection.goal = goal.clone();
                     projection.version = event.sequence;
                     projection.updated_at = event.occurred_at;
@@ -724,13 +640,6 @@ impl Projections {
     }
 
     /// Install a session read from the shared store.
-    ///
-    /// The store is the authority for what a chat IS - its transcript, title,
-    /// plan, goal and flags - while the journal is the authority for what the
-    /// runtime did. So the installed row keeps the execution and approval
-    /// records the fold already produced, and its version never moves
-    /// backwards: a client that saw sequence N must not be handed a row that
-    /// claims to be older than the one it acknowledged.
     pub fn install(&mut self, mut projection: SessionProjection) {
         self.deferred.remove(&projection.session_id);
         self.timelines.remove(&projection.session_id);
@@ -738,9 +647,6 @@ impl Projections {
             projection.executions = existing.executions.clone();
             projection.approvals = existing.approvals.clone();
             projection.version = projection.version.max(existing.version);
-            // The Host's session permission is a runtime fact (the desktop
-            // keeps the permission on the workspace), so the folded value wins
-            // when the store document does not carry one of its own.
             if projection.config.permission.trim().is_empty() {
                 projection.config.permission = existing.config.permission.clone();
             }
@@ -749,10 +655,6 @@ impl Projections {
     }
 
     /// Set one workspace permission on every session.
-    ///
-    /// The desktop keeps the permission on the workspace, not on a chat, so a
-    /// terminal's change applies to the sessions this Host serves at once. The
-    /// stored configs carry the same value on their next event.
     pub fn set_permission(&mut self, permission: &str) {
         for session in self.sessions.values_mut() {
             session.config.permission = permission.to_string();
@@ -821,10 +723,6 @@ impl Projections {
     }
 
     /// Index a session without projecting it.
-    ///
-    /// A chat whose log is tens of megabytes does not need its transcript built
-    /// to be listed: the row comes from the document and the log's index, and
-    /// the projection waits until a reader asks for the session itself.
     pub fn defer(&mut self, id: SessionId) {
         self.deferred.insert(id);
     }
@@ -873,9 +771,6 @@ impl Projections {
             .map(SessionProjection::summary)
             .collect();
         summaries.extend(extra.into_iter().filter(|summary| !summary.archived));
-        // Pinned rows first, then newest activity: the desktop's sidebar
-        // sorts by the same two keys, so a star moves a chat to the top in
-        // every client at once.
         summaries.sort_by(|left, right| {
             right
                 .pinned
@@ -886,9 +781,6 @@ impl Projections {
     }
 
     /// The Archived filter's rows: the archived sessions, newest first.
-    ///
-    /// A parked session is out of every list including this one - the bin is
-    /// the one reader that asks for a parked chat.
     pub fn archived(&self) -> Vec<SessionSummary> {
         self.archived_with(Vec::new())
     }
@@ -979,10 +871,6 @@ impl Projections {
     }
 
     /// The bin's rows: the parked sessions, newest activity first.
-    ///
-    /// Nothing else in this fold shows a parked session: [`Self::summaries`]
-    /// and [`Self::snapshot`] both skip it, which is what "out of every list"
-    /// means. The bin is the one reader that asks for them.
     pub fn trashed(&self) -> Vec<SessionSummary> {
         let mut summaries: Vec<_> = self
             .sessions
@@ -1284,13 +1172,6 @@ mod tests {
     }
 
     /// A branch is one durable fact, not a copy of the transcript.
-    ///
-    /// The fork inherits the rows its source had when it branched - messages,
-    /// calls, plan and the note the reader wrote - and keeps them as the same
-    /// rows, ids included, so folding the journal twice agrees. It inherits
-    /// none of the source's live work: a fork that carried a running execution,
-    /// a pending approval or an unfinished goal would offer decisions and
-    /// rounds about work it never did.
     #[test]
     fn a_fork_folds_its_sources_history_and_leaves_its_work_behind() {
         let source = SessionId::new();
@@ -1410,10 +1291,6 @@ mod tests {
     }
 
     /// Parking keeps every row; a purge is the one fact that drops them.
-    ///
-    /// The two must not be the same fold: a restore has to return the chat the
-    /// reader parked, so the bin is a visibility change and only `SessionPurged`
-    /// removes a session from the fold.
     #[test]
     fn parking_hides_the_rows_a_purge_drops() {
         let session_id = SessionId::new();

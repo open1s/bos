@@ -1,14 +1,4 @@
 //! The environment a shell command inherits from the reader's login shell.
-//!
-//! An app launched from Finder starts with the system's minimal environment:
-//! `PATH` has no Homebrew, mise or asdf, and none of the reader's profile has
-//! run. Every command the tool starts would then disagree with the terminal the
-//! reader is looking at - `cargo` exists in one and not the other.
-//!
-//! The login shell is asked once, for its whole environment, and that snapshot
-//! is merged over the process's own for each command. Running the profile
-//! inside the sandbox is not an option (reads of `$HOME` are denied by design),
-//! so the profile's effect is what is inherited, not its code.
 
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
@@ -29,10 +19,6 @@ pub(crate) fn login_environment() -> &'static HashMap<String, String> {
 }
 
 /// Merge the login shell's environment over the process's own.
-///
-/// On Windows variable names are case-insensitive: a snapshot PATH replaces
-/// an inherited Path instead of creating a duplicate the child would resolve
-/// ambiguously (issue #317).
 pub(crate) fn inherit(base: impl IntoIterator<Item = (String, String)>) -> Vec<(String, String)> {
     let mut envs: HashMap<String, String> = base.into_iter().collect();
     for (key, value) in login_environment() {
@@ -87,19 +73,9 @@ fn capture() -> HashMap<String, String> {
     }
     #[cfg(not(unix))]
     {
-        // Windows has no login shell to ask. The deterministic equivalent is
-        // the native user environment: the process environment overlaid with
-        // the persisted HKCU\Environment values, so profile-installed
-        // toolchains are visible to a desktop-launched BSH (issue #317).
-        // hostkit reads the registry through native APIs, bounded, and falls
-        // back to the process environment on failure — never an empty map
-        // that would silently strip PATH.
         hostkit::env::user_environment()
             .iter()
             .map(|(key, value)| {
-                // Upper-case the names so the Unix-shaped consumers of this
-                // map (PATH lookups, the sandbox grant walk) find the Windows
-                // variables, whose native casing is Path/SystemRoot/etc.
                 (
                     key.to_string_lossy().to_ascii_uppercase(),
                     value.to_string_lossy().into_owned(),

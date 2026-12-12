@@ -1,9 +1,4 @@
 //! Deterministic, path-based file classification.
-//!
-//! Classification uses only the workspace-relative file name and extension.
-//! It never reads file contents, invokes language tooling, or executes project
-//! commands. Results are hints for selecting later providers, not proof that a
-//! file is valid source code.
 
 use std::path::Path;
 

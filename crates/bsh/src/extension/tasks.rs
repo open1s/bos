@@ -1,13 +1,4 @@
 //! Durable task records: the tasks extension's storage seam.
-//!
-//! One JSON file per task at `<workspace>/.bsh/tasks/<id>.json`, beside the
-//! sessions the tasks belong to. The directory is the database: a task that
-//! fails to parse is skipped rather than taking the board down, and a save is
-//! written to a temporary file and renamed so a crash cannot leave half a
-//! record.
-//!
-//! The record is the platform's, not the UI's: it is what the scheduler, the
-//! model tools and the board all agree on.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -198,10 +189,6 @@ pub(crate) enum AttemptStatus {
 }
 
 /// Whether the intended postcondition was independently verified (issue #414).
-///
-/// This is a dimension of its own: an attempt can finish successfully and the
-/// outcome still be unverified, pending, or wrong. Existing records migrate as
-/// [`VerificationStatus::NotRequested`], never as implicitly passed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum VerificationStatus {
@@ -280,10 +267,6 @@ impl VerificationReport {
     }
 
     /// Whether the outcome is independently verified.
-    ///
-    /// A passed status is not enough: the report must name a verifier that is
-    /// not the model itself and carry at least one evidence reference. Model
-    /// self-attestation alone is never verification (issue #414).
     pub(crate) fn is_verified(&self) -> bool {
         if !self.status.is_passed() || self.evidence.is_empty() {
             return false;
@@ -498,9 +481,6 @@ impl ApprovalReference {
 }
 
 /// A task-specific verification contract (issue #414).
-///
-/// The contract names what a deterministic verifier may check; a model's
-/// prose report alone never satisfies it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub(crate) enum VerificationContract {
@@ -662,9 +642,6 @@ impl Attempt {
     }
 
     /// Whether this attempt finished execution and verification independently.
-    ///
-    /// The report must name this attempt, so a pasted or inherited report from
-    /// another attempt never counts (issue #417).
     pub(crate) fn verified_success(&self) -> bool {
         self.status == AttemptStatus::Succeeded
             && self.verification.is_verified()
@@ -720,10 +697,6 @@ pub(crate) struct Task {
     #[serde(default)]
     pub(crate) attempts: Vec<Attempt>,
     /// When the harness armed a resume for this task, in unix milliseconds.
-    ///
-    /// Set when a join returns with the task still running: the harness will
-    /// deliver one trigger turn when it settles, and clear this in the same
-    /// write, which is the delivery-once guarantee.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) resume_armed_ms: Option<u64>,
     /// When a peer mirror's owner was last asked, in unix milliseconds.
@@ -834,10 +807,6 @@ impl Task {
     }
 
     /// The verification report that belongs to the current attempt.
-    ///
-    /// Task-level status is derived, never inherited: without an attempt the
-    /// record's own report is used; with one, only that attempt's report counts
-    /// (issue #417).
     pub(crate) fn current_verification(&self) -> &VerificationReport {
         self.attempts
             .last()
@@ -846,9 +815,6 @@ impl Task {
     }
 
     /// Whether the task is both execution-succeeded and independently verified.
-    ///
-    /// A completion claim must use this, not [`Self::execution_succeeded`],
-    /// whenever a verification contract was requested.
     pub(crate) fn verified_completion(&self) -> bool {
         if !self.execution_succeeded() {
             return false;
@@ -1031,10 +997,6 @@ pub(crate) struct JoinReport {
 
 /// Poll the runs named by each task's latest attempt until all settle or the
 /// timeout passes. The wait is a sleep, so the caller's thread is never held.
-///
-/// The observer is a function, not a single registry: a turn run lives in the
-/// host.runs service while a subagent run lives in the subagent registry, and
-/// the caller is the one that knows both.
 pub(crate) async fn join<F>(observe: F, tasks: &[Task], timeout_ms: u64) -> JoinReport
 where
     F: Fn(&str) -> Option<RunSnapshot>,

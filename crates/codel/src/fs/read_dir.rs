@@ -9,8 +9,6 @@ use cap_std::fs::Dir;
 use super::{WorkspaceFs, WorkspaceFsError};
 
 /// The kind of a filesystem entry returned by WorkspaceFs::read_dir.
-///
-/// Symbolic links and special files are intentionally omitted from results.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorkspaceEntryKind {
     /// A regular file.
@@ -27,15 +25,8 @@ pub struct WorkspaceEntry {
     /// Entry kind determined without following symbolic links.
     pub kind: WorkspaceEntryKind,
     /// Size reported by no-follow metadata for regular files.
-    ///
-    /// This is a pre-read estimate. Callers must still enforce the byte limit
-    /// when opening and reading because the file may change after enumeration.
     pub size_bytes: Option<u64>,
     /// Modification time reported by the same no-follow metadata.
-    ///
-    /// A manifest can fingerprint an inventory from this and the size alone,
-    /// without opening one file, which is what makes a freshness check cost a
-    /// walk instead of a read of every byte.
     pub modified: Option<SystemTime>,
 }
 
@@ -53,16 +44,6 @@ pub struct DirectoryListing {
 impl WorkspaceFs {
     /// Enumerate one directory, inspecting at most max_entries entries.
     /// The empty path selects the workspace root.
-    ///
-    /// Symbolic links and non-regular special files are omitted. Results are
-    /// sorted by their workspace-relative path for deterministic indexing.
-    /// The method does not recurse; callers must apply their own depth and
-    /// aggregate scan budgets and use no-follow APIs for each child directory.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for invalid paths, inaccessible directories, or when
-    /// the directory contains more entries than max_entries.
     pub fn read_dir(
         &self,
         relative_path: impl AsRef<Path>,
@@ -81,10 +62,6 @@ impl WorkspaceFs {
 
     /// Enumerate one directory and report bounded progress instead of failing
     /// when more entries exist than the supplied limit.
-    ///
-    /// The returned inspection count includes symlinks and special files,
-    /// even though those entries are omitted from the returned entries. If
-    /// truncated is true, callers must treat the directory result as incomplete.
     pub fn read_dir_report(
         &self,
         relative_path: impl AsRef<Path>,

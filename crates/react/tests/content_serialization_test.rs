@@ -1,7 +1,4 @@
 //! Unit tests for content serialization in LLM vendors.
-//!
-//! These tests verify that Content types (including multimodal with images/audio)
-//! are correctly serialized to the format expected by LLM APIs.
 
 use react::llm::types::{Binary, BinarySource, Content, ContentPart, LlmMessage};
 
@@ -234,9 +231,6 @@ mod content_serialization_tests {
 
     #[test]
     fn test_shared_multimodal_fixture_decodes() {
-        // crates/nbos and crates/jsbos build this same JSON and both
-        // binding tests compare against this file, so a divergent shape
-        // fails here instead of degrading content to text at runtime.
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/content_parts.json"
@@ -264,9 +258,6 @@ mod content_serialization_tests {
 
     #[test]
     fn test_adjacently_tagged_source_does_not_decode() {
-        // BinarySource is externally tagged. The adjacent {"type","data"} shape
-        // used to come out of the Python binding and silently turned the whole
-        // payload into a text message instead of an image.
         let json = r#"[{"type":"binary","binary":{"content_type":"image/jpeg","source":{"type":"url","data":"https://example.com/photo.jpg"}}}]"#;
         match Content::from(json.to_string()) {
             Content::Text(text) => assert_eq!(text, json),

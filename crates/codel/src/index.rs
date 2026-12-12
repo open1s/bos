@@ -1,8 +1,4 @@
 //! Bounded source loading and syntax-fact extraction pipeline.
-//!
-//! Connects inventory, deterministic classification, capability-based source
-//! reads, shared byte reservations, and language providers. This operation is
-//! synchronous; embedding hosts must invoke it on a bounded worker.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -106,20 +102,6 @@ pub struct SourceIndexReport {
 }
 
 /// Scan a workspace and parse source files using the supplied providers.
-///
-/// Every file is read through WorkspaceFs. Its no-follow metadata size is
-/// reserved against the shared aggregate byte budget before reading. The read
-/// limit is the reserved size, so a file that grows between enumeration and
-/// reading is rejected rather than silently exceeding the reservation.
-///
-/// This operation is synchronous and sequential. Hosts should run it on a
-/// bounded background worker. The Rust provider checks cancellation and the
-/// shared deadline through Tree-sitter's parse-progress callback and during
-/// syntax-tree projection. Providers that rely on the default trait method
-/// are only checked before and after their parse call. Per-file node, fact,
-/// and diagnostic output limits are enforced by providers that implement
-/// controlled parsing. No project commands, build scripts, compilers, or
-/// package managers are executed.
 pub fn index_workspace(
     workspace: &WorkspaceFs,
     budget: &ScanBudget,
@@ -136,11 +118,6 @@ pub fn index_workspace(
 }
 
 /// How many reserved files one parallel parse batch covers.
-///
-/// Parsing is the expensive phase of an index pass and it is pure per file, so
-/// a batch of reserved files is parsed concurrently and its results are applied
-/// in scan order: the report stays deterministic while the CPU-bound work
-/// overlaps instead of running one file at a time.
 const PARSE_BATCH: usize = 32;
 
 /// Tally of per-file outcomes the report is built from.
@@ -201,10 +178,6 @@ fn parse_pending_file(
 }
 
 /// Parse every pending file in parallel and apply the results in scan order.
-///
-/// Returns `true` when the batch hit cancellation or the shared deadline, which
-/// ends the pass where the sequential loop ended: the files after the
-/// interrupted one are left unparsed.
 fn flush_pending_files(
     workspace: &WorkspaceFs,
     budget: &ScanBudget,
@@ -292,17 +265,6 @@ pub fn index_workspace_with_limits(
 }
 
 /// Index a workspace whose inventory walk already ran.
-///
-/// A load that had to fingerprint the tree before it could ask the store - and
-/// a patch that already knows which files moved - hold an inventory and would
-/// otherwise walk the workspace a second time for this pass alone. Passing the
-/// walk in makes one load one walk, and one budget: the entries and files the
-/// walk counted are the same entries and files this pass reads, so the limits
-/// are spent once instead of once per stage.
-///
-/// The scan is copied into the returned report, so the caller keeps the
-/// inventory it passed; a copy of the entries is cheaper than the walk it
-/// replaces.
 pub fn index_workspace_scanned(
     workspace: &WorkspaceFs,
     budget: &ScanBudget,
@@ -320,11 +282,6 @@ pub fn index_workspace_scanned(
 }
 
 /// Index only the named source files of a workspace whose walk already ran.
-///
-/// The sibling of [`index_workspace_subset`] for a caller that holds the
-/// inventory: a patch diffs a fresh walk against the per-file manifest, and the
-/// files it must re-parse are named by that diff. Every file outside `only` is
-/// skipped before it is classified, read or parsed.
 pub fn index_workspace_scanned_subset(
     workspace: &WorkspaceFs,
     budget: &ScanBudget,
@@ -343,13 +300,6 @@ pub fn index_workspace_scanned_subset(
 }
 
 /// Index only the named source files of a workspace.
-///
-/// An incremental refresh re-parses the files whose metadata moved and reuses
-/// the stored graph for everything else, so the parse phase must be able to
-/// cover a subset. The scan still walks the whole tree: the inventory it returns
-/// is what lets resolvers place an import into a file this pass did not read.
-/// Every file outside `only` is skipped before it is classified, read or
-/// parsed, and contributes nothing to the returned counters.
 pub fn index_workspace_subset(
     workspace: &WorkspaceFs,
     budget: &ScanBudget,
@@ -380,10 +330,6 @@ fn index_workspace_filtered(
 }
 
 /// Read and parse the source files one inventory walk accepted.
-///
-/// The walk is an argument rather than a step here: a load fingerprints the
-/// tree before it can ask the store, and a patch diffs a fresh walk against the
-/// per-file manifest, so both already hold the inventory this pass reads.
 fn index_scanned(
     workspace: &WorkspaceFs,
     budget: &ScanBudget,

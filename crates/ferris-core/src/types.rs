@@ -1,10 +1,6 @@
 //! Core domain types for the BSH extension platform: identity, versions,
 //! compatibility, lifecycle vocabulary and the one error type every layer
 //! reports through.
-//!
-//! Nothing here knows about GPUI, Wasmtime or a concrete process. A manifest,
-//! a registry record, a runtime and a tool all speak these types, which is what
-//! keeps the platform independent of the host that embeds it.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -14,9 +10,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 /// The extension API generation this build implements.
-///
-/// A manifest's `[compatibility] extension_api` range is checked against this
-/// version before a package is allowed to activate.
 pub const EXTENSION_API_VERSION: &str = "1.0.0";
 
 /// The manifest schema version this build understands.
@@ -38,12 +31,6 @@ pub fn extension_api_version() -> Version {
 }
 
 /// A globally unique extension identifier in reverse-domain form.
-///
-/// At least two dot-separated segments, each 1..=63 lowercase ASCII
-/// alphanumeric, `-` or `_`, starting with a letter or digit and ending with a
-/// letter or digit. The validation is deliberately narrower than DNS: it is
-/// also the on-disk directory name, a TOML key and the prefix of every tool the
-/// extension contributes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExtensionId(String);
 
@@ -69,22 +56,11 @@ impl ExtensionId {
     }
 
     /// The model-facing name of one contribution owned by this extension.
-    ///
-    /// Tool names are a flat global namespace in every LLM API, so a dotted
-    /// contribution id is flattened and prefixed with the extension's last
-    /// segment: `com.example.git-assistant` plus `git.status` becomes
-    /// `git-assistant__git_status`. The result is capped at 64 characters,
-    /// the common provider limit.
     pub fn qualify(&self, contribution: &ContributionId) -> String {
         let namespace = sanitize_name(self.namespace());
         let local = sanitize_name(&contribution.as_str().replace('.', "_"));
         let mut qualified = format!("{namespace}__{local}");
         if qualified.len() > 64 {
-            // Truncating blindly can reduce every tool in a package to the
-            // same bare namespace (a 63-byte id segment already fills the
-            // limit), silently dropping all but one. Keep as much of the name
-            // as fits and append a stable digest of the full id pair, so two
-            // distinct tools never collapse onto one model-facing name.
             use sha2::{Digest, Sha256};
             let mut hasher = Sha256::new();
             hasher.update(self.0.as_bytes());
@@ -181,9 +157,6 @@ fn sanitize_name(raw: &str) -> String {
 }
 
 /// A contribution identifier, unique within one extension.
-///
-/// Dotted, lowercase, 1..=96 bytes. The platform qualifies it with the owning
-/// extension before registering it in a host namespace.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ContributionId(String);
 
@@ -719,10 +692,6 @@ pub enum ExtensionError {
         message: String,
     },
     /// The remote end answered with a well-formed error object.
-    ///
-    /// This is a normal application-level failure, not a broken transport: a
-    /// process or MCP session that returns one is still usable, so callers must
-    /// not tear the session down (unlike Protocol).
     #[error("extension {extension} reported: {message}")]
     Remote {
         /// Extension id.

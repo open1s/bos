@@ -1,17 +1,4 @@
 //! The terminal's `/export`: the open session as one Markdown file.
-//!
-//! The desktop's Export row saves a ZIP of the session log through a native
-//! save dialog, and the reference terminal's own `/export` writes the
-//! conversation as Markdown and reports the path it used. A terminal has no
-//! file dialog, so the path comes from the command line: `/export <path>`
-//! writes where the reader says, and `/export` alone writes under the Host's
-//! data directory.
-//!
-//! The file is built from the projection the client already holds - that is the
-//! only transcript a client may read - so an export asks the Host for nothing
-//! and changes nothing durable. What it contains is exactly what the terminal
-//! shows: the timeline of messages and tool calls, the failure of a turn that
-//! did not finish, and the session's own configuration and goal.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -24,17 +11,9 @@ use crate::runtime::contract::{
 };
 
 /// How much of one tool call's output the file keeps.
-///
-/// A tool result is often a whole file, and this file is read beside the
-/// session rather than instead of it. The cut is marked, so a reader learns
-/// that more existed instead of believing the output ended there.
 const MAX_OUTPUT_CHARS: usize = 4000;
 
 /// The file name an `/export` with no path suggests, from the session's title.
-///
-/// The desktop's `export_name` rule with the terminal's extension: keep
-/// alphanumerics and `-`/`_`, fold every other character to a space, join runs
-/// with hyphens, cap the stem at 60 characters, and never produce an empty one.
 #[must_use]
 pub(crate) fn file_name(title: &str) -> String {
     let cleaned: String = title
@@ -110,9 +89,6 @@ pub(crate) fn markdown(session: &SessionProjection) -> String {
         session.messages.len(),
         session.tool_calls.len()
     );
-    // The model's working plan is durable session state, so the file carries
-    // it: a reader resuming later sees which steps were done, not only what the
-    // conversation said about them.
     if !session.plan.is_empty() {
         out.push_str("## Plan\n\n");
         for item in &session.plan {
@@ -135,10 +111,6 @@ pub(crate) fn markdown(session: &SessionProjection) -> String {
                 .map(Row::Execution),
         )
         .collect();
-    // The terminal sorts by committed time, so a call made between two
-    // messages reads in the order it happened rather than after the whole
-    // conversation. A tie keeps messages ahead of calls, as the sort is stable
-    // and messages were collected first.
     rows.sort_by_key(Row::at);
     if rows.is_empty() {
         out.push_str("_This session has no transcript yet._\n");
@@ -154,11 +126,6 @@ pub(crate) fn markdown(session: &SessionProjection) -> String {
 }
 
 /// Write one export file, replacing the target in one step.
-///
-/// The parent directories are created because a reader typing `out/talk.md`
-/// should not have to make `out` first. The write goes through a temporary
-/// beside the target and a rename, so a failure leaves no half-written file
-/// where a previous export used to be.
 pub(crate) fn write(path: &Path, text: &str) -> io::Result<()> {
     if let Some(parent) = path
         .parent()
@@ -178,12 +145,6 @@ pub(crate) fn write(path: &Path, text: &str) -> io::Result<()> {
 }
 
 /// The absolute path a reader's `path` actually names.
-///
-/// A relative path resolves against `base` - the workspace the Host serves, so
-/// the terminal writes where the desktop window would - and falls back to the
-/// reader's own directory when the client was given no workspace. A path that
-/// names a directory takes the session's own file name, which is what makes
-/// `/export notes/` mean "this conversation, into `notes`".
 #[must_use]
 pub(crate) fn resolve(path: &str, base: Option<&Path>, title: &str) -> PathBuf {
     let named = match base {
@@ -220,10 +181,6 @@ impl Row<'_> {
 
 /// Whether a turn stopped without finishing, and so earned a row of its own.
 /// One plan step as a Markdown checkbox.
-///
-/// Checkboxes are the file's form of the panel's glyphs: a reader who opens the
-/// export in any Markdown viewer sees which steps were finished, and a step the
-/// model is working on reads as neither done nor untouched.
 fn plan_box(status: PlanItemStatus) -> &'static str {
     match status {
         PlanItemStatus::Pending => "[ ]",
@@ -329,10 +286,6 @@ fn capped(text: &str) -> String {
 }
 
 /// One fenced block whose fence is longer than any backtick run inside it.
-///
-/// Arguments and outputs are arbitrary text: an output that quotes Markdown
-/// carries its own fences, and a fixed three-backtick fence would close on
-/// them and corrupt the rest of the file.
 fn block(label: &str, body: &str) -> String {
     let longest = body
         .split(|character: char| character != '`')

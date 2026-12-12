@@ -1,70 +1,5 @@
 //! The terminal pane's model: the policy gate, its audit ring, and the line the
 //! gate is shown.
-//!
-//! The pane's backend is libghostty (`gpui-libghostty`): Ghostty owns the PTY,
-//! the parser, the scrollback and the drawing (see `ui/terminal_view.rs`), so
-//! this module no longer keeps a screen. What stays is everything the pane
-//! decides BEFORE bytes reach the shell: the workspace's Rego policy
-//! (`.bsh/terminal-policy.rego`), the start gate, the Enter gate on the
-//! mirrored line, and the bounded audit ring both answer through.
-//!
-//! # The gate
-//!
-//! One Rego module (package `terminal`) decides two points. Each evaluation
-//! receives an `input` object and the gate reads `data.terminal.verdict`; the
-//! shim builds that rule from the policy's own `decision` (a boolean or an
-//! object) and falls back to its plain `allow` rule, so a policy may be either
-//! shape:
-//!
-//! - **start**: `{action: "start", command, shell, cwd, deny}`, asked before
-//!   any process exists. A refused start spawns nothing, and that stays the
-//!   only door that guarantees no process runs.
-//! - **input**: `{action: "input", command: <the submitted line, exactly>,
-//!   cwd, deny}`, asked on Enter before the submitting carriage return is
-//!   written. A refusal writes no line; the pane sends Ctrl-U instead so the
-//!   shell's line editor erases the text it has already echoed, and the
-//!   refusal is shown in the pane's status line and recorded in the audit ring.
-//!
-//! The output point is RETIRED, not forgotten. A native libghostty surface reads
-//! the PTY itself and hands the bytes to Ghostty's renderer, so there is no
-//! chunk bsh could show a policy before Ghostty draws it. A policy module may
-//! still carry output rules; they are never consulted, and
-//! docs/bsh-terminal-policy.md says so where a policy author reads the
-//! contract. The start gate remains the hard boundary.
-//!
-//! Deliberately NOT gated: individual keystrokes (printable input, arrows,
-//! control chords, backspace), cursor movement, resize, and scrollback
-//! browsing. Those are line editing and window management, not commands, and a
-//! live echo means the line exists in the shell's editor before Enter. Because
-//! the line is a mirror of what this pane typed, a shell-side edit (history
-//! recall, a mid-line cursor jump) can differ from it. The input object's `cwd`
-//! is the directory the terminal was started in; bsh keeps no mirror of the
-//! shell's live directory, so a `cd` the shell made is invisible to the policy.
-//!
-//! The policy file is the workspace's .bsh/terminal-policy.rego. A missing file is
-//! the documented default (allow everything, the shipped policy module). A file
-//! that exists but does not parse closes every gate, so an unusable rule can
-//! never widen the gate it was meant to narrow. The file is re-read when its
-//! stamp changes (checked from the terminal clock, not per frame); a broken edit
-//! keeps the LAST GOOD policy, records the parse error in the audit ring and
-//! shows it in the status line, so a reload never wedges and never silently
-//! widens. Every decision is appended to a bounded audit ring and the pane
-//! reports a compact count once something was refused. There is no settings
-//! surface for policies: the file, its reload and the audit are the management
-//! surface. The contract and worked examples are in
-//! `docs/bsh-terminal-policy.md`.
-//!
-//! # The sandbox
-//!
-//! The pane still asks the turn's shared [agent::sandbox::SandboxSpec] what it
-//! may do with the pane's terminal, and reports the answer. It can only REPORT
-//! it now: Ghostty creates the PTY and starts the shell itself, so the sandbox
-//! has no tty path to open by name and cannot join the shell. A spec that would
-//! have confined the shell therefore reads "unsupported-pty", the shell starts
-//! unconfined, and the status line names the boundary - the same sentence the
-//! Windows backend already used, because it is the same limitation. The Rego
-//! input gate still decides every submitted line, and the start gate still
-//! decides whether a shell exists at all.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
@@ -141,19 +76,12 @@ impl Decision {
     }
 
     /// The text a decision asked to substitute.
-    ///
-    /// Only output decisions could carry one, and the output point is retired
-    /// with the native backend; the field stays because a policy may still
-    /// define it and the audit still records whether one was answered with.
     pub(crate) fn redaction(&self) -> Option<&str> {
         self.redact.as_deref()
     }
 }
 
 /// One decision, as the audit ring keeps it.
-///
-/// Serialisable: the ring the pane counts is also the record a deployment can
-/// hand to serde, which is the audit's management face outside the window.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct Audit {
     /// When the decision was made.
@@ -183,11 +111,6 @@ pub(crate) struct InputRefusal {
 }
 
 /// One editing keystroke, in the terms the input gate mirrors.
-///
-/// The mirror is deliberately coarse: it follows the line the reader is typing,
-/// and nothing a shell-side edit does (history recall, a mid-line cursor jump)
-/// can reach it. See the module docs for why that is the honest line available
-/// with a live echo.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Edit {
     /// A printable text run: a typed character, a composed commit, or pasted
@@ -222,12 +145,6 @@ pub(crate) enum KeyOutcome {
 }
 
 /// The policy module the gate is born with.
-///
-/// It is the documented default (allow everything) and the only module this
-/// crate owns; a workspace policy layers over it. It also builds the one rule
-/// the gate reads, so a policy can answer with either shape: 'decision', a
-/// boolean or an object, wins when it is defined, and the plain 'allow' rule is
-/// the fallback every older policy is written against.
 const DEFAULT_POLICY: &str = r#"
 package terminal
 
@@ -248,12 +165,6 @@ verdict := answer if {
 "#;
 
 /// The regorus gate that decides whether the terminal may act.
-///
-/// The engine holds one Rego policy that receives each action as input and
-/// returns a verdict. The default policy allows everything; a deployment
-/// replaces it with its own rules. The gate is asked at two points - the
-/// shell's start and each submitted input line - and a policy that fails to
-/// load closes both.
 pub(crate) struct Gate {
     engine: RegoEngine,
     source: PolicySource,
@@ -299,11 +210,6 @@ impl Gate {
     }
 
     /// Load an additional policy module.
-    ///
-    /// Deployments narrow the gate by adding their own modules: a later
-    /// policy's decisions layer over the default's allow-all baseline. A module
-    /// that cannot be parsed latches the gate shut, so an unusable rule can
-    /// never widen the door it was meant to narrow.
     pub(crate) fn load_policy(&mut self, id: &str, source: &str) -> anyhow::Result<()> {
         if let Err(error) = self.engine.add_policy(id.to_string(), source.to_string()) {
             self.closed = Some(error.to_string());
@@ -343,10 +249,6 @@ impl Gate {
     }
 
     /// Ask the policy one question and read its verdict.
-    ///
-    /// 'action' is the gate point this question belongs to. It is passed rather
-    /// than read back out of the input document so a refusal can name the policy
-    /// that said no without re-parsing what the gate just built.
     fn decide(&mut self, action: &str, input: RegoValue) -> Decision {
         if let Some(reason) = self.closed.as_ref() {
             return Decision::refuse(Some(reason.clone()));
@@ -368,9 +270,6 @@ impl Gate {
         match serde_json::to_value(&expression.value) {
             Ok(json) => {
                 let decision = decision_from_json(json);
-                // A plain 'false' carries no reason of its own, and a refusal
-                // without a reason is a dead end for the reader. Name the policy
-                // that said no, so the status line always answers "why".
                 if action != "start" && !decision.allowed() && decision.reason().is_none() {
                     return Decision::refuse(Some(format!(
                         "refused by the {}",
@@ -385,9 +284,6 @@ impl Gate {
 }
 
 /// One gate question's input document, as a Regorus object.
-///
-/// The policy only ever reads the fields, so they are built directly instead of
-/// serialising a 'serde_json::Value' and parsing it back for every question.
 fn input_document<const N: usize>(fields: [(&'static str, RegoValue); N]) -> RegoValue {
     let map: BTreeMap<RegoValue, RegoValue> = fields
         .into_iter()
@@ -433,13 +329,6 @@ enum PolicyRead {
 }
 
 /// Append one keystroke decision to a native per-session trace file.
-///
-/// Temporary diagnostics: a live "Enter does nothing" report cannot be
-/// reproduced in the harness, so the pane records what it actually saw. It is
-/// opt-in with 'BSH_TERM_TRACE=1'. The file lives in the platform temp
-/// directory under a per-process name (issue #324), so concurrent BSH
-/// instances never interleave traces and Windows does not fail on a Unix
-/// absolute path. A creation/write failure is reported once, not silently.
 pub(crate) fn trace_key(key: &str, bytes: Option<&[u8]>) {
     use std::io::Write as _;
     if !trace_enabled() {
@@ -486,14 +375,6 @@ fn trace_enabled() -> bool {
 
 /// The policy body written into a workspace the first time its terminal opens,
 /// and the body of the '.bsh/terminal-policy.rego.tpl' authoring template.
-///
-/// One source of truth for both, so the file the pane drops and the file a
-/// reader copies can never describe different rules. It must stay a VALID
-/// module as written: a reader who copies it without editing a character must
-/// get a policy that parses, allows, and changes nothing. Every worked example
-/// is guarded by 'examples := false' AND reads a list that starts EMPTY, so
-/// flipping the switch on its own changes nothing; a test flips it, injects a
-/// scratch value and proves each refusal fires, so the examples cannot rot.
 pub(crate) const WORKSPACE_POLICY_TEMPLATE: &str = r##"package terminal
 
 # The terminal gate asks this policy at two points, each with its own input
@@ -528,20 +409,16 @@ pub(crate) const WORKSPACE_POLICY_TEMPLATE: &str = r##"package terminal
 # The default is open. Narrow it by naming what to refuse below.
 default allow := true
 
-# -----------------------------------------------------------------------------
 # The switch. Every worked example is guarded by it AND reads a list that starts
 # EMPTY, so flipping it to true on its own changes NOTHING: name what to refuse
 # in the list first, then flip. Flipping it back to false disables every example
 # at once without deleting it.
-# -----------------------------------------------------------------------------
 examples := false
 
-# -----------------------------------------------------------------------------
 # 1. Refuse a destructive input line.
 #
 # A line containing one of these substrings is refused and never submitted: no
 # carriage return reaches the shell, and Ctrl-U clears what it echoed.
-# -----------------------------------------------------------------------------
 denied_commands := [
     # "rm -rf",
     # "mkfs",
@@ -559,12 +436,10 @@ decision := {"allow": false, "reason": "this command is on the workspace's destr
     denied_command(input.command)
 }
 
-# -----------------------------------------------------------------------------
 # 2. Refuse to start one shell.
 #
 # The start gate is the hard boundary: a refusal leaves the pane with no process
 # at all. 'shell' is the shell's path, and it is the same value as 'command'.
-# -----------------------------------------------------------------------------
 deny_shells := [
     # "/bin/bash",
 ]
@@ -587,10 +462,6 @@ fn policy_path(cwd: &Path) -> PathBuf {
 
 /// Write the starter policy when the workspace has none, so a reader can edit
 /// the file the gate actually reads instead of inventing it from the docs.
-///
-/// A write that fails is not an error the terminal should carry: the shipped
-/// default already allows everything, so the pane opens exactly as it would
-/// have with no file.
 fn seed_policy(path: &Path) {
     if path.as_os_str().is_empty() {
         return;
@@ -598,10 +469,6 @@ fn seed_policy(path: &Path) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    // create_new is the existence check and the creation in one operation, so a
-    // reader who writes their own policy at the same moment the pane first
-    // opens it cannot have it truncated: either this creates the file, or their
-    // edit wins.
     let Ok(mut file) = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -633,10 +500,6 @@ fn read_policy(path: &Path) -> PolicyRead {
 }
 
 /// The gate a policy path produces, and the parse error that closed it.
-///
-/// A path with no name has no workspace to confine, so it gets the shipped
-/// allow-all gate; a file that does not parse closes the gate and names its
-/// error, which is what the pane reports.
 fn open_gate(path: &Path) -> (Gate, Option<String>) {
     if path.as_os_str().is_empty() {
         return (Gate::allow_all(), None);
@@ -649,10 +512,6 @@ fn open_gate(path: &Path) -> (Gate, Option<String>) {
 }
 
 /// The gate a workspace's terminal policy file produces, without a pane.
-///
-/// The authoring-template tests need exactly what the loader does - the exact
-/// '.bsh/terminal-policy.rego' name, and the parse-or-fail-closed rule - without
-/// opening a terminal. Used only by tests.
 #[cfg(test)]
 pub(crate) fn gate_for_workspace(root: &Path) -> Gate {
     open_gate(&policy_path(root)).0
@@ -667,10 +526,6 @@ fn truncate_chars(text: &str, cap: usize) -> &str {
 }
 
 /// The bounded decision log, with the count the pane reports kept as it goes.
-///
-/// The count is maintained on every push and trim rather than by walking the
-/// ring: the pane reads it from its render path, and the ring can hold
-/// 'AUDIT_LIMIT' rows.
 #[derive(Default)]
 struct AuditRing {
     rows: VecDeque<Audit>,
@@ -723,11 +578,6 @@ fn record_decision(
 }
 
 /// The POLICY that left the pane's shell unconfined, when one did.
-///
-/// Two policies can release it and the shell reports the same "none" either
-/// way, so the pane keeps WHICH one: the settings master switch (which wins over
-/// every preset's arm) or the preset in force. They are reversed by different
-/// controls, and a reader who is told only "not sandboxed" cannot tell which.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SandboxOff {
     /// The sandbox master switch is off in the settings.
@@ -765,31 +615,18 @@ pub(crate) struct Terminal {
     /// The line typed since the last submit: what the input gate is shown.
     typed_line: String,
     /// The shell this pane runs.
-    ///
-    /// Kept so a restart runs the SAME shell: a policy that refuses one shell
-    /// must not be answered by silently choosing another.
     pub(crate) shell: PathBuf,
 }
 
 impl Terminal {
     /// A terminal in cwd, with no process of its own: the gate, the policy
     /// read, and the start decision.
-    ///
-    /// The workspace's .bsh/terminal-policy.rego is loaded when present and
-    /// the gate is asked whether the shell may start. Nothing is spawned when
-    /// it says no, and a policy that exists but cannot be parsed fails CLOSED:
-    /// an unusable rule must never widen the gate it was meant to narrow.
     #[cfg(test)]
     pub(crate) fn new(cwd: PathBuf, lang: Lang) -> Self {
         Self::build(cwd, lang, None, None)
     }
 
     /// A terminal whose start was told what the turn may touch.
-    ///
-    /// The spec is the same value the shell tool runs under. Its answer for the
-    /// pane's terminal is recorded and shown - Ghostty creates the PTY itself,
-    /// so the sandbox cannot join it - and the Rego gate decides the shell and
-    /// every submitted line.
     pub(crate) fn new_with_sandbox(
         cwd: PathBuf,
         lang: Lang,
@@ -799,11 +636,6 @@ impl Terminal {
     }
 
     /// The same start, with the attribution a policy release needs.
-    ///
-    /// 'off' is the POLICY that released the shell and the sentence naming it.
-    /// It is passed BEFORE the spawn so the shell's own BSH_SANDBOX reports
-    /// "none"; setting it afterwards would leave a running shell claiming a
-    /// tier while the status line said the sandbox was off.
     pub(crate) fn new_with_sandbox_note(
         cwd: PathBuf,
         lang: Lang,
@@ -819,11 +651,6 @@ impl Terminal {
     }
 
     /// What the shell sees as BSH_SANDBOX, when there is something to say.
-    ///
-    /// "none" is a policy that turned the sandbox off (the settings switch or a
-    /// preset), "full-access" is a permission-released turn, a permission tier
-    /// is a sandboxed shell, and "unsupported-pty" is a backend that could not
-    /// host the pane's terminal.
     pub(crate) fn sandbox_label(&self) -> Option<&'static str> {
         self.sandbox_env
     }
@@ -864,10 +691,6 @@ impl Terminal {
         let (mut sandbox_env, mut sandbox_note) = sandbox_answer(lang, spec);
         let sandbox_off = off.as_ref().map(|(kind, _)| *kind);
         if let Some((_, note)) = off {
-            // The shell reports what the TURN decided, not only the permission
-            // tier: a policy release (the settings switch or a preset) is
-            // "none", so the pane and the bash result agree. This must happen
-            // BEFORE the spawn.
             sandbox_env = Some("none");
             sandbox_note = Some(note);
         }
@@ -920,12 +743,6 @@ impl Terminal {
     }
 
     /// Ask the start gate again for a fresh shell.
-    ///
-    /// Enter on a dead pane restarts: the same shell, under the same gate - a
-    /// new shell has to pass the start rule again. A start refused because the
-    /// policy FILE did not parse is cleared by the reload, not by Enter (see
-    /// [Terminal::refresh_policy]); a policy that says no is simply refused
-    /// again.
     pub(crate) fn restart(&mut self) -> bool {
         if self.refused && self.policy_error.is_none() {
             return false;
@@ -938,12 +755,6 @@ impl Terminal {
 
     /// The command Ghostty runs: the shell, with the environment the pane
     /// promises it.
-    ///
-    /// Ghostty's command string is a shell command it hands to
-    /// `login -flp <user> bash -c "exec -l <command>"` on macOS, so an `env`
-    /// prefix is how a value reaches the shell without a wrapper process of our
-    /// own. TERM and COLORTERM are set by Ghostty itself; the rest is what bsh
-    /// has always promised the pane's shell.
     pub(crate) fn command(&self) -> String {
         let mut assignments: Vec<String> = Vec::new();
         if let Some(label) = self.sandbox_env {
@@ -965,10 +776,6 @@ impl Terminal {
     }
 
     /// Mirror one editing keystroke into the line the input gate will see.
-    ///
-    /// Arrows, history recall and completion are deliberately not mirrored:
-    /// they are not gated (see the module docs), and what they do to the line
-    /// is the shell's business.
     pub(crate) fn track(&mut self, edit: Edit) {
         match edit {
             Edit::Text(text) => {
@@ -992,11 +799,6 @@ impl Terminal {
     }
 
     /// Submit the mirrored line through the input gate.
-    ///
-    /// An allowed line writes the carriage return Enter would have sent. A
-    /// refusal writes no line: the pane sends Ctrl-U instead, so the shell's
-    /// line editor erases what it has already echoed, and the refusal is shown
-    /// where the reader typed it - the status line - and recorded in the audit.
     pub(crate) fn submit(&mut self, emit: &mut dyn FnMut(Emission) -> bool) -> KeyOutcome {
         let subject = std::mem::take(&mut self.typed_line);
         let cwd = self.cwd.clone();
@@ -1036,11 +838,6 @@ impl Terminal {
     }
 
     /// Re-read the workspace policy when its file changed.
-    ///
-    /// Called from the terminal clock - one stat per tick, never one per frame.
-    /// A broken edit keeps the LAST GOOD policy and records the parse error;
-    /// deleting the file restores the documented allow-all default. Either way
-    /// the gate never wedges and never silently widens.
     pub(crate) fn refresh_policy(&mut self) -> bool {
         if self.policy_path.as_os_str().is_empty() {
             return false;
@@ -1078,12 +875,6 @@ impl Terminal {
     }
 
     /// Let the pane start again once a usable policy is in place.
-    ///
-    /// A start refused because the policy file did not parse is a refusal about
-    /// that file, not a verdict on the shell: without this, fixing the file
-    /// reloaded the gate but left the pane refusing forever, and only reopening
-    /// the tab recovered it. Enter asks the start gate again, so a policy that
-    /// still says no is simply refused a second time.
     fn clear_start_refusal(&mut self) {
         if self.refused {
             self.refused = false;
@@ -1095,11 +886,6 @@ impl Terminal {
     fn install(&self, gate: Gate) {
         match self.gate.lock() {
             Ok(mut current) => *current = gate,
-            // A panic inside the evaluator poisoned the lock, and every later
-            // decision would refuse with no reason the reader could act on. The
-            // engine holds no invariant another thread depends on, so the newly
-            // read policy replaces it outright - which is what the reload was
-            // for. The policy file still decides; nothing is widened by this.
             Err(poisoned) => {
                 self.gate.clear_poison();
                 *poisoned.into_inner() = gate;
@@ -1108,10 +894,6 @@ impl Terminal {
     }
 
     /// Every decision the gate has made, oldest first, at most AUDIT_LIMIT.
-    ///
-    /// A test-facing copy of the ring: the pane itself reads the audit through
-    /// 'blocked_decisions' and 'last_refusal', which count and search under the
-    /// lock instead of copying it on every frame.
     #[cfg(test)]
     pub(crate) fn audit(&self) -> Vec<Audit> {
         self.audit
@@ -1121,10 +903,6 @@ impl Terminal {
     }
 
     /// How many decisions refused something.
-    ///
-    /// Counted under the ring's lock rather than off 'audit()', which clones
-    /// every retained row: the pane reads this from its render path, so a full
-    /// copy of the ring per frame bought nothing.
     pub(crate) fn blocked_decisions(&self) -> u64 {
         self.audit.lock().map(|ring| ring.blocked).unwrap_or(0)
     }
@@ -1135,10 +913,6 @@ impl Terminal {
     }
 
     /// The most recent refused input, for the status line.
-    ///
-    /// Derived from the audit ring, so what the pane shows and what a test
-    /// asserts cannot disagree. A later allowed submit becomes the newest input
-    /// row, which clears the line.
     pub(crate) fn last_refusal(&self) -> Option<InputRefusal> {
         let ring = self.audit.lock().ok()?;
         ring.rows
@@ -1164,11 +938,6 @@ impl Terminal {
 }
 
 /// What the pane reports about the spec's answer for its terminal.
-///
-/// The spec's own answer names a tier only when the sandbox can join the pane's
-/// terminal. Ghostty creates the PTY, so that join cannot happen: a spec that
-/// would have confined the shell reports "unsupported-pty" and the note says
-/// why, instead of claiming a confinement the shell does not have.
 fn sandbox_answer(
     lang: Lang,
     spec: Option<&agent::sandbox::SandboxSpec>,
@@ -1215,11 +984,6 @@ fn shell_word(word: &str) -> String {
 /// shells a macOS install carries, then /bin/sh as the last resort.
 /// Whether this host can create the pane's native terminal surface, with an
 /// actionable sentence when it cannot (issues #296, #297).
-///
-/// The libghostty backend is macOS (Metal) or Linux/Wayland (EGL subsurface).
-/// Windows has no native backend yet, and an X11 session has no Wayland display
-/// handle; both are detected BEFORE surface creation so the pane shows a clear
-/// platform message instead of a raw stub error.
 pub(crate) fn surface_support() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -1266,10 +1030,6 @@ pub(crate) fn shell_program() -> PathBuf {
 }
 
 /// The shells a platform carries, most preferred first.
-///
-/// A Windows install has no /bin/sh at all, which is why the list is per
-/// platform rather than a Unix list with a fallback: "cmd.exe" is the last
-/// resort there, and the pane would be dead if it were not.
 pub(crate) fn shell_candidates(
     platform: agent::sandbox::TerminalPlatform,
 ) -> &'static [&'static str] {

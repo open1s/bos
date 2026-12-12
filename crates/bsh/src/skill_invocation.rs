@@ -67,12 +67,6 @@ use crate::model::SkillInvocation;
 pub(crate) const RESOURCE_HINT: &str = "Resolve relative paths mentioned by this skill against the base directory before using them. Load referenced resources only as needed.";
 
 /// The skill names a text invokes, first-seen order and deduplicated.
-///
-/// The scan is over the reader's own words, not the whole composed request:
-/// the caller passes the text the turn carries. Every match is a CANDIDATE -
-/// it is not yet checked against the registry, exactly as the reference's
-/// `invokedSkillNames` says - so an unknown name costs a failed lookup and
-/// nothing else.
 pub(crate) fn invoked_skill_names(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut names: Vec<String> = Vec::new();
@@ -97,11 +91,6 @@ pub(crate) fn invoked_skill_names(text: &str) -> Vec<String> {
 
 /// The skill name a leading /name token names, when the token fits the gesture
 /// grammar.
-///
-/// Only the FIRST token counts here. The palette inserts the invocation at the
-/// start of the draft, and a mid-sentence /word is far more likely to be prose
-/// (/etc, /tmp) than a skill, so the send path's unresolved-name notice stays
-/// quiet about those.
 pub(crate) fn leading_skill_name(text: &str) -> Option<String> {
     let (start, end) = leading_gesture(text)?;
     Some(text[start..end].to_string())
@@ -109,10 +98,6 @@ pub(crate) fn leading_skill_name(text: &str) -> Option<String> {
 
 /// The byte index one past the skill name starting at `start`, when both the
 /// name grammar and the trailing boundary hold.
-///
-/// A name is one or more `[a-z0-9]+` groups joined by single hyphens, and it
-/// ends only at whitespace or the end of the text. The trailing check is what
-/// makes `/usr/bin` and `5/8` ordinary prose.
 fn skill_name_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut index = name_group_end(bytes, start)?;
     while index < bytes.len() && bytes[index] == b'-' {
@@ -137,11 +122,6 @@ fn name_group_end(bytes: &[u8], start: usize) -> Option<usize> {
 
 /// One skill rendered exactly the way the reference's `renderSkillContent`
 /// renders it.
-///
-/// The name is attribute-escaped and the base directory is prose-escaped, so
-/// a provider-supplied string cannot close the framing tags; the instructions
-/// themselves are the manifest body, inserted verbatim (the reference does the
-/// same), because a skill is allowed to carry markup of its own.
 pub(crate) fn render_skill_content(skill: &SkillContent) -> String {
     let base = skill.skill_dir.to_string_lossy();
     let mut out = String::new();
@@ -160,28 +140,6 @@ pub(crate) fn render_skill_content(skill: &SkillContent) -> String {
 
 /// The request rewritten as ONE combined message: the invoked skills'
 /// instructions, a divider, then the reader's question.
-///
-/// The block is not a second message and not a second request: the reference's
-/// pre-step injection is folded into the prompt the turn already sends, so the
-/// model reads `instructions + --- + question` as one ask. Three deliberate
-/// shape choices:
-///
-/// - The instructions come FIRST. The skill says how to answer; the question
-///   is what to answer, and a model that reads the procedure before the ask
-///   starts in the right frame.
-/// - The LEADING slash-name token leaves the request once its block is
-///   attached. The reader wrote an invocation, not prose; the model already
-///   has the skill, and leaving the token in makes it narrate "the user
-///   invoked the skill" instead of doing the work.
-/// - The durable transcript keeps what the reader wrote, so the bubble and
-///   the next turn's replay still name the skill.
-///
-/// A mid-sentence gesture stays in the text (it reads as part of a sentence)
-/// and its block still rides at the head of the same message.
-///
-/// It runs on the UI thread, against the agent the turn was built with, so the
-/// bodies are already parsed: a send costs a lookup, never a disk read, and a
-/// skill the settings switched off was never registered.
 pub(crate) fn expand(agent: &Agent, content: Content) -> (Content, Vec<SkillInvocation>) {
     let text = text_of(&content);
     if text.is_empty() {
@@ -225,9 +183,6 @@ pub(crate) fn expand(agent: &Agent, content: Content) -> (Content, Vec<SkillInvo
     let content = match content {
         Content::Text(_) => Content::Text(merged),
         Content::Parts(mut parts) => {
-            // The request's own text block carries it, so the attachments keep
-            // their measured position behind the words they belong to. A parts
-            // turn with no text at all gets the block in front.
             match parts.iter_mut().find_map(|part| match part {
                 ContentPart::Text { text } => Some(text),
                 _ => None,
@@ -247,10 +202,6 @@ fn merge(body: &str, blocks: &str) -> String {
     if body.trim().is_empty() {
         blocks.to_string()
     } else {
-        // The instructions come FIRST, then the divider, then the reader's
-        // question: one message whose head is the skill and whose ask is the
-        // request, which is the combined shape the reference's single user
-        // message reads as. The divider keeps the two from running together.
         format!("{blocks}\n\n{SKILL_DIVIDER}\n\n{}", body.trim_start())
     }
 }
@@ -270,10 +221,6 @@ fn leading_gesture(text: &str) -> Option<(usize, usize)> {
 
 /// The part of a user row its author wrote: the request without a skill block
 /// the harness appended for a slash-name gesture.
-///
-/// The child transcript reads the child's own session back, where that block
-/// is part of the prompt row; the read-only view shows what the caller asked
-/// for, not the skill body the harness fetched for it.
 pub(crate) fn visible_text(text: &str) -> &str {
     // The combined form puts the block(s) first, so skip past the LAST
     // closing tag and the divider before showing anything.
@@ -302,9 +249,6 @@ pub(crate) const SKILL_CLOSE: &str = "</skill_content>";
 pub(crate) const SKILL_BLOCK_MARKER: &str = "<skill_content name=";
 
 /// The text parts of one request, in order.
-///
-/// An attachment turn is `Parts`; only its text blocks can carry a gesture,
-/// and the binary blocks are irrelevant to this scan.
 pub(crate) fn text_of(content: &Content) -> String {
     match content {
         Content::Text(text) => text.clone(),

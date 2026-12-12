@@ -1,15 +1,4 @@
 //! The review read model: the desktop Review tab, answered over the contract.
-//!
-//! The Review tab is not a second store. A turn captures its changes at the tool
-//! boundary through [`crate::review::store::ReviewRuntime`], the store persists
-//! them under the workspace, and the desktop *reads* that store into the panel
-//! it draws. The terminal reads the same store through the same reader, so the
-//! two interfaces cannot disagree about which files a turn touched, what the
-//! deterministic risk said or how a diff looked.
-//!
-//! The conversion lives here rather than in either interface: the store speaks
-//! its own enums and the contract speaks strings, and exactly one place should
-//! decide how one becomes the other.
 
 use std::path::Path;
 
@@ -26,12 +15,6 @@ use super::contract::{
 };
 
 /// Read one session's latest sealed review for the contract.
-///
-/// `change` names the change whose prepared diff the report should carry. It is
-/// either the change id the list printed, or the path a reader typed - a
-/// terminal asks `/review src/app.rs` rather than pasting an opaque id - and
-/// the two are resolved against the same changeset, so a diff is never built
-/// from a change another turn owns.
 pub(crate) fn report(root: &Path, session: &str, change: Option<&str>) -> ReviewReport {
     let store = ReviewStore::open(root);
     let changesets = match store.load_changesets_result(session) {
@@ -52,9 +35,6 @@ pub(crate) fn report(root: &Path, session: &str, change: Option<&str>) -> Review
             ..ReviewReport::default()
         };
     };
-    // An open manifest is a turn still writing: the desktop's Review tab draws
-    // nothing until that turn seals, because half a changeset read as a whole
-    // one would understate what the turn touched.
     if matches!(set.status, ChangeSetStatus::Open) {
         return ReviewReport {
             state: "none".to_string(),
@@ -65,9 +45,6 @@ pub(crate) fn report(root: &Path, session: &str, change: Option<&str>) -> Review
             ..ReviewReport::default()
         };
     }
-    // A read must not write: the desktop's tab creates the review record when it
-    // opens, but a query may be answered by a client that only lists. A missing
-    // record is therefore the review the store would open, kept in memory.
     let mut review = store
         .load_review(&set.id)
         .unwrap_or_else(|| Review::open(&set));
@@ -112,9 +89,6 @@ pub(crate) fn report(root: &Path, session: &str, change: Option<&str>) -> Review
 }
 
 /// The contract's word for one of the store's label enums.
-///
-/// Every label the contract names is the store's own serde name, so the words
-/// a reader sees are derived from the stored record rather than retyped here.
 fn string_of<T: serde::Serialize>(value: &T) -> String {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(text)) => text,

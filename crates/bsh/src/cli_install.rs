@@ -1,31 +1,4 @@
 //! Installing the running app as the `bsh` command on PATH.
-//!
-//! The account menu's one setup gesture, and the same one the reference's
-//! `code` command performs: it puts the binary the reader is already running on
-//! PATH, so a terminal reaches the same build the window was built from - the
-//! same `bsh tui`, `bsh host`, `bsh acp` and `bsh config` of this install -
-//! instead of a second copy from another toolchain that would read another data
-//! directory.
-//!
-//! What is written is a SYMLINK to the app's own executable, not a copy: a copy
-//! goes stale at the first update, while a link always runs the app the reader
-//! has. That also makes re-installing the whole repair path - after the app
-//! moves, the menu item is clicked again and the link is rewritten.
-//!
-//! The candidate directories are a fixed, conventional list rather than the
-//! process's own `PATH`. A Finder-launched app inherits launchd's minimal
-//! `PATH`, not the login shell's, so searching our own environment would land
-//! the link in a directory the reader's terminal never visits.
-//!
-//! Windows takes the other branch of the same idea. No per-user directory is on
-//! `PATH` for every shell, `/usr/local/bin` does not exist, a symlink needs
-//! developer mode or an administrator, and copying the executable beside a
-//! stale copy is the staleness the link avoids. So there the command IS the
-//! executable, in the directory it already runs from - the MSI's
-//! `%LOCALAPPDATA%\Programs\BOS\BSH`, or wherever a portable build was
-//! unzipped - and what the install contributes is the `PATH` entry, added to
-//! the user's own environment (`HKCU\Environment`), which needs no
-//! administrator.
 
 use std::path::{Path, PathBuf};
 
@@ -42,32 +15,15 @@ pub(crate) struct Installed {
     /// The `bsh` entry point that was written.
     pub(crate) path: PathBuf,
     /// Whether a terminal opened now would find the command.
-    ///
-    /// False means the entry point is real and the command works by absolute
-    /// path, but a shell will not find `bsh` until the reader adds the
-    /// directory - which is why the caller says so rather than reporting a
-    /// plain success.
     pub(crate) on_path: bool,
     /// Whether this install added the command's directory to the user's own
     /// `PATH` because no shell searched it.
-    ///
-    /// Windows only, and it is what makes a distinct notice necessary: the
-    /// entry is there for the next terminal, while the terminal the reader
-    /// already has keeps the environment it was started with.
     pub(crate) added_to_path: bool,
 }
 
 /// Install the running executable as `bsh`.
-///
-/// Prefers a directory the shell already searches and falls back to
-/// `~/.local/bin`, which never needs an administrator. Returns whose directory
-/// was used and whether it is on `PATH`, so the notice can tell a reader who has
-/// to add a line from one who does not.
 pub(crate) fn install() -> Result<Installed, String> {
     let exe = std::env::current_exe().map_err(|error| format!("the app's executable: {error}"))?;
-    // Canonicalized once, here: the Windows branch derives the directory to
-    // install into from the path, and a `..` in it would name a second
-    // directory the same folder is not.
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     install_running(&exe)
 }
@@ -80,11 +36,6 @@ fn install_running(exe: &Path) -> Result<Installed, String> {
 
 /// Install the running executable on Windows: the directory it already runs
 /// from, contributed to the user's `PATH` when a shell does not search it.
-///
-/// Nothing is copied. `bsh.exe` in that directory is the command, so a second
-/// copy would only be a build that goes stale at the next update - and the
-/// directory the MSI or the unzipped portable build already put it in is the
-/// one the reader means by "where bsh lives".
 #[cfg(windows)]
 fn install_running(exe: &Path) -> Result<Installed, String> {
     let dir = exe
@@ -104,18 +55,11 @@ fn install_running(exe: &Path) -> Result<Installed, String> {
             added_to_path: true,
             ..installed
         },
-        // The key or the value was refused (a policy on the hive, a value
-        // too long). The command still works by absolute path, and the
-        // notice asks for the entry by hand rather than claiming success.
         Err(_) => installed,
     })
 }
 
 /// Install `exe` into the first writable candidate, or the last one.
-///
-/// Split from [`install`] so a test can hand it a scratch directory instead of
-/// the machine's real `/usr/local/bin`. `on_path` is asked about the directory
-/// that was chosen, never assumed.
 fn install_with(
     exe: &Path,
     candidates: &[PathBuf],
@@ -127,9 +71,6 @@ fn install_with(
     let chosen = candidates
         .iter()
         .find(|dir| on_path(dir) && is_writable(dir))
-        // Nothing on PATH is writable - a stock install, or a Homebrew prefix
-        // the reader does not own. `~/.local/bin` is the fallback that needs no
-        // administrator; the caller reports the PATH line it costs.
         .or_else(|| candidates.last())
         .ok_or_else(|| "no directory to install into".to_string())?;
     let installed = link_into(chosen, &exe)?;
@@ -145,11 +86,6 @@ fn install_with(
 }
 
 /// The directories this platform's shells conventionally search.
-///
-/// `/opt/homebrew/bin` and `/usr/local/bin` come first because they are already
-/// on PATH wherever they exist; `~/.local/bin` is last because it is the one a
-/// shell may still need to be told about. Windows has no equivalent list and
-/// takes the `install_running` branch above instead.
 #[cfg(not(windows))]
 fn candidates() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -170,9 +106,6 @@ fn dirs_home() -> Option<PathBuf> {
 }
 
 /// The character a `PATH`-style list separates its directories with.
-///
-/// Only the Windows user `PATH` is edited as text; the tests are what else need
-/// it, so a non-Windows build carries neither this nor [`extend_path_list`].
 #[cfg(any(windows, test))]
 const PATH_SEPARATOR: char = if cfg!(windows) { ';' } else { ':' };
 
@@ -185,10 +118,6 @@ fn is_on_path(dir: &Path) -> bool {
 }
 
 /// Whether one `PATH` entry names `dir`.
-///
-/// A Windows entry may be quoted (a directory with a space in it) and Windows
-/// compares paths without case, so the entry is unquoted, trimmed and folded
-/// before the comparison - the same rule the user `PATH` below is edited with.
 fn entry_is(entry: &str, dir: &Path) -> bool {
     let entry = entry.trim().trim_matches('"');
     if entry.is_empty() {
@@ -205,10 +134,6 @@ fn entry_is(entry: &str, dir: &Path) -> bool {
 }
 
 /// `path` without its trailing separators, or unchanged when it is only those.
-///
-/// `/usr/bin/` and `/usr/bin` are one directory, but a root is not a name:
-/// trimming `/` or a Windows drive root (`C:\`) would leave `""` or `C:`, which
-/// is a relative path and compares equal to something else.
 fn trimmed(path: &str) -> &str {
     let bare = path.trim_end_matches(['\\', '/']);
     if bare.is_empty() || bare.ends_with(':') {
@@ -219,10 +144,6 @@ fn trimmed(path: &str) -> &str {
 }
 
 /// The user `PATH` text with `dir` appended, or `None` when it already lists it.
-///
-/// The text is edited, never rebuilt: a Windows user `PATH` usually carries
-/// `%USERPROFILE%`-style references that the registry type expands on read, and
-/// splitting it into paths and joining them back would leave them expanded.
 #[cfg(any(windows, test))]
 fn extend_path_list(existing: &str, dir: &Path) -> Option<String> {
     if existing
@@ -241,10 +162,6 @@ fn extend_path_list(existing: &str, dir: &Path) -> Option<String> {
 }
 
 /// Add `dir` to the per-user `PATH` in `HKCU\Environment`.
-///
-/// The user's own hive, so no administrator and no elevation prompt: the same
-/// scope the MSI installs into. The value keeps the type it had, and Explorer is
-/// told the environment changed, which is what a terminal opened next reads.
 #[cfg(windows)]
 fn add_to_user_path(dir: &Path) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, LPARAM, WPARAM};
@@ -340,9 +257,6 @@ fn add_to_user_path(dir: &Path) -> Result<(), String> {
     drop(key);
 
     let key = open(KEY_READ | KEY_WRITE)?;
-    // Preserve the type the value had: a `Path` stored as REG_SZ does not
-    // expand `%VAR%` references, and silently upgrading it would change what
-    // the reader's other entries mean.
     let kind = if kind == REG_SZ {
         REG_SZ
     } else {
@@ -367,11 +281,6 @@ fn add_to_user_path(dir: &Path) -> Result<(), String> {
     }
     drop(key);
 
-    // Explorer caches the environment it hands to a new process, so the value
-    // alone would not reach a terminal launched from it. The broadcast is the
-    // documented way to say "this changed"; a window that never answers is not
-    // an install failure, and the timeout is what keeps the click from hanging
-    // on one.
     let environment = wide(ENVIRONMENT);
     unsafe {
         SendMessageTimeoutW(
@@ -388,11 +297,6 @@ fn add_to_user_path(dir: &Path) -> Result<(), String> {
 }
 
 /// Whether a new file can be created in `dir`.
-///
-/// Permissions are not enough of an answer: a root-owned directory can carry
-/// write bits the reader's group does not have, and macOS adds SIP on top. A
-/// probe is the same test the write itself would make, so a candidate that
-/// passes here does not fail at the link.
 fn is_writable(dir: &Path) -> bool {
     if !dir.is_dir() {
         // `~/.local/bin` is created by the install; the other candidates are
@@ -414,11 +318,6 @@ fn is_writable(dir: &Path) -> bool {
 }
 
 /// Write the `bsh` link in `dir`, replacing one this app made earlier.
-///
-/// A path that exists and is NOT a symlink is refused rather than overwritten:
-/// it may be another install's binary, and silently replacing someone's program
-/// is not a repair - with one exception, the executable itself, which is what
-/// the command already is on Windows.
 fn link_into(dir: &Path, exe: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     let target = dir.join(COMMAND);
@@ -426,9 +325,6 @@ fn link_into(dir: &Path, exe: &Path) -> Result<PathBuf, String> {
         .map(|target| target == exe)
         .unwrap_or(false);
     if names_exe {
-        // The directory the app runs from, where `bsh.exe` is already the
-        // command: there is nothing to write, and copying a program over
-        // itself is not an install.
         return Ok(target);
     }
     match std::fs::symlink_metadata(&target) {
@@ -461,10 +357,6 @@ fn write_command(exe: &Path, target: &Path) -> Result<(), String> {
 }
 
 /// Create the entry point itself: a copy where symlinks need a privilege.
-///
-/// Windows only lets an unprivileged process create a symlink in developer mode,
-/// so the executable is copied - and, unlike a link, that copy has to be made
-/// again after an update, which the menu item does.
 #[cfg(not(unix))]
 fn write_command(exe: &Path, target: &Path) -> Result<(), String> {
     std::fs::copy(exe, target)

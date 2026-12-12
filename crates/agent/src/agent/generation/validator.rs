@@ -1,15 +1,4 @@
 //! Last-line validation of policy advice (issue #466).
-//!
-//! The validator is deliberately narrow: it is not a second policy. It checks
-//! only what a policy could get wrong on its own -
-//!
-//! - the value names the parameter it was filed under (no silent rewriting),
-//! - the parameter is one the round allows,
-//! - the model is known to accept the parameter at all,
-//! - the value survives the request's declared bounds and enums.
-//!
-//! Anything that depends on the *request's own* values is the conflict
-//! resolver's job, not this module's.
 
 use super::context::{Capability, ModelCapabilities, Param};
 use super::coordinator::{Candidate, Merge};

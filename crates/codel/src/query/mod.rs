@@ -63,9 +63,7 @@ pub mod schema;
 pub mod shards;
 pub mod sort;
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Public re-exports (the "prelude" for crates that depend on xerj-query)
-// ─────────────────────────────────────────────────────────────────────────────
 
 // AST types
 pub use ast::{
@@ -95,9 +93,7 @@ pub use executor::{
 pub use shards::{ShardSearcher, search_snapshot};
 pub use sort::{SortField, SortMissing, SortMode, SortOrder, compare_sort_keys};
 
-// ─────────────────────────────────────────────────────────────────────────────
 // High-level convenience API
-// ─────────────────────────────────────────────────────────────────────────────
 
 use crate::query::schema::Schema;
 

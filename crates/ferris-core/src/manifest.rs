@@ -1,11 +1,5 @@
 //! The manifest: the one file every package must ship, parsed strictly and
 //! validated semantically before any code runs.
-//!
-//! The shape is the public extension standard. Unknown fields are refused
-//! rather than ignored, because a misspelled mandatory field that silently
-//! disappears is how a package ends up asking for nothing and receiving
-//! nothing. Optional additions use serde defaults, which is the defined
-//! forward-compatibility rule.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -234,10 +228,6 @@ impl ResourcesSpec {
     }
 
     /// Effective WASM table element ceiling.
-    ///
-    /// Derived from the memory ceiling by default (128 elements per MiB, at
-    /// least 1024) so a table cannot grow into an unbounded resource without
-    /// the package declaring a budget.
     pub fn table_elements(&self) -> u64 {
         self.max_table_elements
             .unwrap_or_else(|| self.memory_mb().saturating_mul(128).max(1024))

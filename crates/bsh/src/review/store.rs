@@ -1,10 +1,4 @@
 //! Content-addressed snapshot storage and the per-turn capture runtime.
-//!
-//! The store only ever gains: every turn adds images and manifests, and a turn
-//! that died between writing and renaming leaves its half-written files behind.
-//! [`ReviewStore::sweep`] is what keeps that from accumulating - a mark and
-//! sweep over the manifests that runs from the first turn of a process and then
-//! at most once per [`SWEEP_INTERVAL`].
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -23,19 +17,9 @@ use super::domain::{
 };
 
 /// How long one workspace waits between sweeps of its review store.
-///
-/// The sweep runs when a turn opens its runtime, and a turn is the only moment
-/// that turns the store dirty. Walking every manifest on each of them would
-/// cost a session its history length, so a workspace sweeps at most once per
-/// interval - the first turn of a process always does, which is what clears
-/// whatever the process before it left behind.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(300);
 
 /// How long a captured object is left alone before it can be called an orphan.
-///
-/// A turn captures a file and writes the manifest that names it in two steps.
-/// Another process sweeping in between would see an unreferenced blob that is
-/// about to be referenced, so a young object is never deleted.
 const ORPHAN_GRACE: Duration = Duration::from_secs(600);
 
 /// A workspace-scoped review store.
@@ -96,12 +80,6 @@ impl ReviewStore {
     }
 
     /// Create the directory skeleton.
-    ///
-    /// The review root is bsh's own state, like `.bsh-run` and `.bsh-spill`, so
-    /// it carries the ignore rule those folders carry: a workspace whose `.bsh`
-    /// predates bsh writing one - or whose repository ignores only its own top
-    /// level - would otherwise see the store in `git status` as soon as a turn
-    /// captured a file.
     pub(crate) fn ensure(&self) -> io::Result<()> {
         fs::create_dir_all(self.root.join("objects"))?;
         fs::create_dir_all(self.root.join("changesets"))?;
@@ -113,20 +91,6 @@ impl ReviewStore {
     }
 
     /// Remove what interrupted writes and superseded captures left behind.
-    ///
-    /// Two kinds of file live in the review root without serving anyone. A
-    /// *temporary* is what [`write_atomic`] and [`Self::put_blob`] create before
-    /// renaming it into place: a process that dies in between leaves it there
-    /// forever. An *orphan* is a captured object no manifest names - a `before`
-    /// image whose tool wrote the same bytes back, or a revision an open
-    /// changeset replaced. Both accumulate one turn at a time and are never read
-    /// again, so a store nothing sweeps grows without bound.
-    ///
-    /// Pruning is a mark and sweep over the manifests: every hash a changeset
-    /// names is live, every other object goes once it is older than the store's
-    /// grace. A manifest that cannot be read stops pruning entirely - this
-    /// process cannot know what it references, and deleting a live image would
-    /// corrupt a review - so only the temporaries are removed then.
     pub(crate) fn sweep(&self) -> io::Result<SweepReport> {
         let temporaries = self.remove_temporaries();
         let Some(live) = self.live_hashes() else {
@@ -190,10 +154,6 @@ impl ReviewStore {
 
     /// Every object hash the store's manifests name, or `None` when one of them
     /// cannot be read or read as a manifest.
-    ///
-    /// Reads the manifests as JSON rather than through the typed records: what
-    /// matters here is the complete set of object references, and a schema the
-    /// process does not know yet must not be read as "references nothing".
     fn live_hashes(&self) -> Option<HashSet<String>> {
         let mut live = HashSet::new();
         for dir in [self.root.join("changesets"), self.root.join("reviews")] {
@@ -364,11 +324,6 @@ impl ReviewStore {
     }
 
     /// Load every changeset for one session, failing when a record is unreadable.
-    ///
-    /// The lenient [`Self::load_changesets`] answers a review tab, which keeps
-    /// drawing the records it could read. A client that must tell "this session
-    /// changed nothing" from "this store cannot be read" asks here instead, so a
-    /// corrupt manifest is reported rather than silently dropped.
     pub(crate) fn load_changesets_result(&self, session: &str) -> io::Result<Vec<ChangeSet>> {
         let dir = self.root.join("changesets");
         let entries = match fs::read_dir(dir) {
@@ -550,11 +505,6 @@ struct RuntimeInner {
 
 impl ReviewRuntime {
     /// Open a runtime for one turn.
-    ///
-    /// A turn is where the store gains objects and manifest temporaries, so it
-    /// is also where the store is swept when [`sweep_workspace`] is due. The
-    /// sweep is housekeeping - a store it cannot tidy is logged and the turn
-    /// runs anyway.
     pub(crate) fn new(workspace: &Path, session: &str) -> io::Result<Arc<Self>> {
         let store = ReviewStore::open(workspace);
         store.ensure()?;
@@ -676,10 +626,6 @@ pub(crate) fn snapshot_text(store: &ReviewStore, state: &SnapshotState) -> Optio
 }
 
 /// Whether a file name is an interrupted write rather than a record.
-///
-/// [`write_atomic`] names its temporary by replacing the real extension with
-/// `tmp-<id>`, so the marker sits in the middle of the name; the object store
-/// writes `.tmp-<id>` as the whole name. Both carry it.
 fn is_temporary(name: &str) -> bool {
     name.contains(".tmp-")
 }
@@ -704,10 +650,6 @@ fn remove_temporaries_in(dir: &Path) -> usize {
 }
 
 /// Add every `hash` string a manifest names to `live`.
-///
-/// Walks the document rather than the typed records so a field this build does
-/// not know yet still counts as a reference: a hash that names nothing costs
-/// one skipped file, a missing one would delete a live image.
 fn collect_hashes(value: &serde_json::Value, live: &mut HashSet<String>) {
     match value {
         serde_json::Value::Object(fields) => {
@@ -730,12 +672,6 @@ fn collect_hashes(value: &serde_json::Value, live: &mut HashSet<String>) {
 }
 
 /// Sweep `workspace`'s review store when it is due, and answer what went.
-///
-/// The gate every caller shares: a turn ([`ReviewRuntime::new`]) and the Host's
-/// timer ([`maintain`]) both ask this, so whichever comes first clears what a
-/// dead process left and neither walks the store again inside
-/// [`SWEEP_INTERVAL`]. A workspace with no `.bsh/review` has nothing to tidy -
-/// neither a start nor a turn is a reason to make one.
 pub(crate) fn sweep_workspace(workspace: &Path) -> Option<SweepReport> {
     let root = review_root(workspace);
     if !root.is_dir() || !sweep_due(&root) {
@@ -745,21 +681,11 @@ pub(crate) fn sweep_workspace(workspace: &Path) -> Option<SweepReport> {
 }
 
 /// Keep `workspace`'s review store swept for as long as the process serves it.
-///
-/// The Host starts this when it opens: [`SWEEP_INTERVAL`] is the cadence, and
-/// the first sweep happens before the first wait, so a store a dead process left
-/// dirty is collected by the start itself.
 pub(crate) fn maintain(workspace: &Path, stop: &AtomicBool) {
     maintain_every(workspace, stop, SWEEP_INTERVAL);
 }
 
 /// Sweep now, then keep sweeping every `interval` until `stop` is set.
-///
-/// This is the timer a start installs: the Host runs it on a thread of its own
-/// for as long as it serves the folder, so a session that never ends cannot grow
-/// a store for the whole of it - and the sweep it does before its first wait is
-/// what collects a store a dead process left dirty. `stop` belongs to the Host
-/// and ends the loop when the Host drains.
 pub(crate) fn maintain_every(workspace: &Path, stop: &AtomicBool, interval: Duration) {
     sweep_workspace(workspace);
     while !wait_or_stop(stop, interval) {
@@ -768,9 +694,6 @@ pub(crate) fn maintain_every(workspace: &Path, stop: &AtomicBool, interval: Dura
 }
 
 /// Sweep `workspace`'s store now, whatever the gate says, and answer what went.
-///
-/// Never creates the store: a workspace whose review root is gone has nothing to
-/// tidy, and neither a start nor a timer is a reason to make one.
 fn sweep_now(workspace: &Path) -> Option<SweepReport> {
     let store = ReviewStore::open(workspace);
     if !store.root.is_dir() {
@@ -794,9 +717,6 @@ fn sweep_now(workspace: &Path) -> Option<SweepReport> {
 }
 
 /// Sleep one interval in short steps, answering whether `stop` was raised.
-///
-/// A timer that slept the whole interval in one call would keep a drained Host's
-/// thread alive for that long; a quarter second is close enough to notice.
 fn wait_or_stop(stop: &AtomicBool, interval: Duration) -> bool {
     let end = Instant::now() + interval;
     loop {
@@ -818,11 +738,6 @@ fn sweep_times() -> &'static Mutex<HashMap<PathBuf, Instant>> {
 }
 
 /// Whether `root` is due a sweep, remembering this one when it is.
-///
-/// The first call for a workspace in a process always answers `true` - that is
-/// the sweep clearing what a crashed process left - and later calls answer
-/// `true` once [`SWEEP_INTERVAL`] has passed, so a long session still collects
-/// its own orphans without walking every manifest on every turn.
 fn sweep_due(root: &Path) -> bool {
     let mut last = sweep_times()
         .lock()

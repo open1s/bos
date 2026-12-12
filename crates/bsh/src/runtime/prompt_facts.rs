@@ -1,8 +1,4 @@
 //! Prompt-row facts shared by the window and the Host.
-//!
-//! Injections are display-only, but their persona dedup is a session fact: the
-//! first turn stores the full persona and later turns carry an empty block that
-//! the transcript resolves back to it.
 
 use crate::model::{ContextInjection, Role, Session};
 
@@ -23,15 +19,6 @@ pub(crate) fn record_skills(
 }
 
 /// Record the injected blocks behind one prompt row.
-///
-/// Does nothing when the row is not the user prompt a turn was opened from, so
-/// a cancelled or malformed turn cannot write display-only facts onto an answer.
-///
-/// A row that already carries its blocks is left alone. The Host writes this
-/// fact when the turn's request is assembled - that is what a terminal shows
-/// while the turn runs - and settlement repeats the same list; running the
-/// persona dedup a second time would turn the first turn's full persona into the
-/// empty placeholder the NEXT turn carries.
 pub(crate) fn record_injections(
     session: &mut Session,
     index: usize,

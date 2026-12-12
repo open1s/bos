@@ -161,9 +161,6 @@ fn main() {
             eprintln!("probe: refresh save {} ms", started.elapsed().as_millis());
         }
         "full" => {
-            // The side-car is what lets a save extend the published generation;
-            // without it the save re-publishes the whole graph over the shard
-            // it already holds, which is the fingerprint-scan path.
             let sidecar = store.workspace_dir().join("graph.generation.json");
             let _ = std::fs::remove_file(&sidecar);
             let started = std::time::Instant::now();

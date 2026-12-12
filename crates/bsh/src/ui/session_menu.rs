@@ -1,9 +1,4 @@
 //! The session actions, shared by the sidebar row and the header More actions.
-//!
-//! The set is the reference's own: pin, rename, fork, archive, copy the id.
-//! Each row carries an icon and, where a real accelerator exists, its keys - a
-//! hint is only drawn when pressing those keys does the same thing, which is why
-//! the actions below are bound in `ui::bind_global_actions`.
 
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::*;
@@ -26,11 +21,6 @@ pub(crate) const FORK_KEYS: &str = "\u{2325}\u{2318}F";
 pub(crate) const ARCHIVE_KEYS: &str = "\u{21e7}\u{2318}A";
 
 /// One menu row: leading glyph, label, trailing accelerator.
-///
-/// A plain `PopupMenuItem::new` cannot carry the trailing keys - the kit's item
-/// has a label and an icon slot and nothing else - so a row with an accelerator
-/// is an element. Rows without one still use the element form so every line in
-/// the menu shares one baseline.
 fn action_row(
     selector: &'static str,
     icon_name: IconName,
@@ -142,10 +132,6 @@ pub(crate) fn session_items(
                 this.fork_session_at(&fork_id, cx);
             });
         }),
-        // The archive cell is the one that changes with the row: an archived chat
-        // cannot be archived again, so the same slot offers the way back. It
-        // carries no accelerator because none is bound to unarchiving - a hint is
-        // only drawn when pressing those keys does the same thing.
         if archived {
             action_row(
                 "session-menu-unarchive",
@@ -184,9 +170,6 @@ pub(crate) fn session_items(
                 this.copy_session_id(&copy_id, cx);
             });
         }),
-        // A rule, then the one action that cannot be undone: archive keeps the
-        // transcript, this deletes it, and the reference separates the two kinds
-        // so a reader cannot pick the wrong one by muscle memory.
         PopupMenuItem::separator(),
         action_row_danger(
             "session-menu-delete",

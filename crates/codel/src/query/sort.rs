@@ -14,9 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
-// ─────────────────────────────────────────────────────────────────────────────
 // SortField
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// A single sort criterion.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -43,18 +41,6 @@ pub struct SortField {
     pub unmapped_type: Option<String>,
     /// ES `numeric_type`: force the numeric type the sort VALUES are produced
     /// in, independently of how the field is mapped in each index.
-    ///
-    /// This is what makes a cross-index sort over a field mapped `date` in one
-    /// index and `date_nanos` in another comparable at all: without it ES (and
-    /// xerj) compares the raw longs, so an epoch-nanosecond key always sorts
-    /// above every epoch-millisecond key rather than interleaving with it
-    /// (`search/240_date_nanos.yml` pins exactly that default). xerj implements
-    /// the two date values — `date` pins the sort to epoch-MILLISECONDS,
-    /// `date_nanos` to epoch-NANOSECONDS, for every participating index (#889).
-    ///
-    /// `long` / `double` are parsed and then ignored: xerj already compares
-    /// numeric sort keys as `f64`, so there is nothing to convert. Unlike ES,
-    /// xerj does not reject `numeric_type` on a non-numeric field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub numeric_type: Option<String>,
 }
@@ -97,9 +83,7 @@ impl SortField {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // SortOrder
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Sort direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -122,15 +106,9 @@ impl SortOrder {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // SortMode
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// How to handle multi-valued fields in sort comparisons.
-///
-/// ES documentation: when a document has multiple values for the sort field,
-/// the engine picks one representative value for the comparison according to
-/// this mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SortMode {
@@ -169,13 +147,6 @@ impl SortMode {
 
 /// Reduce a (possibly multi-valued) sort field value to the single
 /// representative value ES would compare, per the sort `mode` and `order`.
-///
-/// A non-array value is returned unchanged. `null` array entries are ignored
-/// (ES skips them when selecting the representative); an array that is empty or
-/// all-null reduces to `Null`, so the request's `missing` policy governs it.
-/// `min`/`max` use the same numbers-then-strings ordering as the sort
-/// comparator; `avg`/`sum`/`median` are numeric-only (non-numeric entries are
-/// ignored, matching ES, which rejects them at mapping time).
 pub fn reduce_sort_value(
     raw: &serde_json::Value,
     order: SortOrder,
@@ -231,18 +202,9 @@ pub fn reduce_sort_value(
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // SortMissing
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Where to place documents that are missing the sort field.
-///
-/// Hand-rolled serialization: the default `#[serde(untagged)]` treatment
-/// collapses the two unit variants (`Last` / `First`) to `null` on the
-/// wire, which made the query cache hash the same bytes for
-/// `missing:"_last"` and `missing:"_first"`. That caused
-/// `search/630_format_sort_missing_dates.yml` to serve a stale
-/// missing-Last result to a subsequent missing-First request.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum SortMissing {
     /// Documents missing the field sort last (default).
@@ -275,17 +237,10 @@ impl<'de> Deserialize<'de> for SortMissing {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Sort key extraction helpers (used by executor)
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Compare two sort-key arrays lexicographically, respecting each field's
 /// `SortOrder`.
-///
-/// Used by the executor's top-K heap to determine document ranking.
-///
-/// Returns `std::cmp::Ordering` — the caller decides whether to keep or
-/// discard the candidate document based on its heap position.
 pub fn compare_sort_keys(
     a: &[serde_json::Value],
     b: &[serde_json::Value],
@@ -294,11 +249,6 @@ pub fn compare_sort_keys(
     for (i, field) in fields.iter().enumerate() {
         let av = a.get(i).unwrap_or(&serde_json::Value::Null);
         let bv = b.get(i).unwrap_or(&serde_json::Value::Null);
-        // ES `missing: _last` / `_first` is direction-stable: missing
-        // values stay at the end (or start) regardless of asc/desc on
-        // non-null values. Compute the directional comparison only on
-        // non-null pairs and let the missing-policy short-circuit drive
-        // null placement directly.
         let cmp = match (av, bv) {
             (serde_json::Value::Null, serde_json::Value::Null) => std::cmp::Ordering::Equal,
             (serde_json::Value::Null, _) => match field.missing {
@@ -342,9 +292,6 @@ pub fn compare_sort_keys(
 }
 
 /// Compare two JSON values for sort purposes.
-///
-/// Null / missing values are handled per `missing` policy; non-null values
-/// follow a consistent total order: numbers < strings < everything else.
 fn compare_values(
     a: &serde_json::Value,
     b: &serde_json::Value,

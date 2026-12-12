@@ -1,8 +1,4 @@
 //! The audit counters folded from a session's stored transcript.
-//!
-//! The window and the Host each own a copy of the same session document, so the
-//! counting rule lives here once. Both call it after a turn is committed; the
-//! `upto` row makes a second call count only rows that are new.
 
 use crate::model::{Role, Session};
 

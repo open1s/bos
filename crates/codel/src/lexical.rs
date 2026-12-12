@@ -1,18 +1,4 @@
 //! BM25 lexical index over unit tokens.
-//!
-//! The index is keyed by the stable [`UnitRef::key`](crate::model::UnitRef)
-//! string, so a hit can be mapped back to the unit table without a second
-//! identity scheme. Text is tokenized by
-//! [`tokenize`], which runs xerj's `code` analyzer
-//! (Unicode word boundaries, then the word-delimiter split on camel-case,
-//! acronym and letter/digit boundaries). A query term with no exact posting
-//! expands to the vocabulary terms that start with it, so a partial identifier
-//! still retrieves.
-//!
-//! Scoring is Okapi BM25 over per-unit term frequencies, computed by the
-//! [`Bm25Scorer`] codel clones from xerj, so the constants and the formula are
-//! upstream's. Nothing here executes workspace code, calls an external
-//! service, or stores the text it indexes beyond the postings it derives.
 
 use std::collections::BTreeMap;
 
@@ -125,9 +111,6 @@ impl LexicalIndex {
     }
 
     /// Replace the indexed text of `key`.
-    ///
-    /// Re-indexing the same key removes its previous postings first, so an
-    /// incremental update never leaves stale terms behind.
     pub fn upsert(&mut self, key: &str, text: &str) {
         self.remove(key);
         let tokens = tokenize(text);
@@ -153,9 +136,6 @@ impl LexicalIndex {
     }
 
     /// Drop `key` and all of its postings.
-    ///
-    /// Only the terms this unit wrote are visited, so removal stays
-    /// proportional to the unit's own text rather than to the vocabulary.
     pub fn remove(&mut self, key: &str) {
         let Some(length) = self.lengths.remove(key) else {
             return;
@@ -176,9 +156,6 @@ impl LexicalIndex {
     }
 
     /// Inverse document frequency of one term.
-    ///
-    /// Scored by the cloned [`Bm25Scorer`], so the formula is xerj's
-    /// (Elasticsearch's `BM25Similarity`), not a local restatement of it.
     #[must_use]
     pub fn idf(&self, term: &str) -> f32 {
         if self.lengths.is_empty() {
@@ -201,14 +178,6 @@ impl LexicalIndex {
     }
 
     /// Indexed terms a query term matches.
-    ///
-    /// An exact hit wins, so a query never changes meaning because a longer
-    /// neighbour exists. A term with no exact hit expands to the terms that
-    /// start with it — the FST prefix scan a search engine does — because
-    /// callers ask for half-remembered identifiers (`retriev`, `chunk_id`)
-    /// rather than dictionary words. Expansion is lexicographically bounded by
-    /// [`MAX_PREFIX_EXPANSIONS`] and needs [`MIN_PREFIX_LEN`] bytes, so a query
-    /// over a large vocabulary stays cheap and predictable.
     fn match_terms(&self, term: &str) -> Vec<&str> {
         if let Some((exact, _)) = self.postings.get_key_value(term) {
             return vec![exact.as_str()];
@@ -227,15 +196,6 @@ impl LexicalIndex {
     }
 
     /// Rank every unit matching the query.
-    ///
-    /// A query *word* scores the best contribution among the indexed terms it
-    /// matches (`Self::match_terms`), so prefix expansion never multiplies a
-    /// word's weight. The sub-words of one word are alternatives for that word
-    /// and all of them must occur — `bm25` is `bm` and `25`, not any unit that
-    /// happens to contain `25` — while distinct words are combined as
-    /// alternatives, which is what makes a multi-word query retrieval rather
-    /// than an AND filter. Ties are broken by unit key, so the ranking is
-    /// deterministic for a given index generation.
     #[must_use]
     pub fn search(&self, text: &str) -> Vec<LexicalHit> {
         let words = tokenize_runs(text);
@@ -353,9 +313,6 @@ mod tests {
         let hits = index().search("hybrid retriever");
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().all(|hit| hit.key != "c"));
-        // `b` mentions `hybrid` twice and `retriever` once; `a` mentions
-        // `hybrid` and `retriever` once each, and `b` is shorter per token
-        // because `a` repeats `build`/`index`.
         assert_eq!(hits[0].key, "b");
         assert_eq!(hits[0].matched_terms, vec!["hybrid", "retriever"]);
     }

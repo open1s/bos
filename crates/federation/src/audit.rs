@@ -1,10 +1,4 @@
 //! Federation audit records.
-//!
-//! One record per cross-node operation, on each side that made a decision.
-//! A record carries who, what operation, which capability, and the outcome —
-//! never the arguments, the result, or a secret. The caller's record and the
-//! provider's record are different rows, because the two decisions are
-//! different decisions.
 
 use std::sync::{Arc, Mutex};
 
@@ -131,11 +125,6 @@ impl FederationEvent {
     }
 
     /// Name the lease and the stream attempt a resource event is about.
-    ///
-    /// The subject becomes [`stream_subject`]. A stream open is a distinct
-    /// generation even when it reuses a lease id, so the caller's cancellation
-    /// record and the provider's terminal record for one stream correlate on
-    /// this value, and an older attempt never reads as the live one.
     pub fn with_stream_subject(mut self, lease: impl std::fmt::Display, attempt: u64) -> Self {
         self.subject = Some(stream_subject(lease, attempt));
         self
@@ -155,30 +144,11 @@ impl FederationEvent {
 }
 
 /// The correlated audit subject of one resource stream: `<lease>#attempt=<n>`.
-///
-/// The same value is used by the caller's resource records and the provider's,
-/// so the two sides of one stream attempt can be joined.
 pub fn stream_subject(lease: impl std::fmt::Display, attempt: u64) -> String {
     format!("{lease}#attempt={attempt}")
 }
 
 /// How a dropped resource stream's cancellation is accounted for.
-///
-/// Dropping a caller-side stream sends a best-effort `Cancel` for its exact
-/// (lease, attempt). The provider does not acknowledge a cancel, so the
-/// strongest fact available when the drop settles is whether the peer's
-/// transport accepted the signed frame:
-///
-/// - [CancelConfirmation::Confirmed] means the cancel frame left this node.
-///   The provider's own terminal record carries the same `lease#attempt=N`
-///   subject, so the two records can be tied together.
-/// - [CancelConfirmation::Unconfirmed] means the frame was not accepted (no
-///   runtime, an unreachable peer, or a send that did not complete at drop
-///   time), so the provider's outcome is unknown and is recorded as such. It is
-///   never recorded as "the producer stopped".
-///
-/// The choice is deterministic: it is derived from the transport's acceptance
-/// of the frame, not from timing or from a later inference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CancelConfirmation {

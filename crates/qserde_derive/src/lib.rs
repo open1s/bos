@@ -1,7 +1,4 @@
 //! Attribute macros that add rkyv archive support to qserde types.
-//!
-//! [`Archive`] points the derived rkyv impls at the rkyv re-export inside the
-//! qserde crate, so downstream crates depend only on qserde.
 #![warn(missing_docs)]
 
 use proc_macro::TokenStream;
@@ -80,8 +77,6 @@ impl Parse for ArchiveArgs {
 #[allow(non_snake_case)]
 #[proc_macro_attribute]
 /// Derive rkyv `Archive`, `Serialize`, and `Deserialize` for a type.
-///
-/// Accepts `crate`/`crate_path` and `rkyv`/`rkyv_path` arguments.
 pub fn Archive(attr: TokenStream, item: TokenStream) -> TokenStream {
     expand(attr, item)
 }
@@ -122,9 +117,6 @@ fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     let rkyv_path = args
         .rkyv_path
         .unwrap_or_else(|| syn::parse_quote!(#crate_path::rkyv));
-    // Only suppress the injected path when the user already pinned one. Other
-    // rkyv arguments (derive, compare, archive_bounds, ...) still need the
-    // generated impls to resolve rkyv through qserde.
     let maybe_rkyv_attr = if has_crate_attr {
         quote! {}
     } else {
@@ -146,10 +138,6 @@ fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// Whether the item already pins rkyv's crate path in a crate argument.
-///
-/// Other rkyv arguments (derive, compare, archive_bounds, ...) must not
-/// suppress the crate path injected by this macro, otherwise a downstream crate
-/// that only depends on qserde fails to resolve the bare rkyv path.
 fn item_has_rkyv_crate_attr(item: &Item) -> bool {
     let attrs: &[Attribute] = match item {
         Item::Struct(item) => &item.attrs,

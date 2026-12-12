@@ -472,12 +472,6 @@ fn load_file_config(path: &str) -> Result<Option<RexFileConfig>, String> {
 /// Load `BusConfig` from the standard bos config discovery paths
 /// (`~/.bos/conf/config.toml`, `./bos/conf/`, etc.). The `[bus]` section
 /// provides `mode`, `connect`, `listen`, `peer`.
-///
-/// Falls back to `BusConfig::default()` (peer mode) when no bus config is
-/// found or when it can't be parsed. For local development, automatically
-/// adds `connect` to `tcp/127.0.0.1:7447` (zenohd default) when no
-/// `listen` or `connect` is configured — peers find each other through
-/// the router.
 fn load_bus_config_from_discovery() -> Result<BusConfig, String> {
     let mut loader = config::ConfigLoader::new().discover();
     let value = loader
@@ -917,9 +911,6 @@ async fn serve(
             }
         });
 
-        // Peer-loss detection: remove vnodes for peers that haven't announced
-        // within PEER_LOST_SECS. Re-announce interval is 5s, so 15s gives
-        // reasonable tolerance for temporary delays.
         const PEER_LOST_SECS: u64 = 15;
         let cleanup_mgr = mgr_for_discovery.clone();
         let cleanup_ls = last_seen.clone();
@@ -929,9 +920,6 @@ async fn serve(
             loop {
                 interval.tick().await;
                 let now = Instant::now();
-                // Collect under the lock, then drop it before any I/O:
-                // deregister/remove are awaits, and holding the `last_seen`
-                // write guard across them stalls every announcement handler.
                 let stale: Vec<(String, Instant)> = {
                     let ls = cleanup_ls.read().await;
                     ls.iter()

@@ -1,11 +1,4 @@
 //! The external-process runtime: JSON-RPC 2.0 over stdin/stdout.
-//!
-//! A process package is the right shape for a language service, an MCP-style
-//! server or an integration with dependencies that cannot live in wasm. The
-//! host starts the executable with a cleared environment, a package-root
-//! working directory, piped stdio and a deadline; it never goes through a
-//! shell. The wire is one JSON object per line, with an explicit initialize
-//! handshake and a tools/call request whose result is the tool's JSON value.
 
 use std::collections::{BTreeMap, VecDeque};
 #[cfg(unix)]
@@ -79,17 +72,7 @@ impl Drop for ProcessSession {
 
 impl ProcessSession {
     /// Terminate the direct child and its process group.
-    ///
-    /// Explicit shutdown and Drop share this one contract: a timed-out or
-    /// broken exchange discards the session, and dropping it must not leave the
-    /// child's descendants behind. On Unix the child called setpgid(0, 0), so
-    /// the captured pid is the group id. While the child is still alive its pid
-    /// cannot be recycled, so the group is safe to signal; once it exited, the
-    /// group is signalled only when no live process owns that pid.
     fn terminate(&mut self) {
-        // One contract on every host: terminate the whole ownership boundary
-        // (group / job), bounded, then reap the root. The old Windows path
-        // killed only the direct child and left descendants running (#316).
         let confirmed = self.owner.kill(Duration::from_millis(200));
         if !confirmed {
             log::warn!(
@@ -266,9 +249,6 @@ impl ProcessSession {
 }
 
 /// Attach the child's recent stderr to a protocol failure.
-///
-/// "process closed stdout before answering" is true but not actionable; the
-/// line the interpreter printed on stderr is what names the cause.
 fn with_stderr_tail(error: ExtensionError, tail: &StdMutex<VecDeque<String>>) -> ExtensionError {
     let lines = {
         let tail = tail.lock().expect("stderr tail lock");
@@ -296,10 +276,6 @@ const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 const MEMORY_SAMPLE_RETRIES: u32 = 8;
 
 /// A live memory watchdog.
-///
-/// The sampler runs on its own thread, not a Tokio worker: sampling calls
-/// procfs or forks ps, which must never block an executor. Stopping only
-/// signals the flag; the thread exits at its next tick.
 #[cfg(unix)]
 pub(crate) struct MemoryWatchdog {
     stop: Arc<AtomicBool>,
@@ -324,12 +300,6 @@ impl Drop for MemoryWatchdog {
 }
 
 /// Kill a child whose resident memory exceeds its manifest ceiling.
-///
-/// RLIMIT_AS is not honoured by macOS, so the host samples RSS and sends
-/// SIGKILL itself; Linux keeps the rlimit as the first line and the sampler as
-/// the same backstop. The sampler is bound to the child's start-time identity,
-/// so a pid recycled after the child exits is never signalled, and a sampling
-/// failure that persists while the child is alive terminates it (fail closed).
 #[cfg(unix)]
 pub(crate) fn spawn_memory_watchdog(
     pid: u32,
@@ -433,9 +403,6 @@ pub(crate) fn child_identity(pid: u32) -> Option<String> {
 }
 
 /// The start time (field 22) in a /proc/<pid>/stat line.
-///
-/// The comm field may contain spaces and parentheses, so the parse starts after
-/// the last ')' rather than splitting from the beginning.
 #[cfg(any(target_os = "linux", test))]
 fn stat_start_time(text: &str) -> Option<u64> {
     let close = text.rfind(')')?;
@@ -445,9 +412,6 @@ fn stat_start_time(text: &str) -> Option<u64> {
 }
 
 /// Resident bytes from a Linux statm line.
-///
-/// Field 1 is total virtual pages; only field 2 is resident memory, and the
-/// page size is the system's, not a hard-coded 4 KiB.
 #[cfg(any(target_os = "linux", test))]
 fn statm_rss_bytes(text: &str, page_size: u64) -> Option<u64> {
     let pages: u64 = text.split_whitespace().nth(1)?.parse().ok()?;
@@ -503,23 +467,6 @@ fn process_rss_bytes(pid: u32) -> Option<u64> {
 }
 
 /// The child-side hook that installs the manifest's resource ceilings.
-///
-/// RLIMIT_AS bounds virtual address space (not RSS), RLIMIT_NOFILE limits
-/// descriptor exhaustion, and RLIMIT_CPU is deliberately left unlimited:
-/// `max_execution_ms` is a per-call wall-clock deadline, and deriving a
-/// process-lifetime CPU budget from it killed long-lived language servers after
-/// a few calls. The per-call deadline is enforced by the host. Every requested
-/// limit and the process-group setup are mandatory: a failure aborts exec
-/// rather than launching a child with weaker-than-requested restrictions.
-///
-/// The host builds two kinds of command - tokio's for the process runtime and
-/// the standard library's for the MCP client - and `pre_exec` is spelled the
-/// same on both but they are unrelated types. The closures therefore live here
-/// once, and each caller registers one on its own command.
-/// The resource argument's integer type. glibc declares it as `unsigned int`
-/// and types the RLIMIT_* constants the same way, while macOS and musl use
-/// `int`. Naming the platform's type keeps the constants, the libc function
-/// pointer and the test hooks in agreement without a cast at every call.
 #[cfg(all(unix, target_env = "gnu"))]
 type RlimitResource = libc::c_uint;
 #[cfg(all(unix, not(target_env = "gnu")))]
@@ -552,10 +499,6 @@ unsafe fn apply_unix_limits(
         }
     }
 
-    // `max_execution_ms` is a per-call wall-clock ceiling, not a lifetime CPU
-    // budget. Deriving RLIMIT_CPU from it killed a long-lived language server
-    // after a handful of calls, so the lifetime CPU limit stays unlimited; the
-    // host already enforces the per-call deadline.
     let _ = cpu;
     let cpu = libc::RLIM_INFINITY;
     let cpu_limit = libc::rlimit {
@@ -1039,9 +982,6 @@ impl ProcessRuntime {
                 Err(error)
             }
             Err(error) => {
-                // A timed-out or broken exchange leaves the pipe in an unknown
-                // state, so the next call starts a fresh process instead of
-                // reading a response that belongs to the previous call.
                 *guard = None;
                 Err(error)
             }
@@ -1149,9 +1089,6 @@ impl ProcessRuntime {
         for (key, value) in &self.env {
             command.env(key, value);
         }
-        // Windows: create the child SUSPENDED so it cannot spawn a descendant
-        // before it is inside the kill-on-close job; adopt_suspended assigns
-        // and resumes it, failing closed if the boundary cannot be built.
         #[cfg(windows)]
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
         let mut child = command.spawn().map_err(|source| ExtensionError::Io {
@@ -1239,9 +1176,6 @@ impl ProcessRuntime {
                             tail.push_back(line);
                         }
                         Ok(StderrLine::TooLong) => {
-                            // An over-long line must not stop the reader: the
-                            // child keeps writing, and a discarded pipe turns
-                            // every later write into a broken-pipe failure.
                             log::warn!(
                                 target: "bsh::extension",
                                 "{extension} stderr line exceeded 64 KiB; discarding it"
@@ -1344,9 +1278,6 @@ impl Runtime for ProcessRuntime {
 
     async fn activate(&self) -> Result<(), ExtensionError> {
         self.ensure_live()?;
-        // On-demand packages still start on their first call, because nothing
-        // calls activate for them. An on-startup package is warmed by the host
-        // right after load, and this is the one place the child is spawned.
         let mut guard = self.session.lock().await;
         if guard.is_none() {
             *guard = Some(self.start_with_retry().await?);
@@ -1419,10 +1350,6 @@ impl Runtime for ProcessRuntime {
                 &self.extension,
             )
             .await;
-        // A command obeys the same rules as a tool call: a ceiling on the
-        // result and a fresh process after a broken exchange. Returning the
-        // request directly left a timed-out response on the pipe for the next
-        // tools/call to skip.
         match result {
             Ok(value) => {
                 let bytes = serde_json::to_vec(&value)

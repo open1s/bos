@@ -1,32 +1,5 @@
 //! The terminal's painting vocabulary: what a row is *about*, and how it is drawn.
-//!
-//! The hues are the concept's own (`docs/tui/assets/bsh-tui-workspace.svg`):
-//! the navy page, the muted metadata, the four status inks and the violet brand
-//! mark, read cell for cell into [`ink`]. A terminal that reports true colour
-//! paints exactly those hexes; every other terminal gets the nearest of its own
-//! sixteen slots, and every distinct meaning also carries a shape - a bold
-//! label, dim metadata, a filled selection - so a terminal without colour loses
-//! the hue and nothing else.
-//!
-//! [`Painter`] is the one place a row of text becomes styled spans. The markers
-//! it classifies ([`MARKERS`]) are this client's own: a transcript row always
-//! begins with the prefix, glyph or verdict the client wrote for it, never with
-//! text a model or a tool printed, because every wrapped row writes its prefix
-//! first. That is what makes "which rows are a tool call" a closed question
-//! answered once here instead of guessed at each call site.
-//!
-//! The footer's own vocabulary lives here too ([`Footer`], [`footer_text`]): a
-//! frame gives it one row, so it spends that row on the keys the reader needs
-//! in the state they are in, and drops a group rather than cutting one in half.
-//!
-//! The activity spinner lives here for the same reason the tones do: a row that
-//! is *running* is a meaning every renderer has to draw the same way, and the
-//! ten braille frames are that meaning's animation.
 
-// The vocabulary is complete before every consumer lands: the shell pane paints
-// through this module, and the frame's header/footer rows switch to it one at a
-// time. Until they do, part of it is unused. The allow stays scoped to this
-// file; code outside it still has to be wired to be accepted.
 #![allow(dead_code)]
 
 use std::borrow::Cow;
@@ -35,11 +8,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 /// The concept's ink, cell for cell.
-///
-/// These are the mock's own hexes - the navy page, the raised panel, the fill a
-/// chosen row wears, the muted metadata and the four status hues - so the
-/// terminal and the desktop concept are the same palette rather than two
-/// approximations of one idea.
 pub(crate) mod ink {
     use ratatui::style::Color;
 
@@ -83,9 +51,6 @@ pub(crate) mod ink {
 }
 
 /// What one row of the frame is about.
-///
-/// These are meanings, not colours: [`Skin::style`] is the only place a tone
-/// becomes a hue, so a theme change never has to walk the renderers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tone {
     /// Assistant prose, pane bodies: the concept's text ink.
@@ -158,12 +123,6 @@ pub(crate) struct Skin {
 }
 
 /// How much colour the reader's terminal was promised.
-///
-/// The concept paints in hexes, so a terminal that says it takes twenty-four
-/// bits paints them. One that only names slots gets the nearest of its sixteen,
-/// and one that takes nothing keeps the shapes - which is the same ladder the
-/// spec asks for, with the concept's palette at the top of it rather than a
-/// guess at the reader's profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Colour {
     /// `NO_COLOR`, or a terminal that would draw the escapes as text.
@@ -176,13 +135,6 @@ enum Colour {
 
 impl Skin {
     /// Detect the reader's preferences once, before the first frame.
-    ///
-    /// `NO_COLOR` wins over everything: its own rule is that any non-empty
-    /// value asks for no colour. A `dumb` terminal draws escape sequences as
-    /// text, so it is asked for none either. Below that, true colour is only
-    /// taken when the terminal says so in `COLORTERM` - the one variable the
-    /// ecosystem set for exactly this question - so a terminal that says
-    /// nothing gets the slots its profile is certain to have.
     pub(crate) fn detect() -> Self {
         let read =
             |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
@@ -194,11 +146,6 @@ impl Skin {
     }
 
     /// Whether this terminal takes twenty-four-bit colour.
-    ///
-    /// The one question the picture preview asks the skin: a photograph painted
-    /// from its own pixels and the same photograph as a ramp of shades are the
-    /// same shape, and only the terminal's own answer says which of them it can
-    /// draw.
     pub(crate) fn true_colour(self) -> bool {
         matches!(self.colour, Colour::True)
     }
@@ -310,17 +257,11 @@ impl Skin {
     }
 
     /// One inline run's style: the row's tone plus what the run's mark named.
-    ///
-    /// `base` is the tone already resolved for the row, so emphasis inside a
-    /// patch row or a failure stays the colour that row claimed.
     fn marked(&self, base: Style, mark: Inline) -> Style {
         match mark {
             Inline::Plain => base,
             Inline::Strong => base.add_modifier(Modifier::BOLD),
             Inline::Emphasis => base.add_modifier(Modifier::ITALIC),
-            // Inline code takes the concept's violet, the one hue no meaning in
-            // this vocabulary claims; a profile without colour keeps the weight
-            // instead, so the distinction survives a monochrome screen.
             Inline::Code => match self.colour {
                 Colour::None => base.add_modifier(Modifier::BOLD),
                 _ => self.hue(ink::VIOLET, Color::Magenta, base),
@@ -333,9 +274,6 @@ impl Skin {
         let plain = Style::default();
         let bold = plain.add_modifier(Modifier::BOLD);
         match tone {
-            // Prose is the concept's text ink. On the sixteen-slot path the
-            // reader's own foreground is the closest thing their profile has to
-            // it, so nothing is pinned.
             Tone::Body => match self.colour {
                 Colour::True => plain.fg(ink::TEXT),
                 _ => plain,
@@ -361,18 +299,12 @@ impl Skin {
                 Colour::Ansi => plain.fg(Color::Gray),
                 Colour::None => plain.add_modifier(Modifier::DIM),
             },
-            // The reader's own turn wears the mock's violet: the colour its
-            // avatar carries, so a speaker is recognised before the label is
-            // read.
             Tone::User => self.hue(ink::VIOLET, Color::Magenta, bold),
             Tone::Ok => self.hue(ink::GREEN, Color::Green, bold),
             Tone::Warn => self.hue(ink::AMBER, Color::Yellow, bold),
             Tone::Error => self.hue(ink::RED, Color::Red, bold),
             Tone::Add => self.hue(ink::GREEN, Color::Green, plain),
             Tone::Remove => self.hue(ink::RED, Color::Red, plain),
-            // The row the reader is on is the mock's chosen nav row: text on
-            // the raised fill. Without colour it is the reverse block every
-            // terminal has, so the meaning never depends on the fill.
             Tone::Select => match self.colour {
                 Colour::True => plain
                     .fg(ink::TEXT)
@@ -488,20 +420,12 @@ impl Skin {
 }
 
 /// The leading markers this client writes, with the tones they claim.
-///
-/// `(marker, head, rest)`: the marker's own span, then the row's remaining
-/// span. A marker is matched at column zero only, in this order, and the
-/// longest-looking entries come first because each one starts differently.
 const MARKERS: &[(&str, Tone, Tone)] = &[
     // Speakers of the timeline. `App::transcript_lines` writes these first,
     // through `wrap`, so message text can never reach column zero.
     ("you › ", Tone::User, Tone::Body),
     ("bsh › ", Tone::Accent, Tone::Body),
     ("checkpoint › ", Tone::Muted, Tone::Muted),
-    // A message's fenced block. The corners and the gutter recede so the code
-    // between them stays in the terminal's own foreground: the gutter says
-    // "this is one block", the code is the content. The bare gutter row is a
-    // blank line inside the block, which is still inside it.
     ("╭ ", Tone::Muted, Tone::Muted),
     ("╭", Tone::Muted, Tone::Muted),
     ("╰", Tone::Muted, Tone::Muted),
@@ -532,10 +456,6 @@ const MARKERS: &[(&str, Tone, Tone)] = &[
 ];
 
 /// The frames of the activity spinner: one complete turn, ten cells of braille.
-///
-/// Braille is the terminal's densest dial - every glyph is exactly one cell, so
-/// a spinner never changes a row's width - and the frame rate this client
-/// already repaints at makes one turn a little under a second.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// The spinner's frame at `tick`, for every row that says "still running".
@@ -545,9 +465,6 @@ pub(crate) fn spinner(tick: u64) -> &'static str {
 
 /// The width of a leading spinner frame and its space, when a row opens with
 /// one.
-///
-/// A running call draws its verdict as the animation itself, so the row is the
-/// warning tone the static `⚙` marker would have claimed rather than prose.
 fn spinner_marker(text: &str) -> Option<usize> {
     SPINNER.iter().find_map(|frame| {
         text.strip_prefix(frame)
@@ -557,11 +474,6 @@ fn spinner_marker(text: &str) -> Option<usize> {
 }
 
 /// One frame's painter: the skin, and the tone an indented row continues.
-///
-/// A wrapped row's continuation is two spaces and the text, so it has no
-/// marker of its own. The painter remembers the tone the verdict above it
-/// handed down - a failure's rows stay red, a patch's rows stay green - and
-/// forgets it when the next row is a whole different part of the document.
 pub(crate) struct Painter {
     skin: Skin,
     carry: Tone,
@@ -601,9 +513,6 @@ impl Painter {
 
     /// One row assembled from several painted runs: the frame's header chips,
     /// a column's title, the footer's keys and its live facts.
-    ///
-    /// A run carries its own tone, so the caller decides what each part of the
-    /// row *is* where it writes it, and the row itself carries no meaning.
     pub(crate) fn runs(&mut self, runs: &[(String, Tone)]) -> Line<'static> {
         self.carry = Tone::Body;
         let spans: Vec<Span<'static>> = runs
@@ -642,13 +551,7 @@ impl Painter {
     }
 
     /// Split `text` after `mark` characters and paint the two spans apart.
-    ///
-    /// The head is the row's own marker; the body is the row's content, so it
-    /// is the body that carries its inline marks through [`Painter::prose`].
     fn spans(&self, text: &str, mark: usize, head: Tone, rest: Tone) -> Line<'static> {
-        // A row is one row: text that arrived with a line break in it - a
-        // session title taken from a message, a tool's own output - is drawn on
-        // the row it was given rather than moving the terminal's cursor.
         let flat = flatten(text);
         let text: &str = flat.as_ref();
         let head_style = self.skin.style(head);
@@ -689,10 +592,6 @@ impl Painter {
 }
 
 /// One row's text with the characters a row cannot carry.
-///
-/// A newline or a tab in a title would move the terminal's cursor and paint the
-/// rest of the frame into the wrong cells, so each control character becomes a
-/// space; every other character is kept exactly as written.
 pub(crate) fn flatten(text: &str) -> Cow<'_, str> {
     if !text.chars().any(char::is_control) {
         return Cow::Borrowed(text);
@@ -716,9 +615,6 @@ fn marks_up(text: &str) -> bool {
 }
 
 /// How one run of a row is marked up.
-///
-/// These are the marks the desktop's renderer resolves into weight and a code
-/// treatment, so the words between them are the content and the marks are not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Inline {
     /// No marks: the words are the row.
@@ -732,15 +628,6 @@ enum Inline {
 }
 
 /// Split one run of a row into the parts its inline marks name.
-///
-/// A terminal has weight and italic in every profile, and one hue to spare for
-/// the code treatment, so markdown's three inline marks become three
-/// distinctions here instead of three pairs of literal characters.
-///
-/// Only a matched pair counts, and (outside code) neither side may sit against
-/// a space: `2 * 3 * 4` is arithmetic, not emphasis, and an unclosed mark stays
-/// the text it was. Underscores are left alone on purpose - an answer about
-/// `snake_case_names` must not lose a word to a rule its writer never meant.
 fn inline(text: &str) -> Vec<(&str, Inline)> {
     let mut runs: Vec<(&str, Inline)> = Vec::new();
     // Where the run of unmarked text being collected starts.
@@ -817,10 +704,6 @@ fn closing(text: &str, from: usize, delimiter: &str) -> Option<usize> {
 }
 
 /// The tone a row hands down to its indented continuation.
-///
-/// Only the tones that own a whole block carry: a failure's text, a patch's
-/// rows. A speaker's label does not, because the prose under it is the body
-/// every other row is drawn in.
 fn carried(rest: Tone) -> Tone {
     match rest {
         Tone::Error | Tone::Add | Tone::Remove => rest,
@@ -834,10 +717,6 @@ fn is_rule(text: &str) -> bool {
 }
 
 /// What the footer answers to: the state the reader is in.
-///
-/// The frame gives the footer one row. Which keys matter then depends entirely
-/// on whether a turn is running, a question is waiting, or a pane has taken
-/// the body - the same reason a desktop status bar swaps its hints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Footer {
     /// Nothing is waiting: the ordinary editor.
@@ -857,11 +736,6 @@ pub(crate) enum Footer {
 }
 
 /// The keys the footer offers, in the order it should spend its row.
-///
-/// Ordered by how often a reader needs them: the send keys, then the two
-/// triggers, then the way out, then everything a reader reaches for once they
-/// are at home in the interface. A frame narrower than this row keeps the
-/// prefix that fits, so the order is the whole design.
 const KEYS: &[&str] = &[
     "Enter send",
     "Shift-Enter newline",
@@ -882,10 +756,6 @@ const KEYS: &[&str] = &[
 /// The groups a state puts ahead of [`KEYS`].
 fn footer_groups(footer: Footer) -> &'static [&'static str] {
     match footer {
-        // Idle leads with the gestures a reader at rest needs: walking the
-        // frame and the way out. Stopping a running turn has its own state -
-        // `Footer::Busy` leads with "^C stops the turn" - and the chord is the
-        // configurable cancel binding, so this row does not repeat it.
         Footer::Idle => &[
             "↑↓ Navigate",
             "Enter Select",
@@ -893,12 +763,6 @@ fn footer_groups(footer: Footer) -> &'static [&'static str] {
             "Ctrl-O rail letters",
             "Alt+V Toggle sidebar",
         ],
-        // The approval is the frame's own warning card; the footer answers
-        // "and what do I press?" without repeating the target, and without
-        // repeating the two chords the card already prints on its rows. A
-        // refusal can carry the reason it was refused - the Host records it
-        // beside the decision - so the note is offered here, where the reader
-        // decides.
         Footer::Approval => &[
             "↑↓ chooses",
             "Enter sends the choice",
@@ -930,11 +794,6 @@ fn footer_key(part: &str) -> &str {
 }
 
 /// The footer for one state, filling `width` cells without cutting a group.
-///
-/// Groups are dropped from the tail, never split: a row that ends in half a
-/// key name would teach the reader nothing and hide the group that was whole.
-/// A width too small for even the first group still says the first thing, cut
-/// with an ellipsis, because an empty footer is worse than a clipped one.
 pub(crate) fn footer_text(footer: Footer, width: usize) -> String {
     let groups = footer_groups(footer);
     if footer == Footer::Idle {
@@ -958,9 +817,6 @@ pub(crate) fn footer_text(footer: Footer, width: usize) -> String {
         return text;
     }
     let mut parts: Vec<&'static str> = groups.to_vec();
-    // A state that already names a chord keeps its own wording: the common
-    // keys repeat what the state's rows just said otherwise, and the row is
-    // the scarce resource.
     for key in KEYS {
         if !groups
             .iter()
@@ -1098,10 +954,6 @@ mod tests {
 
     #[test]
     fn sixteen_slots_keep_the_meaning_a_hex_would_have_carried() {
-        // A terminal without true colour still tells a success from a warning
-        // from a failure: the concept's four status hues land on the four slots
-        // every profile defines, and the reader's own turn keeps the violet
-        // family as magenta.
         let skin = Skin::from_environment(None, Some("xterm-256color"), None);
         assert_eq!(skin.style(Tone::Ok).fg, Some(Color::Green));
         assert_eq!(skin.style(Tone::Warn).fg, Some(Color::Yellow));
@@ -1262,9 +1114,6 @@ mod tests {
     #[test]
     fn a_running_row_animates_in_the_warning_tone() {
         let skin = Skin::plain();
-        // The frame's own answer: a spinner frame is drawn exactly as the
-        // static `⚙` marker is, so a call that is running never changes colour
-        // as the animation turns.
         for tick in 0..20u64 {
             let marker = format!("{} a running call", spinner(tick));
             let mut painted = Painter::new(skin);
@@ -1302,9 +1151,6 @@ mod tests {
 
     #[test]
     fn a_chip_and_a_strong_fact_survive_a_monochrome_screen() {
-        // The header must not depend on the reader's profile having blue: the
-        // chip is a reverse block and the session's name is weight, both of
-        // which every terminal that can draw text already has.
         let chip = Skin::plain().style(Tone::Chip);
         assert!(chip.add_modifier.contains(Modifier::REVERSED));
         assert_eq!(

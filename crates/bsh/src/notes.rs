@@ -1,17 +1,4 @@
 //! File annotations: the comments a reader pins to a workspace's files.
-//!
-//! A note is one reader's remark about a file, anchored either to the whole
-//! file or to a run of lines. Notes live beside the checkout at
-//! `.bsh/annotations.json`, the same convention the workspace settings use,
-//! so they travel with the repository a reader is already annotating instead
-//! of hiding inside this machine's application data.
-//!
-//! Three facts make a note survive the session that wrote it: the anchor line,
-//! the QUOTE of the code it was written against, and the resolved flag. The
-//! line is the fast answer, the quote is the durable one - [`Notes::reanchor`]
-//! moves a note back onto its code after an edit above it shifted every line -
-//! and the flag is the review's own state, so a suggestion that has been dealt
-//! with stops asking for attention without being deleted.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -19,19 +6,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// How many source lines a stored quote keeps.
-///
-/// A note is a remark about a place, not a copy of the file: eight lines is
-/// enough to recognise the place after an edit and to show the comment's
-/// subject in the panel, while the sidecar stays small.
 pub(crate) const QUOTE_LINES: usize = 8;
 
 /// How many bytes a stored quote keeps, before it is cut with an ellipsis.
 pub(crate) const QUOTE_BYTES: usize = 400;
 
 /// One reader's remark about a file.
-///
-/// `line` of `None` anchors the note to the file itself; `Some(n)` anchors it
-/// to the `n`th line, counted from one the way an editor numbers lines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub(crate) struct Note {
     /// The first line the note is pinned to, or none for the file as a whole.
@@ -122,9 +102,6 @@ impl Notes {
     }
 
     /// The notes file's path in the workspace.
-    ///
-    /// One definition, owned here, so the loader, the writer, and the reveal
-    /// paths cannot drift apart.
     pub(crate) fn path(root: &Path) -> PathBuf {
         root.join(".bsh").join("annotations.json")
     }
@@ -142,9 +119,6 @@ impl Notes {
     }
 
     /// Move a file's notes with it.
-    ///
-    /// A rename the reader made in the tree must not orphan the remarks pinned
-    /// to the old path: notes are keyed by that path, so the key moves with it.
     pub(crate) fn rename(&mut self, from: &Path, to: &Path) {
         let from = from.to_string_lossy().to_string();
         let to = to.to_string_lossy().to_string();
@@ -205,16 +179,6 @@ impl Notes {
     }
 
     /// Move a file's notes back onto their code after an edit shifted them.
-    ///
-    /// The line is the anchor a note is FASTEST to use and the first to go
-    /// stale: one inserted line moves every remark below it while the code they
-    /// describe is untouched. The quote is the durable half - the first line of
-    /// the code the reader marked - so it is searched for when the note's own
-    /// line no longer carries it, preferring the occurrence nearest the old
-    /// anchor so two identical lines do not steal each other's remarks.
-    ///
-    /// Returns whether anything moved, so a caller only writes the sidecar when
-    /// there is something new to write.
     pub(crate) fn reanchor(&mut self, rel: &Path, text: &str) -> bool {
         let key = rel.to_string_lossy().to_string();
         let Some(notes) = self.0.get_mut(&key) else {
@@ -273,9 +237,6 @@ fn find_line(text: &str, head: &str, near: usize) -> Option<usize> {
 }
 
 /// The quote stored with a note, cut to [`QUOTE_LINES`] and [`QUOTE_BYTES`].
-///
-/// The quote is taken from the buffer the reader selected in, not from a fresh
-/// read: it has to be the text they were looking at, and the buffer already is.
 pub(crate) fn quote_of(text: &str, from: usize, to: usize) -> String {
     let from = from.max(1);
     let to = to.max(from);
@@ -316,11 +277,6 @@ pub(crate) fn quote_of(text: &str, from: usize, to: usize) -> String {
 }
 
 /// The code a note is about, read from `text` at its CURRENT anchor.
-///
-/// The stored quote is a snapshot; after a re-anchor or an edit the buffer is
-/// the truth, so the excerpt is re-read from it whenever the anchor still
-/// resolves. A note with no anchor, or whose lines are empty, falls back to the
-/// snapshot it was written with.
 pub(crate) fn excerpt(note: &Note, text: &str) -> String {
     let Some(from) = note.line else {
         return String::new();
@@ -335,12 +291,6 @@ pub(crate) fn excerpt(note: &Note, text: &str) -> String {
 }
 
 /// The prompt a file's open remarks become when the reader asks the model.
-///
-/// Resolved remarks are left out: the review asks for what is still wanted, and
-/// a finished remark is history. Each entry names its anchor and carries the
-/// code excerpt, so the model reads the place rather than trusting a line
-/// number that an edit may have moved, and a trailing instruction says what to
-/// do with the list instead of leaving the model to infer it.
 pub(crate) fn review_prompt(rel: &Path, notes: &[Note], text: &str) -> String {
     let open: Vec<&Note> = notes.iter().filter(|note| !note.resolved).collect();
     if open.is_empty() {

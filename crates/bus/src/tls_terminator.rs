@@ -1,10 +1,4 @@
 //! A small TLS terminator in front of a loopback Zenoh listener.
-//!
-//! Zenoh builds its ServerConfig when the listener starts, so a certificate
-//! cannot be replaced under it. This terminator owns the public TLS endpoint,
-//! keeps a reloadable certificate resolver, and forwards plaintext to a
-//! loopback-only Zenoh listener. Existing connections keep running while a new
-//! handshake uses the reloaded certificate.
 
 use std::io::BufReader;
 use std::net::SocketAddr;
@@ -38,9 +32,6 @@ pub struct TerminatorConfig {
 }
 
 /// A running terminator whose certificate can be reloaded.
-///
-/// `Clone` shares the same public endpoint; `tokio_rustls::TlsAcceptor` carries
-/// no `Debug`, so this type does not derive it either.
 #[derive(Clone)]
 pub struct TlsTerminator {
     current: Arc<RwLock<Arc<CertifiedKey>>>,

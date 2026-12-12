@@ -1,23 +1,4 @@
 //! Incremental re-indexing: per-file change detection and graph merge.
-//!
-//! A full build parses every source in the workspace and republishes the whole
-//! graph. That is the right cost for a first build, and the wrong cost for the
-//! one-file edit an editor produces between two tool calls. This module carries
-//! the two pieces an incremental refresh needs, and nothing that reads source:
-//!
-//! * a per-file manifest - path, metadata fingerprint, and the reference and
-//!   relation counters that file contributed - persisted beside the graph, so a
-//!   scan names the files that moved instead of re-reading the tree;
-//! * [`merge_snapshot`], which replaces exactly the affected region of a stored
-//!   graph with the graph a subset build produced, and re-points the unchanged
-//!   edges that pointed at declarations whose identity moved inside a changed
-//!   file.
-//!
-//! The merge is deliberately conservative about what it cannot know. An edge
-//! from an unchanged file to a declaration inside a changed file is re-attached
-//! only when exactly one declaration in the changed files carries that name and
-//! kind; otherwise it is dropped and counted, because a guess would be worse
-//! than a gap the response reports.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,18 +17,12 @@ use crate::scanner::WorkspaceScanReport;
 use crate::workspace::WorkspaceId;
 
 /// Store metadata key holding the per-file manifest of a generation.
-///
-/// The graph store's metadata is a string map, so the manifest travels with the
-/// graph it describes and is read back by the same load that reads the graph.
 pub const FILE_MANIFEST_KEY: &str = "codel.fileManifest";
 
 /// Schema version of the persisted per-file manifest.
 const FILE_MANIFEST_VERSION: u32 = 1;
 
 /// Most files one incremental pass replaces.
-///
-/// Above this the subset build stops paying for itself: the merge is linear in
-/// the graph, so a change that large is cheaper to answer with a full build.
 pub const MAX_INCREMENTAL_FILES: usize = 256;
 
 /// What one file contributed to the graph, beside its fingerprint.
@@ -102,19 +77,11 @@ pub struct FileManifest {
 
 impl FileManifest {
     /// Encode the manifest for the graph store's metadata map.
-    ///
-    /// # Errors
-    ///
-    /// Returns the serializer's message when the manifest cannot be encoded.
     pub fn to_metadata(&self) -> Result<String, String> {
         serde_json::to_string(self).map_err(|error| format!("file manifest encode failed: {error}"))
     }
 
     /// Decode a manifest written by [`Self::to_metadata`].
-    ///
-    /// Returns `None` for a generation that carries no readable manifest of a
-    /// known version: the caller then rebuilds instead of guessing which files
-    /// changed.
     #[must_use]
     pub fn from_metadata(text: &str) -> Option<Self> {
         let manifest: Self = serde_json::from_str(text).ok()?;
@@ -135,10 +102,6 @@ impl FileManifest {
 }
 
 /// Source fingerprint of one scanned file.
-///
-/// The size and modification time the walk already stat'ed are the change a
-/// rebuild reacts to; a rewrite that preserves both is the one edit this misses,
-/// and an editor has to arrange that on purpose.
 #[must_use]
 pub fn fingerprint_entry(entry: &crate::fs::WorkspaceEntry) -> String {
     let nanos = entry
@@ -220,10 +183,6 @@ pub fn compute_delta(stored: &FileManifest, current: &BTreeMap<String, String>) 
 }
 
 /// Whether a delta is worth an incremental pass.
-///
-/// A pass replaces a region of the graph, so it must be clearly smaller than the
-/// workspace it patches: a change covering a large share of the files costs more
-/// in merge bookkeeping than a build that starts over.
 #[must_use]
 pub fn is_incremental_candidate(delta: &FileDelta, total_files: usize) -> bool {
     let affected = delta.count();
@@ -231,21 +190,12 @@ pub fn is_incremental_candidate(delta: &FileDelta, total_files: usize) -> bool {
 }
 
 /// Per-file reference and relation counters for the files one pass parsed.
-///
-/// Reference counters come from the candidate catalog grouped by the path the
-/// reference was read from. Relation counters are resolved the way graph
-/// assembly resolves them - the source must be declared in the relation's own
-/// file, the target must be declared somewhere in the catalog - so the numbers
-/// this pass adds are the ones a full build would have counted.
 #[must_use]
 pub fn file_statistics(
     report: &SourceIndexReport,
     candidates: &SymbolCandidateReport,
 ) -> BTreeMap<String, FileStat> {
     let mut stats: BTreeMap<String, FileStat> = BTreeMap::new();
-    // A file that parsed must be represented even when it contributed nothing,
-    // so a stale counter from the previous generation is cleared rather than
-    // carried forward.
     for file in &report.files {
         stats
             .entry(file.path.to_string_lossy().into_owned())
@@ -330,11 +280,6 @@ pub fn manifest_for_pass(
 }
 
 /// Coverage counters a merge carries instead of recomputing.
-///
-/// Node, file, edge and evidence counts follow from the merged graph and are
-/// recomputed there. Reference and relation counts were counted while parsing
-/// and cannot be recovered from a graph, so a merge folds the replaced files'
-/// old counters out and the new pass's counters in.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CarriedCoverage {
     /// Reference records considered.
@@ -421,11 +366,6 @@ pub struct MergeStats {
 }
 
 /// Declarations a stored generation already holds outside the affected paths.
-///
-/// A subset build resolves names against the whole workspace, not only against
-/// the files it parsed, so the catalog is completed from the graph the previous
-/// generation produced. Identities round-trip exactly: a declaration node's
-/// path, range and kind are what [`NodeId::symbol`] is computed from.
 #[must_use]
 pub fn catalog_from_snapshot(
     snapshot: &GraphSnapshot,
@@ -490,17 +430,6 @@ pub fn extend_catalog(
 }
 
 /// Replace the affected region of a stored graph with a subset build.
-///
-/// Nodes and edges owned by an affected path are dropped, the subset build's
-/// nodes and edges for those paths are added, and an unchanged edge that pointed
-/// at a declaration inside an affected path is re-attached when exactly one
-/// declaration in the subset build carries that name and kind.
-///
-/// # Errors
-///
-/// Returns [`GraphError::MixedWorkspaces`] when the two snapshots describe
-/// different workspaces, and whatever graph validation reports when the merged
-/// node set is not a consistent graph.
 pub fn merge_snapshot(
     base: &GraphSnapshot,
     fresh: &GraphSnapshot,
@@ -512,9 +441,6 @@ pub fn merge_snapshot(
     }
     let mut stats = MergeStats::default();
     let mut nodes: BTreeMap<NodeId, GraphNode> = BTreeMap::new();
-    // Lookups borrow the base generation: a patch of one file in a workspace of
-    // a few hundred thousand declarations must not clone every node id and path
-    // just to find out which region an edge belongs to.
     let mut base_paths: BTreeMap<&NodeId, &Path> = BTreeMap::new();
     for node in &base.nodes {
         base_paths.insert(&node.id, node.path.as_path());
@@ -534,11 +460,6 @@ pub fn merge_snapshot(
         nodes.insert(node.id.clone(), node.clone());
     }
 
-    // The kept edges are the whole base generation - a few hundred thousand of
-    // them - and they already arrive in key order, so they are collected as
-    // they are and only the handful a patch adds is looked up by bisection.
-    // Routing all of them through an ordered map cloned two node ids per edge
-    // and allocated a map node per edge for an order they already had.
     let mut edges: Vec<GraphEdge> = Vec::with_capacity(base.edges.len());
     let mut repair: Vec<&GraphEdge> = Vec::new();
     for edge in &base.edges {
@@ -559,10 +480,6 @@ pub fn merge_snapshot(
         }
         repair.push(edge);
     }
-    // A snapshot is in key order in practice; the sort is what makes the
-    // bisection below sound for one that is not, and it costs a pass over an
-    // already sorted vector. The dedup keeps one edge per key, which is what
-    // the ordered map did before it.
     edges.sort_by(edge_order);
     edges.dedup_by(|next, kept| {
         next.from == kept.from && next.to == kept.to && next.kind == kept.kind
@@ -679,11 +596,6 @@ pub fn merge_snapshot(
         source_digest: String::new(),
         metadata: BTreeMap::new(),
     };
-    // The caller turns this snapshot into a graph, and that conversion is the
-    // validation: it rejects a duplicate identity, a dangling edge and a
-    // coverage that does not add up. Validating here as well meant cloning the
-    // whole generation - every node and every edge - to check it a second time,
-    // which was the single largest cost of patching a workspace.
     Ok((snapshot, stats))
 }
 
