@@ -6088,12 +6088,23 @@ impl Shell {
         cx.notify();
     }
 
-    /// Stop the active session's stream.
+    /// Stop the active session's stream and the agents it started.
     pub(crate) fn stop_active(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.state.active_id.clone() {
-            self.state.stop(&id);
-            cx.notify();
+            self.stop_session_work(&id, cx);
         }
+    }
+
+    /// Stop everything one session still runs. A streaming turn is the work
+    /// and stopping it stops its children too; a settled turn is left alone,
+    /// so only the agents that outlived it stop.
+    pub(crate) fn stop_session_work(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.state.is_streaming(id) {
+            self.state.stop(id);
+        } else {
+            self.state.stop_agents(id);
+        }
+        cx.notify();
     }
 
     /// Start an extension-requested run. Only the turn tier is wired on this

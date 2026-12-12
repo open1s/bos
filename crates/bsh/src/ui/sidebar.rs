@@ -84,9 +84,9 @@ const ROW_ACTION_GAP: f32 = 2.0;
 pub(crate) const PIN_MARK_W: f32 = 16.0;
 
 /// How wide a session row's action cluster is: the pin and archive boxes, the
-/// menu button and - only while a turn streams - the stop box.
-fn session_actions_w(streaming: bool) -> f32 {
-    let icons = if streaming { 3.0 } else { 2.0 };
+/// menu button and - while the session still has work - the stop box.
+fn session_actions_w(busy: bool) -> f32 {
+    let icons = if busy { 3.0 } else { 2.0 };
     icons * (ROW_ACTION_BOX + ROW_ACTION_GAP) + ROW_MENU_BOX
 }
 
@@ -656,6 +656,9 @@ impl Shell {
                 }
                 let selected = self.state.active_id.as_deref() == Some(id.as_str());
                 let streaming = self.state.is_streaming(&id);
+                // A settled turn can leave agents running, so the row's stop
+                // control outlives the stream.
+                let busy = streaming || self.state.running_agents(&id) > 0;
                 let title = session.title.clone();
                 let when = age(session.updated_at);
                 let pinned = session.pinned;
@@ -736,7 +739,7 @@ impl Shell {
                                 .child(hover_actions(
                                     SharedString::from(format!("row-actions-{}", id)),
                                     row_group.clone(),
-                                    session_actions_w(streaming),
+                                    session_actions_w(busy),
                                     |slot| {
                                         slot.child(
                                             div()
@@ -809,7 +812,7 @@ impl Shell {
                                                     }
                                                 }),
                                         )
-                                        .when(streaming, |row| {
+                                        .when(busy, |row| {
                                             row.child(
                                                 div()
                                                     .id(SharedString::from(format!(
@@ -840,8 +843,7 @@ impl Shell {
                                                         move |_event, _window, cx| {
                                                             cx.stop_propagation();
                                                             action_shell.update(cx, |this, cx| {
-                                                                this.state.stop(&stop_id);
-                                                                cx.notify();
+                                                                this.stop_session_work(&stop_id, cx);
                                                             });
                                                         }
                                                     }),
@@ -886,7 +888,7 @@ impl Shell {
                                                                     &items_id,
                                                                     pinned,
                                                                     archived,
-                                                                    streaming,
+                                                                    busy,
                                                                     row_lang,
                                                                     &menu_shell,
                                                                 )

@@ -75,7 +75,7 @@ pub(crate) fn session_items(
     id: &str,
     pinned: bool,
     archived: bool,
-    streaming: bool,
+    busy: bool,
     lang: Lang,
     shell: &Entity<Shell>,
 ) -> Vec<PopupMenuItem> {
@@ -182,12 +182,11 @@ pub(crate) fn session_items(
             });
         }),
     ];
-    if streaming {
+    if busy {
         items.push(
             PopupMenuItem::new(tr(lang, "menu.stop")).on_click(move |_, _window, cx| {
                 stop_shell.update(cx, |this, cx| {
-                    this.state.stop(&stop_id);
-                    cx.notify();
+                    this.stop_session_work(&stop_id, cx);
                 });
             }),
         );

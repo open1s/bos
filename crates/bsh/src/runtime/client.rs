@@ -645,6 +645,11 @@ impl RuntimeClient {
         )
     }
 
+    /// Stop every running child agent of one conversation.
+    pub fn stop_agents(&self, session_id: SessionId) -> Result<CommandOutcome, ClientError> {
+        self.control(Some(session_id), ControlPayload::StopAgents)
+    }
+
     /// Ask the Host to drain and stop.
     pub fn shutdown(
         &self,

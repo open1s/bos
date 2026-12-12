@@ -125,6 +125,14 @@ turn` so the menu and the audit agree about what happened. A run that already
 settled is reported unchanged, and a run restored after a restart has no task
 to abort, so the tool says that instead of pretending to have stopped it.
 
+The reader's stop reaches the same place one level up. A session's stop stops
+every running child of that conversation at any depth - `/subagents stop` in
+the terminal, the session row's stop button and the session menu's Stop in the
+window - and it is offered whenever the conversation still has work, which
+includes the agents a settled turn left behind. Stopping a streaming turn
+carries its children with it, and a Host shutdown sweeps whatever is left, so
+no child outlives the conversation that started it.
+
 The child's tools still carry the parent session and policy principal, so the
 same workspace policy, permission ceiling, path scopes and builtin Rego modules
 apply to a child.

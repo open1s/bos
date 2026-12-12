@@ -19973,6 +19973,80 @@ fn a_long_title_is_truncated_before_its_row_actions(cx: &mut TestAppContext) {
     );
 }
 
+/// A settled turn keeps no stream but can still have agents running: the row
+/// offers its stop control and pressing it stops them.
+#[gpui::test]
+fn a_settled_row_still_stops_the_agents_its_turn_started(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let mut state = state_with_turns("settled-stop", 1);
+        let parent = state.active_id.clone().expect("a session");
+        if let Some(session) = state.store.session_mut(&parent) {
+            session.id = String::from("settled-row");
+        }
+        state.active_id = Some(String::from("settled-row"));
+        state.subagents.begin(
+            "settled-row",
+            "settled-row",
+            1,
+            0,
+            "Inspect the files",
+            "List the workspace files",
+        );
+        let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+        Harness { shell }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let streaming = cx.update(|_, cx| {
+        harness
+            .read(cx)
+            .shell
+            .read(cx)
+            .state
+            .is_streaming("settled-row")
+    });
+    assert!(!streaming, "the turn has settled");
+    let running = cx.update(|_, cx| {
+        harness
+            .read(cx)
+            .shell
+            .read(cx)
+            .state
+            .running_agents("settled-row")
+    });
+    assert_eq!(running, 1, "its child is still running");
+
+    let row = cx
+        .debug_bounds("session-settled-row")
+        .expect("the session row");
+    cx.simulate_mouse_move(
+        row.center(),
+        None::<gpui_kit::MouseButton>,
+        Modifiers::default(),
+    );
+    draw_until(
+        cx,
+        "the row's stop control takes its width",
+        DRAW_UNTIL_MAX,
+        |cx| {
+            cx.debug_bounds("stop-settled-row")
+                .is_some_and(|stop| f32::from(stop.size.width) > 0.0)
+        },
+    );
+    press_selector(cx, "stop-settled-row");
+
+    let running = cx.update(|_, cx| {
+        harness
+            .read(cx)
+            .shell
+            .read(cx)
+            .state
+            .running_agents("settled-row")
+    });
+    assert_eq!(running, 0, "the row's stop reached the child");
+}
+
 /// A mouse notch travels further than a trackpad's own delta, and a trackpad's
 /// precise delta goes through 1:1.
 #[test]

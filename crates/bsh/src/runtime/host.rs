@@ -2563,6 +2563,11 @@ impl Core {
                 handle.abort();
             }
         }
+        // The turn's children are its own work: aborting the parent alone
+        // leaves them streaming with nobody to answer.
+        let _ = self
+            .executor
+            .interrupt_agents(Some(&session_id.to_string()));
         // The stored answer row closes too: a cancelled turn is a stopped row
         // in the transcript both interfaces read, not a row still streaming.
         if let Some(row) = inner.turn_rows.remove(&execution_id) {
@@ -2672,6 +2677,7 @@ impl Core {
             ControlPayload::DecideApproval { .. } => Access::Approve,
             ControlPayload::Steer { .. } => Access::Mutate,
             ControlPayload::KillJob { .. } => Access::Mutate,
+            ControlPayload::StopAgents => Access::Mutate,
             ControlPayload::Shutdown { .. } => Access::Shutdown,
         };
         if let Err(rejection) =
@@ -2729,6 +2735,33 @@ impl Core {
                 Err(error) => {
                     Self::rejected(command_id, Self::refuse(RejectionCode::Conflict, error))
                 }
+            },
+            ControlPayload::StopAgents => match envelope.target.session_id {
+                None => Self::rejected(
+                    command_id,
+                    Self::refuse(
+                        RejectionCode::InvalidRequest,
+                        "StopAgents requires a session in its target",
+                    ),
+                ),
+                Some(session) => match self.executor.interrupt_agents(Some(&session.to_string())) {
+                    Ok(stopped) => {
+                        self.audit.try_record(&AuditRecord::new(
+                            ctx.principal.view.id.clone(),
+                            "agents_stop",
+                            self.workspace_id,
+                            "allowed",
+                            format!(
+                                "{stopped} child agent(s) of conversation {session} stopped by {}",
+                                ctx.principal.view.display
+                            ),
+                        ));
+                        Self::accepted(command_id, OperationId::new("agents"))
+                    }
+                    Err(error) => {
+                        Self::rejected(command_id, Self::refuse(RejectionCode::Conflict, error))
+                    }
+                },
             },
             ControlPayload::Shutdown { mode } => {
                 let operation = OperationId::new("host");

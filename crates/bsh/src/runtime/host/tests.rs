@@ -263,6 +263,9 @@ struct JobsExecutor {
     /// The job the Host asked this executor to stop, if any: a kill is proved
     /// without signalling a process the test never spawned.
     killed: std::sync::Mutex<Option<String>>,
+    /// The session each stop-agents request named: `None` is a whole-roster
+    /// stop, and the recorded entries prove the Host reached the registry.
+    interrupted: std::sync::Mutex<Vec<Option<String>>>,
 }
 
 impl JobsExecutor {
@@ -270,6 +273,7 @@ impl JobsExecutor {
         Self {
             registry: Arc::new(agent::jobs::JobRegistry::new()),
             killed: std::sync::Mutex::new(None),
+            interrupted: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -338,6 +342,14 @@ impl TurnExecutor for JobsExecutor {
         }
         *self.killed.lock().unwrap() = Some(id.to_string());
         Ok(())
+    }
+
+    fn interrupt_agents(&self, session: Option<&str>) -> Result<usize, String> {
+        self.interrupted
+            .lock()
+            .unwrap()
+            .push(session.map(str::to_string));
+        Ok(1)
     }
 }
 
@@ -2265,6 +2277,39 @@ async fn a_kill_job_control_reaches_the_executor_and_refuses_an_unknown_id() {
         refusal.message.contains("never-was"),
         "the refusal names the id: {}",
         refusal.message
+    );
+}
+
+/// A stop-agents control is a control, not a query: it is authorized like a
+/// kill, hands the conversation to the executor that owns the child registry,
+/// and a target that names no conversation is refused rather than stopping the
+/// Host's whole roster behind the reader's back.
+#[tokio::test]
+async fn a_stop_agents_control_reaches_the_executor_with_its_session() {
+    let executor = Arc::new(JobsExecutor::new());
+    let session_a = SessionId::new();
+    let fix = Fixture::open_with(executor.clone()).await;
+
+    let outcome = fix.control(Some(session_a), ControlPayload::StopAgents);
+    let _ = accepted(&outcome);
+    assert_eq!(
+        executor.interrupted.lock().unwrap().clone(),
+        vec![Some(session_a.to_string())],
+        "the Host handed the conversation to the executor rather than stopping runs itself"
+    );
+
+    let outcome = fix.control(None, ControlPayload::StopAgents);
+    let refusal = rejection(&outcome);
+    assert_eq!(refusal.code, RejectionCode::InvalidRequest);
+    assert!(
+        refusal.message.contains("requires a session"),
+        "the refusal says what the target is missing: {}",
+        refusal.message
+    );
+    assert_eq!(
+        executor.interrupted.lock().unwrap().len(),
+        1,
+        "a refused control never reaches the registry"
     );
 }
 

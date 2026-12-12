@@ -672,31 +672,81 @@ impl SubagentRegistry {
 
     /// Stop one running child turn.
     pub(crate) fn interrupt(&self, id: &str) -> bool {
+        self.interrupt_because(id, "interrupted by the parent turn")
+    }
+
+    /// Stop one running child turn, naming why in the run's error.
+    pub(crate) fn interrupt_because(&self, id: &str, reason: &str) -> bool {
         if let Some(binding) = self.binding(id)
             && !binding.kind.hosted_locally()
         {
             return false;
         }
-        let handle = self
+        if let Some(handle) = self
             .handles
             .lock()
             .ok()
-            .and_then(|mut handles| handles.remove(id));
-        let Some(handle) = handle else {
-            return false;
-        };
-        handle.abort();
-        if let Ok(mut runs) = self.runs.lock()
-            && let Some(run) = runs.iter_mut().find(|run| run.id == id)
+            .and_then(|mut handles| handles.remove(id))
         {
-            run.status = SubagentStatus::Failed;
-            run.finished_at = Some(now_ms());
-            run.error = Some("interrupted by the parent turn".to_string());
-            run.pending.clear();
-            run.revision += 1;
+            handle.abort();
         }
-        self.settled.notify_waiters();
-        true
+        // A run can be reading Running with no handle behind it yet, or after
+        // the task dropped it: the stop still settles the row, which is what
+        // the reader asked for and what the roster must show.
+        let stopped = self.runs.lock().ok().is_some_and(|mut runs| {
+            match runs.iter_mut().find(|run| run.id == id) {
+                Some(run) if run.status.is_running() => {
+                    run.status = SubagentStatus::Failed;
+                    run.finished_at = Some(now_ms());
+                    run.error = Some(reason.to_string());
+                    run.pending.clear();
+                    run.revision += 1;
+                    true
+                }
+                _ => false,
+            }
+        });
+        if stopped {
+            self.settled.notify_waiters();
+        }
+        stopped
+    }
+
+    /// Stop every running child turn of one conversation, at any depth, and
+    /// answer how many were stopped. A conversation is the root id every run
+    /// carries, so this reaches grandchildren a follow-up started too.
+    pub(crate) fn interrupt_session(&self, session: &str) -> usize {
+        let ids = self.running_ids(|run| run.session == session);
+        self.interrupt_ids(&ids, "interrupted by the session stop")
+    }
+
+    /// Stop every running child turn this registry holds, whichever
+    /// conversation started it.
+    pub(crate) fn interrupt_all(&self) -> usize {
+        let ids = self.running_ids(|_| true);
+        self.interrupt_ids(&ids, "interrupted by the session stop")
+    }
+
+    /// The ids of the running runs a filter keeps, read under one lock so a
+    /// start cannot slip in between the read and the stop.
+    fn running_ids(&self, keep: impl Fn(&SubagentRun) -> bool) -> Vec<String> {
+        self.runs
+            .lock()
+            .map(|runs| {
+                runs.iter()
+                    .filter(|run| run.status.is_running() && keep(run))
+                    .map(|run| run.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Stop the named runs; an external run the registry cannot abort is not
+    /// counted as stopped.
+    fn interrupt_ids(&self, ids: &[String], reason: &str) -> usize {
+        ids.iter()
+            .filter(|id| self.interrupt_because(id, reason))
+            .count()
     }
 
     /// Keep the live child agent behind a run for follow-up input.
@@ -1336,6 +1386,55 @@ mod tests {
             0,
             "the refused follow-up wrote no row"
         );
+    }
+
+    /// Stopping a conversation stops the children it started and nobody
+    /// else's, at every depth, and a settled run keeps its answer.
+    #[test]
+    fn stopping_a_session_stops_its_children_only() {
+        let registry = SubagentRegistry::default();
+        let top = registry.begin("mine", "mine", 1, 0, "Top", "task");
+        let grandchild = registry.begin("mine", &top, 2, 0, "Deeper", "task");
+        let theirs = registry.begin("theirs", "theirs", 1, 0, "Other", "task");
+        let settled = registry.begin("mine", "mine", 1, 0, "Done", "task");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let (top_task, grandchild_task, theirs_task) = runtime.block_on(async {
+            let wait = || {
+                tokio::spawn(async {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                })
+            };
+            let top_task = wait();
+            let grandchild_task = wait();
+            let theirs_task = wait();
+            registry.set_handle(&top, top_task.abort_handle());
+            registry.set_handle(&grandchild, grandchild_task.abort_handle());
+            registry.set_handle(&theirs, theirs_task.abort_handle());
+            (top_task, grandchild_task, theirs_task)
+        });
+        registry.finish(&settled, "kept".to_string(), (1, 1), Vec::new());
+
+        assert_eq!(registry.interrupt_session("mine"), 2, "both depths stopped");
+        assert_eq!(
+            registry.run(&top).expect("the run").status,
+            SubagentStatus::Failed
+        );
+        assert_eq!(
+            registry.run(&grandchild).expect("the run").status,
+            SubagentStatus::Failed
+        );
+        assert_eq!(
+            registry.run(&theirs).expect("the run").status,
+            SubagentStatus::Running,
+            "another conversation's child is untouched"
+        );
+        let settled = registry.run(&settled).expect("the run");
+        assert_eq!(settled.status, SubagentStatus::Done);
+        assert_eq!(settled.result.as_deref(), Some("kept"));
+        assert_eq!(registry.interrupt_session("mine"), 0, "nothing runs twice");
+        assert_eq!(registry.interrupt_all(), 1, "the other child is stopped");
+        assert_eq!(registry.running_count(), 0);
+        let _ = (top_task, grandchild_task, theirs_task);
     }
 
     /// The binding is saved beside the run, so a restored run still knows who

@@ -512,6 +512,8 @@ pub enum ControlPayload {
         /// The job id a `Jobs` row carried.
         job_id: String,
     },
+    /// Stop every running child agent of one conversation.
+    StopAgents,
     /// Ask the Host to drain and stop.
     Shutdown {
         /// Shutdown policy.

@@ -1691,6 +1691,7 @@ impl AppState {
             self.stop(id);
         } else {
             self.runner.stop(id);
+            self.subagents.interrupt_session(id);
             self.steer_mailboxes.remove(id);
             self.turn_extension_activations.remove(id);
             self.turn_agents.remove(id);
@@ -2172,6 +2173,13 @@ impl AppState {
 
     pub(crate) fn stop(&mut self, id: &str) {
         self.runner.stop(id);
+        // The children a turn started are detached tasks: a stop that left
+        // them running would stream into a conversation the reader has
+        // already halted.
+        let agents = self.subagents.interrupt_session(id);
+        if agents > 0 {
+            log::info!("session {id}: {agents} running agent(s) stopped by the reader");
+        }
         // A halted turn is still a turn the reader saw: say so in the log, with
         // what it had produced, so a halted request is not a dangling body.
         if let Some(session) = crate::session_access::SessionRead::new(&self.store).session(id)
@@ -2218,6 +2226,12 @@ impl AppState {
         let running: Vec<String> = self.streams.keys().cloned().collect();
         for id in running {
             self.stop(&id);
+        }
+        // A child outlives the turn that started it, so the sessions with no
+        // stream are swept too: closing the window leaves no agent streaming.
+        let agents = self.subagents.interrupt_all();
+        if agents > 0 {
+            log::info!("shutdown stopped {agents} running agent(s)");
         }
         let ids: Vec<String> = crate::session_access::SessionRead::new(&self.store)
             .list()
@@ -2288,6 +2302,22 @@ impl AppState {
             Some(id) => self.subagents.headers_for(id),
             None => self.subagents.headers(),
         }
+    }
+
+    /// How many agents one session still runs, at any depth.
+    pub(crate) fn running_agents(&self, id: &str) -> usize {
+        self.subagents
+            .headers_for(id)
+            .iter()
+            .filter(|run| run.status.is_running())
+            .count()
+    }
+
+    /// Stop every agent one session started and answer how many stopped. This
+    /// is what the reader's stop control reaches when nothing is streaming but
+    /// children still run.
+    pub(crate) fn stop_agents(&mut self, id: &str) -> usize {
+        self.subagents.interrupt_session(id)
     }
 
     /// The selected child's cheap row - title, status and usage only.

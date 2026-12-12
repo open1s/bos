@@ -1842,6 +1842,14 @@ impl TurnExecutor for AgentExecutor {
         }
     }
 
+    /// Stop every running child turn of one conversation, or of all of them.
+    fn interrupt_agents(&self, session: Option<&str>) -> Result<usize, String> {
+        Ok(match session {
+            Some(session) => self.subagents.interrupt_session(session),
+            None => self.subagents.interrupt_all(),
+        })
+    }
+
     /// Whether this session's resolved model takes pictures.
     fn accepts_images(&self, config: &SessionConfig) -> Option<bool> {
         self.reload_settings();

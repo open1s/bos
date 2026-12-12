@@ -83,6 +83,7 @@ session   /model /preset /permission /plan /goal /compact /cancel /queue /steer 
 turn      /approve /deny /questions /editor /attach /feedback
 workspace /files /diff /review /tasks /browser
 context   /skills /extensions /memory /mcp /tools /capabilities /federation /jobs /subagents /trajectory /find
+agents    /subagents stop · /cancel with no live turn stops them too
 client    /settings /set /tui /reconnect /conversation /steps /detail /trash /restore /purge /help
 keys      Enter send · Ctrl-Enter steer · Tab complete · Esc back · ^V attach · ^C cancel · PgUp/PgDn page · ^Y approve · ^R search · ^Q quit";
 
@@ -6851,6 +6852,20 @@ impl App {
     /// The delegated child runs this view answers for.
     fn subagents_command(&mut self, argument: Option<&str>) {
         let argument = argument.map(str::trim).filter(|text| !text.is_empty());
+        // A stop is a verb, not a listing: it leaves the roster closed and the
+        // status row carrying the count.
+        if argument.is_some_and(|text| text.eq_ignore_ascii_case("stop")) {
+            let Some(session_id) = self.session.as_ref().map(|session| session.session_id) else {
+                self.set_status(Level::Info, "no session open · Ctrl-T creates one");
+                return;
+            };
+            let running = self.running_agents(session_id);
+            match running {
+                0 => self.set_status(Level::Info, agents_stop_status(0)),
+                _ => self.stop_agents(session_id, running),
+            }
+            return;
+        }
         let all = argument.is_some_and(|text| text.eq_ignore_ascii_case("all"));
         let number = match argument {
             None => None,
@@ -6860,7 +6875,9 @@ impl App {
                 Err(_) => {
                     self.set_status(
                         Level::Error,
-                        format!("'{text}' is not a run number · usage: /subagents [number|all]"),
+                        format!(
+                            "'{text}' is not a run number · usage: /subagents [number|all|stop]"
+                        ),
                     );
                     return;
                 }
@@ -6902,6 +6919,35 @@ impl App {
         }
         self.subagents = Some(pane);
         self.set_status(Level::Info, summary);
+    }
+
+    /// How many child runs of one conversation are still live.
+    fn running_agents(&mut self, session_id: SessionId) -> usize {
+        self.client
+            .subagents(Some(session_id))
+            .map(|report| {
+                report
+                    .runs
+                    .iter()
+                    .filter(|run| subagent_running(run))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Stop every live child run of one conversation and say how many it asked
+    /// the Host to stop.
+    fn stop_agents(&mut self, session_id: SessionId, running: usize) {
+        match self.client.stop_agents(session_id) {
+            Ok(outcome) => match crate::runtime::client::accepted(&outcome) {
+                Ok(()) => {
+                    self.set_status(Level::Info, agents_stop_status(running));
+                    self.poll_agents();
+                }
+                Err(error) => self.client_error(error),
+            },
+            Err(error) => self.client_error(error),
+        }
     }
 
     /// Leave the child-run pane, closing the run opened inside it first.
@@ -8808,7 +8854,8 @@ impl App {
     /// `/cancel` opens a contextual confirmation and `/cancel confirm` commits
     /// the Host cancellation. The cancel chord - Ctrl-C by default, rebindable
     /// with `/tui keymap cancel` - runs the same two steps, so a stray press can
-    /// never stop a turn silently.
+    /// never stop a turn silently. With no live turn it stops the child agents
+    /// the last one started, which outlive its abort.
     fn cancel_command(&mut self, argument: Option<&str>) {
         let Some(session) = self.session.as_ref() else {
             self.set_status(Level::Info, "no session open · Ctrl-T creates one");
@@ -8824,7 +8871,12 @@ impl App {
             )
         });
         let Some(execution) = live else {
-            self.set_status(Level::Info, "no running execution in this session");
+            let running = self.running_agents(session_id);
+            if running == 0 {
+                self.set_status(Level::Info, "no running execution in this session");
+                return;
+            }
+            self.stop_agents(session_id, running);
             return;
         };
         let execution_id = execution.execution_id;
@@ -8858,25 +8910,34 @@ impl App {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        let live = session.executions.iter().rev().find(|execution| {
-            matches!(
-                execution.status,
-                ExecutionStatus::Queued
-                    | ExecutionStatus::Running
-                    | ExecutionStatus::WaitingApproval
-            )
-        });
-        let Some(execution) = live else {
+        let session_id = session.session_id;
+        let live = session
+            .executions
+            .iter()
+            .rev()
+            .find(|execution| {
+                matches!(
+                    execution.status,
+                    ExecutionStatus::Queued
+                        | ExecutionStatus::Running
+                        | ExecutionStatus::WaitingApproval
+                )
+            })
+            .map(|execution| execution.execution_id);
+        let Some(execution_id) = live else {
             self.set_status(Level::Info, "no running execution in this session");
             return;
         };
-        match self
-            .client
-            .cancel_execution(session.session_id, execution.execution_id)
-        {
+        match self.client.cancel_execution(session_id, execution_id) {
             Ok(_) => {
                 self.set_status(Level::Info, "cancellation accepted by the Host");
                 self.refresh_all();
+                // A child turn is a detached task: a cancelled turn that left
+                // its agents running would stream past the reader's stop.
+                let running = self.running_agents(session_id);
+                if running > 0 {
+                    self.stop_agents(session_id, running);
+                }
             }
             Err(error) => self.client_error(error),
         }
@@ -9974,7 +10035,9 @@ impl SlashCommand {
                 Some("confirm") if words.next().is_none() => {
                     Some(Self::Cancel(Some("confirm".to_string())))
                 }
-                _ => Some(Self::Usage("usage: /cancel [confirm]")),
+                _ => Some(Self::Usage(
+                    "usage: /cancel [confirm] — with no live turn it stops the session's agents",
+                )),
             },
             "/fork" => match words.next() {
                 None => Some(Self::Fork),
@@ -10071,7 +10134,7 @@ impl SlashCommand {
                 Some(argument) if !argument.starts_with('-') => {
                     Some(Self::Subagents(Some(argument.to_string())))
                 }
-                _ => Some(Self::Usage("usage: /subagents [number|all]")),
+                _ => Some(Self::Usage("usage: /subagents [number|all|stop]")),
             },
             // The log is the open session's, so it has no argument either: the
             // session is chosen by opening it, not by naming it here.
@@ -14325,6 +14388,22 @@ fn subagent_state(run: &SubagentRunView) -> &str {
     }
 }
 
+/// Whether one child run is still live: the registry says `running` until it
+/// settles, whatever the finer phase adds.
+fn subagent_running(run: &SubagentRunView) -> bool {
+    run.status.trim() == "running"
+}
+
+/// What a stop leaves on the status row: how many runs it told to stop, or that
+/// there was none.
+fn agents_stop_status(running: usize) -> String {
+    if running == 0 {
+        "no agent is running in this session".to_string()
+    } else {
+        format!("stopped {running} agent(s)")
+    }
+}
+
 /// The tokens one child run has spent: what it reported, or the estimate the
 /// registry keeps while it reports none.
 fn subagent_tokens(run: &SubagentRunView) -> u64 {
@@ -15050,7 +15129,7 @@ fn subagents_summary(report: &SubagentReport, all: bool) -> String {
         );
     }
     format!(
-        "subagents · {} run(s) in {scope} · {} · Enter opens · Esc closes",
+        "subagents · {} run(s) in {scope} · {} · Enter opens · /subagents stop stops · Esc closes",
         report.runs.len(),
         subagent_counts(&report.runs)
     )
@@ -26250,6 +26329,32 @@ mod tests {
         let cyclic = vec![run("a", "b", 1, 1), run("b", "a", 2, 2)];
         let order = subagent_tree_order(&cyclic);
         assert_eq!(order.len(), 2);
+    }
+
+    /// `/subagents stop` with nothing running answers instead of panicking; the
+    /// wording is pinned because it is the whole answer a reader gets, and the
+    /// live count must not call a settled run stoppable.
+    #[test]
+    fn a_subagents_stop_with_nothing_running_says_no_agent_is_running() {
+        assert_eq!(
+            SlashCommand::parse("/subagents stop"),
+            Some(SlashCommand::Subagents(Some("stop".to_string()))),
+            "the verb reaches the command instead of the listing's number parser"
+        );
+        assert_eq!(agents_stop_status(0), "no agent is running in this session");
+        assert_eq!(agents_stop_status(2), "stopped 2 agent(s)");
+        let done = SubagentRunView {
+            status: "done".to_string(),
+            phase: "completed".to_string(),
+            ..SubagentRunView::default()
+        };
+        let live = SubagentRunView {
+            status: "running".to_string(),
+            phase: "working".to_string(),
+            ..SubagentRunView::default()
+        };
+        assert!(!subagent_running(&done), "a settled run stops nothing");
+        assert!(subagent_running(&live));
     }
 
     #[test]

@@ -456,6 +456,13 @@ pub trait TurnExecutor: Send + Sync {
         ))
     }
 
+    /// Stop every running child turn of one conversation, or of all of them.
+    fn interrupt_agents(&self, _session: Option<&str>) -> Result<usize, String> {
+        Err(String::from(
+            "this executor carries no subagent registry: its build cannot stop a child turn",
+        ))
+    }
+
     /// What this executor's settings resolve to, as a settings pane reads them.
     fn settings(&self, _section: Option<&str>) -> SettingsReport {
         SettingsReport {
