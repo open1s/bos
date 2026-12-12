@@ -543,7 +543,10 @@ mod tests {
         assert!(CODING_CONTRACT.contains("Write self-explanatory code"));
         assert!(CODING_CONTRACT.contains("Do not narrate code"));
         assert!(CODING_CONTRACT.contains("`// SAFETY:` explanations"));
-        assert!(COMPLETE_PERSONA_CONTRACT.contains("avoid narration and redundant or decorative comments"));
+        assert!(
+            COMPLETE_PERSONA_CONTRACT
+                .contains("avoid narration and redundant or decorative comments")
+        );
         assert!(COMPLETE_PERSONA_CONTRACT.contains("Preserve required API docs"));
         assert!(COMPLETE_PERSONA_CONTRACT.contains("ends with the edit and its check"));
     }
