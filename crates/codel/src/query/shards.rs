@@ -269,7 +269,7 @@ impl SegmentIndex {
             ExecutionPlan::FtsScan { field, terms, .. } => {
                 let scorer = self.scorer(field);
                 let wanted: Vec<String> = terms.iter().map(term_text).collect();
-                for position in 0..count {
+                for (position, slot) in scores.iter_mut().enumerate() {
                     let doc_tokens = self.field_tokens(field, position);
                     let values = field_strings(&self.docs[position].source, field);
                     let mut score = 0.0_f32;
@@ -298,7 +298,7 @@ impl SegmentIndex {
                         }
                     }
                     if matched {
-                        scores[position] = Some(score);
+                        *slot = Some(score);
                     }
                 }
             }
@@ -310,12 +310,12 @@ impl SegmentIndex {
                 lt,
                 ..
             } => {
-                for position in 0..count {
+                for (position, slot) in scores.iter_mut().enumerate() {
                     let matched = field_strings(&self.docs[position].source, field)
                         .iter()
                         .any(|value| in_range(value, gte, gt, lte, lt));
                     if matched {
-                        scores[position] = Some(1.0);
+                        *slot = Some(1.0);
                     }
                 }
             }
@@ -326,7 +326,7 @@ impl SegmentIndex {
                 ..
             } => {
                 let needle = prefix.to_lowercase();
-                for position in 0..count {
+                for (position, slot) in scores.iter_mut().enumerate() {
                     let mut matched = field_strings(&self.docs[position].source, field)
                         .iter()
                         .any(|value| {
@@ -347,7 +347,7 @@ impl SegmentIndex {
                         });
                     }
                     if matched {
-                        scores[position] = Some(1.0);
+                        *slot = Some(1.0);
                     }
                 }
             }
