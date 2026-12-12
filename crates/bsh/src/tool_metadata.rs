@@ -71,11 +71,6 @@ pub(crate) fn builtin_metadata(name: &str) -> Option<ToolMetadata> {
             .with_risk("high")
             .with_side_effects(["spend"])
             .with_permissions(["agent.spawn"]),
-        "subagent_result" => ToolMetadata::new()
-            .with_version("1.0.0")
-            .with_risk("low")
-            .with_side_effects(["read"])
-            .with_permissions(["agent.read:runs"]),
         // A follow-up is another child turn, so it costs a model run: the same
         // spend and the same spawn capability the first delegation declares.
         "send_mail" => ToolMetadata::new()

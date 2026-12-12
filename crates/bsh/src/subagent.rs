@@ -302,12 +302,6 @@ impl SubagentRun {
     pub(crate) fn total_tokens(&self) -> u64 {
         self.prompt_tokens.saturating_add(self.completion_tokens)
     }
-
-    /// Milliseconds the run has taken, saturating at zero.
-    pub(crate) fn elapsed_ms(&self) -> u64 {
-        let end = self.finished_at.unwrap_or_else(now_ms);
-        end.saturating_sub(self.started_at)
-    }
 }
 
 /// One run as the selector, the task graph and the persistence check need it.
@@ -628,6 +622,35 @@ impl SubagentRegistry {
             run.transcript = transcript;
         }
         self.settled.notify_waiters();
+    }
+
+    /// Send a settled run's answer to the inbox of the agent that started it,
+    /// so the parent reads it with `recv_mail` even when the child wrote no
+    /// mail itself.
+    pub(crate) async fn announce(&self, id: &str) {
+        let Some(run) = self.run(id) else {
+            return;
+        };
+        let parent = self
+            .mailbox
+            .party(id)
+            .map(|party| party.parent)
+            .unwrap_or_default();
+        if parent.is_empty() {
+            return;
+        }
+        let text = match (run.result, run.error) {
+            (Some(result), _) => result,
+            (None, Some(error)) => format!("the run failed: {error}"),
+            (None, None) => return,
+        };
+        if let Err(error) = self
+            .mailbox
+            .deliver(&run.session, id, &parent, Some(&run.title), &text, None)
+            .await
+        {
+            log::warn!("subagent {id} could not answer {parent}: {}", error.message(&parent));
+        }
     }
 
     /// Drop a run's abort handle once its task has settled.

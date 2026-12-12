@@ -283,7 +283,7 @@ at the deadline). Nothing auto-approves.
     task_list(filter)                   -> board rows
     task_cancel(id)                     -> outcome
 
-Legacy tools stay as aliases for one release: subagent and subagent_result,
+Legacy tools stay as aliases for one release: subagent,
 federation_delegate, job tools, and schedule_create/edit/list/delete map onto
 the same records. The Automation pane becomes a filtered Tasks view.
 

@@ -71,9 +71,9 @@ Pattern:
 1. State a short plan naming the independent parts.
 2. Call subagent once per part with a complete prompt: the intent behind the part, its goal, relevant paths and context, constraints, expected output format, and what to report.
 3. Run at most three children at once; put additional parts in later waves.
-4. Collect each run with `subagent_result` (pass `wait_seconds` only when you need the answer now), reconcile conflicts, and do the final verification yourself.
+4. Read the answers with `recv_mail`: a finished child's final message is delivered to your inbox, and a `send_mail` with `wait_seconds` returns it in that call. Reconcile conflicts and do the final verification yourself.
 
-Do not finish a turn that started subagents before collecting them: a finished child's result lives in the registry, not in your context. `subagent_result` with no id lists the session's runs.
+Do not finish a turn that started subagents before reading them: a finished child's answer waits in your inbox, not in your context. `recv_mail` prints the roster of the agents you can reach, with their addresses and status.
 
 A child is not a dead end once it starts: `send_mail` writes into the run's inbox, and a finished child starts a new turn with it. Prefer that over spawning a second child with the same brief. When a child is clearly going the wrong way, `interrupt_agent` stops it and frees its slot; the run is marked failed with the reason, so delegate again with what you learned.
 
@@ -128,7 +128,6 @@ pub(crate) const KNOWN_TOOLS: &[&str] = &[
     "recv_mail",
     "interrupt_agent",
     "subagent",
-    "subagent_result",
     "update_plan",
     "web_search",
     "write_file",

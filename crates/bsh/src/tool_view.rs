@@ -349,16 +349,6 @@ projection!(view_subagent {
     "note" => "note": Keep::NonEmpty,
 });
 
-projection!(view_subagent_result {
-    "runs" => "runs": Keep::Always,
-    "subagent_id" => "subagent_id": Keep::Always,
-    "title" => "title": Keep::Always,
-    "status" => "status": Keep::Always,
-    "result" => "result": Keep::NonEmpty,
-    "error" => "error": Keep::NonEmpty,
-    "note" => "note": Keep::NonEmpty,
-});
-
 // A message sent: the address it went to, the state of the exchange, and - when
 // the send waited - the answer, which is the field the turn acts on.
 projection!(view_send_mail {
@@ -516,7 +506,6 @@ pub(crate) const VIEW_TOOLS: &[&str] = &[
     "sed",
     "send_mail",
     "subagent",
-    "subagent_result",
     "surface_catalogue",
     "task_cancel",
     "task_create",
@@ -573,7 +562,6 @@ pub(crate) fn view_for(name: &str) -> Option<fn(&Value) -> Value> {
         "sed" => view_sed,
         "send_mail" => view_send_mail,
         "subagent" => view_subagent,
-        "subagent_result" => view_subagent_result,
         "surface_catalogue" => view_surface_catalogue,
         "task_cancel" => view_task_cancel,
         "task_create" => view_task_create,
@@ -767,7 +755,7 @@ mod tests {
     use serde_json::json;
 
     /// The full built-in roster, in the order the metadata table declares it.
-    const BUILTINS: [&str; 49] = [
+    const BUILTINS: [&str; 48] = [
         "patch",
         "ask_user",
         "bash",
@@ -804,7 +792,6 @@ mod tests {
         "sed",
         "send_mail",
         "subagent",
-        "subagent_result",
         "surface_catalogue",
         "task_cancel",
         "task_create",

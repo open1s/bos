@@ -2284,9 +2284,8 @@ impl SubagentContext {
             ));
         };
         let child = self.child(&id);
-        // A child never sees this conversation, so who started it and where its
-        // result goes have to be in the brief; the run's own result still comes
-        // back through `subagent_result`.
+        // A child never sees this conversation, so who started it has to be in
+        // the brief; the answer reaches that address when the run settles.
         let brief = child_brief(&self.parent, &prompt);
         let turn_context = self
             .child_context
@@ -2320,6 +2319,7 @@ impl SubagentContext {
                     registry.fail(&task_id, message, Some(usage), transcript);
                 }
             }
+            registry.announce(&task_id).await;
         });
         // Detached means interruptible: the handle is what interrupt_agent
         // aborts. A turn that settles first drops it in finish/fail.
@@ -2572,31 +2572,27 @@ pub(crate) async fn stream_child(
 }
 
 /// The brief a spawned child starts with: the prompt as written, then the
-/// address of the agent that started it and the call that puts its result in
-/// that inbox.
+/// address of the agent that started it and where its answer lands.
 ///
 /// The child gets its own context and never reads the parent's conversation, so
-/// who started it and how to report are facts only the brief can supply. The
-/// run still settles with its own result for `subagent_result`; the mail is what
-/// reaches the parent as an inbox message.
+/// who started it and how to answer are facts only the brief can supply. The
+/// run's final message is delivered to the parent's inbox when it settles;
+/// `send_mail` is how the child reaches the parent before that.
 fn child_brief(parent: &str, prompt: &str) -> String {
     format!(
         "{prompt}\n\n[You were started by the agent at address \"{parent}\", which cannot see this turn. \
-         When you have the result, send it back with the send_mail tool: \
-         send_mail(to: \"{parent}\", message: \"<your result>\"). \
-         Your final message is also the run's result, which that agent collects with subagent_result, \
-         so the mail is a second copy for its inbox, not a replacement for finishing.]"
+         Your final message is delivered to its inbox when this turn ends, so make it the answer it \
+         needs. send_mail(to: \"{parent}\", message: \"<your result>\") reaches it sooner, and is how \
+         you ask a question before you are done.]"
     )
 }
 
 /// Install the subagent spawn tool and its companions.
 pub(crate) fn attach_subagent_tool(agent: &mut Agent, context: Arc<SubagentContext>) {
-    let result_registry = context.registry.clone();
-    let result_session = context.session.clone();
     let message_context = Arc::clone(&context);
     let tool = agent::tools::AsyncFunctionTool::from_fn(
         "subagent",
-        "Delegate ONE self-contained part of a large job to a focused child agent with its own context; write a complete prompt and run up to three children at once. Returns immediately with a subagent_id; the child keeps running in the background and you collect it with subagent_result. Do not use it for a trivial single step or tightly coupled sequential work.",
+        "Delegate ONE self-contained part of a large job to a focused child agent with its own context; write a complete prompt and run up to three children at once. Returns immediately with a subagent_id; the child keeps running in the background and its answer is delivered to your inbox (read it with recv_mail) when it finishes. Do not use it for a trivial single step or tightly coupled sequential work.",
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -2626,7 +2622,7 @@ pub(crate) fn attach_subagent_tool(agent: &mut Agent, context: Arc<SubagentConte
                     "status": "running",
                     "title": title,
                     "note": format!(
-                        "The child runs in the background. Its mail address is the subagent_id, so you can write to it mid-run with send_mail. Its prompt already tells it to send its result to you, the agent at \"{parent}\", so the answer arrives in your inbox and you read it with recv_mail. Continue useful work; call subagent_result with this id when you need the answer, and before you finish the turn."
+                        "The child runs in the background and its answer is delivered to the inbox of the agent at \"{parent}\" when it finishes; read it with recv_mail before you finish the turn. Its mail address is the subagent_id, so you can also write to it mid-run with send_mail."
                     )
                 }))
             }
@@ -2638,7 +2634,6 @@ pub(crate) fn attach_subagent_tool(agent: &mut Agent, context: Arc<SubagentConte
         warn!("subagent tool was not registered: {error}");
         return;
     }
-    attach_subagent_result_tool(agent, result_registry, result_session);
     let tools = message_context.tools;
     let at_root = message_context.depth == 0;
     let own = if at_root {
@@ -2674,110 +2669,6 @@ pub(crate) fn attach_subagent_tool(agent: &mut Agent, context: Arc<SubagentConte
     );
     if tools.interrupt {
         attach_subagent_interrupt_tool(agent, message_context);
-    }
-}
-
-/// Install the collector a background subagent returns through.
-const SUBAGENT_RESULT_WAIT_CAP_SECS: u64 = 300;
-
-fn attach_subagent_result_tool(
-    agent: &mut Agent,
-    registry: Arc<crate::subagent::SubagentRegistry>,
-    session: String,
-) {
-    let tool = agent::tools::AsyncFunctionTool::from_fn(
-        "subagent_result",
-        "Collect a background subagent's result, or list this session's runs. Omit subagent_id to list; pass wait_seconds to block until the child finishes (up to 300 seconds), which is cheaper than polling. Call this before finishing a turn that started subagents.",
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "subagent_id": { "type": "string", "description": "The id subagent returned; omit to list runs." },
-                "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 300, "description": "Block up to this long for a running child; 0 polls once and returns immediately." }
-            }
-        }),
-        move |args| {
-            let registry = registry.clone();
-            let session = session.clone();
-            async move {
-                let id = args
-                    .get("subagent_id")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let wait = args
-                    .get("wait_seconds")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0)
-                    .min(SUBAGENT_RESULT_WAIT_CAP_SECS);
-                if id.is_empty() {
-                    // A listing needs status and usage, not the transcript: one
-                    // header per run, filtered under the lock.
-                    let runs: Vec<serde_json::Value> = registry
-                        .headers_for(&session)
-                        .iter()
-                        .map(|run| {
-                            let status = run.status.as_str();
-                            let elapsed = run.elapsed_ms();
-                            let tokens = run.total_tokens();
-                            serde_json::json!({
-                                "subagent_id": run.id,
-                                "title": run.title,
-                                "status": status,
-                                "elapsed_ms": elapsed,
-                                "tokens": tokens,
-                            })
-                        })
-                        .collect();
-                    return Ok(serde_json::json!({ "runs": runs }));
-                }
-                let Some(status) = registry.status(&id) else {
-                    return Err(ToolError::InvalidInput(format!(
-                        "no subagent run '{id}'; omit subagent_id to list runs"
-                    )));
-                };
-                if wait > 0 && status.is_running() {
-                    let deadline =
-                        tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
-                    crate::mailbox::until_notified(registry.settled(), Some(deadline), || {
-                        registry.status(&id).filter(|status| !status.is_running())
-                    })
-                    .await;
-                }
-                let Some(run) = registry.run(&id) else {
-                    return Err(ToolError::InvalidInput(format!(
-                        "subagent run '{id}' disappeared"
-                    )));
-                };
-                let mut payload = serde_json::json!({
-                    "subagent_id": run.id,
-                    "title": run.title,
-                    "status": run.status.as_str(),
-                    "elapsed_ms": run.elapsed_ms(),
-                    "prompt_tokens": run.prompt_tokens,
-                    "completion_tokens": run.completion_tokens,
-                });
-                if let Some(result) = run.result {
-                    let clipped: String = result.chars().take(16_000).collect();
-                    payload["result"] = serde_json::Value::String(clipped);
-                }
-                if let Some(error) = run.error {
-                    payload["error"] = serde_json::Value::String(error);
-                }
-                if run.status.is_running() {
-                    payload["note"] = serde_json::Value::String(
-                        "still running; pass a larger wait_seconds (up to 300) instead of polling"
-                            .to_string(),
-                    );
-                }
-                Ok(payload)
-            }
-        },
-    );
-    if let Err(error) = agent.try_add_async_tool(crate::tool_view::wrap_async(Arc::new(
-        DeclaredAsyncTool::new(Arc::new(tool), declare("subagent_result")),
-    ))) {
-        warn!("subagent_result tool was not registered: {error}");
     }
 }
 
@@ -3004,7 +2895,7 @@ fn attach_send_mail_tool(
                         &mut payload,
                         await_answer(&binding.registry, &binding.own, &to, &sent, false, wait).await,
                         format!(
-                            "No answer within {wait}s. The message is in the inbox, and its copy carries how_to_reply, so a running child answers when it reads it with `recv_mail`; sending again after its turn ends starts a new one. A run also reports its own result through subagent_result."
+                            "No answer within {wait}s. The message is in the inbox, and its copy carries how_to_reply, so a running child answers when it reads it with `recv_mail`; sending again after its turn ends starts a new one. A run's own answer also lands in your inbox when it settles."
                         ),
                     );
                     Ok(payload)
@@ -3041,7 +2932,7 @@ fn attach_send_mail_tool(
                         return Ok(serde_json::json!({
                             "to": to,
                             "status": "queued",
-                            "note": "The child started a turn while this call was made; the message - with the send_mail call that answers it - starts the next one. Collect it with subagent_result."
+                            "note": "The child started a turn while this call was made; the message - with the send_mail call that answers it - starts the next one. Its answer lands in your inbox; read it with recv_mail."
                         }));
                     }
                     return deliver().await;
@@ -3052,7 +2943,7 @@ fn attach_send_mail_tool(
                     return Ok(serde_json::json!({
                         "to": to,
                         "status": "started",
-                        "note": "The child is answering in the background; its prompt names the send_mail call that answers you. Pass wait_seconds to get its answer here, or collect it with subagent_result before you finish the turn."
+                        "note": "The child is answering in the background; its prompt names the send_mail call that answers you. Pass wait_seconds to get its answer here, or read it with recv_mail before you finish the turn."
                     }));
                 }
                 let mut payload = serde_json::json!({
@@ -3063,7 +2954,7 @@ fn attach_send_mail_tool(
                     &mut payload,
                     await_answer(&context.registry, &binding.own, &to, "", true, wait).await,
                     format!(
-                        "The child is still running after {wait}s; collect it with subagent_result before you finish the turn."
+                        "The child is still running after {wait}s; its answer lands in your inbox when it settles - read it with recv_mail before you finish the turn."
                     ),
                 );
                 Ok(payload)
@@ -3277,6 +3168,7 @@ async fn continue_child(
         Ok((text, usage)) => registry.finish(&id, text, usage, transcript),
         Err(message) => registry.fail(&id, message, Some(usage), transcript),
     }
+    registry.announce(&id).await;
 }
 
 /// Install the tool that stops a running child.
@@ -3287,7 +3179,7 @@ fn attach_subagent_interrupt_tool(agent: &mut Agent, context: Arc<SubagentContex
         serde_json::json!({
             "type": "object",
             "properties": {
-                "subagent_id": { "type": "string", "description": "The id the subagent tool returned; list the runs with subagent_result and no id." }
+                "subagent_id": { "type": "string", "description": "The id the subagent tool returned; recv_mail prints the roster of the agents you can reach." }
             },
             "required": ["subagent_id"]
         }),
@@ -3302,18 +3194,18 @@ fn attach_subagent_interrupt_tool(agent: &mut Agent, context: Arc<SubagentContex
                     .to_string();
                 if id.is_empty() {
                     return Err(ToolError::InvalidInput(
-                        "subagent_id is required; list the runs with subagent_result and no id"
+                        "subagent_id is required; recv_mail prints the roster of the agents you can reach"
                             .to_string(),
                     ));
                 }
                 let Some(run) = context.registry.run(&id) else {
                     return Err(ToolError::InvalidInput(format!(
-                        "no subagent run '{id}'; list them with subagent_result and no id"
+                        "no subagent run '{id}'; recv_mail prints the roster of the agents you can reach"
                     )));
                 };
                 if run.session != context.session {
                     return Err(ToolError::InvalidInput(format!(
-                        "no subagent run '{id}'; list them with subagent_result and no id"
+                        "no subagent run '{id}'; recv_mail prints the roster of the agents you can reach"
                     )));
                 }
                 if !run.status.is_running() {
@@ -3321,7 +3213,7 @@ fn attach_subagent_interrupt_tool(agent: &mut Agent, context: Arc<SubagentContex
                         "subagent_id": id,
                         "interrupted": false,
                         "status": run.status.as_str(),
-                        "note": "The run already settled; read it with subagent_result."
+                        "note": "The run already settled; its answer is in your inbox - read it with recv_mail."
                     }));
                 }
                 if !run.hosted_locally() {
@@ -3337,7 +3229,7 @@ fn attach_subagent_interrupt_tool(agent: &mut Agent, context: Arc<SubagentContex
                             "subagent_id": id,
                             "interrupted": false,
                             "status": now.status.as_str(),
-                            "note": "The run settled before it could be stopped; read it with subagent_result."
+                            "note": "The run settled before it could be stopped; its answer is in your inbox - read it with recv_mail."
                         }));
                     }
                     return Err(ToolError::Failed(format!(
@@ -9003,7 +8895,6 @@ mod tests {
             "web_search",
             "job_list",
             "subagent",
-            "subagent_result",
         ];
         let mut saw = 0;
         for name in declared {
@@ -15865,42 +15756,26 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         );
     }
 
-    /// The collector reads a detached run's answer and lists the session's runs.
-    #[test]
-    fn a_background_subagent_result_is_collectable() {
-        use std::sync::Arc;
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        runtime.block_on(async {
-            let registry = Arc::new(crate::subagent::SubagentRegistry::default());
-            let mut agent = agent::Agent::from_config(agent::AgentConfig::default());
-            super::attach_subagent_result_tool(&mut agent, registry.clone(), "parent".to_string());
-            let id = registry
-                .try_begin(
-                    "parent",
-                    "parent",
-                    1,
-                    0,
-                    "Inspect",
-                    "look",
-                    crate::subagent::SUBAGENT_SLOTS,
-                )
-                .expect("a free slot");
-            registry.finish(&id, "the answer".to_string(), (3, 4), Vec::new());
-            let tool = agent
-                .registry()
-                .expect("registry")
-                .get_async("subagent_result")
-                .expect("the collector");
-            let out = tool
-                .run(&serde_json::json!({ "subagent_id": id }))
-                .await
-                .expect("the result");
-            assert_eq!(out["status"], "done");
-            assert_eq!(out["result"], "the answer");
-            assert_eq!(out["prompt_tokens"], 3);
-            let listed = tool.run(&serde_json::json!({})).await.expect("the list");
-            assert_eq!(listed["runs"][0]["subagent_id"], id);
+    /// A settled run answers into the inbox of the agent that started it, so
+    /// the parent reads the child's final message with `recv_mail`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settled_run_answers_into_its_parents_inbox() {
+        let registry = crate::subagent::SubagentRegistry::default();
+        let session = uuid::Uuid::new_v4().to_string();
+        registry.mailbox().open(crate::mailbox::Party {
+            address: "parent".to_string(),
+            session: session.clone(),
+            kind: crate::mailbox::PartyKind::Root,
+            title: "parent".to_string(),
+            parent: String::new(),
         });
+        let id = registry.begin(&session, "parent", 1, 0, "Inspect", "look");
+        registry.finish(&id, "the answer".to_string(), (3, 4), Vec::new());
+        registry.announce(&id).await;
+        let inbox = registry.mailbox().drain("parent");
+        assert_eq!(inbox.len(), 1, "one answer, one envelope");
+        assert_eq!(inbox[0].from, id, "the answer is addressable at the run");
+        assert_eq!(inbox[0].text, "the answer");
     }
 
     /// `send_mail` writes into the recipient's inbox rather than into its
@@ -16104,8 +15979,8 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             "the exact call that answers the parent: {brief}"
         );
         assert!(
-            brief.contains("subagent_result"),
-            "the run's own result is still how the parent collects it: {brief}"
+            brief.contains("delivered to its inbox"),
+            "the run's final message is what reaches the parent: {brief}"
         );
     }
 

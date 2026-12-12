@@ -32,11 +32,13 @@ for tools - and the reader can stop the run.
 
 The subagent tool does NOT wait for the child. It returns immediately with a
 `subagent_id` and `status: "running"`, and the child is detached on the runner's
-Tokio runtime, so the parent turn keeps working while it runs. Collect the
-answer with the `subagent_result` tool: pass the id (and optionally
-`wait_seconds`, up to 300) or omit it to list this session's runs. A collected
-result is bounded to 16,000 characters; the full result and the child
-transcript stay in the run registry and the subagent menu.
+Tokio runtime, so the parent turn keeps working while it runs. The child's final
+message is delivered to the inbox of the agent that started it when the run
+settles - success or failure - so the parent reads the answer with `recv_mail`,
+and a `send_mail` that passed `wait_seconds` returns it in that call. The child's
+prompt says the same, and names `send_mail` as the way to reach the parent
+before it finishes. The full result and the child transcript stay in the run
+registry and the subagent menu.
 
 A child is not a dead end once it starts: `send_mail` continues it. A message
 to a running child lands in that run's inbox - the same non-injection rule a
