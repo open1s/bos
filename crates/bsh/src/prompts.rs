@@ -75,9 +75,9 @@ Pattern:
 
 Do not finish a turn that started subagents before collecting them: a finished child's result lives in the registry, not in your context. `subagent_result` with no id lists the session's runs.
 
-A child is not a dead end once it starts: `send_message` writes into the run's inbox, and a finished child starts a new turn with it. Prefer that over spawning a second child with the same brief. When a child is clearly going the wrong way, `interrupt_agent` stops it and frees its slot; the run is marked failed with the reason, so delegate again with what you learned.
+A child is not a dead end once it starts: `send_mail` writes into the run's inbox, and a finished child starts a new turn with it. Prefer that over spawning a second child with the same brief. When a child is clearly going the wrong way, `interrupt_agent` stops it and frees its slot; the run is marked failed with the reason, so delegate again with what you learned.
 
-Agents in one conversation are peers, not a tree: every run has an address, and `messages` prints the roster of the ones you may write to. Mail is never injected into a streaming turn, so a recipient sees it only when it calls `messages` - say so in a child's prompt when you expect it to answer you. To get an answer in one step, pass `wait_seconds` to `send_message`: it returns the reply, or a run's settled result, as `reply`, instead of leaving you to poll your own inbox.
+Agents in one conversation are peers, not a tree: every run has an address, and `recv_mail` prints the roster of the ones you may write to. Mail is never injected into a streaming turn, so a recipient sees it only when it calls `recv_mail` - say so in a child's prompt when you expect it to answer you. `send_mail` returns the message id; `recv_mail` reports it with `subject` and `in_reply_to`, and an answer passes the id it quotes as `in_reply_to`, so the question and its answer stay linked. To get an answer in one step, pass `wait_seconds` to `send_mail`: it returns the reply, or a run's settled result, as `reply`, instead of leaving you to poll your own inbox.
 
 A child has its own context and the same tools; it does not see this conversation unless the prompt contains the needed context.";
 
@@ -124,8 +124,8 @@ pub(crate) const KNOWN_TOOLS: &[&str] = &[
     "read_file",
     "read_files",
     "sed",
-    "send_message",
-    "messages",
+    "send_mail",
+    "recv_mail",
     "interrupt_agent",
     "subagent",
     "subagent_result",

@@ -361,7 +361,7 @@ projection!(view_subagent_result {
 
 // A message sent: the address it went to, the state of the exchange, and - when
 // the send waited - the answer, which is the field the turn acts on.
-projection!(view_send_message {
+projection!(view_send_mail {
     "to" => "to": Keep::Always,
     "subagent_id" => "subagent_id": Keep::Always,
     "status" => "status": Keep::Always,
@@ -372,9 +372,9 @@ projection!(view_send_message {
     "note" => "note": Keep::NonEmpty,
 });
 
-projection!(view_messages {
+projection!(view_recv_mail {
     "address" => "address": Keep::Always,
-    "messages" => "messages": Keep::Always,
+    "recv_mail" => "recv_mail": Keep::Always,
     "roster" => "roster": Keep::Always,
     "peers" => "peers": Keep::Always,
     "peer_mail" => "peer_mail": Keep::Always,
@@ -503,7 +503,7 @@ pub(crate) const VIEW_TOOLS: &[&str] = &[
     "job_output",
     "list_dir",
     "mcp_gateway",
-    "messages",
+    "recv_mail",
     "patch_surface",
     "present_surface",
     "read_file",
@@ -514,7 +514,7 @@ pub(crate) const VIEW_TOOLS: &[&str] = &[
     "schedule_edit",
     "schedule_list",
     "sed",
-    "send_message",
+    "send_mail",
     "subagent",
     "subagent_result",
     "surface_catalogue",
@@ -560,7 +560,7 @@ pub(crate) fn view_for(name: &str) -> Option<fn(&Value) -> Value> {
         "job_output" => view_job_output,
         "list_dir" => view_list_dir,
         "mcp_gateway" => view_mcp_gateway,
-        "messages" => view_messages,
+        "recv_mail" => view_recv_mail,
         "patch_surface" => view_patch_surface,
         "present_surface" => view_present_surface,
         "read_file" => view_read_file,
@@ -571,7 +571,7 @@ pub(crate) fn view_for(name: &str) -> Option<fn(&Value) -> Value> {
         "schedule_edit" => view_schedule_mutation,
         "schedule_list" => view_schedule_list,
         "sed" => view_sed,
-        "send_message" => view_send_message,
+        "send_mail" => view_send_mail,
         "subagent" => view_subagent,
         "subagent_result" => view_subagent_result,
         "surface_catalogue" => view_surface_catalogue,
@@ -791,7 +791,7 @@ mod tests {
         "job_output",
         "list_dir",
         "mcp_gateway",
-        "messages",
+        "recv_mail",
         "patch_surface",
         "present_surface",
         "read_file",
@@ -802,7 +802,7 @@ mod tests {
         "schedule_edit",
         "schedule_list",
         "sed",
-        "send_message",
+        "send_mail",
         "subagent",
         "subagent_result",
         "surface_catalogue",

@@ -65,12 +65,25 @@ pub(crate) struct Party {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Envelope {
-    /// The delivering mailbox's counter, so a sender recognises its own message.
-    pub(crate) seq: u64,
+    /// `<origin>-<seq>`: the handle a reader quotes when it answers this message.
+    pub(crate) id: String,
     pub(crate) from: String,
+    /// A one-line summary, when the sender wrote one.
+    pub(crate) subject: Option<String>,
     pub(crate) text: String,
+    /// The message this one answers, named by its id.
+    pub(crate) in_reply_to: Option<String>,
     /// Epoch milliseconds.
     pub(crate) at_ms: u64,
+}
+
+/// What a mailbox reports to a sender about one written envelope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Receipt {
+    /// The envelope's id: the handle a reply quotes.
+    pub(crate) id: String,
+    /// Unread mail the recipient holds, when this process holds the recipient.
+    pub(crate) unread: Option<usize>,
 }
 
 /// One message as it travels on the bus.
@@ -82,7 +95,11 @@ pub(crate) struct Wire {
     pub(crate) session: String,
     pub(crate) to: String,
     pub(crate) from: String,
+    /// A one-line summary, when the sender wrote one.
+    pub(crate) subject: Option<String>,
     pub(crate) text: String,
+    /// The id of the message this one answers.
+    pub(crate) in_reply_to: Option<String>,
     pub(crate) at_ms: u64,
 }
 
@@ -106,7 +123,7 @@ impl DeliveryError {
     pub(crate) fn message(&self, to: &str) -> String {
         match self {
             Self::Unknown => format!(
-                "address {to} belongs to another conversation; the messages tool lists the addresses you can reach"
+                "address {to} belongs to another conversation; the recv_mail tool lists the addresses you can reach"
             ),
             Self::Transport(reason) => format!("the message to {to} was not delivered: {reason}"),
         }
@@ -183,19 +200,30 @@ impl Store {
             .unwrap_or_default()
     }
 
-    /// Take the oldest envelope from one sender, leaving the rest in place:
-    /// waiting for an answer must not cost the agent its other mail.
-    pub(crate) fn take_from(&self, address: &str, from: &str) -> Option<Envelope> {
+    /// Take the answer to `in_reply_to` from one sender. A sender that answers
+    /// without quoting its mail still counts, so a wait never hangs on a missing
+    /// id; mail from anyone else stays in the inbox.
+    pub(crate) fn take_answer(
+        &self,
+        address: &str,
+        from: &str,
+        in_reply_to: &str,
+    ) -> Option<Envelope> {
         let mut state = self.state.lock().ok()?;
-        let taken = {
-            let inbox = state.inboxes.get_mut(address)?;
-            let index = inbox.iter().position(|envelope| envelope.from == from)?;
-            inbox.remove(index)
+        let inbox = state.inboxes.get_mut(address)?;
+        let quoted = |envelope: &Envelope| {
+            envelope.from == from && envelope.in_reply_to.as_deref() == Some(in_reply_to)
         };
-        if state.inboxes.get(address).is_some_and(VecDeque::is_empty) {
+        let same_sender = |envelope: &Envelope| envelope.from == from;
+        let index = inbox
+            .iter()
+            .position(quoted)
+            .or_else(|| inbox.iter().position(same_sender))?;
+        let taken = inbox.remove(index)?;
+        if inbox.is_empty() {
             state.inboxes.remove(address);
         }
-        taken
+        Some(taken)
     }
 
     pub(crate) fn change(&self, address: &str) -> Arc<Notify> {
@@ -220,31 +248,34 @@ impl Store {
     }
 
     /// The only writer: a publish for an address this table does not hold, or
-    /// for another conversation, is dropped here. Reports whether the envelope
-    /// went into an inbox, which is what the confirmation is for.
-    fn write(&self, wire: &Wire) -> bool {
+    /// for another conversation, is dropped here. `None` says the envelope was
+    /// dropped; `Some` is the recipient's unread mail, which the receipt quotes.
+    fn write(&self, wire: &Wire) -> Option<usize> {
         let Ok(mut state) = self.state.lock() else {
-            return false;
+            return None;
         };
         match state.parties.get(&wire.to) {
             Some(party) if party.session == wire.session => {}
-            _ => return false,
-        }
+            _ => return None,
+        };
         let inbox = state.inboxes.entry(wire.to.clone()).or_default();
         while inbox.len() >= INBOX_LIMIT {
             inbox.pop_front();
         }
         inbox.push_back(Envelope {
-            seq: wire.seq,
+            id: format!("{}-{}", wire.origin, wire.seq),
             from: wire.from.clone(),
+            subject: wire.subject.clone(),
             text: wire.text.clone(),
+            in_reply_to: wire.in_reply_to.clone(),
             at_ms: wire.at_ms,
         });
+        let unread = inbox.len();
         let changed = state.changed.entry(wire.to.clone()).or_default().clone();
         drop(state);
         self.arrived.fetch_add(1, Ordering::Relaxed);
         changed.notify_waiters();
-        true
+        Some(unread)
     }
 
     /// Record that a mailbox wrote one of this process's sends.
@@ -378,8 +409,13 @@ impl Mailbox {
         self.store.drain(address)
     }
 
-    pub(crate) fn take_from(&self, address: &str, from: &str) -> Option<Envelope> {
-        self.store.take_from(address, from)
+    pub(crate) fn take_answer(
+        &self,
+        address: &str,
+        from: &str,
+        in_reply_to: &str,
+    ) -> Option<Envelope> {
+        self.store.take_answer(address, from, in_reply_to)
     }
 
     pub(crate) fn change(&self, address: &str) -> Arc<Notify> {
@@ -405,8 +441,7 @@ impl Mailbox {
         self.store.arrived()
     }
 
-    /// Publish one message and report how much mail the recipient holds, when
-    /// this process holds the recipient.
+    /// Publish one message and hand the sender its receipt.
     ///
     /// Returns only once the mailbox that holds the address confirms the write,
     /// so a message another process wrote is a delivery, and a message no
@@ -416,8 +451,10 @@ impl Mailbox {
         session: &str,
         from: &str,
         to: &str,
+        subject: Option<&str>,
         text: &str,
-    ) -> Result<Option<usize>, DeliveryError> {
+        in_reply_to: Option<&str>,
+    ) -> Result<Receipt, DeliveryError> {
         // A local address in another conversation is refused the way an unknown
         // one is: an address never reaches across conversations.
         let local = self.store.party(to);
@@ -431,7 +468,9 @@ impl Mailbox {
             session: session.to_string(),
             to: to.to_string(),
             from: from.to_string(),
+            subject: subject.map(str::to_string),
             text: text.to_string(),
+            in_reply_to: in_reply_to.map(str::to_string),
             at_ms: now_ms(),
         };
 
@@ -460,7 +499,10 @@ impl Mailbox {
                 None => waited,
             }));
         }
-        Ok(local.map(|_| self.store.unread(to)))
+        Ok(Receipt {
+            id: format!("{}-{seq}", self.origin),
+            unread: local.map(|_| self.store.unread(to)),
+        })
     }
 
     /// The bus, opened on first use. The outcome is kept, so a broken transport
@@ -544,7 +586,7 @@ async fn open_transport(store: Arc<Store>, origin: String) -> Result<Transport, 
                 match mail.recv_outcome().await {
                     RecvOutcome::Payload(wire) => {
                         malformed = 0;
-                        if !store.write(&wire) {
+                        if store.write(&wire).is_none() {
                             continue;
                         }
                         let ack = Ack {
@@ -774,17 +816,25 @@ mod tests {
         let s = conversation();
         mailbox.open(party(&s, "root", PartyKind::Root));
         mailbox.open(party(&s, "sub-1", PartyKind::Run));
-        assert_eq!(
-            mailbox
-                .deliver(&s, "sub-1", "root", "the parser is in src/parse.rs")
-                .await,
-            Ok(Some(1))
-        );
+        let receipt = mailbox
+            .deliver(
+                &s,
+                "sub-1",
+                "root",
+                Some("where the parser lives"),
+                "the parser is in src/parse.rs",
+                None,
+            )
+            .await
+            .expect("delivered");
+        assert_eq!(receipt.unread, Some(1));
         assert_eq!(mailbox.unread("root"), 1);
         assert_eq!(mailbox.arrived(), 1, "the envelope came through the bus");
         let drained = mailbox.drain("root");
-        assert_eq!(drained.len(), 1);
+        assert_eq!(drained.len(), 1, "one envelope for one receipt");
+        assert_eq!(drained[0].id, receipt.id, "the receipt names the envelope");
         assert_eq!(drained[0].from, "sub-1");
+        assert_eq!(drained[0].subject.as_deref(), Some("where the parser lives"));
         assert_eq!(drained[0].text, "the parser is in src/parse.rs");
         assert!(mailbox.drain("root").is_empty());
     }
@@ -799,7 +849,7 @@ mod tests {
         other.session = format!("{s}-other");
         mailbox.open(other);
         assert_eq!(
-            mailbox.deliver(&s, "root", "sub-9", "hello").await,
+            mailbox.deliver(&s, "root", "sub-9", None, "hello", None).await,
             Err(DeliveryError::Unknown)
         );
         assert_eq!(mailbox.unread("sub-9"), 0);
@@ -818,24 +868,24 @@ mod tests {
         receiver.open(party(&s, "run-b", PartyKind::Run));
         // Warm the receiver's subscriptions the way its first send would.
         receiver
-            .deliver(&s, "root-b", "run-b", "a local send")
+            .deliver(&s, "root-b", "run-b", None, "a local send", None)
             .await
             .expect("delivered");
         assert_eq!(receiver.drain("run-b").len(), 1);
 
         let outcome = sender
-            .deliver(&s, "root-a", "run-b", "from the other mailbox")
-            .await;
+            .deliver(&s, "root-a", "run-b", None, "from the other mailbox", None)
+            .await
+            .expect("delivered");
         assert_eq!(
-            outcome,
-            Ok(None),
+            outcome.unread, None,
             "the sender holds no inbox for run-b, so it reports no unread count"
         );
         let arrived = receiver
             .until(
                 "run-b",
                 Some(tokio::time::Instant::now() + Duration::from_secs(10)),
-                || receiver.take_from("run-b", "root-a"),
+                || receiver.take_answer("run-b", "root-a", ""),
             )
             .await
             .expect("the other mailbox wrote the message");
@@ -848,7 +898,7 @@ mod tests {
         let s = conversation();
         mailbox.open(party(&s, "root", PartyKind::Root));
         mailbox
-            .deliver(&s, "sub-1", "root", "first")
+            .deliver(&s, "sub-1", "root", None, "first", None)
             .await
             .expect("delivered");
         mailbox.open(party(&s, "root", PartyKind::Root));
@@ -884,16 +934,18 @@ mod tests {
         mailbox.open(party(&s, "sub-1", PartyKind::Run));
         mailbox.open(party(&s, "sub-2", PartyKind::Run));
         mailbox
-            .deliver(&s, "sub-1", "root", "the answer you waited for")
+            .deliver(&s, "sub-1", "root", None, "the answer you waited for", Some("root-1"))
             .await
             .expect("delivered");
         mailbox
-            .deliver(&s, "sub-2", "root", "unrelated news")
+            .deliver(&s, "sub-2", "root", None, "unrelated news", None)
             .await
             .expect("delivered");
-        let taken = mailbox.take_from("root", "sub-1").expect("the answer");
+        let taken = mailbox
+            .take_answer("root", "sub-1", "root-1")
+            .expect("the answer");
         assert_eq!(taken.text, "the answer you waited for");
-        assert!(mailbox.take_from("root", "sub-1").is_none());
+        assert!(mailbox.take_answer("root", "sub-1", "root-1").is_none());
         let rest = mailbox.drain("root");
         assert_eq!(rest.len(), 1, "the other sender's mail survived the wait");
         assert_eq!(rest[0].from, "sub-2");
@@ -920,7 +972,7 @@ mod tests {
         // Let the waiter register first, so this proves the wakeup.
         tokio::task::yield_now().await;
         mailbox
-            .deliver(&s, "sub-1", "root", "the answer")
+            .deliver(&s, "sub-1", "root", None, "the answer", None)
             .await
             .expect("delivered");
         let drained = tokio::time::timeout(Duration::from_secs(10), waiter)
@@ -938,7 +990,7 @@ mod tests {
         let s = conversation();
         mailbox.open(party(&s, "root", PartyKind::Root));
         mailbox
-            .deliver(&s, "sub-1", "root", "waiting for you")
+            .deliver(&s, "sub-1", "root", None, "waiting for you", None)
             .await
             .expect("delivered");
         let drained = mailbox
@@ -968,7 +1020,7 @@ mod tests {
         mailbox.open(party(&s, "root", PartyKind::Root));
         for turn in 0..INBOX_LIMIT + 3 {
             mailbox
-                .deliver(&s, "sub-1", "root", &format!("message {turn}"))
+                .deliver(&s, "sub-1", "root", None, &format!("message {turn}"), None)
                 .await
                 .expect("delivered");
         }
@@ -991,7 +1043,9 @@ mod tests {
                 session: s.clone(),
                 to: "root".to_string(),
                 from: "sub-9".to_string(),
+                subject: Some("from elsewhere".to_string()),
                 text: "from another process".to_string(),
+                in_reply_to: None,
                 at_ms: now_ms(),
             })
             .await
@@ -1001,12 +1055,12 @@ mod tests {
             .until(
                 "root",
                 Some(tokio::time::Instant::now() + Duration::from_secs(10)),
-                || mailbox.take_from("root", "sub-9"),
+                || mailbox.take_answer("root", "sub-9", ""),
             )
             .await
             .expect("the published message reached the inbox");
         assert_eq!(waited.text, "from another process");
-        assert_eq!(waited.seq, 7);
+        assert_eq!(waited.id, "elsewhere-7");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1021,7 +1075,9 @@ mod tests {
                 session: "another conversation".to_string(),
                 to: "root".to_string(),
                 from: "sub-9".to_string(),
+                subject: None,
                 text: "not for this conversation".to_string(),
+                in_reply_to: None,
                 at_ms: now_ms(),
             })
             .await

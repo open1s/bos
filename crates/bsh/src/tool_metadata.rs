@@ -78,14 +78,14 @@ pub(crate) fn builtin_metadata(name: &str) -> Option<ToolMetadata> {
             .with_permissions(["agent.read:runs"]),
         // A follow-up is another child turn, so it costs a model run: the same
         // spend and the same spawn capability the first delegation declares.
-        "send_message" => ToolMetadata::new()
+        "send_mail" => ToolMetadata::new()
             .with_version("1.0.0")
             .with_risk("high")
             .with_side_effects(["spend"])
             .with_permissions(["agent.spawn"]),
         // Reading an inbox is a read: it drains mail addressed to this agent,
         // which is state of this conversation, not of the machine.
-        "messages" => read_only("agent.read:inbox"),
+        "recv_mail" => read_only("agent.read:inbox"),
         // Stopping a child signals a task this session owns: no spend, but a
         // process-level effect the audit must record.
         "interrupt_agent" => ToolMetadata::new()
@@ -178,8 +178,8 @@ mod tests {
             "job_output",
             "job_kill",
             "job_list",
-            "send_message",
-            "messages",
+            "send_mail",
+            "recv_mail",
             "interrupt_agent",
             "schedule_create",
             "schedule_list",

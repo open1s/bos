@@ -419,7 +419,7 @@ its whole request on a state that cannot move.
 
 A delegation that is not terminal when the wait ends is not lost: the answer
 names its target and id, and `federation_await` reads the owner's record again
-with the same bounded wait. The same tool settles a message: `send_message` to
+with the same bounded wait. The same tool settles a message: `send_mail` to
 `peer:<name>` records a peer-owned task and returns its id, which `await` (or the
 send's own `wait_seconds`) then reads. Awaiting never resubmits the work. Both
 waits ask

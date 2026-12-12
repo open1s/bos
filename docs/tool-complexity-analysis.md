@@ -16,7 +16,7 @@
 | **Browser Automation** | `browser_open`, `browser_click`, `browser_type`, `browser_press` | **Medium** | **High** | Element selection, timing, page state management |
 | **Memory Management** | `memory-tools__memory_recall`, `memory-tools__memory_remember`, `memory-tools__memory_forget` | **Medium** | **Medium** | Query formulation, relevance scoring |
 | **Research Tools** | `trinno__search_literature`, `trinno__init_project` | **Medium** | **Medium** | Academic database queries, citation handling |
-| **Federation/Collaboration** | `federation_delegate`, `federation_peers`, `send_message` | **Very High** | **Very High** | Multi-agent coordination, capability mapping |
+| **Federation/Collaboration** | `federation_delegate`, `federation_peers`, `send_mail` | **Very High** | **Very High** | Multi-agent coordination, capability mapping |
 | **Diagnostics** | `diagnostics__graph`, `diagnostics__why` | **Medium** | **Medium** | Domain-specific diagnostic outputs |
 
 ## Input Pattern Analysis

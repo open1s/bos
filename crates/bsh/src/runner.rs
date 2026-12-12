@@ -2107,7 +2107,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A child follow-up (send_message / the UI reopen) runs stream_child over
+    /// A child follow-up (send_mail / the UI reopen) runs stream_child over
     /// the SAME live session. The session-scoped AGENTS.md block and the
     /// identical snapshot already sit in that session's log, so the second
     /// turn must not inject them again; only the fresh time-context is new.

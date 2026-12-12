@@ -38,23 +38,23 @@ answer with the `subagent_result` tool: pass the id (and optionally
 result is bounded to 16,000 characters; the full result and the child
 transcript stay in the run registry and the subagent menu.
 
-A child is not a dead end once it starts: `send_message` continues it. A message
+A child is not a dead end once it starts: `send_mail` continues it. A message
 to a running child lands in that run's inbox - the same non-injection rule a
-streaming turn follows - so the child reads it when it next calls `messages`.
+streaming turn follows - so the child reads it when it next calls `recv_mail`.
 On a settled, stopped or restored child the message instead starts a new turn:
 it reopens the run and continues the SAME conversation, with the child rebuilt
 from the rows it produced (a stop drops its process, a restart never had one)
 and seeded with them. Stopping a child is therefore not a dead end either;
 delegate again only when the work needs a fresh context.
 
-An exchange is one call only when the sender says so: `send_message` defaults to
+An exchange is one call only when the sender says so: `send_mail` defaults to
 `wait_seconds` 0, which sends, returns the delivery status and leaves the answer
-for a later `messages` read - a sender that does not need the reply never spends
+for a later `recv_mail` read - a sender that does not need the reply never spends
 the round trip. Passing `wait_seconds` (up to 300) waits and returns the answer
 as `reply` instead. What counts as the answer depends on the address - the
 mail a party writes back, the result a run settles with (or its error, reported
 as `failed`), or a peer's settled task - and taking it removes it from the
-inbox, so a later `messages` does not read it twice. A wait that runs out says
+inbox, so a later `recv_mail` does not read it twice. A wait that runs out says
 so and leaves the message in place; it never hides a recipient that already
 failed.
 
@@ -74,11 +74,15 @@ one joins as a client. The router is not a preference - two peers joined to a
 third peer cannot reach each other, so mail between processes would be dropped.
 `BOS_MAIL_PORT` keeps two installations on one machine apart.
 
-An envelope carries `from`, `text` and `at_ms`, and `from` is the sender's own
-address, so an answer needs nothing else: the recipient calls `send_message`
-with `to` set to the `from` it just read, and that reply travels the same way
-back into the sender's inbox. Nothing is inferred from `parent` or the roster -
-those only say who else exists.
+An envelope carries `id`, `from`, `subject`, `text`, `in_reply_to` and `at_ms`.
+`id` is `<origin>-<seq>` - the writing mailbox and its counter - and it is the
+handle both sides quote: `deliver` returns it as a receipt, so the sender knows
+which message it is waiting on, and the recipient passes it as `in_reply_to`
+when it answers. A reply is thus a normal `send_mail` with `to` set to the
+`from` it just read, plus the id it quotes; nothing is inferred from `parent`
+or the roster, which only say who else exists. A wait matches the answer by
+`in_reply_to` first and falls back to the oldest message from that sender, so a
+recipient that forgets to quote still answers instead of hanging the sender.
 
 Waiting is a subscription too, not a poll. The inbox keeps one
 `tokio::sync::Notify` per address, fired after the envelope is in it; the run
@@ -186,7 +190,7 @@ a backend only where the answers differ:
 Everything that used to assume a local child asks `hosted_locally()` first: the
 registry refuses to queue or reopen a follow-up on an external run, `interrupt`
 reports "not stopped here" instead of claiming a stop it did not make, and
-`send_message`/`interrupt_agent` say so instead of rebuilding a local child over
+`send_mail`/`interrupt_agent` say so instead of rebuilding a local child over
 a transcript BSH only mirrors, and the composer refuses the prompt with its own
 notice rather than the generic "still running" one. Until the ACP Client lands,
 nothing creates an external run; a save that names one still restores and still
@@ -210,7 +214,7 @@ restart cannot collide with an earlier child's file.
 
 A follow-up uses the live child Agent while it exists. After a restart the
 registry restores only the transcript, so the first prompt rebuilds the child
-from its saved Session (see the rebuild note above; the model's `send_message`
+from its saved Session (see the rebuild note above; the model's `send_mail`
 rebuilds from the run's own rows on the same principle). The registry no longer
 evicts settled runs, so a child stays continuable for the life of the process,
 and a stopped run is continuable too: the stop drops its process, not its

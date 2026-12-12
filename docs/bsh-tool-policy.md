@@ -84,9 +84,9 @@ The gated names are `run_in_background` (the shell's detached-run flag),
 governed by the permission matrix and the preset's `tools` allowlist as well
 as by its spawn check at call time. The automation-task tools are gated by the
 permission matrix alone - a writable turn schedules, Read Only does not - and
-each of them still answers to its own per-tool switch. `send_message` and `interrupt_agent` are
+each of them still answers to its own per-tool switch. `send_mail` and `interrupt_agent` are
 not separate capabilities: continuing or stopping a child is delegation again,
-so `send_message` asks the `subagent` spawn question at call time, and both
+so `send_mail` asks the `subagent` spawn question at call time, and both
 ride the `subagent` gate at build time.
 
 ## The data
@@ -321,7 +321,7 @@ explicit empty list mounts nothing:
   or extension server registers under).
 - The tool vocabulary is `bash`, `glob`, `grep`, `read_file`, `read_files`,
   `write_file`, `edit_file`, `sed`, `patch`, `list_dir`, `update_plan`,
-  `job_output`, `job_list`, `job_kill`, `subagent`, `send_message`,
+  `job_output`, `job_list`, `job_kill`, `subagent`, `send_mail`,
   `interrupt_agent`, the four `schedule_*` tools and the `federation_*`
   family. `schedule_*` answers to the permission matrix (Read Only schedules
   nothing) rather than to a Rego capability, and `federation_*` answers to the
