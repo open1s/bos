@@ -78,11 +78,16 @@ An envelope carries `id`, `from`, `subject`, `text`, `in_reply_to` and `at_ms`.
 `id` is `<origin>-<seq>` - the writing mailbox and its counter - and it is the
 handle both sides quote: `deliver` returns it as a receipt, so the sender knows
 which message it is waiting on, and the recipient passes it as `in_reply_to`
-when it answers. A reply is thus a normal `send_mail` with `to` set to the
-`from` it just read, plus the id it quotes; nothing is inferred from `parent`
-or the roster, which only say who else exists. A wait matches the answer by
-`in_reply_to` first and falls back to the oldest message from that sender, so a
-recipient that forgets to quote still answers instead of hanging the sender.
+when it answers. What the recipient reads also carries `reply_to` and
+`how_to_reply`, the ready-to-call `send_mail` that answers this message, and a
+finished child resumed through `send_mail` gets the same instruction inside its
+prompt - the answer path travels with the message, so an agent rebuilt from its
+own transcript can reply without being told the protocol first. A reply is thus
+a normal `send_mail` with `to` set to the `from` it just read, plus the id it
+quotes; nothing is inferred from `parent` or the roster, which only say who else
+exists. A wait matches the answer by `in_reply_to` first and falls back to the
+oldest message from that sender, so a recipient that forgets to quote still
+answers instead of hanging the sender.
 
 Waiting is a subscription too, not a poll. The inbox keeps one
 `tokio::sync::Notify` per address, fired after the envelope is in it; the run

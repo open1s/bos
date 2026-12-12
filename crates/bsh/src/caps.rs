@@ -2284,6 +2284,10 @@ impl SubagentContext {
             ));
         };
         let child = self.child(&id);
+        // A child never sees this conversation, so who started it and where its
+        // result goes have to be in the brief; the run's own result still comes
+        // back through `subagent_result`.
+        let brief = child_brief(&self.parent, &prompt);
         let turn_context = self
             .child_context
             .get_or_init(|| crate::context::TurnContext::from_facts(&self.runtime, true))
@@ -2297,7 +2301,7 @@ impl SubagentContext {
             log::info!("subagent {task_id} started: {task_title}");
             let result = stream_child(
                 &child,
-                prompt.to_string(),
+                brief,
                 registry.clone(),
                 &task_id,
                 &turn_context,
@@ -2567,7 +2571,25 @@ pub(crate) async fn stream_child(
     Ok((text, usage))
 }
 
-/// Install the subagent tool on a parent turn.
+/// The brief a spawned child starts with: the prompt as written, then the
+/// address of the agent that started it and the call that puts its result in
+/// that inbox.
+///
+/// The child gets its own context and never reads the parent's conversation, so
+/// who started it and how to report are facts only the brief can supply. The
+/// run still settles with its own result for `subagent_result`; the mail is what
+/// reaches the parent as an inbox message.
+fn child_brief(parent: &str, prompt: &str) -> String {
+    format!(
+        "{prompt}\n\n[You were started by the agent at address \"{parent}\", which cannot see this turn. \
+         When you have the result, send it back with the send_mail tool: \
+         send_mail(to: \"{parent}\", message: \"<your result>\"). \
+         Your final message is also the run's result, which that agent collects with subagent_result, \
+         so the mail is a second copy for its inbox, not a replacement for finishing.]"
+    )
+}
+
+/// Install the subagent spawn tool and its companions.
 pub(crate) fn attach_subagent_tool(agent: &mut Agent, context: Arc<SubagentContext>) {
     let result_registry = context.registry.clone();
     let result_session = context.session.clone();
@@ -2797,6 +2819,25 @@ pub(crate) fn attach_mailbox_tools(
     }
 }
 
+/// The answer path, written for the recipient: the sender's address, the id to
+/// quote, and the one call that carries the answer back.
+///
+/// It travels with the message rather than with the tool description, because a
+/// recipient rebuilt from its own transcript, or one that only ever sees the
+/// envelope, has to be able to answer without being told to go and find out how.
+fn reply_instruction(from: &str, id: Option<&str>) -> String {
+    match id {
+        Some(id) => format!(
+            "Answer with the send_mail tool: send_mail(to: \"{from}\", in_reply_to: \"{id}\", message: \"<your answer>\"). \
+             The sender waits on that answer, and a turn that ends without sending it carries nothing back."
+        ),
+        None => format!(
+            "Answer with the send_mail tool: send_mail(to: \"{from}\", message: \"<your answer>\"). \
+             The sender waits on that answer, and a turn that ends without sending it carries nothing back."
+        ),
+    }
+}
+
 /// Install the tool that writes into another agent's inbox.
 fn attach_send_mail_tool(
     agent: &mut Agent,
@@ -2805,7 +2846,7 @@ fn attach_send_mail_tool(
 ) {
     let tool = agent::tools::AsyncFunctionTool::from_fn(
         "send_mail",
-        "Write a message into another agent's inbox: your parent, a sibling, a child you started, or (as peer:<name>) an enrolled BSH peer. The result carries the message id, which you quote as in_reply_to when you answer mail from your own inbox - the way a reply names what it answers. A local recipient reads it with the recv_mail tool; a finished child of yours starts a new turn with it instead, rebuilt from its own transcript. The recipient cannot see this conversation, so the message must carry its own context. Pass wait_seconds to get the answer back in this one call instead of reading your inbox afterwards.",
+        "Write a message into another agent's inbox: your parent, a sibling, a child you started, or (as peer:<name>) an enrolled BSH peer. The result carries the message id, which you quote as in_reply_to when you answer mail from your own inbox - the way a reply names what it answers. The copy the recipient gets names that same answer path - your address, this id, and the send_mail call that carries the answer back - so a recipient that follows its mail answers you instead of ending its turn with nothing sent. A local recipient reads it with the recv_mail tool; a finished child of yours starts a new turn with it instead, rebuilt from its own transcript. The recipient cannot see this conversation, so the message must carry its own context. Pass wait_seconds to get the answer back in this one call instead of reading your inbox afterwards.",
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -2949,7 +2990,7 @@ fn attach_send_mail_tool(
                     });
                     if wait == 0 {
                         payload["note"] = serde_json::Value::String(
-                            "The message waits in the recipient's inbox until it calls the recv_mail tool; nothing is injected into a running turn. Pass wait_seconds to get the answer in this call. Keep the id: an answer quoting it is matched to this message."
+                            "The message waits in the recipient's inbox until it calls the recv_mail tool; nothing is injected into a running turn. Its copy carries how_to_reply - your address and this id - so keep the id: an answer quoting it is matched to this message. Pass wait_seconds to get the answer in this call."
                                 .to_string(),
                         );
                         return Ok(payload);
@@ -2959,7 +3000,7 @@ fn attach_send_mail_tool(
                         &mut payload,
                         await_answer(&binding.registry, &binding.own, &to, &sent, false, wait).await,
                         format!(
-                            "No answer within {wait}s. The message is in the inbox: a running child reads it when it calls `recv_mail`, and sending again after its turn ends starts a new one. A run also reports its own result through subagent_result."
+                            "No answer within {wait}s. The message is in the inbox, and its copy carries how_to_reply, so a running child answers when it reads it with `recv_mail`; sending again after its turn ends starts a new one. A run also reports its own result through subagent_result."
                         ),
                     );
                     Ok(payload)
@@ -2984,24 +3025,30 @@ fn attach_send_mail_tool(
                 // question the first delegation asked, before anything moves.
                 context.authorize_spawn()?;
                 let child = context.live_or_rebuilt_child(&run);
-                if !context.registry.begin_followup(&to, &message) {
-                    if context.registry.queue_followup(&to, &message) {
+                // The prompt IS the mail for a resumed child: it never reads an
+                // envelope, so the answer path has to ride in the prompt or the
+                // child ends its turn with nothing sent back.
+                let prompt = format!(
+                    "{message}\n\n[This message came to you as mail and the sender cannot see this turn. {}]",
+                    reply_instruction(&binding.own, None)
+                );
+                if !context.registry.begin_followup(&to, &prompt) {
+                    if context.registry.queue_followup(&to, &prompt) {
                         return Ok(serde_json::json!({
                             "to": to,
                             "status": "queued",
-                            "note": "The child started a turn while this call was made; the message starts the next one. Collect it with subagent_result."
+                            "note": "The child started a turn while this call was made; the message - with the send_mail call that answers it - starts the next one. Collect it with subagent_result."
                         }));
                     }
                     return deliver().await;
                 }
-                let handle =
-                    tokio::spawn(continue_child(context.clone(), to.clone(), child, message));
+                let handle = tokio::spawn(continue_child(context.clone(), to.clone(), child, prompt));
                 context.registry.set_handle(&to, handle.abort_handle());
                 if wait == 0 {
                     return Ok(serde_json::json!({
                         "to": to,
                         "status": "started",
-                        "note": "The child is answering in the background; pass wait_seconds to get its answer here, or collect it with subagent_result before you finish the turn."
+                        "note": "The child is answering in the background; its prompt names the send_mail call that answers you. Pass wait_seconds to get its answer here, or collect it with subagent_result before you finish the turn."
                     }));
                 }
                 let mut payload = serde_json::json!({
@@ -3118,7 +3165,7 @@ fn record_exchange(payload: &mut serde_json::Value, exchange: Option<Exchange>, 
 fn attach_recv_mail_tool(agent: &mut Agent, binding: MailboxBinding) {
     let tool = agent::tools::AsyncFunctionTool::from_fn(
         "recv_mail",
-        "Read your own inbox: every message other agents sent you, each with the id you quote when you answer it, plus your own address and the roster of addresses you can write to. wait_seconds (0-300) waits for the first one and returns the moment it is delivered. Reading drains the inbox - nothing is injected into a running turn. Answer with send_mail to the sender's address and pass the message's id as in_reply_to.",
+        "Read your own inbox: every message other agents sent you, plus your own address and the roster of addresses you can write to. Each message carries reply_to (the sender's address), its id, and how_to_reply - the exact send_mail call that answers it. wait_seconds (0-300) waits for the first one and returns the moment it is delivered. Reading drains the inbox - nothing is injected into a running turn. A message that arrived because someone else waited on it must be answered with that send_mail call before your turn ends: the sender cannot see your turn, so an answer you only write into your own reply reaches nobody.",
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -3153,6 +3200,8 @@ fn attach_recv_mail_tool(agent: &mut Agent, binding: MailboxBinding) {
                         serde_json::json!({
                             "id": envelope.id,
                             "from": envelope.from,
+                            "reply_to": envelope.from,
+                            "how_to_reply": reply_instruction(&envelope.from, Some(&envelope.id)),
                             "subject": envelope.subject,
                             "in_reply_to": envelope.in_reply_to,
                             "text": envelope.text,
@@ -3186,7 +3235,7 @@ fn attach_recv_mail_tool(agent: &mut Agent, binding: MailboxBinding) {
                 let note = if messages.is_empty() {
                     "No new messages. Mail waits in your inbox and is never injected into a running turn."
                 } else {
-                    "These were drained from your inbox; asking again returns only mail that arrives later. Answer by sending a message to the sender's address."
+                    "These were drained from your inbox; asking again returns only mail that arrives later. Each message's how_to_reply names the call that answers it - send the answer before the turn ends, because the sender is waiting on it and cannot see this turn."
                 };
                 Ok(serde_json::json!({
                     "address": binding.own,
@@ -15875,8 +15924,8 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             &Vault::disabled(),
             &SessionChoice::default(),
             &crate::mcp::McpPool::default(),
-            "session",
-            "session",
+            "inbox-session",
+            "inbox-session",
             registry.clone(),
         );
         let tool = built
@@ -15889,8 +15938,8 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         runtime.block_on(async {
             let id = registry
                 .try_begin(
-                    "session",
-                    "session",
+                    "inbox-session",
+                    "inbox-session",
                     1,
                     0,
                     "Inspect",
@@ -15910,7 +15959,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             let inbox = registry.mailbox().drain(&id);
             assert_eq!(inbox.len(), 1, "the message waits in the child's inbox");
             assert_eq!(inbox[0].text, "also check the tests");
-            assert_eq!(inbox[0].from, "session", "the root speaks as the session");
+            assert_eq!(inbox[0].from, "inbox-session", "the root speaks as the session");
             assert!(
                 registry.run(&id).expect("run").pending.is_empty(),
                 "nothing is queued behind the running turn"
@@ -15956,23 +16005,25 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 registry.agent(&id).is_some(),
                 "the child was rebuilt and kept behind the run"
             );
-            assert_eq!(
-                registry
-                    .run(&id)
-                    .expect("run")
-                    .transcript
-                    .last()
-                    .map(|row| row.content.as_str()),
-                Some("again"),
-                "the message is the child's next row",
+            let row = registry
+                .run(&id)
+                .expect("run")
+                .transcript
+                .last()
+                .map(|row| row.content.clone())
+                .expect("the resumed prompt is a row");
+            assert!(row.starts_with("again\n\n"), "{row}");
+            assert!(
+                row.contains("send_mail(to: \"inbox-session\""),
+                "the call that answers the sender rides in the prompt: {row}"
             );
 
             let receipt = registry
                 .mailbox()
                 .deliver(
-                    "session",
+                    "inbox-session",
                     "child-7",
-                    "session",
+                    "inbox-session",
                     Some("where the parser lives"),
                     "the parser is in src/parse.rs",
                     None,
@@ -15988,8 +16039,19 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 .run(&serde_json::json!({}))
                 .await
                 .expect("the inbox answers");
-            assert_eq!(read["address"], "session");
+            assert_eq!(read["address"], "inbox-session");
             assert_eq!(read["messages"][0]["from"], "child-7");
+            assert_eq!(
+                read["messages"][0]["reply_to"], "child-7",
+                "the answer goes to the address the message came from"
+            );
+            let how = read["messages"][0]["how_to_reply"]
+                .as_str()
+                .expect("every message names the call that answers it");
+            assert!(
+                how.contains("send_mail(to: \"child-7\"") && how.contains(&receipt.id),
+                "the answer path names the sender and this message: {how}"
+            );
             assert_eq!(read["messages"][0]["subject"], "where the parser lives");
             assert_eq!(read["messages"][0]["id"], receipt.id);
             assert_eq!(
@@ -16018,6 +16080,31 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         });
     }
 
+    /// A child never reads the parent's conversation, so the brief has to carry
+    /// the two facts it cannot discover: the address that started it, and the
+    /// one call that puts its result in that inbox.
+    #[test]
+    fn a_child_brief_names_its_parent_and_the_call_that_answers_it() {
+        let brief = super::child_brief("session-7", "inspect the parser");
+        assert_eq!(
+            brief.lines().next(),
+            Some("inspect the parser"),
+            "the prompt comes first and unchanged"
+        );
+        assert!(
+            brief.contains("\"session-7\""),
+            "the address that started the run: {brief}"
+        );
+        assert!(
+            brief.contains("send_mail(to: \"session-7\", message: \"<your result>\")"),
+            "the exact call that answers the parent: {brief}"
+        );
+        assert!(
+            brief.contains("subagent_result"),
+            "the run's own result is still how the parent collects it: {brief}"
+        );
+    }
+
     /// A delivered message carries its sender's address in `from`, and that
     /// address is the whole answer path: the recipient replies by addressing it,
     /// through the same delivery, back into the sender's inbox.
@@ -16031,7 +16118,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 &mut agent,
                 super::MailboxBinding {
                     registry: registry.clone(),
-                    session: "session".to_string(),
+                    session: "reply-session".to_string(),
                     own: own.to_string(),
                     parent: parent.to_string(),
                     title: own.to_string(),
@@ -16043,13 +16130,13 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             );
             agent
         };
-        let root = mailbox("session", "", crate::mailbox::PartyKind::Root);
+        let root = mailbox("reply-session", "", crate::mailbox::PartyKind::Root);
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
             let child_id = registry
                 .try_begin(
-                    "session",
-                    "session",
+                    "reply-session",
+                    "reply-session",
                     1,
                     0,
                     "Inspect",
@@ -16057,7 +16144,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                     crate::subagent::SUBAGENT_SLOTS,
                 )
                 .expect("a free slot");
-            let child = mailbox(&child_id, "session", crate::mailbox::PartyKind::Run);
+            let child = mailbox(&child_id, "reply-session", crate::mailbox::PartyKind::Run);
             let tool = |agent: &agent::Agent, name: &'static str| {
                 agent
                     .registry()
@@ -16083,7 +16170,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 .as_str()
                 .expect("the request names its sender")
                 .to_string();
-            assert_eq!(from, "session", "the request says where to answer");
+            assert_eq!(from, "reply-session", "the request says where to answer");
             assert_eq!(received["messages"][0]["text"], "where is the parser?");
 
             let answered = tool(&child, "send_mail")
@@ -16130,8 +16217,8 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             &Vault::disabled(),
             &SessionChoice::default(),
             &crate::mcp::McpPool::default(),
-            "session",
-            "session",
+            "answer-session",
+            "answer-session",
             registry.clone(),
         );
         let tool = built
@@ -16144,8 +16231,8 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         runtime.block_on(async {
             let id = registry
                 .try_begin(
-                    "session",
-                    "session",
+                    "answer-session",
+                    "answer-session",
                     1,
                     0,
                     "Inspect",
@@ -16162,9 +16249,9 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 answerer
                     .mailbox()
                     .deliver(
-                        "session",
+                        "answer-session",
                         &reply_to,
-                        "session",
+                        "answer-session",
                         None,
                         "the parser is in src/parse.rs",
                         None,
@@ -16183,7 +16270,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             assert_eq!(answered["status"], "answered", "{answered:?}");
             assert_eq!(answered["reply"], "the parser is in src/parse.rs");
             assert!(
-                registry.mailbox().drain("session").is_empty(),
+                registry.mailbox().drain("answer-session").is_empty(),
                 "the answer was taken by the wait, not left for a second read"
             );
 

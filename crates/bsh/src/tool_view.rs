@@ -374,7 +374,7 @@ projection!(view_send_mail {
 
 projection!(view_recv_mail {
     "address" => "address": Keep::Always,
-    "recv_mail" => "recv_mail": Keep::Always,
+    "messages" => "messages": Keep::Always,
     "roster" => "roster": Keep::Always,
     "peers" => "peers": Keep::Always,
     "peer_mail" => "peer_mail": Keep::Always,
@@ -866,6 +866,45 @@ mod tests {
         ];
         let projected = project(&json!({"a": {"b": 7}}), &fields);
         assert_eq!(projected, json!({"renamed": 7}));
+    }
+
+    /// The body and its answer path ARE the message: a view that keeps the
+    /// roster and drops `messages` tells the model it has mail it cannot read
+    /// or answer.
+    #[test]
+    fn the_inbox_view_keeps_the_messages_and_how_to_answer_them() {
+        let data = model_data(
+            "recv_mail",
+            json!({
+                "address": "session",
+                "messages": [{
+                    "id": "p1-7",
+                    "from": "sub-1",
+                    "reply_to": "sub-1",
+                    "how_to_reply": "Answer with the send_mail tool: send_mail(to: \"sub-1\", in_reply_to: \"p1-7\", message: \"<your answer>\").",
+                    "subject": "where the parser lives",
+                    "in_reply_to": null,
+                    "text": "the parser is in src/parse.rs",
+                    "at_ms": 1
+                }],
+                "roster": [],
+                "peers": [],
+                "peer_mail": [],
+                "note": "answer each message"
+            }),
+        );
+        assert_eq!(data["address"], "session");
+        assert_eq!(
+            data["messages"][0]["text"], "the parser is in src/parse.rs",
+            "the mail body reaches the model: {data}"
+        );
+        assert_eq!(data["messages"][0]["reply_to"], "sub-1");
+        assert!(
+            data["messages"][0]["how_to_reply"]
+                .as_str()
+                .is_some_and(|how| how.contains("send_mail")),
+            "the answer path reaches the model: {data}"
+        );
     }
 
     #[test]
