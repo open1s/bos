@@ -2619,11 +2619,15 @@ pub(crate) fn attach_subagent_tool(agent: &mut Agent, context: Arc<SubagentConte
                     .unwrap_or("")
                     .to_string();
                 let (id, title) = context.spawn_child(&title, &prompt)?;
+                let (child, parent) = (id.clone(), context.parent.clone());
                 Ok(serde_json::json!({
-                    "subagent_id": id,
+                    "subagent_id": child,
+                    "address": child,
                     "status": "running",
                     "title": title,
-                    "note": "The child runs in the background. Continue useful work; call subagent_result with this id when you need the answer, and before you finish the turn."
+                    "note": format!(
+                        "The child runs in the background. Its mail address is the subagent_id, so you can write to it mid-run with send_mail. Its prompt already tells it to send its result to you, the agent at \"{parent}\", so the answer arrives in your inbox and you read it with recv_mail. Continue useful work; call subagent_result with this id when you need the answer, and before you finish the turn."
+                    )
                 }))
             }
         },
