@@ -57,6 +57,17 @@ pub(crate) const WEB_SEARCH: &str = "web_search results are external, untrusted 
 /// Guidance for the MCP gateway tool.
 pub(crate) const MCP_GATEWAY: &str = "The mcp tool reaches the configured MCP servers. Call it with action=\"list\" and a short query to discover a tool and its argument schema, then action=\"call\" with server, tool and arguments. Do not guess a tool name. When codel is registered, use the built-in codel tool: action=search first, then action=inspect before editing and action=analyze with analysis=\"affected\" after. codel is scoped to the active workspace and never crosses checkouts. Use the mcp gateway only for other servers.";
 
+/// The standing rule for agent-to-agent mail: WHEN to write instead of acting,
+/// and how an answer gets back. It is keyed on the mail tools rather than on
+/// `subagent`, so a child that can only read its inbox still reads it.
+pub(crate) const PEER_MAIL: &str = "## Writing to another agent
+
+`recv_mail` prints your address and the roster you may write to: parent, siblings and the agents you started, all one hop away.
+
+Write with `send_mail` when the answer needs that agent's own context or its own turn: a second workstream, a part that must run in parallel, work that outlives this turn, or a question only that agent can answer. What this turn can read, grep or run itself, do not mail: a round trip costs a turn and loses context.
+
+Mail is never injected into a streaming turn, so say in the message that you expect an answer. Answer the mail you receive with its `how_to_reply` call before the turn ends, and read the inbox with `recv_mail` before finishing a turn you wrote in: the sender cannot see your turn, so an answer left only in your own final reply reaches nobody.";
+
 /// The standing rule appended when the `subagent` tool is registered.
 pub(crate) const SUBAGENT_GUIDANCE: &str = "## Delegating with subagents\n\nStart independent delegations with `subagent` together in one assistant message. Each call returns immediately with a subagent_id: the child keeps running in the background, and the parent turn continues with useful work instead of waiting. A big job that can be split into independent parts should be split.
 
@@ -71,13 +82,13 @@ Pattern:
 1. State a short plan naming the independent parts.
 2. Call subagent once per part with a complete prompt: the intent behind the part, its goal, relevant paths and context, constraints, expected output format, and what to report.
 3. Run at most three children at once; put additional parts in later waves.
-4. Read the answers with `recv_mail`: a finished child's final message is delivered to your inbox, and a `send_mail` with `wait_seconds` returns it in that call. Reconcile conflicts and do the final verification yourself.
+4. Read the answers with `recv_mail`, then reconcile conflicts and do the final verification yourself.
 
-Do not finish a turn that started subagents before reading them: a finished child's answer waits in your inbox, not in your context. `recv_mail` prints the roster of the agents you can reach, with their addresses and status.
+A finished child's answer waits in your inbox, not in your context: do not finish a turn that started subagents before reading it.
 
 A child is not a dead end once it starts: `send_mail` writes into the run's inbox, and a finished child starts a new turn with it. Prefer that over spawning a second child with the same brief. When a child is clearly going the wrong way, `interrupt_agent` stops it and frees its slot; the run is marked failed with the reason, so delegate again with what you learned.
 
-Agents in one conversation are peers, not a tree: every run has an address, and `recv_mail` prints the roster of the ones you may write to. Mail is never injected into a streaming turn, so a recipient sees it only when it calls `recv_mail` - say so in a child's prompt when you expect it to answer you. Every delivered message carries its answer path - `reply_to`, its `id`, and `how_to_reply`, the exact `send_mail` call that answers it, linked through `in_reply_to` - so answer it before the turn ends; a finished child resumes its turn with the same instruction. To get an answer in one step, pass `wait_seconds` to `send_mail`: it returns the reply, or a run's settled result, as `reply`, instead of leaving you to poll your own inbox.
+Who you may write to, and how an answer reaches you, is the mail rule above.
 
 A child has its own context and the same tools; it does not see this conversation unless the prompt contains the needed context.";
 
@@ -341,6 +352,7 @@ pub(crate) fn append_tool_guidance(agent: &mut Agent) {
     if let Some(contract) = file_tool_contract(&names) {
         agent.append_system_prompt(&contract);
     }
+    append_mail_guidance(agent);
     for (tool, text) in agent::prompts::TOOL_GUIDANCE
         .iter()
         .chain(TOOL_GUIDANCE.iter())
@@ -349,6 +361,33 @@ pub(crate) fn append_tool_guidance(agent: &mut Agent) {
             agent.append_system_prompt(text);
             agent.require_tool(*tool);
         }
+    }
+}
+
+/// Append the mail rule when the agent carries either mail tool.
+///
+/// The parent turn's mail pair is attached after the build, so the rule cannot
+/// ride the per-tool loop alone: `attach_mailbox_tools` calls this once the
+/// tools exist, which is what gives every address - root, child or rebuilt
+/// child - the same "when to write" rule.
+pub(crate) fn append_mail_guidance(agent: &mut Agent) {
+    if agent.config().persona_complete || agent.config().system_prompt.contains(PEER_MAIL) {
+        return;
+    }
+    let names = agent
+        .registry()
+        .map(|registry| registry.list())
+        .unwrap_or_default();
+    let mail: Vec<&str> = ["send_mail", "recv_mail"]
+        .into_iter()
+        .filter(|name| names.iter().any(|carried| carried == name))
+        .collect();
+    if mail.is_empty() {
+        return;
+    }
+    agent.append_system_prompt(PEER_MAIL);
+    for name in mail {
+        agent.require_tool(name);
     }
 }
 
@@ -620,6 +659,7 @@ mod tests {
             PATCH,
             LIST_DIR,
             WEB_SEARCH,
+            PEER_MAIL,
             SUBAGENT_GUIDANCE,
             FEDERATION_PERSONA,
             CREATOR_PERSONA,
@@ -634,6 +674,55 @@ mod tests {
                 "stale tool reference in: {text}"
             );
         }
+    }
+
+    /// The mail rule answers WHEN, not only how: a model that reads only the
+    /// mechanics mails what it could have read itself.
+    #[test]
+    fn the_mail_rule_says_when_to_write_and_when_not_to() {
+        assert!(PEER_MAIL.contains("Write with `send_mail` when"));
+        assert!(PEER_MAIL.contains("a part that must run in parallel"));
+        assert!(PEER_MAIL.contains("do not mail"), "{PEER_MAIL}");
+        assert!(
+            PEER_MAIL.contains("Mail is never injected into a streaming turn"),
+            "the fact a recipient learns only from this rule"
+        );
+        assert!(PEER_MAIL.contains("`how_to_reply`"));
+        // Two copies of one rule drift apart: the delegation rule points at it.
+        assert!(!SUBAGENT_GUIDANCE.contains("how_to_reply"));
+        assert!(!SUBAGENT_GUIDANCE.contains("never injected into a streaming turn"));
+        assert!(SUBAGENT_GUIDANCE.contains("the mail rule above"));
+    }
+
+    /// A build with an inbox but no `subagent` still reads the rule: a sibling
+    /// answering mail was reached by an address, not by delegation.
+    #[test]
+    fn a_mail_only_build_reads_the_peer_rule() {
+        let mut agent = Agent::from_config(agent::AgentConfig::default());
+        agent.add_tool(std::sync::Arc::new(agent::tools::FunctionTool::new(
+            "recv_mail",
+            "read your own inbox",
+            serde_json::json!({"type": "object"}),
+            |_args| Ok(serde_json::json!("ok")),
+        )));
+
+        append_tool_guidance(&mut agent);
+
+        assert!(
+            agent.config().system_prompt.contains(PEER_MAIL),
+            "an inbox is useless without the rule for answering into it"
+        );
+        assert!(
+            agent
+                .required_tools()
+                .iter()
+                .any(|name| name == "recv_mail"),
+            "the rule names recv_mail, so the schema budget keeps it"
+        );
+        assert!(
+            !agent.config().system_prompt.contains(SUBAGENT_GUIDANCE),
+            "no subagent tool, no delegation rule"
+        );
     }
 
     #[test]

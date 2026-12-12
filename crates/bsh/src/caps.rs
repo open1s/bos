@@ -2712,6 +2712,7 @@ pub(crate) fn attach_mailbox_tools(
     if binding.read {
         attach_recv_mail_tool(agent, binding);
     }
+    crate::prompts::append_mail_guidance(agent);
 }
 
 /// The answer path, written for the recipient: the sender's address, the id to
@@ -2741,7 +2742,7 @@ fn attach_send_mail_tool(
 ) {
     let tool = agent::tools::AsyncFunctionTool::from_fn(
         "send_mail",
-        "Write a message into another agent's inbox: your parent, a sibling, a child you started, or (as peer:<name>) an enrolled BSH peer. The result carries the message id, which you quote as in_reply_to when you answer mail from your own inbox - the way a reply names what it answers. The copy the recipient gets names that same answer path - your address, this id, and the send_mail call that carries the answer back - so a recipient that follows its mail answers you instead of ending its turn with nothing sent. A local recipient reads it with the recv_mail tool; a finished child of yours starts a new turn with it instead, rebuilt from its own transcript. The recipient cannot see this conversation, so the message must carry its own context. Pass wait_seconds to get the answer back in this one call instead of reading your inbox afterwards.",
+        "Write a message into another agent's inbox: your parent, a sibling, a child you started, or (as peer:<name>) an enrolled BSH peer. Use it when the answer needs that agent's own context or its own turn, not for what this turn can read itself. The result carries the message id, which you quote as in_reply_to when you answer mail from your own inbox - the way a reply names what it answers. The copy the recipient gets names that same answer path - your address, this id, and the send_mail call that carries the answer back - so a recipient that follows its mail answers you instead of ending its turn with nothing sent. A local recipient reads it with the recv_mail tool; a finished child of yours starts a new turn with it instead, rebuilt from its own transcript. The recipient cannot see this conversation, so the message must carry its own context. Pass wait_seconds to get the answer back in this one call instead of reading your inbox afterwards.",
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -9527,18 +9528,70 @@ mod tests {
         );
     }
 
+    /// The mail rule rides the mailbox attach, not the build: the parent turn's
+    /// mail pair is installed after `build`, so a rule keyed on the build's tool
+    /// list would never reach the root turn that writes the mail.
+    #[test]
+    fn the_mailbox_attach_carries_the_mail_rule() {
+        use std::sync::Arc;
+        let registry = Arc::new(crate::subagent::SubagentRegistry::default());
+        let mut agent = agent::Agent::from_config(agent::AgentConfig::default());
+        super::attach_mailbox_tools(
+            &mut agent,
+            super::MailboxBinding {
+                registry,
+                session: "rule-session".to_string(),
+                own: "rule-session".to_string(),
+                parent: String::new(),
+                title: "session".to_string(),
+                kind: crate::mailbox::PartyKind::Root,
+                send: true,
+                read: true,
+            },
+            None,
+        );
+        assert!(
+            agent
+                .config()
+                .system_prompt
+                .contains(crate::prompts::PEER_MAIL),
+            "an address with mail tools but no rule mails what it could read itself"
+        );
+        assert!(
+            agent
+                .required_tools()
+                .iter()
+                .any(|name| name == "recv_mail"),
+            "the rule names the mail tools, so the schema budget keeps them"
+        );
+    }
+
     /// The system prompt rides on EVERY step of EVERY turn, so its size is a
     /// per-request cost, not a wording preference. A change that doubles it is a
-    /// performance bug: measured with the full tool roster; codel and run_code add capability-gated bytes, and
-    /// the skill catalogue is deliberately NOT part of it (the vendor ranks that
-    /// against the request instead). The headroom below the cap is kept for
-    /// capability-gated rules, not for prose.
+    /// performance bug: measured on the parent turn, the widest prompt - it
+    /// carries the delegation rule and the mail pair with their rules; codel and
+    /// run_code add capability-gated bytes, and the skill catalogue is
+    /// deliberately NOT part of it (the vendor ranks that against the request
+    /// instead). The headroom below the cap is kept for capability-gated rules,
+    /// not for prose.
     #[test]
     fn the_system_prompt_stays_within_its_budget() {
-        let built = build(&bare());
+        let built = crate::caps::build_agent_for_session_with_subagents(
+            &bare(),
+            &Vault::disabled(),
+            &SessionChoice::default(),
+            &crate::mcp::McpPool::default(),
+            "budget",
+            "budget",
+            std::sync::Arc::new(crate::subagent::SubagentRegistry::default()),
+        );
         let prompt = &built.agent.config().system_prompt;
         assert!(
-            prompt.len() < 18_500,
+            prompt.contains(crate::prompts::PEER_MAIL),
+            "the widest prompt is the one with the mail pair"
+        );
+        assert!(
+            prompt.len() < 21_500,
             "the system prompt rides on every step: {} bytes",
             prompt.len()
         );

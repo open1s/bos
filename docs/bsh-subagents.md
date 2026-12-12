@@ -1,5 +1,20 @@
 # Subagents in bsh
 
+## When the model writes instead of acting
+
+One standing rule covers agent mail, and it is keyed on the mail tools rather
+than on `subagent` (`prompts::PEER_MAIL`), so an agent that can only read its
+inbox still carries it:
+
+- write when the answer needs another agent's own context or its own turn - a
+  second workstream, a part that runs in parallel, work that outlives this turn,
+  or a question only that agent can answer from what it already saw;
+- do not write what the current turn can read, grep or run itself: a round trip
+  costs a turn and loses context;
+- nothing is injected into a streaming turn, so the message says an answer is
+  expected, and an answer left only in the sender's own final reply reaches
+  nobody.
+
 ## Behaviour
 
 A parent turn can delegate a self-contained task to a child agent with its own
