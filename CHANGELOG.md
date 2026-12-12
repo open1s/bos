@@ -1,5 +1,24 @@
 # Changelog
 
+## v4.1.40 (2026-12-12)
+
+The tagged tree passes the gate again. Rust 1.98 tightened three lints that
+v4.1.37 through v4.1.39 left behind, and each one fails a pipeline under
+`-D warnings`, so this release carries the clean tree and nothing else.
+
+- **The gate v4.1.37 left failing is clear.** The nested `if`s clippy flags
+  collapsed across `bus`, `agent`, `ferris-core` and `bsh`; the single-input
+  lifetimes are elided and the useless `format!` is gone from `react`; the
+  needless borrows and the `len` without `is_empty` are gone from `codel-mcp`;
+  the let-and-return is gone from the composer column; and the mailbox,
+  subagent and parser hunks rustfmt had left behind are formatted.
+- **The url scope guard is one let-chain.** The nested `if` there is
+  `collapsible_if` under `-D warnings`, which failed the windows extensions and
+  rust workspace gates on v4.1.39; it now reads as a single `if let ... && ...`.
+- **Scan plans score by slot, not by index.** Three range loops in the scan
+  plans were `needless_range_loop`; they now walk `iter_mut().enumerate()` the
+  way the `FtsSearch` arm already did.
+
 ## v4.1.39 (2026-12-12)
 
 Two things an agent could not do became ordinary: write to another agent and
