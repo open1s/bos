@@ -1,5 +1,67 @@
 # Changelog
 
+## v4.1.39 (2026-12-12)
+
+Two things an agent could not do became ordinary: write to another agent and
+read the answer when it wants it, and tune the model its workspace runs on from
+a file in the workspace itself.
+
+- **Every agent has an address, and mail is one call.** `send_mail` writes to a
+  parent, a sibling or a child (`to`), quoting the id it answers
+  (`in_reply_to`), and `recv_mail` prints the agent's own address and the roster
+  it may reach before draining the inbox. `send_mail` defaults to
+  `wait_seconds` 0: it delivers, returns the receipt and leaves the answer for a
+  later read, so a sender that does not need the reply never blocks. Passing
+  `wait_seconds` (up to 300) waits for the answer and returns it as `reply`.
+- **Mail travels on the bus, so an address reaches another process.** An
+  envelope is published on `bos/agent/mail`, the mailbox holding the address
+  writes it into the recipient's inbox, and that mailbox confirms the write on
+  `bos/agent/mail/ack`. `deliver` returns only on the confirmation, so a message
+  written by another process is a delivery and one no mailbox wrote is an error
+  rather than a claim of delivery. The session is one loopback endpoint with
+  scouting off, so agent mail is never announced on the LAN, and `BOS_MAIL_PORT`
+  keeps two installations on one machine apart. `peer:<name>` addresses an
+  enrolled federated peer, whose answer is a task read with `federation_await`.
+- **The answer path travels with the message.** Each copy carries `reply_to` and
+  `how_to_reply` - the ready-to-call `send_mail` that answers it, quoting the id
+  - so an agent rebuilt from its own transcript replies without being told the
+  protocol first. A reply is matched by `in_reply_to` and falls back to the
+  oldest message from that sender, so a recipient that forgets to quote still
+  answers instead of hanging the sender. Waiting is a subscription, not a poll:
+  one signal per address and one per settled run, so an answer is read the
+  moment it exists and a quiet recipient costs nothing until the deadline.
+- **Subagents answer through mail.** A child's final message lands in the
+  starter's inbox when the run settles - success or failure - and the child's
+  prompt names the parent that started it and `send_mail` as the way back, so
+  the parent reads the answer with `recv_mail`. `subagent_result` is gone and
+  the delegation guidance ends with the same instructions. A standing system
+  prompt says when writing is worth a turn and when the turn's own read, grep or
+  run is not, and it is keyed on the mail tools rather than on `subagent`, so an
+  agent that can only read its inbox still carries it.
+- **`MODEL.md` tunes the model a workspace runs on.** Frontmatter in the
+  workspace root sets `temperature`, `max_tokens`, `reasoning_effort` and
+  `api_mode` over the settings files for every turn in that workspace, and the
+  vocabulary is sampling only: a file that names `model`, `base_url` or
+  `api_key` is refused with that reason, so switching models never invalidates
+  it. The body is prose the model reads per turn the way it reads `AGENTS.md`.
+  The ladder is built-in defaults, the settings files, `MODEL.md`, then a skill
+  the turn invokes - a `SKILL.md` `model:` block written in the same four keys,
+  applied to the turn that invokes the skill. A value no request may carry is
+  refused rather than clamped, and the layer below stays in force with the
+  reason logged.
+- **The tune arrives commented out, and reaches the bindings.** The desktop app
+  writes the template when it opens a workspace and a host that names a root
+  seeds it on its first read; every field is commented, so the vocabulary
+  arrives without changing behaviour, and an existing file is never overwritten.
+  The JavaScript binding names the root with `workspaceRoot` and the Python
+  binding with `workspace_root` / `with_workspace_root`, both handled where the
+  agent is built, so an upper layer passes it through and a run that names no
+  root reads no `MODEL.md`.
+- **The comment sweep the policy asked for landed.** The narration the v4.1.38
+  rule retired is gone from the workspace - roughly 47,000 lines across 606
+  files - leaving the intent, invariant and safety comments that carry
+  information code cannot.
+
 ## v4.1.38 (2026-12-12)
 
 Comments became a stated rule instead of a habit: the contracts BSH ships now

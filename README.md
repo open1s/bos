@@ -467,6 +467,7 @@ BSH provides a native GPUI environment for developing, using and operating agent
 
 - **Workspaces and sessions** — organize projects and persistent conversations.
 - **Agent-first interaction** — streaming responses, task plans, queued messages and visible subagent activity.
+- **Agent mail** — every agent has an address: `send_mail` writes to a parent, a sibling or a child and `recv_mail` reads the inbox. Mail crosses processes on the bus, an answer can be waited for in the same call or read later, and a child's result arrives as mail from the agent that produced it.
 - **Integrated terminal** — Ghostty terminal surface with command-policy checks.
 - **Browser pane** — embedded WebView for browsing alongside an agent.
 - **Code editor** — file tree, tabs, diffs and tree-sitter language grammars.
@@ -546,6 +547,41 @@ model = "nvidia/your-model"
 If the call and configuration file do not provide a key, the bindings read
 `OPENAI_API_KEY`. BSH manages providers in **Settings → Models** and stores
 sensitive credentials in its encrypted vault.
+
+### Tune the model from the workspace
+
+A workspace can change how its model is sampled without editing a settings
+file. `MODEL.md` in the workspace root carries the tune in its frontmatter and,
+below it, prose the model reads on every turn the way it reads `AGENTS.md`:
+
+```markdown
+---
+temperature: 0.2
+max_tokens: 8192
+reasoning_effort: high          # `off`/`none` disable it
+api_mode: chat                  # chat | responses
+---
+
+Prefer the smallest diff that passes the tests.
+```
+
+The vocabulary is sampling only, so the tune applies to whichever model the
+workspace runs and switching models never invalidates the file: `temperature`,
+`max_tokens`, `reasoning_effort` and `api_mode`. A file that names `model`,
+`base_url` or `api_key` is refused with that reason, because those belong to the
+settings file and the session. The ladder, lowest to highest, is built-in
+defaults, the settings files, `MODEL.md`, then a skill invoked by the turn - a
+`SKILL.md` `model:` block written in the same four keys wins for the turn that
+invokes it. A value no request may carry is refused rather than clamped, and the
+layer below stays in force with the reason logged.
+
+An existing `MODEL.md` is never overwritten, and a workspace without one is given
+a commented template whose every field is off, so the vocabulary arrives without
+changing behaviour. The desktop app writes that template when it opens a
+workspace; a host embedding the [JavaScript](docs/javascript-user-guide.md) or
+[Python](docs/python-user-guide.md) binding names the root with `workspaceRoot` /
+`workspace_root`, and a run that names no root reads no `MODEL.md`. The full
+contract is in the [settings spec](docs/bsh-settings-spec.md).
 
 ## Documentation
 
