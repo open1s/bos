@@ -659,13 +659,12 @@ pub fn call_scope(arguments: &Value, workspace: Option<&Path>) -> CallScope {
         };
         scope.path = Some(normalize_scope_path(&resolved));
     }
-    if let Some(raw) = arguments.get("url").and_then(Value::as_str) {
-        if let Ok(parsed) = reqwest::Url::parse(raw)
-            && matches!(parsed.scheme(), "http" | "https")
-            && let Some(host) = parsed.host_str()
-        {
-            scope.domain = Some(host.to_ascii_lowercase());
-        }
+    if let Some(raw) = arguments.get("url").and_then(Value::as_str)
+        && let Ok(parsed) = reqwest::Url::parse(raw)
+        && matches!(parsed.scheme(), "http" | "https")
+        && let Some(host) = parsed.host_str()
+    {
+        scope.domain = Some(host.to_ascii_lowercase());
     }
     if let Some(raw) = arguments.get("method").and_then(Value::as_str) {
         scope.method = Some(raw.to_ascii_uppercase());
