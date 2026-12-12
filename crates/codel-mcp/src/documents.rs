@@ -237,6 +237,13 @@ impl Documents {
         self.lock().documents.len()
     }
 
+    /// Whether the cache holds no documents; the bin never asks, `len` keeps its pair.
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     #[cfg(test)]
     fn document_used(&self, root: &Path, relative: &Path) -> Option<u64> {
         self.lock()

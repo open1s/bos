@@ -3425,20 +3425,20 @@ impl Shell {
         } else {
             false
         };
-        if let Some(id) = self.state.active_id.clone() {
-            if self.state.is_streaming(&id) || self.state.is_compacting(&id) {
-                if answered_question
-                    && self.state.is_streaming(&id)
-                    && self.state.steers(&id).is_some()
-                    && !self.state.steer_blocked(&id)
-                {
-                    let seq = self.state.enqueue(&id, text, attachments);
-                    self.steer_now(&id, seq, cx);
-                    return Submit::Accepted;
-                }
-                self.state.enqueue(&id, text, attachments);
+        if let Some(id) = self.state.active_id.clone()
+            && (self.state.is_streaming(&id) || self.state.is_compacting(&id))
+        {
+            if answered_question
+                && self.state.is_streaming(&id)
+                && self.state.steers(&id).is_some()
+                && !self.state.steer_blocked(&id)
+            {
+                let seq = self.state.enqueue(&id, text, attachments);
+                self.steer_now(&id, seq, cx);
                 return Submit::Accepted;
             }
+            self.state.enqueue(&id, text, attachments);
+            return Submit::Accepted;
         }
         let plan = self.state.active_plan_mode();
         let request = self.request_text(&text, plan);

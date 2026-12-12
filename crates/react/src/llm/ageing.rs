@@ -393,7 +393,7 @@ fn scan_skill_blocks(message: usize, part: Option<usize>, text: &str, out: &mut 
 }
 
 /// The text of a message, or of one of its parts.
-fn message_text<'a>(message: &'a LlmMessage, part: Option<usize>) -> Option<Option<&'a str>> {
+fn message_text(message: &LlmMessage, part: Option<usize>) -> Option<Option<&str>> {
     match (message, part) {
         (LlmMessage::System { content }, None) => Some(Some(content.as_str())),
         (LlmMessage::Developer { content }, None) => Some(Some(content.as_str())),
@@ -433,10 +433,7 @@ fn message_part_texts(message: &LlmMessage) -> Option<Vec<(usize, &str)>> {
 }
 
 /// The text a replacement is written back into.
-fn message_text_mut<'a>(
-    message: &'a mut LlmMessage,
-    part: Option<usize>,
-) -> Option<&'a mut String> {
+fn message_text_mut(message: &mut LlmMessage, part: Option<usize>) -> Option<&mut String> {
     match (message, part) {
         (LlmMessage::System { content }, None) => Some(content),
         (LlmMessage::Developer { content }, None) => Some(content),
@@ -671,7 +668,7 @@ mod tests {
         let mut messages = vec![
             user(&format!("{block}\n\n---\n\ndeploy it")),
             user("again"),
-            user(&format!("/deploy please")),
+            user("/deploy please"),
             user(&format!("{block}\n\n---\n\nredeploy it")),
         ];
         let report = fold_duplicate_skill_bodies(&mut messages, &AgeingPolicy::default());

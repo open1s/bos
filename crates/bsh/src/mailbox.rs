@@ -834,7 +834,10 @@ mod tests {
         assert_eq!(drained.len(), 1, "one envelope for one receipt");
         assert_eq!(drained[0].id, receipt.id, "the receipt names the envelope");
         assert_eq!(drained[0].from, "sub-1");
-        assert_eq!(drained[0].subject.as_deref(), Some("where the parser lives"));
+        assert_eq!(
+            drained[0].subject.as_deref(),
+            Some("where the parser lives")
+        );
         assert_eq!(drained[0].text, "the parser is in src/parse.rs");
         assert!(mailbox.drain("root").is_empty());
     }
@@ -849,7 +852,9 @@ mod tests {
         other.session = format!("{s}-other");
         mailbox.open(other);
         assert_eq!(
-            mailbox.deliver(&s, "root", "sub-9", None, "hello", None).await,
+            mailbox
+                .deliver(&s, "root", "sub-9", None, "hello", None)
+                .await,
             Err(DeliveryError::Unknown)
         );
         assert_eq!(mailbox.unread("sub-9"), 0);
@@ -934,7 +939,14 @@ mod tests {
         mailbox.open(party(&s, "sub-1", PartyKind::Run));
         mailbox.open(party(&s, "sub-2", PartyKind::Run));
         mailbox
-            .deliver(&s, "sub-1", "root", None, "the answer you waited for", Some("root-1"))
+            .deliver(
+                &s,
+                "sub-1",
+                "root",
+                None,
+                "the answer you waited for",
+                Some("root-1"),
+            )
             .await
             .expect("delivered");
         mailbox

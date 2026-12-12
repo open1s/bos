@@ -101,21 +101,21 @@ impl WorkspaceValidator {
 
         // With symlinks disallowed, check every existing component of the
         // joined path, not only the input's final component.
-        if !self.allow_symlinks {
-            if let Ok(relative) = full_path.strip_prefix(&self.workspace_root) {
-                let mut prefix = self.workspace_root.clone();
-                for component in relative.components() {
-                    prefix.push(component);
-                    if prefix
-                        .symlink_metadata()
-                        .map(|m| m.file_type().is_symlink())
-                        .unwrap_or(false)
-                    {
-                        return Err(SecurityError::PathTraversal(format!(
-                            "Symlink detected in path component: {}",
-                            prefix.display()
-                        )));
-                    }
+        if !self.allow_symlinks
+            && let Ok(relative) = full_path.strip_prefix(&self.workspace_root)
+        {
+            let mut prefix = self.workspace_root.clone();
+            for component in relative.components() {
+                prefix.push(component);
+                if prefix
+                    .symlink_metadata()
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(SecurityError::PathTraversal(format!(
+                        "Symlink detected in path component: {}",
+                        prefix.display()
+                    )));
                 }
             }
         }

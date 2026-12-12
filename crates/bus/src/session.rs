@@ -307,13 +307,13 @@ impl BusConfig {
             json.push_str(&block);
         }
 
-        if let Some(Some(peer)) = &self.peer {
-            if zenoh::config::ZenohId::from_str(peer).is_ok() {
-                json.push_str(&format!(
-                    r#", "id": {}"#,
-                    serde_json::to_string(peer).expect("a string always serializes")
-                ));
-            }
+        if let Some(Some(peer)) = &self.peer
+            && zenoh::config::ZenohId::from_str(peer).is_ok()
+        {
+            json.push_str(&format!(
+                r#", "id": {}"#,
+                serde_json::to_string(peer).expect("a string always serializes")
+            ));
         }
 
         json.push('}');

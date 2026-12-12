@@ -409,7 +409,7 @@ impl Shell {
         let chip_gap = if self.composer_w() < 560.0 { 8.0 } else { 12.0 };
         // The inline note editor sits ABOVE the card, so the composer keeps its
         // shape while a goal or a feedback note is being written.
-        let column = div()
+        div()
             .pb(px(4.0))
             .flex()
             .flex_col()
@@ -574,8 +574,7 @@ impl Shell {
                     .child(halo)
                     .child(card)
                     .into_any_element()
-            });
-        column
+            })
     }
 
     /// The reference's `.add`: a fully round 28x28 `+` on the specific

@@ -649,7 +649,10 @@ impl SubagentRegistry {
             .deliver(&run.session, id, &parent, Some(&run.title), &text, None)
             .await
         {
-            log::warn!("subagent {id} could not answer {parent}: {}", error.message(&parent));
+            log::warn!(
+                "subagent {id} could not answer {parent}: {}",
+                error.message(&parent)
+            );
         }
     }
 

@@ -150,6 +150,13 @@ impl Answers {
     pub fn len(&self) -> usize {
         self.lock().entries.len()
     }
+
+    /// Whether the cache holds no answers; the bin never asks, `len` keeps its pair.
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 #[cfg(test)]

@@ -1306,19 +1306,19 @@ impl Store {
     /// Fill the metadata-only fields a save must not write back as empty.
     fn normalized(&self, session: &Session) -> Session {
         let mut normalized = session.clone();
-        if !session.loaded {
-            if let Some(full) = self.read_document(session) {
-                normalized.plan = full.plan;
-                normalized.goal = full.goal;
-                normalized.plan_mode = full.plan_mode;
-                normalized.compacted = full.compacted;
-                normalized.feedback = full.feedback;
-                normalized.archived = full.archived;
-                normalized.compactions = full.compactions;
-                normalized.compact_command = full.compact_command;
-                if normalized.messages.is_empty() {
-                    normalized.messages = full.messages;
-                }
+        if !session.loaded
+            && let Some(full) = self.read_document(session)
+        {
+            normalized.plan = full.plan;
+            normalized.goal = full.goal;
+            normalized.plan_mode = full.plan_mode;
+            normalized.compacted = full.compacted;
+            normalized.feedback = full.feedback;
+            normalized.archived = full.archived;
+            normalized.compactions = full.compactions;
+            normalized.compact_command = full.compact_command;
+            if normalized.messages.is_empty() {
+                normalized.messages = full.messages;
             }
         }
         normalized

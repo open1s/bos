@@ -19,9 +19,9 @@ pub fn enrich(documents: &Documents, node: &GraphNode, root: &Path) -> Option<Va
     let end = range.end_byte.min(source.len());
     let end = end.max(start);
     Some(json!({
-        "snippet": snippet(&source, start, end),
-        "documentation": documentation(&source, start, &node.path),
-        "metrics": metrics(&source, start, end),
+        "snippet": snippet(source, start, end),
+        "documentation": documentation(source, start, &node.path),
+        "metrics": metrics(source, start, end),
     }))
 }
 

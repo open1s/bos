@@ -1389,29 +1389,30 @@ fn build_agent_for_session_inner(
     };
 
     let mut task_subagents: Option<Arc<SubagentContext>> = None;
-    if let Some((parent, registry)) = subagents {
-        if gates.subagent && !off_tool("subagent") {
-            let context = Arc::new(SubagentContext::new(
-                &agent,
-                parent,
-                parent,
-                0,
-                registry,
-                policy.clone(),
-                preset.clone(),
-                root.as_ref()
-                    .map(|path| path.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-                crate::context::RuntimeFacts::from_effective(&eff),
-                SubagentTools {
-                    message: !off_tool("send_mail"),
-                    interrupt: !off_tool("interrupt_agent"),
-                    mailbox: !off_tool("recv_mail"),
-                },
-            ));
-            task_subagents = Some(context.clone());
-            attach_subagent_tool(&mut agent, context);
-        }
+    if let Some((parent, registry)) = subagents
+        && gates.subagent
+        && !off_tool("subagent")
+    {
+        let context = Arc::new(SubagentContext::new(
+            &agent,
+            parent,
+            parent,
+            0,
+            registry,
+            policy.clone(),
+            preset.clone(),
+            root.as_ref()
+                .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            crate::context::RuntimeFacts::from_effective(&eff),
+            SubagentTools {
+                message: !off_tool("send_mail"),
+                interrupt: !off_tool("interrupt_agent"),
+                mailbox: !off_tool("recv_mail"),
+            },
+        ));
+        task_subagents = Some(context.clone());
+        attach_subagent_tool(&mut agent, context);
     }
 
     let task_root = choice
@@ -2298,14 +2299,8 @@ impl SubagentContext {
         let handle_id = task_id.clone();
         let handle = tokio::spawn(async move {
             log::info!("subagent {task_id} started: {task_title}");
-            let result = stream_child(
-                &child,
-                brief,
-                registry.clone(),
-                &task_id,
-                &turn_context,
-            )
-            .await;
+            let result =
+                stream_child(&child, brief, registry.clone(), &task_id, &turn_context).await;
             let usage = child.last_token_usage().unwrap_or((0, 0));
             let transcript = child_transcript(&child);
             registry.set_agent(&task_id, Arc::new(tokio::sync::Mutex::new(child)));
@@ -2894,7 +2889,8 @@ fn attach_send_mail_tool(
                     let sent = receipt.id.clone();
                     record_exchange(
                         &mut payload,
-                        await_answer(&binding.registry, &binding.own, &to, &sent, false, wait).await,
+                        await_answer(&binding.registry, &binding.own, &to, &sent, false, wait)
+                            .await,
                         format!(
                             "No answer within {wait}s. The message is in the inbox, and its copy carries how_to_reply, so a running child answers when it reads it with `recv_mail`; sending again after its turn ends starts a new one. A run's own answer also lands in your inbox when it settles."
                         ),
@@ -2938,7 +2934,8 @@ fn attach_send_mail_tool(
                     }
                     return deliver().await;
                 }
-                let handle = tokio::spawn(continue_child(context.clone(), to.clone(), child, prompt));
+                let handle =
+                    tokio::spawn(continue_child(context.clone(), to.clone(), child, prompt));
                 context.registry.set_handle(&to, handle.abort_handle());
                 if wait == 0 {
                     return Ok(serde_json::json!({
@@ -3347,10 +3344,10 @@ fn build_policy(settings: &Settings, eff: &Effective, root: Option<&Path>) -> Po
             "# required preset policy is untrusted",
             false,
         ));
-    } else if eff.preset_trusted {
-        if let Some(policy) = eff.preset_policy.as_deref() {
-            sources.push(PolicySource::extension("preset", policy, true).advisory(advisory));
-        }
+    } else if eff.preset_trusted
+        && let Some(policy) = eff.preset_policy.as_deref()
+    {
+        sources.push(PolicySource::extension("preset", policy, true).advisory(advisory));
     }
     if let Some(root) = root {
         let path = root.join(".bsh").join("policy.rego");
@@ -15891,7 +15888,10 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             let inbox = registry.mailbox().drain(&id);
             assert_eq!(inbox.len(), 1, "the message waits in the child's inbox");
             assert_eq!(inbox[0].text, "also check the tests");
-            assert_eq!(inbox[0].from, "inbox-session", "the root speaks as the session");
+            assert_eq!(
+                inbox[0].from, "inbox-session",
+                "the root speaks as the session"
+            );
             assert!(
                 registry.run(&id).expect("run").pending.is_empty(),
                 "nothing is queued behind the running turn"
