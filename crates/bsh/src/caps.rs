@@ -2911,15 +2911,14 @@ fn attach_send_message_tool(
                     ));
                 }
                 let deliver = || async {
-                    let Some(unread) =
-                        binding
-                            .registry
-                            .mailbox()
-                            .deliver(&binding.own, &to, &message)
-                    else {
-                        return Err(ToolError::Failed(format!(
-                            "address {to} closed before the message was written; the messages tool lists the addresses you can reach"
-                        )));
+                    let unread = match binding
+                        .registry
+                        .mailbox()
+                        .deliver(&binding.own, &to, &message)
+                        .await
+                    {
+                        Ok(unread) => unread,
+                        Err(refusal) => return Err(ToolError::Failed(refusal.message(&to))),
                     };
                     let mut payload = serde_json::json!({
                         "to": to,
@@ -15944,6 +15943,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             registry
                 .mailbox()
                 .deliver("child-7", "session", "the parser is in src/parse.rs")
+                .await
                 .expect("the root address is open");
             let read = built
                 .agent
@@ -15979,6 +15979,92 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 0,
                 "reading drains the inbox"
             );
+        });
+    }
+
+    /// A delivered message carries its sender's address in `from`, and that
+    /// address is the whole answer path: the recipient replies by addressing it,
+    /// through the same delivery, back into the sender's inbox.
+    #[test]
+    fn a_received_message_is_answered_at_its_from_address() {
+        use std::sync::Arc;
+        let registry = Arc::new(crate::subagent::SubagentRegistry::default());
+        let mailbox = |own: &str, parent: &str, kind: crate::mailbox::PartyKind| {
+            let mut agent = agent::Agent::from_config(agent::AgentConfig::default());
+            super::attach_mailbox_tools(
+                &mut agent,
+                super::MailboxBinding {
+                    registry: registry.clone(),
+                    session: "session".to_string(),
+                    own: own.to_string(),
+                    parent: parent.to_string(),
+                    title: own.to_string(),
+                    kind,
+                    send: true,
+                    read: true,
+                },
+                None,
+            );
+            agent
+        };
+        let root = mailbox("session", "", crate::mailbox::PartyKind::Root);
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            let child_id = registry
+                .try_begin(
+                    "session",
+                    "session",
+                    1,
+                    0,
+                    "Inspect",
+                    "look",
+                    crate::subagent::SUBAGENT_SLOTS,
+                )
+                .expect("a free slot");
+            let child = mailbox(&child_id, "session", crate::mailbox::PartyKind::Run);
+            let tool = |agent: &agent::Agent, name: &'static str| {
+                agent
+                    .registry()
+                    .expect("registry")
+                    .get_async(name)
+                    .expect("the mailbox tool")
+                    .clone()
+            };
+            let asked = tool(&root, "send_message")
+                .run(&serde_json::json!({
+                    "to": child_id.clone(),
+                    "message": "where is the parser?"
+                }))
+                .await
+                .expect("the request is delivered");
+            assert_eq!(asked["status"], "delivered");
+
+            let received = tool(&child, "messages")
+                .run(&serde_json::json!({}))
+                .await
+                .expect("the child reads its inbox");
+            let from = received["messages"][0]["from"]
+                .as_str()
+                .expect("the request names its sender")
+                .to_string();
+            assert_eq!(from, "session", "the request says where to answer");
+            assert_eq!(received["messages"][0]["text"], "where is the parser?");
+
+            let answered = tool(&child, "send_message")
+                .run(&serde_json::json!({
+                    "to": from,
+                    "message": "the parser is in src/parse.rs"
+                }))
+                .await
+                .expect("the reply is delivered to the from address");
+            assert_eq!(answered["status"], "delivered");
+
+            let reply = tool(&root, "messages")
+                .run(&serde_json::json!({}))
+                .await
+                .expect("the root reads its inbox");
+            assert_eq!(reply["messages"][0]["from"], child_id.as_str());
+            assert_eq!(reply["messages"][0]["text"], "the parser is in src/parse.rs");
         });
     }
 
@@ -16037,6 +16123,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 answerer
                     .mailbox()
                     .deliver(&reply_to, "session", "the parser is in src/parse.rs")
+                    .await
                     .expect("the root address is open");
             });
             let answered = tool

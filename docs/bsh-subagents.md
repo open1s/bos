@@ -58,10 +58,25 @@ inbox, so a later `messages` does not read it twice. A wait that runs out says
 so and leaves the message in place; it never hides a recipient that already
 failed.
 
-Waiting is a subscription, not a poll. `crates/bsh/src/mailbox.rs` keeps one
-`tokio::sync::Notify` per address, and `deliver` fires it after the envelope is
-in the inbox; the run registry keeps one settle signal that `finish`, `fail` and
-`interrupt` fire. A waiting reader registers on the signal and then reads, so a
+Mail travels on the bus, not straight into a turn. `crates/bsh/src/mailbox.rs`
+publishes an envelope on `bos/agent/mail`, and the process's own subscription
+writes it into the recipient's inbox - the same path mail from another process
+takes, which is what makes an address reachable across processes. `deliver`
+returns only once its own publish has come back through that subscription, so a
+transport that accepted a message and then dropped it is an error rather than a
+claim of delivery. The session is local: peer mode with scouting off and no
+endpoints, so agent mail is never announced on the LAN.
+
+An envelope carries `from`, `text` and `at_ms`, and `from` is the sender's own
+address, so an answer needs nothing else: the recipient calls `send_message`
+with `to` set to the `from` it just read, and that reply travels the same way
+back into the sender's inbox. Nothing is inferred from `parent` or the roster -
+those only say who else exists.
+
+Waiting is a subscription too, not a poll. The inbox keeps one
+`tokio::sync::Notify` per address, fired after the envelope is in it; the run
+registry keeps one settle signal that `finish`, `fail` and `interrupt` fire. A
+waiting reader registers on the signal and then reads, so a
 delivery that lands between the read and the wait wakes it instead of being
 missed, and an answer is read the moment it exists - no 200 ms tick, no busy
 loop, and a quiet recipient costs nothing until the deadline. A wait that has
