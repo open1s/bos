@@ -1,5 +1,31 @@
 # Changelog
 
+## v4.1.38 (2026-12-12)
+
+Comments became a stated rule instead of a habit: the contracts BSH ships now
+ask for self-explanatory code, and review looks at the comments a change adds
+rather than the code alone.
+
+- **The contracts ask for self-explanatory code.** The framework's workflow
+  guidance, the BSH coding contract and the complete-persona footer say to
+  comment only non-obvious intent, invariants, constraints, algorithm rationale
+  and safety contracts - never narration, restated names or decorative
+  boilerplate - and to keep required API docs and accurate `// SAFETY:`
+  explanations. The framework clause is worded to fit the 6,000-byte budget the
+  static prompt carries on every step, and carries no tool name and no backticks
+  so a host that names its own tools still reads true.
+- **Review checks the comments too.** The review route inspects changed comments
+  for narration, redundancy, stale claims and contradictions, and reports one
+  only when it materially harms clarity or correctness, preserving intent,
+  invariant, API and safety documentation. Style preference is not a finding and
+  unrelated comment cleanup is out of scope.
+- **`AGENTS.md` carries the policy.** A new section states the rule for
+  narration, boilerplate, intent, algorithms, safety contracts, public APIs,
+  truthful comments and comment-count targets, and says to prefer better names,
+  types and boundaries over comments that compensate for unclear code.
+  `docs/bsh-prompts.md` records the two new decisions with the clause each one
+  ships, quoted verbatim like every other row.
+
 ## v4.1.37 (2026-12-11)
 
 A machine that installed BSH still had no `bsh` to type, and the one file it
