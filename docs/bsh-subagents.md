@@ -59,13 +59,20 @@ so and leaves the message in place; it never hides a recipient that already
 failed.
 
 Mail travels on the bus, not straight into a turn. `crates/bsh/src/mailbox.rs`
-publishes an envelope on `bos/agent/mail`, and the process's own subscription
-writes it into the recipient's inbox - the same path mail from another process
-takes, which is what makes an address reachable across processes. `deliver`
-returns only once its own publish has come back through that subscription, so a
-transport that accepted a message and then dropped it is an error rather than a
-claim of delivery. The session is local: peer mode with scouting off and no
-endpoints, so agent mail is never announced on the LAN.
+publishes an envelope on `bos/agent/mail`, and the mailbox that holds the
+address writes it into the recipient's inbox - the same path mail from another
+process takes, which is what makes an address reachable across processes. That
+mailbox then confirms the write on `bos/agent/mail/ack`, naming the send it
+wrote, and `deliver` returns only on that confirmation: a message another
+process wrote is a delivery, and one no mailbox wrote is an error rather than a
+claim of delivery. A sender that holds the recipient locally also reports how
+much mail the inbox now holds; for a recipient in another process the count is
+reported as unknown, because only the owning process can count it. The session
+is one loopback endpoint with scouting off, so agent mail is never announced on
+the LAN: the first mailbox on the machine serves it as a router and every later
+one joins as a client. The router is not a preference - two peers joined to a
+third peer cannot reach each other, so mail between processes would be dropped.
+`BOS_MAIL_PORT` keeps two installations on one machine apart.
 
 An envelope carries `from`, `text` and `at_ms`, and `from` is the sender's own
 address, so an answer needs nothing else: the recipient calls `send_message`

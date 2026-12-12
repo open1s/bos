@@ -1,5 +1,7 @@
 //! Model-facing tools for the federation node.
 
+use std::collections::VecDeque;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use agent::capability::{
@@ -228,8 +230,35 @@ pub(crate) fn peer_addresses() -> Result<Vec<(String, String)>, ToolError> {
         .collect())
 }
 
-/// Mail peers left on this node, newest first.
-pub(crate) fn inbound_mail(limit: usize) -> Vec<Value> {
+/// Peer task ids already shown to each reading address.
+fn shown() -> &'static std::sync::Mutex<std::collections::BTreeMap<String, VecDeque<String>>> {
+    static SHOWN: OnceLock<std::sync::Mutex<std::collections::BTreeMap<String, VecDeque<String>>>> =
+        OnceLock::new();
+    SHOWN.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// How many shown ids one address is remembered by.
+const SHOWN_CAP: usize = 512;
+
+/// The newest `limit` ids this address has not been shown yet, recorded as shown.
+fn unseen(seen: &mut VecDeque<String>, ids: &[String], limit: usize) -> Vec<String> {
+    let fresh: Vec<String> = ids
+        .iter()
+        .filter(|id| !seen.contains(id))
+        .take(limit)
+        .cloned()
+        .collect();
+    for id in &fresh {
+        seen.push_back(id.clone());
+    }
+    while seen.len() > SHOWN_CAP {
+        seen.pop_front();
+    }
+    fresh
+}
+
+/// Mail peers left on this node, newest first, reported once per address.
+pub(crate) fn inbound_mail(address: &str, limit: usize) -> Vec<Value> {
     let Some(runtime) = crate::federation_node::running() else {
         return Vec::new();
     };
@@ -243,8 +272,16 @@ pub(crate) fn inbound_mail(limit: usize) -> Vec<Value> {
         .filter(|task| task.origin != own.as_str())
         .collect();
     rows.sort_by_key(|task| std::cmp::Reverse(task.created_ms));
+    let ids: Vec<String> = rows.iter().map(|task| task.id.clone()).collect();
+    let fresh = match shown().lock() {
+        Ok(mut shown) => {
+            let seen = shown.entry(address.to_string()).or_default();
+            unseen(seen, &ids, limit)
+        }
+        Err(_) => ids.into_iter().take(limit).collect(),
+    };
+    rows.retain(|task| fresh.contains(&task.id));
     rows.into_iter()
-        .take(limit)
         .map(|task| {
             json!({
                 "from": format!("peer:{}", short_id(&task.origin)),
@@ -897,6 +934,27 @@ mod tests {
             schema["properties"]["delegation"].is_object()
                 && schema["properties"]["task"].is_object(),
             "both ids settle the same tool: {schema}"
+        );
+    }
+
+    #[test]
+    fn peer_mail_is_reported_once_per_reading_address() {
+        let mut seen = VecDeque::new();
+        let ids: Vec<String> = (0..3).map(|i| format!("mail-{i}")).collect();
+        assert_eq!(
+            unseen(&mut seen, &ids, 5),
+            ids,
+            "the first read reports every peer task"
+        );
+        assert!(
+            unseen(&mut seen, &ids, 5).is_empty(),
+            "a second read reports no peer mail again"
+        );
+        let later = vec!["mail-3".to_string()];
+        assert_eq!(
+            unseen(&mut seen, &later, 5),
+            later,
+            "mail that arrives later is still news"
         );
     }
 

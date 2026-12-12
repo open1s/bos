@@ -224,6 +224,7 @@ denied_unconfined_spawn(input) if {
 
 /// The header the allowlist template adds above the pane's own copy.
 const ALLOWLIST_HEADER: &str = "\
+# =============================================================================
 # Egress allowlist - TEMPLATE (not enforced)
 #
 # bsh reads .bsh/egress-allowlist, NOT this file. Copy this file to

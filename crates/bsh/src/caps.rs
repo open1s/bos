@@ -2914,7 +2914,7 @@ fn attach_send_message_tool(
                     let unread = match binding
                         .registry
                         .mailbox()
-                        .deliver(&binding.own, &to, &message)
+                        .deliver(&binding.session, &binding.own, &to, &message)
                         .await
                     {
                         Ok(unread) => unread,
@@ -3155,7 +3155,7 @@ fn attach_messages_tool(agent: &mut Agent, binding: MailboxBinding) {
                     .into_iter()
                     .map(|(address, label)| serde_json::json!({ "address": address, "label": label }))
                     .collect();
-                let peer_mail = crate::federation_tools::inbound_mail(5);
+                let peer_mail = crate::federation_tools::inbound_mail(&binding.own, 5);
                 let note = if messages.is_empty() {
                     "No new messages. Mail waits in your inbox and is never injected into a running turn."
                 } else {
@@ -15942,7 +15942,12 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
 
             registry
                 .mailbox()
-                .deliver("child-7", "session", "the parser is in src/parse.rs")
+                .deliver(
+                    "session",
+                    "child-7",
+                    "session",
+                    "the parser is in src/parse.rs",
+                )
                 .await
                 .expect("the root address is open");
             let read = built
@@ -16064,7 +16069,10 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 .await
                 .expect("the root reads its inbox");
             assert_eq!(reply["messages"][0]["from"], child_id.as_str());
-            assert_eq!(reply["messages"][0]["text"], "the parser is in src/parse.rs");
+            assert_eq!(
+                reply["messages"][0]["text"],
+                "the parser is in src/parse.rs"
+            );
         });
     }
 
@@ -16122,7 +16130,12 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                 answerer
                     .mailbox()
-                    .deliver(&reply_to, "session", "the parser is in src/parse.rs")
+                    .deliver(
+                        "session",
+                        &reply_to,
+                        "session",
+                        "the parser is in src/parse.rs",
+                    )
                     .await
                     .expect("the root address is open");
             });
