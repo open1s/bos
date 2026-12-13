@@ -16030,25 +16030,206 @@ fn the_composer_primary_button_is_the_measured_34_round_action(cx: &mut TestAppC
 #[test]
 fn the_primary_control_stops_only_while_the_draft_is_empty() {
     assert!(
-        super::composer::primary_stops(true, false, false),
+        super::composer::primary_stops(true, false),
         "a running turn with an empty draft stops"
     );
     assert!(
-        !super::composer::primary_stops(true, true, false),
+        !super::composer::primary_stops(true, true),
         "a draft typed while running sends (queues) instead of stopping"
     );
     assert!(
-        !super::composer::primary_stops(false, true, false),
+        !super::composer::primary_stops(false, true),
         "an idle shell sends"
     );
     assert!(
-        !super::composer::primary_stops(true, false, true),
-        "a selected child never stops the parent turn"
-    );
-    assert!(
-        !super::composer::primary_stops(false, false, false),
+        !super::composer::primary_stops(false, false),
         "and an idle shell with nothing to send only dims"
     );
+}
+
+/// The two stops are one button group: the round control keeps its own job -
+/// stop the turn on screen - and the caret beside it opens the menu that names
+/// the session stop, which outlives the stream because a settled turn can leave
+/// agents running.
+#[gpui::test]
+fn the_primary_group_hides_the_session_stop_behind_its_caret(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let state = state_with_turns("stop-group", 1);
+        let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+        Harness { shell }
+    });
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("composer-stop-menu").is_none(),
+        "an idle session offers no stop to name"
+    );
+    let idle = cx
+        .debug_bounds("composer-send")
+        .expect("the primary control draws");
+    assert_eq!(
+        idle.size.width,
+        px(34.0),
+        "with nothing to stop it stays the round control alone"
+    );
+
+    // A settled turn that left a child running is still work to stop.
+    cx.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            let id = shell.state.active_id.clone().expect("a session");
+            shell
+                .state
+                .subagents
+                .begin(&id, &id, 1, 0, "Inspect", "List the workspace files");
+            cx.notify();
+        })
+    });
+    draw_until(cx, "the caret joins the group", DRAW_UNTIL_MAX, |cx| {
+        cx.debug_bounds("composer-stop-menu").is_some()
+    });
+    let round = cx
+        .debug_bounds("composer-send")
+        .expect("the round control still draws");
+    assert_eq!(
+        round.size.width,
+        px(34.0),
+        "the round control keeps its measured 34 inside the group"
+    );
+    assert_eq!(round.size.height, px(34.0), "and its measured height");
+    let caret = cx
+        .debug_bounds("composer-stop-menu")
+        .expect("the caret draws");
+    assert!(
+        caret.origin.x >= round.origin.x + px(34.0),
+        "the caret sits beside the round control, not on it"
+    );
+    assert_eq!(caret.size.height, px(34.0), "both halves are one pill");
+
+    // No live turn, so the menu names the session stop only.
+    cx.simulate_click(caret.center(), Modifiers::default());
+    draw_until(cx, "the stop menu opens", DRAW_UNTIL_MAX, |cx| {
+        cx.debug_bounds("menu-stop-session").is_some()
+    });
+    assert!(
+        cx.debug_bounds("menu-stop-turn").is_none(),
+        "a settled turn has no turn stop to name"
+    );
+    let session = cx
+        .debug_bounds("menu-stop-session")
+        .expect("the session row draws");
+    cx.simulate_click(session.center(), Modifiers::default());
+    draw_until(
+        cx,
+        "the session stop ends the child",
+        DRAW_UNTIL_MAX,
+        |cx| {
+            cx.update(|_, cx| {
+                let shell = shell.read(cx);
+                let id = shell.state.active_id.clone().expect("a session");
+                shell.state.running_agents(&id) == 0
+            })
+        },
+    );
+
+    // A live turn adds the default row, and the caret stays for the session stop.
+    cx.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            let id = shell.state.active_id.clone().expect("a session");
+            shell
+                .state
+                .begin_turn_in(&id, "working")
+                .expect("a turn opens");
+            cx.notify();
+        })
+    });
+    draw_until(cx, "the live turn draws", DRAW_UNTIL_MAX, |cx| {
+        cx.debug_bounds("composer-stop-menu").is_some()
+    });
+    let caret = cx
+        .debug_bounds("composer-stop-menu")
+        .expect("the caret outlives the stream as much as the session stop does");
+    cx.simulate_click(caret.center(), Modifiers::default());
+    draw_until(cx, "the menu names both stops", DRAW_UNTIL_MAX, |cx| {
+        cx.debug_bounds("menu-stop-turn").is_some()
+    });
+    assert!(
+        cx.debug_bounds("menu-stop-session").is_some(),
+        "and the session stop is still one row away"
+    );
+    let turn = cx
+        .debug_bounds("menu-stop-turn")
+        .expect("the turn row draws");
+    cx.simulate_click(turn.center(), Modifiers::default());
+    draw_until(
+        cx,
+        "the turn stop ends the live turn",
+        DRAW_UNTIL_MAX,
+        |cx| {
+            cx.update(|_, cx| {
+                let shell = shell.read(cx);
+                let id = shell.state.active_id.clone().expect("a session");
+                !shell.state.is_streaming(&id)
+            })
+        },
+    );
+}
+
+/// A child on screen is a turn of its own: the round stop must end it, and the
+/// session stop stays one press away in the caret's menu.
+#[gpui::test]
+fn the_turn_stop_ends_the_child_on_screen(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let state = state_with_turns("child-stop", 1);
+        let parent = state.active_id.clone().expect("a session");
+        state.subagents.begin(
+            &parent,
+            &parent,
+            1,
+            0,
+            "Inspect",
+            "List the workspace files",
+        );
+        let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+        Harness { shell }
+    });
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let (child, running, stop) = cx.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            let id = shell.state.active_id.clone().expect("a session");
+            let child = shell
+                .state
+                .subagents
+                .headers_for(&id)
+                .first()
+                .map(|run| run.id.clone())
+                .expect("the child run");
+            shell.state.show_subagent(&child);
+            cx.notify();
+            let stop = shell.state.subagent.is_some() && shell.state.active_streaming();
+            let running = shell.state.running_agents(&id);
+            (child, running, stop)
+        })
+    });
+    assert_eq!(running, 1, "the child runs");
+    assert!(stop, "and the round control offers its stop");
+
+    let running = cx.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            let id = shell.state.active_id.clone().expect("a session");
+            shell.stop_turn(&id, cx);
+            let header = shell.state.subagents.header(&child);
+            assert!(
+                !header.is_some_and(|run| run.status.is_running()),
+                "the child on screen stopped"
+            );
+            shell.state.running_agents(&id)
+        })
+    });
+    assert_eq!(running, 0, "and no child of the session is left running");
 }
 
 /// Clicking the primary control while a turn runs stops it - and what it

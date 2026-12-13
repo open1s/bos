@@ -6096,11 +6096,31 @@ impl Shell {
         }
     }
 
+    /// Stop everything the active session still runs.
+    pub(crate) fn stop_session_active(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.state.active_id.clone() {
+            self.stop_session(&id, cx);
+        }
+    }
+
     /// Stop one session's live turn. The turn's children are its work, so they
     /// stop with it; agents a settled turn left behind are not this stop's
-    /// business - [`stop_session`](Self::stop_session) is.
+    /// business - [`stop_session`](Self::stop_session) is. A child on screen is
+    /// a turn of its own, so the same control ends that child.
     pub(crate) fn stop_turn(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.state.is_streaming(id) {
+        let child = self.state.subagent.as_ref().map(|view| view.id.clone());
+        if let Some(child) = child
+            && self
+                .state
+                .subagents
+                .interrupt_because(&child, "stopped by the turn stop")
+        {
+            self.state.refresh_subagent_preview();
+            self.state.persist_subagents();
+        }
+        // The child's row is not the parent's stream: a selected child must not
+        // turn the turn stop into a session stop.
+        if self.state.streams.contains_key(id) {
             self.state.stop(id);
         }
         cx.notify();

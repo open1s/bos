@@ -140,17 +140,25 @@ turn` so the menu and the audit agree about what happened. A run that already
 settled is reported unchanged, and a run restored after a restart has no task
 to abort, so the tool says that instead of pretending to have stopped it.
 
-The reader has two stops, and they are named apart because they end different
-things. **Stop turn** ends the turn that is running and the children that turn
-started: the composer's round button while a turn streams, the session menu's
-Stop turn, the `/` card's Stop turn row, and `/cancel` in the terminal. **Stop
-session** ends everything the conversation still runs, which is the live turn
-plus every child agent at any depth, the agents a settled turn left behind
-included: the session row's stop box, the session menu's Stop session, and
-`/stop` in the terminal. A session row keeps its stop box after the stream ends
-for exactly that reason. `/subagents stop` stays available for the child
-agents alone, and a Host shutdown sweeps whatever is left, so no child outlives
-the conversation that started it.
+The reader has two stops, and the composer offers them as one group because
+they end different things. **Stop turn** ends the turn that is running and the
+children that turn started: the group's round control while a turn streams, the
+session menu's Stop turn, the `/` card's Stop turn row, and `/cancel` in the
+terminal. With a child open in the conversation, that child is the turn on
+screen, so the same round control ends the child and nothing else - the child's
+stop is its own turn's stop, not the session's. **Stop session** is the caret
+beside that control, and the menu it opens names both rows: it ends everything
+the conversation still runs, which is the live turn plus every child agent at
+any depth, the agents a settled turn left behind included. The round control
+stays the default action, so the common stop is still one click. The session
+menu's Stop session, the session row's stop box and `/stop` in the terminal are
+the same stop. The caret outlives the stream with the work it names: a settled
+turn can leave agents running, and then the round control has nothing to end
+while the session stop still has work. In the terminal, `/cancel` with no live
+turn reaches those leftover children instead of refusing, and `/stop` remains the
+whole-session stop. `/subagents stop` stays available for the child agents alone,
+and a Host shutdown sweeps whatever is left, so no child outlives the
+conversation that started it.
 
 The child's tools still carry the parent session and policy principal, so the
 same workspace policy, permission ceiling, path scopes and builtin Rego modules
@@ -185,8 +193,8 @@ session's own submission is:
   process exists, and otherwise rebuilds the child from its saved Session - same
   model, same tools, same focused-child persona, stored history replayed - so a
   restart is not a dead end;
-- the prompt is never redirected into the parent conversation, and a selected
-  child never offers the parent turn's stop control.
+- the prompt is never redirected into the parent conversation, and the round
+  stop ends the child on screen rather than the parent turn behind it.
 
 A refusal - the spawn policy, a missing credential - is said once and the
 waiting prompt is dropped rather than retried on every tick.

@@ -444,7 +444,9 @@ mod tests {
             .unwrap_or_else(|| panic!("{injections:?}"));
         assert_eq!(roster.source, "subagents");
         assert!(
-            roster.content.starts_with(crate::context::AGENTS_CONTEXT_PREAMBLE),
+            roster
+                .content
+                .starts_with(crate::context::AGENTS_CONTEXT_PREAMBLE),
             "{}",
             roster.content
         );
@@ -490,7 +492,9 @@ mod tests {
             None,
         ));
         assert!(
-            injections.iter().all(|injection| injection.kind != "agents"),
+            injections
+                .iter()
+                .all(|injection| injection.kind != "agents"),
             "{injections:?}"
         );
     }

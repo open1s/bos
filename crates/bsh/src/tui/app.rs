@@ -833,8 +833,9 @@ pub(crate) struct App {
     /// A turn whose Host acknowledgement was lost; retried with its original key.
     uncertain_send: Option<(SessionId, String, Vec<ImageAttachment>, CommandId)>,
     /// A cancellation awaiting explicit confirmation; Ctrl-C never cancels a
-    /// Host job on its own.
-    cancel_pending: Option<(SessionId, ExecutionId)>,
+    /// Host job on its own. A `None` second half is the children a settled turn
+    /// left running, which have no execution id to name.
+    cancel_pending: Option<(SessionId, Option<ExecutionId>)>,
     /// A session's history being read off the frame.
     loading: Option<SessionLoad>,
     /// An older transcript page being read without blocking input or painting.
@@ -8856,38 +8857,56 @@ impl App {
     /// `/cancel` opens a contextual confirmation and `/cancel confirm` commits
     /// the Host cancellation of the live turn. The cancel chord - Ctrl-C by
     /// default, rebindable with `/tui keymap cancel` - runs the same two steps,
-    /// so a stray press can never stop a turn silently. A turn is one turn:
-    /// with nothing live, `/cancel` says so and names `/stop`, which is the
-    /// command that ends the whole session's work.
+    /// so a stray press can never stop a turn silently. A turn is one turn: a
+    /// settled turn whose children still run is the turn stop's work too, so
+    /// `/cancel` ends those children; `/stop` is the session stop, which also
+    /// reaches agents a later turn never started.
     fn cancel_command(&mut self, argument: Option<&str>) {
         let Some(session) = self.session.as_ref() else {
             self.set_status(Level::Info, "no session open · Ctrl-T creates one");
             return;
         };
         let session_id = session.session_id;
-        let Some((_, execution_id)) = self.live_execution() else {
-            self.set_status(
-                Level::Info,
-                "no running turn in this session · /stop ends the session's agents",
-            );
-            return;
+        // What a cancel ends: the live turn, or - once the turn settled - the
+        // children it left running, which are still that turn's work.
+        let target = match self.live_execution() {
+            Some((_, execution_id)) => Some(execution_id),
+            None => {
+                let running = self.running_agents(session_id);
+                if running == 0 {
+                    self.set_status(
+                        Level::Info,
+                        "nothing running in this session · /stop ends the whole session",
+                    );
+                    return;
+                }
+                None
+            }
         };
         if argument != Some("confirm") {
-            self.cancel_pending = Some((session_id, execution_id));
+            let what = match &target {
+                Some(execution_id) => format!("cancel {execution_id}"),
+                None => "stop the agents the last turn left running".to_string(),
+            };
+            self.cancel_pending = Some((session_id, target));
             self.set_status(
                 Level::Info,
-                format!(
-                    "cancel {execution_id} in session {session_id}? run /cancel confirm (Esc clears)"
-                ),
+                format!("{what} in session {session_id}? run /cancel confirm (Esc clears)"),
             );
             return;
         }
         match self.cancel_pending {
-            Some((pending_session, pending_execution))
-                if pending_session == session_id && pending_execution == execution_id =>
+            Some((pending_session, pending))
+                if pending_session == session_id && pending == target =>
             {
                 self.cancel_pending = None;
-                self.cancel_execution();
+                match target {
+                    Some(_) => self.cancel_execution(),
+                    None => {
+                        let running = self.running_agents(session_id);
+                        self.stop_agents(session_id, running);
+                    }
+                }
             }
             _ => {
                 self.set_status(

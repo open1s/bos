@@ -74,12 +74,12 @@ pub(crate) fn permission_modes() -> [(&'static str, &'static str); 3] {
     super::permission::MODES.map(|mode| (mode.value(), mode.label_key()))
 }
 
-/// The measured rule for the primary control: it stops only while a turn runs
-/// AND the draft is empty (`primaryStops = running && subagent === null &&
-/// (empty || blocked)`). With text in the draft the reference sends - which for
-/// bsh is the queue path the dock already shows.
-pub(crate) fn primary_stops(streaming: bool, can_send: bool, subagent: bool) -> bool {
-    !subagent && streaming && !can_send
+/// The rule for the primary control: it stops only while a turn runs AND the
+/// draft is empty. With text in the draft it sends, which is the queue path the
+/// dock already shows. A child on screen streams as its own turn, so the same
+/// control stops that child.
+pub(crate) fn primary_stops(streaming: bool, can_send: bool) -> bool {
+    streaming && !can_send
 }
 
 /// The measured rule for the primary control's enabled look.
@@ -395,6 +395,14 @@ impl Shell {
     pub(crate) fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.state.lang;
         let streaming = self.state.active_streaming();
+        // A session can still run agents after its turn settled; those are the
+        // session stop's work, so its button outlives the round stop.
+        let busy = streaming
+            || self
+                .state
+                .active_id
+                .as_deref()
+                .is_some_and(|id| self.state.running_agents(id) > 0);
         let sendable = can_send(&self.composer_value, self.state.attachments.len());
         let hero = self.state.hero_phase();
         let effective = self.state.effective();
@@ -539,7 +547,7 @@ impl Shell {
                                         lang,
                                         cx,
                                     ))
-                                    .child(self.send_button(streaming, sendable, lang, cx)),
+                                    .child(self.send_button(streaming, sendable, busy, lang, cx)),
                             ),
                     )
                     .when_some(self.composer_overlay(cx), |card, menu| card.child(menu));
@@ -1173,17 +1181,84 @@ impl Shell {
                 .children(tiles),
         )
     }
-    /// The reference's `.primary`: a 34x34 round control on the info fill with
-    /// a white 16px glyph, lifted the measured 2px and dimmed to 40% when there
-    /// is nothing to send.
+    /// The caret of the primary group. Its first row is the round control's
+    /// own stop - the turn on screen - and its second row is the session stop:
+    /// everything the session still runs, the agents a settled turn left behind
+    /// included.
+    fn stop_menu(
+        &self,
+        streaming: bool,
+        lang: crate::i18n::Lang,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let shell = cx.entity();
+        let on_accent = if theme::is_dark() {
+            theme::page()
+        } else {
+            ON_ACCENT
+        };
+        let turn: SharedString = lang.tr("input.stop").into();
+        let session: SharedString = lang.tr("commands.stopSession").into();
+        let caret = Button::new("composer-stop-menu")
+            .ghost()
+            .w(px(20.0))
+            .h(px(34.0))
+            .p(px(0.0))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .child(icon(IconName::ChevronDown, 12.0, on_accent));
+        div()
+            .debug_selector(|| "composer-stop-menu".to_string())
+            .child(
+                caret.dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                    let mut menu = menu.min_w(px(200.0));
+                    if streaming {
+                        let pick = shell.clone();
+                        let label = turn.clone();
+                        menu = menu.item(
+                            PopupMenuItem::element(move |_window, _cx| {
+                                div()
+                                    .debug_selector(|| "menu-stop-turn".to_string())
+                                    .child(menu_row(label.clone(), false, false))
+                            })
+                            .on_click(move |_, _window, cx| {
+                                pick.update(cx, |this, cx| this.stop_active(cx));
+                            }),
+                        );
+                    }
+                    let pick = shell.clone();
+                    let label = session.clone();
+                    menu.item(
+                        PopupMenuItem::element(move |_window, _cx| {
+                            div()
+                                .debug_selector(|| "menu-stop-session".to_string())
+                                .child(menu_row(label.clone(), false, false))
+                        })
+                        .on_click(move |_, _window, cx| {
+                            pick.update(cx, |this, cx| this.stop_session_active(cx));
+                        }),
+                    )
+                }),
+            )
+    }
+
+    /// The reference's `.primary`, a group while the session has work to stop:
+    /// the 34x34 round control keeps its own job (stop the turn on screen, else
+    /// send) and a caret beside it opens the menu that names the session stop.
+    /// The fill sits on the group so both halves share one pill, lifted the
+    /// measured 2px and dimmed to 40% when there is nothing to send or stop.
     fn send_button(
         &self,
         streaming: bool,
         can_send: bool,
+        busy: bool,
         lang: crate::i18n::Lang,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let stops = primary_stops(streaming, can_send, self.state.subagent.is_some());
+        let stops = primary_stops(streaming, can_send);
         let enabled = stops || can_send;
         let label: SharedString = lang
             .tr(if stops { "input.stop" } else { "input.send" })
@@ -1205,13 +1280,36 @@ impl Shell {
         } else {
             icon(IconName::ArrowUp, 16.0, on_accent)
         };
-        div()
+        let control = div()
             .debug_selector(|| "composer-send".to_string())
             .id("composer-send")
             .w(px(34.0))
             .h(px(34.0))
             .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(!enabled, |s| s.opacity(0.4))
+            .cursor_pointer()
+            .tooltip_show_delay(std::time::Duration::from_millis(500))
+            .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+            .child(glyph)
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                if stops {
+                    this.stop_active(cx);
+                } else {
+                    this.send(window, cx);
+                }
+            }));
+        let mut group = div()
+            .debug_selector(|| "composer-primary".to_string())
+            .h(px(34.0))
+            .flex_none()
             .rounded_full()
+            .flex()
+            .items_center()
+            .relative()
+            .top(px(-2.0))
             .bg(if theme::is_dark() {
                 linear_gradient(
                     135.0,
@@ -1225,23 +1323,19 @@ impl Shell {
                     linear_color_stop(rgba((0x7C5CFC << 8) | 0xFF), 1.0),
                 )
             })
-            .flex()
-            .items_center()
-            .justify_center()
-            .relative()
-            .top(px(-2.0))
-            .when(!enabled, |s| s.opacity(0.4))
-            .cursor_pointer()
-            .tooltip_show_delay(std::time::Duration::from_millis(500))
-            .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-            .child(glyph)
-            .on_click(cx.listener(move |this, _event, window, cx| {
-                if stops {
-                    this.stop_active(cx);
-                } else {
-                    this.send(window, cx);
-                }
-            }))
+            .when(!enabled && !busy, |s| s.opacity(0.4))
+            .child(control);
+        if busy {
+            group = group.child(
+                div()
+                    .w(px(1.0))
+                    .h(px(14.0))
+                    .flex_none()
+                    .bg(rgba((on_accent << 8) | 0x47)),
+            );
+            group = group.child(self.stop_menu(streaming, lang, cx));
+        }
+        group
     }
 }
 
