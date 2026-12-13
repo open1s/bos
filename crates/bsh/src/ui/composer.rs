@@ -1,6 +1,6 @@
 //! The message composer: input, capability chips, and send/stop.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::menu::PopupMenuItem;
@@ -1199,19 +1199,37 @@ impl Shell {
         };
         let turn: SharedString = lang.tr("input.stop").into();
         let session: SharedString = lang.tr("commands.stopSession").into();
+        // The caret paints no fill: a text-sized quad cannot follow the pill's
+        // 17px right cap (its corner radius clamps at half the box) and a fixed
+        // overlay washes out on one of the two themes, leaving a ghost corner.
+        // The hover only lifts the glyph, which is ghostless in every theme.
+        let caret_group: SharedString = "composer-stop-caret".into();
         let caret = Button::new("composer-stop-menu")
-            .ghost()
+            // A transparent foreground keeps the kit's rectangular focus line
+            // off the pill's curve; the glyph below carries its own colour.
+            .custom(ButtonCustomVariant::new(cx).foreground(rgba(0x00000000).into()))
             .w(px(20.0))
             .h(px(34.0))
             .p(px(0.0))
-            .rounded_full()
+            .rounded_none()
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .child(icon(IconName::ChevronDown, 12.0, on_accent));
+            .child(
+                icon(IconName::ChevronDown, 12.0, on_accent)
+                    .opacity(0.7)
+                    .group_hover(caret_group.clone(), |style| style.opacity(1.0)),
+            );
         div()
             .debug_selector(|| "composer-stop-menu".to_string())
+            .group(caret_group)
+            .w(px(20.0))
+            .h(px(34.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
             .child(
                 caret.dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                     let mut menu = menu.min_w(px(200.0));
