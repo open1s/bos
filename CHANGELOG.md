@@ -1,5 +1,28 @@
 # Changelog
 
+## v4.1.41 (2026-12-13)
+
+The two stops stopped sharing one button, and each stop now reaches the agent the
+reader is actually looking at.
+
+- **The composer's stop is a group.** The round control keeps the common job -
+  stop the turn on screen, else send - and the caret beside it opens the menu
+  that names both rows: Stop turn and Stop session. One click still does the
+  likely thing; the session stop is one more click away instead of a trip to the
+  session list. The fill sits on the group, so both halves are one pill, and the
+  caret stays while the session still runs agents after its turn settled - a
+  settled turn can leave children running, and then the round control has
+  nothing to end while the session stop still has work.
+- **Stop turn ends the child on screen.** Selecting a child agent no longer
+  withdraws the primary stop: that child is the turn on screen, so the same
+  round control interrupts it and leaves the parent turn behind it alone. A
+  session row is not a turn, so stopping a session still goes through the
+  session stop rather than the round control.
+- **`/cancel` reaches the agents a settled turn left running.** With no live
+  turn, `/cancel` used to refuse and point at `/stop`; now it names those
+  children, asks for the same confirmation, and stops them, because they are
+  the turn's own work. `/stop` remains the whole-session stop.
+
 ## v4.1.40 (2026-12-12)
 
 The tagged tree passes the gate again. Rust 1.98 tightened three lints that
