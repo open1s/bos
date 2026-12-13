@@ -2147,6 +2147,7 @@ impl TurnExecutor for AgentExecutor {
             memory_state: built.memory_state.clone(),
             persona_complete: built.persona_complete,
             session: &session,
+            agents: Some(self.subagents.as_ref()),
             transcript_len,
             auto_retain,
             intent: Some(intent),

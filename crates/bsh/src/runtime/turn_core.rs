@@ -89,6 +89,8 @@ pub(crate) struct TurnSpec<'a> {
     pub persona_complete: bool,
     /// The session the turn belongs to.
     pub session: &'a str,
+    /// The child runs this conversation started, for the live roster block.
+    pub agents: Option<&'a crate::subagent::SubagentRegistry>,
     /// The rows the turn replays, for the snapshot version.
     pub transcript_len: usize,
     /// Tokens the automatic pressure trigger retains, when it is armed.
@@ -146,6 +148,7 @@ pub(crate) async fn run_turn<O: TurnObserver>(
         spec.persona_complete,
         spec.session,
         spec.transcript_len,
+        spec.agents,
     )
     .await;
     if !injections.is_empty() {

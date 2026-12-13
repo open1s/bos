@@ -644,15 +644,21 @@ impl SubagentRegistry {
             (None, Some(error)) => format!("the run failed: {error}"),
             (None, None) => return,
         };
-        if let Err(error) = self
+        match self
             .mailbox
             .deliver(&run.session, id, &parent, Some(&run.title), &text, None)
             .await
         {
-            log::warn!(
-                "subagent {id} could not answer {parent}: {}",
-                error.message(&parent)
-            );
+            // The answer is in the inbox before anyone is told the run
+            // settled, so a parent woken by the settle signal reads it
+            // instead of finding an empty inbox and giving up.
+            Ok(_) => self.settled.notify_waiters(),
+            Err(error) => {
+                log::warn!(
+                    "subagent {id} could not answer {parent}: {}",
+                    error.message(&parent)
+                );
+            }
         }
     }
 

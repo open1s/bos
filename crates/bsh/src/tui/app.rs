@@ -83,7 +83,7 @@ session   /model /preset /permission /plan /goal /compact /cancel /queue /steer 
 turn      /approve /deny /questions /editor /attach /feedback
 workspace /files /diff /review /tasks /browser
 context   /skills /extensions /memory /mcp /tools /capabilities /federation /jobs /subagents /trajectory /find
-agents    /subagents stop · /cancel with no live turn stops them too
+agents    /cancel the turn · /stop the whole session · /subagents stop its child agents
 client    /settings /set /tui /reconnect /conversation /steps /detail /trash /restore /purge /help
 keys      Enter send · Ctrl-Enter steer · Tab complete · Esc back · ^V attach · ^C cancel · PgUp/PgDn page · ^Y approve · ^R search · ^Q quit";
 
@@ -131,6 +131,7 @@ const COMMAND_NAMES: &[&str] = &[
     "/trajectory",
     "/conversation",
     "/steps",
+    "/stop",
     "/tools",
     "/capabilities",
     "/review",
@@ -5633,6 +5634,7 @@ impl App {
             }
             SlashCommand::Compact => self.compact(),
             SlashCommand::Cancel(argument) => self.cancel_command(argument.as_deref()),
+            SlashCommand::Stop => self.stop_command(),
             SlashCommand::Fork => self.fork_session(),
             SlashCommand::Copy(count) => self.copy_message(count.unwrap_or(1)),
             SlashCommand::CopyId => self.copy_session_id(),
@@ -8852,34 +8854,24 @@ impl App {
     }
 
     /// `/cancel` opens a contextual confirmation and `/cancel confirm` commits
-    /// the Host cancellation. The cancel chord - Ctrl-C by default, rebindable
-    /// with `/tui keymap cancel` - runs the same two steps, so a stray press can
-    /// never stop a turn silently. With no live turn it stops the child agents
-    /// the last one started, which outlive its abort.
+    /// the Host cancellation of the live turn. The cancel chord - Ctrl-C by
+    /// default, rebindable with `/tui keymap cancel` - runs the same two steps,
+    /// so a stray press can never stop a turn silently. A turn is one turn:
+    /// with nothing live, `/cancel` says so and names `/stop`, which is the
+    /// command that ends the whole session's work.
     fn cancel_command(&mut self, argument: Option<&str>) {
         let Some(session) = self.session.as_ref() else {
             self.set_status(Level::Info, "no session open · Ctrl-T creates one");
             return;
         };
         let session_id = session.session_id;
-        let live = session.executions.iter().rev().find(|execution| {
-            matches!(
-                execution.status,
-                ExecutionStatus::Queued
-                    | ExecutionStatus::Running
-                    | ExecutionStatus::WaitingApproval
-            )
-        });
-        let Some(execution) = live else {
-            let running = self.running_agents(session_id);
-            if running == 0 {
-                self.set_status(Level::Info, "no running execution in this session");
-                return;
-            }
-            self.stop_agents(session_id, running);
+        let Some((_, execution_id)) = self.live_execution() else {
+            self.set_status(
+                Level::Info,
+                "no running turn in this session · /stop ends the session's agents",
+            );
             return;
         };
-        let execution_id = execution.execution_id;
         if argument != Some("confirm") {
             self.cancel_pending = Some((session_id, execution_id));
             self.set_status(
@@ -8911,20 +8903,7 @@ impl App {
             return;
         };
         let session_id = session.session_id;
-        let live = session
-            .executions
-            .iter()
-            .rev()
-            .find(|execution| {
-                matches!(
-                    execution.status,
-                    ExecutionStatus::Queued
-                        | ExecutionStatus::Running
-                        | ExecutionStatus::WaitingApproval
-                )
-            })
-            .map(|execution| execution.execution_id);
-        let Some(execution_id) = live else {
+        let Some((_, execution_id)) = self.live_execution() else {
             self.set_status(Level::Info, "no running execution in this session");
             return;
         };
@@ -8941,6 +8920,52 @@ impl App {
             }
             Err(error) => self.client_error(error),
         }
+    }
+
+    /// `/stop` is the session's stop, the one `/cancel` deliberately is not:
+    /// it ends the live turn and every child agent of the conversation, at any
+    /// depth, including the agents a settled turn left running.
+    fn stop_command(&mut self) {
+        let Some(session) = self.session.as_ref() else {
+            self.set_status(Level::Info, "no session open · Ctrl-T creates one");
+            return;
+        };
+        let session_id = session.session_id;
+        let live = self.live_execution();
+        if live.is_none() && self.running_agents(session_id) == 0 {
+            self.set_status(Level::Info, "nothing is running in this session");
+            return;
+        }
+        let mut cancelled = false;
+        if let Some((_, execution_id)) = live {
+            match self.client.cancel_execution(session_id, execution_id) {
+                Ok(_) => {
+                    cancelled = true;
+                    self.refresh_all();
+                }
+                Err(error) => {
+                    self.client_error(error);
+                    return;
+                }
+            }
+        }
+        let agents = self.running_agents(session_id);
+        if agents > 0 {
+            match self.client.stop_agents(session_id) {
+                Ok(outcome) => {
+                    if let Err(error) = crate::runtime::client::accepted(&outcome) {
+                        self.client_error(error);
+                        return;
+                    }
+                    self.poll_agents();
+                }
+                Err(error) => {
+                    self.client_error(error);
+                    return;
+                }
+            }
+        }
+        self.set_status(Level::Info, session_stop_status(cancelled, agents));
     }
 
     /// The choice the approval card is standing on.
@@ -9780,6 +9805,9 @@ enum SlashCommand {
     /// Request cancellation of the live Host execution; `/cancel confirm`
     /// commits after the contextual confirmation.
     Cancel(Option<String>),
+    /// Stop everything the open session runs: its live turn and every child
+    /// agent at any depth, the agents of a settled turn included.
+    Stop,
     /// Put one of the model's answers on the reader's clipboard; no number
     /// copies the newest, and `n` counts answers back from it.
     Copy(Option<usize>),
@@ -10036,8 +10064,12 @@ impl SlashCommand {
                     Some(Self::Cancel(Some("confirm".to_string())))
                 }
                 _ => Some(Self::Usage(
-                    "usage: /cancel [confirm] — with no live turn it stops the session's agents",
+                    "usage: /cancel [confirm] — /stop ends the whole session",
                 )),
+            },
+            "/stop" => match words.next() {
+                None => Some(Self::Stop),
+                _ => Some(Self::Usage("usage: /stop")),
             },
             "/fork" => match words.next() {
                 None => Some(Self::Fork),
@@ -14401,6 +14433,19 @@ fn agents_stop_status(running: usize) -> String {
         "no agent is running in this session".to_string()
     } else {
         format!("stopped {running} agent(s)")
+    }
+}
+
+/// What `/stop` leaves on the status row: the turn it ended and the agents it
+/// stopped, so a session stop reads differently from `/cancel`.
+fn session_stop_status(turn: bool, agents: usize) -> String {
+    match (turn, agents) {
+        (false, 0) => "nothing is running in this session".to_string(),
+        (true, 0) => "stopped the running turn".to_string(),
+        (false, 1) => "stopped 1 agent".to_string(),
+        (false, agents) => format!("stopped {agents} agents"),
+        (true, 1) => "stopped the running turn and 1 agent".to_string(),
+        (true, agents) => format!("stopped the running turn and {agents} agents"),
     }
 }
 
@@ -26329,6 +26374,40 @@ mod tests {
         let cyclic = vec![run("a", "b", 1, 1), run("b", "a", 2, 2)];
         let order = subagent_tree_order(&cyclic);
         assert_eq!(order.len(), 2);
+    }
+
+    /// The turn stop and the session stop are different verbs: `/cancel` ends
+    /// one turn, `/stop` ends everything the session runs, and neither status
+    /// row can be mistaken for the other.
+    #[test]
+    fn the_turn_stop_and_the_session_stop_parse_and_read_apart() {
+        assert_eq!(
+            SlashCommand::parse("/cancel"),
+            Some(SlashCommand::Cancel(None))
+        );
+        assert_eq!(SlashCommand::parse("/stop"), Some(SlashCommand::Stop));
+        assert!(
+            matches!(
+                SlashCommand::parse("/stop now"),
+                Some(SlashCommand::Usage(_))
+            ),
+            "the session stop takes no argument"
+        );
+        assert_eq!(session_stop_status(true, 0), "stopped the running turn");
+        assert_eq!(
+            session_stop_status(true, 2),
+            "stopped the running turn and 2 agents"
+        );
+        assert_eq!(session_stop_status(false, 1), "stopped 1 agent");
+        assert_ne!(
+            session_stop_status(false, 1),
+            agents_stop_status(1),
+            "the session stop reports its own count"
+        );
+        assert_eq!(
+            session_stop_status(false, 0),
+            "nothing is running in this session"
+        );
     }
 
     /// `/subagents stop` with nothing running answers instead of panicking; the

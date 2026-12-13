@@ -161,6 +161,8 @@ pub(crate) struct Runner {
     /// When each session's previous turn was prepared, for the time-context's
     /// elapsed span. A session's first turn has no preceding message.
     prepared: HashMap<String, u64>,
+    /// The child runs the turns share, for the live roster block.
+    subagents: Option<Arc<crate::subagent::SubagentRegistry>>,
 }
 
 impl Runner {
@@ -175,7 +177,17 @@ impl Runner {
             tasks: HashMap::new(),
             stops: HashMap::new(),
             prepared: HashMap::new(),
+            subagents: None,
         }
+    }
+
+    /// Share the app's child-run registry with every turn this runner starts.
+    pub(crate) fn with_subagents(
+        mut self,
+        subagents: Arc<crate::subagent::SubagentRegistry>,
+    ) -> Self {
+        self.subagents = Some(subagents);
+        self
     }
 
     /// Run a detached child task on the same runtime the turns use.
@@ -241,6 +253,7 @@ impl Runner {
         // Owned copies for the spawned task: the capture evidence outlives
         // the method body (issue #343).
         let session = session_id.to_string();
+        let subagents = self.subagents.clone();
         let (tx, rx) = async_channel::unbounded();
         let steered = tx.clone();
         agent.on_steered(move |ticket| {
@@ -278,6 +291,7 @@ impl Runner {
                 memory_state,
                 persona_complete,
                 session: &session,
+                agents: subagents.as_deref(),
                 transcript_len: transcript.len(),
                 auto_retain,
                 intent: Some(intent),
@@ -918,6 +932,74 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// A parent turn carries the live child roster, so it starts knowing
+    /// whether its runs are running, done or failed instead of asking.
+    #[test]
+    fn a_parent_turn_carries_the_live_child_roster() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = capturing_agent(seen.clone());
+        let root = workspace("roster");
+        let facts = crate::context::RuntimeFacts {
+            cwd: root.to_string_lossy().to_string(),
+            confined: true,
+            sandbox_reason: None,
+            permission: "workspace-write".to_string(),
+            preset: "standard".to_string(),
+            presets_disabled: false,
+        };
+        let subagents = Arc::new(crate::subagent::SubagentRegistry::default());
+        let running = subagents
+            .try_begin(
+                "roster-turn",
+                "roster-turn",
+                1,
+                0,
+                "Census",
+                "count the files",
+                crate::subagent::SUBAGENT_SLOTS,
+            )
+            .expect("a free slot");
+        let done = subagents
+            .try_begin(
+                "roster-turn",
+                "roster-turn",
+                1,
+                0,
+                "Lint",
+                "run the lint",
+                crate::subagent::SUBAGENT_SLOTS,
+            )
+            .expect("a free slot");
+        subagents.finish(&done, "clean".to_string(), (1, 1), Vec::new());
+        let mut runner = Runner::new().with_subagents(subagents);
+        let receiver = runner.spawn(
+            "roster-turn",
+            agent,
+            react::llm::Content::Text("go".to_string()),
+            Vec::new(),
+            facts,
+            None,
+            crate::context_assembly::MemoryState::Disabled,
+            false,
+            None,
+        );
+        drain(receiver);
+        let rows = captured_text(&seen);
+        let roster = rows
+            .iter()
+            .find(|row| row.starts_with(crate::context::AGENTS_CONTEXT_PREAMBLE))
+            .unwrap_or_else(|| panic!("the request carries the roster: {rows:?}"));
+        assert!(
+            roster.contains(&format!("- {running} \"Census\" running")),
+            "{roster}"
+        );
+        assert!(
+            roster.contains(&format!("- {done} \"Lint\" done")),
+            "{roster}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The first context row of a turn is the runtime snapshot; the workspace
@@ -2226,6 +2308,7 @@ mod tests {
                 memory_state: crate::context_assembly::MemoryState::Disabled,
                 persona_complete: false,
                 session: "live-session",
+                agents: None,
                 transcript_len: 0,
                 auto_retain: None,
                 // An explanation is answered in prose: no corrective retry, so

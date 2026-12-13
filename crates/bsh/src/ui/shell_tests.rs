@@ -17707,7 +17707,7 @@ fn the_command_trigger_is_the_last_slash_token() {
 fn the_command_filter_is_fuzzy_and_partial() {
     use super::command_menu::{entries, filter_indices};
     use crate::i18n::Lang;
-    let idle = entries(false);
+    let idle = entries(false, false);
     assert_eq!(filter_indices(&idle, "", Lang::En), vec![0, 1, 2, 3]);
     assert_eq!(filter_indices(&idle, "   ", Lang::En), vec![0, 1, 2, 3]);
     assert!(
@@ -17750,11 +17750,11 @@ fn the_command_filter_is_fuzzy_and_partial() {
         "and trimmed"
     );
     assert!(!detail.is_empty(), "the row carries its own detail");
-    let streaming = entries(true);
+    let streaming = entries(true, true);
     assert_eq!(
         streaming.len(),
-        idle.len() + 1,
-        "a running turn adds one row"
+        idle.len() + 2,
+        "a running turn and a busy session add one row each"
     );
     let stop = Lang::En.tr("commands.stopTurn").to_lowercase();
     assert!(
@@ -17765,6 +17765,21 @@ fn the_command_filter_is_fuzzy_and_partial() {
         filter_indices(&streaming, &stop, Lang::En).contains(&4),
         "and the running menu finds it"
     );
+    // The two stops are separate rows with separate verbs: one ends the turn,
+    // the other ends everything the session runs.
+    assert_eq!(streaming[4].id, "stop-turn");
+    assert_eq!(streaming[5].id, "stop-session");
+    assert_eq!(
+        streaming[5].label, "commands.stopSession",
+        "the session row names its own action"
+    );
+    let session_only = entries(false, true);
+    assert_eq!(
+        session_only.len(),
+        idle.len() + 1,
+        "a settled turn with live agents offers the session stop alone"
+    );
+    assert_eq!(session_only[4].id, "stop-session");
     for (lang, name) in [(Lang::En, "en"), (Lang::Zh, "zh")] {
         let glyph: String = lang.tr("commands.newChat").chars().take(1).collect();
         assert!(
@@ -20045,6 +20060,52 @@ fn a_settled_row_still_stops_the_agents_its_turn_started(cx: &mut TestAppContext
             .running_agents("settled-row")
     });
     assert_eq!(running, 0, "the row's stop reached the child");
+}
+
+/// The two stops answer different questions. A settled turn is not something
+/// the turn stop can end, so it leaves the agents the turn left running alone;
+/// the session stop is what reaches them.
+#[gpui::test]
+fn the_turn_stop_leaves_a_settled_sessions_agents_to_the_session_stop(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let mut state = state_with_turns("two-stops", 1);
+        let parent = state.active_id.clone().expect("a session");
+        if let Some(session) = state.store.session_mut(&parent) {
+            session.id = String::from("two-stops-row");
+        }
+        state.active_id = Some(String::from("two-stops-row"));
+        state.subagents.begin(
+            "two-stops-row",
+            "two-stops-row",
+            1,
+            0,
+            "Inspect the files",
+            "List the workspace files",
+        );
+        let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+        Harness { shell }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+    let running = shell.update(cx, |shell, cx| {
+        shell.stop_turn("two-stops-row", cx);
+        shell.state.running_agents("two-stops-row")
+    });
+    assert_eq!(
+        running, 1,
+        "a settled turn has nothing for the turn stop to end"
+    );
+
+    let running = shell.update(cx, |shell, cx| {
+        shell.stop_session("two-stops-row", cx);
+        shell.state.running_agents("two-stops-row")
+    });
+    assert_eq!(
+        running, 0,
+        "the session stop reaches the agent the turn left"
+    );
 }
 
 /// A mouse notch travels further than a trackpad's own delta, and a trackpad's

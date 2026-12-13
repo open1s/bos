@@ -316,7 +316,9 @@ mod tests {
             "menu.pin",
             "menu.unpin",
             "menu.archive",
-            "menu.stop",
+            "menu.stopTurn",
+            "menu.stopSession",
+            "commands.stopSession",
             // The account menu's install item and the four notices it can
             // answer with, which is the only UI that writes the `bsh` command.
             "menu.installCli",

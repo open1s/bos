@@ -19,6 +19,20 @@ pub(crate) fn plan_context_block(agent: &Agent) -> Option<crate::context_assembl
     })
 }
 
+/// The live roster of this conversation's child runs, when it has any.
+pub(crate) fn agents_context_block(
+    headers: &[crate::subagent::SubagentHeader],
+) -> Option<crate::context_assembly::ContextBlock> {
+    let roster = crate::context::render_agents(headers)?;
+    Some(crate::context_assembly::ContextBlock {
+        source: crate::context_assembly::ContextSource::Subagents,
+        trust: crate::context_assembly::ContextSource::Subagents.trust(),
+        token_estimate: agent::agent::context::estimate_tokens(&roster),
+        provenance: Some("subagents".to_string()),
+        text: roster,
+    })
+}
+
 /// Build, inject and report one turn's context.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare(
@@ -30,6 +44,7 @@ pub(crate) async fn prepare(
     persona_complete: bool,
     session: &str,
     transcript_len: usize,
+    agents: Option<&crate::subagent::SubagentRegistry>,
 ) -> Vec<ContextInjection> {
     let context = crate::context::TurnContext::from_facts_at(facts, false, time);
     {
@@ -57,6 +72,11 @@ pub(crate) async fn prepare(
             });
         }
         if let Some(block) = plan_context_block(agent) {
+            blocks.push(block);
+        }
+        if let Some(headers) = agents.map(|registry| registry.headers_for(session))
+            && let Some(block) = agents_context_block(&headers)
+        {
             blocks.push(block);
         }
         if !context.time_context.is_empty() {

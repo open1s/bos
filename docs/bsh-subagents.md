@@ -55,6 +55,16 @@ prompt says the same, and names `send_mail` as the way to reach the parent
 before it finishes. The full result and the child transcript stay in the run
 registry and the subagent menu.
 
+Every parent turn also carries the roster, not only the tool results: a
+`subagents` context block lists this conversation's runs with their id, title,
+state and elapsed time, and says what each state means - read a done run's
+answer with `recv_mail`, read a failed run's error there, expect a running run
+to report with `send_mail` or to settle. It is a live projection like the plan:
+the next turn's roster replaces the previous row instead of stacking, and
+`recv_mail`'s own roster rows carry the same `status` and `elapsed_ms`. A waiting
+parent therefore knows whether a child is running, done or failed without
+spending a call, and the menu and the model read one registry.
+
 A child is not a dead end once it starts: `send_mail` continues it. A message
 to a running child lands in that run's inbox - the same non-injection rule a
 streaming turn follows - so the child reads it when it next calls `recv_mail`.
@@ -108,7 +118,12 @@ answers instead of hanging the sender.
 
 Waiting is a subscription too, not a poll. The inbox keeps one
 `tokio::sync::Notify` per address, fired after the envelope is in it; the run
-registry keeps one settle signal that `finish`, `fail` and `interrupt` fire. A
+registry keeps one settle signal that `finish`, `fail` and `interrupt` fire, and
+a settled run's answer fires it again after the delivery - so a waiter woken by
+a settle finds the answer in its inbox instead of reading an empty one. The wait
+itself does not depend on the child having written anything: a run that settles
+with a result answers a `wait_seconds` wait even when it never called
+`send_mail`, which is the case that used to run a sender to its deadline. A
 waiting reader registers on the signal and then reads, so a
 delivery that lands between the read and the wait wakes it instead of being
 missed, and an answer is read the moment it exists - no 200 ms tick, no busy
@@ -125,13 +140,17 @@ turn` so the menu and the audit agree about what happened. A run that already
 settled is reported unchanged, and a run restored after a restart has no task
 to abort, so the tool says that instead of pretending to have stopped it.
 
-The reader's stop reaches the same place one level up. A session's stop stops
-every running child of that conversation at any depth - `/subagents stop` in
-the terminal, the session row's stop button and the session menu's Stop in the
-window - and it is offered whenever the conversation still has work, which
-includes the agents a settled turn left behind. Stopping a streaming turn
-carries its children with it, and a Host shutdown sweeps whatever is left, so
-no child outlives the conversation that started it.
+The reader has two stops, and they are named apart because they end different
+things. **Stop turn** ends the turn that is running and the children that turn
+started: the composer's round button while a turn streams, the session menu's
+Stop turn, the `/` card's Stop turn row, and `/cancel` in the terminal. **Stop
+session** ends everything the conversation still runs, which is the live turn
+plus every child agent at any depth, the agents a settled turn left behind
+included: the session row's stop box, the session menu's Stop session, and
+`/stop` in the terminal. A session row keeps its stop box after the stream ends
+for exactly that reason. `/subagents stop` stays available for the child
+agents alone, and a Host shutdown sweeps whatever is left, so no child outlives
+the conversation that started it.
 
 The child's tools still carry the parent session and policy principal, so the
 same workspace policy, permission ceiling, path scopes and builtin Rego modules

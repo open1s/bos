@@ -61,6 +61,66 @@ pub(crate) fn is_plan_context_text(text: &str) -> bool {
     text.starts_with(PLAN_CONTEXT_PREAMBLE)
 }
 
+/// The heading of the live subagent roster block.
+pub(crate) const AGENTS_CONTEXT_PREAMBLE: &str =
+    "Subagents in this conversation. This snapshot supersedes earlier subagent snapshots.";
+
+/// The most child runs one roster block names.
+const AGENTS_CONTEXT_RUNS: usize = 8;
+
+/// Render the child runs this conversation started, or `None` when it has none.
+pub(crate) fn render_agents(headers: &[crate::subagent::SubagentHeader]) -> Option<String> {
+    if headers.is_empty() {
+        return None;
+    }
+    let mut out = String::from(AGENTS_CONTEXT_PREAMBLE);
+    out.push_str(
+        "\nEach line is one child run: id, title, state, elapsed. A child cannot see \
+         this transcript, so its result reaches you as mail in your inbox.\n",
+    );
+    let shown = &headers[headers.len().saturating_sub(AGENTS_CONTEXT_RUNS)..];
+    for header in shown {
+        let (state, hint) = match header.status {
+            crate::subagent::SubagentStatus::Running => ("running", "still working"),
+            crate::subagent::SubagentStatus::Done => ("done", "its answer is in your inbox"),
+            crate::subagent::SubagentStatus::Failed => ("failed", "recv_mail carries its error"),
+        };
+        let title: String = header.title.trim().chars().take(80).collect();
+        out.push_str(&format!(
+            "- {} \"{}\" {state}, {}, {hint}\n",
+            header.id,
+            title,
+            elapsed_short(header.elapsed_ms())
+        ));
+    }
+    if headers.len() > shown.len() {
+        out.push_str(&format!(
+            "- ... {} older run(s); recv_mail lists them too\n",
+            headers.len() - shown.len()
+        ));
+    }
+    out.push_str(
+        "Do not poll: recv_mail with wait_seconds wakes on the delivery, a settled run \
+         answers even when it wrote no mail, and send_mail to a settled run continues it.\n",
+    );
+    Some(out)
+}
+
+/// Milliseconds as a short span for the roster.
+fn elapsed_short(ms: u64) -> String {
+    let secs = ms / 1000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    }
+}
+
+/// Whether a row carries the live subagent roster block.
+pub(crate) fn is_agents_context_text(text: &str) -> bool {
+    text.starts_with(AGENTS_CONTEXT_PREAMBLE)
+}
+
 /// The reference's child context, with BSH's own permission fact.
 pub(crate) const SUBAGENT_CONTEXT: &str = "You are a delegated subagent: your permission scope was fixed when you were started and cannot be widened from inside this session, and a tool this child was not given cannot be added here. When the task needs access beyond that scope, do not retry a denied operation; state the limitation in your reply so the delegating agent can handle it.";
 
@@ -297,12 +357,21 @@ pub(crate) fn inject_snapshot(agent: &Agent, snapshot: &crate::context_assembly:
         .iter()
         .find(|(source, _)| *source == crate::context_assembly::ContextSource::Plan)
         .map(|(_, text)| text.as_str());
+    let current_agents = blocks
+        .iter()
+        .find(|(source, _)| *source == crate::context_assembly::ContextSource::Subagents)
+        .map(|(_, text)| text.as_str());
     let history = session.messages().iter().filter(|message| {
         let Some(text) = message_text(message) else {
             return true;
         };
         if is_plan_context_text(text) {
             return Some(text) == current_plan;
+        }
+        // The roster is current-turn state too: an older copy leaves once a
+        // run it named reaches another state.
+        if is_agents_context_text(text) {
+            return Some(text) == current_agents;
         }
         // An extension row is active only while this turn re-selects it.
         if is_extension_context_text(text) {
@@ -398,6 +467,7 @@ pub(crate) fn is_injected_user_text(text: &str) -> bool {
     text.contains(crate::context_assembly::CONTEXT_ENVELOPE_MARKER)
         || text.starts_with(RUNTIME_CONTEXT_PREAMBLE)
         || text.starts_with(TIME_CONTEXT_PREAMBLE)
+        || is_agents_context_text(text)
         || is_instructions_user_text(text)
         || text.starts_with(react::engine::STEP_GUARD_NOTE)
         // The engine's one retry when a step came back empty: also harness
@@ -1004,6 +1074,117 @@ mod tests {
             session.messages()
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The roster names every state a waiting parent has to act on, and a
+    /// conversation with no child runs adds no block.
+    #[test]
+    fn the_roster_block_states_every_run_state() {
+        use crate::subagent::{SubagentHeader, SubagentStatus};
+        assert!(render_agents(&[]).is_none(), "no runs, no block");
+        let header = |id: &str, title: &str, status: SubagentStatus, ms: u64| SubagentHeader {
+            id: id.to_string(),
+            session: "session".to_string(),
+            parent: "session".to_string(),
+            depth: 1,
+            title: title.to_string(),
+            prompt: String::new(),
+            status,
+            started_at: 0,
+            finished_at: Some(ms),
+            estimated_tokens: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            revision: 0,
+            pending: 0,
+            steps: 0,
+            result_hint: None,
+            error: None,
+        };
+        let headers = vec![
+            header("sub-1", "Census", SubagentStatus::Done, 72_000),
+            header("sub-2", "Lint", SubagentStatus::Failed, 8_000),
+            header("sub-3", "Docs", SubagentStatus::Running, 30_000),
+        ];
+        let block = render_agents(&headers).expect("a block");
+        assert!(block.starts_with(AGENTS_CONTEXT_PREAMBLE), "{block}");
+        assert!(
+            block.contains("- sub-1 \"Census\" done, 1m12s, its answer is in your inbox"),
+            "{block}"
+        );
+        assert!(
+            block.contains("- sub-2 \"Lint\" failed, 8s, recv_mail carries its error"),
+            "{block}"
+        );
+        assert!(
+            block.contains("- sub-3 \"Docs\" running, 30s, still working"),
+            "{block}"
+        );
+        assert!(
+            block.contains("recv_mail with wait_seconds wakes on the delivery"),
+            "the block says how to wait: {block}"
+        );
+        assert!(is_agents_context_text(&block));
+
+        let many: Vec<SubagentHeader> = (0..AGENTS_CONTEXT_RUNS + 3)
+            .map(|n| header(&format!("sub-{n}"), "step", SubagentStatus::Done, 1_000))
+            .collect();
+        let bounded = render_agents(&many).expect("a block");
+        assert!(bounded.contains("- ... 3 older run(s)"), "{bounded}");
+        assert!(!bounded.contains("- sub-0 "), "the older runs are left out");
+    }
+
+    /// The roster is a live projection too: the next turn's roster replaces the
+    /// previous row instead of stacking one per turn.
+    #[test]
+    fn a_new_roster_block_replaces_the_previous_one() {
+        use crate::context_assembly::{
+            AssemblySnapshot, ContextBlock, ContextSource, SourceVersions,
+        };
+        let provider = std::sync::Arc::new(agent::agent::agentic::LlmProvider::new());
+        let agent = Agent::new(agent::AgentConfig::default(), provider);
+        let roster_block = |text: &str| ContextBlock {
+            source: ContextSource::Subagents,
+            trust: ContextSource::Subagents.trust(),
+            text: text.to_string(),
+            token_estimate: 3,
+            provenance: Some("subagents".to_string()),
+        };
+        let count = |agent: &Agent| {
+            agent
+                .session()
+                .messages()
+                .iter()
+                .filter(|message| message_text(message).is_some_and(is_agents_context_text))
+                .count()
+        };
+        let first = AssemblySnapshot::build(
+            vec![roster_block(&format!(
+                "{AGENTS_CONTEXT_PREAMBLE}\n- sub-1 \"Census\" running, 2s, still working"
+            ))],
+            SourceVersions::default(),
+            None,
+        );
+        crate::context::inject_snapshot(&agent, &first);
+        assert_eq!(count(&agent), 1);
+        let second = AssemblySnapshot::build(
+            vec![roster_block(&format!(
+                "{AGENTS_CONTEXT_PREAMBLE}\n- sub-1 \"Census\" done, 9s, its answer is in your inbox"
+            ))],
+            SourceVersions::default(),
+            None,
+        );
+        crate::context::inject_snapshot(&agent, &second);
+        assert_eq!(count(&agent), 1, "one roster row, not a growing stack");
+        assert!(
+            agent
+                .session()
+                .messages()
+                .iter()
+                .filter_map(message_text)
+                .any(|row| row.contains("done, 9s")),
+            "the newest roster is the row the model reads"
+        );
     }
 
     /// The plan block is a live projection: the next turn's plan replaces the

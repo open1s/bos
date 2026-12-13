@@ -2889,8 +2889,7 @@ fn attach_send_mail_tool(
                     let sent = receipt.id.clone();
                     record_exchange(
                         &mut payload,
-                        await_answer(&binding.registry, &binding.own, &to, &sent, false, wait)
-                            .await,
+                        await_answer(&binding.registry, &binding.own, &to, &sent, wait).await,
                         format!(
                             "No answer within {wait}s. The message is in the inbox, and its copy carries how_to_reply, so a running child answers when it reads it with `recv_mail`; sending again after its turn ends starts a new one. A run's own answer also lands in your inbox when it settles."
                         ),
@@ -2950,7 +2949,7 @@ fn attach_send_mail_tool(
                 });
                 record_exchange(
                     &mut payload,
-                    await_answer(&context.registry, &binding.own, &to, "", true, wait).await,
+                    await_answer(&context.registry, &binding.own, &to, "", wait).await,
                     format!(
                         "The child is still running after {wait}s; its answer lands in your inbox when it settles - read it with recv_mail before you finish the turn."
                     ),
@@ -2976,7 +2975,6 @@ async fn await_answer(
     own: &str,
     to: &str,
     in_reply_to: &str,
-    is_run: bool,
     wait: u64,
 ) -> Option<Exchange> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
@@ -2987,21 +2985,20 @@ async fn await_answer(
         if let Some(envelope) = mailbox.take_answer(own, to, in_reply_to) {
             return Some(Exchange::Said(envelope.text));
         }
-        if is_run
-            && !registry
-                .status(to)
-                .is_some_and(crate::subagent::SubagentStatus::is_running)
+        // A settled run is its own answer: a child that finished without
+        // writing the reply the sender waited for still settles with its final
+        // message, so the wait ends instead of running to the deadline.
+        if registry
+            .status(to)
+            .is_some_and(|status| status.is_running())
         {
-            return Some(registry.run(to).map_or_else(
-                || Exchange::Failed(format!("no subagent run '{to}'")),
-                |run| match (run.result, run.error) {
-                    (Some(result), _) => Exchange::Said(result),
-                    (None, Some(error)) => Exchange::Failed(error),
-                    (None, None) => Exchange::Failed("the run settled with no result".to_string()),
-                },
-            ));
+            return None;
         }
-        None
+        registry.run(to).map(|run| match (run.result, run.error) {
+            (Some(result), _) => Exchange::Said(result),
+            (None, Some(error)) => Exchange::Failed(error),
+            (None, None) => Exchange::Failed("the run settled with no result".to_string()),
+        })
     };
     loop {
         // Registered before the read, so an answer that lands in between wakes
@@ -3109,11 +3106,20 @@ fn attach_recv_mail_tool(agent: &mut Agent, binding: MailboxBinding) {
                     .into_iter()
                     .filter(|party| party.address != binding.own)
                     .map(|party| {
+                        // A run's state is what tells a waiting parent whether
+                        // to read an answer, keep waiting, or give up.
+                        let run = binding.registry.header(&party.address);
+                        let status = run
+                            .as_ref()
+                            .map(|run| run.status.as_str())
+                            .unwrap_or("root");
                         serde_json::json!({
                             "address": party.address,
                             "kind": party.kind.as_str(),
                             "title": party.title,
                             "parent": party.parent,
+                            "status": status,
+                            "elapsed_ms": run.as_ref().map(crate::subagent::SubagentHeader::elapsed_ms),
                         })
                     })
                     .collect();
@@ -3125,10 +3131,22 @@ fn attach_recv_mail_tool(agent: &mut Agent, binding: MailboxBinding) {
                     .map(|(address, label)| serde_json::json!({ "address": address, "label": label }))
                     .collect();
                 let peer_mail = crate::federation_tools::inbound_mail(&binding.own, 5);
-                let note = if messages.is_empty() {
-                    "No new messages. Mail waits in your inbox and is never injected into a running turn."
+                let running: Vec<String> = binding
+                    .registry
+                    .headers_for(&binding.session)
+                    .into_iter()
+                    .filter(|header| header.status.is_running())
+                    .map(|header| header.id)
+                    .collect();
+                let note = if !messages.is_empty() {
+                    "These were drained from your inbox; asking again returns only mail that arrives later. Each message's how_to_reply names the call that answers it - send the answer before the turn ends, because the sender is waiting on it and cannot see this turn.".to_string()
+                } else if running.is_empty() {
+                    "No new messages. Mail waits in your inbox and is never injected into a running turn.".to_string()
                 } else {
-                    "These were drained from your inbox; asking again returns only mail that arrives later. Each message's how_to_reply names the call that answers it - send the answer before the turn ends, because the sender is waiting on it and cannot see this turn."
+                    format!(
+                        "No new messages yet; child run(s) {} are still running. Wait again with wait_seconds to be woken by their answer - a settled run's result lands here as mail even when the child wrote none.",
+                        running.join(", ")
+                    )
                 };
                 Ok(serde_json::json!({
                     "address": binding.own,
@@ -16259,7 +16277,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                     Vec::new(),
                 );
             });
-            match super::await_answer(&registry, "session", &id, "", true, 10).await {
+            match super::await_answer(&registry, "session", &id, "", 10).await {
                 Some(super::Exchange::Said(reply)) => {
                     assert_eq!(reply, "the parser is in src/parse.rs")
                 }
@@ -16283,7 +16301,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 None,
                 Vec::new(),
             );
-            match super::await_answer(&registry, "session", &failed, "", true, 10).await {
+            match super::await_answer(&registry, "session", &failed, "", 10).await {
                 Some(super::Exchange::Failed(error)) => {
                     assert!(error.contains("refused"), "{error}")
                 }
@@ -16302,11 +16320,38 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 )
                 .expect("a free slot");
             assert!(
-                super::await_answer(&registry, "session", &slow, "", true, 1)
+                super::await_answer(&registry, "session", &slow, "", 1)
                     .await
                     .is_none(),
                 "a run that outlives the wait ends it"
             );
+
+            // The reported hang: a child settles without ever writing the reply
+            // the sender quoted, and the wait now ends with what it settled
+            // with instead of running to the deadline.
+            let forgot = registry
+                .try_begin(
+                    "session",
+                    "session",
+                    1,
+                    0,
+                    "Forgot",
+                    "answer",
+                    crate::subagent::SUBAGENT_SLOTS,
+                )
+                .expect("a free slot");
+            registry.finish(
+                &forgot,
+                "done, but I never sent it".to_string(),
+                (1, 1),
+                Vec::new(),
+            );
+            match super::await_answer(&registry, "session", &forgot, "mail-1", 1).await {
+                Some(super::Exchange::Said(reply)) => {
+                    assert_eq!(reply, "done, but I never sent it")
+                }
+                _ => panic!("a settled run answers even when it wrote no mail"),
+            }
         });
     }
 

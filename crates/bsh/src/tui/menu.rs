@@ -9,8 +9,10 @@ use crate::runtime::contract::{PERMISSION_MODES, SkillView};
 use crate::workspace_index::{self, Entry, STALE_AFTER};
 
 /// The most rows one query keeps. Past this the highlight has nowhere useful
-/// to go, and the desktop card cuts at the same order of magnitude.
-const MAX_ROWS: usize = 50;
+/// to go, and the desktop card cuts at the same order of magnitude. The cap
+/// must stay above [`COMMANDS`]: a blank `/` ranks every command, so a smaller
+/// cap would hide the tail of the catalogue.
+const MAX_ROWS: usize = 64;
 
 /// The rows a terminal window shows at once; the window follows the highlight.
 pub(crate) const VISIBLE_ROWS: usize = 6;
@@ -469,6 +471,12 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "/steps",
         detail: "fold or expand the settled tool steps",
+        bare: true,
+        arguments: Arguments::None,
+    },
+    Command {
+        name: "/stop",
+        detail: "stop everything this session runs: the turn and every child agent",
         bare: true,
         arguments: Arguments::None,
     },

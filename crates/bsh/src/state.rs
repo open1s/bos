@@ -992,6 +992,7 @@ impl AppState {
         let lang = Lang::from_locale(&settings.global.general.lang);
         let subagents = Arc::new(crate::subagent::SubagentRegistry::default());
         let persisted_subagents = restore_subagents(&mut store, &subagents);
+        let runner = Runner::new().with_subagents(subagents.clone());
         let mut state = Self {
             store,
             settings,
@@ -1034,7 +1035,7 @@ impl AppState {
             picker_query: String::new(),
             attachments: Vec::new(),
             compacting: std::collections::HashSet::new(),
-            runner: Runner::new(),
+            runner,
             mcp: crate::mcp::McpPool::default(),
             browser: Arc::new(crate::browser::BrowserHandle::new()),
             trust_audit: std::collections::VecDeque::new(),

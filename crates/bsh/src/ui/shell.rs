@@ -6088,21 +6088,34 @@ impl Shell {
         cx.notify();
     }
 
-    /// Stop the active session's stream and the agents it started.
+    /// Stop the turn the active session is running, and the children it
+    /// started: the turn's own work ends with it.
     pub(crate) fn stop_active(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.state.active_id.clone() {
-            self.stop_session_work(&id, cx);
+            self.stop_turn(&id, cx);
         }
     }
 
-    /// Stop everything one session still runs. A streaming turn is the work
-    /// and stopping it stops its children too; a settled turn is left alone,
-    /// so only the agents that outlived it stop.
-    pub(crate) fn stop_session_work(&mut self, id: &str, cx: &mut Context<Self>) {
+    /// Stop one session's live turn. The turn's children are its work, so they
+    /// stop with it; agents a settled turn left behind are not this stop's
+    /// business - [`stop_session`](Self::stop_session) is.
+    pub(crate) fn stop_turn(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.state.is_streaming(id) {
             self.state.stop(id);
-        } else {
-            self.state.stop_agents(id);
+        }
+        cx.notify();
+    }
+
+    /// Stop everything one session still runs: the live turn, if there is one,
+    /// and every agent it started at any depth, including the ones that
+    /// outlived a settled turn.
+    pub(crate) fn stop_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.state.is_streaming(id) {
+            self.state.stop(id);
+        }
+        let agents = self.state.stop_agents(id);
+        if agents > 0 {
+            log::info!("session {id}: {agents} agent(s) stopped by the session stop");
         }
         cx.notify();
     }

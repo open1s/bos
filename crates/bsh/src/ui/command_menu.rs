@@ -77,10 +77,17 @@ fn stop_turn(shell: &mut Shell, _window: &mut Window, cx: &mut Context<Shell>) {
     shell.stop_active(cx);
 }
 
+fn stop_session(shell: &mut Shell, _window: &mut Window, cx: &mut Context<Shell>) {
+    if let Some(id) = shell.state.active_id.clone() {
+        shell.stop_session(&id, cx);
+    }
+}
+
 /// The actions bsh backs, in the reference's own row order: the attach action
-/// the `+` used to run directly, then the harness's own commands. The stop row
-/// exists only while something runs, so no row is ever a no-op.
-pub(crate) fn entries(streaming: bool) -> Vec<CommandEntry> {
+/// the `+` used to run directly, then the harness's own commands. The stop
+/// rows exist only while something runs, so no row is ever a no-op: the turn
+/// row ends the running turn, the session row ends everything the session runs.
+pub(crate) fn entries(streaming: bool, busy: bool) -> Vec<CommandEntry> {
     let mut rows = vec![
         CommandEntry {
             id: "attach-file",
@@ -113,6 +120,14 @@ pub(crate) fn entries(streaming: bool) -> Vec<CommandEntry> {
             label: "commands.stopTurn",
             detail: "commands.stopTurnDetail",
             run: stop_turn,
+        });
+    }
+    if busy {
+        rows.push(CommandEntry {
+            id: "stop-session",
+            label: "commands.stopSession",
+            detail: "commands.stopSessionDetail",
+            run: stop_session,
         });
     }
     rows
@@ -724,7 +739,14 @@ impl Shell {
     /// The plus card's rows: the built-in commands and the extension commands,
     /// ranked together by one fuzzy score.
     fn command_rows(&self) -> CardRows {
-        let entries = entries(self.state.active_streaming());
+        let streaming = self.state.active_streaming();
+        let agents = self
+            .state
+            .active_id
+            .as_deref()
+            .map(|id| self.state.running_agents(id))
+            .unwrap_or(0);
+        let entries = entries(streaming, streaming || agents > 0);
         let query = slash_query(&self.composer_value).unwrap_or("");
         let needle = query.trim();
         let lang = self.state.lang;

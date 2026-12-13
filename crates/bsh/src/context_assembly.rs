@@ -17,6 +17,8 @@ pub(crate) enum ContextSource {
     ToolGuidance,
     /// The live working plan the model maintains with `update_plan`.
     Plan,
+    /// The live child runs this conversation started, with their state.
+    Subagents,
     /// An extension-provided prompt or workspace context, active only for a
     /// relevant turn (issue #436). Always data, never host policy.
     Extension,
@@ -46,7 +48,8 @@ impl ContextSource {
             ContextSource::HostRuntime
             | ContextSource::TimeContext
             | ContextSource::ToolGuidance
-            | ContextSource::Plan => Trust::HostAuthority,
+            | ContextSource::Plan
+            | ContextSource::Subagents => Trust::HostAuthority,
             ContextSource::Extension => Trust::UntrustedData,
         }
     }
@@ -74,6 +77,7 @@ impl ContextSource {
             ContextSource::RetrievedMemory => "retrieved-memory",
             ContextSource::ToolGuidance => "tool-guidance",
             ContextSource::Plan => "plan",
+            ContextSource::Subagents => "subagents",
             ContextSource::Extension => "extension",
             ContextSource::UserInput => "user-input",
         }
@@ -626,6 +630,7 @@ impl AssemblySnapshot {
                     | ContextSource::TimeContext
                     | ContextSource::WorkspaceInstructions
                     | ContextSource::Plan
+                    | ContextSource::Subagents
                     | ContextSource::Extension
             )
         })

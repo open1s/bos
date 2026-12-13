@@ -564,6 +564,7 @@ impl Shell {
                     .unwrap_or(false);
                 let archived = self.state.is_archived(&id);
                 let streaming = self.state.is_streaming(&id);
+                let busy = streaming || self.state.running_agents(&id) > 0;
                 let lang = self.state.lang;
                 let more_shell = cx.entity();
                 // The reference names this control More actions and drives it from the
@@ -580,6 +581,7 @@ impl Shell {
                                 pinned,
                                 archived,
                                 streaming,
+                                busy,
                                 lang,
                                 &more_shell,
                             ) {

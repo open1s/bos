@@ -75,6 +75,7 @@ pub(crate) fn session_items(
     id: &str,
     pinned: bool,
     archived: bool,
+    streaming: bool,
     busy: bool,
     lang: Lang,
     shell: &Entity<Shell>,
@@ -86,6 +87,7 @@ pub(crate) fn session_items(
     let copy_id = id.to_string();
     let delete_id = id.to_string();
     let stop_id = id.to_string();
+    let stop_turn_id = id.to_string();
     let pin_shell = shell.clone();
     let rename_shell = shell.clone();
     let fork_shell = shell.clone();
@@ -93,6 +95,7 @@ pub(crate) fn session_items(
     let copy_shell = shell.clone();
     let delete_shell = shell.clone();
     let stop_shell = shell.clone();
+    let stop_turn_shell = shell.clone();
     let mut items = vec![
         action_row(
             "session-menu-pin",
@@ -182,14 +185,25 @@ pub(crate) fn session_items(
             });
         }),
     ];
-    if busy {
-        items.push(
-            PopupMenuItem::new(tr(lang, "menu.stop")).on_click(move |_, _window, cx| {
-                stop_shell.update(cx, |this, cx| {
-                    this.stop_session_work(&stop_id, cx);
+    // Two stops, named apart: one ends the running turn, the other ends
+    // everything the conversation runs, agents a settled turn left included.
+    if streaming {
+        items.push(PopupMenuItem::new(tr(lang, "menu.stopTurn")).on_click(
+            move |_, _window, cx| {
+                stop_turn_shell.update(cx, |this, cx| {
+                    this.stop_turn(&stop_turn_id, cx);
                 });
-            }),
-        );
+            },
+        ));
+    }
+    if busy {
+        items.push(PopupMenuItem::new(tr(lang, "menu.stopSession")).on_click(
+            move |_, _window, cx| {
+                stop_shell.update(cx, |this, cx| {
+                    this.stop_session(&stop_id, cx);
+                });
+            },
+        ));
     }
     items
 }

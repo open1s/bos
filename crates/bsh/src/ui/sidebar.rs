@@ -3,10 +3,12 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
 
 use super::shell::Shell;
 use super::{DivExt, IconName, asset_icon, hairline_all, icon, txt};
+use crate::i18n::tr;
 use crate::state::age;
 use crate::theme;
 use crate::ui::todo_panel::{SPIN_FPS, SPIN_PERIOD};
@@ -656,8 +658,8 @@ impl Shell {
                 }
                 let selected = self.state.active_id.as_deref() == Some(id.as_str());
                 let streaming = self.state.is_streaming(&id);
-                // A settled turn can leave agents running, so the row's stop
-                // control outlives the stream.
+                // The row's stop is the session's: a settled turn can leave
+                // agents running, so it outlives the stream.
                 let busy = streaming || self.state.running_agents(&id) > 0;
                 let title = session.title.clone();
                 let when = age(session.updated_at);
@@ -833,6 +835,16 @@ impl Shell {
                                                         s.opacity(1.0)
                                                     })
                                                     .hover(|s| s.bg(rgb(theme::hover())))
+                                                    .tooltip_show_delay(
+                                                        std::time::Duration::from_millis(500),
+                                                    )
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(tr(
+                                                            row_lang,
+                                                            "menu.stopSession",
+                                                        ))
+                                                        .build(window, cx)
+                                                    })
                                                     .child(icon(
                                                         IconName::Square,
                                                         12.0,
@@ -843,7 +855,7 @@ impl Shell {
                                                         move |_event, _window, cx| {
                                                             cx.stop_propagation();
                                                             action_shell.update(cx, |this, cx| {
-                                                                this.stop_session_work(&stop_id, cx);
+                                                                this.stop_session(&stop_id, cx);
                                                             });
                                                         }
                                                     }),
@@ -888,6 +900,7 @@ impl Shell {
                                                                     &items_id,
                                                                     pinned,
                                                                     archived,
+                                                                    streaming,
                                                                     busy,
                                                                     row_lang,
                                                                     &menu_shell,
@@ -1062,6 +1075,7 @@ impl Shell {
                                                     &items_id,
                                                     false,
                                                     true,
+                                                    false,
                                                     false,
                                                     more_lang,
                                                     &more_shell,
