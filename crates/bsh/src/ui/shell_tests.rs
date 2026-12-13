@@ -4632,8 +4632,64 @@ fn a_running_subagent_queues_the_prompt(cx: &mut TestAppContext) {
         "the parent conversation did not open a turn"
     );
     assert_eq!(
-        child_rows, 2,
-        "the queued prompt and the running placeholder are the child's rows"
+        child_rows, 3,
+        "the child's task, the queued prompt and the running placeholder are its rows"
+    );
+}
+
+/// A child's panel shows the task it was handed from the spawn, not only once
+/// its first token lands or its transcript is saved.
+#[gpui::test]
+fn a_spawned_child_shows_its_task_at_once(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let mut state = state_with_turns("subagent-task", 1);
+        let parent = state.active_id.clone().expect("a session");
+        let id = state.subagents.begin(
+            &parent,
+            &parent,
+            1,
+            0,
+            "Inspect the files",
+            "List the workspace files",
+        );
+        state.show_subagent(&id);
+        let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+        Harness { shell }
+    });
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+    let id = cx.update(|_, cx| {
+        shell
+            .read(cx)
+            .state
+            .subagents
+            .snapshot()
+            .first()
+            .expect("the run")
+            .id
+            .clone()
+    });
+    cx.update(|_, cx| shell.update(cx, |this, _| this.state.show_subagent(&id)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let rows = cx.update(|_, cx| {
+        shell
+            .read(cx)
+            .state
+            .subagent
+            .as_ref()
+            .map(|view| {
+                view.session
+                    .messages
+                    .iter()
+                    .map(|message| message.text.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    });
+    assert_eq!(
+        rows.first().map(String::as_str),
+        Some("List the workspace files"),
+        "the task is the child's first row while it still runs"
     );
 }
 

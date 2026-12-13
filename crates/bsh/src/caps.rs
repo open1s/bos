@@ -3059,7 +3059,7 @@ fn attach_recv_mail_tool(agent: &mut Agent, binding: MailboxBinding) {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 300, "description": "Wait up to this many seconds for the first message, woken by its delivery rather than re-checked on a timer; 0 reads whatever is already waiting." }
+                "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 3000, "description": "Wait up to this many seconds for the first message, woken by its delivery or by a child run settling rather than re-checked on a timer; 0 reads whatever is already waiting." }
             }
         }),
         move |args| {
@@ -3071,6 +3071,7 @@ fn attach_recv_mail_tool(agent: &mut Agent, binding: MailboxBinding) {
                     .unwrap_or(0)
                     .clamp(0, MAX_MAILBOX_WAIT_SECS as i64) as u64;
                 let mailbox = binding.registry.mailbox();
+                let mut answered = Vec::new();
                 let drained = if wait == 0 {
                     mailbox.drain(&binding.own)
                 } else {
@@ -3079,12 +3080,22 @@ fn attach_recv_mail_tool(agent: &mut Agent, binding: MailboxBinding) {
                     mailbox
                         .until(&binding.own, Some(deadline), || {
                             let drained = mailbox.drain(&binding.own);
-                            (!drained.is_empty()).then_some(drained)
+                            // A run that settled without reaching this inbox -
+                            // a stopped turn, a refused delivery - is still an
+                            // answer: waiting on mail that will not come is how
+                            // a parent sits on a child that is already done.
+                            answered =
+                                binding.registry.take_undelivered_answers(&binding.own);
+                            (!drained.is_empty() || !answered.is_empty()).then_some(drained)
                         })
                         .await
                         .unwrap_or_default()
                 };
-                let messages: Vec<serde_json::Value> = drained
+                if answered.is_empty() {
+                    answered = binding.registry.take_undelivered_answers(&binding.own);
+                }
+                let from_rows = !answered.is_empty();
+                let mut messages: Vec<serde_json::Value> = drained
                     .into_iter()
                     .map(|envelope| {
                         serde_json::json!({
@@ -3099,6 +3110,16 @@ fn attach_recv_mail_tool(agent: &mut Agent, binding: MailboxBinding) {
                         })
                     })
                     .collect();
+                messages.extend(answered.into_iter().map(|answer| {
+                    serde_json::json!({
+                        "from": answer.id,
+                        "reply_to": answer.id,
+                        "how_to_reply": reply_instruction(&answer.id, None),
+                        "subject": answer.title,
+                        "text": answer.text,
+                        "delivered": false,
+                    })
+                }));
                 let roster: Vec<serde_json::Value> = binding
                     .registry
                     .mailbox()
@@ -3138,7 +3159,9 @@ fn attach_recv_mail_tool(agent: &mut Agent, binding: MailboxBinding) {
                     .filter(|header| header.status.is_running())
                     .map(|header| header.id)
                     .collect();
-                let note = if !messages.is_empty() {
+                let note = if from_rows {
+                    "A settled run's own answer is here because its delivery never reached this inbox: the run ended (or was stopped) before it could be mailed. Its how_to_reply call starts another turn on it if you need more.".to_string()
+                } else if !messages.is_empty() {
                     "These were drained from your inbox; asking again returns only mail that arrives later. Each message's how_to_reply names the call that answers it - send the answer before the turn ends, because the sender is waiting on it and cannot see this turn.".to_string()
                 } else if running.is_empty() {
                     "No new messages. Mail waits in your inbox and is never injected into a running turn.".to_string()
@@ -15844,6 +15867,89 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         assert_eq!(inbox.len(), 1, "one answer, one envelope");
         assert_eq!(inbox[0].from, id, "the answer is addressable at the run");
         assert_eq!(inbox[0].text, "the answer");
+    }
+
+    /// `send_mail` writes into the recipient's inbox rather than into its
+    /// running turn, refuses an address it cannot reach, and RESUMES a settled
+    /// or stopped run by rebuilding its child from the rows the run produced.
+    /// `recv_mail` is what makes the inbox readable, and the roster it prints is
+    /// how a reply is addressed.
+    #[test]
+    fn a_stopped_run_reads_as_an_answer_in_its_parents_inbox() {
+        use std::sync::Arc;
+        let registry = Arc::new(crate::subagent::SubagentRegistry::default());
+        let mut settings = bare();
+        settings
+            .global
+            .add_provider("work", "", "http://127.0.0.1:1/v1", &[]);
+        let _ = settings
+            .global
+            .add_model("work", "fast", "", "gpt-4o-mini", "");
+        settings.global.default_model = Some(crate::settings::global::ModelRef {
+            provider: "work".to_string(),
+            model: "fast".to_string(),
+        });
+        let built = crate::caps::build_agent_for_session_with_subagents(
+            &settings,
+            &Vault::disabled(),
+            &SessionChoice::default(),
+            &crate::mcp::McpPool::default(),
+            "stop-session",
+            "stop-session",
+            registry.clone(),
+        );
+        let read = built
+            .agent
+            .registry()
+            .expect("registry")
+            .get_async("recv_mail")
+            .expect("recv_mail is attached to a readable turn");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            let id = registry
+                .try_begin(
+                    "stop-session",
+                    "stop-session",
+                    1,
+                    0,
+                    "Inspect",
+                    "look",
+                    crate::subagent::SUBAGENT_SLOTS,
+                )
+                .expect("a free slot");
+            assert!(registry.interrupt(&id), "the run stops");
+            let inbox = read
+                .run(&serde_json::json!({}))
+                .await
+                .expect("the inbox answers");
+            let messages = inbox["messages"].as_array().expect("messages");
+            assert_eq!(messages.len(), 1, "the run row is the answer: {inbox}");
+            assert_eq!(messages[0]["from"], id);
+            assert_eq!(
+                messages[0]["delivered"], false,
+                "no envelope ever reached the inbox, so the row answers instead"
+            );
+            assert_eq!(
+                messages[0]["text"], "the run failed: interrupted by the parent turn",
+                "a stopped turn answers with why it ended"
+            );
+            assert!(
+                messages[0]["how_to_reply"]
+                    .as_str()
+                    .expect("how_to_reply")
+                    .contains(&format!("send_mail(to: \"{id}\"")),
+                "the answer path still names the run: {inbox}"
+            );
+            let again = read
+                .run(&serde_json::json!({}))
+                .await
+                .expect("the inbox answers");
+            assert_eq!(
+                again["messages"].as_array().expect("messages").len(),
+                0,
+                "each answer is read once"
+            );
+        });
     }
 
     /// `send_mail` writes into the recipient's inbox rather than into its

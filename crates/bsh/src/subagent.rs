@@ -1,6 +1,6 @@
 //! Subagent runs: the child tasks a turn delegates and the header lists.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -378,7 +378,12 @@ impl SubagentRun {
             completion_tokens: self.completion_tokens,
             revision: self.revision,
             pending: self.pending.len(),
-            steps: self.transcript.len(),
+            // The task text is not a step the child took.
+            steps: self
+                .transcript
+                .iter()
+                .filter(|row| row.role != "user")
+                .count(),
             result_hint: self
                 .result
                 .as_deref()
@@ -399,9 +404,38 @@ pub(crate) struct SubagentRegistry {
     handles: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     /// Fires whenever one run reaches a terminal state.
     settled: tokio::sync::Notify,
+    /// Runs whose answer reached the parent's inbox. A run that ends without
+    /// one - a stopped turn, or a delivery the bus refused - is read from its
+    /// own row instead, exactly once.
+    answered: Mutex<HashSet<String>>,
     /// The addresses these runs answer as, and the mail waiting for each.
     mailbox: crate::mailbox::Mailbox,
     next: AtomicU64,
+}
+
+/// One settled run's answer, ready for the parent to read.
+#[derive(Debug)]
+pub(crate) struct RunAnswer {
+    /// The address the answer comes from.
+    pub(crate) id: String,
+    /// What the run was called.
+    pub(crate) title: String,
+    /// The final message, or why the run ended without one.
+    pub(crate) text: String,
+}
+
+/// What one settled run hands its parent: the final message it ended on, or
+/// the reason it ended without a usable one. A blank final message is a turn
+/// that wrote nothing, which the parent must not read as silence.
+pub(crate) fn run_answer(result: Option<&str>, error: Option<&str>) -> Option<String> {
+    match (result, error) {
+        (Some(text), _) if !text.trim().is_empty() => Some(text.to_string()),
+        (_, Some(error)) => Some(format!("the run failed: {error}")),
+        (Some(_), None) => {
+            Some("the run finished with no final message; read its transcript".to_string())
+        }
+        (None, None) => None,
+    }
 }
 
 impl SubagentRegistry {
@@ -450,7 +484,7 @@ impl SubagentRegistry {
             result: None,
             error: None,
             revision: 0,
-            transcript: Vec::new(),
+            transcript: opening_rows(prompt),
             pending: Vec::new(),
         };
         if let Ok(mut runs) = self.runs.lock() {
@@ -491,7 +525,7 @@ impl SubagentRegistry {
             result: None,
             error: None,
             revision: 0,
-            transcript: Vec::new(),
+            transcript: opening_rows(prompt),
             pending: Vec::new(),
         };
         let mut runs = self.runs.lock().ok()?;
@@ -597,6 +631,7 @@ impl SubagentRegistry {
             run.transcript = transcript;
         }
         self.settled.notify_waiters();
+        self.wake_parent(id);
     }
 
     /// Mark one run failed with the error text.
@@ -622,6 +657,7 @@ impl SubagentRegistry {
             run.transcript = transcript;
         }
         self.settled.notify_waiters();
+        self.wake_parent(id);
     }
 
     /// Send a settled run's answer to the inbox of the agent that started it,
@@ -639,10 +675,8 @@ impl SubagentRegistry {
         if parent.is_empty() {
             return;
         }
-        let text = match (run.result, run.error) {
-            (Some(result), _) => result,
-            (None, Some(error)) => format!("the run failed: {error}"),
-            (None, None) => return,
+        let Some(text) = run_answer(run.result.as_deref(), run.error.as_deref()) else {
+            return;
         };
         match self
             .mailbox
@@ -652,14 +686,68 @@ impl SubagentRegistry {
             // The answer is in the inbox before anyone is told the run
             // settled, so a parent woken by the settle signal reads it
             // instead of finding an empty inbox and giving up.
-            Ok(_) => self.settled.notify_waiters(),
+            Ok(_) => {
+                self.mark_answered(id);
+                self.settled.notify_waiters();
+            }
             Err(error) => {
                 log::warn!(
                     "subagent {id} could not answer {parent}: {}",
                     error.message(&parent)
                 );
+                self.wake_parent(id);
             }
         }
+    }
+
+    /// Wake the parent's inbox reader: a run that settles without mailing is
+    /// an answer it has to read off this row, not one it can wait for.
+    fn wake_parent(&self, id: &str) {
+        if let Some(party) = self.mailbox.party(id)
+            && !party.parent.is_empty()
+        {
+            self.mailbox.wake(&party.parent);
+        }
+    }
+
+    /// Record that one run's answer is in the inbox its parent reads.
+    fn mark_answered(&self, id: &str) {
+        if let Ok(mut answered) = self.answered.lock() {
+            answered.insert(id.to_string());
+        }
+    }
+
+    /// The answers of `parent`'s settled runs that never reached its inbox,
+    /// each returned once. A turn stopped by `interrupt_agent` or the session
+    /// stop settles without a delivery, and a refused delivery leaves no mail
+    /// either; the row is still the answer, so the parent reads it instead of
+    /// waiting on mail that will not come.
+    pub(crate) fn take_undelivered_answers(&self, parent: &str) -> Vec<RunAnswer> {
+        let Ok(runs) = self.runs.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut answered) = self.answered.lock() else {
+            return Vec::new();
+        };
+        let mut answers = Vec::new();
+        for run in runs
+            .iter()
+            .filter(|run| run.parent == parent && !run.status.is_running())
+        {
+            if answered.contains(&run.id) {
+                continue;
+            }
+            let Some(text) = run_answer(run.result.as_deref(), run.error.as_deref()) else {
+                continue;
+            };
+            answered.insert(run.id.clone());
+            answers.push(RunAnswer {
+                id: run.id.clone(),
+                title: run.title.clone(),
+                text,
+            });
+        }
+        answers
     }
 
     /// Drop a run's abort handle once its task has settled.
@@ -714,6 +802,7 @@ impl SubagentRegistry {
         });
         if stopped {
             self.settled.notify_waiters();
+            self.wake_parent(id);
         }
         stopped
     }
@@ -901,6 +990,11 @@ impl SubagentRegistry {
         // A restored run keeps its address: the transcript is what a follow-up
         // rebuilds from, and mail reaches it as long as the party exists.
         self.open_party(&run.id, &run.session, &run.parent, &run.title);
+        // A saved run settled in an earlier process, so its answer is history
+        // rather than mail waiting for the parent turn that resumed it.
+        if !run.status.is_running() {
+            self.mark_answered(&run.id);
+        }
         if let Ok(mut runs) = self.runs.lock() {
             if runs.iter().any(|existing| existing.id == run.id) {
                 return;
@@ -982,6 +1076,18 @@ fn reopen(run: &mut SubagentRun, prompt: &str) {
         content: prompt.to_string(),
         tool: None,
     });
+}
+
+/// The task text a child starts with, as the first row of its live transcript,
+/// so the menu shows what it was asked before its first token lands. A settled
+/// run replaces this with the rows flattened from the child's own session,
+/// which open on the same prompt.
+fn opening_rows(prompt: &str) -> Vec<SubagentMessage> {
+    vec![SubagentMessage {
+        role: "user".to_string(),
+        content: prompt.to_string(),
+        tool: None,
+    }]
 }
 
 /// Epoch milliseconds.
@@ -1185,8 +1291,8 @@ mod tests {
         assert_eq!(preview.last().map(|row| row.text.as_str()), Some("third"));
         assert_eq!(
             run.chat_messages().len(),
-            1,
-            "an unanswered prompt is not transcript history"
+            2,
+            "the transcript is the run's own task plus what it answered, never the queued prompts"
         );
     }
 
@@ -1228,11 +1334,32 @@ mod tests {
         registry.append_tool_call(&id, "read_file", "{\"path\":\"a\"}");
         registry.append_tool_result(&id, "contents");
         let run = &registry.snapshot()[0];
-        assert_eq!(run.transcript[0].content, "hello");
+        assert_eq!(run.transcript[1].content, "hello");
         assert_eq!(run.total_tokens(), 7);
-        assert_eq!(run.transcript[1].tool.as_deref(), Some("read_file"));
-        assert_eq!(run.transcript[2].content, "contents");
+        assert_eq!(run.transcript[2].tool.as_deref(), Some("read_file"));
+        assert_eq!(run.transcript[3].content, "contents");
         assert!(run.revision >= 5);
+    }
+
+    /// A child's task text is on screen from the moment it is spawned, not only
+    /// once its first token or its final transcript arrives.
+    #[test]
+    fn a_spawned_child_shows_its_prompt_before_its_first_token() {
+        let registry = SubagentRegistry::default();
+        let id = registry.begin("session", "session", 1, 0, "Task", "count the tests");
+        let run = registry.run(&id).expect("the run");
+        assert_eq!(run.chat_messages().len(), 1);
+        assert_eq!(run.chat_messages()[0].text, "count the tests");
+        assert_eq!(run.prompt, "count the tests");
+        registry.append_text(&id, "there are");
+        let run = registry.run(&id).expect("the run");
+        assert_eq!(
+            run.chat_messages()
+                .iter()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["count the tests", "there are"]
+        );
     }
 
     #[test]
@@ -1441,6 +1568,45 @@ mod tests {
         assert_eq!(registry.interrupt_all(), 1, "the other child is stopped");
         assert_eq!(registry.running_count(), 0);
         let _ = (top_task, grandchild_task, theirs_task);
+    }
+
+    /// A run that ends silently is still an answer: a turn that wrote nothing,
+    /// or one the parent stopped, hands over the reason instead of a blank
+    /// envelope, and the parent reads each answer once.
+    #[test]
+    fn a_silent_run_answers_its_parent_once() {
+        let registry = SubagentRegistry::default();
+        let quiet = registry.begin("s", "s", 1, 0, "Quiet", "look");
+        let stopped = registry.begin("s", "s", 1, 0, "Stopped", "look");
+        let elsewhere = registry.begin("other", "other", 1, 0, "Other", "look");
+        registry.finish(&quiet, String::new(), (1, 1), Vec::new());
+        assert!(registry.interrupt(&stopped));
+        let answers = registry.take_undelivered_answers("s");
+        assert_eq!(answers.len(), 2, "both settled children answer: {answers:?}");
+        let quiet_answer = answers.iter().find(|answer| answer.id == quiet).expect("quiet");
+        assert!(
+            quiet_answer.text.contains("no final message"),
+            "a turn that wrote nothing says so: {}",
+            quiet_answer.text
+        );
+        let stopped_answer = answers.iter().find(|answer| answer.id == stopped).expect("stopped");
+        assert_eq!(
+            stopped_answer.text, "the run failed: interrupted by the parent turn",
+            "a stopped turn answers with why it ended"
+        );
+        assert_eq!(stopped_answer.title, "Stopped");
+        assert!(
+            registry.take_undelivered_answers("s").is_empty(),
+            "each answer is read once"
+        );
+        assert!(
+            registry.take_undelivered_answers("other").is_empty(),
+            "a running child and another conversation's runs answer nothing here"
+        );
+        assert_eq!(
+            registry.run(&elsewhere).expect("the run").status,
+            SubagentStatus::Running
+        );
     }
 
     /// The binding is saved beside the run, so a restored run still knows who

@@ -422,6 +422,13 @@ impl Mailbox {
         self.store.change(address)
     }
 
+    /// Wake a reader waiting on this address without delivering to it: a run
+    /// that settles without mailing is still an answer the reader has to go
+    /// and read off the run row.
+    pub(crate) fn wake(&self, address: &str) {
+        self.store.change(address).notify_waiters();
+    }
+
     pub(crate) async fn until<T>(
         &self,
         address: &str,
