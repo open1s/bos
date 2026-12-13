@@ -62,6 +62,7 @@ impl ContextSource {
             "context" => Some(ContextSource::HostRuntime),
             "time" => Some(ContextSource::TimeContext),
             "instructions" => Some(ContextSource::WorkspaceInstructions),
+            "agents" => Some(ContextSource::Subagents),
             "extension" => Some(ContextSource::Extension),
             _ => None,
         }
@@ -826,6 +827,9 @@ mod tests {
         assert_eq!(runtime.trust(), Trust::HostAuthority);
         let time = ContextSource::from_injection_kind("time").unwrap();
         assert_eq!(time.trust(), Trust::HostAuthority);
+        let agents = ContextSource::from_injection_kind("agents").unwrap();
+        assert_eq!(agents, ContextSource::Subagents);
+        assert_eq!(agents.trust(), Trust::HostAuthority);
         assert!(ContextSource::from_injection_kind("unknown").is_none());
     }
 

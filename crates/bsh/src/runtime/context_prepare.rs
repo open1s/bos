@@ -74,9 +74,14 @@ pub(crate) async fn prepare(
         if let Some(block) = plan_context_block(agent) {
             blocks.push(block);
         }
-        if let Some(headers) = agents.map(|registry| registry.headers_for(session))
-            && let Some(block) = agents_context_block(&headers)
-        {
+        let roster = agents
+            .map(|registry| registry.headers_for(session))
+            .and_then(|headers| agents_context_block(&headers));
+        let roster_text = roster
+            .as_ref()
+            .map(|block| block.text.clone())
+            .unwrap_or_default();
+        if let Some(block) = roster {
             blocks.push(block);
         }
         if !context.time_context.is_empty() {
@@ -365,6 +370,13 @@ pub(crate) async fn prepare(
                 source: "runtime-context".to_string(),
             });
         }
+        if !roster_text.is_empty() {
+            injections.push(crate::model::ContextInjection {
+                kind: "agents".to_string(),
+                content: roster_text,
+                source: "subagents".to_string(),
+            });
+        }
         if !context.time_context.is_empty() {
             injections.push(crate::model::ContextInjection {
                 kind: "time".to_string(),
@@ -383,5 +395,103 @@ pub(crate) async fn prepare(
             });
         }
         injections
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The roster rides in the request AND draws as its own inject event: the
+    /// reader seeing only persona/runtime/time/AGENTS.md had no way to tell the
+    /// agent-state block was there at all.
+    #[test]
+    fn the_roster_is_reported_as_its_own_injection() {
+        let provider = std::sync::Arc::new(agent::agent::agentic::LlmProvider::new());
+        let agent = Agent::new(agent::AgentConfig::default(), provider);
+        let registry = crate::subagent::SubagentRegistry::default();
+        registry.begin("sess", "sess", 1, 0, "Census", "count the modules");
+        let facts = RuntimeFacts {
+            cwd: String::new(),
+            confined: true,
+            sandbox_reason: None,
+            permission: "workspace-write".to_string(),
+            preset: String::new(),
+            presets_disabled: false,
+        };
+        let time = TimeFacts {
+            turn: 1,
+            elapsed: None,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let injections = rt.block_on(prepare(
+            &agent,
+            &react::llm::Content::Text("check the census".to_string()),
+            &facts,
+            &time,
+            MemoryState::Disabled,
+            true,
+            "sess",
+            1,
+            Some(&registry),
+        ));
+        let roster = injections
+            .iter()
+            .find(|injection| injection.kind == "agents")
+            .unwrap_or_else(|| panic!("{injections:?}"));
+        assert_eq!(roster.source, "subagents");
+        assert!(
+            roster.content.starts_with(crate::context::AGENTS_CONTEXT_PREAMBLE),
+            "{}",
+            roster.content
+        );
+        assert!(roster.content.contains("Census"), "{}", roster.content);
+        // The transcript reads the kind back to the source it came from, so the
+        // event keeps its trust boundary.
+        assert_eq!(
+            crate::context_assembly::ContextSource::from_injection_kind(&roster.kind),
+            Some(crate::context_assembly::ContextSource::Subagents)
+        );
+    }
+
+    /// A conversation with no child runs reports no roster event.
+    #[test]
+    fn a_conversation_without_children_reports_no_roster() {
+        let provider = std::sync::Arc::new(agent::agent::agentic::LlmProvider::new());
+        let agent = Agent::new(agent::AgentConfig::default(), provider);
+        let facts = RuntimeFacts {
+            cwd: String::new(),
+            confined: true,
+            sandbox_reason: None,
+            permission: "workspace-write".to_string(),
+            preset: String::new(),
+            presets_disabled: false,
+        };
+        let time = TimeFacts {
+            turn: 1,
+            elapsed: None,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let injections = rt.block_on(prepare(
+            &agent,
+            &react::llm::Content::Text("hello".to_string()),
+            &facts,
+            &time,
+            MemoryState::Disabled,
+            true,
+            "sess",
+            1,
+            None,
+        ));
+        assert!(
+            injections.iter().all(|injection| injection.kind != "agents"),
+            "{injections:?}"
+        );
     }
 }

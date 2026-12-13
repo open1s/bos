@@ -76,18 +76,43 @@ pub(crate) fn render_agents(headers: &[crate::subagent::SubagentHeader]) -> Opti
     let mut out = String::from(AGENTS_CONTEXT_PREAMBLE);
     out.push_str(
         "\nEach line is one child run: id, title, state, elapsed. A child cannot see \
-         this transcript, so its result reaches you as mail in your inbox.\n",
+         this transcript, so its result reaches you as mail in your inbox.\n\
+         Wait only on a running child: a done or failed run never answers a wait, and \
+         its state above is current even when its mail is not in your inbox yet.\n",
     );
     let shown = &headers[headers.len().saturating_sub(AGENTS_CONTEXT_RUNS)..];
     for header in shown {
         let (state, hint) = match header.status {
-            crate::subagent::SubagentStatus::Running => ("running", "still working"),
-            crate::subagent::SubagentStatus::Done => ("done", "its answer is in your inbox"),
-            crate::subagent::SubagentStatus::Failed => ("failed", "recv_mail carries its error"),
+            crate::subagent::SubagentStatus::Running => (
+                "running",
+                "still working; recv_mail with wait_seconds wakes on its answer, send_mail \
+                 adds to it, and stopping the session ends it",
+            ),
+            crate::subagent::SubagentStatus::Done => (
+                "done",
+                "settled; recv_mail reads its answer. Has nothing arrived? send_mail to its \
+                 id asks it for the result again - waiting returns nothing",
+            ),
+            crate::subagent::SubagentStatus::Failed => (
+                "failed",
+                "settled on an error; recv_mail reads it, and send_mail asks for what it has \
+                 or starts it again - waiting returns nothing",
+            ),
+        };
+        // Who the answer belongs to, for a run deeper than the reader's own
+        // children: its mail lands in that agent's inbox, not necessarily here.
+        let owner = if header.depth > 1 {
+            format!(", spawned by {}", header.parent)
+        } else {
+            String::new()
+        };
+        let queued = match header.pending {
+            0 => String::new(),
+            n => format!(", {n} prompt(s) queued"),
         };
         let title: String = header.title.trim().chars().take(80).collect();
         out.push_str(&format!(
-            "- {} \"{}\" {state}, {}, {hint}\n",
+            "- {} \"{}\" {state}, {}{owner}{queued} - {hint}\n",
             header.id,
             title,
             elapsed_short(header.elapsed_ms())
@@ -100,8 +125,8 @@ pub(crate) fn render_agents(headers: &[crate::subagent::SubagentHeader]) -> Opti
         ));
     }
     out.push_str(
-        "Do not poll: recv_mail with wait_seconds wakes on the delivery, a settled run \
-         answers even when it wrote no mail, and send_mail to a settled run continues it.\n",
+        "Never poll a settled child, and never assume its mail reached you: ask it with \
+         send_mail, which starts a new turn on its own transcript.\n",
     );
     Some(out)
 }
@@ -1108,21 +1133,33 @@ mod tests {
         ];
         let block = render_agents(&headers).expect("a block");
         assert!(block.starts_with(AGENTS_CONTEXT_PREAMBLE), "{block}");
+        let done_row = block
+            .lines()
+            .find(|row| row.starts_with("- sub-1 \"Census\" done, 1m12s"))
+            .unwrap_or_else(|| panic!("{block}"));
         assert!(
-            block.contains("- sub-1 \"Census\" done, 1m12s, its answer is in your inbox"),
+            done_row.contains("send_mail") && done_row.contains("again"),
+            "a done child says how to ask again without waiting: {done_row}"
+        );
+        let failed_row = block
+            .lines()
+            .find(|row| row.starts_with("- sub-2 \"Lint\" failed, 8s"))
+            .unwrap_or_else(|| panic!("{block}"));
+        assert!(
+            failed_row.contains("recv_mail") && failed_row.contains("waiting returns nothing"),
+            "a failed child says what to read and that waiting is pointless: {failed_row}"
+        );
+        assert!(
+            block.contains("- sub-3 \"Docs\" running, 30s - still working"),
             "{block}"
         );
         assert!(
-            block.contains("- sub-2 \"Lint\" failed, 8s, recv_mail carries its error"),
-            "{block}"
+            block.contains("Wait only on a running child"),
+            "the block says which states a wait pays on: {block}"
         );
         assert!(
-            block.contains("- sub-3 \"Docs\" running, 30s, still working"),
-            "{block}"
-        );
-        assert!(
-            block.contains("recv_mail with wait_seconds wakes on the delivery"),
-            "the block says how to wait: {block}"
+            block.contains("never assume its mail reached you"),
+            "the block says a settled child's mail may be missing: {block}"
         );
         assert!(is_agents_context_text(&block));
 
@@ -1132,6 +1169,48 @@ mod tests {
         let bounded = render_agents(&many).expect("a block");
         assert!(bounded.contains("- ... 3 older run(s)"), "{bounded}");
         assert!(!bounded.contains("- sub-0 "), "the older runs are left out");
+    }
+
+    /// A deeper run states who started it, and a run with queued prompts says
+    /// so: the reader must not wait on a run whose answer belongs to someone
+    /// else, or on one that will start again on its own.
+    #[test]
+    fn the_roster_names_the_owner_and_the_queued_prompts() {
+        use crate::subagent::{SubagentHeader, SubagentStatus};
+        let mut header = SubagentHeader {
+            id: "sub-9".to_string(),
+            session: "session".to_string(),
+            parent: "sub-4".to_string(),
+            depth: 2,
+            title: "Trace".to_string(),
+            prompt: String::new(),
+            status: SubagentStatus::Running,
+            started_at: 0,
+            finished_at: None,
+            estimated_tokens: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            revision: 0,
+            pending: 2,
+            steps: 0,
+            result_hint: None,
+            error: None,
+        };
+        let block = render_agents(std::slice::from_ref(&header)).expect("a block");
+        let row = block
+            .lines()
+            .find(|row| row.starts_with("- sub-9"))
+            .unwrap_or_default();
+        assert!(row.starts_with("- sub-9 \"Trace\" running, "), "{row}");
+        assert!(row.contains("spawned by sub-4"), "{row}");
+        assert!(row.contains("2 prompt(s) queued"), "{row}");
+        header.depth = 1;
+        header.pending = 0;
+        let own = render_agents(&[header]).expect("a block");
+        assert!(
+            !own.contains("spawned by") && !own.contains("queued"),
+            "an own child carries neither: {own}"
+        );
     }
 
     /// The roster is a live projection too: the next turn's roster replaces the
@@ -1160,7 +1239,7 @@ mod tests {
         };
         let first = AssemblySnapshot::build(
             vec![roster_block(&format!(
-                "{AGENTS_CONTEXT_PREAMBLE}\n- sub-1 \"Census\" running, 2s, still working"
+                "{AGENTS_CONTEXT_PREAMBLE}\n- sub-1 \"Census\" running, 2s - still working"
             ))],
             SourceVersions::default(),
             None,
@@ -1169,7 +1248,7 @@ mod tests {
         assert_eq!(count(&agent), 1);
         let second = AssemblySnapshot::build(
             vec![roster_block(&format!(
-                "{AGENTS_CONTEXT_PREAMBLE}\n- sub-1 \"Census\" done, 9s, its answer is in your inbox"
+                "{AGENTS_CONTEXT_PREAMBLE}\n- sub-1 \"Census\" done, 9s - settled, recv_mail reads its answer"
             ))],
             SourceVersions::default(),
             None,
