@@ -539,8 +539,6 @@ impl ExtensionTool {
         }
     }
 
-
-
     fn with_generation(
         contributed: &Contributed,
         descriptor: ToolDescriptor,
