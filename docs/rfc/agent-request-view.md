@@ -207,8 +207,10 @@ Story 2 should add the Agent-facing immutable value and its read-only projection
 Illustrative internal shape:
 
 ```rust
+pub struct AgentContributionRevision(u64);
+
 pub struct AgentContributionSnapshot {
-    revision: CatalogRevision,
+    revision: AgentContributionRevision,
     tools: Arc<[AgentToolContribution]>,
     prompt_fragments: Arc<[String]>,
     conditional_prompts: Arc<[ConditionalPrompt]>,
@@ -223,7 +225,7 @@ pub struct AgentToolContribution {
 }
 ```
 
-This is an Agent-facing projection, not a copy of the Ferris manifest/catalog model. The BSH adapter builds it from one validated Ferris catalog revision. Preserve the catalog's deterministic contribution order; do not reorder prompt fragments or skills unless their existing semantics explicitly permit it. The tool name, description, schema and dispatch adapter must be produced from the same contribution descriptor.
+This is an Agent-facing projection, not a copy of the Ferris manifest/catalog model. The BSH adapter builds it from one validated Ferris catalog revision. The Agent crate uses the host-neutral `AgentContributionRevision(u64)` token rather than importing a Ferris Core revision type; BSH maps its authoritative catalog revision into this identity. The Agent crate never allocates or advances the revision. Preserve the catalog's deterministic contribution order; do not reorder prompt fragments or skills unless their existing semantics explicitly permit it. The tool name, description, schema and dispatch adapter must be produced from the same contribution descriptor.
 
 Ferris-managed BSH tools currently enter Agent as `AsyncTool` wrappers. The snapshot's dispatch field must therefore contain a host-created generation-aware adapter, not a raw `Runtime` handle. That adapter is responsible for policy admission and acquiring/releasing the exact generation's in-flight call lease. It must not be possible to retrieve a raw runtime from the snapshot and invoke it outside that path.
 
@@ -248,7 +250,7 @@ pub struct AgentContributionProjection {
 
 The BSH implementation resolves `current_snapshot()` from the same published catalog root that owns the Ferris contribution revision. A cache of the Agent projection is allowed only as a derived cache keyed by the catalog revision; it is not a publication authority and must never be independently advanced.
 
-Story 2 may attach this projection handle to Agent and clone it with the Agent. Existing `all_tools`, `all_skills`, prompt assembly and `stream()` continue using their current paths until Story 3/4 explicitly switches them. Do not dual-read both the projection and live overlays in one execution path during Story 2.
+Story 2 attaches this projection handle to Agent and clones it with the Agent; the handle's internal source remains shared across Agent clones. Existing `all_tools`, `all_skills`, prompt assembly and `stream()` continue using their current paths until Story 3/4 explicitly switches them. Do not dual-read both the projection and live overlays in one execution path during Story 2.
 
 ### Publication root and UI projection
 
