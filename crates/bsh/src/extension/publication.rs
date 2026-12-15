@@ -16,6 +16,9 @@ type GenerationMap = BTreeMap<ferris_sdk::GenerationId, Arc<PreparedBshContribut
 pub(crate) struct PublishedContributionSnapshot {
     revision: u64,
     generations: GenerationMap,
+    /// Generations whose Agent-facing contributions are currently visible.
+    /// Commands and panels intentionally remain visible while a generation is suspended.
+    agent_visible: BTreeSet<ferris_sdk::GenerationId>,
     agent: Arc<AgentContributionSnapshot>,
     commands: Arc<[agent::plugins::PluginCommand]>,
     panels: Arc<[agent::plugins::UiPanel]>,
@@ -71,6 +74,7 @@ impl PublishedContributionRoot {
             current: RwLock::new(Arc::new(PublishedContributionSnapshot {
                 revision: 0,
                 generations: BTreeMap::new(),
+                agent_visible: BTreeSet::new(),
                 agent,
                 commands: Vec::<agent::plugins::PluginCommand>::new().into(),
                 panels: Vec::<agent::plugins::UiPanel>::new().into(),
@@ -159,6 +163,7 @@ impl PublishedContributionRoot {
 
         let revision = next_revision(current.revision)?;
         let mut generations = current.generations.clone();
+        let mut agent_visible = current.agent_visible.clone();
         let mut retired = Vec::new();
         for candidate in &candidates {
             let replaced_id = generations
@@ -171,10 +176,13 @@ impl PublishedContributionRoot {
                 && let Some(previous) = generations.remove(&id)
             {
                 retired.push(previous);
+                agent_visible.remove(&id);
             }
-            generations.insert(candidate.generation_id(), Arc::clone(candidate));
+            let id = candidate.generation_id();
+            generations.insert(id, Arc::clone(candidate));
+            agent_visible.insert(id);
         }
-        let next = build_snapshot(revision, generations)?;
+        let next = build_snapshot(revision, generations, agent_visible)?;
 
         let mut reserved = Vec::with_capacity(candidates.len());
         for candidate in &candidates {
@@ -206,6 +214,51 @@ impl PublishedContributionRoot {
         })
     }
 
+    /// Change only the Agent-facing visibility of one published generation.
+    /// Command and panel projections deliberately remain present while suspended.
+    /// Existing request views keep their immutable snapshot; new readers observe
+    /// the new revision after the single pointer swap.
+    pub(crate) fn set_generation_agent_visible(
+        &self,
+        expected_revision: u64,
+        generation_id: ferris_sdk::GenerationId,
+        visible: bool,
+    ) -> Result<PublicationCommit, PublicationError> {
+        let mut current = write(&self.current);
+        if current.revision != expected_revision {
+            return Err(PublicationError::RevisionConflict {
+                expected: expected_revision,
+                actual: current.revision,
+            });
+        }
+        if !current.generations.contains_key(&generation_id) {
+            return Err(PublicationError::GenerationNotFound(generation_id));
+        }
+        if current.agent_visible.contains(&generation_id) == visible {
+            return Ok(PublicationCommit {
+                snapshot: Arc::clone(&current),
+                retired: Vec::new(),
+            });
+        }
+
+        let revision = next_revision(current.revision)?;
+        let mut agent_visible = current.agent_visible.clone();
+        if visible {
+            agent_visible.insert(generation_id);
+        } else {
+            agent_visible.remove(&generation_id);
+        }
+        let next = build_snapshot(revision, current.generations.clone(), agent_visible)?;
+        let published = Arc::new(next);
+        *current = Arc::clone(&published);
+        drop(current);
+
+        Ok(PublicationCommit {
+            snapshot: published,
+            retired: Vec::new(),
+        })
+    }
+
     /// Remove one exact generation. A stale generation ID cannot remove its
     /// replacement, even when both share the same ExtensionId.
     pub(crate) fn retire(
@@ -225,7 +278,9 @@ impl PublishedContributionRoot {
             .remove(&generation_id)
             .ok_or(PublicationError::GenerationNotFound(generation_id))?;
         let revision = next_revision(current.revision)?;
-        let next = build_snapshot(revision, generations)?;
+        let mut agent_visible = current.agent_visible.clone();
+        agent_visible.remove(&generation_id);
+        let next = build_snapshot(revision, generations, agent_visible)?;
         retired.generation.close_admission();
         let published = Arc::new(next);
         *current = Arc::clone(&published);
@@ -340,6 +395,7 @@ pub(crate) enum PublicationError {
 fn build_snapshot(
     revision: u64,
     generations: GenerationMap,
+    agent_visible: BTreeSet<ferris_sdk::GenerationId>,
 ) -> Result<PublishedContributionSnapshot, PublicationError> {
     let mut tools: Vec<AgentToolContribution> = Vec::new();
     let mut prompt_fragments = Vec::new();
@@ -357,10 +413,14 @@ fn build_snapshot(
             .cmp(right.generation.extension().as_str())
     });
     for candidate in ordered_generations {
-        tools.extend(candidate.agent.tools().iter().cloned());
-        prompt_fragments.extend(candidate.agent.prompt_fragments().iter().cloned());
-        conditional_prompts.extend(candidate.agent.conditional_prompts().iter().cloned());
-        skills.extend(candidate.agent.skills().iter().cloned());
+        if agent_visible.contains(&candidate.generation_id()) {
+            tools.extend(candidate.agent.tools().iter().cloned());
+            prompt_fragments.extend(candidate.agent.prompt_fragments().iter().cloned());
+            conditional_prompts.extend(candidate.agent.conditional_prompts().iter().cloned());
+            skills.extend(candidate.agent.skills().iter().cloned());
+        }
+        // Preserve the established suspend contract: commands and panels are
+        // host registrations, not Agent execution context.
         commands.extend(candidate.commands.iter().cloned());
         panels.extend(candidate.panels.iter().cloned());
     }
@@ -392,6 +452,7 @@ fn build_snapshot(
     Ok(PublishedContributionSnapshot {
         revision,
         generations,
+        agent_visible,
         agent,
         commands: commands.into(),
         panels: panels.into(),
