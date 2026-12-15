@@ -2041,7 +2041,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_batch_validation_does_not_publish_or_reserve_other_candidates() {
+    fn failed_batch_validation_leaves_other_candidates_prepared() {
         let scratch = Scratch::new("publication-batch-failure");
         let root = crate::extension::publication::PublishedContributionRoot::new();
         let first = prepared_candidate(&scratch, &contributed(Vec::new(), TrustLevel::Builtin));
