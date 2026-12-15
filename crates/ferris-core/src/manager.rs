@@ -701,6 +701,24 @@ impl ActivationSet {
         self.activations.is_empty()
     }
 
+    /// Revoke every contribution lease without shutting down runtimes.
+    /// Hosts that supply shared runtime handles use this when discarding a
+    /// failed publication candidate; runtime lifetime remains with its owner.
+    pub async fn unload_leases(mut self, host: &mut dyn LeaseHost) -> Result<(), ExtError> {
+        let mut first = None;
+        while let Some(activation) = self.activations.pop() {
+            if let Err(error) = activation.unload_leases(host).await
+                && first.is_none()
+            {
+                first = Some(error);
+            }
+        }
+        match first {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     /// Shut down in reverse activation order, revoking every contribution.
     pub async fn unload(mut self, host: &mut dyn LeaseHost) -> Result<(), ExtError> {
         let mut first = None;
