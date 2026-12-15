@@ -184,6 +184,14 @@ Ferris declarative UI and Surface remain BSH-native contracts. VS Code Workbench
 
 The Runtime Host is the only authority for BSH execution and durable application state. Extension management and VS Code host supervision should be exposed to GUI/TUI through Host-owned operations and projections, not through direct access to the current in-process extension singleton.
 
+The repository audit resolves the ownership question:
+
+- The standalone Runtime Host already builds turns through `runtime::agent_exec::AgentExecutor` and the shared `caps` Agent assembly.
+- Ferris installation is currently process-local through `extension::host::HOST`.
+- The TUI uses `RuntimeClient` and the standalone Host. The GUI still has a local `Runner` path that builds Agents directly.
+
+Accordingly, the target is to make Runtime Host the sole Ferris/VS Code execution authority and migrate GUI turn execution to the existing Application Contract. This is required to meet the single-runtime GUI/TUI goal; sharing code and files alone is not sufficient.
+
 The implementation must decide, based on current source, whether to:
 - move Ferris host ownership into the Runtime Host process;
 - extract a host-neutral Ferris host service that can be owned by Runtime Host; or
