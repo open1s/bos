@@ -89,7 +89,6 @@ pub(crate) struct ContributionLease {
     skills: Vec<agent::skills::SkillContent>,
     active: Arc<AtomicBool>,
     calls: Arc<CallTracker>,
-    lifecycle: AtomicU8,
 }
 
 impl ContributionLease {
@@ -1034,6 +1033,7 @@ pub(crate) struct PreparedBshContributions {
     pub(crate) runtime_handle: Arc<dyn Runtime>,
     active: Arc<AtomicBool>,
     calls: Arc<CallTracker>,
+    lifecycle: AtomicU8,
 }
 
 #[derive(Debug, thiserror::Error)]
