@@ -2633,6 +2633,44 @@ impl ExtensionHost {
                 return applied;
             }
         };
+
+        // Stage the complete activation set before changing the publication root.
+        let mut candidates = Vec::with_capacity(plan.order.len());
+        let mut candidate_by_extension = std::collections::HashMap::new();
+        for id in &plan.order {
+            let Some(generation_id) = set.generation_id(id) else {
+                log::error!("extension {id}: manager activation has no generation identity");
+                let _ = super::block_on_tokio_scoped(
+                    set.unload_leases(&mut super::framework::HostNoopHost),
+                );
+                return applied;
+            };
+            let Some(candidate) = sink.take_candidate(generation_id) else {
+                log::error!("extension {id}: staged generation {generation_id} is missing");
+                let _ = super::block_on_tokio_scoped(
+                    set.unload_leases(&mut super::framework::HostNoopHost),
+                );
+                return applied;
+            };
+            candidates.push(Arc::clone(&candidate));
+            candidate_by_extension.insert(id.clone(), candidate);
+        }
+        let expected_revision = publication_root.snapshot().revision();
+        let publication = match publication_root.publish_batch(expected_revision, candidates) {
+            Ok(commit) => commit,
+            Err(error) => {
+                log::error!("extension publication failed; staged candidates were aborted: {error}");
+                let _ = super::block_on_tokio_scoped(
+                    set.unload_leases(&mut super::framework::HostNoopHost),
+                );
+                return applied;
+            }
+        };
+        publication_root.retain_retired(publication.retired);
+        agent.set_contribution_projection(super::publication::PublishedContributionRoot::projection(
+            &publication_root,
+        ));
+
         for id in plan.order {
             let Some(entry) = self.loaded.get(&id) else {
                 continue;
