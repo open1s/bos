@@ -225,6 +225,100 @@ Recommended boundary:
 
 If existing Agent/PluginRegistry APIs cannot consume a common immutable snapshot, introduce a narrow host adapter that prepares all projections and publishes one shared revision token. Do not claim atomicity while sequentially mutating unrelated registries.
 
+## 9.1 BSH private-staging boundary (source-validated)
+
+The current BSH implementation has two contribution installation paths. Both must converge on the catalog projection before Ferris-managed contributions can be considered atomically published.
+
+### Manager-owned path
+
+The Fiber-aware path in `crates/bsh/src/extension/host.rs`:
+
+1. `ExtensionHost::apply_with_fibers` creates one `HostContributionSink`.
+2. It builds a `Contributed` bundle per eligible extension and calls `sink.insert(extension_id, bundle)`.
+3. It passes the sink to `ExtensionManager::apply`.
+4. `HostContributionSink::apply` downcasts the live Agent and BSH `agent::plugins::PluginRegistry`, removes the bundle from its staging map, and calls `install_with_lease`.
+5. `install_with_lease` mutates live Agent and registry state before the manager returns its `ActivationSet`.
+
+The map named `bundles` is therefore only a hand-off cache, not a private candidate catalog. Removing a bundle from it does not stage publication.
+
+### Direct legacy path
+
+`ExtensionHost::apply` directly calls `contribution::install`, which delegates to `install_with_lease` and mutates the same live Agent and PluginRegistry surfaces without going through the manager sink.
+
+This path must be explicitly classified during migration. It cannot remain an alternate Ferris publication authority. Either route Ferris-managed contributions through the same catalog-backed projection or retain this path only for a clearly separate legacy/non-Ferris registration class with documented ownership semantics.
+
+### Side effects inside the current installer
+
+`install_with_lease` currently performs all of the following in one function:
+
+- Constructs `ExtensionTool` adapters and immediately calls `Agent::add_live_async_tool`; registration failures are logged and skipped.
+- Registers commands and panels one by one in `agent::plugins::PluginRegistry`; conflicts are logged and skipped.
+- Builds conditional prompt records and immediately appends them to Agent.
+- Reads skill files through `Agent::add_live_skills_from_dir`, then derives the lease's skill list by comparing the Agent's live skill paths before and after mutation.
+- Returns a `ContributionLease` whose owner is only the extension ID and whose revoke path removes live overlays and all PluginRegistry entries matching that owner string.
+
+The candidate preparation code must therefore stop calling Agent mutators and PluginRegistry registration methods. In particular, skills must be loaded into candidate-owned immutable values without temporarily installing them into Agent merely to discover what was added.
+
+### Prepared BSH candidate
+
+The BSH preparation result should be a host-owned immutable value, conceptually:
+
+```rust
+struct PreparedBshContributions {
+    generation: GenerationId,
+    agent: AgentContributionSnapshot,
+    commands: Arc<[PreparedCommand]>,
+    panels: Arc<[PreparedPanel]>,
+    plugin_tools: Arc<[PreparedLegacyTool]>,
+    metadata: PluginInfo,
+    runtime_handle: Arc<dyn Runtime>,
+    prepared_lease: PreparedGenerationLease,
+}
+```
+
+This is an ownership sketch, not a final signature. The exact contents may be split into typed sub-snapshots, but the following rules are mandatory:
+
+- Every prepared value carries the exact `GenerationId` created for this activation attempt.
+- Tool name, description, schema and adapter are built together from one descriptor and remain paired.
+- Tool adapters are constructed with closed/unpublished admission. They must not be invocable merely because preparation succeeded.
+- Prompt and context contributions are normalized into immutable records without appending them to Agent.
+- Skills are parsed into candidate-owned `SkillContent` values without mutating Agent's live-skills overlay.
+- Commands and panels are normalized into immutable descriptors without registering them into the live PluginRegistry.
+- Duplicate names and invalid descriptors fail preparation. Do not warn-and-skip a partial candidate.
+- Abort disposes only candidate-owned resources and leaves the current published root untouched.
+- The prepared lease is generation-scoped; revocation of generation N must not remove or disable N+1 entries with the same extension/public IDs.
+
+### One publication root, not coordinated mutation
+
+A successful prepare must not update `Agent::live_tools`, `conditional_prompts`, `live_skills`, or the mutable PluginRegistry maps. Those existing APIs remain available for explicitly non-Ferris registrations during compatibility migration.
+
+The commit operation should construct one immutable BSH publication root containing:
+
+- the Ferris catalog snapshot/revision;
+- the Agent-facing `AgentContributionSnapshot`;
+- the BSH command/panel/legacy-plugin projection;
+- the exact Generation handles referenced by executable entries.
+
+The same root must back the Agent projection and PluginRegistry projection. Updating two independent `Arc<RwLock<...>>` pointers sequentially is not atomic, even if both swaps occur inside one BSH function. Readers must obtain their data from the same root/revision.
+
+The root is swapped once under the catalog publication synchronization. Only after that linearization point may new requests and GUI/TUI projections observe the candidate. GPUI work, Agent callbacks, extension runtime calls and process I/O remain outside the publication critical section.
+
+### Manager API migration
+
+The current `ContributionSink::apply` API combines preparation and publication and returns a revocation lease only after mutating live state. It cannot express the required prepare/commit/abort lifecycle.
+
+Do not overload its existing name with a partial semantic change. Introduce an explicit staged path (or a versioned replacement port) with these responsibilities:
+
+1. Allocate the Generation before runtime start so all candidate handles can capture its identity.
+2. Start/build the candidate runtime and obtain descriptors.
+3. Prepare host projections privately; return an opaque prepared token.
+4. Validate the whole candidate set against the expected current catalog revision.
+5. Commit all candidate generations and projections through one publication root.
+6. Attach the committed generation ownership to the returned activation handle.
+7. On any pre-commit failure, abort only staged resources and preserve the old published generation.
+
+The old `apply` path may remain temporarily for compatibility, but it must be explicitly marked as legacy and must not be used for Ferris-managed atomic replacement once the staged path is available.
+
 ## 10. Runtime-specific ownership
 
 - Native Ferris runtime: one generation-scoped runtime handle.
