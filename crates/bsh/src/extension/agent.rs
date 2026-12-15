@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -23,6 +23,10 @@ use ferris_sdk::host_runtime::{CallContext, Runtime, ToolDescriptor};
 use ferris_sdk::types::{ExtensionError, ExtensionId, TrustLevel};
 
 use super::errors::ToToolError;
+
+const CANDIDATE_PREPARED: u8 = 0;
+const CANDIDATE_PUBLISHED: u8 = 1;
+const CANDIDATE_FINALIZED: u8 = 2;
 
 /// The largest prompt or context section one call may append.
 const MAX_PROMPT_SECTION: usize = 8 * 1024;
@@ -85,6 +89,7 @@ pub(crate) struct ContributionLease {
     skills: Vec<agent::skills::SkillContent>,
     active: Arc<AtomicBool>,
     calls: Arc<CallTracker>,
+    lifecycle: AtomicU8,
 }
 
 impl ContributionLease {
@@ -1191,6 +1196,7 @@ impl PreparedBshContributions {
             runtime_handle: Arc::clone(&contributed.runtime),
             active,
             calls,
+            lifecycle: AtomicU8::new(CANDIDATE_PREPARED),
         })
     }
 
@@ -1199,14 +1205,61 @@ impl PreparedBshContributions {
         self.generation.id()
     }
 
-    pub(crate) fn activate_for_publication(&self) {
-        self.active.store(true, Ordering::SeqCst);
+    pub(crate) fn is_prepared(&self) -> bool {
+        self.lifecycle.load(Ordering::Acquire) == CANDIDATE_PREPARED
     }
 
-    /// Discard only this candidate's adapters and in-flight admission state.
+    pub(crate) fn mark_published(&self) -> bool {
+        self.lifecycle
+            .compare_exchange(
+                CANDIDATE_PREPARED,
+                CANDIDATE_PUBLISHED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub(crate) fn activate_for_publication(&self) {
+        self.active.store(true, Ordering::Release);
+    }
+
+    /// Abort only a candidate that has not crossed the publication point.
     pub(crate) fn abort(&self) {
-        self.active.store(false, Ordering::SeqCst);
-        self.calls.close();
+        if self
+            .lifecycle
+            .compare_exchange(
+                CANDIDATE_PREPARED,
+                CANDIDATE_FINALIZED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.active.store(false, Ordering::Release);
+            self.calls.close();
+            self.generation.revoke();
+        }
+    }
+
+    pub(crate) fn finalize_retired(&self) -> bool {
+        if self
+            .lifecycle
+            .compare_exchange(
+                CANDIDATE_PUBLISHED,
+                CANDIDATE_FINALIZED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.active.store(false, Ordering::Release);
+            self.calls.close();
+            self.generation.revoke();
+            true
+        } else {
+            false
+        }
     }
 }
 
