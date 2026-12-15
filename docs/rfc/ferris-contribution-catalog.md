@@ -1,0 +1,289 @@
+# Ferris Contribution Catalog and Atomic Publication
+
+Status: Proposed  
+Related: #476, #477
+
+## 1. Purpose
+
+Define the contribution publication boundary required by Ferris generation replacement. A prepared extension generation must be invisible until commit; after commit, new admissions must resolve to the new generation while already-admitted work may finish against the old generation. Cleanup from an old generation must never remove or disable a newer generation.
+
+This document specifies the host-neutral contract and the BSH integration direction. It does not prescribe a particular lock-free crate or commit to an implementation data structure.
+
+## 2. Source audit
+
+The current BSH path is not stageable:
+
+- `HostContributionSink::apply` removes a bundle from its staging map and calls `install_with_lease` directly against the live `Agent` and `PluginRegistry`.
+- `install_with_lease` registers tools, commands, panels, prompts and skills incrementally. Registration failures for several contribution kinds are logged and skipped instead of failing the activation.
+- `ContributionLease` uses the extension ID as its owner. An old and a replacement activation therefore share the same removal namespace.
+- The current plugin registry and Agent APIs are mutated through separate operations. There is no single publication point covering tools, prompts, skills, commands and panels.
+- The existing ServiceRegistry already has useful generation-aware provider replacement and retirement/drain behavior, but that mechanism is scoped to service providers and is not yet the unified contribution publication mechanism.
+
+These observations mean that simply adding a `stage()` method around the current installer would not provide atomic replacement.
+
+## 3. Normative invariants
+
+1. **Prepare is invisible.** A staged generation cannot be discovered, invoked, rendered, or selected by new work.
+2. **Commit has one authority switch.** All contribution kinds belonging to one generation become active through one logical publication point.
+3. **Old work remains pinned.** A request admitted before commit may finish against the exact generation snapshot it acquired.
+4. **New work sees the committed snapshot.** A request admitted after commit cannot newly enter the retired generation.
+5. **Ownership is generation-scoped.** Every contribution and lease is owned by a unique `GenerationId`, not only by an extension ID.
+6. **Stale cleanup is harmless.** Revoking generation N cannot remove generation N+1 contributions, even when their public IDs are identical.
+7. **Conflict is explicit.** Duplicate/conflicting contributions fail preparation unless the namespace defines an explicit deterministic merge rule.
+8. **No host lock across extension code.** Extension callbacks, process I/O, RPC, and async shutdown never run while holding catalog or host registry locks.
+9. **Cleanup is observable and retryable.** Failed revocation is retained as structured pending cleanup, not silently discarded.
+10. **All surfaces share one authority.** Agent tools/prompts/skills and GUI/TUI commands/panels must derive from the same committed catalog generation or from a coherent projection of it.
+
+## 4. Identity and ownership
+
+The catalog distinguishes:
+
+- `ExtensionId`: stable package identity, such as `com.example.search`.
+- `GenerationId`: unique activation attempt identity. It includes or references the extension identity, package digest, monotonically increasing epoch, and a random nonce or equivalent uniqueness source.
+- `ContributionId`: stable public identity within a contribution namespace, such as `tool__search` or a qualified command ID.
+- `ContributionOwner`: the exact `GenerationId` that created the contribution.
+- `RuntimeHandle`: the execution endpoint for one generation/member.
+- `RuntimeProcessId`: identity of the process that may host one or more runtime handles.
+
+Do not use a package version as a generation identity: reinstalling the same version, retrying activation, or rolling back can create distinct generations with identical package metadata.
+
+## 5. Catalog model
+
+The catalog is the authoritative immutable view of published contributions.
+
+A catalog snapshot contains:
+
+- active generation mapping by extension instance;
+- typed contribution entries grouped by namespace;
+- ownership metadata and capability/policy metadata;
+- stable dispatch entries for executable contributions;
+- generation-scoped leases and retirement metadata.
+
+The implementation may use an `Arc<Snapshot>` behind a short-held read/write lock, an atomic pointer/swap primitive, or an equivalent mechanism. The required property is a single linearization point for publication, not a particular crate.
+
+Readers acquire a request-scoped snapshot lease. The lease pins the snapshot and the selected generation for the lifetime of a logical request. A tool invocation must not perform a second unpinned lookup halfway through dispatch.
+
+### 5.1 Request consistency
+
+At the beginning of an Agent turn or GUI command dispatch, the host obtains a `CatalogReadLease`. Tool discovery, prompt assembly, skill resolution and command lookup for that logical operation use that same catalog revision.
+
+A request admitted before commit can continue with the old snapshot. A request admitted after commit sees the new snapshot. This avoids mixed-generation turns where prompt context comes from N while tool routing silently switches to N+1.
+
+### 5.2 Stable dispatch indirection
+
+Executable contributions should be represented by stable catalog entries whose dispatch target is selected from the pinned snapshot. Avoid registering both old and new tools under the same public name in a registry that rejects duplicate names.
+
+The dispatcher:
+1. resolves the public contribution ID in the request's catalog lease;
+2. obtains the owning generation's runtime handle;
+3. checks generation admission and policy;
+4. releases catalog synchronization;
+5. invokes the runtime;
+6. releases the in-flight generation lease.
+
+A normal replacement stops new admissions to the old generation only after commit. Existing admitted calls are allowed to drain according to policy. A security revocation may use a separate force-cancel path.
+
+## 6. Prepare, validate, commit, retire
+
+### 6.1 Prepare
+
+Prepare performs all fallible work that can happen without mutating the active catalog:
+
+- construct and start the candidate runtime;
+- obtain and normalize contribution descriptors;
+- build generation-scoped dispatch handles;
+- validate schemas, IDs, capability requirements and namespace conflicts;
+- construct a private candidate catalog snapshot;
+- run optional health checks.
+
+The candidate remains unreachable from public discovery and dispatch APIs.
+
+Prepare must not write into the live Agent or PluginRegistry. Host-specific resources that cannot be staged must be represented as candidate data or prepared handles, not published side effects.
+
+### 6.2 Validate
+
+Validation checks the candidate against the current catalog and policy:
+
+- duplicate public IDs and namespace collision rules;
+- dependency and service contract compatibility;
+- capability admission and trust policy;
+- contribution size/count limits;
+- host-surface support (for example, TUI cannot claim a GUI-only panel is active);
+- expected active generation still matches the replacement request.
+
+Conflict policy must be deterministic. Default behavior is reject; silent partial registration is not acceptable for a generation commit.
+
+### 6.3 Commit
+
+Commit receives the expected current generation and candidate snapshot. It performs a compare-and-swap or equivalent serialized update:
+
+- verify the expected active generation;
+- publish the candidate catalog snapshot;
+- mark the old generation as retired for new admissions;
+- record a commit receipt and catalog revision.
+
+The catalog swap is the linearization point. No async extension callback or host I/O occurs inside it.
+
+If the expected generation changed, commit returns a conflict. The caller must rebase/re-prepare; it must not overwrite the newer active generation.
+
+### 6.4 Retire and drain
+
+After commit:
+
+- the old generation is no longer discoverable to new requests;
+- requests holding an old `CatalogReadLease` may complete;
+- the host waits for bounded in-flight drain;
+- cancellation/termination follows the runtime's declared policy;
+- old contribution handles are disposed;
+- runtime handles are shut down;
+- shared runtime processes remain alive while other members still reference them.
+
+Package-generation retirement and process retirement are separate operations.
+
+### 6.5 Abort
+
+Abort is idempotent and applies only to an uncommitted candidate:
+
+- close candidate admission;
+- revoke candidate-only staged handles;
+- shut down the candidate runtime handle;
+- retain any cleanup failures in a `DisposalReport`;
+- leave the active catalog and old generation untouched.
+
+An abort after a successful commit is not a rollback. A rollback is a new generation prepared from the desired package version and committed through the same protocol.
+
+## 7. API semantics (illustrative)
+
+The following names describe responsibilities, not a final Rust signature:
+
+```rust
+trait ContributionCatalog {
+    async fn prepare(
+        &self,
+        owner: GenerationId,
+        contributions: Vec<ContributionDescriptor>,
+    ) -> Result<PreparedCatalog, PrepareError>;
+
+    fn read(&self) -> CatalogReadLease;
+
+    fn commit(
+        &self,
+        prepared: PreparedCatalog,
+        expected_active: Option<GenerationId>,
+    ) -> Result<CommitReceipt, CommitConflict>;
+
+    async fn abort(
+        &self,
+        prepared: PreparedCatalog,
+    ) -> DisposalReport;
+
+    async fn retire(
+        &self,
+        generation: GenerationId,
+        policy: DrainPolicy,
+    ) -> DisposalReport;
+}
+```
+
+Important semantic requirements:
+
+- `PreparedCatalog` is opaque, single-use and bound to its catalog instance.
+- `commit` consumes the prepared token and cannot publish it twice.
+- `abort` is idempotent for an uncommitted prepared token.
+- `retire` is generation-specific and cannot revoke a different generation.
+- read leases pin immutable catalog state and carry a revision.
+- all errors are typed; cleanup errors are structured, not flattened into log-only warnings.
+
+## 8. Contribution namespace rules
+
+| Kind | Publication requirement |
+|---|---|
+| Agent tools | Stable public ID; dispatch through snapshot-pinned generation handle |
+| Prompts | Included in the same request snapshot used for tool discovery |
+| Skills | Resolved from the same catalog revision; content remains immutable per generation |
+| Commands | Qualified IDs and generation-aware dispatch |
+| Panels / views | GUI projection from committed catalog; TUI reports unsupported where appropriate |
+| Services | Reuse ServiceRegistry generation/retirement primitives where compatible |
+| Events | Subscriptions owned by GenerationId and closed during retirement |
+| Context providers | Request snapshot determines visible provider generation |
+
+Contribution descriptors are data. Runtime-specific callbacks are represented by generation-scoped handles and must not be invoked during catalog validation or commit.
+
+## 9. BSH integration
+
+The BSH host should stop using `install_with_lease` as the publication mechanism for Ferris-managed generations.
+
+Recommended boundary:
+
+- `HostContributionSink` becomes a descriptor adapter and staging participant.
+- `ContributionCatalog` owns publication and generation ownership.
+- Agent tool dispatch reads the catalog snapshot rather than independently registering colliding old/new tool names.
+- Prompt and skill assembly receive the same request-scoped catalog lease as tool discovery.
+- `PluginRegistry` becomes a projection/consumer of committed command and panel descriptors, or is adapted to consume a versioned immutable snapshot.
+- GUI panels are reconciled from the committed snapshot; no GPUI work occurs inside catalog commit.
+- TUI consumes supported contribution kinds and returns explicit unsupported diagnostics for GUI-only contributions.
+
+If existing Agent/PluginRegistry APIs cannot consume a common immutable snapshot, introduce a narrow host adapter that prepares all projections and publishes one shared revision token. Do not claim atomicity while sequentially mutating unrelated registries.
+
+## 10. Runtime-specific ownership
+
+- Native Ferris runtime: one generation-scoped runtime handle.
+- Process runtime: one generation owns a child process or process-tree handle unless the runtime explicitly shares a supervised process.
+- MCP runtime: tool/session handles are generation-owned; transport process ownership may be shared only through an explicit host pool.
+- Extism/WASM Component: store instance/store handles per generation; never share mutable guest state across generations implicitly.
+- Cordis: generation owns its bridge session and effect scope.
+- VS Code compatibility runtime: an extension generation is a host membership, not the Extension Host process itself. Removing one member must not terminate other members.
+
+## 11. Failure matrix
+
+| Failure point | Required result |
+|---|---|
+| Runtime construction/start | Candidate fails; old catalog unchanged |
+| Contribution normalization | Candidate fails; old catalog unchanged |
+| Duplicate/conflicting ID | Prepare fails; no partial publication |
+| Health check | Candidate aborts; old catalog unchanged |
+| Commit expected-generation mismatch | Conflict; no catalog mutation |
+| Cancellation before commit | Candidate aborts; old remains active |
+| Candidate cleanup failure | Record pending cleanup; old remains active |
+| Old generation drain timeout | New remains active; old stays tracked as draining |
+| Old runtime shutdown failure | New remains active; record retryable cleanup |
+| Host crash after commit | Rebuild authoritative snapshot from durable package/policy state; reconcile runtime processes |
+| Stale old lease revoke | No effect on new generation |
+
+## 12. Observability and recovery
+
+Every prepare/commit/abort/retire operation should emit structured lifecycle records containing:
+
+- extension ID, generation ID, package digest;
+- catalog revision and expected revision;
+- runtime handle/process identity;
+- operation and transition;
+- duration and in-flight count;
+- cleanup status and typed errors;
+- retry count and next retry eligibility.
+
+Pending cleanup must be queryable and retryable. It must not block a successfully committed replacement from serving new work, but it must remain visible to diagnostics and shutdown coordination.
+
+## 13. Delivery slices
+
+Each story is no larger than three working days:
+
+1. **Catalog contract and identity types (2d):** define descriptor ownership, generation-scoped leases, snapshot/read-lease semantics and conflict rules.
+2. **Private staging and validation (3d):** prepare immutable candidate snapshots; ensure no Agent/PluginRegistry mutation occurs during stage.
+3. **Atomic publication and pinned dispatch (3d):** publish one revision and route new admissions through it; preserve old in-flight calls.
+4. **BSH projections (3d):** migrate tools, prompts, skills, commands and panels to the shared catalog revision.
+5. **Retirement and cleanup ledger (2d):** bounded drain, retryable disposal reports and stale-revoke protection.
+6. **Fault injection and concurrency tests (2d):** prove failure atomicity, coherent request snapshots and compare-and-swap conflict behavior.
+
+## 14. Acceptance criteria
+
+- A candidate generation is absent from all public discovery and dispatch before commit.
+- A failed candidate prepare leaves the old generation fully discoverable and invocable.
+- A successful commit changes the visible catalog revision exactly once.
+- A request pinned before commit consistently sees the old catalog; a request pinned after commit sees the new catalog.
+- An old generation's cleanup cannot remove any new generation contribution with the same public ID.
+- Conflicting contributions fail preparation instead of being silently skipped.
+- Old in-flight calls drain or are explicitly reported/cancelled under policy.
+- Cleanup errors remain queryable and retryable.
+- Removing one VS Code extension member does not terminate a shared Extension Host with other active members.
+- Tests cover concurrent replacement, stale revoke, partial preparation failure, commit conflict and cleanup failure.
