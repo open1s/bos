@@ -12,7 +12,10 @@ use serde_json::Value;
 
 use crate::plugins::PluginInfo;
 
-use agent::agent::ConditionalPrompt;
+use agent::agent::{
+    AgentContributionRevision, AgentContributionSnapshot, AgentContributionSnapshotError,
+    AgentToolContribution, ConditionalPrompt,
+};
 use ferris_sdk::capability::{CallScope, Capability, PolicyEngine};
 use ferris_sdk::composable::Fiber;
 use ferris_sdk::events::{EventBus, ExtensionEvent, topics};
@@ -223,6 +226,7 @@ pub(crate) struct ExtensionTool {
     calls: Arc<CallTracker>,
     active: Arc<AtomicBool>,
     metadata: agent::tools::ToolMetadata,
+    generation_id: Option<ferris_sdk::GenerationId>,
 }
 
 /// What an extension tool declares about itself.
@@ -531,7 +535,35 @@ impl ExtensionTool {
             calls,
             active,
             metadata: extension_tool_metadata(),
+            generation_id: None,
         }
+    }
+
+
+
+    fn with_generation(
+        contributed: &Contributed,
+        descriptor: ToolDescriptor,
+        policy: Arc<PolicyEngine>,
+        events: Arc<EventBus>,
+        workspace: Option<PathBuf>,
+        active: Arc<AtomicBool>,
+        calls: Arc<CallTracker>,
+        dispatch: Arc<ferris_sdk::composable::dispatch::EventDispatcher>,
+        generation_id: ferris_sdk::GenerationId,
+    ) -> Self {
+        let mut tool = Self::with_dispatcher(
+            contributed,
+            descriptor,
+            policy,
+            events,
+            workspace,
+            active,
+            calls,
+            dispatch,
+        );
+        tool.generation_id = Some(generation_id);
+        tool
     }
 
     fn scope(&self, arguments: &Value) -> CallScope {
@@ -706,9 +738,13 @@ impl ExtensionTool {
         call_id: Option<&str>,
     ) -> Result<Value, agent::tools::ToolError> {
         if !self.active.load(Ordering::SeqCst) {
-            return Err(agent::tools::ToolError::Failed(
-                "extension contribution has been revoked".to_string(),
-            ));
+            let generation = self
+                .generation_id
+                .map(|id| format!(" (generation {id})"))
+                .unwrap_or_default();
+            return Err(agent::tools::ToolError::Failed(format!(
+                "extension contribution has been revoked or is not published{generation}"
+            )));
         }
         let call_id = call_id
             .map(str::to_string)
@@ -978,6 +1014,227 @@ fn scope_text(path: &std::path::Path) -> std::borrow::Cow<'_, str> {
     } else {
         std::borrow::Cow::Owned(text.replace(std::path::MAIN_SEPARATOR, "/"))
     }
+}
+
+
+/// The complete, unpublished BSH projection for one Ferris generation.
+///
+/// It deliberately has no reference to an Agent or live PluginRegistry. Its
+/// adapters start closed; only a future publication transaction may expose
+/// them. Dropping or aborting this value cannot remove another generation's
+/// contributions or stop a shared runtime process.
+pub(crate) struct PreparedBshContributions {
+    pub(crate) generation: ferris_sdk::Generation,
+    pub(crate) agent: Arc<AgentContributionSnapshot>,
+    pub(crate) commands: Arc<[agent::plugins::PluginCommand]>,
+    pub(crate) panels: Arc<[agent::plugins::UiPanel]>,
+    pub(crate) metadata: PluginInfo,
+    pub(crate) runtime_handle: Arc<dyn Runtime>,
+    active: Arc<AtomicBool>,
+    calls: Arc<CallTracker>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PreparedBshContributionsError {
+    #[error("generation {generation} belongs to {actual}, not {expected}")]
+    GenerationMismatch {
+        expected: String,
+        actual: String,
+        generation: ferris_sdk::GenerationId,
+    },
+    #[error("duplicate public contribution name '{name}': {first_kind} conflicts with {second_kind}")]
+    DuplicatePublicName {
+        name: String,
+        first_kind: &'static str,
+        second_kind: &'static str,
+    },
+    #[error("strict skill staging failed: {0}")]
+    Skills(#[from] agent::skills::StrictSkillLoadError),
+    #[error("Agent snapshot construction failed: {0}")]
+    AgentSnapshot(#[from] AgentContributionSnapshotError),
+}
+
+impl PreparedBshContributions {
+    /// Build a complete private candidate without mutating Agent or PluginRegistry.
+    pub(crate) fn prepare(
+        generation: ferris_sdk::Generation,
+        contributed: &Contributed,
+        policy: Arc<PolicyEngine>,
+        events: Arc<EventBus>,
+        workspace: Option<PathBuf>,
+    ) -> Result<Self, PreparedBshContributionsError> {
+        if generation.extension() != &contributed.extension {
+            return Err(PreparedBshContributionsError::GenerationMismatch {
+                expected: contributed.extension.as_str().to_string(),
+                actual: generation.extension().as_str().to_string(),
+                generation: generation.id(),
+            });
+        }
+
+        validate_public_names(contributed)?;
+
+        let active = Arc::new(AtomicBool::new(false));
+        let calls = CallTracker::new(contributed.max_concurrent_calls);
+        let dispatch = crate::extension::dispatcher();
+        let mut tool_contributions = Vec::with_capacity(contributed.tools.len());
+        let mut tool_names = Vec::with_capacity(contributed.tools.len() * 2);
+        for descriptor in &contributed.tools {
+            let tool = ExtensionTool::with_generation(
+                contributed,
+                descriptor.clone(),
+                Arc::clone(&policy),
+                Arc::clone(&events),
+                workspace.clone(),
+                Arc::clone(&active),
+                Arc::clone(&calls),
+                Arc::clone(&dispatch),
+                generation.id(),
+            );
+            tool_names.push(tool.name().to_string());
+            tool_names.push(descriptor.id.as_str().to_string());
+            let handle: Arc<dyn react::tool::registry::AsyncTool> = Arc::new(tool);
+            tool_contributions.push(AgentToolContribution::new(handle));
+        }
+
+        let commands = contributed
+            .commands
+            .iter()
+            .map(|command| {
+                agent::plugins::PluginCommand::new(
+                    contributed.extension.qualify(&command.id),
+                    format!("[{}] {}", contributed.name, command.description),
+                )
+            })
+            .collect::<Vec<_>>();
+        let panels = contributed
+            .panels
+            .iter()
+            .map(|panel| {
+                agent::plugins::UiPanel::new(
+                    contributed.extension.qualify(&panel.id),
+                    panel.title.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let mut prompt_budget = 0usize;
+        let commands_for_prompts = commands.iter().map(|item| item.name.clone()).collect::<Vec<_>>();
+        let mut prompt_records = Vec::new();
+        for prompt in &contributed.prompts {
+            if let Some(record) = append_prompt(
+                &contributed.extension,
+                &contributed.name,
+                &contributed.version,
+                contributed.trust,
+                &policy,
+                "Extension prompt",
+                prompt,
+                &commands_for_prompts,
+                &tool_names,
+                &mut prompt_budget,
+            ) {
+                prompt_records.push(record);
+            }
+        }
+        for context in &contributed.contexts {
+            if !context_matches(context, contributed.workspace.as_deref()) {
+                continue;
+            }
+            if let Some(record) = append_prompt(
+                &contributed.extension,
+                &contributed.name,
+                &contributed.version,
+                contributed.trust,
+                &policy,
+                "Extension context",
+                context,
+                &commands_for_prompts,
+                &tool_names,
+                &mut prompt_budget,
+            ) {
+                prompt_records.push(record);
+            }
+        }
+
+        let skills = match &contributed.skills_dir {
+            Some(directory) => agent::skills::SkillLoader::load_directory_strict(directory)?,
+            None => Vec::new(),
+        };
+
+        // Revision zero is reserved for an unpublished candidate. The shared
+        // publication root assigns the committed revision in the next phase.
+        let snapshot = AgentContributionSnapshot::try_new(
+            AgentContributionRevision::new(0),
+            tool_contributions,
+            Vec::new(),
+            prompt_records,
+            skills,
+        )?;
+
+        let metadata = PluginInfo {
+            name: contributed.extension.as_str().to_string(),
+            tools: snapshot.tools().iter().map(|tool| tool.name().to_string()).collect(),
+            enabled: true,
+            error: None,
+        };
+
+        Ok(Self {
+            generation,
+            agent: Arc::new(snapshot),
+            commands: commands.into(),
+            panels: panels.into(),
+            metadata,
+            runtime_handle: Arc::clone(&contributed.runtime),
+            active,
+            calls,
+        })
+    }
+
+    /// Unique identity shared by every resource in this candidate.
+    pub(crate) fn generation_id(&self) -> ferris_sdk::GenerationId {
+        self.generation.id()
+    }
+
+    /// Discard only this candidate's adapters and in-flight admission state.
+    pub(crate) fn abort(&self) {
+        self.active.store(false, Ordering::SeqCst);
+        self.calls.close();
+    }
+}
+
+fn validate_public_names(
+    contributed: &Contributed,
+) -> Result<(), PreparedBshContributionsError> {
+    let mut names = Vec::<(String, &'static str)>::new();
+    names.extend(
+        contributed
+            .tools
+            .iter()
+            .map(|item| (contributed.extension.qualify(&item.id), "tool")),
+    );
+    names.extend(
+        contributed
+            .commands
+            .iter()
+            .map(|item| (contributed.extension.qualify(&item.id), "command")),
+    );
+    names.extend(
+        contributed
+            .panels
+            .iter()
+            .map(|item| (contributed.extension.qualify(&item.id), "panel")),
+    );
+    names.sort_unstable();
+    for pair in names.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(PreparedBshContributionsError::DuplicatePublicName {
+                name: pair[0].0.clone(),
+                first_kind: pair[0].1,
+                second_kind: pair[1].1,
+            });
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn install(
