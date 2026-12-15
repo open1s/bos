@@ -146,7 +146,7 @@ The Ferris Runtime interface is package-oriented. A VS Code Extension Host is pr
 
 A package runtime MUST NOT own or unconditionally terminate a process shared by other packages. Host membership and process lifetime are managed by the Host Pool.
 
-The first implementation SHOULD use one host profile per workspace and compatibility/runtime profile, with multiple extensions per process where supported. A profile boundary includes the extension set, host version, workspace, environment and security policy. Different trust domains MUST NOT be co-located merely to reduce process count.
+The first implementation SHOULD use one host profile per workbench window, workspace and compatibility/runtime profile, with multiple extensions per process where supported. A profile boundary includes the owning window/workbench, host version, workspace, environment and security policy. The enabled extension set is tracked as a profile generation rather than as stable profile identity. Different trust domains MUST NOT be co-located merely to reduce process count.
 
 #### 6.2.1 Source-verified RSCode constraints
 
