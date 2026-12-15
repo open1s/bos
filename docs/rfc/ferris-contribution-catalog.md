@@ -479,3 +479,16 @@ If candidate collection or publication fails, BSH calls `ActivationSet::unload_l
 A retired candidate is retained by the publication root until its generation request count reaches zero. Reaping is retried on subsequent snapshot reads and request acquisitions. This prevents candidate-owned adapters from being finalized while an old request view still pins the generation. The separate #499 work item remains responsible for making the Agent's full logical turn hold such a request view across preparation, model iterations and tool dispatch.
 
 The direct legacy `ExtensionHost::apply` path is unchanged by this slice. GUI command/panel consumers are also not migrated here; they remain the scope of #500.
+
+
+## 19. GUI command and panel projections
+
+The publication root is persistent for the lifetime of an `ExtensionHost`; the Agent projection and GUI surface readers share that same root. A manager-backed rebuild publishes the complete activation set with one `replace_all_batch` operation. Generations omitted from the new set (disabled, removed, failed eligibility or preset-excluded) are retired in the same revision. An empty activation plan publishes an empty set. A failed plan or failed staging attempt leaves the last committed root intact and the new Agent remains attached to that last-known-good root.
+
+The root now publishes the full host-facing descriptors rather than lossy Agent registry summaries: `CommandSurface` retains the qualified command name, description and prompt template; `PanelSurface` retains the complete panel document/surface, theme, runtime, policy, trust, tool descriptors, workspace and package-root context. Panel surfaces also carry their owning `Generation` handle. This makes the GUI projection a faithful view of the same staged candidate that supplied the Agent contributions.
+
+Manager-backed `ExtensionHost::command_surfaces`, `panel_surfaces` and `live_panel` read from the publication root. Once the manager activation path has been entered, the root is authoritative: a failed or omitted generation is not silently repopulated from the mutable loaded-package map. The direct legacy host path retains its loaded-map projection when no manager activation has been used. The separate synchronous `agent::plugins::PluginRegistry` remains intact for non-Ferris registrations; it is not merged into the Ferris root.
+
+A mounted panel descriptor is not itself a long-lived request pin. Each panel document refresh and action obtains a short `GenerationRequestLease` before invoking the runtime and holds it until the operation completes. A stale mounted panel resolves its qualified ID against the current root before each operation. If the panel disappeared or its generation has closed, the operation fails closed rather than falling back to the stale runtime. The host closes all published generations when it is replaced or dropped.
+
+The GUI refreshes its command and panel readers after an Agent build commits the root. Initial panel mounting occurs after the initial Agent build, so the first mounted descriptors carry generation gates. The same refresh helper is used after later turn builds and permission rebakes. This refresh does not alter the Agent or PluginRegistry authority; it only re-reads the committed immutable GUI projections.
