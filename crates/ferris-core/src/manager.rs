@@ -674,6 +674,14 @@ impl ActivationSet {
         Ok(())
     }
 
+    /// Look up the exact generation identity before transferring ownership.
+    pub fn generation_id(&self, extension: &str) -> Option<crate::GenerationId> {
+        self.activations
+            .iter()
+            .find(|activation| activation.extension == extension)
+            .map(|activation| activation.generation.id())
+    }
+
     /// Remove one activation so its owner can unload it independently.
     pub fn take(&mut self, extension: &str) -> Option<Activation> {
         let index = self
