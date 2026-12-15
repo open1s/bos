@@ -1,6 +1,6 @@
 //! One immutable publication root for Ferris-owned BSH contributions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use agent::agent::{
@@ -110,14 +110,25 @@ impl PublishedContributionRoot {
         Ok(ContributionRequestView { root, leases })
     }
 
-    /// Replace the published generation for this extension. Candidate
-    /// activation, old-admission closure and root replacement stay hidden
-    /// behind the same writer lock.
+    /// Publish one generation as a single-candidate batch.
     pub(crate) fn publish(
         &self,
         expected_revision: u64,
         candidate: Arc<PreparedBshContributions>,
     ) -> Result<PublicationCommit, PublicationError> {
+        self.publish_batch(expected_revision, vec![candidate])
+    }
+
+    /// Publish a complete activation batch at one revision and one pointer swap.
+    pub(crate) fn publish_batch(
+        &self,
+        expected_revision: u64,
+        candidates: Vec<Arc<PreparedBshContributions>>,
+    ) -> Result<PublicationCommit, PublicationError> {
+        if candidates.is_empty() {
+            return Err(PublicationError::EmptyBatch);
+        }
+
         let mut current = write(&self.current);
         if current.revision != expected_revision {
             return Err(PublicationError::RevisionConflict {
@@ -125,49 +136,72 @@ impl PublishedContributionRoot {
                 actual: current.revision,
             });
         }
-        if !candidate.is_prepared() {
-            return Err(PublicationError::CandidateNotPrepared(
-                candidate.generation_id(),
-            ));
-        }
-        if candidate.generation.admission() != ferris_sdk::GenerationAdmission::Open {
-            return Err(PublicationError::CandidateAdmissionClosed(
-                candidate.generation_id(),
-            ));
-        }
-        if current.generations.contains_key(&candidate.generation_id()) {
-            return Err(PublicationError::GenerationAlreadyPublished(
-                candidate.generation_id(),
-            ));
+
+        let mut candidate_ids = BTreeSet::new();
+        let mut candidate_extensions = BTreeSet::new();
+        for candidate in &candidates {
+            let id = candidate.generation_id();
+            if !candidate.is_prepared() {
+                return Err(PublicationError::CandidateNotPrepared(id));
+            }
+            if candidate.generation.admission() != ferris_sdk::GenerationAdmission::Open {
+                return Err(PublicationError::CandidateAdmissionClosed(id));
+            }
+            if current.generations.contains_key(&id) || !candidate_ids.insert(id) {
+                return Err(PublicationError::GenerationAlreadyPublished(id));
+            }
+            if !candidate_extensions.insert(candidate.generation.extension().as_str().to_owned()) {
+                return Err(PublicationError::DuplicateExtensionInBatch(
+                    candidate.generation.extension().as_str().to_owned(),
+                ));
+            }
         }
 
         let revision = next_revision(current.revision)?;
         let mut generations = current.generations.clone();
-        let replaced_id = generations
-            .iter()
-            .find(|(_, existing)| {
-                existing.generation.extension() == candidate.generation.extension()
-            })
-            .map(|(id, _)| *id);
-        let retired = replaced_id.and_then(|id| generations.remove(&id));
-        generations.insert(candidate.generation_id(), Arc::clone(&candidate));
+        let mut retired = Vec::new();
+        for candidate in &candidates {
+            let replaced_id = generations
+                .iter()
+                .find(|(_, existing)| {
+                    existing.generation.extension() == candidate.generation.extension()
+                })
+                .map(|(id, _)| *id);
+            if let Some(id) = replaced_id
+                && let Some(previous) = generations.remove(&id)
+            {
+                retired.push(previous);
+            }
+            generations.insert(candidate.generation_id(), Arc::clone(candidate));
+        }
         let next = build_snapshot(revision, generations)?;
-        if !candidate.mark_published() {
-            return Err(PublicationError::CandidateNotPrepared(
-                candidate.generation_id(),
-            ));
+
+        let mut reserved = Vec::with_capacity(candidates.len());
+        for candidate in &candidates {
+            if candidate.reserve_publication() {
+                reserved.push(Arc::clone(candidate));
+            } else {
+                for candidate in reserved {
+                    candidate.cancel_publication_reservation();
+                }
+                return Err(PublicationError::CandidateNotPrepared(
+                    candidate.generation_id(),
+                ));
+            }
         }
 
-        if let Some(retired) = &retired {
-            retired.generation.close_admission();
+        for previous in &retired {
+            previous.generation.close_admission();
         }
         *current = Arc::new(next);
-        candidate.activate_for_publication();
+        for candidate in &candidates {
+            candidate.activate_for_publication();
+        }
         drop(current);
 
         Ok(PublicationCommit {
             snapshot: self.snapshot(),
-            retired: retired.map(RetiredGeneration::new),
+            retired: retired.into_iter().map(RetiredGeneration::new).collect(),
         })
     }
 
@@ -197,7 +231,7 @@ impl PublishedContributionRoot {
 
         Ok(PublicationCommit {
             snapshot: self.snapshot(),
-            retired: Some(RetiredGeneration::new(retired)),
+            retired: vec![RetiredGeneration::new(retired)],
         })
     }
 }
@@ -241,7 +275,7 @@ impl ContributionRequestView {
 /// Result of one atomic root publication.
 pub(crate) struct PublicationCommit {
     pub(crate) snapshot: Arc<PublishedContributionSnapshot>,
-    pub(crate) retired: Option<RetiredGeneration>,
+    pub(crate) retired: Vec<RetiredGeneration>,
 }
 
 /// A removed generation retained until its already-pinned requests drain.
@@ -277,6 +311,10 @@ pub(crate) enum PublicationError {
     RevisionConflict { expected: u64, actual: u64 },
     #[error("publication revision overflow")]
     RevisionOverflow,
+    #[error("an empty candidate batch cannot be published")]
+    EmptyBatch,
+    #[error("extension {0} appears more than once in one publication batch")]
+    DuplicateExtensionInBatch(String),
     #[error("generation {0} is already present in the publication root")]
     GenerationAlreadyPublished(ferris_sdk::GenerationId),
     #[error("candidate generation {0} has already been published or aborted")]
