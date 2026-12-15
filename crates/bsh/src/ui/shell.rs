@@ -2862,17 +2862,45 @@ impl Shell {
                 .collect::<Vec<_>>()
         };
         let center = take(PanelLocation::Center);
-        self.center_extension_panels = (!center.is_empty())
-            .then(|| cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(center, lang)));
+        if center.is_empty() {
+            self.center_extension_panels = None;
+        } else if let Some(view) = self.center_extension_panels.as_ref() {
+            let _ = view.update(cx, |view, cx| view.replace_surfaces(center, cx));
+        } else {
+            self.center_extension_panels = Some(cx.new(|_| {
+                crate::ui::extension_panel::ExtensionPanelView::new(center, lang)
+            }));
+        }
         let left = take(PanelLocation::Left);
-        self.left_extension_panels = (!left.is_empty())
-            .then(|| cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(left, lang)));
+        if left.is_empty() {
+            self.left_extension_panels = None;
+        } else if let Some(view) = self.left_extension_panels.as_ref() {
+            let _ = view.update(cx, |view, cx| view.replace_surfaces(left, cx));
+        } else {
+            self.left_extension_panels = Some(cx.new(|_| {
+                crate::ui::extension_panel::ExtensionPanelView::new(left, lang)
+            }));
+        }
         let right = take(PanelLocation::Right);
-        self.right_extension_panels = (!right.is_empty())
-            .then(|| cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(right, lang)));
+        if right.is_empty() {
+            self.right_extension_panels = None;
+        } else if let Some(view) = self.right_extension_panels.as_ref() {
+            let _ = view.update(cx, |view, cx| view.replace_surfaces(right, cx));
+        } else {
+            self.right_extension_panels = Some(cx.new(|_| {
+                crate::ui::extension_panel::ExtensionPanelView::new(right, lang)
+            }));
+        }
         let bottom = take(PanelLocation::Bottom);
-        self.bottom_extension_panels = (!bottom.is_empty())
-            .then(|| cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(bottom, lang)));
+        if bottom.is_empty() {
+            self.bottom_extension_panels = None;
+        } else if let Some(view) = self.bottom_extension_panels.as_ref() {
+            let _ = view.update(cx, |view, cx| view.replace_surfaces(bottom, cx));
+        } else {
+            self.bottom_extension_panels = Some(cx.new(|_| {
+                crate::ui::extension_panel::ExtensionPanelView::new(bottom, lang)
+            }));
+        }
     }
 
     /// Re-read every extension surface a running build can change.
