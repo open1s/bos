@@ -101,6 +101,103 @@ Relevant source paths:
 - `crates/bsh/src/runtime/agent_exec.rs`: Host AgentExecutor adapter into `run_turn`.
 - `crates/agent/src/agent/agentic/engine.rs`: `build_react_engine`, `Agent::stream`, cached engine/context, tool adapters and live skill closures.
 
+## 4.2 Proposed internal API seams
+
+This is an implementation contract, not a commitment to public Rust type names or a final generic API.
+
+### Ownership model
+
+Keep three layers distinct:
+
+- **Catalog publication:** one immutable AgentContributionSnapshot and its revision.
+- **Logical request pin:** one AgentRequestView shared by all work in one run_turn.
+- **Per-dispatch execution:** a short-lived generation call lease acquired through the pinned request view.
+
+Illustrative shape:
+
+```rust
+struct AgentContributionSnapshot {
+    revision: CatalogRevision,
+    tools: Arc<[ToolContributionView]>,
+    prompt_fragments: Arc<[PromptContributionView]>,
+    conditional_prompts: Arc<[ConditionalPromptView]>,
+    skills: Arc<[SkillContributionView]>,
+    plugin_projection: Arc<PluginProjection>,
+}
+
+struct AgentRequestView {
+    snapshot: Arc<AgentContributionSnapshot>,
+    generation_pins: Arc<RequestGenerationPins>,
+}
+
+impl AgentRequestView {
+    fn revision(&self) -> CatalogRevision;
+    fn tools(&self) -> &[ToolContributionView];
+    fn skills(&self) -> &[SkillContributionView];
+    fn conditional_prompts(&self) -> &[ConditionalPromptView];
+    fn resolve_tool(&self, public_id: &ToolId) -> Result<DispatchLease, DispatchError>;
+}
+```
+
+The snapshot separates immutable descriptors/schema from executable dispatch handles. It must not serialize or clone extension runtime state as if it were plain manifest data. Runtime handles identify the exact generation and are only invoked after all catalog synchronization has been released.
+
+### Safe pin acquisition
+
+Loading an Arc<Snapshot> and incrementing generation pins as two unrelated operations is not safe: commit/retirement could close an old generation between those operations.
+
+The catalog publication owner must provide one short, synchronous pin operation that:
+
+1. reads the currently published snapshot;
+2. establishes request pins for the generations represented by that snapshot while their request admission is still open; and
+3. returns the immutable snapshot plus the acquired pin set.
+
+Commit/retirement must coordinate with that operation so a request sees either the old snapshot with valid old-generation pins or the new snapshot with valid new-generation pins—never a snapshot whose generations have already become undispatchable. No extension callback, await, IPC or process operation occurs inside this critical section.
+
+A request pin preserves the right of an already-started logical turn to dispatch against its snapshot after a newer revision commits. A dispatch lease then accounts for the actual invocation and is released on completion, cancellation or drop. Security revocation may invalidate both rights explicitly.
+
+### BSH and Agent plumbing
+
+The intended internal call shape is:
+
+```rust
+// run_turn: after compaction/cancellation checks and action-intent install
+let request_view = agent.begin_request_view()?;
+
+let injections = context_prepare::prepare(
+    agent,
+    &request_view,
+    &input,
+    /* existing turn context */
+).await;
+
+let stream = agent.stream_with_view(input, request_view.clone());
+```
+
+The exact signatures can differ, but the view must be an explicit parameter—not hidden in a task-local/global slot. The same view must be used by:
+
+- context preparation and conditional-prompt activation;
+- Agent prompt assembly, including live prompt fragments;
+- model tool schema construction/admission and provider request description;
+- skill discovery, lookup, dependency composition and instruction loading;
+- PluginRegistry/plugin projection used by the request;
+- tool dispatch and generation-scoped call leases.
+
+The view remains alive until the stream reaches a terminal state or is dropped. The AgentRequestView clone shares one logical request lease; it must not create an unrelated request admission each time it is cloned.
+
+### ReAct engine cache boundary
+
+The current engine cache stores an engine built with concrete tool adapters and a by-value PluginRegistry clone. A per-turn request view cannot simply be added to context preparation while leaving this cache untouched.
+
+Two viable implementation shapes should be measured:
+
+1. Build Ferris-facing adapters per logical turn from the pinned view, while caching only engine state that is independent of Ferris generation membership; or
+2. Keep a reusable engine with a stable request-aware dispatcher whose active request view is explicitly supplied for each stream and is captured by each tool invocation.
+
+Do not choose between these based only on intuition. The acceptance requirement is stronger than either implementation: provider-visible schemas, skill resolution, plugin projection and actual dispatch must all resolve through the same revision. A cache hit must never reuse a prior turn's concrete Ferris adapter or PluginRegistry snapshot by accident.
+
+### Static and legacy registrations
+
+The base Agent registry and host-owned legacy registrations remain a separate static/host layer. A request view combines that layer with the Ferris snapshot through a deterministic precedence and collision-validation rule. Legacy APIs must not mutate the Ferris snapshot directly. If a legacy registration needs dynamic retirement, represent it as an explicit host-owned generation rather than assigning it a fake Ferris package owner.
 ## 5. Publication and compatibility
 
 Ferris prepares a complete candidate snapshot without mutating live Agent registries. It validates all namespaces and host projections, then commits the candidate through the Contribution Catalog's single publication point.
