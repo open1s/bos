@@ -1016,7 +1016,6 @@ fn scope_text(path: &std::path::Path) -> std::borrow::Cow<'_, str> {
     }
 }
 
-
 /// The complete, unpublished BSH projection for one Ferris generation.
 ///
 /// It deliberately has no reference to an Agent or live PluginRegistry. Its
@@ -1812,6 +1811,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn candidate_rejects_a_tool_command_public_name_collision() {
+        use ferris_sdk::host_runtime::declarative::CommandContribution;
+
+        let scratch = Scratch::new("prepared-cross-kind");
+        let mut contributed = contributed(Vec::new(), TrustLevel::Builtin);
+        contributed.commands = vec![CommandContribution {
+            id: ferris_sdk::types::ContributionId::parse("echo").expect("command id"),
+            description: "Conflicting command".to_string(),
+            template: "run".to_string(),
+        }];
+        let result = PreparedBshContributions::prepare(
+            ferris_sdk::Generation::new(contributed.extension.clone()),
+            &contributed,
+            policy(&scratch),
+            EventBus::new(),
+            None,
+        );
+        assert!(matches!(
+            result,
+            Err(PreparedBshContributionsError::DuplicatePublicName {
+                first_kind: "tool",
+                second_kind: "command",
+                ..
+            })
+        ));
+    }
+
     #[tokio::test]
     async fn prepared_candidate_does_not_mutate_live_host_surfaces_and_starts_closed() {
         let scratch = Scratch::new("prepared-private");
@@ -1948,14 +1975,15 @@ mod tests {
             policy,
             EventBus::new(),
             Some(workspace),
-        ).expect("candidate");
+        )
+        .expect("candidate");
         let records = candidate.agent.conditional_prompts();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].kind, "prompt");
         assert_eq!(records[0].text, "Prompt body");
         assert_eq!(records[1].kind, "context");
         assert_eq!(records[1].text, "Context body");
-        assert_eq!(records[1].scope, vec!["docs/**/*.md"]);
+        assert_eq!(records[1].scope, vec!["docs/**/*.md".to_string()]);
     }
 
     /// A prompt contribution is stored as task-scoped metadata, not appended
