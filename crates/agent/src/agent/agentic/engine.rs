@@ -144,11 +144,26 @@ impl Agent {
     /// Prepare context with tools and skills populated from the agent's state.
     /// Shared by react() and stream() to avoid code duplication.
     pub(super) fn prepare_context(&self) -> AgentReactContext {
-        let mut context = AgentReactContext::new(self.config.name.clone());
-        self.fill_model_tools(&mut context);
+        self.prepare_context_for_view(None)
+    }
 
-        if !self.skill_search() {
-            context.skills = self.model_skills();
+    /// Prepare model context from one immutable request view when present.
+    pub(super) fn prepare_context_for_view(
+        &self,
+        request_view: Option<&super::contributions::AgentRequestView>,
+    ) -> AgentReactContext {
+        let mut context = AgentReactContext::new(self.config.name.clone());
+        self.fill_model_tools_for_view(&mut context, request_view);
+
+        let skill_search = request_view.map_or_else(
+            || self.skill_search(),
+            |view| self.skill_search_for_view(view),
+        );
+        if !skill_search {
+            context.skills = request_view.map_or_else(
+                || self.model_skills(),
+                |view| self.model_skills_for_view(view),
+            );
         }
 
         context
@@ -156,7 +171,18 @@ impl Agent {
 
     /// Set the model-facing tool array for the CURRENT turn.
     pub(super) fn fill_model_tools(&self, context: &mut AgentReactContext) {
-        context.tools = self.model_tools();
+        self.fill_model_tools_for_view(context, None);
+    }
+
+    pub(super) fn fill_model_tools_for_view(
+        &self,
+        context: &mut AgentReactContext,
+        request_view: Option<&super::contributions::AgentRequestView>,
+    ) {
+        context.tools = request_view.map_or_else(
+            || self.model_tools(),
+            |view| self.model_tools_for_view(view),
+        );
 
         let conversation = self.classified_action_intent() == Some(ActionIntent::Unknown);
         if !conversation && offers_web_search(self.config.web_search, &self.config.api_mode) {
@@ -165,7 +191,11 @@ impl Agent {
 
         // The discovery search is already part of model_tools when anything is
         // withheld; only the skill search is added here.
-        if self.skill_search() {
+        let skill_search = request_view.map_or_else(
+            || self.skill_search(),
+            |view| self.skill_search_for_view(view),
+        );
+        if skill_search {
             context
                 .tools
                 .push(super::discovery::find_skill_definition());
@@ -176,8 +206,98 @@ impl Agent {
     }
 
     /// Build a ReActEngine with the standard adapter stack (LLM, tools, skills).
-    /// Shared by react(), run_simple(), and stream() to avoid duplicating adapter construction.
+    /// Request-view engines are always fresh: their Ferris adapters and skill
+    /// resolvers are bound to one pinned revision and are never cached.
     fn build_react_engine(&self) -> Result<ReActEngine<AgentReActApp>, AgentError> {
+        self.build_react_engine_for_view(None)
+    }
+
+    fn build_react_engine_for_view(
+        &self,
+        request_view: Option<&super::contributions::AgentRequestView>,
+    ) -> Result<ReActEngine<AgentReActApp>, AgentError> {
+        let request_live_tools = if let Some(view) = request_view {
+            let mut tools = view.legacy_tools().cloned().unwrap_or_else(|| {
+                self.live_tools
+                    .read()
+                    .map(|live| live.clone())
+                    .unwrap_or_else(|_| ToolRegistry::new())
+            });
+            for contribution in view.snapshot().tools() {
+                let name = contribution.name();
+                if self.registry.as_deref().is_some_and(|registry| {
+                    registry.get(name).is_some() || registry.get_async(name).is_some()
+                }) {
+                    return Err(AgentError::Session(format!(
+                        "Ferris tool '{name}' collides with a base Agent tool"
+                    )));
+                }
+                tools
+                    .register_async(Arc::clone(contribution.dispatch()))
+                    .map_err(|error| {
+                        AgentError::Session(format!(
+                            "could not bind Ferris tool '{name}' to request revision {}: {error}",
+                            view.snapshot().revision().get()
+                        ))
+                    })?;
+            }
+            Arc::new(std::sync::RwLock::new(tools))
+        } else {
+            Arc::clone(&self.live_tools)
+        };
+        let request_live_skills = if let Some(view) = request_view {
+            let mut skills = view.legacy_skills().map_or_else(
+                || {
+                    self.live_skills
+                        .read()
+                        .map(|live| live.clone())
+                        .unwrap_or_default()
+                },
+                |skills| skills.to_vec(),
+            );
+            skills.extend(view.snapshot().skills().iter().cloned());
+            Arc::new(std::sync::RwLock::new(skills))
+        } else {
+            Arc::clone(&self.live_skills)
+        };
+        let skill_search = request_view.map_or_else(
+            || self.skill_search(),
+            |view| self.skill_search_for_view(view),
+        );
+        let model_skills = request_view.map_or_else(
+            || self.model_skills(),
+            |view| self.model_skills_for_view(view),
+        );
+        let request_admission = request_view.map(|view| self.tool_admission_for_view(view));
+        let request_schema_withheld = request_admission.as_ref().map_or_else(
+            || Arc::clone(&self.schema_withheld),
+            |admission| {
+                Arc::new(std::sync::RwLock::new(admission.withheld_set()))
+            },
+        );
+        let request_registry_view = if request_view.is_some() {
+            Arc::new(std::sync::RwLock::new(
+                self.registry_view
+                    .read()
+                    .map(|view| view.clone())
+                    .unwrap_or(None),
+            ))
+        } else {
+            Arc::clone(&self.registry_view)
+        };
+        let has_deferred_tools = request_view.map_or_else(
+            || self.has_deferred_tools(),
+            |view| {
+                self.initial_tool_scope.is_some()
+                    || !self.policy_withheld_names_for_view(view).is_empty()
+                    || request_admission.as_ref().is_some_and(|admission| admission.has_withheld())
+                    || view
+                        .snapshot()
+                        .tools()
+                        .iter()
+                        .any(|tool| self.is_deferred_tool(tool.name()))
+            },
+        );
         let react_llm = self.llm.clone().as_dyn();
 
         let app = AgentReActApp::new(
@@ -245,7 +365,7 @@ impl Agent {
             }
         }
 
-        if let Ok(live) = self.live_tools.read() {
+        if let Ok(live) = request_live_tools.read() {
             let build_owns = |name: &str| {
                 self.registry.as_deref().is_some_and(|registry| {
                     registry.get(name).is_some() || registry.get_async(name).is_some()
@@ -274,16 +394,16 @@ impl Agent {
             }
         }
 
-        if self.has_deferred_tools() {
+        if has_deferred_tools {
             let withheld = super::discovery::Withheld::new(
                 self.deferred_tools.clone(),
                 self.deferred_prefixes.clone(),
             )
-            .with_budget(Arc::clone(&self.schema_withheld));
+            .with_budget(Arc::clone(&request_schema_withheld));
             let find = super::discovery::find_tool(
                 self.registry.clone(),
-                Arc::clone(&self.live_tools),
-                Arc::clone(&self.registry_view),
+                Arc::clone(&request_live_tools),
+                Arc::clone(&request_registry_view),
                 withheld,
             );
             builder = builder.with_tool(ToolVariant::Sync(Box::new(ExtensibleToolAdapter::new(
@@ -294,9 +414,9 @@ impl Agent {
             ))));
         }
 
-        if self.skill_search() {
+        if skill_search {
             let search =
-                super::discovery::find_skill(self.skills.clone(), Arc::clone(&self.live_skills));
+                super::discovery::find_skill(self.skills.clone(), Arc::clone(&request_live_skills));
             builder = builder.with_tool(ToolVariant::Sync(Box::new(ExtensibleToolAdapter::new(
                 Arc::new(search),
                 self.plugins.clone(),
@@ -305,7 +425,6 @@ impl Agent {
             ))));
         }
 
-        let model_skills = self.model_skills();
         if !model_skills.is_empty() {
             let load_skill_tool = Arc::new(FunctionTool::new(
                 "load_skill",
@@ -322,7 +441,7 @@ impl Agent {
                 }),
                 {
                     let base = self.skills.clone();
-                    let live = Arc::clone(&self.live_skills);
+                    let live = Arc::clone(&request_live_skills);
                     let runtime = Arc::clone(&self.skill_runtime);
                     let tune_slot = Arc::clone(&self.loaded_skill_tune);
                     let policy = Arc::clone(&self.generation_policy);
@@ -403,13 +522,22 @@ impl Agent {
     }
 
     /// Compose the system prompt for a run, appending recalled memories.
-    async fn assemble_for(&self, task: &Content, tools: &[react::llm::LlmTool]) -> PromptAssembly {
-        // One assembly per task: the inject event and the request share it, so
-        // the memory recall is not paid twice on the same turn.
+    async fn assemble_for(
+        &self,
+        task: &Content,
+        tools: &[react::llm::LlmTool],
+        request_view: Option<&super::contributions::AgentRequestView>,
+    ) -> PromptAssembly {
+        // The cache identity includes the host-supplied contribution revision;
+        // a concurrent publication cannot reuse another turn's prompt.
         let task_key = task.retrieval_text().unwrap_or_default();
+        let revision = request_view.map(|view| view.snapshot().revision());
+        let request_id = request_view.map(|view| view.request_id());
         if let Ok(cache) = self.system_prompt_cache.lock()
-            && let Some((key, assembly)) = cache.as_ref()
+            && let Some((key, cached_revision, cached_request_id, assembly)) = cache.as_ref()
             && *key == task_key
+            && *cached_revision == revision
+            && *cached_request_id == request_id
         {
             return assembly.clone();
         }
@@ -429,7 +557,16 @@ impl Agent {
                 opened
             }
         };
-        if let Ok(prompts) = self.live_prompts.read() {
+        if let Some(view) = request_view {
+            if let Some(prompts) = view.legacy_prompts() {
+                for prompt in prompts {
+                    push_paragraph(&mut base, prompt);
+                }
+            }
+            for prompt in view.snapshot().prompt_fragments() {
+                push_paragraph(&mut base, prompt);
+            }
+        } else if let Ok(prompts) = self.live_prompts.read() {
             for prompt in prompts.iter() {
                 push_paragraph(&mut base, prompt);
             }
@@ -451,7 +588,7 @@ impl Agent {
             memory,
         };
         if let Ok(mut cache) = self.system_prompt_cache.lock() {
-            *cache = Some((task_key, assembly.clone()));
+            *cache = Some((task_key, revision, request_id, assembly.clone()));
         }
         assembly
     }
@@ -474,7 +611,21 @@ impl Agent {
             *cache = None;
         }
         let context = self.prepare_context();
-        self.assemble_for(task, context.tools.as_slice()).await
+        self.assemble_for(task, context.tools.as_slice(), None).await
+    }
+
+    /// Assemble the prompt from the same request-pinned contribution revision
+    /// that will be used by the stream and every tool dispatch in the turn.
+    pub async fn assemble_prompt_for_view(
+        &self,
+        task: &Content,
+        view: &super::contributions::AgentRequestView,
+    ) -> PromptAssembly {
+        if let Ok(mut cache) = self.system_prompt_cache.lock() {
+            *cache = None;
+        }
+        let context = self.prepare_context_for_view(Some(view));
+        self.assemble_for(task, context.tools.as_slice(), Some(view)).await
     }
 
     /// Run the agent using ReAct engine. Uses the agent's existing session
@@ -539,7 +690,7 @@ impl Agent {
             .expect("a prepared context for this run")
             .tools
             .clone();
-        let assembled = self.assemble_for(&task_content, &tools).await;
+        let assembled = self.assemble_for(&task_content, &tools, None).await;
         let system_prompt = assembled.system_prompt.clone();
         // system_prompt_for can add a discovery tool (load_skill); snapshot the
         // FINAL array so the typed request and adapter see the same set (#427).
@@ -909,36 +1060,69 @@ impl Agent {
         &self,
         task: impl Into<Content>,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamToken, AgentError>> + Send + '_>> {
+        self.stream_with_optional_view(task, None)
+    }
+
+    /// Stream one logical turn against a host-pinned contribution revision.
+    /// The request view is held by the returned stream until it is completed or dropped.
+    pub fn stream_with_view(
+        &self,
+        task: impl Into<Content>,
+        request_view: Option<super::contributions::AgentRequestView>,
+    ) -> Pin<Box<dyn Stream<Item = Result<StreamToken, AgentError>> + Send + '_>> {
+        self.stream_with_optional_view(task, request_view)
+    }
+
+    fn stream_with_optional_view(
+        &self,
+        task: impl Into<Content>,
+        request_view: Option<super::contributions::AgentRequestView>,
+    ) -> Pin<Box<dyn Stream<Item = Result<StreamToken, AgentError>> + Send + '_>> {
         let task_content = task.into();
         self.reset_skill_runtime();
 
-        let cached_engine = {
-            let mut cache = self.engine_cache.lock().unwrap();
-            cache.take()
-        };
-        let engine = match cached_engine {
-            Some(e) => e,
-            None => match self.build_react_engine() {
-                Ok(e) => e,
-                Err(e) => {
+        let engine = if let Some(view) = request_view.as_ref() {
+            match self.build_react_engine_for_view(Some(view)) {
+                Ok(engine) => engine,
+                Err(error) => {
                     return Box::pin(async_stream::stream! {
-                        yield Err(e);
+                        yield Err(error);
                     });
                 }
-            },
+            }
+        } else {
+            let cached_engine = {
+                let mut cache = self.engine_cache.lock().unwrap();
+                cache.take()
+            };
+            match cached_engine {
+                Some(engine) => engine,
+                None => match self.build_react_engine() {
+                    Ok(engine) => engine,
+                    Err(error) => {
+                        return Box::pin(async_stream::stream! {
+                            yield Err(error);
+                        });
+                    }
+                },
+            }
         };
 
-        let cached_context = {
-            let mut cache = self.context_cache.lock().unwrap();
-            cache.take()
-        };
-        let mut context = match cached_context {
-            Some(c) => c,
-            None => self.prepare_context(),
+        let mut context = if let Some(view) = request_view.as_ref() {
+            self.prepare_context_for_view(Some(view))
+        } else {
+            let cached_context = {
+                let mut cache = self.context_cache.lock().unwrap();
+                cache.take()
+            };
+            match cached_context {
+                Some(context) => context,
+                None => self.prepare_context(),
+            }
         };
         // Refresh the array for THIS turn's intent: the cached context may come
         // from a turn with a different scope (issue #435).
-        self.fill_model_tools(&mut context);
+        self.fill_model_tools_for_view(&mut context, request_view.as_ref());
 
         // Snapshot engine counters before the run so the values stored for
         // this stream describe this run, not the engine's whole lifetime.
@@ -973,7 +1157,7 @@ impl Agent {
             }
 
             let assembled = self
-                .assemble_for(&task_content, context.tools.as_slice())
+                .assemble_for(&task_content, context.tools.as_slice(), request_view.as_ref())
                 .await;
             let system_prompt = assembled.system_prompt.clone();
             let prompt_text = task_content.as_text().unwrap_or_default().to_string();
@@ -1105,11 +1289,11 @@ impl Agent {
                 self.hooks.trigger_all(HookEvent::OnComplete, ctx).await;
             }
 
-            {
+            // A request-view engine owns adapters for one exact contribution
+            // revision. Never return it to the cross-turn engine cache.
+            if request_view.is_none() {
                 let mut cache = self.engine_cache.lock().unwrap();
                 *cache = Some(engine);
-            }
-            {
                 let mut cache = self.context_cache.lock().unwrap();
                 *cache = Some(context);
             }
@@ -1131,6 +1315,68 @@ mod web_tool_tests {
     /// only from a call-time decision: a preset with `web_search = false`
     /// builds an agent whose request names no `web_search`, so the provider is
     /// never offered it.
+    struct RequestViewTool;
+
+    #[async_trait::async_trait]
+    impl react::tool::registry::AsyncTool for RequestViewTool {
+        fn name(&self) -> &str {
+            "request_view_tool"
+        }
+
+        fn description(&self) -> String {
+            "A tool present only in the pinned request view".to_string()
+        }
+
+        async fn run(
+            &self,
+            _input: &serde_json::Value,
+        ) -> Result<serde_json::Value, react::tool::ToolError> {
+            Ok(serde_json::Value::Null)
+        }
+
+        fn json_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+    }
+
+    #[test]
+    fn request_view_stream_builds_fresh_adapters_and_keeps_cached_engine_separate() {
+        use super::super::contributions::{
+            AgentContributionRevision, AgentContributionSnapshot, AgentRequestView,
+            AgentToolContribution,
+        };
+        use std::sync::Arc;
+
+        let agent = Agent::from_config(AgentConfig::default());
+        let snapshot = AgentContributionSnapshot::try_new(
+            AgentContributionRevision::new(31),
+            vec![AgentToolContribution::new(Arc::new(RequestViewTool))],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("request snapshot");
+        let view = AgentRequestView::new(Arc::new(snapshot), Arc::new(()));
+
+        let context = agent.prepare_context_for_view(Some(&view));
+        assert!(context.tools.iter().any(|tool| tool.name == "request_view_tool"));
+        agent
+            .build_react_engine_for_view(Some(&view))
+            .expect("fresh engine with request-view adapter");
+
+        let cached = agent.build_react_engine().expect("legacy cached engine");
+        *agent.engine_cache.lock().expect("engine cache") = Some(cached);
+        let stream = agent.stream_with_view(
+            react::llm::Content::text("use the request view"),
+            Some(view),
+        );
+        assert!(
+            agent.engine_cache.lock().expect("engine cache").is_some(),
+            "a pinned turn must not take or overwrite the cross-turn cached engine"
+        );
+        drop(stream);
+    }
+
     #[test]
     fn web_search_false_withdraws_the_hosted_tool_from_the_request() {
         let with_search = Agent::from_config(AgentConfig {
