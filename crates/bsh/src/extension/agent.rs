@@ -1941,7 +1941,11 @@ mod tests {
         assert_eq!(request.revision(), 1);
         assert_eq!(request.agent().revision().get(), 1);
 
-        let retired = second_commit.retired.expect("old generation retired");
+        let retired = second_commit
+            .retired
+            .into_iter()
+            .next()
+            .expect("old generation retired");
         assert_eq!(retired.generation_id(), first_id);
         assert!(!retired.is_drained());
         assert!(!retired.finalize_if_drained());
@@ -2008,26 +2012,57 @@ mod tests {
     }
 
     #[test]
-    fn request_view_pins_all_generations_visible_at_one_root_revision() {
+    fn request_view_pins_all_generations_from_one_atomic_batch_revision() {
         let scratch = Scratch::new("publication-multiple-generations");
         let root = crate::extension::publication::PublishedContributionRoot::new();
         let first = prepared_candidate(&scratch, &contributed(Vec::new(), TrustLevel::Builtin));
-        root.publish(0, first).expect("first publish");
 
         let mut second_contributed = contributed(Vec::new(), TrustLevel::Builtin);
         second_contributed.extension =
             ExtensionId::parse("com.example.other").expect("second extension id");
         let second = prepared_candidate(&scratch, &second_contributed);
         let second_id = second.generation_id();
-        root.publish(1, second).expect("second extension publish");
+        let commit = root
+            .publish_batch(0, vec![first, second])
+            .expect("atomic activation batch");
+
+        assert_eq!(commit.snapshot.revision(), 1);
+        assert_eq!(commit.snapshot.agent().revision().get(), 1);
+        assert_eq!(commit.snapshot.agent().tools().len(), 2);
+        assert_eq!(commit.snapshot.generation_ids().count(), 2);
 
         let request = root.acquire_request().expect("request view");
-        assert_eq!(request.revision(), 2);
+        assert_eq!(request.revision(), 1);
         assert_eq!(request.pinned_generations().count(), 2);
-        assert_eq!(request.agent().revision().get(), 2);
+        assert_eq!(request.agent().revision().get(), 1);
         assert_eq!(request.commands().len(), 0);
         assert_eq!(request.panels().len(), 0);
         assert!(request.pinned_generations().any(|id| id == second_id));
+    }
+
+    #[test]
+    fn failed_batch_reservation_does_not_publish_or_reserve_other_candidates() {
+        let scratch = Scratch::new("publication-batch-failure");
+        let root = crate::extension::publication::PublishedContributionRoot::new();
+        let first = prepared_candidate(&scratch, &contributed(Vec::new(), TrustLevel::Builtin));
+        let first_id = first.generation_id();
+
+        let mut second_contributed = contributed(Vec::new(), TrustLevel::Builtin);
+        second_contributed.extension =
+            ExtensionId::parse("com.example.other").expect("second extension id");
+        let second = prepared_candidate(&scratch, &second_contributed);
+        second.abort();
+
+        assert!(matches!(
+            root.publish_batch(0, vec![Arc::clone(&first), second]),
+            Err(crate::extension::publication::PublicationError::CandidateNotPrepared(_))
+        ));
+        assert_eq!(root.snapshot().revision(), 0);
+        assert!(first.is_prepared());
+
+        let commit = root.publish(0, first).expect("first candidate remains usable");
+        assert_eq!(commit.snapshot.revision(), 1);
+        assert_eq!(commit.snapshot.generation_ids().collect::<Vec<_>>(), vec![first_id]);
     }
 
     #[test]
