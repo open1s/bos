@@ -378,7 +378,7 @@ impl RetiredGeneration {
     }
 
     pub(crate) fn is_drained(&self) -> bool {
-        self.candidate.generation.is_drained()
+        self.candidate.generation.is_drained() && self.candidate.calls_drained()
     }
 
     /// Finalize candidate-owned adapters only after all request pins are gone.
