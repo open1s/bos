@@ -309,6 +309,56 @@ pub struct SkillContent {
     pub skill_dir: PathBuf,
 }
 
+
+/// A strict candidate Skill load failed. No partial candidate is returned.
+#[derive(Debug, thiserror::Error)]
+pub enum StrictSkillLoadError {
+    /// Filesystem enumeration or content access failed.
+    #[error("could not read {path}: {source}")]
+    Io {
+        /// The path being accessed.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A manifest failed validation.
+    #[error("invalid skill manifest {path}: {source}")]
+    Metadata {
+        /// The invalid manifest.
+        path: PathBuf,
+        /// Validation failure.
+        #[source]
+        source: SkillMetadataError,
+    },
+    /// Two directories declared the same public Skill name.
+    #[error("duplicate skill name '{name}' in {first_path} and {second_path}")]
+    DuplicateName {
+        /// Conflicting Skill name.
+        name: String,
+        /// First path in deterministic directory order.
+        first_path: PathBuf,
+        /// Later conflicting path.
+        second_path: PathBuf,
+    },
+    /// A path changed after metadata parsing but before candidate capture.
+    #[error("skill manifest changed while staging {path}: expected {expected}, found {actual}")]
+    Changed {
+        /// Changed manifest.
+        path: PathBuf,
+        /// Digest observed during metadata parsing.
+        expected: String,
+        /// Digest observed during candidate capture.
+        actual: String,
+    },
+    /// Symlinks are not accepted in the strict candidate directory.
+    #[error("symlink is not allowed in strict skill staging: {0}")]
+    Symlink(PathBuf),
+    /// SKILL.md exists but is not a regular file.
+    #[error("skill manifest is not a regular file: {0}")]
+    NotRegularFile(PathBuf),
+}
+
 /// Skill loader - discovers and loads skills from filesystem
 pub struct SkillLoader {
     skills_dir: PathBuf,
@@ -322,6 +372,118 @@ impl SkillLoader {
             skills_dir,
             discovered: std::collections::HashMap::new(),
         }
+    }
+
+    /// Load every Skill under a directory as an unpublished, immutable candidate.
+    ///
+    /// Unlike discover(), this path is fail-closed: directory enumeration,
+    /// manifest parsing, duplicate names and content changes abort the whole load.
+    /// It does not mutate an Agent or any live Skill overlay.
+    pub fn load_directory_strict(
+        skills_dir: impl AsRef<Path>,
+    ) -> Result<Vec<SkillContent>, StrictSkillLoadError> {
+        let root = skills_dir.as_ref();
+        let entries = std::fs::read_dir(root).map_err(|source| StrictSkillLoadError::Io {
+            path: root.to_path_buf(),
+            source,
+        })?;
+
+        let mut directories = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|source| StrictSkillLoadError::Io {
+                path: root.to_path_buf(),
+                source,
+            })?;
+            let path = entry.path();
+            let file_type = entry.file_type().map_err(|source| StrictSkillLoadError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            if file_type.is_symlink() {
+                return Err(StrictSkillLoadError::Symlink(path));
+            }
+            if file_type.is_dir() {
+                directories.push(path);
+            }
+        }
+        directories.sort();
+
+        let mut names = std::collections::BTreeMap::<String, PathBuf>::new();
+        let mut skills = Vec::with_capacity(directories.len());
+        for skill_dir in directories {
+            let manifest = skill_dir.join("SKILL.md");
+            let file_type = match std::fs::symlink_metadata(&manifest) {
+                Ok(metadata) => metadata.file_type(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(StrictSkillLoadError::Io {
+                        path: manifest,
+                        source,
+                    });
+                }
+            };
+            if file_type.is_symlink() {
+                return Err(StrictSkillLoadError::Symlink(manifest));
+            }
+            if !file_type.is_file() {
+                return Err(StrictSkillLoadError::NotRegularFile(manifest));
+            }
+
+            let metadata = Self::parse_metadata_checked(&manifest).map_err(|source| {
+                StrictSkillLoadError::Metadata {
+                    path: manifest.clone(),
+                    source,
+                }
+            })?;
+            if let Some(first_path) = names.get(&metadata.name) {
+                return Err(StrictSkillLoadError::DuplicateName {
+                    name: metadata.name,
+                    first_path: first_path.clone(),
+                    second_path: manifest,
+                });
+            }
+            names.insert(metadata.name.clone(), manifest.clone());
+
+            // Re-read after metadata parsing and compare the exact bytes. This
+            // prevents a candidate from pairing metadata with a changed body.
+            let bytes = std::fs::read(&manifest).map_err(|source| StrictSkillLoadError::Io {
+                path: manifest.clone(),
+                source,
+            })?;
+            if bytes.len() > MAX_SKILL_BYTES {
+                return Err(StrictSkillLoadError::Metadata {
+                    path: manifest.clone(),
+                    source: SkillMetadataError::TooLarge {
+                        limit: MAX_SKILL_BYTES,
+                        actual: bytes.len(),
+                    },
+                });
+            }
+            let actual_digest = digest_bytes(&bytes);
+            if actual_digest != metadata.digest {
+                return Err(StrictSkillLoadError::Changed {
+                    path: manifest,
+                    expected: metadata.digest,
+                    actual: actual_digest,
+                });
+            }
+            let content = String::from_utf8(bytes).map_err(|_| {
+                StrictSkillLoadError::Metadata {
+                    path: manifest.clone(),
+                    source: SkillMetadataError::Frontmatter(
+                        "manifest is not valid UTF-8".to_string(),
+                    ),
+                }
+            })?;
+            skills.push(SkillContent {
+                metadata,
+                instructions: Self::extract_body(&content),
+                skill_dir,
+            });
+        }
+
+        skills.sort_by(|left, right| left.metadata.name.cmp(&right.metadata.name));
+        Ok(skills)
     }
 
     /// Discover skills in the skills directory.
@@ -875,4 +1037,88 @@ mod tests {
         ));
         drop(dir);
     }
+    #[test]
+    fn strict_skill_loading_returns_complete_sorted_immutable_content() {
+        let root = tempfile::tempdir().expect("root");
+        for (directory, name, body) in [
+            ("z-skill", "zeta", "Z body."),
+            ("a-skill", "alpha", "A body."),
+        ] {
+            let skill_dir = root.path().join(directory);
+            std::fs::create_dir_all(&skill_dir).expect("skill dir");
+            std::fs::write(
+                skill_dir.join("SKILL.md"),
+                format!("---\\nname: {name}\\ndescription: {name} skill\\n---\\n{body}"),
+            )
+            .expect("manifest");
+        }
+
+        let skills = SkillLoader::load_directory_strict(root.path()).expect("strict load");
+        assert_eq!(
+            skills.iter().map(|skill| skill.metadata.name.as_str()).collect::<Vec<_>>(),
+            vec!["alpha", "zeta"]
+        );
+        assert_eq!(skills[0].instructions, "A body.");
+        assert_eq!(skills[1].instructions, "Z body.");
+    }
+
+    #[test]
+    fn strict_skill_loading_rejects_duplicate_names_instead_of_overwriting() {
+        let root = tempfile::tempdir().expect("root");
+        for directory in ["one", "two"] {
+            let skill_dir = root.path().join(directory);
+            std::fs::create_dir_all(&skill_dir).expect("skill dir");
+            std::fs::write(
+                skill_dir.join("SKILL.md"),
+                "---\\nname: duplicate\\ndescription: duplicate skill\\n---\\nBody.",
+            )
+            .expect("manifest");
+        }
+
+        assert!(matches!(
+            SkillLoader::load_directory_strict(root.path()),
+            Err(super::StrictSkillLoadError::DuplicateName { name, .. }) if name == "duplicate"
+        ));
+    }
+
+    #[test]
+    fn strict_skill_loading_fails_on_invalid_or_oversized_manifests() {
+        let root = tempfile::tempdir().expect("root");
+        let invalid = root.path().join("invalid");
+        std::fs::create_dir_all(&invalid).expect("invalid dir");
+        std::fs::write(invalid.join("SKILL.md"), b"---\\nname: invalid\\ndescription: \\xff\\n---")
+            .expect("invalid bytes");
+        assert!(matches!(
+            SkillLoader::load_directory_strict(root.path()),
+            Err(super::StrictSkillLoadError::Metadata { .. })
+        ));
+
+        let oversized_root = tempfile::tempdir().expect("oversized root");
+        let oversized = oversized_root.path().join("oversized");
+        std::fs::create_dir_all(&oversized).expect("oversized dir");
+        std::fs::write(
+            oversized.join("SKILL.md"),
+            vec![b'a'; super::MAX_SKILL_BYTES + 1],
+        )
+        .expect("oversized manifest");
+        assert!(matches!(
+            SkillLoader::load_directory_strict(oversized_root.path()),
+            Err(super::StrictSkillLoadError::Metadata {
+                source: SkillMetadataError::TooLarge { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn strict_skill_loading_rejects_a_non_directory_root() {
+        let root = tempfile::tempdir().expect("root");
+        let file = root.path().join("not-a-directory");
+        std::fs::write(&file, "file").expect("file");
+        assert!(matches!(
+            SkillLoader::load_directory_strict(&file),
+            Err(super::StrictSkillLoadError::Io { .. })
+        ));
+    }
+
 }
