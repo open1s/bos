@@ -279,7 +279,6 @@ fn missing_port(name: &str) -> ExtError {
 /// Host sink that installs agent contributions for the manager.
 pub(crate) struct HostContributionSink {
     bundles: std::sync::Mutex<std::collections::HashMap<String, super::agent::Contributed>>,
-    leases: std::sync::Mutex<std::collections::HashMap<String, super::agent::ContributionLease>>,
     candidates: std::sync::Mutex<
         std::collections::HashMap<ferris_sdk::GenerationId, Arc<super::agent::PreparedBshContributions>>,
     >,
@@ -300,7 +299,6 @@ impl HostContributionSink {
     ) -> Self {
         Self {
             bundles: std::sync::Mutex::new(std::collections::HashMap::new()),
-            leases: std::sync::Mutex::new(std::collections::HashMap::new()),
             candidates: std::sync::Mutex::new(std::collections::HashMap::new()),
             infos: std::sync::Mutex::new(std::collections::HashMap::new()),
             root,
@@ -336,13 +334,6 @@ impl HostContributionSink {
             .and_then(|mut candidates| candidates.remove(&generation))
     }
 
-    /// Clone the host lease for legacy direct-install bookkeeping.
-    pub(crate) fn lease(&self, extension: &str) -> Option<super::agent::ContributionLease> {
-        self.leases
-            .lock()
-            .ok()
-            .and_then(|leases| leases.get(extension).cloned())
-    }
 }
 
 struct PreparedCandidateLease {
@@ -398,50 +389,16 @@ impl ferris_sdk::ContributionLease for PreparedCandidateLease {
 impl ferris_sdk::ContributionSink for HostContributionSink {
     async fn apply(
         &self,
-        extension: &str,
+        _extension: &str,
         _contributions: Vec<ferris_sdk::Contribution>,
-        agent: &mut (dyn std::any::Any + Send),
-        registry: &mut (dyn std::any::Any + Send),
+        _agent: &mut (dyn std::any::Any + Send),
+        _registry: &mut (dyn std::any::Any + Send),
     ) -> Result<Box<dyn ferris_sdk::ContributionLease>, ExtError> {
-        let agent = agent
-            .downcast_mut::<::agent::Agent>()
-            .ok_or_else(|| ExtError {
-                code: ferris_sdk::ErrorCode::Contribution,
-                message: "host sink expected an agent".to_string(),
-                details: serde_json::Value::Null,
-            })?;
-        let registry = registry
-            .downcast_mut::<::agent::plugins::PluginRegistry>()
-            .ok_or_else(|| ExtError {
-                code: ferris_sdk::ErrorCode::Contribution,
-                message: "host sink expected a plugin registry".to_string(),
-                details: serde_json::Value::Null,
-            })?;
-        let bundle = self
-            .bundles
-            .lock()
-            .ok()
-            .and_then(|mut bundles| bundles.remove(extension))
-            .ok_or_else(|| ExtError {
-                code: ferris_sdk::ErrorCode::Contribution,
-                message: format!("no host bundle for {extension}"),
-                details: serde_json::Value::Null,
-            })?;
-        let (info, lease) = super::agent::install_with_lease(
-            agent,
-            registry,
-            &bundle,
-            Arc::clone(&self.policy),
-            Arc::clone(&self.events),
-            self.workspace.clone(),
-        );
-        if let Ok(mut infos) = self.infos.lock() {
-            infos.insert(extension.to_string(), info);
-        }
-        if let Ok(mut leases) = self.leases.lock() {
-            leases.insert(extension.to_string(), lease.clone());
-        }
-        Ok(Box::new(lease))
+        Err(ExtError {
+            code: ferris_sdk::ErrorCode::Contribution,
+            message: "BSH Ferris activation requires the manager-owned generation-aware sink hook".to_string(),
+            details: serde_json::Value::Null,
+        })
     }
 
     /// Stage contributions against the manager's exact generation identity.
