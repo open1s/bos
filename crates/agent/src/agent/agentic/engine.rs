@@ -150,7 +150,7 @@ impl Agent {
     /// Prepare model context from one immutable request view when present.
     pub(super) fn prepare_context_for_view(
         &self,
-        request_view: Option<&super::contributions::AgentRequestView>,
+        request_view: Option<&crate::agent::contributions::AgentRequestView>,
     ) -> AgentReactContext {
         let mut context = AgentReactContext::new(self.config.name.clone());
         self.fill_model_tools_for_view(&mut context, request_view);
@@ -177,7 +177,7 @@ impl Agent {
     pub(super) fn fill_model_tools_for_view(
         &self,
         context: &mut AgentReactContext,
-        request_view: Option<&super::contributions::AgentRequestView>,
+        request_view: Option<&crate::agent::contributions::AgentRequestView>,
     ) {
         context.tools = request_view.map_or_else(
             || self.model_tools(),
@@ -214,7 +214,7 @@ impl Agent {
 
     fn build_react_engine_for_view(
         &self,
-        request_view: Option<&super::contributions::AgentRequestView>,
+        request_view: Option<&crate::agent::contributions::AgentRequestView>,
     ) -> Result<ReActEngine<AgentReActApp>, AgentError> {
         let request_live_tools = if let Some(view) = request_view {
             let mut tools = view.legacy_tools().cloned().unwrap_or_else(|| {
@@ -383,7 +383,7 @@ impl Agent {
                 ));
                 builder = builder.with_tool(ToolVariant::Sync(tool_adapter));
             }
-            for name in live.async_tool_names() {
+            for name in live.list() {
                 if build_owns(&name) {
                     continue;
                 }
@@ -526,7 +526,7 @@ impl Agent {
         &self,
         task: &Content,
         tools: &[react::llm::LlmTool],
-        request_view: Option<&super::contributions::AgentRequestView>,
+        request_view: Option<&crate::agent::contributions::AgentRequestView>,
     ) -> PromptAssembly {
         // The cache identity includes the host-supplied contribution revision;
         // a concurrent publication cannot reuse another turn's prompt.
@@ -623,7 +623,7 @@ impl Agent {
     pub async fn assemble_prompt_for_view(
         &self,
         task: &Content,
-        view: &super::contributions::AgentRequestView,
+        view: &crate::agent::contributions::AgentRequestView,
     ) -> PromptAssembly {
         if let Ok(mut cache) = self.system_prompt_cache.lock() {
             *cache = None;
@@ -1080,7 +1080,7 @@ impl Agent {
     pub fn stream_with_view(
         &self,
         task: impl Into<Content>,
-        request_view: Option<super::contributions::AgentRequestView>,
+        request_view: Option<crate::agent::contributions::AgentRequestView>,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamToken, AgentError>> + Send + '_>> {
         self.stream_with_optional_view(task, request_view)
     }
@@ -1088,7 +1088,7 @@ impl Agent {
     fn stream_with_optional_view(
         &self,
         task: impl Into<Content>,
-        request_view: Option<super::contributions::AgentRequestView>,
+        request_view: Option<crate::agent::contributions::AgentRequestView>,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamToken, AgentError>> + Send + '_>> {
         let task_content = task.into();
         self.reset_skill_runtime();
