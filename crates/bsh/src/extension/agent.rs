@@ -1915,7 +1915,11 @@ mod tests {
                 actual: 1
             }
         ));
-        let invocation = stale_tool.run(&Value::Null).await;
+        let invocation = react::tool::registry::AsyncTool::run(
+            stale_tool.as_ref(),
+            &Value::Null,
+        )
+        .await;
         assert!(invocation.is_err(), "failed CAS must leave candidate closed");
         assert_eq!(root.snapshot().revision(), 1);
         assert!(!root.snapshot().generation_ids().any(|id| id == stale_id));
