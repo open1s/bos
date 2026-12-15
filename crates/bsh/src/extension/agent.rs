@@ -1118,7 +1118,10 @@ impl PreparedBshContributions {
             .collect::<Vec<_>>();
 
         let mut prompt_budget = 0usize;
-        let commands_for_prompts = commands.iter().map(|item| item.name.clone()).collect::<Vec<_>>();
+        let commands_for_prompts = commands
+            .iter()
+            .map(|item| item.name.clone())
+            .collect::<Vec<_>>();
         let mut prompt_records = Vec::new();
         for prompt in &contributed.prompts {
             if let Some(record) = append_prompt(
@@ -1173,7 +1176,11 @@ impl PreparedBshContributions {
 
         let metadata = PluginInfo {
             name: contributed.extension.as_str().to_string(),
-            tools: snapshot.tools().iter().map(|tool| tool.name().to_string()).collect(),
+            tools: snapshot
+                .tools()
+                .iter()
+                .map(|tool| tool.name().to_string())
+                .collect(),
             enabled: true,
             error: None,
         };
@@ -1795,11 +1802,14 @@ mod tests {
                 Err(PreparedBshContributionsError::DuplicatePublicName { .. })
             ));
         }
-        assert!(validate_public_name_claims(vec![
-            ("tool__one".to_string(), "tool"),
-            ("tool__two".to_string(), "command"),
-            ("tool__three".to_string(), "panel"),
-        ]).is_ok());
+        assert!(
+            validate_public_name_claims(vec![
+                ("tool__one".to_string(), "tool"),
+                ("tool__two".to_string(), "command"),
+                ("tool__three".to_string(), "panel"),
+            ])
+            .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -1816,7 +1826,7 @@ mod tests {
         )
         .expect("candidate");
 
-        let mut agent = agent::Agent::new(
+        let agent = agent::Agent::new(
             agent::AgentConfig::default(),
             Arc::new(agent::agent::agentic::LlmProvider::new()),
         );
@@ -1865,7 +1875,10 @@ mod tests {
         first.abort();
         assert!(first.calls.admit("first").await.is_none());
         let second_call = second.calls.admit("second").await;
-        assert!(second_call.is_some(), "aborting an older generation must not close its replacement");
+        assert!(
+            second_call.is_some(),
+            "aborting an older generation must not close its replacement"
+        );
         second.calls.finish("second");
         drop(second_call);
     }
@@ -1912,18 +1925,22 @@ mod tests {
             scope: vec!["docs/**/*.md".to_string()],
         }];
         let policy = policy(&scratch);
-        policy.grant(
-            contributed.extension.as_str(),
-            Capability::AgentPromptsProvide,
-            GrantScope::Any,
-            None,
-        ).expect("prompt grant");
-        policy.grant(
-            contributed.extension.as_str(),
-            Capability::AgentContextProvide,
-            GrantScope::Any,
-            None,
-        ).expect("context grant");
+        policy
+            .grant(
+                contributed.extension.as_str(),
+                Capability::AgentPromptsProvide,
+                GrantScope::Any,
+                None,
+            )
+            .expect("prompt grant");
+        policy
+            .grant(
+                contributed.extension.as_str(),
+                Capability::AgentContextProvide,
+                GrantScope::Any,
+                None,
+            )
+            .expect("context grant");
 
         let candidate = PreparedBshContributions::prepare(
             ferris_sdk::Generation::new(contributed.extension.clone()),
