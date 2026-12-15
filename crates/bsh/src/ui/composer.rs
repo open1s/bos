@@ -300,6 +300,7 @@ impl Shell {
         self.state.set_tools_schema(built.tools_schema_chars);
         self.state.set_persona_complete(built.persona_complete);
         self.state.set_policy(built.policy.clone());
+        self.refresh_extension_command_panel_projections(cx);
         cx.notify();
     }
 }
