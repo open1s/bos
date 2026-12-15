@@ -72,8 +72,8 @@ impl PublishedContributionRoot {
                 revision: 0,
                 generations: BTreeMap::new(),
                 agent,
-                commands: Arc::from([]),
-                panels: Arc::from([]),
+                commands: Vec::<agent::plugins::PluginCommand>::new().into(),
+                panels: Vec::<agent::plugins::UiPanel>::new().into(),
             })),
         }
     }
