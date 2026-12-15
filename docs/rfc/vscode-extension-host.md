@@ -29,6 +29,21 @@ It MUST NOT own or unconditionally terminate a process shared by other packages.
 
 The upstream-compatible host executes extension JavaScript, implements VS Code activation semantics and owns extension-host-side API objects and protocol endpoints. It is not a BSH Agent Runtime and does not own BSH sessions, tasks, approvals or durable state.
 
+### 2.4 Placement in the existing BSH process model
+
+The repository audit changes the integration placement from an abstract Runtime Host assumption into a concrete migration requirement:
+
+- The standalone `bsh host` already constructs `runtime::agent_exec::AgentExecutor`, which builds Agents through the shared `caps` assembly.
+- That assembly calls `extension::install_with_fibers`; `extension/host.rs` currently stores the Ferris ExtensionHost in a process-global `OnceLock`.
+- The TUI uses `RuntimeClient` to reach `bsh host`. The GUI's current `ui/shell.rs::spawn_turn` still builds an Agent and starts `Runner` in the GUI process.
+- Therefore GUI and TUI share code and durable state but do not yet share one live Ferris manager or one Agent process.
+
+**Target:** the Runtime Host process owns the Ferris ExtensionManager and VS Code Host Pool. The GUI and TUI are clients. The GUI remains the owner of GPUI and editor state; the Runtime Host must broker window-bound VS Code API calls to the owning GUI client through a typed, correlated reverse-request channel.
+
+The current Runtime Host `ServerFrame` contract does not yet provide that general reverse Workbench request/response mechanism. Add it as an explicit Application Contract extension before implementing QuickPick, InputBox, Webview or editor APIs. TUI must return a typed unsupported-capability result for UI APIs it cannot provide.
+
+Do not instantiate a second independent Ferris manager in the GUI and call that a shared Runtime Host. The first Headless PoC may run without GUI migration, but full GUI/TUI shared-session acceptance is blocked on moving GUI turn execution from its local `Runner` path to `RuntimeClient` (or proving an equivalent single execution authority).
+
 ## 3. Host profile and sharing key
 
 RSCode's audited implementation uses one Extension Host process per workbench window, with multiple extensions in that process. For BSH, the host profile must therefore include the owning workbench/window identity whenever the VS Code API state is window-specific. The Runtime Host owns and supervises these sessions; the GPUI thread remains the owner of actual window state.
