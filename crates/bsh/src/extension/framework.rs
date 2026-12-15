@@ -466,67 +466,7 @@ impl ferris_sdk::ContributionSink for HostContributionSink {
         }))
     }
 
-    /// Stage contributions against the manager's exact generation identity.
-    /// This path deliberately ignores the mutable Agent and PluginRegistry
-    /// arguments: publication happens once, after the full manager plan succeeds.
-    async fn apply_generation(
-        &self,
-        generation: ferris_sdk::Generation,
-        extension: &str,
-        _contributions: Vec<ferris_sdk::Contribution>,
-        _agent: &mut (dyn std::any::Any + Send),
-        _registry: &mut (dyn std::any::Any + Send),
-    ) -> Result<Box<dyn ferris_sdk::ContributionLease>, ExtError> {
-        if generation.extension().as_str() != extension {
-            return Err(ExtError {
-                code: ferris_sdk::ErrorCode::Contribution,
-                message: format!("manager generation belongs to {}, not {extension}", generation.extension()),
-                details: serde_json::Value::Null,
-            });
-        }
-        let bundle = self
-            .bundles
-            .lock()
-            .ok()
-            .and_then(|mut bundles| bundles.remove(extension))
-            .ok_or_else(|| ExtError {
-                code: ferris_sdk::ErrorCode::Contribution,
-                message: format!("no host bundle for {extension}"),
-                details: serde_json::Value::Null,
-            })?;
-        let candidate = Arc::new(
-            super::agent::PreparedBshContributions::prepare(
-                generation,
-                &bundle,
-                Arc::clone(&self.policy),
-                Arc::clone(&self.events),
-                self.workspace.clone(),
-            )
-            .map_err(|error| ExtError {
-                code: ferris_sdk::ErrorCode::Contribution,
-                message: format!("could not stage contributions for {extension}: {error}"),
-                details: serde_json::Value::Null,
-            })?,
-        );
-        let generation_id = candidate.generation_id();
-        if let Ok(mut infos) = self.infos.lock() {
-            infos.insert(extension.to_string(), candidate.metadata.clone());
-        }
-        if let Ok(mut candidates) = self.candidates.lock() {
-            if candidates.insert(generation_id, Arc::clone(&candidate)).is_some() {
-                candidate.abort();
-                return Err(ExtError {
-                    code: ferris_sdk::ErrorCode::Contribution,
-                    message: format!("duplicate staged generation {generation_id}"),
-                    details: serde_json::Value::Null,
-                });
-            }
-        }
-        Ok(Box::new(PreparedCandidateLease {
-            candidate,
-            root: Arc::clone(&self.root),
-        }))
-    }
+
 }
 
 /// Sink used when the host applies its own agent contributions separately.
