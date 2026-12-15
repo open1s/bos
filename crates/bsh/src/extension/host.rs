@@ -613,10 +613,7 @@ fn set_candidate_visibility(
             Err(error) => return Err(error),
         }
     }
-    Err(super::publication::PublicationError::RevisionConflict {
-        expected: root.snapshot().revision(),
-        actual: root.snapshot().revision(),
-    })
+    Err(super::publication::PublicationError::RevisionRetryLimit { attempts: 8 })
 }
 
 impl AppliedExtension {

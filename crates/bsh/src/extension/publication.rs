@@ -59,7 +59,7 @@ impl PublishedContributionSnapshot {
 pub(crate) struct PublishedContributionRoot {
     current: RwLock<Arc<PublishedContributionSnapshot>>,
     /// Retired candidates remain owned here until all request pins drain.
-    retired: std::sync::Mutex<Vec<RetiredGeneration>>,
+    retired: Arc<std::sync::Mutex<Vec<RetiredGeneration>>>,
 }
 
 impl Default for PublishedContributionRoot {
@@ -89,7 +89,7 @@ impl PublishedContributionRoot {
                 commands: Vec::<CommandSurface>::new().into(),
                 panels: Vec::<PanelSurface>::new().into(),
             })),
-            retired: std::sync::Mutex::new(Vec::new()),
+            retired: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -103,9 +103,12 @@ impl PublishedContributionRoot {
         if retired.is_empty() {
             return;
         }
-        if let Ok(mut pending) = self.retired.lock() {
-            pending.extend(retired);
-        }
+        let mut pending = self
+            .retired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.extend(retired);
+        drop(pending);
         self.reap_retired();
     }
 
@@ -113,9 +116,10 @@ impl PublishedContributionRoot {
     /// A later request acquisition or publication retries generations that are
     /// still in flight; no extension code is called while the queue is locked.
     pub(crate) fn reap_retired(&self) -> usize {
-        let Ok(mut pending) = self.retired.lock() else {
-            return 0;
-        };
+        let mut pending = self
+            .retired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = pending.len();
         pending.retain(|retired| !retired.finalize_if_drained());
         before - pending.len()
@@ -147,7 +151,11 @@ impl PublishedContributionRoot {
             leases.push(lease);
         }
         drop(current);
-        Ok(ContributionRequestView { root, leases })
+        Ok(ContributionRequestView {
+            root,
+            leases,
+            retired: Arc::clone(&self.retired),
+        })
     }
 
     /// Publish one generation as a single-candidate batch.
@@ -413,12 +421,38 @@ impl AgentContributionSource for PublishedContributionRoot {
     fn current_snapshot(&self) -> Arc<AgentContributionSnapshot> {
         Arc::clone(&read(&self.current).agent)
     }
+
+    fn acquire_request_view(
+        &self,
+    ) -> Result<agent::agent::contributions::AgentRequestView, agent::agent::contributions::AgentRequestViewError> {
+        let request = self
+            .acquire_request()
+            .map_err(|error| {
+                agent::agent::contributions::AgentRequestViewError::Admission(error.to_string())
+            })?;
+        let snapshot = Arc::clone(request.agent());
+        Ok(agent::agent::contributions::AgentRequestView::new(
+            snapshot,
+            Arc::new(request),
+        ))
+    }
 }
 
 /// A request pins one root revision and all generations visible in it.
 pub(crate) struct ContributionRequestView {
     root: Arc<PublishedContributionSnapshot>,
     leases: Vec<ferris_sdk::GenerationRequestLease>,
+    retired: Arc<std::sync::Mutex<Vec<RetiredGeneration>>>,
+}
+
+impl Drop for ContributionRequestView {
+    fn drop(&mut self) {
+        // Drop the request pins before checking the retirement queue. This is
+        // the last-owner path for a logical AgentRequestView and makes drained
+        // generations eligible immediately, without waiting for another turn.
+        self.leases.clear();
+        PublishedContributionRoot::reap_retired_queue(&self.retired);
+    }
 }
 
 impl ContributionRequestView {
@@ -482,6 +516,8 @@ impl RetiredGeneration {
 pub(crate) enum PublicationError {
     #[error("publication revision conflict: expected {expected}, current {actual}")]
     RevisionConflict { expected: u64, actual: u64 },
+    #[error("visibility update exceeded {attempts} revision retries")]
+    RevisionRetryLimit { attempts: usize },
     #[error("publication revision overflow")]
     RevisionOverflow,
     #[error("an empty candidate batch cannot be published")]

@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use react::tool::registry::AsyncTool;
 use thiserror::Error;
@@ -175,14 +176,110 @@ pub enum AgentContributionSnapshotError {
     DuplicateToolName(String),
 }
 
+static NEXT_REQUEST_VIEW_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Opaque host-owned lease that keeps the generations in one logical
+/// request view admitted until the final view clone is dropped.
+pub trait AgentRequestLease: Send + Sync {}
+
+impl<T: Send + Sync> AgentRequestLease for T {}
+
+/// A request-scoped immutable snapshot plus its opaque host lifetime lease.
+/// Clones share one lease; they do not independently acquire generation pins.
+#[derive(Clone)]
+pub struct AgentRequestView {
+    snapshot: Arc<AgentContributionSnapshot>,
+    _lease: Arc<dyn AgentRequestLease>,
+    request_id: u64,
+    legacy_tools: Option<Arc<crate::tools::ToolRegistry>>,
+    legacy_skills: Option<Arc<Vec<SkillContent>>>,
+    legacy_prompts: Option<Arc<Vec<String>>>,
+    legacy_conditional_prompts: Option<Arc<Vec<ConditionalPrompt>>>,
+}
+
+impl AgentRequestView {
+    /// Construct a request view after the host has atomically acquired every
+    /// generation pin represented by the snapshot.
+    #[must_use]
+    pub fn new(snapshot: Arc<AgentContributionSnapshot>, lease: Arc<dyn AgentRequestLease>) -> Self {
+        Self {
+            snapshot,
+            _lease: lease,
+            request_id: NEXT_REQUEST_VIEW_ID.fetch_add(1, Ordering::Relaxed),
+            legacy_tools: None,
+            legacy_skills: None,
+            legacy_prompts: None,
+            legacy_conditional_prompts: None,
+        }
+    }
+
+    pub(crate) fn with_legacy_overlay(
+        mut self,
+        tools: crate::tools::ToolRegistry,
+        skills: Vec<SkillContent>,
+        prompts: Vec<String>,
+        conditional_prompts: Vec<ConditionalPrompt>,
+    ) -> Self {
+        self.legacy_tools = Some(Arc::new(tools));
+        self.legacy_skills = Some(Arc::new(skills));
+        self.legacy_prompts = Some(Arc::new(prompts));
+        self.legacy_conditional_prompts = Some(Arc::new(conditional_prompts));
+        self
+    }
+
+    pub(crate) fn request_id(&self) -> u64 {
+        self.request_id
+    }
+
+    pub(crate) fn legacy_tools(&self) -> Option<&crate::tools::ToolRegistry> {
+        self.legacy_tools.as_deref()
+    }
+
+    pub(crate) fn legacy_skills(&self) -> Option<&[SkillContent]> {
+        self.legacy_skills.as_deref().map(|skills| skills.as_slice())
+    }
+
+    pub(crate) fn legacy_prompts(&self) -> Option<&[String]> {
+        self.legacy_prompts.as_deref().map(|prompts| prompts.as_slice())
+    }
+
+    pub(crate) fn legacy_conditional_prompts(&self) -> Option<&[ConditionalPrompt]> {
+        self.legacy_conditional_prompts.as_deref().map(|prompts| prompts.as_slice())
+    }
+
+    /// The immutable contribution snapshot pinned by this logical request.
+    #[must_use]
+    pub fn snapshot(&self) -> &Arc<AgentContributionSnapshot> {
+        &self.snapshot
+    }
+
+}
+
+/// Why a host could not acquire a request-pinned contribution view.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum AgentRequestViewError {
+    /// The attached source does not implement atomic generation pinning.
+    #[error("the contribution source does not support request pinning")]
+    RequestPinUnsupported,
+    /// The host rejected acquisition because one or more generations no longer admit requests.
+    #[error("could not acquire a pinned contribution request view: {0}")]
+    Admission(String),
+}
+
 /// Host-owned source of the currently published Agent projection.
 ///
 /// Implementations should return a snapshot from the same publication root
-/// that owns the corresponding host catalog revision. This method must not
-/// invoke extension code or perform asynchronous work.
+/// that owns the corresponding host catalog revision. Request acquisition
+/// must atomically pin every generation represented by that snapshot.
 pub trait AgentContributionSource: Send + Sync {
     /// Acquire the currently published immutable Agent projection.
     fn current_snapshot(&self) -> Arc<AgentContributionSnapshot>;
+
+    /// Atomically acquire the current snapshot and its generation request pins.
+    /// The default fails closed for sources that only support projection reads.
+    fn acquire_request_view(&self) -> Result<AgentRequestView, AgentRequestViewError> {
+        Err(AgentRequestViewError::RequestPinUnsupported)
+    }
 }
 
 /// Read-only handle to a host-owned contribution publication authority.
@@ -205,6 +302,11 @@ impl AgentContributionProjection {
     #[must_use]
     pub fn current_snapshot(&self) -> Arc<AgentContributionSnapshot> {
         self.source.current_snapshot()
+    }
+
+    /// Acquire one logical request view and its opaque host-owned generation pins.
+    pub fn begin_request_view(&self) -> Result<AgentRequestView, AgentRequestViewError> {
+        self.source.acquire_request_view()
     }
 }
 
@@ -361,6 +463,124 @@ mod tests {
         assert_eq!(original_view.revision().get(), 4);
         assert_eq!(cloned_view.revision().get(), 4);
         assert!(Arc::ptr_eq(&original_view, &cloned_view));
+    }
+
+    #[test]
+    fn request_view_clones_share_one_host_lease_until_last_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Lease(Arc<AtomicUsize>);
+        impl Drop for Lease {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        struct Source {
+            snapshot: Arc<AgentContributionSnapshot>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl AgentContributionSource for Source {
+            fn current_snapshot(&self) -> Arc<AgentContributionSnapshot> {
+                Arc::clone(&self.snapshot)
+            }
+
+            fn acquire_request_view(&self) -> Result<AgentRequestView, AgentRequestViewError> {
+                Ok(AgentRequestView::new(
+                    Arc::clone(&self.snapshot),
+                    Arc::new(Lease(Arc::clone(&self.drops))),
+                ))
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let projection = AgentContributionProjection::new(Arc::new(Source {
+            snapshot: snapshot(11),
+            drops: Arc::clone(&drops),
+        }));
+        let view = projection.begin_request_view().expect("request view");
+        let cloned = view.clone();
+        assert_eq!(view.snapshot().revision().get(), 11);
+        drop(view);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(cloned);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn request_tool_catalogue_uses_the_frozen_legacy_overlay_and_ferris_snapshot() {
+        struct Source(Arc<AgentContributionSnapshot>);
+        impl AgentContributionSource for Source {
+            fn current_snapshot(&self) -> Arc<AgentContributionSnapshot> {
+                Arc::clone(&self.0)
+            }
+
+            fn acquire_request_view(&self) -> Result<AgentRequestView, AgentRequestViewError> {
+                Ok(AgentRequestView::new(Arc::clone(&self.0), Arc::new(())))
+            }
+        }
+
+        let agent = crate::agent::agent::Agent::from_config(
+            crate::agent::agent::AgentConfig::default(),
+        );
+        agent
+            .add_live_async_tool(Arc::new(TestTool { name: "legacy_tool" }))
+            .expect("register legacy tool");
+        let snapshot = AgentContributionSnapshot::try_new(
+            AgentContributionRevision::new(21),
+            vec![tool("ferris_tool")],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("Ferris snapshot");
+        agent.set_contribution_projection(AgentContributionProjection::new(Arc::new(Source(
+            Arc::new(snapshot),
+        ))));
+        let view = agent
+            .begin_request_view()
+            .expect("acquire request view")
+            .expect("projection attached");
+
+        let names: Vec<String> = agent
+            .all_tools_for_view(&view)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert!(names.iter().any(|name| name == "legacy_tool"));
+        assert!(names.iter().any(|name| name == "ferris_tool"));
+
+        agent
+            .add_live_async_tool(Arc::new(TestTool { name: "late_tool" }))
+            .expect("register after request snapshot");
+        let names: Vec<String> = agent
+            .all_tools_for_view(&view)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert!(!names.iter().any(|name| name == "late_tool"));
+        let model_names: Vec<String> = agent
+            .model_tools_for_view(&view)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert!(model_names.iter().any(|name| name == "legacy_tool"));
+        assert!(model_names.iter().any(|name| name == "ferris_tool"));
+        assert!(!model_names.iter().any(|name| name == "late_tool"));
+    }
+
+    #[test]
+    fn request_view_source_without_pin_support_fails_closed() {
+        struct Source(Arc<AgentContributionSnapshot>);
+        impl AgentContributionSource for Source {
+            fn current_snapshot(&self) -> Arc<AgentContributionSnapshot> {
+                Arc::clone(&self.0)
+            }
+        }
+        let projection = AgentContributionProjection::new(Arc::new(Source(snapshot(12))));
+        assert!(matches!(
+            projection.begin_request_view(),
+            Err(AgentRequestViewError::RequestPinUnsupported)
+        ));
     }
 
     #[test]

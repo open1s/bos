@@ -37,6 +37,7 @@ pub(crate) fn agents_context_block(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare(
     agent: &Agent,
+    request_view: Option<&agent::agent::contributions::AgentRequestView>,
     input: &Content,
     facts: &RuntimeFacts,
     time: &TimeFacts,
@@ -49,7 +50,10 @@ pub(crate) async fn prepare(
     let context = crate::context::TurnContext::from_facts_at(facts, false, time);
     {
         let mut injections: Vec<crate::model::ContextInjection> = Vec::new();
-        let assembly = agent.assemble_prompt(input).await;
+        let assembly = match request_view {
+            Some(view) => agent.assemble_prompt_for_view(input, view).await,
+            None => agent.assemble_prompt(input).await,
+        };
         // Retrieved memory is not part of the system prompt: it rides
         // the provider request's untrusted context channel.
         let persona = assembly.base_prompt.clone();
@@ -108,9 +112,16 @@ pub(crate) async fn prepare(
             blocks.push(block);
         }
         let task_text = input.as_text().unwrap_or_default();
-        let tool_names = agent.capability_tool_names();
+        let tool_names = request_view.map_or_else(
+            || agent.capability_tool_names(),
+            |view| agent.capability_tool_names_for_view(view),
+        );
+        let conditional_prompts = request_view.map_or_else(
+            || agent.conditional_prompts(),
+            |view| agent.conditional_prompts_for_view(view),
+        );
         let extension_plan = crate::extension::activation::activate(
-            &agent.conditional_prompts(),
+            &conditional_prompts,
             task_text,
             &tool_names,
         );
@@ -217,8 +228,12 @@ pub(crate) async fn prepare(
         );
         // Identity inputs are derived from the actual advertised tools,
         // adapter and memory revision, not hard-coded labels (#432).
+        let tools_for_request = request_view.map_or_else(
+            || agent.all_tools(),
+            |view| agent.all_tools_for_view(view),
+        );
         let tool_schema_digest = crate::context_assembly::digest_text(
-            &serde_json::to_string(&agent.all_tools()).unwrap_or_default(),
+            &serde_json::to_string(&tools_for_request).unwrap_or_default(),
         );
         let memory_revision = (!recall.records.is_empty())
             .then(|| crate::context_assembly::digest_text(&recall.records.join(",")));
@@ -429,6 +444,7 @@ mod tests {
             .expect("runtime");
         let injections = rt.block_on(prepare(
             &agent,
+            None,
             &react::llm::Content::Text("check the census".to_string()),
             &facts,
             &time,
@@ -482,6 +498,7 @@ mod tests {
             .expect("runtime");
         let injections = rt.block_on(prepare(
             &agent,
+            None,
             &react::llm::Content::Text("hello".to_string()),
             &facts,
             &time,

@@ -17,7 +17,8 @@ pub use self::agentic::{
 };
 pub use contributions::{
     AgentContributionProjection, AgentContributionRevision, AgentContributionSnapshot,
-    AgentContributionSnapshotError, AgentContributionSource, AgentToolContribution,
+    AgentContributionSnapshotError, AgentContributionSource, AgentRequestLease, AgentRequestView,
+    AgentRequestViewError, AgentToolContribution,
 };
 pub use context::{
     AgentReActApp, AgentReactContext, AgentSession, CHECKPOINT_PREAMBLE, COMPACTION_INSTRUCTION,

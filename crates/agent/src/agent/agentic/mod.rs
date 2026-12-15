@@ -435,7 +435,14 @@ pub struct Agent {
     /// the source of truth for diagnostics (issue #346): no consumer needs to
     /// re-derive inclusion from rendered strings.
     #[rkyv(with = qserde::rkyv::with::Skip)]
-    system_prompt_cache: std::sync::Mutex<Option<(String, PromptAssembly)>>,
+    system_prompt_cache: std::sync::Mutex<
+        Option<(
+            String,
+            Option<super::contributions::AgentContributionRevision>,
+            Option<u64>,
+            PromptAssembly,
+        )>,
+    >,
     #[rkyv(with = qserde::rkyv::with::Skip)]
     last_stream_tokens: std::sync::Mutex<Option<(u64, u64)>>,
     /// Cached prompt tokens from the same stream, when the provider reported them.
@@ -593,6 +600,253 @@ impl Agent {
         &self,
     ) -> Option<&super::contributions::AgentContributionProjection> {
         self.contribution_projection.as_ref()
+    }
+
+    /// Acquire one logical request view from the host publication authority.
+    /// Agents without a Ferris contribution source continue without a view;
+    /// an attached source that cannot pin generations fails closed.
+    pub fn begin_request_view(
+        &self,
+    ) -> Result<
+        Option<super::contributions::AgentRequestView>,
+        super::contributions::AgentRequestViewError,
+    > {
+        let Some(projection) = self.contribution_projection.as_ref() else {
+            return Ok(None);
+        };
+        let view = projection.begin_request_view()?;
+        let legacy_tools = self
+            .live_tools
+            .read()
+            .map_err(|_| {
+                super::contributions::AgentRequestViewError::Admission(
+                    "legacy tool registry lock is poisoned".to_string(),
+                )
+            })?
+            .clone();
+        let legacy_skills = self
+            .live_skills
+            .read()
+            .map_err(|_| {
+                super::contributions::AgentRequestViewError::Admission(
+                    "legacy skill registry lock is poisoned".to_string(),
+                )
+            })?
+            .clone();
+        let legacy_prompts = self
+            .live_prompts
+            .read()
+            .map_err(|_| {
+                super::contributions::AgentRequestViewError::Admission(
+                    "legacy prompt registry lock is poisoned".to_string(),
+                )
+            })?
+            .clone();
+        let legacy_conditional_prompts = self
+            .conditional_prompts
+            .read()
+            .map_err(|_| {
+                super::contributions::AgentRequestViewError::Admission(
+                    "conditional prompt registry lock is poisoned".to_string(),
+                )
+            })?
+            .clone();
+        Ok(Some(view.with_legacy_overlay(
+            legacy_tools,
+            legacy_skills,
+            legacy_prompts,
+            legacy_conditional_prompts,
+        )))
+    }
+
+    /// Every tool visible to one pinned request: base tools, the legacy host
+    /// overlay captured at request assembly, and Ferris tools from its snapshot.
+    pub fn all_tools_for_view(
+        &self,
+        view: &super::contributions::AgentRequestView,
+    ) -> Vec<react::llm::LlmTool> {
+        let mut tools: Vec<react::llm::LlmTool> = Vec::new();
+        if let Some(registry) = self.registry.as_deref() {
+            for (name, tool) in registry.iter() {
+                tools.push(react::llm::LlmTool::function(
+                    name.clone(),
+                    tool.description(),
+                    tool.json_schema(),
+                ));
+            }
+            for name in registry.async_tool_names() {
+                if let Some(tool) = registry.get_async(&name) {
+                    tools.push(react::llm::LlmTool::function(
+                        tool.name(),
+                        tool.description(),
+                        tool.json_schema(),
+                    ));
+                }
+            }
+        }
+        let legacy_tools = view.legacy_tools().cloned().unwrap_or_else(|| {
+            self.live_tools
+                .read()
+                .map(|tools| tools.clone())
+                .unwrap_or_else(|_| ToolRegistry::new())
+        });
+        for (name, tool) in legacy_tools.iter() {
+            tools.push(react::llm::LlmTool::function(
+                name.clone(),
+                tool.description(),
+                tool.json_schema(),
+            ));
+        }
+        for name in legacy_tools.async_tool_names() {
+            if let Some(tool) = legacy_tools.get_async(&name) {
+                tools.push(react::llm::LlmTool::function(
+                    tool.name(),
+                    tool.description(),
+                    tool.json_schema(),
+                ));
+            }
+        }
+        tools.extend(view.snapshot().tools().iter().map(|tool| {
+            react::llm::LlmTool::function(
+                tool.name().to_owned(),
+                tool.description().to_owned(),
+                tool.schema().clone(),
+            )
+        }));
+        tools.sort_by(|left, right| left.name.cmp(&right.name));
+        tools.dedup_by(|left, right| left.name == right.name);
+        tools
+    }
+
+    /// Conditional prompts captured at the same request boundary as the
+    /// legacy overlay and Ferris publication snapshot.
+    pub fn conditional_prompts_for_view(
+        &self,
+        view: &super::contributions::AgentRequestView,
+    ) -> Vec<super::ConditionalPrompt> {
+        let mut prompts = view
+            .legacy_conditional_prompts()
+            .map_or_else(|| self.conditional_prompts(), |prompts| prompts.to_vec());
+        prompts.extend(view.snapshot().conditional_prompts().iter().cloned());
+        prompts
+    }
+
+    /// Capability names from the same request-pinned tool set.
+    pub fn capability_tool_names_for_view(
+        &self,
+        view: &super::contributions::AgentRequestView,
+    ) -> Vec<String> {
+        let mut names = Vec::new();
+        if let Some(registry) = self.registry.as_deref() {
+            names.extend(registry.list());
+        }
+        let legacy_tools = view.legacy_tools().cloned().unwrap_or_else(|| {
+            self.live_tools
+                .read()
+                .map(|tools| tools.clone())
+                .unwrap_or_else(|_| ToolRegistry::new())
+        });
+        names.extend(legacy_tools.list());
+        names.extend(view.snapshot().tools().iter().map(|tool| tool.name().to_owned()));
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Base and legacy skills plus the Ferris skills pinned by this request.
+    pub fn all_skills_for_view(
+        &self,
+        view: &super::contributions::AgentRequestView,
+    ) -> Vec<crate::skills::SkillContent> {
+        let mut skills = self.skills.clone();
+        if let Some(legacy_skills) = view.legacy_skills() {
+            skills.extend(legacy_skills.iter().cloned());
+        } else if let Ok(live) = self.live_skills.read() {
+            skills.extend(live.iter().cloned());
+        }
+        skills.extend(view.snapshot().skills().iter().cloned());
+        skills
+    }
+
+    /// The model-facing skill catalogue for one pinned request.
+    pub fn model_skills_for_view(
+        &self,
+        view: &super::contributions::AgentRequestView,
+    ) -> Vec<react::llm::Skill> {
+        let mut skills: Vec<react::llm::Skill> = self
+            .all_skills_for_view(view)
+            .iter()
+            .filter(|skill| !skill.metadata.user_only)
+            .map(|skill| react::llm::Skill {
+                category: skill.metadata.category.as_str().to_string(),
+                name: skill.metadata.name.clone(),
+                description: skill.metadata.description.clone(),
+            })
+            .collect();
+        skills.sort_by(|left, right| left.name.cmp(&right.name));
+        skills.dedup_by(|left, right| left.name == right.name);
+        skills
+    }
+
+    /// Whether one pinned request should use on-demand skill discovery.
+    pub(super) fn skill_search_for_view(
+        &self,
+        view: &super::contributions::AgentRequestView,
+    ) -> bool {
+        !self.skill_catalogue && !self.model_skills_for_view(view).is_empty()
+    }
+
+    /// Admit tools from one immutable request view under this Agent's normal
+    /// scope, age and schema-budget rules.
+    fn policy_withheld_names_for_view(
+        &self,
+        view: &super::contributions::AgentRequestView,
+    ) -> HashSet<String> {
+        let mut names = HashSet::new();
+        let mut take = |registry: &ToolRegistry| {
+            for (name, tool) in registry.iter() {
+                if tool.deferred() || registry.is_mcp_tool(name) || self.is_deferred_tool(name) {
+                    names.insert(name.clone());
+                }
+            }
+            for name in registry.async_tool_names() {
+                if registry.is_mcp_tool(&name)
+                    || self.is_deferred_tool(&name)
+                    || registry.get_async(&name).is_some_and(|tool| tool.deferred())
+                {
+                    names.insert(name);
+                }
+            }
+        };
+        if let Some(registry) = self.registry.as_deref() {
+            take(registry);
+        }
+        if let Some(registry) = view.legacy_tools() {
+            take(registry);
+        }
+        drop(take);
+        for contribution in view.snapshot().tools() {
+            if contribution.dispatch().deferred() || self.is_deferred_tool(contribution.name()) {
+                names.insert(contribution.name().to_owned());
+            }
+        }
+        names
+    }
+
+    pub(super) fn tool_admission_for_view(
+        &self,
+        view: &super::contributions::AgentRequestView,
+    ) -> react::tool::admission::Admission {
+        let tools = self.all_tools_for_view(view);
+        let withheld = self.policy_withheld_names_for_view(view);
+        self.admit_model_tools_from(&tools, &withheld)
+    }
+
+    pub fn model_tools_for_view(
+        &self,
+        view: &super::contributions::AgentRequestView,
+    ) -> Vec<react::llm::LlmTool> {
+        self.tool_admission_for_view(view).tools
     }
 
     /// Write a skill's `model:` tune over the build's own sampling.
@@ -1465,21 +1719,21 @@ impl Agent {
         policy
     }
 
-    /// The definitions this turn could carry before the byte budget.
-    fn scope_candidates(
+    fn scope_candidates_from(
         &self,
+        all_tools: &[react::llm::LlmTool],
+        withheld: &HashSet<String>,
     ) -> (
         Vec<react::llm::LlmTool>,
         Vec<react::tool::admission::WithheldTool>,
     ) {
-        let withheld = self.policy_withheld_names();
         let aged = self.aged_tool_names();
         let mut aged_withheld: Vec<react::tool::admission::WithheldTool> = Vec::new();
-        let tools: Vec<react::llm::LlmTool> = self
-            .all_tools()
-            .into_iter()
+        let tools: Vec<react::llm::LlmTool> = all_tools
+            .iter()
+            .cloned()
             .filter(|tool| {
-                if withheld.contains(&tool.name) {
+                if withheld.contains(&tool.name) || self.is_deferred_tool(&tool.name) {
                     return false;
                 }
                 if !aged.contains(&tool.name) {
@@ -1541,8 +1795,19 @@ impl Agent {
 
     /// Admit the initial array under this agent's schema budget.
     fn admit_model_tools(&self) -> react::tool::admission::Admission {
-        let (mut candidates, mut intent_withheld) = self.scope_candidates();
-        let search = self.has_policy_withheld_tools() || !intent_withheld.is_empty();
+        let all_tools = self.all_tools();
+        let withheld = self.policy_withheld_names();
+        self.admit_model_tools_from(&all_tools, &withheld)
+    }
+
+    fn admit_model_tools_from(
+        &self,
+        all_tools: &[react::llm::LlmTool],
+        withheld: &HashSet<String>,
+    ) -> react::tool::admission::Admission {
+        let (mut candidates, mut intent_withheld) =
+            self.scope_candidates_from(all_tools, withheld);
+        let search = !withheld.is_empty() || !intent_withheld.is_empty();
         let mut policy = self.admission_policy(search);
         if search {
             candidates.push(discovery::find_tool_definition());
@@ -1550,7 +1815,7 @@ impl Agent {
         let mut admission = react::tool::admission::admit(candidates, &policy);
         if !search && admission.has_withheld() {
             policy.required.insert(discovery::FIND_TOOL.to_string());
-            let (mut candidates, _) = self.scope_candidates();
+            let (mut candidates, _) = self.scope_candidates_from(all_tools, withheld);
             candidates.push(discovery::find_tool_definition());
             admission = react::tool::admission::admit(candidates, &policy);
         }
