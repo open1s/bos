@@ -1064,7 +1064,15 @@ impl Agent {
         &self,
         task: impl Into<Content>,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamToken, AgentError>> + Send + '_>> {
-        self.stream_with_optional_view(task, None)
+        let request_view = match self.begin_request_view() {
+            Ok(view) => view,
+            Err(error) => {
+                return Box::pin(async_stream::stream! {
+                    yield Err(AgentError::Session(error.to_string()));
+                });
+            }
+        };
+        self.stream_with_optional_view(task, request_view)
     }
 
     /// Stream one logical turn against a host-pinned contribution revision.
