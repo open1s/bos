@@ -73,6 +73,34 @@ A request must not call `Agent::all_tools()` and later independently call `Agent
 
 If one user turn contains multiple provider round-trips and tool-call iterations, the contract must explicitly define whether the catalog view is pinned for the entire turn or per provider request. Default: pin for the entire logical turn so a tool schema advertised earlier in the turn remains dispatchable by the matching generation. Security revocation is the explicit exception and may invalidate the pinned dispatch handle.
 
+## 4.1 BSH execution-path audit
+
+The current shared BSH turn path confirms that the default scope must be the entire logical BSH turn, not an individual provider request:
+
+1. Both the desktop Runner and Host AgentExecutor call `runtime::turn_core::run_turn`. The Host executor's adapter does not own a separate Agent execution loop.
+2. After optional auto-compaction and action-intent installation, `run_turn` calls `runtime::context_prepare::prepare`.
+3. `context_prepare::prepare` currently reads Ferris-facing state through several independent paths: `agent.assemble_prompt(input)`, `agent.capability_tool_names()`, `agent.conditional_prompts()`, and `agent.all_tools()`. The prompt assembly also reaches Agent's live prompt and model-tool preparation paths.
+4. `run_turn` then calls `agent.stream(input)`. One `Agent::stream` drives `ReActEngine::react_stream`, whose loop may perform multiple provider requests and tool-call iterations before yielding its terminal token.
+5. `Agent::stream` obtains or builds a ReAct engine, refreshes the model-visible tool array for the current turn, assembles the prompt again, and then runs the engine. The engine is cached after the stream for reuse by a later turn.
+
+This makes `run_turn`, after intent has been set and before `context_prepare::prepare`, the correct BSH acquisition boundary. The view must remain alive through the complete `Agent::stream` and all of its provider/tool iterations. A per-provider-request pin is insufficient: a tool advertised in an earlier iteration must still dispatch to the same generation in a later iteration of that logical turn.
+
+The audit also found a concrete consistency hazard in the current Agent execution path:
+
+- `Agent::stream` refreshes `context.tools` for the current turn, but a cached `ReActEngine` may retain tool adapters constructed earlier by `build_react_engine`. That builder materializes base/live tool adapters and clones `PluginRegistry`; those adapter registrations are not automatically the same immutable view as the newly refreshed provider tool array.
+- The `load_skill` tool closure and skill-discovery tool capture the shared `live_skills` Arc and read it when invoked. Without a request-bound resolver, a skill lookup later in a turn can observe a newer live overlay than the one used to assemble that turn's prompt/context.
+- Prompt/context preparation and Agent stream assembly currently perform separate reads. For example, conditional prompts are selected in `context_prepare::prepare`, while Agent prompt assembly and tool preparation occur again in `Agent::stream`.
+
+Therefore, implementation must not stop at adding a snapshot parameter to `context_prepare::prepare`. The same `AgentRequestView` must reach the Agent stream/engine construction path and every Ferris-managed dispatch or skill resolver. Either construct request-bound adapters from the pinned view for each stream, or use a proven revision-aware engine strategy that cannot dispatch against a different generation. Any engine cache retained across turns must not silently retain a previous generation's adapters or PluginRegistry projection.
+
+Relevant source paths:
+
+- `crates/bsh/src/runtime/turn_core.rs`: `run_turn` and the shared logical turn loop.
+- `crates/bsh/src/runtime/context_prepare.rs`: prompt/context, conditional-prompt and tool-identity reads.
+- `crates/bsh/src/runner.rs`: desktop Runner adapter into `run_turn`.
+- `crates/bsh/src/runtime/agent_exec.rs`: Host AgentExecutor adapter into `run_turn`.
+- `crates/agent/src/agent/agentic/engine.rs`: `build_react_engine`, `Agent::stream`, cached engine/context, tool adapters and live skill closures.
+
 ## 5. Publication and compatibility
 
 Ferris prepares a complete candidate snapshot without mutating live Agent registries. It validates all namespaces and host projections, then commits the candidate through the Contribution Catalog's single publication point.
@@ -126,7 +154,7 @@ A runtime process shared by multiple generation handles is not terminated when o
 
 Each story is at most three working days:
 
-1. **Request boundary audit and API design (2d):** trace BSH turn construction, prompt/context assembly, skill resolution, tool schema admission and dispatch; specify exact request scope and clone ownership.
+1. **Request boundary audit and API design (2d):** completed by the source trace in §4.1. The boundary is `run_turn`, after intent installation and before `context_prepare::prepare`; the lease spans the full `Agent::stream` ReAct loop, including every provider/tool iteration. The implementation must also resolve the cached-engine adapter mismatch described there.
 2. **Snapshot types and projection adapter (3d):** add immutable Agent-facing snapshot and a shared projection handle without changing the existing execution path.
 3. **Request pinning (3d):** acquire one view at turn/request start and route prompt, skills and tool schema reads through it.
 4. **Pinned dispatch and generation admission (3d):** dispatch tools through the same view and generation-scoped in-flight lease.
@@ -135,7 +163,7 @@ Each story is at most three working days:
 
 ## 10. Acceptance criteria
 
-- A request observes one catalog revision for all Ferris-managed prompt, skill, tool schema and dispatch operations in its defined scope.
+- A BSH logical turn observes one catalog revision for all Ferris-managed prompt, skill, tool schema and dispatch operations, including every provider/tool iteration inside `Agent::stream`.
 - A tool advertised from generation N remains routable to N for an already-pinned request after N+1 commits, unless security revocation explicitly invalidates it.
 - New requests after commit observe only N+1.
 - No async extension code runs while a catalog/snapshot lock is held.
@@ -143,7 +171,7 @@ Each story is at most three working days:
 - Agent clones participating in one host share publication visibility but have independent request leases.
 - PluginRegistry cannot independently publish Ferris-managed contribution changes.
 - Legacy non-Ferris registrations remain functional and have explicit ownership semantics.
-- Tests exercise concurrent commit during request assembly, multiple tool iterations, stale dispatch, clone visibility and forced security revocation.
+- Tests exercise concurrent commit during request assembly, multiple provider/tool iterations, cached-engine reuse across turns, stale dispatch, skill lookup, clone visibility and forced security revocation.
 
 ## 11. Non-goals
 
