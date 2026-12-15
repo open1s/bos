@@ -868,7 +868,7 @@ mod tests {
         }
     }
 
-    struct GenerationCaptureSink(std::sync::Mutex<Option<crate::GenerationId>>);
+    struct GenerationCaptureSink(Arc<std::sync::Mutex<Option<crate::GenerationId>>>);
     struct GenerationCaptureLease;
 
     #[async_trait::async_trait]
@@ -929,7 +929,7 @@ mod tests {
         let captured = Arc::new(std::sync::Mutex::new(None));
         let manager = ExtensionManager::open(host).expect("manager").with_ports(
             Arc::new(MockResolver),
-            Arc::new(GenerationCaptureSink(std::sync::Mutex::new(None))),
+            Arc::new(GenerationCaptureSink(Arc::clone(&captured))),
         );
         let example = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/extensions/hello");
@@ -944,11 +944,10 @@ mod tests {
             .generation_id(&plan.order[0])
             .expect("activation generation");
         // The manager-owned identity is observable from the activation and is
-        // the identity delivered to the generation-aware sink.
+        // the same identity delivered to the generation-aware sink.
         assert_eq!(active.len(), 1);
+        assert_eq!(*captured.lock().expect("generation capture lock"), Some(generation_id));
         active.unload(&mut host).await.expect("unload");
-        let _ = captured;
-        let _ = generation_id;
     }
 
     #[tokio::test]
