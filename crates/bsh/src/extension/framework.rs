@@ -334,63 +334,6 @@ impl HostContributionSink {
             .and_then(|mut candidates| candidates.remove(&generation))
     }
 
-    /// Clone the host lease for legacy direct-install bookkeeping.
-    pub(crate) fn lease(&self, extension: &str) -> Option<super::agent::ContributionLease> {
-        self.leases
-            .lock()
-            .ok()
-            .and_then(|mut candidates| candidates.remove(&generation))
-    }
-
-}
-
-struct PreparedCandidateLease {
-    candidate: Arc<super::agent::PreparedBshContributions>,
-    root: Arc<super::publication::PublishedContributionRoot>,
-}
-
-#[async_trait::async_trait]
-impl ferris_sdk::ContributionLease for PreparedCandidateLease {
-    async fn revoke(&self, _host: &mut dyn ferris_sdk::LeaseHost) -> Result<(), ExtError> {
-        if self.candidate.is_prepared() {
-            self.candidate.abort();
-            return Ok(());
-        }
-        if !self.candidate.is_published() {
-            return Ok(());
-        }
-
-        let generation = self.candidate.generation_id();
-        for _ in 0..8 {
-            let revision = self.root.snapshot().revision();
-            match self.root.retire(revision, generation) {
-                Ok(commit) => {
-                    self.root.retain_retired(commit.retired);
-                    self.root.reap_retired();
-                    return Ok(());
-                }
-                Err(super::publication::PublicationError::RevisionConflict { .. }) => continue,
-                // A replacement batch may already have retired this exact
-                // generation. Never fall back to ExtensionId-based removal.
-                Err(super::publication::PublicationError::GenerationNotFound(_)) => {
-                    self.root.reap_retired();
-                    return Ok(());
-                }
-                Err(error) => {
-                    return Err(ExtError {
-                        code: ferris_sdk::ErrorCode::Lifecycle,
-                        message: format!("could not retire generation {generation}: {error}"),
-                        details: serde_json::Value::Null,
-                    });
-                }
-            }
-        }
-        Err(ExtError {
-            code: ferris_sdk::ErrorCode::Lifecycle,
-            message: format!("generation {generation} retirement repeatedly conflicted"),
-            details: serde_json::Value::Null,
-        })
-    }
 }
 
 struct PreparedCandidateLease {
@@ -456,68 +399,6 @@ impl ferris_sdk::ContributionSink for HostContributionSink {
             message: "BSH Ferris activation requires the manager-owned generation-aware sink hook".to_string(),
             details: serde_json::Value::Null,
         })
-    }
-
-    /// Stage contributions against the manager's exact generation identity.
-    /// This path deliberately ignores the mutable Agent and PluginRegistry
-    /// arguments: publication happens once, after the full manager plan succeeds.
-    async fn apply_generation(
-        &self,
-        generation: ferris_sdk::Generation,
-        extension: &str,
-        _contributions: Vec<ferris_sdk::Contribution>,
-        _agent: &mut (dyn std::any::Any + Send),
-        _registry: &mut (dyn std::any::Any + Send),
-    ) -> Result<Box<dyn ferris_sdk::ContributionLease>, ExtError> {
-        if generation.extension().as_str() != extension {
-            return Err(ExtError {
-                code: ferris_sdk::ErrorCode::Contribution,
-                message: format!("manager generation belongs to {}, not {extension}", generation.extension()),
-                details: serde_json::Value::Null,
-            });
-        }
-        let bundle = self
-            .bundles
-            .lock()
-            .ok()
-            .and_then(|mut bundles| bundles.remove(extension))
-            .ok_or_else(|| ExtError {
-                code: ferris_sdk::ErrorCode::Contribution,
-                message: format!("no host bundle for {extension}"),
-                details: serde_json::Value::Null,
-            })?;
-        let candidate = Arc::new(
-            super::agent::PreparedBshContributions::prepare(
-                generation,
-                &bundle,
-                Arc::clone(&self.policy),
-                Arc::clone(&self.events),
-                self.workspace.clone(),
-            )
-            .map_err(|error| ExtError {
-                code: ferris_sdk::ErrorCode::Contribution,
-                message: format!("could not stage contributions for {extension}: {error}"),
-                details: serde_json::Value::Null,
-            })?,
-        );
-        let generation_id = candidate.generation_id();
-        if let Ok(mut infos) = self.infos.lock() {
-            infos.insert(extension.to_string(), candidate.metadata.clone());
-        }
-        if let Ok(mut candidates) = self.candidates.lock() {
-            if candidates.insert(generation_id, Arc::clone(&candidate)).is_some() {
-                candidate.abort();
-                return Err(ExtError {
-                    code: ferris_sdk::ErrorCode::Contribution,
-                    message: format!("duplicate staged generation {generation_id}"),
-                    details: serde_json::Value::Null,
-                });
-            }
-        }
-        Ok(Box::new(PreparedCandidateLease {
-            candidate,
-            root: Arc::clone(&self.root),
-        }))
     }
 
     /// Stage contributions against the manager's exact generation identity.
