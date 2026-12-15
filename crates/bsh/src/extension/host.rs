@@ -5044,10 +5044,54 @@ mod tests {
     #[test]
     fn the_activation_publishes_a_first_party_service_end_to_end() {
         let root = scratch("service-pub");
-        let host = ExtensionHost::open(config(&root)).expect("host");
+        let mut host = ExtensionHost::open(config(&root)).expect("host");
         let mut agent = ::agent::Agent::from_config(::agent::AgentConfig::default());
         let mut registry = ::agent::plugins::PluginRegistry::new();
+        let initial_revision = host.publication_root.snapshot().revision();
         let applied = host.apply_with_fibers(&mut agent, &mut registry, None, "session-test");
+
+        // One manager activation set is published as one root revision, and
+        // the Agent request view observes that exact same immutable revision.
+        let published = host.publication_root.snapshot();
+        assert_eq!(published.revision(), initial_revision + 1);
+        let candidate_count = applied
+            .iter()
+            .filter(|activation| activation.candidate.is_some())
+            .count();
+        assert!(candidate_count > 0, "the fixture activates Agent contributions");
+        assert_eq!(published.generation_ids().count(), candidate_count);
+        let request_view = agent
+            .begin_request_view()
+            .expect("Agent pins the host publication")
+            .expect("manager-backed Agent has a publication source");
+        assert_eq!(request_view.snapshot().revision(), published.agent().revision());
+
+        // GUI command and panel readers are projections of the same root.
+        let published_command_names = published
+            .commands()
+            .iter()
+            .map(|command| command.name.clone())
+            .collect::<BTreeSet<_>>();
+        let host_command_names = host
+            .command_surfaces()
+            .iter()
+            .map(|command| command.name.clone())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(host_command_names, published_command_names);
+        let published_panel_ids = published
+            .panels()
+            .iter()
+            .map(|panel| panel.panel_id.clone())
+            .collect::<BTreeSet<_>>();
+        let host_panel_ids = host
+            .panel_surfaces()
+            .into_iter()
+            .filter(|panel| panel.owner.as_str() != "bos.agent")
+            .map(|panel| panel.panel_id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(host_panel_ids, published_panel_ids);
+        assert!(published.panels().iter().all(|panel| panel.generation.is_some()));
+        drop(request_view);
 
         // The service-test builtin published its typed service on activation.
         assert!(
