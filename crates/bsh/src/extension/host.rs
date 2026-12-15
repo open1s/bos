@@ -495,6 +495,8 @@ pub(crate) struct AppliedExtension {
     pub(crate) info: crate::plugins::PluginInfo,
     fiber: Fiber,
     lease: contribution::ContributionLease,
+    candidate: Option<Arc<super::agent::PreparedBshContributions>>,
+    publication_root: Option<Arc<super::publication::PublishedContributionRoot>>,
     activation: Option<ferris_sdk::manager::Activation>,
     services: Arc<ferris_sdk::composable::ServiceRegistry>,
     extension_id: String,
@@ -577,6 +579,29 @@ impl std::fmt::Display for UnloadError {
 }
 
 impl std::error::Error for UnloadError {}
+
+fn set_candidate_visibility(
+    root: &super::publication::PublishedContributionRoot,
+    candidate: &super::agent::PreparedBshContributions,
+    visible: bool,
+) -> Result<(), super::publication::PublicationError> {
+    for _ in 0..8 {
+        let revision = root.snapshot().revision();
+        match root.set_generation_agent_visible(revision, candidate.generation_id(), visible) {
+            Ok(commit) => {
+                root.retain_retired(commit.retired);
+                root.reap_retired();
+                return Ok(());
+            }
+            Err(super::publication::PublicationError::RevisionConflict { .. }) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(super::publication::PublicationError::RevisionConflict {
+        expected: root.snapshot().revision(),
+        actual: root.snapshot().revision(),
+    })
+}
 
 impl AppliedExtension {
     /// Publish a typed value only when this extension declared the matching
@@ -734,15 +759,44 @@ impl AppliedExtension {
             .flatten()
     }
 
-    /// Remove this activation's live tools/prompts/skills while keeping the
-    /// commands and panels installed.
+    /// Remove this activation's Agent projection while keeping its command
+    /// and panel registrations visible.
     pub(crate) fn suspend_live(&self, agent: &::agent::Agent) -> usize {
-        self.lease.suspend_live(agent)
+        let (Some(candidate), Some(root)) = (&self.candidate, &self.publication_root) else {
+            return self.lease.suspend_live(agent);
+        };
+        let _ = candidate.suspend_calls();
+        match set_candidate_visibility(root, candidate, false) {
+            Ok(()) => {
+                candidate.agent.tools().len()
+                    + candidate.agent.conditional_prompts().len()
+                    + candidate.agent.skills().len()
+            }
+            Err(error) => {
+                candidate.resume_calls();
+                log::warn!("extension {}: could not suspend published contributions: {error}", self.extension_id);
+                0
+            }
+        }
     }
 
-    /// Restore the live overlay after a suspend.
+    /// Restore the Agent projection before reopening generation call admission.
     pub(crate) fn resume_live(&self, agent: &::agent::Agent) -> usize {
-        self.lease.resume_live(agent)
+        let (Some(candidate), Some(root)) = (&self.candidate, &self.publication_root) else {
+            return self.lease.resume_live(agent);
+        };
+        match set_candidate_visibility(root, candidate, true) {
+            Ok(()) => {
+                candidate.resume_calls();
+                candidate.agent.tools().len()
+                    + candidate.agent.conditional_prompts().len()
+                    + candidate.agent.skills().len()
+            }
+            Err(error) => {
+                log::warn!("extension {}: could not resume published contributions: {error}", self.extension_id);
+                0
+            }
+        }
     }
 
     /// Revoke this activation from the same Agent and PluginRegistry.
@@ -2490,7 +2544,9 @@ impl ExtensionHost {
                 return applied;
             }
         };
+        let publication_root = Arc::new(super::publication::PublishedContributionRoot::new());
         let sink = Arc::new(super::framework::HostContributionSink::new(
+            Arc::clone(&publication_root),
             Arc::clone(&self.policy),
             Arc::clone(&self.events),
             self.config.workspace.clone(),
@@ -2577,18 +2633,70 @@ impl ExtensionHost {
                 return applied;
             }
         };
-        for id in plan.order {
-            let Some(entry) = self.loaded.get(&id) else {
-                continue;
+
+        // Stage the complete activation set before changing the publication root.
+        let mut candidates = Vec::with_capacity(plan.order.len());
+        let mut candidate_by_extension = std::collections::HashMap::new();
+        for id in &plan.order {
+            let Some(generation_id) = set.generation_id(id) else {
+                log::error!("extension {id}: manager activation has no generation identity");
+                let _ = super::block_on_tokio_scoped(
+                    set.unload_leases(&mut super::framework::HostNoopHost),
+                );
+                return applied;
             };
+            let Some(candidate) = sink.take_candidate(generation_id) else {
+                log::error!("extension {id}: staged generation {generation_id} is missing");
+                let _ = super::block_on_tokio_scoped(
+                    set.unload_leases(&mut super::framework::HostNoopHost),
+                );
+                return applied;
+            };
+            candidates.push(Arc::clone(&candidate));
+            candidate_by_extension.insert(id.clone(), candidate);
+        }
+        let expected_revision = publication_root.snapshot().revision();
+        let publication = match publication_root.publish_batch(expected_revision, candidates) {
+            Ok(commit) => commit,
+            Err(error) => {
+                log::error!("extension publication failed; staged candidates were aborted: {error}");
+                let _ = super::block_on_tokio_scoped(
+                    set.unload_leases(&mut super::framework::HostNoopHost),
+                );
+                return applied;
+            }
+        };
+        publication_root.retain_retired(publication.retired);
+        agent.set_contribution_projection(super::publication::PublishedContributionRoot::projection(
+            &publication_root,
+        ));
+
+        for id in plan.order {
             let Some(activation) = set.take(&id) else {
                 log::error!("extension {id}: the manager returned no activation");
                 continue;
             };
-            let (Some(info), Some(lease)) = (sink.take_info(&id), sink.lease(&id)) else {
-                log::error!("extension {id}: contribution sink returned no info or lease");
+            let Some(candidate) = candidate_by_extension.remove(&id) else {
+                log::error!("extension {id}: published candidate ownership was lost");
+                let _ = super::block_on_tokio_scoped(
+                    activation.unload_leases(&mut super::framework::HostNoopHost),
+                );
                 continue;
             };
+            let Some(entry) = self.loaded.get(&id) else {
+                let _ = super::block_on_tokio_scoped(
+                    activation.unload_leases(&mut super::framework::HostNoopHost),
+                );
+                continue;
+            };
+            let Some(info) = sink.take_info(&id) else {
+                log::error!("extension {id}: contribution sink returned no metadata");
+                let _ = super::block_on_tokio_scoped(
+                    activation.unload_leases(&mut super::framework::HostNoopHost),
+                );
+                continue;
+            };
+            let lease = candidate.fiber_lease();
             let extension_id = id.clone();
             let authorizer = Arc::new(ServicePolicyAuthorizer {
                 policy: Arc::clone(&self.policy),
@@ -2609,7 +2717,9 @@ impl ExtensionHost {
                     "extension {}: Fiber could not start: {error}",
                     entry.package.id()
                 );
-                let _ = lease.revoke(agent, registry);
+                let _ = super::block_on_tokio_scoped(
+                    activation.unload_leases(&mut super::framework::HostNoopHost),
+                );
                 continue;
             }
             lease.attach_to_fiber(&mut fiber);
@@ -2619,7 +2729,9 @@ impl ExtensionHost {
                     entry.package.id()
                 );
                 let _ = fiber.unload();
-                let _ = lease.revoke(agent, registry);
+                let _ = super::block_on_tokio_scoped(
+                    activation.unload_leases(&mut super::framework::HostNoopHost),
+                );
                 continue;
             }
             let mut activation_ext = AppliedExtension {
@@ -2627,6 +2739,8 @@ impl ExtensionHost {
                 activation: Some(activation),
                 fiber,
                 lease,
+                candidate: Some(candidate),
+                publication_root: Some(Arc::clone(&publication_root)),
                 services: Arc::clone(&self.services),
                 extension_id: entry.package.id().as_str().to_owned(),
                 workspace: self.config.workspace.clone(),

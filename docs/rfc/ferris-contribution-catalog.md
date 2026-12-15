@@ -466,3 +466,16 @@ Visibility is intentionally split by contribution surface. Suspending a generati
 The host lifecycle coordinator must order the two sides safely: on suspend, close/cancel/drain the generation's call admission before hiding its Agent projection; on resume, publish the Agent projection before reopening call admission. The publication root does not own the call tracker and does not perform runtime process shutdown. Request views already acquired keep their original immutable snapshot and generation pins; later request views observe the new projection revision.
 
 This API is the synchronization primitive for the subsequent #498 activation migration. It does not by itself migrate the legacy live overlay or cached ReActEngine adapters; those consumers must be routed through the same request-pinned publication view in their respective integration slices.
+
+
+## 19. Manager-owned generation identity and staged BSH activation
+
+The manager now allocates one `Generation` for each activation and passes that exact identity through the additive `ContributionSink::apply_generation` hook. The original `apply` method remains available as the compatibility fallback for existing sinks. A generation-aware sink must use the supplied identity for every prepared adapter and its revocation lease; it must not allocate a second generation or substitute the extension ID.
+
+The BSH manager-backed path overrides `apply_generation`: it consumes the prebuilt host bundle, constructs a private `PreparedBshContributions`, records the candidate by its `GenerationId`, and returns a manager lease that aborts an unpublished candidate or retires that exact published generation. It does not downcast or mutate the live Agent or PluginRegistry. After the complete manager plan succeeds, BSH verifies the candidate/activation pairs and publishes the full candidate set through one `publish_batch` call, then attaches the root's read-only Agent projection.
+
+If candidate collection or publication fails, BSH calls `ActivationSet::unload_leases`: staged candidates are aborted, but the manager does not shut down runtime handles owned by the BSH extension host. The BSH resolver therefore wraps existing loaded and builtin runtimes with `LegacyAdapter::new_shared`; manager cleanup of those adapter memberships is a no-op for the inner runtime. Runtime instances constructed and owned by a normal manager resolver continue to use the owning `LegacyAdapter::new` shutdown behavior.
+
+A retired candidate is retained by the publication root until its generation request count reaches zero. Reaping is retried on subsequent snapshot reads and request acquisitions. This prevents candidate-owned adapters from being finalized while an old request view still pins the generation. The separate #499 work item remains responsible for making the Agent's full logical turn hold such a request view across preparation, model iterations and tool dispatch.
+
+The direct legacy `ExtensionHost::apply` path is unchanged by this slice. GUI command/panel consumers are also not migrated here; they remain the scope of #500.

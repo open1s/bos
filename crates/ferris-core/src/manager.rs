@@ -401,7 +401,13 @@ impl ExtensionManager {
                 });
             }
         };
-        let lease = match contributions.apply(id, listed, agent, registry).await {
+        // One manager-owned identity is shared by the contribution adapters,
+        // the activation handle and its eventual generation-scoped revocation.
+        let generation = crate::Generation::new(extension_id);
+        let lease = match contributions
+            .apply_generation(generation.clone(), id, listed, agent, registry)
+            .await
+        {
             Ok(lease) => lease,
             Err(error) => {
                 // The runtime already started; a failed contribution must not
@@ -415,6 +421,7 @@ impl ExtensionManager {
             extension: id.to_string(),
             version,
             runtime,
+            generation,
             leases,
         })
     }
@@ -547,7 +554,17 @@ pub struct Activation {
     pub version: String,
     /// Runtime holding the contributions.
     pub runtime: Arc<dyn Runtime>,
+    /// Exact lifecycle identity shared with the contribution sink.
+    generation: crate::Generation,
     leases: Vec<Box<dyn ContributionLease>>,
+}
+
+impl Activation {
+    /// The exact generation identity allocated for this activation.
+    #[must_use]
+    pub fn generation(&self) -> &crate::Generation {
+        &self.generation
+    }
 }
 
 /// Shut every activation down, collecting the failures instead of dropping them.
@@ -657,6 +674,14 @@ impl ActivationSet {
         Ok(())
     }
 
+    /// Look up the exact generation identity before transferring ownership.
+    pub fn generation_id(&self, extension: &str) -> Option<crate::GenerationId> {
+        self.activations
+            .iter()
+            .find(|activation| activation.extension == extension)
+            .map(|activation| activation.generation.id())
+    }
+
     /// Remove one activation so its owner can unload it independently.
     pub fn take(&mut self, extension: &str) -> Option<Activation> {
         let index = self
@@ -674,6 +699,24 @@ impl ActivationSet {
     /// Whether no extension was started.
     pub fn is_empty(&self) -> bool {
         self.activations.is_empty()
+    }
+
+    /// Revoke every contribution lease without shutting down runtimes.
+    /// Hosts that supply shared runtime handles use this when discarding a
+    /// failed publication candidate; runtime lifetime remains with its owner.
+    pub async fn unload_leases(mut self, host: &mut dyn LeaseHost) -> Result<(), ExtError> {
+        let mut first = None;
+        while let Some(activation) = self.activations.pop() {
+            if let Err(error) = activation.unload_leases(host).await
+                && first.is_none()
+            {
+                first = Some(error);
+            }
+        }
+        match first {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Shut down in reverse activation order, revoking every contribution.
@@ -825,6 +868,45 @@ mod tests {
         }
     }
 
+    struct GenerationCaptureSink(Arc<std::sync::Mutex<Option<crate::GenerationId>>>);
+    struct GenerationCaptureLease;
+
+    #[async_trait::async_trait]
+    impl crate::ContributionLease for GenerationCaptureLease {
+        async fn revoke(&self, _host: &mut dyn crate::LeaseHost) -> Result<(), ExtError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ContributionSink for GenerationCaptureSink {
+        async fn apply(
+            &self,
+            _extension: &str,
+            _contributions: Vec<crate::Contribution>,
+            _agent: &mut (dyn std::any::Any + Send),
+            _registry: &mut (dyn std::any::Any + Send),
+        ) -> Result<Box<dyn crate::ContributionLease>, ExtError> {
+            Err(ExtError {
+                code: ErrorCode::Contribution,
+                message: "manager must call apply_generation".to_string(),
+                details: serde_json::Value::Null,
+            })
+        }
+
+        async fn apply_generation(
+            &self,
+            generation: crate::Generation,
+            _extension: &str,
+            _contributions: Vec<crate::Contribution>,
+            _agent: &mut (dyn std::any::Any + Send),
+            _registry: &mut (dyn std::any::Any + Send),
+        ) -> Result<Box<dyn crate::ContributionLease>, ExtError> {
+            *self.0.lock().expect("generation capture lock") = Some(generation.id());
+            Ok(Box::new(GenerationCaptureLease))
+        }
+    }
+
     impl crate::RuntimeResolver for MockResolver {
         fn create(
             &self,
@@ -834,6 +916,38 @@ mod tests {
         ) -> Result<Arc<dyn crate::Runtime>, ExtError> {
             Ok(Arc::new(MockRuntime))
         }
+    }
+
+    #[tokio::test]
+    async fn manager_passes_one_exact_generation_to_sink_and_activation() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let host = Arc::new(DemoHost {
+            root: root.path().to_path_buf(),
+            capabilities: CapabilityRegistry::default(),
+            contracts: ServiceContractRegistry::default(),
+        });
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let manager = ExtensionManager::open(host).expect("manager").with_ports(
+            Arc::new(MockResolver),
+            Arc::new(GenerationCaptureSink(Arc::clone(&captured))),
+        );
+        let example = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/extensions/hello");
+        manager.install(&example).expect("install");
+        let plan = manager.plan().expect("plan");
+        let mut host = TestHost;
+        let active = manager
+            .apply(&plan, &mut (), &mut (), &mut host)
+            .await
+            .expect("apply");
+        let generation_id = active
+            .generation_id(&plan.order[0])
+            .expect("activation generation");
+        // The manager-owned identity is observable from the activation and is
+        // the same identity delivered to the generation-aware sink.
+        assert_eq!(active.len(), 1);
+        assert_eq!(*captured.lock().expect("generation capture lock"), Some(generation_id));
+        active.unload(&mut host).await.expect("unload");
     }
 
     #[tokio::test]

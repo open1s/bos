@@ -14,6 +14,7 @@ pub struct LegacyAdapter {
     root: PathBuf,
     workspace: Option<PathBuf>,
     inner: Arc<dyn LegacyRuntime>,
+    shutdown_inner: bool,
 }
 
 impl LegacyAdapter {
@@ -29,6 +30,25 @@ impl LegacyAdapter {
             root,
             workspace,
             inner,
+            shutdown_inner: true,
+        }
+    }
+
+    /// Wrap a runtime whose process lifetime is owned by another host
+    /// membership. Manager activation cleanup revokes only this adapter's
+    /// contribution lease and must not shut down the shared runtime.
+    pub fn new_shared(
+        extension: ExtensionId,
+        root: PathBuf,
+        workspace: Option<PathBuf>,
+        inner: Arc<dyn LegacyRuntime>,
+    ) -> Self {
+        Self {
+            extension,
+            root,
+            workspace,
+            inner,
+            shutdown_inner: false,
         }
     }
 }
@@ -94,7 +114,11 @@ impl ferris_core::Runtime for LegacyAdapter {
     }
 
     async fn shutdown(&self) -> Result<(), ExtError> {
-        self.inner.shutdown().await.map_err(runtime_error)
+        if self.shutdown_inner {
+            self.inner.shutdown().await.map_err(runtime_error)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -135,6 +159,50 @@ mod tests {
         ) -> Result<serde_json::Value, ferris_core::types::ExtensionError> {
             Ok(input)
         }
+    }
+
+    struct ShutdownCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl LegacyRuntime for ShutdownCounter {
+        fn kind(&self) -> ferris_core::types::RuntimeKind {
+            ferris_core::types::RuntimeKind::Declarative
+        }
+
+        async fn tools(&self) -> Result<Vec<ToolDescriptor>, ferris_core::types::ExtensionError> {
+            Ok(Vec::new())
+        }
+
+        async fn call_tool(
+            &self,
+            _tool: &str,
+            input: serde_json::Value,
+            _context: &CallContext,
+        ) -> Result<serde_json::Value, ferris_core::types::ExtensionError> {
+            Ok(input)
+        }
+
+        async fn shutdown(&self) -> Result<(), ferris_core::types::ExtensionError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_adapter_does_not_shutdown_the_host_owned_runtime() {
+        let shutdowns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runtime = Arc::new(ShutdownCounter(Arc::clone(&shutdowns)));
+        let adapter = LegacyAdapter::new_shared(
+            ExtensionId::parse("com.example.shared").expect("extension"),
+            std::path::PathBuf::from("/tmp"),
+            None,
+            runtime,
+        );
+
+        ferris_core::Runtime::shutdown(&adapter)
+            .await
+            .expect("shared adapter shutdown is a no-op for the inner runtime");
+        assert_eq!(shutdowns.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
