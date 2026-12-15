@@ -396,13 +396,43 @@ fn change_history_tool(
     let mut agent = ::agent::Agent::from_config(::agent::AgentConfig::default());
     let mut registry = ::agent::plugins::PluginRegistry::default();
     let applied = host.apply_with_fibers(&mut agent, &mut registry, None, "session");
-    let tool = agent
-        .live_tools()
-        .read()
-        .expect("live tools")
-        .get_async(&qualified)
-        .expect("the tool reaches the agent");
+    let view = agent
+        .begin_request_view()
+        .expect("pin host publication")
+        .expect("host publication is attached");
+    let tool = view
+        .snapshot()
+        .tools()
+        .iter()
+        .find(|tool| tool.name() == qualified)
+        .expect("the tool reaches the agent")
+        .dispatch()
+        .clone();
     (host, applied, tool)
+}
+
+fn request_skill_names(agent: &::agent::Agent) -> Vec<String> {
+    let view = agent
+        .begin_request_view()
+        .expect("pin host publication")
+        .expect("host publication is attached");
+    agent
+        .all_skills_for_view(&view)
+        .into_iter()
+        .map(|skill| skill.metadata.name)
+        .collect()
+}
+
+fn request_model_skill_names(agent: &::agent::Agent) -> Vec<String> {
+    let view = agent
+        .begin_request_view()
+        .expect("pin host publication")
+        .expect("host publication is attached");
+    agent
+        .model_skills_for_view(&view)
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect()
 }
 
 /// Run one change_history call against the live tool.
@@ -857,20 +887,15 @@ async fn the_allinone_example_covers_every_declared_contribution_kind() {
         !applied.is_empty(),
         "the allinone package activates on a real agent build"
     );
-    let catalogue: Vec<String> = agent
-        .model_skills()
-        .into_iter()
-        .map(|skill| skill.name)
-        .collect();
+    let catalogue = request_model_skill_names(&agent);
     assert!(
         catalogue.iter().any(|name| name == "allinone"),
         "the package's skill reaches the model catalogue: {catalogue:?}"
     );
     assert!(
-        agent
-            .all_skills()
+        request_skill_names(&agent)
             .iter()
-            .any(|skill| skill.metadata.name == "allinone"),
+            .any(|name| name == "allinone"),
         "and the loader can open the same skill"
     );
 
@@ -1015,11 +1040,7 @@ module.exports = {
         .iter()
         .find(|activation| activation.extension_id() == "com.example.runtime-skill")
         .expect("the package applied");
-    let names: Vec<String> = agent
-        .all_skills()
-        .into_iter()
-        .map(|skill| skill.metadata.name)
-        .collect();
+    let names = request_skill_names(&agent);
     assert!(
         names.iter().any(|name| name == "runtime-tour"),
         "a skill the runtime registers at activation reaches the agent: {names:?}"
@@ -1036,18 +1057,16 @@ module.exports = {
         "the activation suspends"
     );
     assert!(
-        !agent
-            .all_skills()
+        !request_skill_names(&agent)
             .iter()
-            .any(|skill| skill.metadata.name == "runtime-tour"),
+            .any(|name| name == "runtime-tour"),
         "a suspended activation's skill leaves the agent"
     );
     activation.resume_live(&agent);
     assert!(
-        agent
-            .all_skills()
+        request_skill_names(&agent)
             .iter()
-            .any(|skill| skill.metadata.name == "runtime-tour"),
+            .any(|name| name == "runtime-tour"),
         "resuming the activation restores its runtime-registered skill"
     );
     host.shutdown().await;
@@ -1088,11 +1107,7 @@ async fn a_cordis_packages_skill_reaches_the_agent() {
         .iter()
         .find(|activation| activation.extension_id() == "com.example.cordis-echo")
         .expect("the package applied");
-    let names: Vec<String> = agent
-        .all_skills()
-        .into_iter()
-        .map(|skill| skill.metadata.name)
-        .collect();
+    let names = request_skill_names(&agent);
     assert!(
         names.iter().any(|name| name == "greet"),
         "the cordis package's skill reaches the agent: {names:?}"
@@ -1105,18 +1120,16 @@ async fn a_cordis_packages_skill_reaches_the_agent() {
         "the activation suspends"
     );
     assert!(
-        !agent
-            .all_skills()
+        !request_skill_names(&agent)
             .iter()
-            .any(|skill| skill.metadata.name == "greet"),
+            .any(|name| name == "greet"),
         "a suspended activation's skill leaves the agent"
     );
     activation.resume_live(&agent);
     assert!(
-        agent
-            .all_skills()
+        request_skill_names(&agent)
             .iter()
-            .any(|skill| skill.metadata.name == "greet"),
+            .any(|name| name == "greet"),
         "a resumed activation keeps its skill"
     );
     host.shutdown().await;
@@ -1210,20 +1223,15 @@ id = "tour"
     let mut registry = ::agent::plugins::PluginRegistry::default();
     let applied = host.apply_with_fibers(&mut agent, &mut registry, None, "session");
     assert!(!applied.is_empty(), "the package applies to the agent");
-    let catalogue: Vec<String> = agent
-        .model_skills()
-        .into_iter()
-        .map(|skill| skill.name)
-        .collect();
+    let catalogue = request_model_skill_names(&agent);
     assert!(
         catalogue.iter().any(|name| name == "tour"),
         "the package's skill reaches the model catalogue: {catalogue:?}"
     );
     assert!(
-        agent
-            .all_skills()
+        request_skill_names(&agent)
             .iter()
-            .any(|skill| skill.metadata.name == "tour"),
+            .any(|name| name == "tour"),
         "and the loader can open it"
     );
 

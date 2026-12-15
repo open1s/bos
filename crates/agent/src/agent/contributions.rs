@@ -443,8 +443,8 @@ mod tests {
 
         let source = Arc::new(Source(RwLock::new(snapshot(3))));
         let projection = AgentContributionProjection::new(source.clone());
-        let mut agent = crate::agent::agent::Agent::from_config(
-            crate::agent::agent::AgentConfig::default(),
+        let mut agent = crate::agent::Agent::from_config(
+            crate::agent::AgentConfig::default(),
         );
         agent.set_contribution_projection(projection);
         let cloned = agent.clone();
@@ -519,8 +519,8 @@ mod tests {
             }
         }
 
-        let agent = crate::agent::agent::Agent::from_config(
-            crate::agent::agent::AgentConfig::default(),
+        let mut agent = crate::agent::Agent::from_config(
+            crate::agent::AgentConfig::default(),
         );
         agent
             .add_live_async_tool(Arc::new(TestTool { name: "legacy_tool" }))

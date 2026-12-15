@@ -1205,19 +1205,44 @@ fn build_agent_for_session_inner(
         ("memory-tools__memory_recall", "recall"),
         ("memory-tools__memory_forget", "forget"),
     ] {
-        let tool = agent
+        let projected = agent
+            .contribution_projection()
+            .cloned()
+            .and_then(|projection| {
+                let snapshot = projection.current_snapshot();
+                let inner = snapshot
+                    .tools()
+                    .iter()
+                    .find(|contribution| contribution.name() == qualified)
+                    .map(|contribution| Arc::clone(contribution.dispatch()))?;
+                Some((projection, inner))
+            });
+        let (source, inner) = if let Some((projection, inner)) = projected {
+            (
+                ShortAliasSource::Projection {
+                    projection,
+                    qualified: qualified.to_string(),
+                },
+                inner,
+            )
+        } else if let Some(inner) = agent
             .live_tools()
             .read()
             .ok()
-            .and_then(|registry| registry.get_async(qualified));
-        if let Some(tool) = tool {
-            let alias: Arc<dyn react::tool::registry::AsyncTool> = Arc::new(ShortAsyncTool {
-                name: short.to_string(),
-                inner: tool,
-            });
-            if let Err(error) = agent.try_add_async_tool(alias) {
-                log::warn!("memory alias {short} was not registered: {error}");
-            }
+            .and_then(|registry| registry.get_async(qualified))
+        {
+            (ShortAliasSource::Direct(Arc::clone(&inner)), inner)
+        } else {
+            log::warn!("memory alias {short} is unavailable: {qualified} is not active");
+            continue;
+        };
+        let alias: Arc<dyn react::tool::registry::AsyncTool> = Arc::new(ShortAsyncTool {
+            name: short.to_string(),
+            source,
+            initial: inner,
+        });
+        if let Err(error) = agent.try_add_async_tool(alias) {
+            log::warn!("memory alias {short} was not registered: {error}");
         }
     }
 
@@ -1961,8 +1986,16 @@ pub(crate) fn web_search_config(settings: &Settings, vault: &Vault) -> crate::we
 }
 
 pub(crate) fn capabilities(agent: &Agent) -> Vec<CapInfo> {
-    let mut caps: Vec<CapInfo> = agent
-        .all_tools()
+    let view = agent.begin_request_view().ok().flatten();
+    let tools = match view.as_ref() {
+        Some(view) => agent.all_tools_for_view(view),
+        None => agent.all_tools(),
+    };
+    let skills = match view.as_ref() {
+        Some(view) => agent.all_skills_for_view(view),
+        None => agent.all_skills(),
+    };
+    let mut caps: Vec<CapInfo> = tools
         .into_iter()
         .map(|tool| CapInfo {
             name: tool.name,
@@ -1970,15 +2003,16 @@ pub(crate) fn capabilities(agent: &Agent) -> Vec<CapInfo> {
             category: "tool".to_string(),
         })
         .collect();
-    for (name, instructions) in agent.all_skills_content() {
-        let summary = instructions
+    for skill in skills {
+        let summary = skill
+            .instructions
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
             .unwrap_or("")
             .to_string();
         caps.push(CapInfo {
-            name: name.to_string(),
+            name: skill.metadata.name,
             description: summary,
             category: "skill".to_string(),
         });
@@ -4500,9 +4534,41 @@ pub(crate) fn grep_tool(
 type ReadCursor = Arc<Mutex<HashMap<PathBuf, (u64, u64, usize)>>>;
 
 /// A short model-facing alias for an extension async tool.
+enum ShortAliasSource {
+    Direct(Arc<dyn react::tool::registry::AsyncTool>),
+    Projection {
+        projection: agent::agent::AgentContributionProjection,
+        qualified: String,
+    },
+}
+
 struct ShortAsyncTool {
     name: String,
-    inner: Arc<dyn react::tool::registry::AsyncTool>,
+    source: ShortAliasSource,
+    initial: Arc<dyn react::tool::registry::AsyncTool>,
+}
+
+impl ShortAsyncTool {
+    fn resolve(&self) -> Result<Arc<dyn react::tool::registry::AsyncTool>, ToolError> {
+        match &self.source {
+            ShortAliasSource::Direct(tool) => Ok(Arc::clone(tool)),
+            ShortAliasSource::Projection {
+                projection,
+                qualified,
+            } => projection
+                .current_snapshot()
+                .tools()
+                .iter()
+                .find(|contribution| contribution.name() == qualified)
+                .map(|contribution| Arc::clone(contribution.dispatch()))
+                .ok_or_else(|| {
+                    ToolError::Failed(format!(
+                        "{} is unavailable: {qualified} is not active",
+                        self.name
+                    ))
+                }),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -4512,15 +4578,15 @@ impl react::tool::registry::AsyncTool for ShortAsyncTool {
     }
 
     fn description(&self) -> String {
-        self.inner.description()
+        self.initial.description()
     }
 
     fn category(&self) -> String {
-        self.inner.category()
+        self.initial.category()
     }
 
     async fn run(&self, input: &serde_json::Value) -> Result<serde_json::Value, ToolError> {
-        self.inner.run(input).await
+        self.resolve()?.run(input).await
     }
 
     async fn run_with_call_id(
@@ -4528,29 +4594,29 @@ impl react::tool::registry::AsyncTool for ShortAsyncTool {
         input: &serde_json::Value,
         call_id: &str,
     ) -> Result<serde_json::Value, ToolError> {
-        self.inner.run_with_call_id(input, call_id).await
+        self.resolve()?.run_with_call_id(input, call_id).await
     }
 
     fn metadata(&self) -> Option<&ToolMetadata> {
-        self.inner.metadata()
+        self.initial.metadata()
     }
 
     fn json_schema(&self) -> serde_json::Value {
-        self.inner.json_schema()
+        self.initial.json_schema()
     }
 
     fn to_openai_definition(&self) -> react::tool::ToolDefinition {
-        let mut definition = self.inner.to_openai_definition();
+        let mut definition = self.initial.to_openai_definition();
         definition.function.name = self.name.clone();
         definition
     }
 
     fn is_skill(&self) -> bool {
-        self.inner.is_skill()
+        self.initial.is_skill()
     }
 
     fn supports_streaming(&self) -> bool {
-        self.inner.supports_streaming()
+        self.initial.supports_streaming()
     }
 }
 
@@ -8523,6 +8589,12 @@ mod tests {
     async fn an_installed_extension_reaches_the_turn() {
         let mut settings = bare();
         settings.global.general.capability_registry = true;
+        // A private extension root keeps this build's publication root from
+        // being replaced by sibling tests that build concurrently against the
+        // process-wide host store.
+        settings.save_root = Some(
+            std::env::temp_dir().join(format!("bsh-caps-extension-{}", std::process::id())),
+        );
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../agent/tests/fixtures/extensions/dsh-echo");
         settings
@@ -8564,7 +8636,20 @@ mod tests {
             .expect("extension activation")
             .extension_id()
             .to_string();
-        assert!(built.suspend_extension(&suspended_id) > 0);
+        let suspended = built.suspend_extension(&suspended_id);
+        assert!(
+            suspended > 0,
+            "suspend {suspended_id:?} returned {suspended}; activations: {:?}",
+            built
+                .extension_activations
+                .iter()
+                .map(|activation| (
+                    activation.extension_id().to_string(),
+                    activation.state(),
+                    activation.tool_names().to_vec(),
+                ))
+                .collect::<Vec<_>>()
+        );
         assert!(built.resume_extension(&suspended_id) > 0);
 
         assert!(
@@ -8578,17 +8663,6 @@ mod tests {
                 .all(|activation| activation.state() == ferris_sdk::composable::FiberState::Active)
         );
 
-        let platform_tool = {
-            let live = built.agent.live_tools().read().expect("live registry");
-            let tool = built
-                .extension_activations
-                .iter()
-                .flat_map(|activation| activation.tool_names())
-                .find_map(|name| live.get_async(name))
-                .expect("the platform tool is registered asynchronously");
-            drop(live);
-            tool
-        };
         let platform_names: Vec<String> = built
             .extension_activations
             .iter()
@@ -8599,9 +8673,22 @@ mod tests {
             !platform_names.is_empty(),
             "the platform activation installs at least one tool"
         );
+        let view = built
+            .agent
+            .begin_request_view()
+            .expect("pin host publication")
+            .expect("host publication is attached");
+        let platform_tool = view
+            .snapshot()
+            .tools()
+            .iter()
+            .find(|tool| platform_names.iter().any(|name| name == tool.name()))
+            .expect("the platform tool is published to the agent")
+            .dispatch()
+            .clone();
         let model_names: Vec<String> = built
             .agent
-            .model_tools()
+            .model_tools_for_view(&view)
             .into_iter()
             .map(|tool| tool.name)
             .collect();
@@ -8617,7 +8704,7 @@ mod tests {
         );
         let registered: Vec<String> = built
             .agent
-            .all_tools()
+            .all_tools_for_view(&view)
             .into_iter()
             .map(|tool| tool.name)
             .collect();
@@ -8639,6 +8726,7 @@ mod tests {
                 .is_ok(),
             "the live activation's tool runs"
         );
+        drop(view);
         drop(built);
         assert!(
             react::tool::registry::AsyncTool::run(&*platform_tool, &serde_json::json!({}))

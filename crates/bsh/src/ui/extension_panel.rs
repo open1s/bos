@@ -258,6 +258,12 @@ impl ExtensionPanelView {
         view
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_surface_resolver(mut self, resolver: SurfaceResolver) -> Self {
+        self.surface_resolver = resolver;
+        self
+    }
+
     /// Hide the panel chooser: a dedicated tab shows its one panel directly.
     pub(crate) fn without_picker(mut self) -> Self {
         self.show_picker = false;
@@ -2283,7 +2289,13 @@ mod tests {
                 }),
                 Some(document($root)),
             );
-            let view = $cx.new(|_| ExtensionPanelView::new(vec![surface], Lang::En));
+            let resolved = surface.clone();
+            let resolver = Arc::new(move |id: &str| {
+                (id == resolved.panel_id).then(|| resolved.clone())
+            });
+            let view = $cx.new(|_| {
+                ExtensionPanelView::new(vec![surface], Lang::En).with_surface_resolver(resolver)
+            });
             let harness_view = view.clone();
             let (_harness, vcx) =
                 $cx.add_window_view(move |_, _| PanelHarness { view: harness_view });
@@ -2298,7 +2310,9 @@ mod tests {
             if let Some(call) = recorder.calls.lock().expect("recorder").first().cloned() {
                 return call;
             }
+            cx.run_until_parked();
             cx.update(|window, cx| window.draw(cx).clear(cx));
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("the panel dispatched no tool call within 40 frames");
     }
@@ -2557,11 +2571,18 @@ mod tests {
             }),
             None,
         );
-        let view = cx.new(|_| ExtensionPanelView::new(vec![surface], Lang::En));
+        let resolved = surface.clone();
+        let resolver = Arc::new(move |id: &str| {
+            (id == resolved.panel_id).then(|| resolved.clone())
+        });
+        let view = cx.new(|_| {
+            ExtensionPanelView::new(vec![surface], Lang::En).with_surface_resolver(resolver)
+        });
         let harness_view = view.clone();
         let (_harness, vcx) = cx.add_window_view(move |_, _| PanelHarness { view: harness_view });
         let mut reached = false;
         for _ in 0..40 {
+            vcx.run_until_parked();
             vcx.update(|window, cx| window.draw(cx).clear(cx));
             if called.load(Ordering::SeqCst) {
                 reached = true;

@@ -169,11 +169,6 @@ impl Agent {
         context
     }
 
-    /// Set the model-facing tool array for the CURRENT turn.
-    pub(super) fn fill_model_tools(&self, context: &mut AgentReactContext) {
-        self.fill_model_tools_for_view(context, None);
-    }
-
     pub(super) fn fill_model_tools_for_view(
         &self,
         context: &mut AgentReactContext,
@@ -637,6 +632,9 @@ impl Agent {
     /// engine execution to avoid deadlocks with hooks.
     pub async fn react(&self, task: impl Into<Content>) -> Result<String, AgentError> {
         self.reset_skill_runtime();
+        let request_view = self
+            .begin_request_view()
+            .map_err(|error| AgentError::Session(error.to_string()))?;
         let task_content = task.into();
         let wall_start = std::time::Instant::now();
         let turn_start = crate::agent::TurnStartWrapper::new(
@@ -647,7 +645,12 @@ impl Agent {
             return Ok("turn aborted by plugin".to_string());
         }
 
-        let (mut engine, mut context) = {
+        let (mut engine, mut context) = if let Some(view) = request_view.as_ref() {
+            (
+                Some(self.build_react_engine_for_view(Some(view))?),
+                Some(self.prepare_context_for_view(Some(view))),
+            )
+        } else {
             let mut engine_cache = self.engine_cache.lock().unwrap();
             let mut context_cache = self.context_cache.lock().unwrap();
             if engine_cache.is_none() || context_cache.is_none() {
@@ -669,7 +672,7 @@ impl Agent {
         };
 
         if let Some(context) = context.as_mut() {
-            self.fill_model_tools(context);
+            self.fill_model_tools_for_view(context, request_view.as_ref());
         }
 
         // A cached engine's counters span its whole lifetime; snapshot them
@@ -694,7 +697,9 @@ impl Agent {
             .expect("a prepared context for this run")
             .tools
             .clone();
-        let assembled = self.assemble_for(&task_content, &tools, None).await;
+        let assembled = self
+            .assemble_for(&task_content, &tools, request_view.as_ref())
+            .await;
         let system_prompt = assembled.system_prompt.clone();
         // system_prompt_for can add a discovery tool (load_skill); snapshot the
         // FINAL array so the typed request and adapter see the same set (#427).
@@ -777,7 +782,7 @@ impl Agent {
                     .as_ref()
                     .map(|e| e.tool_time())
                     .unwrap_or(std::time::Duration::ZERO);
-                {
+                if request_view.is_none() {
                     let mut ec = self.engine_cache.lock().unwrap();
                     *ec = engine.take();
                     let mut cc = self.context_cache.lock().unwrap();
@@ -1353,7 +1358,7 @@ mod web_tool_tests {
 
     #[test]
     fn request_view_stream_builds_fresh_adapters_and_keeps_cached_engine_separate() {
-        use super::super::contributions::{
+        use crate::agent::contributions::{
             AgentContributionRevision, AgentContributionSnapshot, AgentRequestView,
             AgentToolContribution,
         };

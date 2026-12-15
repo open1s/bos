@@ -2016,9 +2016,9 @@ mod tests {
         assert_eq!(commit.snapshot.agent().revision().get(), 1);
         assert_eq!(commit.snapshot.agent().tools().len(), 1);
         assert_eq!(commit.snapshot.commands().len(), 1);
-        assert_eq!(commit.snapshot.commands()[0].name, "com.example.tool__run");
+        assert_eq!(commit.snapshot.commands()[0].name, "tool__run");
         assert_eq!(commit.snapshot.panels().len(), 1);
-        assert_eq!(commit.snapshot.panels()[0].panel_id, "com.example.tool__details");
+        assert_eq!(commit.snapshot.panels()[0].panel_id, "tool__details");
 
         let mut agent = agent::Agent::from_config(agent::AgentConfig::default());
         agent.set_contribution_projection(

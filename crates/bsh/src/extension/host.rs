@@ -3456,7 +3456,7 @@ impl ExtensionHost {
             surfaces.push(PanelSurface {
                 panel_id: format!("bos.agent.{}", view.id),
                 contribution_id: view.id.clone(),
-                title: format!("Agent \\u{b7} {}", view.title),
+                title: format!("Agent \u{b7} {}", view.title),
                 icon: None,
                 location: view.location,
                 visibility: PanelVisibility::Visible,
@@ -3583,7 +3583,7 @@ impl ExtensionHost {
                 return Some(PanelSurface {
                     panel_id: id,
                     contribution_id: view.id.clone(),
-                    title: format!("Agent \\u{b7} {}", view.title),
+                    title: format!("Agent \u{b7} {}", view.title),
                     icon: None,
                     location: view.location,
                     visibility: PanelVisibility::Visible,
@@ -5223,23 +5223,24 @@ mod tests {
         drop(lease);
 
         let (remember, recall_tool) = {
-            let live = agent
-                .live_tools()
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let names = live.async_tool_names();
-            let remember_name = names
+            let view = agent
+                .begin_request_view()
+                .expect("pin host publication")
+                .expect("host publication is attached");
+            let tools = view.snapshot().tools();
+            let remember = tools
                 .iter()
-                .find(|name| name.ends_with("memory_remember"))
-                .expect("memory_remember is registered");
-            let recall_name = names
+                .find(|tool| tool.name().ends_with("memory_remember"))
+                .expect("memory_remember is registered")
+                .dispatch()
+                .clone();
+            let recall = tools
                 .iter()
-                .find(|name| name.ends_with("memory_recall"))
-                .expect("memory_recall is registered");
-            (
-                live.get_async(remember_name).expect("remember tool"),
-                live.get_async(recall_name).expect("recall tool"),
-            )
+                .find(|tool| tool.name().ends_with("memory_recall"))
+                .expect("memory_recall is registered")
+                .dispatch()
+                .clone();
+            (remember, recall)
         };
         let tool_result = super::super::block_on_tokio_scoped(
             remember.run(&serde_json::json!({"content": "tool-written note", "kind": "decision"})),

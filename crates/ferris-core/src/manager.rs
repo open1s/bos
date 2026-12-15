@@ -1154,6 +1154,9 @@ mod tests {
             extension: extension.to_string(),
             version: version.to_string(),
             runtime,
+            generation: crate::Generation::new(
+                ExtensionId::parse(extension).expect("test extension id"),
+            ),
             leases: vec![Box::new(MockLease(revoked))],
         }
     }
@@ -1342,6 +1345,9 @@ mod tests {
             extension: "com.example.a".to_string(),
             version: "1.0.0".to_string(),
             runtime: Arc::new(ShutdownRuntime(Arc::clone(&shutdowns))),
+            generation: crate::Generation::new(
+                ExtensionId::parse("com.example.a").expect("test extension id"),
+            ),
             leases: vec![
                 Box::new(MockLease(Arc::clone(&revoked))),
                 Box::new(FailingLease),
