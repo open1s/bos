@@ -330,6 +330,40 @@ mod tests {
     }
 
     #[test]
+    fn cloned_agents_share_the_host_contribution_projection() {
+        struct Source(RwLock<Arc<AgentContributionSnapshot>>);
+
+        impl AgentContributionSource for Source {
+            fn current_snapshot(&self) -> Arc<AgentContributionSnapshot> {
+                Arc::clone(&self.0.read().expect("source lock"))
+            }
+        }
+
+        let source = Arc::new(Source(RwLock::new(snapshot(3))));
+        let projection = AgentContributionProjection::new(source.clone());
+        let mut agent = crate::agent::agent::Agent::from_config(
+            crate::agent::agent::AgentConfig::default(),
+        );
+        agent.set_contribution_projection(projection);
+        let cloned = agent.clone();
+
+        *source.0.write().expect("source lock") = snapshot(4);
+
+        let original_view = agent
+            .contribution_projection()
+            .expect("original projection")
+            .current_snapshot();
+        let cloned_view = cloned
+            .contribution_projection()
+            .expect("cloned projection")
+            .current_snapshot();
+
+        assert_eq!(original_view.revision().get(), 4);
+        assert_eq!(cloned_view.revision().get(), 4);
+        assert!(Arc::ptr_eq(&original_view, &cloned_view));
+    }
+
+    #[test]
     fn empty_tool_names_are_rejected() {
         let result = AgentContributionSnapshot::try_new(
             AgentContributionRevision::new(1),
