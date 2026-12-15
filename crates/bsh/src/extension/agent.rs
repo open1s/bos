@@ -1205,6 +1205,60 @@ impl PreparedBshContributions {
     pub(crate) fn generation_id(&self) -> ferris_sdk::GenerationId {
         self.generation.id()
     }
+    /// Build the Fiber-owned liveness handle for this staged candidate.
+    /// It does not install or remove any live Agent/PluginRegistry overlay.
+    pub(crate) fn fiber_lease(&self) -> ContributionLease {
+        let tools = self
+            .agent
+            .tools()
+            .iter()
+            .map(|tool| tool.name().to_owned())
+            .collect();
+        let tool_handles = self
+            .agent
+            .tools()
+            .iter()
+            .map(|tool| Arc::clone(tool.dispatch()))
+            .collect();
+        let prompts = self.agent.conditional_prompts().to_vec();
+        let skills = self.agent.skills().to_vec();
+        let skill_paths = skills
+            .iter()
+            .map(|skill| skill.skill_dir.clone())
+            .collect();
+        ContributionLease {
+            owner: self.generation.extension().as_str().to_owned(),
+            tools,
+            tool_handles,
+            prompts,
+            skill_paths,
+            skills,
+            active: Arc::clone(&self.active),
+            calls: Arc::clone(&self.calls),
+        }
+    }
+
+    /// Close candidate call admission and cancel current calls before hiding
+    /// the generation's Agent projection.
+    pub(crate) fn suspend_calls(&self) -> bool {
+        self.calls.set_suspended(true);
+        self.calls.cancel_all();
+        let calls = Arc::clone(&self.calls);
+        crate::extension::block_on_tokio(async move {
+            calls.wait_empty(Duration::from_secs(2)).await
+        })
+    }
+
+    /// Reopen calls only after the generation's Agent projection is visible.
+    pub(crate) fn resume_calls(&self) {
+        self.calls.set_suspended(false);
+    }
+
+    /// Whether this candidate crossed the publication boundary.
+    pub(crate) fn is_published(&self) -> bool {
+        self.lifecycle.load(Ordering::Acquire) == CANDIDATE_PUBLISHED
+    }
+
 
     pub(crate) fn is_prepared(&self) -> bool {
         self.lifecycle.load(Ordering::Acquire) == CANDIDATE_PREPARED
