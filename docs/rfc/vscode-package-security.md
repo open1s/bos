@@ -78,6 +78,8 @@ Do not label a package "verified" solely because it downloaded successfully.
 
 Ferris capability policy governs operations performed through BSH-provided services and adapters. Arbitrary Node.js extension code may use Node APIs and native modules directly.
 
+The RSCode source audit confirms that compatibility-host patches such as its UNC path guard and inert telemetry modules are narrow runtime adaptations, not a process sandbox. Microsoft's [extension runtime security guidance](https://code.visualstudio.com/docs/configure/extensions/extension-runtime-security) states that extensions have the same permissions as the editor process, including file, network and process access. BSH must not infer confinement from using the upstream Extension Host or from mediating selected VS Code API calls.
+
 Therefore:
 - Enforce process isolation with OS controls where available.
 - Do not co-locate restricted/untrusted and trusted extensions.
