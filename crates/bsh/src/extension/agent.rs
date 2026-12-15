@@ -58,8 +58,12 @@ pub(crate) struct Contributed {
     pub(crate) prompts: Vec<ferris_sdk::host_runtime::declarative::TextContribution>,
     /// Contexts.
     pub(crate) contexts: Vec<ferris_sdk::host_runtime::declarative::TextContribution>,
-    /// Workspace open for this build, used to scope contexts.
+    /// Workspace open for this build, used to scope contexts and panel actions.
     pub(crate) workspace: Option<std::path::PathBuf>,
+    /// Package root used to resolve panel assets and icons.
+    pub(crate) root: PathBuf,
+    /// Panels declared in the manifest, including those without an initial view.
+    pub(crate) declared_panels: Vec<ferris_sdk::types::ContributionId>,
     /// Package skills directory, when the manifest declares skills.
     pub(crate) skills_dir: Option<std::path::PathBuf>,
     /// Workflows, recorded only.
@@ -1028,8 +1032,8 @@ fn scope_text(path: &std::path::Path) -> std::borrow::Cow<'_, str> {
 pub(crate) struct PreparedBshContributions {
     pub(crate) generation: ferris_sdk::Generation,
     pub(crate) agent: Arc<AgentContributionSnapshot>,
-    pub(crate) commands: Arc<[agent::plugins::PluginCommand]>,
-    pub(crate) panels: Arc<[agent::plugins::UiPanel]>,
+    pub(crate) commands: Arc<[super::host::CommandSurface]>,
+    pub(crate) panels: Arc<[super::host::PanelSurface]>,
     pub(crate) metadata: PluginInfo,
     pub(crate) runtime_handle: Arc<dyn Runtime>,
     active: Arc<AtomicBool>,
@@ -1102,23 +1106,69 @@ impl PreparedBshContributions {
         let commands = contributed
             .commands
             .iter()
-            .map(|command| {
-                agent::plugins::PluginCommand::new(
-                    contributed.extension.qualify(&command.id),
-                    format!("[{}] {}", contributed.name, command.description),
-                )
+            .map(|command| super::host::CommandSurface {
+                name: contributed.extension.qualify(&command.id),
+                description: command.description.clone(),
+                template: command.template.clone(),
             })
             .collect::<Vec<_>>();
-        let panels = contributed
-            .panels
-            .iter()
-            .map(|panel| {
-                agent::plugins::UiPanel::new(
-                    contributed.extension.qualify(&panel.id),
-                    panel.title.clone(),
-                )
-            })
-            .collect::<Vec<_>>();
+        let panel_tools = Arc::new(contributed.tools.clone());
+        let default_theme = super::host::load_theme_from(&contributed.themes, None);
+        let mut declared_panels = std::collections::BTreeSet::new();
+        let mut panels = Vec::new();
+        for panel in &contributed.panels {
+            declared_panels.insert(panel.id.as_str().to_owned());
+            panels.push(super::host::PanelSurface {
+                panel_id: contributed.extension.qualify(&panel.id),
+                contribution_id: panel.id.as_str().to_string(),
+                title: panel.title.clone(),
+                icon: panel.icon.clone(),
+                location: panel.location,
+                visibility: panel.visibility,
+                runtime: Arc::clone(&contributed.runtime),
+                owner: contributed.extension.clone(),
+                theme: super::host::load_theme_from(&contributed.themes, panel.theme.as_deref()),
+                initial: Some(panel.view.clone()),
+                surface: panel.surface.clone(),
+                theme_dark: panel
+                    .theme_dark
+                    .as_deref()
+                    .and_then(|id| super::host::load_theme_from(&contributed.themes, Some(id))),
+                refresh_ms: panel.refresh_ms,
+                policy: Arc::clone(&policy),
+                trust: contributed.trust,
+                tools: Arc::clone(&panel_tools),
+                workspace: contributed.workspace.clone(),
+                root: contributed.root.clone(),
+                generation: Some(generation.clone()),
+            });
+        }
+        for id in &contributed.declared_panels {
+            if declared_panels.contains(id.as_str()) {
+                continue;
+            }
+            panels.push(super::host::PanelSurface {
+                panel_id: contributed.extension.qualify(id),
+                contribution_id: id.as_str().to_string(),
+                title: id.local_name().to_string(),
+                icon: None,
+                location: ferris_sdk::ui::PanelLocation::Right,
+                visibility: ferris_sdk::ui::PanelVisibility::Visible,
+                runtime: Arc::clone(&contributed.runtime),
+                owner: contributed.extension.clone(),
+                theme: default_theme.clone(),
+                theme_dark: None,
+                initial: None,
+                surface: None,
+                refresh_ms: None,
+                policy: Arc::clone(&policy),
+                trust: contributed.trust,
+                tools: Arc::clone(&panel_tools),
+                workspace: contributed.workspace.clone(),
+                root: contributed.root.clone(),
+                generation: Some(generation.clone()),
+            });
+        }
 
         let mut prompt_budget = 0usize;
         let commands_for_prompts = commands
@@ -1895,6 +1945,8 @@ mod tests {
             prompts: Vec::new(),
             contexts: Vec::new(),
             workspace: None,
+            root: PathBuf::new(),
+            declared_panels: Vec::new(),
             skills_dir: None,
             workflows: Vec::new(),
             themes: Vec::new(),
@@ -1960,7 +2012,7 @@ mod tests {
         assert_eq!(commit.snapshot.commands().len(), 1);
         assert_eq!(commit.snapshot.commands()[0].name, "com.example.tool__run");
         assert_eq!(commit.snapshot.panels().len(), 1);
-        assert_eq!(commit.snapshot.panels()[0].id, "com.example.tool__details");
+        assert_eq!(commit.snapshot.panels()[0].panel_id, "com.example.tool__details");
 
         let mut agent = agent::Agent::from_config(agent::AgentConfig::default());
         agent.set_contribution_projection(
@@ -2012,6 +2064,9 @@ mod tests {
         let generation_id = candidate.generation_id();
         let root = crate::extension::publication::PublishedContributionRoot::new();
         let initial = root.publish(0, candidate).expect("publish");
+        assert_eq!(initial.snapshot.commands()[0].template, "run");
+        assert_eq!(initial.snapshot.panels()[0].contribution_id, "details");
+        assert!(initial.snapshot.panels()[0].generation.is_some());
         assert_eq!(initial.snapshot.agent().tools().len(), 1);
         assert_eq!(initial.snapshot.agent().conditional_prompts().len(), 1);
         let old_request = root.acquire_request().expect("pin published revision");
@@ -2098,6 +2153,78 @@ mod tests {
         ));
         assert_eq!(root.snapshot().revision(), 1);
         assert_eq!(root.snapshot().agent().tools().len(), 1);
+    }
+
+    #[test]
+    fn retired_panel_surfaces_reject_new_runtime_operations() {
+        use ferris_sdk::host_runtime::declarative::PanelContribution;
+
+        let scratch = Scratch::new("publication-panel-generation-gate");
+        let mut contributed = contributed(Vec::new(), TrustLevel::Builtin);
+        contributed.panels = vec![PanelContribution {
+            id: ferris_sdk::types::ContributionId::parse("details").expect("panel id"),
+            title: "Details".to_string(),
+            icon: None,
+            location: ferris_sdk::ui::PanelLocation::default(),
+            visibility: ferris_sdk::ui::PanelVisibility::default(),
+            theme: None,
+            theme_dark: None,
+            refresh_ms: None,
+            view: ferris_sdk::ui::UiDocument {
+                schema_version: ferris_sdk::ui::UI_SCHEMA_VERSION.to_string(),
+                root: ferris_sdk::ui::UiNode::Column { children: Vec::new() },
+            },
+            surface: None,
+        }];
+        let candidate = prepared_candidate(&scratch, &contributed);
+        let generation = candidate.generation.clone();
+        let generation_id = candidate.generation_id();
+        let root = crate::extension::publication::PublishedContributionRoot::new();
+        let commit = root.publish(0, candidate).expect("publish panel surface");
+        let panel = commit.snapshot.panels()[0].clone();
+        let in_flight = panel
+            .acquire_request_lease()
+            .expect("open generation admits panel operation")
+            .expect("manager-backed panel has generation gate");
+
+        let retired = root.retire(1, generation_id).expect("retire generation");
+        root.retain_retired(retired.retired);
+        assert!(
+            panel.acquire_request_lease().is_err(),
+            "a stale UI surface must not start a new call after retirement"
+        );
+        assert_eq!(generation.admission(), ferris_sdk::GenerationAdmission::Closed);
+
+        drop(in_flight);
+        assert_eq!(root.reap_retired(), 1);
+        assert_eq!(generation.admission(), ferris_sdk::GenerationAdmission::Revoked);
+    }
+
+    #[test]
+    fn replace_all_batch_retires_generations_omitted_from_the_activation_set() {
+        let scratch = Scratch::new("publication-replace-all-empty");
+        let candidate = prepared_candidate(
+            &scratch,
+            &contributed(Vec::new(), TrustLevel::Builtin),
+        );
+        let generation = candidate.generation.clone();
+        let root = crate::extension::publication::PublishedContributionRoot::new();
+        root.publish(0, candidate).expect("initial publish");
+        let request = root.acquire_request().expect("pin previous activation set");
+
+        let commit = root
+            .replace_all_batch(1, Vec::new())
+            .expect("publish empty activation set");
+        assert_eq!(commit.snapshot.revision(), 2);
+        assert_eq!(commit.snapshot.generation_ids().count(), 0);
+        assert_eq!(commit.retired.len(), 1);
+        let retired = commit.retired.into_iter().next().expect("retired generation");
+        assert_eq!(generation.admission(), ferris_sdk::GenerationAdmission::Closed);
+
+        drop(request);
+        assert!(retired.is_drained());
+        assert!(retired.finalize_if_drained());
+        assert_eq!(generation.admission(), ferris_sdk::GenerationAdmission::Revoked);
     }
 
     #[test]
