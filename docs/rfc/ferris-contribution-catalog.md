@@ -455,3 +455,14 @@ Commit ordering is deliberately constrained: build and validate the complete nex
 This is a publication-kernel slice, **not yet the live BSH migration**. The current `HostContributionSink::apply` still calls `install_with_lease` and mutates Agent/PluginRegistry overlays; `run_turn` still reads the legacy live stores and does not acquire `ContributionRequestView`. The next integration slices must route Ferris activation through this root, expose command/panel projections to GUI consumers, and pin the view at the agreed `run_turn` boundary. Until those changes land, the root's atomicity applies only to callers that explicitly use the new API.
 
 The implementation does not close or shut down a shared runtime process when a generation is retired. Runtime/process ownership and cleanup-ledger retry remain separate lifecycle work.
+
+
+## 18. Generation-scoped Agent visibility transitions
+
+The publication root now supports `set_generation_agent_visible(expected_revision, generation_id, visible)`. This is an immutable projection update for one already-published generation, serialized with activation and retirement by the same root writer lock. A real visibility change creates one new root revision and one pointer swap; an idempotent transition returns the current snapshot without incrementing the revision. Stale revisions and unknown generation IDs fail without changing the root.
+
+Visibility is intentionally split by contribution surface. Suspending a generation removes its tools, prompt fragments, conditional prompts and skills from the Agent projection. Its command and panel registrations remain in the host projections, matching the existing `ContributionLease::suspend_live` contract. The generation remains in the catalog and can be resumed under the same `GenerationId`; resume republishes its Agent projection rather than constructing a replacement generation.
+
+The host lifecycle coordinator must order the two sides safely: on suspend, close/cancel/drain the generation's call admission before hiding its Agent projection; on resume, publish the Agent projection before reopening call admission. The publication root does not own the call tracker and does not perform runtime process shutdown. Request views already acquired keep their original immutable snapshot and generation pins; later request views observe the new projection revision.
+
+This API is the synchronization primitive for the subsequent #498 activation migration. It does not by itself migrate the legacy live overlay or cached ReActEngine adapters; those consumers must be routed through the same request-pinned publication view in their respective integration slices.
