@@ -236,15 +236,15 @@ impl AgentRequestView {
     }
 
     pub(crate) fn legacy_skills(&self) -> Option<&[SkillContent]> {
-        self.legacy_skills.as_deref().map(Vec::as_slice)
+        self.legacy_skills.as_deref().map(|skills| skills.as_slice())
     }
 
     pub(crate) fn legacy_prompts(&self) -> Option<&[String]> {
-        self.legacy_prompts.as_deref().map(Vec::as_slice)
+        self.legacy_prompts.as_deref().map(|prompts| prompts.as_slice())
     }
 
     pub(crate) fn legacy_conditional_prompts(&self) -> Option<&[ConditionalPrompt]> {
-        self.legacy_conditional_prompts.as_deref().map(Vec::as_slice)
+        self.legacy_conditional_prompts.as_deref().map(|prompts| prompts.as_slice())
     }
 
     /// The immutable contribution snapshot pinned by this logical request.
