@@ -619,10 +619,8 @@ impl ExtensionPanelView {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(fresh) = resolved {
-                    this.rebind(&fresh);
-                    let _ = this.store.renew(&fresh.panel_id);
-                }
+                this.rebind(&panel);
+                let _ = this.store.renew(&panel.panel_id);
                 this.loading = false;
                 if this.drilled {
                     cx.notify();
@@ -762,14 +760,41 @@ impl ExtensionPanelView {
                     return;
                 }
             };
+            let fresh_surface = surface.clone();
             let context = CallContext::new(
-                panel.owner.clone(),
-                format!("panel:{}", panel.panel_id),
-                panel.workspace.clone(),
+                surface.owner.clone(),
+                format!("panel:{}", surface.panel_id),
+                surface.workspace.clone(),
                 30_000,
             );
+            let requires_tool = descriptor.is_some();
             let outcome = crate::extension::run_on_tokio(async move {
                 let _lease = lease;
+                if let Some(current) = surface
+                    .tools
+                    .iter()
+                    .find(|descriptor| descriptor.id.as_str() == action_for_call)
+                {
+                    let scope = ferris_sdk::capability::call_scope(
+                        &payload,
+                        surface.workspace.as_deref(),
+                    );
+                    if let Err(error) = ferris_sdk::capability::authorize_each(
+                        &surface.policy,
+                        surface.owner.as_str(),
+                        surface.trust,
+                        &current.capabilities,
+                        &scope,
+                    ) {
+                        return Err(ExtensionError::PermissionDenied {
+                            capability: error.to_string(),
+                        });
+                    }
+                } else if requires_tool {
+                    return Err(ExtensionError::NotFound {
+                        resource: format!("panel tool {action_for_call}"),
+                    });
+                }
                 let runtime = surface.runtime.clone();
                 match runtime
                     .call_tool(&action_for_call, payload.clone(), &context)
@@ -783,10 +808,8 @@ impl ExtensionPanelView {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(fresh) = resolved {
-                    this.rebind(&fresh);
-                    let _ = this.store.renew(&fresh.panel_id);
-                }
+                this.rebind(&fresh_surface);
+                let _ = this.store.renew(&fresh_surface.panel_id);
                 this.message = None;
                 match outcome {
                     Ok(value) => {
