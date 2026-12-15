@@ -173,7 +173,7 @@ Ownership rules:
 - `tools/<id>.json` remains the host-readable tool descriptor (description, JSON Schema and required capabilities).
 - `commands/<id>.md` remains the host-readable command description/template.
 - Panels, prompts, contexts, skills, workflows, themes and other declarative contributions remain in their existing Ferris file formats.
-- The TypeScript build derives tool and command metadata from the SDK definitions and emits/validates the matching descriptor files. It must reject missing handlers, undeclared handlers, duplicate ids and schema drift.
+- The TypeScript build derives tool and command metadata from the SDK definitions and emits/validates the matching descriptor files. Event handlers must be a subset of the event topics declared by the manifest. It must reject missing handlers, undeclared handlers, duplicate ids, undeclared event topics and schema drift.
 - `dist/index.js` is generated output and the process entry argument. `node_modules` is never packaged.
 - The package hash/signature covers the compiled entry and all runtime descriptors that affect behavior. Source maps and TypeScript sources may be included for debugging/provenance, but are not loaded by the host.
 
