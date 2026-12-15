@@ -495,6 +495,8 @@ pub(crate) struct AppliedExtension {
     pub(crate) info: crate::plugins::PluginInfo,
     fiber: Fiber,
     lease: contribution::ContributionLease,
+    candidate: Option<Arc<super::agent::PreparedBshContributions>>,
+    publication_root: Option<Arc<super::publication::PublishedContributionRoot>>,
     activation: Option<ferris_sdk::manager::Activation>,
     services: Arc<ferris_sdk::composable::ServiceRegistry>,
     extension_id: String,
@@ -577,6 +579,29 @@ impl std::fmt::Display for UnloadError {
 }
 
 impl std::error::Error for UnloadError {}
+
+fn set_candidate_visibility(
+    root: &super::publication::PublishedContributionRoot,
+    candidate: &super::agent::PreparedBshContributions,
+    visible: bool,
+) -> Result<(), super::publication::PublicationError> {
+    for _ in 0..8 {
+        let revision = root.snapshot().revision();
+        match root.set_generation_agent_visible(revision, candidate.generation_id(), visible) {
+            Ok(commit) => {
+                root.retain_retired(commit.retired);
+                root.reap_retired();
+                return Ok(());
+            }
+            Err(super::publication::PublicationError::RevisionConflict { .. }) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(super::publication::PublicationError::RevisionConflict {
+        expected: root.snapshot().revision(),
+        actual: root.snapshot().revision(),
+    })
+}
 
 impl AppliedExtension {
     /// Publish a typed value only when this extension declared the matching
@@ -734,15 +759,44 @@ impl AppliedExtension {
             .flatten()
     }
 
-    /// Remove this activation's live tools/prompts/skills while keeping the
-    /// commands and panels installed.
+    /// Remove this activation's Agent projection while keeping its command
+    /// and panel registrations visible.
     pub(crate) fn suspend_live(&self, agent: &::agent::Agent) -> usize {
-        self.lease.suspend_live(agent)
+        let (Some(candidate), Some(root)) = (&self.candidate, &self.publication_root) else {
+            return self.lease.suspend_live(agent);
+        };
+        let _ = candidate.suspend_calls();
+        match set_candidate_visibility(root, candidate, false) {
+            Ok(()) => {
+                candidate.agent.tools().len()
+                    + candidate.agent.conditional_prompts().len()
+                    + candidate.agent.skills().len()
+            }
+            Err(error) => {
+                candidate.resume_calls();
+                log::warn!("extension {}: could not suspend published contributions: {error}", self.extension_id);
+                0
+            }
+        }
     }
 
-    /// Restore the live overlay after a suspend.
+    /// Restore the Agent projection before reopening generation call admission.
     pub(crate) fn resume_live(&self, agent: &::agent::Agent) -> usize {
-        self.lease.resume_live(agent)
+        let (Some(candidate), Some(root)) = (&self.candidate, &self.publication_root) else {
+            return self.lease.resume_live(agent);
+        };
+        match set_candidate_visibility(root, candidate, true) {
+            Ok(()) => {
+                candidate.resume_calls();
+                candidate.agent.tools().len()
+                    + candidate.agent.conditional_prompts().len()
+                    + candidate.agent.skills().len()
+            }
+            Err(error) => {
+                log::warn!("extension {}: could not resume published contributions: {error}", self.extension_id);
+                0
+            }
+        }
     }
 
     /// Revoke this activation from the same Agent and PluginRegistry.
