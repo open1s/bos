@@ -1881,8 +1881,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn stale_revision_cannot_publish_or_activate_candidate() {
+    #[tokio::test]
+    async fn stale_revision_cannot_publish_or_activate_candidate() {
         let scratch = Scratch::new("publication-cas");
         let contributed = contributed(Vec::new(), TrustLevel::Builtin);
         let root = crate::extension::publication::PublishedContributionRoot::new();
@@ -1892,7 +1892,10 @@ mod tests {
         let stale = prepared_candidate(&scratch, &contributed);
         let stale_tool = Arc::clone(stale.agent.tools()[0].dispatch());
         let stale_id = stale.generation_id();
-        let error = root.publish(0, stale).expect_err("stale writer");
+        let error = match root.publish(0, stale) {
+            Err(error) => error,
+            Ok(_) => panic!("stale writer must not publish"),
+        };
         assert!(matches!(
             error,
             crate::extension::publication::PublicationError::RevisionConflict {
@@ -1900,9 +1903,7 @@ mod tests {
                 actual: 1
             }
         ));
-        let invocation = futures::executor::block_on(
-            stale_tool.run(&Value::Null)
-        );
+        let invocation = stale_tool.run(&Value::Null).await;
         assert!(invocation.is_err(), "failed CAS must leave candidate closed");
         assert_eq!(root.snapshot().revision(), 1);
         assert!(!root.snapshot().generation_ids().any(|id| id == stale_id));
