@@ -1144,54 +1144,6 @@ impl Shell {
             let workspace = (!root.is_empty()).then(|| std::path::PathBuf::from(root));
             crate::extension::statuses(&state.settings, workspace.as_deref())
         };
-        let center_extension_panels = {
-            let root = state.settings.active_workspace_root();
-            let workspace = (!root.is_empty()).then(|| std::path::PathBuf::from(root));
-            let panels: Vec<_> =
-                crate::extension::panels(&state.settings, workspace.as_deref(), None)
-                    .into_iter()
-                    .filter(|panel| panel.location == ferris_sdk::ui::PanelLocation::Center)
-                    .collect();
-            (!panels.is_empty()).then(|| {
-                cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(panels, state.lang))
-            })
-        };
-        let left_extension_panels = {
-            let root = state.settings.active_workspace_root();
-            let workspace = (!root.is_empty()).then(|| std::path::PathBuf::from(root));
-            let panels: Vec<_> =
-                crate::extension::panels(&state.settings, workspace.as_deref(), None)
-                    .into_iter()
-                    .filter(|panel| panel.location == ferris_sdk::ui::PanelLocation::Left)
-                    .collect();
-            (!panels.is_empty()).then(|| {
-                cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(panels, state.lang))
-            })
-        };
-        let right_extension_panels = {
-            let root = state.settings.active_workspace_root();
-            let workspace = (!root.is_empty()).then(|| std::path::PathBuf::from(root));
-            let panels: Vec<_> =
-                crate::extension::panels(&state.settings, workspace.as_deref(), None)
-                    .into_iter()
-                    .filter(|panel| panel.location == ferris_sdk::ui::PanelLocation::Right)
-                    .collect();
-            (!panels.is_empty()).then(|| {
-                cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(panels, state.lang))
-            })
-        };
-        let bottom_extension_panels = {
-            let root = state.settings.active_workspace_root();
-            let workspace = (!root.is_empty()).then(|| std::path::PathBuf::from(root));
-            let panels: Vec<_> =
-                crate::extension::panels(&state.settings, workspace.as_deref(), None)
-                    .into_iter()
-                    .filter(|panel| panel.location == ferris_sdk::ui::PanelLocation::Bottom)
-                    .collect();
-            (!panels.is_empty()).then(|| {
-                cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(panels, state.lang))
-            })
-        };
         state.adopt_legacy_model();
         // MCP servers are committed configuration, so the live connections are
         // reconciled once at launch rather than on a render path.
@@ -1211,6 +1163,38 @@ impl Shell {
         // The menu is read before any turn exists, so the launch build is what
         // seeds the package skills it offers.
         state.record_agent_skills_from(&built.agent);
+        // The Agent build activates Ferris generations and commits the shared
+        // publication root. Read panel surfaces only after that commit so the
+        // mounted GUI panels carry the exact generation gate used by dispatch.
+        let extension_panels = {
+            let root = state.settings.active_workspace_root();
+            let workspace = (!root.is_empty()).then(|| std::path::PathBuf::from(root));
+            crate::extension::panels(&state.settings, workspace.as_deref(), None)
+        };
+        let mut center_panels = Vec::new();
+        let mut left_panels = Vec::new();
+        let mut right_panels = Vec::new();
+        let mut bottom_panels = Vec::new();
+        for panel in extension_panels {
+            match panel.location {
+                ferris_sdk::ui::PanelLocation::Center => center_panels.push(panel),
+                ferris_sdk::ui::PanelLocation::Left => left_panels.push(panel),
+                ferris_sdk::ui::PanelLocation::Right => right_panels.push(panel),
+                ferris_sdk::ui::PanelLocation::Bottom => bottom_panels.push(panel),
+            }
+        }
+        let center_extension_panels = (!center_panels.is_empty()).then(|| {
+            cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(center_panels, state.lang))
+        });
+        let left_extension_panels = (!left_panels.is_empty()).then(|| {
+            cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(left_panels, state.lang))
+        });
+        let right_extension_panels = (!right_panels.is_empty()).then(|| {
+            cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(right_panels, state.lang))
+        });
+        let bottom_extension_panels = (!bottom_panels.is_empty()).then(|| {
+            cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(bottom_panels, state.lang))
+        });
         // The tree order the sidebar last chose, from the settings file.
         state.sort =
             crate::store::SessionSort::from_persisted(&state.settings.global.general.session_sort);
@@ -2863,29 +2847,11 @@ impl Shell {
     }
 
     /// Re-read every extension surface a running build can change.
-    pub(crate) fn refresh_extension_surfaces(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_extension_command_panel_projections(&mut self, cx: &mut Context<Self>) {
         use ferris_sdk::ui::PanelLocation;
         let root = self.state.settings.active_workspace_root();
         let workspace = (!root.is_empty()).then(|| std::path::PathBuf::from(root));
-        self.extension_statuses = Some(crate::extension::statuses(
-            &self.state.settings,
-            workspace.as_deref(),
-        ));
         self.extension_commands = crate::extension::cached_commands();
-        let themes = crate::extension::themes(&self.state.settings, workspace.as_deref());
-        match self
-            .state
-            .settings
-            .global
-            .general
-            .extension_theme
-            .as_deref()
-            .and_then(|id| themes.get(id))
-        {
-            Some(theme) => crate::theme::set_extension_tokens(&theme.colors),
-            None => crate::theme::clear_extension_tokens(),
-        }
-        self.extension_themes = Some(themes);
         let panels = crate::extension::panels(&self.state.settings, workspace.as_deref(), None);
         let lang = self.state.lang;
         let take = |location: PanelLocation| {
@@ -2907,6 +2873,31 @@ impl Shell {
         let bottom = take(PanelLocation::Bottom);
         self.bottom_extension_panels = (!bottom.is_empty())
             .then(|| cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(bottom, lang)));
+    }
+
+    /// Re-read every extension surface a running build can change.
+    pub(crate) fn refresh_extension_surfaces(&mut self, cx: &mut Context<Self>) {
+        let root = self.state.settings.active_workspace_root();
+        let workspace = (!root.is_empty()).then(|| std::path::PathBuf::from(root));
+        self.extension_statuses = Some(crate::extension::statuses(
+            &self.state.settings,
+            workspace.as_deref(),
+        ));
+        let themes = crate::extension::themes(&self.state.settings, workspace.as_deref());
+        match self
+            .state
+            .settings
+            .global
+            .general
+            .extension_theme
+            .as_deref()
+            .and_then(|id| themes.get(id))
+        {
+            Some(theme) => crate::theme::set_extension_tokens(&theme.colors),
+            None => crate::theme::clear_extension_tokens(),
+        }
+        self.extension_themes = Some(themes);
+        self.refresh_extension_command_panel_projections(cx);
         self.publish_config_changed();
     }
 
@@ -4081,6 +4072,7 @@ impl Shell {
             goal,
             review,
         );
+        self.refresh_extension_command_panel_projections(cx);
         if let Some(error) = &built.credential_error {
             let why = error.message(self.state.lang);
             self.state.abandon_review(&id);
