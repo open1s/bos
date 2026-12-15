@@ -323,6 +323,46 @@ mod tests {
     }
 
     #[test]
+    fn racing_close_and_acquire_never_admits_after_close() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let generation = Generation::new("com.example.editor");
+        let barrier = Arc::new(Barrier::new(3));
+        let acquire_generation = generation.clone();
+        let acquire_barrier = Arc::clone(&barrier);
+        let acquire = thread::spawn(move || {
+            acquire_barrier.wait();
+            acquire_generation.try_acquire_request()
+        });
+
+        let close_generation = generation.clone();
+        let close_barrier = Arc::clone(&barrier);
+        let close = thread::spawn(move || {
+            close_barrier.wait();
+            close_generation.close_admission();
+        });
+
+        barrier.wait();
+        close.join().expect("close thread");
+        let lease = acquire.join().expect("acquire thread");
+
+        assert_eq!(generation.admission(), GenerationAdmission::Closed);
+        match lease {
+            Ok(lease) => {
+                assert_eq!(generation.active_requests(), 1);
+                drop(lease);
+            }
+            Err(GenerationError::AdmissionClosed {
+                admission: GenerationAdmission::Closed,
+                ..
+            }) => assert_eq!(generation.active_requests(), 0),
+            Err(other) => panic!("unexpected admission error: {other}"),
+        }
+        assert!(generation.is_drained());
+    }
+
+    #[test]
     fn generation_clones_share_admission_and_request_counts() {
         let generation = Generation::new("com.example.editor");
         let clone = generation.clone();
