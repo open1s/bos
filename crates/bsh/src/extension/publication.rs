@@ -85,7 +85,9 @@ impl PublishedContributionRoot {
     pub(crate) fn projection(
         root: &Arc<Self>,
     ) -> agent::agent::AgentContributionProjection {
-        agent::agent::AgentContributionProjection::new(Arc::clone(root) as Arc<dyn AgentContributionSource>)
+        agent::agent::AgentContributionProjection::new(
+            Arc::clone(root) as Arc<dyn AgentContributionSource>,
+        )
     }
 
     /// Pin the exact root and every generation it exposes. Publication and
@@ -108,9 +110,9 @@ impl PublishedContributionRoot {
         Ok(ContributionRequestView { root, leases })
     }
 
-    /// Replace the currently published generation for this extension. The
-    /// candidate becomes callable before the new root pointer is visible;
-    /// old admission closes while readers are excluded by the same lock.
+    /// Replace the published generation for this extension. Candidate
+    /// activation, old-admission closure and root replacement stay hidden
+    /// behind the same writer lock.
     pub(crate) fn publish(
         &self,
         expected_revision: u64,
@@ -220,7 +222,9 @@ impl ContributionRequestView {
     }
 
     pub(crate) fn pinned_generations(&self) -> impl Iterator<Item = ferris_sdk::GenerationId> + '_ {
-        self.leases.iter().map(ferris_sdk::GenerationRequestLease::generation_id)
+        self.leases
+            .iter()
+            .map(ferris_sdk::GenerationRequestLease::generation_id)
     }
 }
 
