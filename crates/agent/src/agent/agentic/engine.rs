@@ -562,6 +562,10 @@ impl Agent {
                 for prompt in prompts {
                     push_paragraph(&mut base, prompt);
                 }
+            } else if let Ok(prompts) = self.live_prompts.read() {
+                for prompt in prompts.iter() {
+                    push_paragraph(&mut base, prompt);
+                }
             }
             for prompt in view.snapshot().prompt_fragments() {
                 push_paragraph(&mut base, prompt);
