@@ -398,6 +398,8 @@ impl RetiredGeneration {
 pub(crate) enum PublicationError {
     #[error("publication revision conflict: expected {expected}, current {actual}")]
     RevisionConflict { expected: u64, actual: u64 },
+    #[error("visibility update exceeded {attempts} revision retries")]
+    RevisionRetryLimit { attempts: usize },
     #[error("publication revision overflow")]
     RevisionOverflow,
     #[error("an empty candidate batch cannot be published")]
