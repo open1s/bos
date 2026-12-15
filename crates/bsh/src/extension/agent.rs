@@ -1236,7 +1236,7 @@ fn validate_public_names(
 fn validate_public_name_claims(
     mut names: Vec<(String, &'static str)>,
 ) -> Result<(), PreparedBshContributionsError> {
-    names.sort_unstable();
+    names.sort_by(|left, right| left.0.cmp(&right.0));
     for pair in names.windows(2) {
         if pair[0].0 == pair[1].0 {
             return Err(PreparedBshContributionsError::DuplicatePublicName {
