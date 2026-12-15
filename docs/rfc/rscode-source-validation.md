@@ -133,13 +133,48 @@ This does not make arbitrary extension JavaScript safe. Microsoft's extension ru
 
 **BSH implication:** retain the security RFC's distinction between Ferris capability authorization and OS-enforced process isolation. Never claim that bridge mediation alone confines a VSIX. Do not inherit BSH secrets or the complete parent environment.
 
-## 8. Compatibility scope and gaps
+## 8. BSH repository topology audit
+
+This section records the BSH integration points verified against `main` at commit `e06b39ca2b6a990eb4744264b8e23164ccdb651a`.
+
+### 8.1 What already exists
+
+- `crates/bsh/src/runtime/agent_exec.rs` defines `AgentExecutor`; its `build` method calls the same `caps::build_agent_for_session_with_subagents_jobs_and_review` assembly used by the desktop.
+- `crates/bsh/src/runtime/host.rs` constructs `AgentExecutor` for the standalone Runtime Host. `crates/bsh/src/runtime/client.rs` is the client connection used by `bsh tui`.
+- `crates/bsh/src/caps.rs` installs Ferris extensions during Agent construction through `crate::extension::install_with_fibers`.
+- `crates/bsh/src/extension/host.rs` owns a process-global `HOST: OnceLock<Mutex<Option<ExtensionHost>>>`. The manager is therefore local to whichever BSH process constructs the Agent.
+- The GUI turn path in `crates/bsh/src/ui/shell.rs` (`spawn_turn`) constructs the Agent directly and starts the window `Runner`. The TUI path instead talks to the standalone Runtime Host through `RuntimeClient` and `AgentExecutor`.
+- Both interfaces share Agent construction code and `runtime::turn_core::run_turn`, and they share the session/history data model, but they do **not** currently share one live Agent process or one process-global Ferris ExtensionHost instance.
+
+### 8.2 Architectural consequence
+
+Do not describe the current GUI and TUI as already sharing one live Runtime Host. They share substantial application logic and durable state, but the GUI still owns a local Runner/Agent build while the TUI uses the standalone Host process. Each process can therefore create its own process-global Ferris ExtensionHost.
+
+For the requested single-runtime target, the desired topology is:
+
+```text
+BSH GUI ─┐
+         ├── RuntimeClient / Application Contract ── BSH Runtime Host
+BSH TUI ─┘                                            ├── Ferris ExtensionManager
+                                                     ├── VS Code Host Pool
+                                                     └── VS Code Extension Host child process(es)
+```
+
+The Runtime Host should own the Ferris manager and VS Code Host Pool. The GUI remains the owner of GPUI windows and editor state. When a VS Code extension invokes a window-bound API (QuickPick, InputBox, Webview, editor/document operation), the Runtime Host must route a typed request to the owning GUI client and correlate the response. The current `ServerFrame` is Host-to-client event/response oriented; it does not yet define a general correlated Workbench request/response channel. This is an explicit contract extension, not something to smuggle through ordinary activity events.
+
+### 8.3 Migration constraint
+
+The headless Extension Host PoC can be developed and tested inside the existing BSH workspace without moving the GUI Runner. But claiming a single shared VS Code extension session for GUI and TUI requires a separate migration of GUI turn execution to `RuntimeClient` / Runtime Host, or an equivalent shared execution authority. Avoid running two Ferris managers against the same extension store with independent mutable state and claiming that this satisfies the shared-runtime requirement.
+
+The migration must preserve the existing GUI's streaming, cancellation, approval, tool-call, reasoning, image, review, goal and progress semantics. Window-bound extension APIs need an explicit GUI client identity and reverse RPC channel; TUI should reject or report unsupported UI capabilities instead of silently pretending they succeeded.
+
+## 9. Compatibility scope and gaps
 
 The audited RSCode implementation is a desktop/native workbench with a local JavaScript Extension Host. It is not evidence that the web Worker extension host or the remote extension host is already integrated.
 
 The official VS Code architecture distinguishes local Node.js, web Worker and remote Node.js extension hosts, and uses `extensionKind` to select placement. BSH should scope the first milestone to local desktop Node-compatible extensions. Web-only extensions, remote/workspace extension placement and remote hosts require separate runtime profiles and contracts.
 
-## 9. Porting plan for BSH
+## 10. Porting plan for BSH
 
 ### Milestone 0 — Pin and prove the host (1–3 days)
 
@@ -183,7 +218,7 @@ The official VS Code architecture distinguishes local Node.js, web Worker and re
 
 Only start after BSH has a canonical document model, monotonic document version, incremental change stream, dirty/save semantics and UTF-16 boundary conversion tests.
 
-## 10. Source references
+## 11. Source references
 
 - RSCode repository: https://github.com/rokartur/rscode
 - Audited commit: https://github.com/rokartur/rscode/commit/741b11c6f10106bfdd17699fcea16f883bec80c7
