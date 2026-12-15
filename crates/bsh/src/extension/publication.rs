@@ -193,14 +193,15 @@ impl PublishedContributionRoot {
         for previous in &retired {
             previous.generation.close_admission();
         }
-        *current = Arc::new(next);
+        let published = Arc::new(next);
+        *current = Arc::clone(&published);
         for candidate in &candidates {
             candidate.activate_for_publication();
         }
         drop(current);
 
         Ok(PublicationCommit {
-            snapshot: self.snapshot(),
+            snapshot: published,
             retired: retired.into_iter().map(RetiredGeneration::new).collect(),
         })
     }
@@ -226,11 +227,12 @@ impl PublishedContributionRoot {
         let revision = next_revision(current.revision)?;
         let next = build_snapshot(revision, generations)?;
         retired.generation.close_admission();
-        *current = Arc::new(next);
+        let published = Arc::new(next);
+        *current = Arc::clone(&published);
         drop(current);
 
         Ok(PublicationCommit {
-            snapshot: self.snapshot(),
+            snapshot: published,
             retired: vec![RetiredGeneration::new(retired)],
         })
     }
