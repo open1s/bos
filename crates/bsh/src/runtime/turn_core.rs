@@ -139,8 +139,18 @@ pub(crate) async fn run_turn<O: TurnObserver>(
         agent.set_action_intent(intent);
     }
 
+    // Acquire the Ferris snapshot and every represented Generation request pin
+    // as one host operation. This local remains alive through the whole stream.
+    let request_view = match agent.begin_request_view() {
+        Ok(view) => view,
+        Err(error) => {
+            return empty_outcome(TurnTerminal::Failed(error.to_string()), auto_compaction);
+        }
+    };
+
     let injections = crate::runtime::context_prepare::prepare(
         agent,
+        request_view.as_ref(),
         &input,
         spec.facts,
         &spec.time,
@@ -170,7 +180,7 @@ pub(crate) async fn run_turn<O: TurnObserver>(
     let mut terminal = None;
 
     {
-        let mut stream = agent.stream(input);
+        let mut stream = agent.stream_with_view(input, request_view.clone());
         while let Some(item) = stream.next().await {
             if spec.stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
                 terminal = Some(TurnTerminal::Cancelled);

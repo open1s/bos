@@ -51,7 +51,7 @@ impl PublishedContributionSnapshot {
 pub(crate) struct PublishedContributionRoot {
     current: RwLock<Arc<PublishedContributionSnapshot>>,
     /// Retired candidates remain owned here until all request pins drain.
-    retired: std::sync::Mutex<Vec<RetiredGeneration>>,
+    retired: Arc<std::sync::Mutex<Vec<RetiredGeneration>>>,
 }
 
 impl Default for PublishedContributionRoot {
@@ -81,7 +81,7 @@ impl PublishedContributionRoot {
                 commands: Vec::<agent::plugins::PluginCommand>::new().into(),
                 panels: Vec::<agent::plugins::UiPanel>::new().into(),
             })),
-            retired: std::sync::Mutex::new(Vec::new()),
+            retired: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -143,7 +143,11 @@ impl PublishedContributionRoot {
             leases.push(lease);
         }
         drop(current);
-        Ok(ContributionRequestView { root, leases })
+        Ok(ContributionRequestView {
+            root,
+            leases,
+            retired: Arc::clone(&self.retired),
+        })
     }
 
     /// Publish one generation as a single-candidate batch.
@@ -329,12 +333,38 @@ impl AgentContributionSource for PublishedContributionRoot {
     fn current_snapshot(&self) -> Arc<AgentContributionSnapshot> {
         Arc::clone(&read(&self.current).agent)
     }
+
+    fn acquire_request_view(
+        &self,
+    ) -> Result<agent::agent::contributions::AgentRequestView, agent::agent::contributions::AgentRequestViewError> {
+        let request = self
+            .acquire_request()
+            .map_err(|error| {
+                agent::agent::contributions::AgentRequestViewError::Admission(error.to_string())
+            })?;
+        let snapshot = Arc::clone(request.agent());
+        Ok(agent::agent::contributions::AgentRequestView::new(
+            snapshot,
+            Arc::new(request),
+        ))
+    }
 }
 
 /// A request pins one root revision and all generations visible in it.
 pub(crate) struct ContributionRequestView {
     root: Arc<PublishedContributionSnapshot>,
     leases: Vec<ferris_sdk::GenerationRequestLease>,
+    retired: Arc<std::sync::Mutex<Vec<RetiredGeneration>>>,
+}
+
+impl Drop for ContributionRequestView {
+    fn drop(&mut self) {
+        // Drop the request pins before checking the retirement queue. This is
+        // the last-owner path for a logical AgentRequestView and makes drained
+        // generations eligible immediately, without waiting for another turn.
+        self.leases.clear();
+        PublishedContributionRoot::reap_retired_queue(&self.retired);
+    }
 }
 
 impl ContributionRequestView {

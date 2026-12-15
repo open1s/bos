@@ -2080,7 +2080,29 @@ mod tests {
         assert_eq!(root.reap_retired(), 0, "the request pin retains the candidate");
 
         drop(request);
-        assert_eq!(root.reap_retired(), 1, "the drained candidate is finalized");
+        assert_eq!(generation.admission(), ferris_sdk::GenerationAdmission::Revoked);
+        assert_eq!(root.reap_retired(), 0, "the final request drop already reaped it");
+    }
+
+    #[test]
+    fn final_request_view_drop_reaps_a_retired_generation() {
+        let scratch = Scratch::new("publication-request-view-drop-reaps");
+        let candidate = prepared_candidate(
+            &scratch,
+            &contributed(Vec::new(), TrustLevel::Builtin),
+        );
+        let generation = candidate.generation.clone();
+        let generation_id = candidate.generation_id();
+        let root = Arc::new(crate::extension::publication::PublishedContributionRoot::new());
+        root.publish(0, Arc::clone(&candidate)).expect("publish");
+        let projection = crate::extension::publication::PublishedContributionRoot::projection(&root);
+        let request = projection.begin_request_view().expect("pin Agent request view");
+
+        let retired = root.retire(1, generation_id).expect("retire exact generation");
+        root.retain_retired(retired.retired);
+        assert_eq!(generation.admission(), ferris_sdk::GenerationAdmission::Closed);
+
+        drop(request);
         assert_eq!(generation.admission(), ferris_sdk::GenerationAdmission::Revoked);
     }
 
