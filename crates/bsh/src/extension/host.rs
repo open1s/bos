@@ -3456,7 +3456,7 @@ impl ExtensionHost {
             surfaces.push(PanelSurface {
                 panel_id: format!("bos.agent.{}", view.id),
                 contribution_id: view.id.clone(),
-                title: format!("Agent \\u{b7} {}", view.title),
+                title: format!("Agent · {}", view.title),
                 icon: None,
                 location: view.location,
                 visibility: PanelVisibility::Visible,
@@ -3583,7 +3583,7 @@ impl ExtensionHost {
                 return Some(PanelSurface {
                     panel_id: id,
                     contribution_id: view.id.clone(),
-                    title: format!("Agent \\u{b7} {}", view.title),
+                    title: format!("Agent · {}", view.title),
                     icon: None,
                     location: view.location,
                     visibility: PanelVisibility::Visible,
