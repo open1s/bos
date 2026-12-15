@@ -2544,7 +2544,9 @@ impl ExtensionHost {
                 return applied;
             }
         };
+        let publication_root = Arc::new(super::publication::PublishedContributionRoot::new());
         let sink = Arc::new(super::framework::HostContributionSink::new(
+            Arc::clone(&publication_root),
             Arc::clone(&self.policy),
             Arc::clone(&self.events),
             self.config.workspace.clone(),
