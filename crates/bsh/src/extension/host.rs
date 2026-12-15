@@ -2672,17 +2672,31 @@ impl ExtensionHost {
         ));
 
         for id in plan.order {
-            let Some(entry) = self.loaded.get(&id) else {
-                continue;
-            };
             let Some(activation) = set.take(&id) else {
                 log::error!("extension {id}: the manager returned no activation");
                 continue;
             };
-            let (Some(info), Some(lease)) = (sink.take_info(&id), sink.lease(&id)) else {
-                log::error!("extension {id}: contribution sink returned no info or lease");
+            let Some(candidate) = candidate_by_extension.remove(&id) else {
+                log::error!("extension {id}: published candidate ownership was lost");
+                let _ = super::block_on_tokio_scoped(
+                    activation.unload_leases(&mut super::framework::HostNoopHost),
+                );
                 continue;
             };
+            let Some(entry) = self.loaded.get(&id) else {
+                let _ = super::block_on_tokio_scoped(
+                    activation.unload_leases(&mut super::framework::HostNoopHost),
+                );
+                continue;
+            };
+            let Some(info) = sink.take_info(&id) else {
+                log::error!("extension {id}: contribution sink returned no metadata");
+                let _ = super::block_on_tokio_scoped(
+                    activation.unload_leases(&mut super::framework::HostNoopHost),
+                );
+                continue;
+            };
+            let lease = candidate.fiber_lease();
             let extension_id = id.clone();
             let authorizer = Arc::new(ServicePolicyAuthorizer {
                 policy: Arc::clone(&self.policy),
@@ -2703,7 +2717,9 @@ impl ExtensionHost {
                     "extension {}: Fiber could not start: {error}",
                     entry.package.id()
                 );
-                let _ = lease.revoke(agent, registry);
+                let _ = super::block_on_tokio_scoped(
+                    activation.unload_leases(&mut super::framework::HostNoopHost),
+                );
                 continue;
             }
             lease.attach_to_fiber(&mut fiber);
@@ -2713,7 +2729,9 @@ impl ExtensionHost {
                     entry.package.id()
                 );
                 let _ = fiber.unload();
-                let _ = lease.revoke(agent, registry);
+                let _ = super::block_on_tokio_scoped(
+                    activation.unload_leases(&mut super::framework::HostNoopHost),
+                );
                 continue;
             }
             let mut activation_ext = AppliedExtension {
@@ -2721,6 +2739,8 @@ impl ExtensionHost {
                 activation: Some(activation),
                 fiber,
                 lease,
+                candidate: Some(candidate),
+                publication_root: Some(Arc::clone(&publication_root)),
                 services: Arc::clone(&self.services),
                 extension_id: entry.package.id().as_str().to_owned(),
                 workspace: self.config.workspace.clone(),
