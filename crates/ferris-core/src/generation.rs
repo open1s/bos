@@ -261,10 +261,14 @@ pub enum GenerationError {
 mod tests {
     use super::*;
 
+    fn extension_id() -> ExtensionId {
+        ExtensionId::parse("com.example.editor").expect("valid extension id")
+    }
+
     #[test]
     fn generations_have_distinct_identity_even_for_the_same_extension() {
-        let first = Generation::new(ExtensionId::parse("com.example.editor").expect("valid extension id"));
-        let second = Generation::new(ExtensionId::parse("com.example.editor").expect("valid extension id"));
+        let first = Generation::new(extension_id());
+        let second = Generation::new(extension_id());
 
         assert_eq!(first.extension(), second.extension());
         assert_ne!(first.id(), second.id());
@@ -272,7 +276,7 @@ mod tests {
 
     #[test]
     fn request_lease_is_released_after_its_last_clone() {
-        let generation = Generation::new(ExtensionId::parse("com.example.editor").expect("valid extension id"));
+        let generation = Generation::new(extension_id());
         let lease = generation.try_acquire_request().expect("open generation");
         let clone = lease.clone();
 
@@ -289,7 +293,7 @@ mod tests {
 
     #[test]
     fn closing_admission_rejects_new_requests_but_preserves_existing_pins() {
-        let generation = Generation::new(ExtensionId::parse("com.example.editor").expect("valid extension id"));
+        let generation = Generation::new(extension_id());
         let lease = generation.try_acquire_request().expect("open generation");
 
         generation.close_admission();
@@ -310,7 +314,7 @@ mod tests {
 
     #[test]
     fn revocation_is_terminal_for_new_request_admission() {
-        let generation = Generation::new(ExtensionId::parse("com.example.editor").expect("valid extension id"));
+        let generation = Generation::new(extension_id());
         generation.close_admission();
         generation.revoke();
 
@@ -329,7 +333,7 @@ mod tests {
         use std::sync::Barrier;
         use std::thread;
 
-        let generation = Generation::new(ExtensionId::parse("com.example.editor").expect("valid extension id"));
+        let generation = Generation::new(extension_id());
         let barrier = Arc::new(Barrier::new(3));
         let acquire_generation = generation.clone();
         let acquire_barrier = Arc::clone(&barrier);
@@ -366,7 +370,7 @@ mod tests {
 
     #[test]
     fn generation_clones_share_admission_and_request_counts() {
-        let generation = Generation::new(ExtensionId::parse("com.example.editor").expect("valid extension id"));
+        let generation = Generation::new(extension_id());
         let clone = generation.clone();
         let lease = clone.try_acquire_request().expect("open generation");
 
