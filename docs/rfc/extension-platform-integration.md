@@ -6,7 +6,7 @@
 - **Baseline branch:** `main`
 - **Baseline commit:** `eb900d1b6060937d2e94e4e5d0f96779e17e9fde` (2026-12-13)
 - **Primary implementation areas:** `crates/ferris-*`, `crates/bsh/src/extension`, `crates/bsh/src/runtime`, GPUI UI adapters
-- **Related:** [BSH Extension Platform](../bsh-extension.md), [Ferris Framework](../ferris-framework.md), [Ferris Dynamic UI](../ferris-dynamic-ui-rfc.md), [Shared Runtime RFC](multi-interface-runtime.md), [VS Code Host RFC](vscode-extension-host.md), [Workbench Bridge RFC](vscode-workbench-bridge.md), [VSIX and Security RFC](vscode-package-security.md)
+- **Related:** [BSH Extension Platform](../bsh-extension.md), [Ferris Framework](../ferris-framework.md), [Ferris Dynamic UI](../ferris-dynamic-ui-rfc.md), [Shared Runtime RFC](multi-interface-runtime.md), [VS Code Host RFC](vscode-extension-host.md), [Workbench Bridge RFC](vscode-workbench-bridge.md), [VSIX and Security RFC](vscode-package-security.md), [RSCode Source Audit](rscode-source-validation.md)
 
 Normative terms MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used in the RFC 2119 sense. Code snippets are illustrative, not committed public APIs. This RFC authorizes design review only; it does not authorize implementation.
 
@@ -148,6 +148,17 @@ A package runtime MUST NOT own or unconditionally terminate a process shared by 
 
 The first implementation SHOULD use one host profile per workspace and compatibility/runtime profile, with multiple extensions per process where supported. A profile boundary includes the extension set, host version, workspace, environment and security policy. Different trust domains MUST NOT be co-located merely to reduce process count.
 
+#### 6.2.1 Source-verified RSCode constraints
+
+The [RSCode source audit](rscode-source-validation.md) verifies a concrete implementation against VS Code 1.150.0: one Extension Host process per workbench window; upstream host code copied, patched and bundled; Bun by default with a Node control path; local socket/named-pipe IPC; upstream Ready/init/Initialized handshake; and the upstream PersistentProtocol plus rpcProtocol wire formats.
+
+Two design refinements follow:
+
+- Host profile identity must include the owning workbench/window context when the host carries editor, tab and window state. Workspace and trust identity alone are not sufficient.
+- The enabled extension set is a mutable **profile generation**, not part of the stable profile identity. A set change is a lifecycle transition within that profile.
+
+The audited RSCode session excludes an extension from live removal once its activation has started. Therefore a Ferris runtime adapter cannot implement `shutdown()` as a simple membership decrement while leaving that extension executing. For an activated extension, the Host Pool must reconcile the desired profile generation through a controlled host restart, then restore the remaining extensions and their bridge registrations. This is a profile-level operation and must be visible to Ferris lifecycle management. See [RSCode Source Audit](rscode-source-validation.md).
+
 ### 6.3 Contribution mapping
 
 VS Code contributions are not all Ferris contributions. The adapter maps only semantics it can preserve.
@@ -163,7 +174,7 @@ VS Code contributions are not all Ferris contributions. The adapter maps only se
 | Webview | Isolated webview surface, later phase |
 | Debug / Notebook / Custom Editor | Unsupported until separate compatibility design |
 
-The provider MUST preserve extension ownership and lifecycle for every registered contribution. Revoking a Ferris activation lease must remove the corresponding BSH-side registrations and detach the extension from the active host profile safely.
+The provider MUST preserve extension ownership and lifecycle for every registered contribution. RSCode's manifest scan also demonstrates that static contribution metadata can be projected before extension code starts; activation is required only for executable behavior. BSH should keep manifest projection separate from process activation. Revoking a Ferris activation lease must remove the corresponding BSH-side registrations and detach the extension from the active host profile safely.
 
 ### 6.4 No forced unification of UI contracts
 
