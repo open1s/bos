@@ -447,6 +447,7 @@ The root currently provides:
 - Cross-generation public-name validation across tool, command and panel projections before commit.
 - A host `AgentContributionSource` implementation, so the existing read-only Agent projection can point at this root instead of owning an independent snapshot pointer.
 - A request view that clones one root and acquires every visible generation's `GenerationRequestLease` while holding the root read lock. Publication and retirement hold the write lock while changing generation admission and the root pointer.
+- A candidate lifecycle transition that makes abort and publication mutually exclusive, prevents a prepared candidate from being published into two roots, and prevents an aborted candidate from being reused.
 - A retired-generation handle that keeps the old candidate alive and permits finalization only after its request pins drain.
 
 Commit ordering is deliberately constrained: build and validate the complete next snapshot first; while holding the writer lock close the replaced generation's admission; swap the root pointer; activate the new candidate's tool adapters; then release the lock. Readers cannot observe the new pointer until the adapters are active. A request holding the previous root keeps its old snapshot and generation leases.
