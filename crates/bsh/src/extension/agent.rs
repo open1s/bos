@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -23,6 +23,11 @@ use ferris_sdk::host_runtime::{CallContext, Runtime, ToolDescriptor};
 use ferris_sdk::types::{ExtensionError, ExtensionId, TrustLevel};
 
 use super::errors::ToToolError;
+
+const CANDIDATE_PREPARED: u8 = 0;
+const CANDIDATE_RESERVED: u8 = 1;
+const CANDIDATE_PUBLISHED: u8 = 2;
+const CANDIDATE_FINALIZED: u8 = 3;
 
 /// The largest prompt or context section one call may append.
 const MAX_PROMPT_SECTION: usize = 8 * 1024;
@@ -1029,6 +1034,7 @@ pub(crate) struct PreparedBshContributions {
     pub(crate) runtime_handle: Arc<dyn Runtime>,
     active: Arc<AtomicBool>,
     calls: Arc<CallTracker>,
+    lifecycle: AtomicU8,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1191,6 +1197,7 @@ impl PreparedBshContributions {
             runtime_handle: Arc::clone(&contributed.runtime),
             active,
             calls,
+            lifecycle: AtomicU8::new(CANDIDATE_PREPARED),
         })
     }
 
@@ -1199,10 +1206,71 @@ impl PreparedBshContributions {
         self.generation.id()
     }
 
-    /// Discard only this candidate's adapters and in-flight admission state.
+    pub(crate) fn is_prepared(&self) -> bool {
+        self.lifecycle.load(Ordering::Acquire) == CANDIDATE_PREPARED
+    }
+
+    pub(crate) fn reserve_publication(&self) -> bool {
+        self.lifecycle
+            .compare_exchange(
+                CANDIDATE_PREPARED,
+                CANDIDATE_RESERVED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub(crate) fn cancel_publication_reservation(&self) {
+        let _ = self.lifecycle.compare_exchange(
+            CANDIDATE_RESERVED,
+            CANDIDATE_PREPARED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    pub(crate) fn activate_for_publication(&self) {
+        self.lifecycle.store(CANDIDATE_PUBLISHED, Ordering::Release);
+        self.active.store(true, Ordering::Release);
+    }
+
+    /// Abort only a candidate that has not reserved or crossed publication.
     pub(crate) fn abort(&self) {
-        self.active.store(false, Ordering::SeqCst);
-        self.calls.close();
+        if self
+            .lifecycle
+            .compare_exchange(
+                CANDIDATE_PREPARED,
+                CANDIDATE_FINALIZED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.active.store(false, Ordering::Release);
+            self.calls.close();
+            self.generation.revoke();
+        }
+    }
+
+    pub(crate) fn finalize_retired(&self) -> bool {
+        if self
+            .lifecycle
+            .compare_exchange(
+                CANDIDATE_PUBLISHED,
+                CANDIDATE_FINALIZED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.active.store(false, Ordering::Release);
+            self.calls.close();
+            self.generation.revoke();
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -1780,6 +1848,221 @@ mod tests {
             max_output_bytes: 1024 * 1024,
             max_concurrent_calls: 4,
         }
+    }
+
+    fn prepared_candidate(
+        scratch: &Scratch,
+        contributed: &Contributed,
+    ) -> Arc<PreparedBshContributions> {
+        Arc::new(
+            PreparedBshContributions::prepare(
+                ferris_sdk::Generation::new(contributed.extension.clone()),
+                contributed,
+                policy(scratch),
+                EventBus::new(),
+                None,
+            )
+            .expect("prepared candidate"),
+        )
+    }
+
+    #[test]
+    fn publication_exposes_agent_commands_and_panels_from_one_revision() {
+        use ferris_sdk::host_runtime::declarative::{
+            CommandContribution, PanelContribution,
+        };
+
+        let scratch = Scratch::new("publication-coherent-view");
+        let mut contributed = contributed(Vec::new(), TrustLevel::Builtin);
+        contributed.commands = vec![CommandContribution {
+            id: ferris_sdk::types::ContributionId::parse("run").expect("command id"),
+            description: "Run command".to_string(),
+            template: "run".to_string(),
+        }];
+        contributed.panels = vec![PanelContribution {
+            id: ferris_sdk::types::ContributionId::parse("details").expect("panel id"),
+            title: "Details".to_string(),
+            icon: None,
+            location: ferris_sdk::ui::PanelLocation::default(),
+            visibility: ferris_sdk::ui::PanelVisibility::default(),
+            theme: None,
+            theme_dark: None,
+            refresh_ms: None,
+            view: ferris_sdk::ui::UiDocument {
+                schema_version: ferris_sdk::ui::UI_SCHEMA_VERSION.to_string(),
+                root: ferris_sdk::ui::UiNode::Column {
+                    children: Vec::new(),
+                },
+            },
+            surface: None,
+        }];
+        let candidate = prepared_candidate(&scratch, &contributed);
+        let root = Arc::new(crate::extension::publication::PublishedContributionRoot::new());
+
+        let commit = root.publish(0, candidate).expect("publish");
+        assert_eq!(commit.snapshot.revision(), 1);
+        assert_eq!(commit.snapshot.agent().revision().get(), 1);
+        assert_eq!(commit.snapshot.agent().tools().len(), 1);
+        assert_eq!(commit.snapshot.commands().len(), 1);
+        assert_eq!(commit.snapshot.commands()[0].name, "com.example.tool__run");
+        assert_eq!(commit.snapshot.panels().len(), 1);
+        assert_eq!(commit.snapshot.panels()[0].id, "com.example.tool__details");
+
+        let mut agent = agent::Agent::from_config(agent::AgentConfig::default());
+        agent.set_contribution_projection(
+            crate::extension::publication::PublishedContributionRoot::projection(&root),
+        );
+        let projected = agent
+            .contribution_projection()
+            .expect("host projection")
+            .current_snapshot();
+        assert_eq!(projected.revision().get(), 1);
+        assert_eq!(projected.tools().len(), 1);
+    }
+
+    #[test]
+    fn replacement_is_one_revision_and_old_request_pins_old_generation() {
+        let scratch = Scratch::new("publication-replacement");
+        let contributed = contributed(Vec::new(), TrustLevel::Builtin);
+        let root = crate::extension::publication::PublishedContributionRoot::new();
+        let first = prepared_candidate(&scratch, &contributed);
+        let first_id = first.generation_id();
+        let first_commit = root.publish(0, first).expect("first publish");
+        let request = root.acquire_request().expect("pin first root");
+        assert_eq!(request.revision(), 1);
+        assert_eq!(request.agent().revision().get(), 1);
+        assert_eq!(request.pinned_generations().collect::<Vec<_>>(), vec![first_id]);
+
+        let replacement = prepared_candidate(&scratch, &contributed);
+        let replacement_id = replacement.generation_id();
+        let second_commit = root.publish(1, replacement).expect("replace generation");
+        assert_eq!(second_commit.snapshot.revision(), 2);
+        assert_eq!(second_commit.snapshot.generation_ids().collect::<Vec<_>>(), vec![replacement_id]);
+        assert_eq!(request.revision(), 1);
+        assert_eq!(request.agent().revision().get(), 1);
+
+        let retired = second_commit
+            .retired
+            .into_iter()
+            .next()
+            .expect("old generation retired");
+        assert_eq!(retired.generation_id(), first_id);
+        assert!(!retired.is_drained());
+        assert!(!retired.finalize_if_drained());
+        assert_eq!(first_commit.snapshot.generation_ids().collect::<Vec<_>>(), vec![first_id]);
+
+        drop(request);
+        assert!(retired.is_drained());
+        assert!(retired.finalize_if_drained());
+        assert!(matches!(
+            root.retire(2, first_id),
+            Err(crate::extension::publication::PublicationError::GenerationNotFound(id))
+                if id == first_id
+        ));
+    }
+
+    #[test]
+    fn aborted_candidate_cannot_be_published_later() {
+        let scratch = Scratch::new("publication-aborted-candidate");
+        let contributed = contributed(Vec::new(), TrustLevel::Builtin);
+        let root = crate::extension::publication::PublishedContributionRoot::new();
+        let candidate = prepared_candidate(&scratch, &contributed);
+        let generation_id = candidate.generation_id();
+
+        candidate.abort();
+
+        assert!(matches!(
+            root.publish(0, candidate),
+            Err(crate::extension::publication::PublicationError::CandidateNotPrepared(id))
+                if id == generation_id
+        ));
+        assert_eq!(root.snapshot().revision(), 0);
+    }
+
+    #[tokio::test]
+    async fn stale_revision_cannot_publish_or_activate_candidate() {
+        let scratch = Scratch::new("publication-cas");
+        let contributed = contributed(Vec::new(), TrustLevel::Builtin);
+        let root = crate::extension::publication::PublishedContributionRoot::new();
+        let first = prepared_candidate(&scratch, &contributed);
+        root.publish(0, first).expect("first publish");
+
+        let stale = prepared_candidate(&scratch, &contributed);
+        let stale_tool = Arc::clone(stale.agent.tools()[0].dispatch());
+        let stale_id = stale.generation_id();
+        let error = match root.publish(0, stale) {
+            Err(error) => error,
+            Ok(_) => panic!("stale writer must not publish"),
+        };
+        assert!(matches!(
+            error,
+            crate::extension::publication::PublicationError::RevisionConflict {
+                expected: 0,
+                actual: 1
+            }
+        ));
+        let invocation = react::tool::registry::AsyncTool::run(
+            stale_tool.as_ref(),
+            &Value::Null,
+        )
+        .await;
+        assert!(invocation.is_err(), "failed CAS must leave candidate closed");
+        assert_eq!(root.snapshot().revision(), 1);
+        assert!(!root.snapshot().generation_ids().any(|id| id == stale_id));
+    }
+
+    #[test]
+    fn request_view_pins_all_generations_from_one_atomic_batch_revision() {
+        let scratch = Scratch::new("publication-multiple-generations");
+        let root = crate::extension::publication::PublishedContributionRoot::new();
+        let first = prepared_candidate(&scratch, &contributed(Vec::new(), TrustLevel::Builtin));
+
+        let mut second_contributed = contributed(Vec::new(), TrustLevel::Builtin);
+        second_contributed.extension =
+            ExtensionId::parse("com.example.other").expect("second extension id");
+        let second = prepared_candidate(&scratch, &second_contributed);
+        let second_id = second.generation_id();
+        let commit = root
+            .publish_batch(0, vec![first, second])
+            .expect("atomic activation batch");
+
+        assert_eq!(commit.snapshot.revision(), 1);
+        assert_eq!(commit.snapshot.agent().revision().get(), 1);
+        assert_eq!(commit.snapshot.agent().tools().len(), 2);
+        assert_eq!(commit.snapshot.generation_ids().count(), 2);
+
+        let request = root.acquire_request().expect("request view");
+        assert_eq!(request.revision(), 1);
+        assert_eq!(request.pinned_generations().count(), 2);
+        assert_eq!(request.agent().revision().get(), 1);
+        assert_eq!(request.commands().len(), 0);
+        assert_eq!(request.panels().len(), 0);
+        assert!(request.pinned_generations().any(|id| id == second_id));
+    }
+
+    #[test]
+    fn failed_batch_validation_leaves_other_candidates_prepared() {
+        let scratch = Scratch::new("publication-batch-failure");
+        let root = crate::extension::publication::PublishedContributionRoot::new();
+        let first = prepared_candidate(&scratch, &contributed(Vec::new(), TrustLevel::Builtin));
+        let first_id = first.generation_id();
+
+        let mut second_contributed = contributed(Vec::new(), TrustLevel::Builtin);
+        second_contributed.extension =
+            ExtensionId::parse("com.example.other").expect("second extension id");
+        let second = prepared_candidate(&scratch, &second_contributed);
+        second.abort();
+
+        assert!(matches!(
+            root.publish_batch(0, vec![Arc::clone(&first), second]),
+            Err(crate::extension::publication::PublicationError::CandidateNotPrepared(_))
+        ));
+        assert_eq!(root.snapshot().revision(), 0);
+        assert!(first.is_prepared());
+
+        let commit = root.publish(0, first).expect("first candidate remains usable");
+        assert_eq!(commit.snapshot.revision(), 1);
+        assert_eq!(commit.snapshot.generation_ids().collect::<Vec<_>>(), vec![first_id]);
     }
 
     #[test]

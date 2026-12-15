@@ -432,3 +432,26 @@ The existing `append_prompt` helper returns a `ConditionalPrompt` even when poli
 - No prompt record becomes visible until the shared catalog root commits.
 
 The implementation should separate pure normalization/validation from policy evaluation and from publication. Neither policy callbacks nor extension runtime calls may execute while the catalog publication lock is held.
+
+
+## 17. Atomic publication root implementation boundary
+
+The first BSH publication-root implementation is in `crates/bsh/src/extension/publication.rs`.
+
+The root currently provides:
+
+- One `RwLock<Arc<PublishedContributionSnapshot>>` as the publication pointer. Readers clone one immutable snapshot; writers serialize revision-checked commits. `publish_batch` commits a complete activation set with one revision and one pointer swap; `publish` is the single-candidate convenience wrapper.
+- A monotonic host revision and compare-and-swap precondition. A stale writer receives a typed revision conflict and leaves the current root unchanged.
+- One generation map keyed by `GenerationId`. Publishing a replacement removes only the prior generation with the same `ExtensionId`; retirement addresses the exact generation ID.
+- One aggregate `AgentContributionSnapshot`, command projection and panel projection, all built before the publication pointer changes and carrying the same revision.
+- Cross-generation public-name validation across tool, command and panel projections before commit.
+- A host `AgentContributionSource` implementation, so the existing read-only Agent projection can point at this root instead of owning an independent snapshot pointer.
+- A request view that clones one root and acquires every visible generation's `GenerationRequestLease` while holding the root read lock. Publication and retirement hold the write lock while changing generation admission and the root pointer.
+- A candidate lifecycle reservation that makes abort and publication mutually exclusive, prevents a prepared candidate from being published into two roots, and prevents an aborted candidate from being reused. Batch candidates are all validated and the complete aggregate snapshot is built before any candidate is reserved or activated.
+- A retired-generation handle that keeps the old candidate alive and permits finalization only after its request pins drain.
+
+Commit ordering is deliberately constrained: build and validate the complete next snapshot first; reserve every candidate lifecycle (rolling back reservations if any candidate lost the race); while holding the writer lock close all replaced generations' admission; swap the root pointer once; activate all new candidates' tool adapters; then release the lock. Readers cannot observe the new pointer until the adapters are active. A request holding the previous root keeps its old snapshot and generation leases.
+
+This is a publication-kernel slice, **not yet the live BSH migration**. The current `HostContributionSink::apply` still calls `install_with_lease` and mutates Agent/PluginRegistry overlays; `run_turn` still reads the legacy live stores and does not acquire `ContributionRequestView`. The next integration slices must route Ferris activation through this root, expose command/panel projections to GUI consumers, and pin the view at the agreed `run_turn` boundary. Until those changes land, the root's atomicity applies only to callers that explicitly use the new API.
+
+The implementation does not close or shut down a shared runtime process when a generation is retired. Runtime/process ownership and cleanup-ledger retry remain separate lifecycle work.
