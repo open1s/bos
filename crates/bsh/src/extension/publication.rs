@@ -50,6 +50,8 @@ impl PublishedContributionSnapshot {
 /// writers serialize compare-and-swap publication under the same lock.
 pub(crate) struct PublishedContributionRoot {
     current: RwLock<Arc<PublishedContributionSnapshot>>,
+    /// Retired candidates remain owned here until all request pins drain.
+    retired: std::sync::Mutex<Vec<RetiredGeneration>>,
 }
 
 impl Default for PublishedContributionRoot {
@@ -79,11 +81,36 @@ impl PublishedContributionRoot {
                 commands: Vec::<agent::plugins::PluginCommand>::new().into(),
                 panels: Vec::<agent::plugins::UiPanel>::new().into(),
             })),
+            retired: std::sync::Mutex::new(Vec::new()),
         }
     }
 
     pub(crate) fn snapshot(&self) -> Arc<PublishedContributionSnapshot> {
+        self.reap_retired();
         Arc::clone(&read(&self.current))
+    }
+
+    /// Retain removed generations until their request leases have drained.
+    pub(crate) fn retain_retired(&self, retired: Vec<RetiredGeneration>) {
+        if retired.is_empty() {
+            return;
+        }
+        if let Ok(mut pending) = self.retired.lock() {
+            pending.extend(retired);
+        }
+        self.reap_retired();
+    }
+
+    /// Finalize every retired generation whose last request pin has gone away.
+    /// A later request acquisition or publication retries generations that are
+    /// still in flight; no extension code is called while the queue is locked.
+    pub(crate) fn reap_retired(&self) -> usize {
+        let Ok(mut pending) = self.retired.lock() else {
+            return 0;
+        };
+        let before = pending.len();
+        pending.retain(|retired| !retired.finalize_if_drained());
+        before - pending.len()
     }
 
     pub(crate) fn projection(
@@ -100,6 +127,7 @@ impl PublishedContributionRoot {
     pub(crate) fn acquire_request(
         &self,
     ) -> Result<ContributionRequestView, PublicationError> {
+        self.reap_retired();
         let current = read(&self.current);
         let root = Arc::clone(&current);
         let mut leases = Vec::with_capacity(root.generations.len());
