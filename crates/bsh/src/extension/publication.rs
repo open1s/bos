@@ -125,6 +125,11 @@ impl PublishedContributionRoot {
                 actual: current.revision,
             });
         }
+        if !candidate.is_prepared() {
+            return Err(PublicationError::CandidateNotPrepared(
+                candidate.generation_id(),
+            ));
+        }
         if candidate.generation.admission() != ferris_sdk::GenerationAdmission::Open {
             return Err(PublicationError::CandidateAdmissionClosed(
                 candidate.generation_id(),
@@ -147,6 +152,11 @@ impl PublishedContributionRoot {
         let retired = replaced_id.and_then(|id| generations.remove(&id));
         generations.insert(candidate.generation_id(), Arc::clone(&candidate));
         let next = build_snapshot(revision, generations)?;
+        if !candidate.mark_published() {
+            return Err(PublicationError::CandidateNotPrepared(
+                candidate.generation_id(),
+            ));
+        }
 
         if let Some(retired) = &retired {
             retired.generation.close_admission();
@@ -257,8 +267,7 @@ impl RetiredGeneration {
         if !self.is_drained() {
             return false;
         }
-        self.candidate.abort();
-        true
+        self.candidate.finalize_retired()
     }
 }
 
@@ -270,6 +279,8 @@ pub(crate) enum PublicationError {
     RevisionOverflow,
     #[error("generation {0} is already present in the publication root")]
     GenerationAlreadyPublished(ferris_sdk::GenerationId),
+    #[error("candidate generation {0} has already been published or aborted")]
+    CandidateNotPrepared(ferris_sdk::GenerationId),
     #[error("candidate generation {0} is not open for admission")]
     CandidateAdmissionClosed(ferris_sdk::GenerationId),
     #[error("generation {0} is not present in the publication root")]
