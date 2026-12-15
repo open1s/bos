@@ -116,13 +116,7 @@ impl PublishedContributionRoot {
     /// A later request acquisition or publication retries generations that are
     /// still in flight; no extension code is called while the queue is locked.
     pub(crate) fn reap_retired(&self) -> usize {
-        let mut pending = self
-            .retired
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = pending.len();
-        pending.retain(|retired| !retired.finalize_if_drained());
-        before - pending.len()
+        reap_retired_queue(&self.retired)
     }
 
     pub(crate) fn projection(
@@ -438,6 +432,16 @@ impl AgentContributionSource for PublishedContributionRoot {
     }
 }
 
+/// Reap generations from a shared retirement queue once their request pins drain.
+fn reap_retired_queue(retired: &std::sync::Mutex<Vec<RetiredGeneration>>) -> usize {
+    let mut pending = retired
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = pending.len();
+    pending.retain(|generation| !generation.finalize_if_drained());
+    before - pending.len()
+}
+
 /// A request pins one root revision and all generations visible in it.
 pub(crate) struct ContributionRequestView {
     root: Arc<PublishedContributionSnapshot>,
@@ -451,7 +455,7 @@ impl Drop for ContributionRequestView {
         // the last-owner path for a logical AgentRequestView and makes drained
         // generations eligible immediately, without waiting for another turn.
         self.leases.clear();
-        PublishedContributionRoot::reap_retired_queue(&self.retired);
+        reap_retired_queue(&self.retired);
     }
 }
 
@@ -464,11 +468,11 @@ impl ContributionRequestView {
         &self.root.agent
     }
 
-    pub(crate) fn commands(&self) -> &[agent::plugins::PluginCommand] {
+    pub(crate) fn commands(&self) -> &[CommandSurface] {
         &self.root.commands
     }
 
-    pub(crate) fn panels(&self) -> &[agent::plugins::UiPanel] {
+    pub(crate) fn panels(&self) -> &[PanelSurface] {
         &self.root.panels
     }
 
