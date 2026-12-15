@@ -28,6 +28,7 @@ pub use ferris_core::manifest::{
 };
 /// The memory records contract: extensions on the Durable Record Kernel.
 pub use ferris_core::memory;
+pub use ferris_core::{Generation, GenerationId};
 pub use ferris_core::types::{ExtensionId, Requirement, StartupPolicy, TrustLevel};
 pub use ferris_core::{Contribution, ContributionRef, InvokeContext, RuntimeContext};
 pub use semver::Version;
