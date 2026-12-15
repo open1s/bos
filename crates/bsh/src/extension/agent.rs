@@ -1933,6 +1933,12 @@ mod tests {
             description: "Run command".to_string(),
             template: "run".to_string(),
         }];
+        contributed.prompts = vec![ferris_sdk::host_runtime::declarative::TextContribution {
+            id: ferris_sdk::types::ContributionId::parse("instructions").expect("prompt id"),
+            description: "Agent instructions".to_string(),
+            text: "Use the extension when appropriate.".to_string(),
+            scope: Vec::new(),
+        }];
         contributed.panels = vec![PanelContribution {
             id: ferris_sdk::types::ContributionId::parse("details").expect("panel id"),
             title: "Details".to_string(),
@@ -1959,12 +1965,14 @@ mod tests {
             .expect("suspend generation Agent projection");
         assert_eq!(suspended.snapshot.revision(), 2);
         assert!(suspended.snapshot.agent().tools().is_empty());
+        assert!(suspended.snapshot.agent().conditional_prompts().is_empty());
         assert_eq!(suspended.snapshot.commands().len(), 1);
         assert_eq!(suspended.snapshot.panels().len(), 1);
         assert_eq!(suspended.snapshot.generation_ids().count(), 1);
         let suspended_request = root.acquire_request().expect("pin suspended revision");
         assert_eq!(suspended_request.revision(), 2);
         assert!(suspended_request.agent().tools().is_empty());
+        assert!(suspended_request.agent().conditional_prompts().is_empty());
         assert_eq!(suspended_request.commands().len(), 1);
         assert_eq!(suspended_request.panels().len(), 1);
         assert_eq!(suspended_request.pinned_generations().collect::<Vec<_>>(), vec![generation_id]);
@@ -1982,6 +1990,7 @@ mod tests {
             .expect("resume generation Agent projection");
         assert_eq!(resumed.snapshot.revision(), 3);
         assert_eq!(resumed.snapshot.agent().tools().len(), 1);
+        assert_eq!(resumed.snapshot.agent().conditional_prompts().len(), 1);
         assert_eq!(resumed.snapshot.commands().len(), 1);
         assert_eq!(resumed.snapshot.panels().len(), 1);
         assert_eq!(initial.snapshot.revision(), 1);
