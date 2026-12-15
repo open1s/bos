@@ -151,7 +151,7 @@ impl ferris_sdk::RuntimeResolver for FerrisRuntimeResolver {
     ) -> Result<Arc<dyn ferris_sdk::Runtime>, ExtError> {
         if let Some(runtime) = self.legacy.get(manifest.id().as_str()).cloned() {
             return Ok(Arc::new(
-                ferris_sdk::host_runtime::adapter::LegacyAdapter::new(
+                ferris_sdk::host_runtime::adapter::LegacyAdapter::new_shared(
                     manifest.id().clone(),
                     root.to_path_buf(),
                     self.workspace.clone(),
@@ -170,7 +170,7 @@ impl ferris_sdk::RuntimeResolver for FerrisRuntimeResolver {
                     details: serde_json::Value::Null,
                 })?;
             return Ok(Arc::new(
-                ferris_sdk::host_runtime::adapter::LegacyAdapter::new(
+                ferris_sdk::host_runtime::adapter::LegacyAdapter::new_shared(
                     manifest.id().clone(),
                     root.to_path_buf(),
                     self.workspace.clone(),
