@@ -1048,7 +1048,7 @@ mod tests {
             std::fs::create_dir_all(&skill_dir).expect("skill dir");
             std::fs::write(
                 skill_dir.join("SKILL.md"),
-                format!("---\\nname: {name}\\ndescription: {name} skill\\n---\\n{body}"),
+                format!("---\nname: {name}\ndescription: {name} skill\n---\n{body}"),
             )
             .expect("manifest");
         }
@@ -1070,7 +1070,7 @@ mod tests {
             std::fs::create_dir_all(&skill_dir).expect("skill dir");
             std::fs::write(
                 skill_dir.join("SKILL.md"),
-                "---\\nname: duplicate\\ndescription: duplicate skill\\n---\\nBody.",
+                "---\nname: duplicate\ndescription: duplicate skill\n---\nBody.",
             )
             .expect("manifest");
         }
@@ -1086,7 +1086,7 @@ mod tests {
         let root = tempfile::tempdir().expect("root");
         let invalid = root.path().join("invalid");
         std::fs::create_dir_all(&invalid).expect("invalid dir");
-        std::fs::write(invalid.join("SKILL.md"), b"---\\nname: invalid\\ndescription: \\xff\\n---")
+        std::fs::write(invalid.join("SKILL.md"), b"---\nname: invalid\ndescription: \xff\n---")
             .expect("invalid bytes");
         assert!(matches!(
             SkillLoader::load_directory_strict(root.path()),
