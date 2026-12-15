@@ -295,14 +295,15 @@ A second source pass confirms that the catalog cannot be implemented only inside
 
 - `Agent` currently stores live extension tools, conditional prompts and live skills in three distinct `Arc<RwLock<...>>` fields (`live_tools`, `conditional_prompts`, `live_skills`). These are independently mutable and do not share a revision token.
 - Tool discovery/admission reads the live tool overlay separately from the base `ToolRegistry`. A replacement between prompt assembly and tool discovery can therefore expose different live states unless the request pins a common catalog view.
-- `Agent::plugins` is a separate `PluginRegistry` value. It is not the same registry as the shared live-tool overlay.
-- `PluginRegistry` maintains independent maps for tools, panels and commands plus an owner map keyed by public name. It rejects a second registration for the same public name and `remove_owner` removes every item matching the supplied owner string.
+- `Agent::plugins` is `agent::agent::plugin::PluginRegistry`, the Agent's Arc-backed hook chain for LLM/tool/stream callbacks. It is not the extension-contribution registry and is not a separate by-value copy of the BSH contribution registry.
+- The BSH extension-contribution registry is `agent::plugins::PluginRegistry`, a separate host-owned value passed to extension installation. It maintains maps for synchronous tools, panels and commands plus an owner map keyed by public name. It rejects duplicate public names and `remove_owner` removes every item matching the supplied owner string.
+- In the current Ferris adapter, contributed extension tools are installed as `AsyncTool` wrappers into Agent's `live_tools`; contributed commands and panels are installed into the separate `agent::plugins::PluginRegistry`. Prompts and skills are installed into their own Agent live overlays.
 - BSH's `ContributionLease` also removes live tools, prompts and skills through separate Agent methods. Those operations are not one atomic transaction.
 
 Consequences for implementation:
 
 1. Add one shared, versioned contribution view to the Agent request boundary; do not attempt to coordinate the existing three locks with sequential lock acquisition as a substitute for a single snapshot.
 2. The request must pin that view before prompt/context assembly and retain it through tool dispatch for the whole logical turn or explicitly defined request scope.
-3. Make the plugin/UI registry a projection of the same committed catalog revision. It must not be a second authority with independent owner mutation.
+3. Make the BSH `agent::plugins::PluginRegistry` (commands/panels, and any legacy synchronous plugin tools) a projection of the same committed catalog revision. It must not be a second authority with independent owner mutation. Keep the Agent hook registry (`agent::agent::plugin::PluginRegistry`) outside this projection unless a separate hook-contribution contract is approved.
 4. Preserve existing non-Ferris tool/plugin registration APIs through adapters or a separate static layer; the new catalog must not silently change their collision or ownership semantics.
 5. Treat `PluginRegistry::remove_owner` as unsuitable for generation replacement until ownership is changed to a generation identity and removal is conditional on that exact identity.
