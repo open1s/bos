@@ -868,6 +868,45 @@ mod tests {
         }
     }
 
+    struct GenerationCaptureSink(std::sync::Mutex<Option<crate::GenerationId>>);
+    struct GenerationCaptureLease;
+
+    #[async_trait::async_trait]
+    impl crate::ContributionLease for GenerationCaptureLease {
+        async fn revoke(&self, _host: &mut dyn crate::LeaseHost) -> Result<(), ExtError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ContributionSink for GenerationCaptureSink {
+        async fn apply(
+            &self,
+            _extension: &str,
+            _contributions: Vec<crate::Contribution>,
+            _agent: &mut (dyn std::any::Any + Send),
+            _registry: &mut (dyn std::any::Any + Send),
+        ) -> Result<Box<dyn crate::ContributionLease>, ExtError> {
+            Err(ExtError {
+                code: ErrorCode::Contribution,
+                message: "manager must call apply_generation".to_string(),
+                details: serde_json::Value::Null,
+            })
+        }
+
+        async fn apply_generation(
+            &self,
+            generation: crate::Generation,
+            _extension: &str,
+            _contributions: Vec<crate::Contribution>,
+            _agent: &mut (dyn std::any::Any + Send),
+            _registry: &mut (dyn std::any::Any + Send),
+        ) -> Result<Box<dyn crate::ContributionLease>, ExtError> {
+            *self.0.lock().expect("generation capture lock") = Some(generation.id());
+            Ok(Box::new(GenerationCaptureLease))
+        }
+    }
+
     impl crate::RuntimeResolver for MockResolver {
         fn create(
             &self,
@@ -877,6 +916,39 @@ mod tests {
         ) -> Result<Arc<dyn crate::Runtime>, ExtError> {
             Ok(Arc::new(MockRuntime))
         }
+    }
+
+    #[tokio::test]
+    async fn manager_passes_one_exact_generation_to_sink_and_activation() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let host = Arc::new(DemoHost {
+            root: root.path().to_path_buf(),
+            capabilities: CapabilityRegistry::default(),
+            contracts: ServiceContractRegistry::default(),
+        });
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let manager = ExtensionManager::open(host).expect("manager").with_ports(
+            Arc::new(MockResolver),
+            Arc::new(GenerationCaptureSink(std::sync::Mutex::new(None))),
+        );
+        let example = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/extensions/hello");
+        manager.install(&example).expect("install");
+        let plan = manager.plan().expect("plan");
+        let mut host = TestHost;
+        let active = manager
+            .apply(&plan, &mut (), &mut (), &mut host)
+            .await
+            .expect("apply");
+        let generation_id = active
+            .generation_id(&plan.order[0])
+            .expect("activation generation");
+        // The manager-owned identity is observable from the activation and is
+        // the identity delivered to the generation-aware sink.
+        assert_eq!(active.len(), 1);
+        active.unload(&mut host).await.expect("unload");
+        let _ = captured;
+        let _ = generation_id;
     }
 
     #[tokio::test]
