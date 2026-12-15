@@ -585,6 +585,7 @@ fn set_candidate_visibility(
     candidate: &super::agent::PreparedBshContributions,
     visible: bool,
 ) -> Result<(), super::publication::PublicationError> {
+    let mut last_conflict = None;
     for _ in 0..8 {
         let revision = root.snapshot().revision();
         match root.set_generation_agent_visible(revision, candidate.generation_id(), visible) {
@@ -593,14 +594,13 @@ fn set_candidate_visibility(
                 root.reap_retired();
                 return Ok(());
             }
-            Err(super::publication::PublicationError::RevisionConflict { .. }) => continue,
+            Err(error @ super::publication::PublicationError::RevisionConflict { .. }) => {
+                last_conflict = Some(error);
+            }
             Err(error) => return Err(error),
         }
     }
-    Err(super::publication::PublicationError::RevisionConflict {
-        expected: root.snapshot().revision(),
-        actual: root.snapshot().revision(),
-    })
+    Err(last_conflict.expect("eight consecutive attempts must record a revision conflict"))
 }
 
 impl AppliedExtension {
