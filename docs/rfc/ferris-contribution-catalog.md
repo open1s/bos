@@ -401,3 +401,34 @@ Consequences for implementation:
 3. Make the BSH `agent::plugins::PluginRegistry` (commands/panels, and any legacy synchronous plugin tools) a projection of the same committed catalog revision. It must not be a second authority with independent owner mutation. Keep the Agent hook registry (`agent::agent::plugin::PluginRegistry`) outside this projection unless a separate hook-contribution contract is approved.
 4. Preserve existing non-Ferris tool/plugin registration APIs through adapters or a separate static layer; the new catalog must not silently change their collision or ownership semantics.
 5. Treat `PluginRegistry::remove_owner` as unsuitable for generation replacement until ownership is changed to a generation identity and removal is conditional on that exact identity.
+
+
+## 16. Strict candidate input normalization
+
+A source audit of the current Skill APIs found that the obvious convenience path is not suitable for a fail-closed Ferris prepare phase:
+
+- `SkillLoader::discover` logs and skips a directory when its `SKILL.md` metadata is invalid. A caller can receive a successful discovery result with an incomplete set.
+- `SkillIndex::from_dir` delegates to that discovery behavior, so it inherits the skip-on-error semantics.
+- `SkillIndex::from_metadata` inserts entries into a map keyed by skill name. Repeated names overwrite earlier entries rather than producing a duplicate error.
+- `SkillIndex::load` does provide useful per-entry byte-limit, UTF-8 and digest-staleness checks, but it cannot recover entries already skipped or overwritten during discovery.
+
+The Ferris candidate builder must not use `SkillIndex::from_dir` as its only validation boundary. Its strict path should:
+
+1. Enumerate the declared skill root deterministically and reject unreadable directory entries.
+2. Parse every discovered `SKILL.md` with `SkillLoader::parse_metadata_checked`; any invalid declared skill fails the candidate instead of being logged and skipped.
+3. Detect duplicate skill names before constructing a map or index.
+4. Load every validated skill body and retain the existing byte-limit, UTF-8 and digest checks.
+5. Store the resulting `SkillContent` values in the unpublished candidate. Do not call `Agent::add_live_skills_from_dir` or inspect the live Agent skill list during prepare.
+
+The same fail-closed rule applies to the other contribution kinds: normalize all descriptors before creating the immutable snapshot, validate public-name collisions across the shared BSH command/panel/tool namespace, and return a typed prepare error rather than partially accepting a candidate.
+
+### Preserve policy diagnostics without partial publication
+
+The existing `append_prompt` helper returns a `ConditionalPrompt` even when policy denies the capability, the text is empty, or the aggregate prompt budget is exceeded; it records a diagnostic and may produce an empty text value. The staged path must make this behavior an explicit policy decision rather than accidentally treating every diagnostic as a malformed descriptor:
+
+- Capability denial remains a policy outcome and must not be bypassed by staging.
+- Empty/over-budget prompt behavior must be specified consistently with the existing user-visible contract.
+- Structural invalidity and duplicate identity are prepare errors.
+- No prompt record becomes visible until the shared catalog root commits.
+
+The implementation should separate pure normalization/validation from policy evaluation and from publication. Neither policy callbacks nor extension runtime calls may execute while the catalog publication lock is held.
