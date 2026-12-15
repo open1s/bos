@@ -2074,8 +2074,8 @@ mod tests {
         assert_eq!(root.reap_retired(), 0, "the request pin retains the candidate");
 
         drop(request);
-        assert_eq!(root.reap_retired(), 1, "the drained candidate is finalized");
         assert_eq!(generation.admission(), ferris_sdk::GenerationAdmission::Revoked);
+        assert_eq!(root.reap_retired(), 0, "the final request drop already reaped it");
     }
 
     #[test]
