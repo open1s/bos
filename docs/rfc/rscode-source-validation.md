@@ -43,7 +43,7 @@ The audited Rust `ExtensionHost::start` implementation:
 5. Waits up to 30 seconds for the Extension Host to connect.
 6. Completes the upstream handshake: host sends `Ready`; native parent sends `IExtensionHostInitData`; host sends `Initialized`.
 
-The process sends `Terminate` on shutdown; the upstream host deactivates its extensions (with a bounded wait in the host implementation), and the parent then kills/waits for the child as a final cleanup.
+The upstream host's `Terminate` message asks it to deactivate extensions (the host-side shutdown path is bounded). However, RSCode's current Rust `Drop` implementation sends `Terminate` and immediately calls `child.kill()` followed by `wait()`; it does not demonstrate a graceful-exit wait in the parent supervisor. BSH should improve this boundary: send `Terminate`, wait for clean process exit up to a configured deadline, then force-kill only if the deadline expires.
 
 RSCode uses one Extension Host process per workbench window. The process is not one process per extension.
 
