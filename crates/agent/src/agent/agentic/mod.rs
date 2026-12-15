@@ -2487,6 +2487,7 @@ impl Clone for Agent {
             live_prompts: Arc::clone(&self.live_prompts),
             conditional_prompts: Arc::clone(&self.conditional_prompts),
             live_skills: Arc::clone(&self.live_skills),
+            contribution_projection: self.contribution_projection.clone(),
             skill_catalogue: self.skill_catalogue,
             deferred_tools: self.deferred_tools.clone(),
             deferred_prefixes: self.deferred_prefixes.clone(),
