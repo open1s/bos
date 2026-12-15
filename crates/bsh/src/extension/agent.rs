@@ -1258,12 +1258,6 @@ impl PreparedBshContributions {
     pub(crate) fn is_published(&self) -> bool {
         self.lifecycle.load(Ordering::Acquire) == CANDIDATE_PUBLISHED
     }
-    /// Whether every tool invocation owned by this candidate has left its
-    /// call tracker. Retirement waits for both this and Generation request pins.
-    pub(crate) fn calls_drained(&self) -> bool {
-        self.calls.in_flight() == 0
-    }
-
 
 
     pub(crate) fn is_prepared(&self) -> bool {

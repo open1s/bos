@@ -95,12 +95,9 @@ impl PublishedContributionRoot {
         if retired.is_empty() {
             return;
         }
-        let mut pending = self
-            .retired
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pending.extend(retired);
-        drop(pending);
+        if let Ok(mut pending) = self.retired.lock() {
+            pending.extend(retired);
+        }
         self.reap_retired();
     }
 
@@ -108,10 +105,9 @@ impl PublishedContributionRoot {
     /// A later request acquisition or publication retries generations that are
     /// still in flight; no extension code is called while the queue is locked.
     pub(crate) fn reap_retired(&self) -> usize {
-        let mut pending = self
-            .retired
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(mut pending) = self.retired.lock() else {
+            return 0;
+        };
         let before = pending.len();
         pending.retain(|retired| !retired.finalize_if_drained());
         before - pending.len()
