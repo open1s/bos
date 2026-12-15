@@ -287,6 +287,22 @@ pub(crate) struct PanelSurface {
     /// The package root, so an `asset/…` image or icon can be resolved to a
     /// file the renderer can actually load.
     pub(crate) root: PathBuf,
+    /// Manager-owned generation gate for panels published through the root.
+    /// Legacy and Agent-authored panels have no generation gate.
+    pub(crate) generation: Option<ferris_sdk::Generation>,
+}
+
+impl PanelSurface {
+    /// Acquire admission for one panel runtime operation. A stale surface from
+    /// a retired generation cannot invoke its old runtime after publication.
+    pub(crate) fn acquire_request_lease(
+        &self,
+    ) -> Result<Option<ferris_sdk::GenerationRequestLease>, ferris_sdk::GenerationError> {
+        self.generation
+            .as_ref()
+            .map(ferris_sdk::Generation::try_acquire_request)
+            .transpose()
+    }
 }
 
 /// Aggregate tool-call counters.
@@ -1216,6 +1232,28 @@ impl PumpHandle {
     }
 }
 
+/// Close every generation when this host is replaced. Mounted UI surfaces
+/// retain only generation handles; their next operation will fail closed.
+impl Drop for ExtensionHost {
+    fn drop(&mut self) {
+        for _ in 0..8 {
+            let revision = self.publication_root.snapshot().revision();
+            match self.publication_root.replace_all_batch(revision, Vec::new()) {
+                Ok(publication) => {
+                    self.publication_root.retain_retired(publication.retired);
+                    return;
+                }
+                Err(super::publication::PublicationError::RevisionConflict { .. }) => continue,
+                Err(error) => {
+                    log::error!("could not close extension publication root on host drop: {error}");
+                    return;
+                }
+            }
+        }
+        log::error!("could not close extension publication root after repeated revision conflicts");
+    }
+}
+
 /// The extension host.
 pub(crate) struct ExtensionHost {
     config: HostConfig,
@@ -1244,6 +1282,10 @@ pub(crate) struct ExtensionHost {
     integrations: Vec<IntegrationEntry>,
     /// The surface instances behind the mounted panels.
     surface_host: super::surface::SurfaceHost,
+    /// One persistent publication authority shared by Agent and GUI projections.
+    publication_root: Arc<super::publication::PublishedContributionRoot>,
+    /// Once the manager path is used, the root is the only Ferris surface source.
+    manager_backed: AtomicBool,
 }
 
 /// One language service contributed by an applied extension.
@@ -1384,6 +1426,8 @@ impl ExtensionHost {
             languages: Vec::new(),
             integrations: Vec::new(),
             surface_host: super::surface::SurfaceHost::new(),
+            publication_root: Arc::new(super::publication::PublishedContributionRoot::new()),
+            manager_backed: AtomicBool::new(false),
         };
         let terminal = Arc::new(super::terminal::TerminalHandle(Arc::new(
             super::terminal::HostTerminal,
@@ -2488,6 +2532,7 @@ impl ExtensionHost {
             let has_agent_contribution = !tools.is_empty()
                 || !contributions.commands.is_empty()
                 || !contributions.panels.is_empty()
+                || !entry.package.manifest.contributes.panels.is_empty()
                 || !contributions.prompts.is_empty()
                 || !contributions.contexts.is_empty()
                 || skills_dir.is_some()
@@ -2508,6 +2553,8 @@ impl ExtensionHost {
                 prompts: contributions.prompts.clone(),
                 contexts: contributions.contexts.clone(),
                 workspace: self.config.workspace.clone(),
+                root: entry.package.root.clone(),
+                declared_panels: entry.package.manifest.contributes.panels.clone(),
                 skills_dir,
                 workflows: contributions.workflows.clone(),
                 themes: contributions.themes.clone(),
@@ -2536,6 +2583,13 @@ impl ExtensionHost {
         session_id: &str,
     ) -> Vec<AppliedExtension> {
         let mut applied = Vec::new();
+        self.manager_backed.store(true, Ordering::Release);
+        // Keep the Agent attached to the last committed snapshot even when a
+        // later manager plan fails; failed staging must not expose a partial
+        // set or silently detach the previous good generation set.
+        agent.set_contribution_projection(
+            super::publication::PublishedContributionRoot::projection(&self.publication_root),
+        );
         let service_capabilities = self.service_capability_map();
         let manager = match self.framework_manager() {
             Ok(manager) => manager,
@@ -2544,7 +2598,7 @@ impl ExtensionHost {
                 return applied;
             }
         };
-        let publication_root = Arc::new(super::publication::PublishedContributionRoot::new());
+        let publication_root = Arc::clone(&self.publication_root);
         let sink = Arc::new(super::framework::HostContributionSink::new(
             Arc::clone(&publication_root),
             Arc::clone(&self.policy),
@@ -2574,6 +2628,7 @@ impl ExtensionHost {
             let has_agent_contribution = !tools.is_empty()
                 || !contributions.commands.is_empty()
                 || !contributions.panels.is_empty()
+                || !entry.package.manifest.contributes.panels.is_empty()
                 || !contributions.prompts.is_empty()
                 || !contributions.contexts.is_empty()
                 || skills_dir.is_some()
@@ -2594,6 +2649,8 @@ impl ExtensionHost {
                 prompts: contributions.prompts.clone(),
                 contexts: contributions.contexts.clone(),
                 workspace: self.config.workspace.clone(),
+                root: entry.package.root.clone(),
+                declared_panels: entry.package.manifest.contributes.panels.clone(),
                 skills_dir,
                 workflows: contributions.workflows.clone(),
                 themes: contributions.themes.clone(),
@@ -2619,6 +2676,18 @@ impl ExtensionHost {
         // this build did not prepare (disabled, failed or outside the preset).
         plan.order.retain(|id| eligible.contains(id));
         if plan.order.is_empty() {
+            let expected_revision = publication_root.snapshot().revision();
+            match publication_root.replace_all_batch(expected_revision, Vec::new()) {
+                Ok(publication) => {
+                    publication_root.retain_retired(publication.retired);
+                    agent.set_contribution_projection(
+                        super::publication::PublishedContributionRoot::projection(&publication_root),
+                    );
+                }
+                Err(error) => {
+                    log::error!("empty extension activation set could not be published: {error}");
+                }
+            }
             return applied;
         }
         let mut set = match super::block_on_tokio_scoped(manager.apply(
@@ -2656,7 +2725,7 @@ impl ExtensionHost {
             candidate_by_extension.insert(id.clone(), candidate);
         }
         let expected_revision = publication_root.snapshot().revision();
-        let publication = match publication_root.publish_batch(expected_revision, candidates) {
+        let publication = match publication_root.replace_all_batch(expected_revision, candidates) {
             Ok(commit) => commit,
             Err(error) => {
                 log::error!("extension publication failed; staged candidates were aborted: {error}");
@@ -3306,8 +3375,17 @@ impl ExtensionHost {
 
     /// Every panel an applied extension offers, ready for the host UI.
     pub(crate) fn panel_surfaces(&mut self) -> Vec<PanelSurface> {
-        let mut surfaces = Vec::new();
+        // The publication root is authoritative for manager-backed Ferris
+        // generations. Keep the loaded-map path only for legacy activations
+        // that have not been migrated to the manager-owned root.
+        let snapshot = self.publication_root.snapshot();
+        let published_extensions = snapshot.extension_ids();
+        let mut surfaces = snapshot.panels().to_vec();
+
         for entry in self.loaded.values() {
+            if self.manager_backed.load(Ordering::Acquire) || published_extensions.contains(entry.package.id().as_str()) {
+                continue;
+            }
             if !entry.applied
                 || entry.error.is_some()
                 || super::live::is_suspended(entry.package.id().as_str())
@@ -3343,6 +3421,7 @@ impl ExtensionHost {
                     tools: Arc::new(entry.tools.clone()),
                     workspace: self.config.workspace.clone(),
                     root: entry.package.root.clone(),
+                    generation: None,
                 });
             }
             for id in &entry.package.manifest.contributes.panels {
@@ -3368,16 +3447,17 @@ impl ExtensionHost {
                     tools: Arc::new(entry.tools.clone()),
                     workspace: self.config.workspace.clone(),
                     root: entry.package.root.clone(),
+                    generation: None,
                 });
             }
         }
-        // Agent-authored surfaces are panels too: the same renderer, the same
-        // engine and the same disposal path, with an agent badge in the title.
+
+        // Agent-authored surfaces are host-owned, not Ferris generation entries.
         for view in super::agent_surface::views() {
             surfaces.push(PanelSurface {
                 panel_id: format!("bos.agent.{}", view.id),
                 contribution_id: view.id.clone(),
-                title: format!("Agent \u{b7} {}", view.title),
+                title: format!("Agent \\u{b7} {}", view.title),
                 icon: None,
                 location: view.location,
                 visibility: PanelVisibility::Visible,
@@ -3393,8 +3473,10 @@ impl ExtensionHost {
                 tools: Arc::new(Vec::new()),
                 workspace: self.config.workspace.clone(),
                 root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                generation: None,
             });
         }
+        surfaces.sort_by(|left, right| left.panel_id.cmp(&right.panel_id));
         let admissions: Vec<super::surface::PanelAdmission<'_>> = surfaces
             .iter()
             .map(|panel| super::surface::PanelAdmission {
@@ -3415,11 +3497,114 @@ impl ExtensionHost {
         surfaces
     }
 
-    /// One panel's surface in this generation, by qualified panel id.
+    /// Resolve one panel against the current publication without syncing the
+    /// entire mounted-surface registry. Panel actions call this frequently;
+    /// syncing all surfaces here would invalidate unrelated panel revisions.
     pub(crate) fn live_panel(&mut self, panel_id: &str) -> Option<PanelSurface> {
-        self.panel_surfaces()
-            .into_iter()
-            .find(|panel| panel.panel_id == panel_id)
+        let snapshot = self.publication_root.snapshot();
+        if let Some(panel) = snapshot.panels().iter().find(|panel| panel.panel_id == panel_id) {
+            return Some(panel.clone());
+        }
+        let published_extensions = snapshot.extension_ids();
+        for entry in self.loaded.values() {
+            if self.manager_backed.load(Ordering::Acquire)
+                || published_extensions.contains(entry.package.id().as_str())
+                || !entry.applied
+                || entry.error.is_some()
+                || super::live::is_suspended(entry.package.id().as_str())
+            {
+                continue;
+            }
+            let Some(runtime) = entry.runtime.as_ref() else {
+                continue;
+            };
+            for panel in &entry.contributions.panels {
+                if entry.package.id().qualify(&panel.id) != panel_id {
+                    continue;
+                }
+                return Some(PanelSurface {
+                    panel_id: panel_id.to_string(),
+                    contribution_id: panel.id.as_str().to_string(),
+                    title: panel.title.clone(),
+                    icon: panel.icon.clone(),
+                    location: panel.location,
+                    visibility: panel.visibility,
+                    runtime: Arc::clone(runtime),
+                    owner: entry.package.id().clone(),
+                    theme: load_theme(entry, panel.theme.as_deref()),
+                    theme_dark: panel
+                        .theme_dark
+                        .as_deref()
+                        .and_then(|id| load_theme(entry, Some(id))),
+                    initial: Some(panel.view.clone()),
+                    surface: panel.surface.clone(),
+                    refresh_ms: panel.refresh_ms,
+                    policy: Arc::clone(&self.policy),
+                    trust: entry.package.trust,
+                    tools: Arc::new(entry.tools.clone()),
+                    workspace: self.config.workspace.clone(),
+                    root: entry.package.root.clone(),
+                    generation: None,
+                });
+            }
+            if let Some(id) = entry
+                .package
+                .manifest
+                .contributes
+                .panels
+                .iter()
+                .find(|id| entry.package.id().qualify(*id) == panel_id)
+            {
+                return Some(PanelSurface {
+                    panel_id: panel_id.to_string(),
+                    contribution_id: id.as_str().to_string(),
+                    title: id.local_name().to_string(),
+                    icon: None,
+                    location: PanelLocation::Right,
+                    visibility: PanelVisibility::Visible,
+                    runtime: Arc::clone(runtime),
+                    owner: entry.package.id().clone(),
+                    theme: load_theme(entry, None),
+                    theme_dark: None,
+                    initial: None,
+                    surface: None,
+                    refresh_ms: None,
+                    policy: Arc::clone(&self.policy),
+                    trust: entry.package.trust,
+                    tools: Arc::new(entry.tools.clone()),
+                    workspace: self.config.workspace.clone(),
+                    root: entry.package.root.clone(),
+                    generation: None,
+                });
+            }
+        }
+        for view in super::agent_surface::views() {
+            let id = format!("bos.agent.{}", view.id);
+            if id == panel_id {
+                return Some(PanelSurface {
+                    panel_id: id,
+                    contribution_id: view.id.clone(),
+                    title: format!("Agent \\u{b7} {}", view.title),
+                    icon: None,
+                    location: view.location,
+                    visibility: PanelVisibility::Visible,
+                    runtime: Arc::clone(&view.runtime),
+                    owner: ExtensionId::parse("bos.agent").expect("a static extension id"),
+                    theme: None,
+                    theme_dark: None,
+                    initial: Some(view.document.to_ui_document()),
+                    surface: Some(view.document.clone()),
+                    refresh_ms: None,
+                    policy: Arc::clone(&self.policy),
+                    trust: TrustLevel::Local,
+                    tools: Arc::new(Vec::new()),
+                    workspace: self.config.workspace.clone(),
+                    root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                    generation: None,
+                });
+            }
+        }
+        None
     }
 
     /// The binding a panel control names, when the panel ships one.
@@ -3503,9 +3688,13 @@ impl ExtensionHost {
     /// Every command contribution an applied package offers, ready for the
     /// composer palette.
     pub(crate) fn command_surfaces(&self) -> Vec<CommandSurface> {
-        let mut commands = Vec::new();
+        let snapshot = self.publication_root.snapshot();
+        let published_extensions = snapshot.extension_ids();
+        let mut commands = snapshot.commands().to_vec();
         for entry in self.loaded.values() {
-            if !entry.applied
+            if self.manager_backed.load(Ordering::Acquire)
+                || published_extensions.contains(entry.package.id().as_str())
+                || !entry.applied
                 || entry.error.is_some()
                 || super::live::is_suspended(entry.package.id().as_str())
             {
@@ -3520,6 +3709,7 @@ impl ExtensionHost {
             }
         }
         commands.sort_by(|left, right| left.name.cmp(&right.name));
+        commands.dedup_by(|left, right| left.name == right.name);
         commands
     }
 
@@ -3907,13 +4097,16 @@ impl ExtensionHost {
 
 /// One declared theme for an extension, by id, or the first when none is named.
 fn load_theme(entry: &LoadedExtension, id: Option<&str>) -> Option<ThemePalette> {
+    load_theme_from(&entry.contributions.themes, id)
+}
+
+pub(crate) fn load_theme_from(
+    themes: &[ferris_sdk::host_runtime::declarative::RawContribution],
+    id: Option<&str>,
+) -> Option<ThemePalette> {
     let theme = match id {
-        Some(id) => entry
-            .contributions
-            .themes
-            .iter()
-            .find(|theme| theme.id.as_str() == id)?,
-        None => entry.contributions.themes.first()?,
+        Some(id) => themes.iter().find(|theme| theme.id.as_str() == id)?,
+        None => themes.first()?,
     };
     let text = std::fs::read_to_string(&theme.path).ok()?;
     serde_json::from_str(&text).ok()
