@@ -1962,6 +1962,13 @@ mod tests {
         assert_eq!(suspended.snapshot.commands().len(), 1);
         assert_eq!(suspended.snapshot.panels().len(), 1);
         assert_eq!(suspended.snapshot.generation_ids().count(), 1);
+        let suspended_request = root.acquire_request().expect("pin suspended revision");
+        assert_eq!(suspended_request.revision(), 2);
+        assert!(suspended_request.agent().tools().is_empty());
+        assert_eq!(suspended_request.commands().len(), 1);
+        assert_eq!(suspended_request.panels().len(), 1);
+        assert_eq!(suspended_request.pinned_generations().collect::<Vec<_>>(), vec![generation_id]);
+        drop(suspended_request);
         assert_eq!(old_request.revision(), 1);
         assert_eq!(old_request.agent().tools().len(), 1);
 
