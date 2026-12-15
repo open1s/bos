@@ -842,6 +842,7 @@ impl Agent {
         self.admit_model_tools_from(&tools, &withheld)
     }
 
+    /// Build model-visible tools from one request-pinned contribution view.
     pub fn model_tools_for_view(
         &self,
         view: &super::contributions::AgentRequestView,
