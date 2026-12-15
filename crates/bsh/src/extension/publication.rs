@@ -298,7 +298,14 @@ fn build_snapshot(
     let mut panels = Vec::new();
     let mut names = Vec::<(String, &'static str)>::new();
 
-    for candidate in generations.values() {
+    let mut ordered_generations: Vec<_> = generations.values().collect();
+    ordered_generations.sort_by(|left, right| {
+        left.generation
+            .extension()
+            .as_str()
+            .cmp(right.generation.extension().as_str())
+    });
+    for candidate in ordered_generations {
         tools.extend(candidate.agent.tools().iter().cloned());
         prompt_fragments.extend(candidate.agent.prompt_fragments().iter().cloned());
         conditional_prompts.extend(candidate.agent.conditional_prompts().iter().cloned());
