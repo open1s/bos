@@ -454,3 +454,20 @@ Each story is at most three working days:
 - Requiring every Agent caller outside Ferris/BSH to adopt the request view immediately.
 - Selecting a lock-free/atomic pointer crate without performance evidence.
 - Implementing the VS Code Extension Host in this slice.
+
+
+## 6. Implementation mapping
+
+The host-neutral Agent API now exposes `AgentRequestView`: an immutable `AgentContributionSnapshot` paired with an opaque `AgentRequestLease`. Cloning a view shares the same lease. Existing projection sources remain source-compatible through a default `acquire_request_view` implementation that fails closed; a host must explicitly implement atomic generation pinning before BSH can use the request-view execution path.
+
+BSH's `PublishedContributionRoot` implements request acquisition by taking the root read lock, cloning that exact root revision, and acquiring a request lease for every generation represented by it before releasing the lock. The resulting `ContributionRequestView` is carried as the opaque Agent lease. When its final owner drops, it releases the generation leases and immediately retries the retired-generation queue.
+
+The shared BSH `run_turn` path acquires the view after optional auto-compaction and action-intent installation, before context preparation. It retains the original view through context assembly, provider iterations, ReAct tool dispatch, stream completion/cancellation and observer completion. At this boundary the Agent also freezes its legacy live tool, skill, prompt and conditional-prompt overlays; these remain a separate compatibility layer, while Ferris contributions come only from the immutable root snapshot.
+
+The request stream builds a fresh ReActEngine for the pinned view and never takes or populates the cross-turn engine/context cache. The request-scoped tool registry, deferred-tool discovery, skill search/load adapters, model tool schemas, prompt fragments and conditional prompts are all derived from the same request view. The prompt assembly cache key includes both the contribution revision and a unique request-view identity, preventing concurrent turns at the same catalog revision from reusing one another's legacy overlay or prompt assembly.
+
+This closes the stale cached-adapter path: an engine built for an earlier Ferris revision is not reused for a pinned turn. The existing unpinned `Agent::stream` path remains available to callers without a host projection. Tests cover source fail-closed behavior, lease lifetime across view clones, frozen legacy tool visibility, request-view tool advertisement, fresh request engine construction, and root generation finalization when the final request view drops.
+
+## 7. Validation boundary
+
+The implementation is staged as a Draft PR. Rust tests, formatting and Clippy must run in CI before merge. The next integration checks should cover both BSH AgentExecutor and GUI Runner entry paths through `run_turn`, provider errors, cancellation, tool errors, and retirement racing with a request that already owns a pinned view.
