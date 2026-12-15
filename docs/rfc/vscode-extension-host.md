@@ -133,21 +133,13 @@ Exact startup flags, handshake and activation calls MUST be taken from the pinne
 
 ### 5.4 Disable, uninstall and upgrade
 
-**Verified lifecycle limitation:** in RSCode revision `741b11c6f10106bfdd17699fcea16f883bec80c7`, `Session::applicable_delta` filters out removal of extensions whose activation has started. This means the live `$deltaExtensions` path cannot be treated as a reliable per-extension unload operation for active packages. Host termination is the path that lets the Extension Host deactivate all loaded extensions.
+**Verified lifecycle limitation:** in RSCode revision `741b11c6f10106bfdd17699fcea16f883bec80c7`, `Session::applicable_delta` filters out removal of extensions whose activation has started. The live `$deltaExtensions` path therefore cannot be treated as a reliable per-extension unload operation for active packages. Host termination is the path that lets the Extension Host deactivate all loaded extensions.
 
-Consequently, Ferris `Runtime::shutdown` for an activated VSIX must trigger a profile-generation reconciliation. The supervisor must stop the old host (allowing extension deactivation), start the desired extension set, complete the handshake, and restore active members before reporting the profile transition complete. If restoration fails, report the profile as degraded/failed and do not claim that the removed extension was safely unloaded.
+Consequently, Ferris `Runtime::shutdown` for an activated VSIX must trigger a profile-generation reconciliation. The supervisor must stop the old host (allowing extension deactivation), start the desired extension set, complete the handshake, and restore remaining active members before reporting the profile transition complete. If restoration fails, report the profile as degraded/failed and do not claim that the removed extension was safely unloaded.
 
-- Disable requests extension deactivation and removes its Ferris contributions.
-- Uninstall disables and releases membership before package removal.
-- Upgrade installs a new immutable version, updates desired profile membership and activates the new version.
-- If upstream cannot safely replace one extension in a running host, restart the affected profile as a unit.
-- A restart must not affect other profiles.
-- The manager distinguishes desired package state from observed host state.
-
-- Disable requests extension deactivation and removes its Ferris contributions.
-- Uninstall disables and releases membership before package removal.
-- Upgrade installs a new immutable version, updates desired profile membership and activates the new version.
-- If upstream cannot safely replace one extension in a running host, restart the affected profile as a unit.
+- Disable changes the desired extension set and removes the package's BSH contribution leases; the supervisor restarts the profile when the extension has already activated.
+- Uninstall waits for the old process to stop before removing package files.
+- Upgrade installs a new immutable version, updates the desired profile generation and activates the new version after the restart boundary.
 - A restart must not affect other profiles.
 - The manager distinguishes desired package state from observed host state.
 
@@ -168,10 +160,6 @@ The first release SHOULD prefer conservative isolation over maximum process reus
 ## 7. RPC transport requirements
 
 RSCode's audited wire contract has two layers: a 13-byte PersistentProtocol frame header (type, sequence id, acknowledgement id, payload length; big-endian integers) and rpcProtocol messages (message type, request id, proxy id, method and JSON or mixed/binary arguments). Proxy identifiers are generated from upstream `extHost.protocol.ts`; they are not stable across upstream revisions.
-
-The protocol transport must provide upstream-compatible framing, request/response correlation, notifications and bidirectional calls, ordered delivery, bounded frame size, backpressure, cancellation/timeouts where supported, EOF/process-exit detection, handshake/version negotiation and structured diagnostics.
-
-Do not reuse BSH Runtime Contract framing unless an explicit adapter is defined. Do not expose internal VS Code RPC message names as BSH application commands.
 
 The protocol transport must provide upstream-compatible framing, request/response correlation, notifications and bidirectional calls, ordered delivery, bounded frame size, backpressure, cancellation/timeouts where supported, EOF/process-exit detection, handshake/version negotiation and structured diagnostics.
 
@@ -198,10 +186,9 @@ Logs redact credentials, environment secrets and private document content by def
 
 1. Start two package runtimes in one profile; verify one process and two independent memberships.
 2. Disable one already-activated extension; verify the host profile restarts, the disabled extension is absent, and remaining members are restored.
-2. Disable one extension; verify the other remains active and the process remains alive.
 3. Fail one activation; verify no leaked contribution lease or host reference.
 4. Crash the shared host; verify all members become degraded and recover consistently.
-5. Start extensions in two workspaces; verify separate profiles by default.
+5. Start extensions in two workspaces/windows; verify separate profiles by default.
 6. Attempt to join profiles with different trust domains; verify rejection.
 7. Send oversized/malformed frames; verify bounded failure without host corruption.
 8. Cancel an invocation; verify cancellation or typed unsupported-cancellation.
