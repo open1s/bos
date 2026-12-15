@@ -1958,6 +1958,8 @@ mod tests {
         let generation_id = candidate.generation_id();
         let root = crate::extension::publication::PublishedContributionRoot::new();
         let initial = root.publish(0, candidate).expect("publish");
+        assert_eq!(initial.snapshot.agent().tools().len(), 1);
+        assert_eq!(initial.snapshot.agent().conditional_prompts().len(), 1);
         let old_request = root.acquire_request().expect("pin published revision");
 
         let suspended = root
@@ -1975,7 +1977,10 @@ mod tests {
         assert!(suspended_request.agent().conditional_prompts().is_empty());
         assert_eq!(suspended_request.commands().len(), 1);
         assert_eq!(suspended_request.panels().len(), 1);
-        assert_eq!(suspended_request.pinned_generations().collect::<Vec<_>>(), vec![generation_id]);
+        assert_eq!(
+            suspended_request.pinned_generations().collect::<Vec<_>>(),
+            vec![generation_id]
+        );
         drop(suspended_request);
         assert_eq!(old_request.revision(), 1);
         assert_eq!(old_request.agent().tools().len(), 1);
