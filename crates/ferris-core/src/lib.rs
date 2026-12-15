@@ -14,6 +14,7 @@ pub mod config;
 pub mod dispatch;
 pub mod effects;
 pub mod events;
+pub mod generation;
 pub mod host;
 pub mod lifecycle;
 pub mod manager;
@@ -31,6 +32,9 @@ pub mod types;
 pub mod ui;
 
 pub use dispatch::DispatchMode;
+pub use generation::{
+    Generation, GenerationAdmission, GenerationError, GenerationId, GenerationRequestLease,
+};
 
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
