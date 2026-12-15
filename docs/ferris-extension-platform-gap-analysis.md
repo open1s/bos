@@ -201,7 +201,7 @@ This is a source/document audit against the stated repository baseline. It is no
 
 The repository's extension specification reports a green baseline for Ferris core/runtime/SDK/BSH extension tests and the independence/conformance scripts at its documented revision. Those reported counts should be re-run against the exact commit used for each implementation PR.
 
-The next audit should inspect contribution sink implementations, runtime-specific host imports, storage and secret brokers, and the GUI/Runtime Host call graph at line-level before implementation starts.
+Remaining audits should focus on storage/secret brokers, runtime-specific host imports, OS sandbox enforcement and cross-platform API compatibility. The publication-root and GUI projection work above is now implemented; reopen it only when test evidence identifies a regression.
 
 
 ## 9. Implementation update — 2026-12-15
