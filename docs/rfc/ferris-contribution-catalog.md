@@ -287,3 +287,22 @@ Each story is no larger than three working days:
 - Cleanup errors remain queryable and retryable.
 - Removing one VS Code extension member does not terminate a shared Extension Host with other active members.
 - Tests cover concurrent replacement, stale revoke, partial preparation failure, commit conflict and cleanup failure.
+
+
+## 15. Existing Agent and PluginRegistry constraints
+
+A second source pass confirms that the catalog cannot be implemented only inside `HostContributionSink`:
+
+- `Agent` currently stores live extension tools, conditional prompts and live skills in three distinct `Arc<RwLock<...>>` fields (`live_tools`, `conditional_prompts`, `live_skills`). These are independently mutable and do not share a revision token.
+- Tool discovery/admission reads the live tool overlay separately from the base `ToolRegistry`. A replacement between prompt assembly and tool discovery can therefore expose different live states unless the request pins a common catalog view.
+- `Agent::plugins` is a separate `PluginRegistry` value. It is not the same registry as the shared live-tool overlay.
+- `PluginRegistry` maintains independent maps for tools, panels and commands plus an owner map keyed by public name. It rejects a second registration for the same public name and `remove_owner` removes every item matching the supplied owner string.
+- BSH's `ContributionLease` also removes live tools, prompts and skills through separate Agent methods. Those operations are not one atomic transaction.
+
+Consequences for implementation:
+
+1. Add one shared, versioned contribution view to the Agent request boundary; do not attempt to coordinate the existing three locks with sequential lock acquisition as a substitute for a single snapshot.
+2. The request must pin that view before prompt/context assembly and retain it through tool dispatch for the whole logical turn or explicitly defined request scope.
+3. Make the plugin/UI registry a projection of the same committed catalog revision. It must not be a second authority with independent owner mutation.
+4. Preserve existing non-Ferris tool/plugin registration APIs through adapters or a separate static layer; the new catalog must not silently change their collision or ownership semantics.
+5. Treat `PluginRegistry::remove_owner` as unsuitable for generation replacement until ownership is changed to a generation identity and removal is conditional on that exact identity.
