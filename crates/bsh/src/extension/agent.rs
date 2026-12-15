@@ -25,8 +25,9 @@ use ferris_sdk::types::{ExtensionError, ExtensionId, TrustLevel};
 use super::errors::ToToolError;
 
 const CANDIDATE_PREPARED: u8 = 0;
-const CANDIDATE_PUBLISHED: u8 = 1;
-const CANDIDATE_FINALIZED: u8 = 2;
+const CANDIDATE_RESERVED: u8 = 1;
+const CANDIDATE_PUBLISHED: u8 = 2;
+const CANDIDATE_FINALIZED: u8 = 3;
 
 /// The largest prompt or context section one call may append.
 const MAX_PROMPT_SECTION: usize = 8 * 1024;
@@ -1209,22 +1210,32 @@ impl PreparedBshContributions {
         self.lifecycle.load(Ordering::Acquire) == CANDIDATE_PREPARED
     }
 
-    pub(crate) fn mark_published(&self) -> bool {
+    pub(crate) fn reserve_publication(&self) -> bool {
         self.lifecycle
             .compare_exchange(
                 CANDIDATE_PREPARED,
-                CANDIDATE_PUBLISHED,
+                CANDIDATE_RESERVED,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
             .is_ok()
     }
 
+    pub(crate) fn cancel_publication_reservation(&self) {
+        let _ = self.lifecycle.compare_exchange(
+            CANDIDATE_RESERVED,
+            CANDIDATE_PREPARED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
     pub(crate) fn activate_for_publication(&self) {
+        self.lifecycle.store(CANDIDATE_PUBLISHED, Ordering::Release);
         self.active.store(true, Ordering::Release);
     }
 
-    /// Abort only a candidate that has not crossed the publication point.
+    /// Abort only a candidate that has not reserved or crossed publication.
     pub(crate) fn abort(&self) {
         if self
             .lifecycle
