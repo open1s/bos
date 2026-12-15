@@ -1,0 +1,199 @@
+# RSCode Source Audit: VS Code Extension Host Compatibility
+
+- **Status:** Source-verified research note
+- **Audited repository:** https://github.com/rokartur/rscode
+- **Audited revision:** `741b11c6f10106bfdd17699fcea16f883bec80c7` (2026-12-14)
+- **Upstream baseline:** Visual Studio Code `1.150.0`
+- **Primary source files:** `ARCHITECTURE.md`, `docs/extension-host.md`, `native/crates/exthost/src/{lib.rs,frame.rs,rpc.rs,session.rs}`, `native/crates/app/src/{host_sync.rs,main_thread.rs,main_thread_commands.rs}`, `port/tools/build-exthost`
+- **Purpose:** Replace assumptions in the BSH VS Code compatibility RFCs with observed implementation facts. This note is research, not authorization to port RSCode wholesale.
+
+## 1. Executive conclusion
+
+RSCode is a native Rust/GPUI workbench that preserves the upstream VS Code extension runtime. Its architecture has three reusable ideas for BSH:
+
+1. **Keep the upstream Extension Host.** Build the upstream host code from a pinned VS Code source checkout, apply a small, explicit patch set, and bundle it as a separate JavaScript process.
+2. **Implement the opposite end of the upstream protocol.** The native workbench acts as VS Code's MainThread counterpart; the Extension Host remains responsible for extension JavaScript and VS Code extension-side objects.
+3. **Keep process/session ownership separate from package metadata and UI state.** The host process is supervised independently, while the native app owns extension scanning, contribution projection, request routing and presentation.
+
+The important limitation is lifecycle: in the audited RSCode implementation, an extension whose activation has started is excluded from the live `$deltaExtensions` removal set. A Ferris package runtime cannot assume that `shutdown()` means an activated VS Code extension can be unloaded independently while other extensions continue in the same process. BSH must use a profile-level restart boundary for such changes, unless a future pinned upstream implementation proves safe per-extension deactivation.
+
+## 2. Build and runtime composition
+
+RSCode does not maintain a forked, edited copy of the VS Code source tree:
+
+- `upstream/` is a checkout of the VS Code `1.150.0` tag.
+- `port/tools/build-exthost` copies upstream `src/` into a generated build directory.
+- The build applies sorted `port/patches/src-*.patch` patches to that copy.
+- It injects the upstream and RSCode-overlaid `product.json` plus upstream `package.json`.
+- Bun bundles the Extension Host entry into `out-exthost/bootstrap-exthost.js`; dependencies remain external.
+- The native app and Extension Host are separate processes. The host uses Bun 1.4.5 by default; `--node` runs the same bundle on Node as a comparison/control path.
+
+The bootstrap patch sets the product/package/file-root globals, removes global Node module lookup paths, then imports upstream `vs/workbench/api/node/extensionHostProcess.js`.
+
+**BSH implication:** use an upstream source pin plus a reproducible patch/bundle step. Do not copy the whole RSCode editor/workbench implementation into BSH. The reusable unit is the Extension Host bundle and its protocol contract. Keep each patch narrow, justified, version-pinned and covered by a regression test.
+
+## 3. Process launch and handshake
+
+The audited Rust `ExtensionHost::start` implementation:
+
+1. Creates a local IPC endpoint: Unix domain socket on Unix-like systems, named pipe on Windows.
+2. Starts the configured JavaScript runtime with the generated bootstrap entry.
+3. Supplies `VSCODE_EXTHOST_IPC_HOOK`, `VSCODE_HANDLES_UNCAUGHT_ERRORS`, `DO_NOT_TRACK`, plus explicit extra environment variables.
+4. Passes `--skipWorkspaceStorageLock`.
+5. Waits up to 30 seconds for the Extension Host to connect.
+6. Completes the upstream handshake: host sends `Ready`; native parent sends `IExtensionHostInitData`; host sends `Initialized`.
+
+The process sends `Terminate` on shutdown; the upstream host deactivates its extensions (with a bounded wait in the host implementation), and the parent then kills/waits for the child as a final cleanup.
+
+RSCode uses one Extension Host process per workbench window. The process is not one process per extension.
+
+**BSH implication:** host launch, handshake, process exit and restart belong to a supervisor owned by the BSH Runtime Host. GUI code must never synchronously wait for the child process. A host profile should include a workbench/window identity in addition to workspace and trust identity when its API state includes window/editor/tab state.
+
+## 4. IPC framing and RPC
+
+RSCode ports two upstream wire layers rather than inventing JSON-RPC:
+
+### 4.1 Persistent framing
+
+The transport is a Unix socket or Windows named pipe. The upstream `PersistentProtocol` frame header is 13 bytes:
+
+| Field | Size | Encoding |
+|---|---:|---|
+| Message type | 1 byte | unsigned |
+| Sequence id | 4 bytes | big-endian |
+| Acknowledgement id | 4 bytes | big-endian |
+| Payload length | 4 bytes | big-endian |
+| Payload | variable | raw bytes |
+
+The reader accumulates partial socket reads, yields complete frames, tracks sequence/ack values and handles keepalive/control frame types.
+
+### 4.2 Extension Host RPC
+
+The inner `rpcProtocol.ts` message begins with a message-type byte and a 32-bit big-endian request id. Request messages then carry a proxy id, method name and arguments. The implementation supports requests, cancellation, acknowledgements, success/error replies, JSON arguments and binary/mixed-buffer arguments.
+
+Proxy identifiers are numeric on the wire. RSCode generates the ordered Rust proxy-name table from upstream `src/vs/workbench/api/common/extHost.protocol.ts`; at the audited revision the generated table has 172 entries. This generator must run and its output must be reviewed whenever the upstream VS Code version changes.
+
+**BSH implication:** do not expose VS Code proxy ids or message names as public BSH commands. Keep a private protocol adapter that is version-coupled to the pinned host. Do not substitute generic JSON-RPC or BSH's existing process-runtime protocol; they are different wire contracts.
+
+## 5. Session threading and MainThread routing
+
+RSCode separates the GPUI main thread from an `exthost-session` thread:
+
+- The GPUI thread owns the workbench and window state.
+- The session thread owns the Extension Host session and pumps incoming protocol messages.
+- Work from the workbench, file watchers or search is queued and wakes the session thread.
+
+Incoming Extension Host requests are routed in three ways:
+
+1. **Session-local handling:** requests that need no window state, such as filesystem, settings, storage, secrets and workspace search.
+2. **Blocking workbench handling:** operations that require the exact current editor/document state. The session waits for the workbench response; handlers must remain short and must not wait for another Extension Host response.
+3. **Forwarded asynchronous handling:** most workbench contributions and services (commands, language features, webviews, debug, SCM, terminals and tree views) are forwarded to the app and answered later.
+
+The app's `HostSync` is the only outgoing door to the Extension Host. Document/editor/tab state changes, requests and activation events share one ordered queue. This preserves the invariant that the host sees a document-open or edit notification before a later request/reply that depends on it.
+
+The bridge converts character offsets in the Rust side to UTF-16 code units at the VS Code boundary. This conversion is not scattered across editor code.
+
+**BSH implication:** build a typed Workbench Bridge with explicit session-thread routing. Preserve a single ordered outbound queue per session. Treat document version barriers and UTF-16 conversion as protocol-boundary responsibilities. Do not let extension RPC callbacks access GPUI state directly.
+
+## 6. Extension discovery, contributions and activation
+
+RSCode scans extension directories and parses `package.json` into extension descriptions before starting extension code. The workbench can therefore build menus, keybindings, settings, languages, grammars, themes and views from manifest contributions without a running Extension Host. The process is needed when extension JavaScript must execute.
+
+The session sends initialization data containing the workspace, configuration and extension descriptions, then starts the host. Activation is driven by activation events and extension-service RPC.
+
+RSCode's `Session::delta_extensions` supports adding and removing extension descriptions through upstream `$deltaExtensions`. However, `applicable_delta` filters removal candidates to extensions whose activation has **not** started. Once activation has started, that extension is not removed by this live-delta path. The process-level `Terminate` path is what gives the host an opportunity to deactivate all loaded extensions.
+
+This is the most important lifecycle constraint for the BSH adapter.
+
+### 6.1 Ferris mapping
+
+BSH's Ferris `Runtime` is package-scoped: `start`, `invoke`, `shutdown`. Ferris `ExtensionManager::reload` calls `shutdown` for a removed or superseded package activation and retains unchanged package activations.
+
+A VS Code Host Session is process-scoped and can load many extensions. Therefore:
+
+- A per-package Ferris runtime adapter should hold a **membership lease**, not own the child process.
+- `start` joins a compatible Host Session and requests activation.
+- `invoke` routes a supported Ferris contribution to the owning extension through the private RPC bridge.
+- `shutdown` revokes the package's BSH contribution leases and asks the supervisor to remove that package from the desired host profile.
+- If the extension has already activated and cannot be safely unloaded in-process, the supervisor must reconcile the profile through a host restart. The restart must reactivate the remaining desired extensions and preserve their runtime handles/registrations, or fail the profile transition visibly and atomically.
+
+A plain reference-count decrement that leaves the extension's JavaScript running is **not** a valid implementation of Ferris shutdown semantics.
+
+### 6.2 Profile identity and generation
+
+Use stable profile identity for the security and UI context (workspace, workbench/window, host build, runtime, trust/sandbox policy). Track the enabled extension set as a **profile generation**, not as part of the stable profile key. A package-set change creates a new desired generation.
+
+Do not assume blue/green host replacement is safe if two hosts would share extension global/workspace storage or other exclusive resources. Prove storage isolation first. The initial implementation may use a controlled stop/restart/replay sequence with bounded downtime. A staged replacement is preferable only when its storage and side-effect semantics are isolated.
+
+## 7. Package install and security boundaries
+
+RSCode has native extension scanning and VSIX management. Its importer reads the VSIX archive and manifest, validates VS Code engine compatibility and the gallery identity/version where applicable, extracts into a controlled extension directory and updates the extension profile. It also has package-signature checks for its supported source path.
+
+This does not make arbitrary extension JavaScript safe. Microsoft's extension runtime security guidance states that extensions have the same permissions as the editor process, including file, network and process access. RSCode's narrow UNC path guard and inert telemetry modules are not an OS sandbox.
+
+**BSH implication:** retain the security RFC's distinction between Ferris capability authorization and OS-enforced process isolation. Never claim that bridge mediation alone confines a VSIX. Do not inherit BSH secrets or the complete parent environment.
+
+## 8. Compatibility scope and gaps
+
+The audited RSCode implementation is a desktop/native workbench with a local JavaScript Extension Host. It is not evidence that the web Worker extension host or the remote extension host is already integrated.
+
+The official VS Code architecture distinguishes local Node.js, web Worker and remote Node.js extension hosts, and uses `extensionKind` to select placement. BSH should scope the first milestone to local desktop Node-compatible extensions. Web-only extensions, remote/workspace extension placement and remote hosts require separate runtime profiles and contracts.
+
+## 9. Porting plan for BSH
+
+### Milestone 0 — Pin and prove the host (1–3 days)
+
+- Select and pin one VS Code release/source commit.
+- Build the unmodified upstream Extension Host on the chosen supported JS runtime.
+- Start it from a minimal Rust supervisor.
+- Complete Ready/init/Initialized handshake.
+- Verify process exit and graceful Terminate.
+- Record runtime and platform compatibility.
+
+### Milestone 1 — Protocol seam (1–3 days)
+
+- Implement framing and RPC compatibility from upstream source.
+- Generate proxy identifiers from the pinned `extHost.protocol.ts`.
+- Test both directions, cancellation, binary arguments, malformed frames and ordering.
+- Add a headless probe similar to RSCode's `exthost-probe`.
+
+### Milestone 2 — Ferris membership and lifecycle (1–3 days)
+
+- Add a shared Host Pool owned by Runtime Host.
+- Add a VS Code Ferris runtime adapter whose shutdown is lease-based.
+- Prove two extensions share one process.
+- Disable one already-activated extension and prove the profile restart removes it while restoring the remaining extension.
+- Ensure failed transitions roll back BSH contributions and report host health.
+
+### Milestone 3 — Headless Workbench Bridge (1–3 days)
+
+- Parse extension metadata independently of activation.
+- Route command registration/invocation through typed handlers.
+- Implement extension-scoped storage/configuration and workspace context.
+- Add crash/restart and stale-request tests.
+
+### Milestone 4 — GUI API subset (1–3 days)
+
+- Route notifications, QuickPick, InputBox and progress to GPUI.
+- Add status bar and TreeView after lifecycle/resource cleanup is tested.
+- Bind every request to extension, session, workspace and owning window.
+- Keep TUI behavior explicitly capability-limited.
+
+### Milestone 5 — Editor API (separate gate)
+
+Only start after BSH has a canonical document model, monotonic document version, incremental change stream, dirty/save semantics and UTF-16 boundary conversion tests.
+
+## 10. Source references
+
+- RSCode repository: https://github.com/rokartur/rscode
+- Audited commit: https://github.com/rokartur/rscode/commit/741b11c6f10106bfdd17699fcea16f883bec80c7
+- RSCode Extension Host guide: https://github.com/rokartur/rscode/blob/741b11c6f10106bfdd17699fcea16f883bec80c7/docs/extension-host.md
+- RSCode architecture: https://github.com/rokartur/rscode/blob/741b11c6f10106bfdd17699fcea16f883bec80c7/ARCHITECTURE.md
+- Host launcher: https://github.com/rokartur/rscode/blob/741b11c6f10106bfdd17699fcea16f883bec80c7/native/crates/exthost/src/lib.rs
+- Frame codec: https://github.com/rokartur/rscode/blob/741b11c6f10106bfdd17699fcea16f883bec80c7/native/crates/exthost/src/frame.rs
+- RPC codec: https://github.com/rokartur/rscode/blob/741b11c6f10106bfdd17699fcea16f883bec80c7/native/crates/exthost/src/rpc.rs
+- Session lifecycle: https://github.com/rokartur/rscode/blob/741b11c6f10106bfdd17699fcea16f883bec80c7/native/crates/exthost/src/session.rs
+- Host bundle build: https://github.com/rokartur/rscode/blob/741b11c6f10106bfdd17699fcea16f883bec80c7/port/tools/build-exthost
+- Official VS Code Extension Host architecture: https://code.visualstudio.com/api/advanced-topics/extension-host
+- Official VS Code extension runtime security: https://code.visualstudio.com/docs/configure/extensions/extension-runtime-security
+- Official extension anatomy and activation/deactivation: https://code.visualstudio.com/api/get-started/extension-anatomy
