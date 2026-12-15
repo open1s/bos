@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use uuid::Uuid;
 
+use crate::types::ExtensionId;
+
 /// Stable identity for one activation generation.
 ///
 /// IDs are process-independent UUIDs so stale cleanup can never identify a
@@ -63,7 +65,7 @@ struct GenerationState {
 #[derive(Debug)]
 struct GenerationInner {
     id: GenerationId,
-    extension: Arc<str>,
+    extension: ExtensionId,
     state: Mutex<GenerationState>,
 }
 
@@ -97,11 +99,11 @@ impl Generation {
     /// This creates lifecycle identity only; it does not create or own a
     /// runtime process.
     #[must_use]
-    pub fn new(extension: impl Into<Arc<str>>) -> Self {
+    pub fn new(extension: ExtensionId) -> Self {
         Self {
             inner: Arc::new(GenerationInner {
                 id: GenerationId::new(),
-                extension: extension.into(),
+                extension,
                 state: Mutex::new(GenerationState {
                     admission: GenerationAdmission::Open,
                     active_requests: 0,
@@ -118,7 +120,7 @@ impl Generation {
 
     /// The extension identifier that owns this generation.
     #[must_use]
-    pub fn extension(&self) -> &str {
+    pub fn extension(&self) -> &ExtensionId {
         &self.inner.extension
     }
 
@@ -231,7 +233,7 @@ impl GenerationRequestLease {
 
     /// The owning extension identifier.
     #[must_use]
-    pub fn extension(&self) -> &str {
+    pub fn extension(&self) -> &ExtensionId {
         &self.inner.generation.extension
     }
 }
@@ -261,7 +263,7 @@ mod tests {
 
     #[test]
     fn generations_have_distinct_identity_even_for_the_same_extension() {
-        let first = Generation::new("com.example.editor");
+        let first = Generation::new(ExtensionId::parse("com.example.editor").expect("valid extension id"));
         let second = Generation::new("com.example.editor");
 
         assert_eq!(first.extension(), second.extension());
