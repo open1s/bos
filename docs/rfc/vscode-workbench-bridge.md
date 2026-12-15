@@ -24,6 +24,10 @@ The bridge MUST NOT expose VS Code RPC payloads as public BSH commands. It SHOUL
 
 ## 3. Routing model
 
+RSCode's implementation provides a useful threading reference: the GPUI main thread owns the Workbench, while a dedicated session thread pumps Extension Host messages. Requests are either handled on the session thread when no window state is needed, handled synchronously by the Workbench when an operation depends on current document state, or forwarded asynchronously to Workbench services.
+
+BSH should preserve this separation. No host-process wait or protocol pump belongs on the GPUI main thread.
+
 ```mermaid
 sequenceDiagram
   participant EXT as VS Code extension
@@ -72,6 +76,12 @@ The implementation must reuse BSH ID, timestamp, error and envelope types where 
 Every request is bound to host session and extension identity, workspace scope, authenticated client identity (derived by Runtime Host), deadline/cancellation, policy decision and correlation/audit metadata.
 
 ## 5. Routing and concurrency
+
+The audited RSCode implementation uses one ordered outbound queue per Extension Host session for document/editor/tab state changes, requests and activation events. This prevents a request from overtaking the document-open or edit notification it depends on. BSH should adopt the same ordering invariant; a second ad-hoc channel to the host is not permitted.
+
+RSCode also converts character offsets to UTF-16 units at the protocol boundary. BSH should centralize the equivalent conversion in the bridge rather than allowing UTF-16 offsets to leak into the native editor model.
+
+- Editor/window requests route to the client/window owning the relevant document or UI surface.
 
 - Editor/window requests route to the client/window owning the relevant document or UI surface.
 - Workspace-scoped requests may be served by any authorized client for that workspace.

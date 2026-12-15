@@ -10,6 +10,7 @@
 2. [VS Code Extension Host](vscode-extension-host.md) — shared process/session model, package runtime handles, lifecycle and recovery.
 3. [Workbench Bridge](vscode-workbench-bridge.md) — RPC boundary, GUI/TUI routing, editor synchronization and UI API mapping.
 4. [VSIX Package and Security](vscode-package-security.md) — package import, identity, provenance, trust and process isolation.
+5. [RSCode Source Audit](rscode-source-validation.md) — source-verified host launch, IPC/RPC, session routing, package lifecycle constraints and BSH porting milestones.
 
 ## Architecture decisions proposed for review
 
@@ -30,7 +31,7 @@
 
 Before implementation approval, reviewers must resolve:
 
-1. Exact upstream/RSCode Extension Host source revision, launch contract and protocol handshake.
+1. Pin the BSH upstream Extension Host revision and verify its launch contract, handshake and generated proxy table. RSCode 1.150.0 is now source-audited as a reference implementation.
 2. Whether per-extension activation/deactivation is available without restarting a shared host.
 3. Ownership migration from the current BSH application-process ExtensionHost to the standalone Runtime Host.
 4. Current GPUI editor buffer authority, document versioning and incremental change stream.

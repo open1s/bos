@@ -31,6 +31,10 @@ The upstream-compatible host executes extension JavaScript, implements VS Code a
 
 ## 3. Host profile and sharing key
 
+RSCode's audited implementation uses one Extension Host process per workbench window, with multiple extensions in that process. For BSH, the host profile must therefore include the owning workbench/window identity whenever the VS Code API state is window-specific. The Runtime Host owns and supervises these sessions; the GPUI thread remains the owner of actual window state.
+
+The enabled extension set is not a stable profile identity dimension. Store it as a monotonically increasing profile generation so enable/disable/update can reconcile the desired set without changing the workspace/window/trust identity.
+
 A Host Session is shareable only when all security and compatibility dimensions match.
 
 Illustrative key:
@@ -43,7 +47,7 @@ struct HostProfileKey {
     api_target: String,
     runtime_arch: String,
     trust_domain: TrustDomainId,
-    extension_set_generation: u64,
+    workbench_instance_id: WorkbenchInstanceId, // window/editor/tab authority
 }
 ```
 
@@ -112,6 +116,8 @@ Host and extension state MUST be tracked independently. A host can be Ready whil
 
 ### 5.3 Start and activation sequence
 
+The RSCode source audit pins a concrete launch sequence for VS Code 1.150.0: local Unix socket or Windows named pipe; child runtime launch with `VSCODE_EXTHOST_IPC_HOOK`; host `Ready`; parent sends `IExtensionHostInitData`; host `Initialized`. The transport uses upstream PersistentProtocol framing (13-byte header) and rpcProtocol messages. BSH must reproduce the upstream contract from its own pinned source revision, not copy these bytes as an unversioned protocol.
+
 1. Ferris plans the package and resolves its runtime adapter.
 2. Runtime Host selects a Host Profile based on workspace, host build and trust policy.
 3. Host Pool reuses a Ready compatible session or creates one.
@@ -127,10 +133,13 @@ Exact startup flags, handshake and activation calls MUST be taken from the pinne
 
 ### 5.4 Disable, uninstall and upgrade
 
-- Disable requests extension deactivation and removes its Ferris contributions.
-- Uninstall disables and releases membership before package removal.
-- Upgrade installs a new immutable version, updates desired profile membership and activates the new version.
-- If upstream cannot safely replace one extension in a running host, restart the affected profile as a unit.
+**Verified lifecycle limitation:** in RSCode revision `741b11c6f10106bfdd17699fcea16f883bec80c7`, `Session::applicable_delta` filters out removal of extensions whose activation has started. The live `$deltaExtensions` path therefore cannot be treated as a reliable per-extension unload operation for active packages. Host termination is the path that lets the Extension Host deactivate all loaded extensions.
+
+Consequently, Ferris `Runtime::shutdown` for an activated VSIX must trigger a profile-generation reconciliation. The supervisor must send upstream `Terminate`, wait for a clean process exit up to a configured deadline, force-kill only after timeout, then start the desired extension set, complete the handshake, and restore remaining active members before reporting the profile transition complete. Do not copy RSCode's immediate kill in `Drop` as the BSH shutdown policy. If restoration fails, report the profile as degraded/failed and do not claim that the removed extension was safely unloaded.
+
+- Disable changes the desired extension set and removes the package's BSH contribution leases; the supervisor restarts the profile when the extension has already activated.
+- Uninstall waits for the old process to stop before removing package files.
+- Upgrade installs a new immutable version, updates the desired profile generation and activates the new version after the restart boundary.
 - A restart must not affect other profiles.
 - The manager distinguishes desired package state from observed host state.
 
@@ -149,6 +158,8 @@ Default policy:
 The first release SHOULD prefer conservative isolation over maximum process reuse.
 
 ## 7. RPC transport requirements
+
+RSCode's audited wire contract has two layers: a 13-byte PersistentProtocol frame header (type, sequence id, acknowledgement id, payload length; big-endian integers) and rpcProtocol messages (message type, request id, proxy id, method and JSON or mixed/binary arguments). Proxy identifiers are generated from upstream `extHost.protocol.ts`; they are not stable across upstream revisions.
 
 The protocol transport must provide upstream-compatible framing, request/response correlation, notifications and bidirectional calls, ordered delivery, bounded frame size, backpressure, cancellation/timeouts where supported, EOF/process-exit detection, handshake/version negotiation and structured diagnostics.
 
@@ -174,10 +185,10 @@ Logs redact credentials, environment secrets and private document content by def
 ## 10. Acceptance tests
 
 1. Start two package runtimes in one profile; verify one process and two independent memberships.
-2. Disable one extension; verify the other remains active and the process remains alive.
+2. Disable one already-activated extension; verify the host profile restarts, the disabled extension is absent, and remaining members are restored.
 3. Fail one activation; verify no leaked contribution lease or host reference.
 4. Crash the shared host; verify all members become degraded and recover consistently.
-5. Start extensions in two workspaces; verify separate profiles by default.
+5. Start extensions in two workspaces/windows; verify separate profiles by default.
 6. Attempt to join profiles with different trust domains; verify rejection.
 7. Send oversized/malformed frames; verify bounded failure without host corruption.
 8. Cancel an invocation; verify cancellation or typed unsupported-cancellation.
