@@ -14,6 +14,7 @@ pub struct LegacyAdapter {
     root: PathBuf,
     workspace: Option<PathBuf>,
     inner: Arc<dyn LegacyRuntime>,
+    shutdown_inner: bool,
 }
 
 impl LegacyAdapter {
@@ -29,6 +30,25 @@ impl LegacyAdapter {
             root,
             workspace,
             inner,
+            shutdown_inner: true,
+        }
+    }
+
+    /// Wrap a runtime whose process lifetime is owned by another host
+    /// membership. Manager activation cleanup revokes only this adapter's
+    /// contribution lease and must not shut down the shared runtime.
+    pub fn new_shared(
+        extension: ExtensionId,
+        root: PathBuf,
+        workspace: Option<PathBuf>,
+        inner: Arc<dyn LegacyRuntime>,
+    ) -> Self {
+        Self {
+            extension,
+            root,
+            workspace,
+            inner,
+            shutdown_inner: false,
         }
     }
 }
@@ -94,7 +114,11 @@ impl ferris_core::Runtime for LegacyAdapter {
     }
 
     async fn shutdown(&self) -> Result<(), ExtError> {
-        self.inner.shutdown().await.map_err(runtime_error)
+        if self.shutdown_inner {
+            self.inner.shutdown().await.map_err(runtime_error)
+        } else {
+            Ok(())
+        }
     }
 }
 
