@@ -1946,6 +1946,24 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn aborted_candidate_cannot_be_published_later() {
+        let scratch = Scratch::new("publication-aborted-candidate");
+        let contributed = contributed(Vec::new(), TrustLevel::Builtin);
+        let root = crate::extension::publication::PublishedContributionRoot::new();
+        let candidate = prepared_candidate(&scratch, &contributed);
+        let generation_id = candidate.generation_id();
+
+        candidate.abort();
+
+        assert!(matches!(
+            root.publish(0, candidate),
+            Err(crate::extension::publication::PublicationError::CandidateNotPrepared(id))
+                if id == generation_id
+        ));
+        assert_eq!(root.snapshot().revision(), 0);
+    }
+
     #[tokio::test]
     async fn stale_revision_cannot_publish_or_activate_candidate() {
         let scratch = Scratch::new("publication-cas");
