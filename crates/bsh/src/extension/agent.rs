@@ -1921,6 +1921,109 @@ mod tests {
     }
 
     #[test]
+    fn generation_visibility_changes_agent_projection_but_preserves_host_surfaces() {
+        use ferris_sdk::host_runtime::declarative::{
+            CommandContribution, PanelContribution,
+        };
+
+        let scratch = Scratch::new("publication-generation-visibility");
+        let mut contributed = contributed(Vec::new(), TrustLevel::Builtin);
+        contributed.commands = vec![CommandContribution {
+            id: ferris_sdk::types::ContributionId::parse("run").expect("command id"),
+            description: "Run command".to_string(),
+            template: "run".to_string(),
+        }];
+        contributed.prompts = vec![ferris_sdk::host_runtime::declarative::TextContribution {
+            id: ferris_sdk::types::ContributionId::parse("instructions").expect("prompt id"),
+            description: "Agent instructions".to_string(),
+            text: "Use the extension when appropriate.".to_string(),
+            scope: Vec::new(),
+        }];
+        contributed.panels = vec![PanelContribution {
+            id: ferris_sdk::types::ContributionId::parse("details").expect("panel id"),
+            title: "Details".to_string(),
+            icon: None,
+            location: ferris_sdk::ui::PanelLocation::default(),
+            visibility: ferris_sdk::ui::PanelVisibility::default(),
+            theme: None,
+            theme_dark: None,
+            refresh_ms: None,
+            view: ferris_sdk::ui::UiDocument {
+                schema_version: ferris_sdk::ui::UI_SCHEMA_VERSION.to_string(),
+                root: ferris_sdk::ui::UiNode::Column { children: Vec::new() },
+            },
+            surface: None,
+        }];
+        let candidate = prepared_candidate(&scratch, &contributed);
+        let generation_id = candidate.generation_id();
+        let root = crate::extension::publication::PublishedContributionRoot::new();
+        let initial = root.publish(0, candidate).expect("publish");
+        assert_eq!(initial.snapshot.agent().tools().len(), 1);
+        assert_eq!(initial.snapshot.agent().conditional_prompts().len(), 1);
+        let old_request = root.acquire_request().expect("pin published revision");
+
+        let suspended = root
+            .set_generation_agent_visible(1, generation_id, false)
+            .expect("suspend generation Agent projection");
+        assert_eq!(suspended.snapshot.revision(), 2);
+        assert!(suspended.snapshot.agent().tools().is_empty());
+        assert!(suspended.snapshot.agent().conditional_prompts().is_empty());
+        assert_eq!(suspended.snapshot.commands().len(), 1);
+        assert_eq!(suspended.snapshot.panels().len(), 1);
+        assert_eq!(suspended.snapshot.generation_ids().count(), 1);
+        let suspended_request = root.acquire_request().expect("pin suspended revision");
+        assert_eq!(suspended_request.revision(), 2);
+        assert!(suspended_request.agent().tools().is_empty());
+        assert!(suspended_request.agent().conditional_prompts().is_empty());
+        assert_eq!(suspended_request.commands().len(), 1);
+        assert_eq!(suspended_request.panels().len(), 1);
+        assert_eq!(
+            suspended_request.pinned_generations().collect::<Vec<_>>(),
+            vec![generation_id]
+        );
+        drop(suspended_request);
+        assert_eq!(old_request.revision(), 1);
+        assert_eq!(old_request.agent().tools().len(), 1);
+
+        let unchanged = root
+            .set_generation_agent_visible(2, generation_id, false)
+            .expect("idempotent suspend");
+        assert_eq!(unchanged.snapshot.revision(), 2);
+
+        let resumed = root
+            .set_generation_agent_visible(2, generation_id, true)
+            .expect("resume generation Agent projection");
+        assert_eq!(resumed.snapshot.revision(), 3);
+        assert_eq!(resumed.snapshot.agent().tools().len(), 1);
+        assert_eq!(resumed.snapshot.agent().conditional_prompts().len(), 1);
+        assert_eq!(resumed.snapshot.commands().len(), 1);
+        assert_eq!(resumed.snapshot.panels().len(), 1);
+        assert_eq!(initial.snapshot.revision(), 1);
+    }
+
+    #[test]
+    fn generation_visibility_rejects_stale_revision_without_mutating_root() {
+        let scratch = Scratch::new("publication-generation-visibility-cas");
+        let candidate = prepared_candidate(
+            &scratch,
+            &contributed(Vec::new(), TrustLevel::Builtin),
+        );
+        let generation_id = candidate.generation_id();
+        let root = crate::extension::publication::PublishedContributionRoot::new();
+        root.publish(0, candidate).expect("publish");
+
+        assert!(matches!(
+            root.set_generation_agent_visible(0, generation_id, false),
+            Err(crate::extension::publication::PublicationError::RevisionConflict {
+                expected: 0,
+                actual: 1
+            })
+        ));
+        assert_eq!(root.snapshot().revision(), 1);
+        assert_eq!(root.snapshot().agent().tools().len(), 1);
+    }
+
+    #[test]
     fn replacement_is_one_revision_and_old_request_pins_old_generation() {
         let scratch = Scratch::new("publication-replacement");
         let contributed = contributed(Vec::new(), TrustLevel::Builtin);
