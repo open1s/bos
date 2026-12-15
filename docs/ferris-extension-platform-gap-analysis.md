@@ -1,8 +1,8 @@
 # Ferris Extension Platform Gap Analysis
 
-- **Status:** Source-audited first pass
+- **Status:** Source-audited; implementation progress appended
 - **Date:** 2026-12-15
-- **Repository baseline:** `e06b39ca2b6a990eb4744264b8e23164ccdb651a`
+- **Repository baseline:** `7052ca79f637a3d198091048063ddc6af33cea79`
 - **Tracking:** [Issue #473](https://github.com/open1s/bos/issues/473)
 - **Related architecture:** [VS Code Extension Integration](rfc/extension-platform-integration.md), [Extension Host](rfc/vscode-extension-host.md), [Workbench Bridge](rfc/vscode-workbench-bridge.md), [VSIX Security](rfc/vscode-package-security.md)
 
@@ -204,7 +204,7 @@ The repository's extension specification reports a green baseline for Ferris cor
 The next audit should inspect contribution sink implementations, runtime-specific host imports, storage and secret brokers, and the GUI/Runtime Host call graph at line-level before implementation starts.
 
 
-## 10. Implementation update — 2026-12-15
+## 9. Implementation update — 2026-12-15
 
 The original gap inventory above was written before the December 15 publication-root integration. The following changes are now merged into `main`:
 
