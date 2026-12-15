@@ -198,6 +198,87 @@ Do not choose between these based only on intuition. The acceptance requirement 
 ### Static and legacy registrations
 
 The base Agent registry and host-owned legacy registrations remain a separate static/host layer. A request view combines that layer with the Ferris snapshot through a deterministic precedence and collision-validation rule. Legacy APIs must not mutate the Ferris snapshot directly. If a legacy registration needs dynamic retirement, represent it as an explicit host-owned generation rather than assigning it a fake Ferris package owner.
+## 4.3 Snapshot and projection ownership
+
+Story 2 should add the Agent-facing immutable value and its read-only projection seam without changing how `Agent::stream` currently executes. The source audit supports placing the Agent-specific types in the Agent crate, while keeping the publication root and Ferris integration in BSH.
+
+### Agent-facing value
+
+Illustrative internal shape:
+
+```rust
+pub struct AgentContributionSnapshot {
+    revision: CatalogRevision,
+    tools: Arc<[AgentToolContribution]>,
+    prompt_fragments: Arc<[String]>,
+    conditional_prompts: Arc<[ConditionalPrompt]>,
+    skills: Arc<[SkillContent]>,
+}
+
+pub struct AgentToolContribution {
+    name: Arc<str>,
+    description: Arc<str>,
+    schema: Arc<serde_json::Value>,
+    dispatch: Arc<dyn AsyncTool + Send + Sync>,
+}
+```
+
+This is an Agent-facing projection, not a copy of the Ferris manifest/catalog model. The BSH adapter builds it from one validated Ferris catalog revision. Preserve the catalog's deterministic contribution order; do not reorder prompt fragments or skills unless their existing semantics explicitly permit it. The tool name, description, schema and dispatch adapter must be produced from the same contribution descriptor.
+
+Ferris-managed BSH tools currently enter Agent as `AsyncTool` wrappers. The snapshot's dispatch field must therefore contain a host-created generation-aware adapter, not a raw `Runtime` handle. That adapter is responsible for policy admission and acquiring/releasing the exact generation's in-flight call lease. It must not be possible to retrieve a raw runtime from the snapshot and invoke it outside that path.
+
+The snapshot must not contain `agent::agent::plugin::PluginRegistry`: that registry is the Agent hook chain, not the extension-contribution catalog. The BSH `agent::plugins::PluginRegistry` currently owns command/panel descriptors (and supports legacy synchronous plugin tools); it belongs in the BSH host projection, not in the Agent hook registry.
+
+### Projection handle
+
+Agent clones need a shared read-only handle, but that handle must not introduce a second publication pointer. The handle is a façade over the BSH-owned publication authority, not an independently mutable `Arc<RwLock<Arc<AgentContributionSnapshot>>>` owned by Agent.
+
+Illustrative contract:
+
+```rust
+pub trait AgentContributionSource: Send + Sync {
+    fn current_snapshot(&self) -> Arc<AgentContributionSnapshot>;
+}
+
+#[derive(Clone)]
+pub struct AgentContributionProjection {
+    source: Arc<dyn AgentContributionSource>,
+}
+```
+
+The BSH implementation resolves `current_snapshot()` from the same published catalog root that owns the Ferris contribution revision. A cache of the Agent projection is allowed only as a derived cache keyed by the catalog revision; it is not a publication authority and must never be independently advanced.
+
+Story 2 may attach this projection handle to Agent and clone it with the Agent. Existing `all_tools`, `all_skills`, prompt assembly and `stream()` continue using their current paths until Story 3/4 explicitly switches them. Do not dual-read both the projection and live overlays in one execution path during Story 2.
+
+### Publication root and UI projection
+
+The BSH host publication owner must publish one immutable root that associates:
+
+- the committed Ferris catalog snapshot and catalog revision;
+- the Agent-facing snapshot for that exact revision; and
+- the BSH command/panel projection for that exact revision.
+
+Readers must acquire these from one root/revision. Do not update the Ferris catalog pointer, Agent projection pointer and PluginRegistry maps sequentially and describe the sequence as atomic. If the existing Ferris manager cannot publish a host projection with the catalog in one operation, introduce a narrow host publication port and make it the single commit linearization point; the manager must not expose a second independently readable active revision.
+
+The existing mutable `agent::plugins::PluginRegistry` can remain as a compatibility facade for non-Ferris callers during migration. Ferris-managed command/panel discovery must read the immutable projection. Any mutable registry view used by existing UI code is rebuilt or reconciled from the committed revision and reports the revision it represents; it does not become the source for Agent dispatch.
+
+### What the snapshot is not
+
+- It is not a runtime process or Host Pool member; runtime process lifetime remains separate.
+- It is not a generation admission token. An `Arc<AgentContributionSnapshot>` alone does not authorize a request to enter a retired generation.
+- It is not a request lease. Story 3 must acquire the catalog revision and generation request pins together, then carry that lease with the `AgentRequestView`.
+- It is not the Agent hook registry and does not silently change hook registration semantics.
+- It is not a serialization format. Runtime handles and trait objects remain in-memory host-owned objects.
+
+### Story 2 acceptance
+
+- Snapshot contents are immutable after construction and expose no mutation methods.
+- The snapshot revision is supplied by the catalog publication owner; Agent must not maintain a competing revision counter.
+- Every Ferris-managed tool entry pairs its model-visible descriptor with a generation-aware dispatch adapter from the same contribution.
+- Agent clones share the same read-only projection source; cloning does not deep-copy or independently publish the projection.
+- The BSH publication root associates Ferris, Agent and command/panel projections with one revision.
+- No existing execution path is switched in this story; the current live overlay behavior remains unchanged.
+- Unit tests cover deterministic projection, duplicate rejection before publication, clone handle identity/visibility, and no mutation through the public projection API.
 ## 5. Publication and compatibility
 
 Ferris prepares a complete candidate snapshot without mutating live Agent registries. It validates all namespaces and host projections, then commits the candidate through the Contribution Catalog's single publication point.
