@@ -760,6 +760,39 @@ impl ExtensionPanelView {
                     return;
                 }
             };
+            let requires_tool = descriptor.is_some();
+            let current_descriptor = surface
+                .tools
+                .iter()
+                .find(|descriptor| descriptor.id.as_str() == action_for_call.as_str());
+            if requires_tool && current_descriptor.is_none() {
+                let _ = this.update(cx, |this, cx| {
+                    this.message = None;
+                    this.error = Some("panel tool is no longer contributed by this generation".to_string());
+                    cx.notify();
+                });
+                return;
+            }
+            if let Some(current) = current_descriptor {
+                let scope = ferris_sdk::capability::call_scope(
+                    &payload,
+                    surface.workspace.as_deref(),
+                );
+                if let Err(error) = ferris_sdk::capability::authorize_each(
+                    &surface.policy,
+                    surface.owner.as_str(),
+                    surface.trust,
+                    &current.capabilities,
+                    &scope,
+                ) {
+                    let _ = this.update(cx, |this, cx| {
+                        this.message = None;
+                        this.error = Some(error.to_string());
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
             let fresh_surface = surface.clone();
             let context = CallContext::new(
                 surface.owner.clone(),
@@ -767,34 +800,8 @@ impl ExtensionPanelView {
                 surface.workspace.clone(),
                 30_000,
             );
-            let requires_tool = descriptor.is_some();
             let outcome = crate::extension::run_on_tokio(async move {
                 let _lease = lease;
-                if let Some(current) = surface
-                    .tools
-                    .iter()
-                    .find(|descriptor| descriptor.id.as_str() == action_for_call)
-                {
-                    let scope = ferris_sdk::capability::call_scope(
-                        &payload,
-                        surface.workspace.as_deref(),
-                    );
-                    if let Err(error) = ferris_sdk::capability::authorize_each(
-                        &surface.policy,
-                        surface.owner.as_str(),
-                        surface.trust,
-                        &current.capabilities,
-                        &scope,
-                    ) {
-                        return Err(ExtensionError::PermissionDenied {
-                            capability: error.to_string(),
-                        });
-                    }
-                } else if requires_tool {
-                    return Err(ExtensionError::NotFound {
-                        resource: format!("panel tool {action_for_call}"),
-                    });
-                }
                 let runtime = surface.runtime.clone();
                 match runtime
                     .call_tool(&action_for_call, payload.clone(), &context)
