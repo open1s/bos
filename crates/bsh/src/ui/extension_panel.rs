@@ -592,13 +592,32 @@ impl ExtensionPanelView {
         cx.spawn(async move |this, cx| {
             // A rebuild can land between the view being built and the first
             // frame that needs the document, so resolve the generation here.
-            let resolved = live_surface(&panel, &*resolve);
-            let panel = resolved.clone().unwrap_or(panel);
+            let Some(panel) = live_surface(&panel, &*resolve) else {
+                let _ = this.update(cx, |this, cx| {
+                    this.loading = false;
+                    this.live_failure("panel is no longer available".to_string());
+                    cx.notify();
+                });
+                return;
+            };
+            let lease = match panel.acquire_request_lease() {
+                Ok(lease) => lease,
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.loading = false;
+                        this.live_failure(format!("panel generation is no longer active: {error}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
             let runtime = Arc::clone(&panel.runtime);
             let contribution = panel.contribution_id.clone();
-            let outcome =
-                crate::extension::run_on_tokio(async move { runtime.panel(&contribution).await })
-                    .await;
+            let outcome = crate::extension::run_on_tokio(async move {
+                let _lease = lease;
+                runtime.panel(&contribution).await
+            })
+            .await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(fresh) = resolved {
                     this.rebind(&fresh);
@@ -724,8 +743,25 @@ impl ExtensionPanelView {
             let action_for_call = call_name;
             // The card may have outlived the generation that served it; asking
             // the retired handle would only report that it is gone.
-            let resolved = live_surface(&panel, &*resolve);
-            let surface = resolved.clone().unwrap_or_else(|| panel.clone());
+            let Some(surface) = live_surface(&panel, &*resolve) else {
+                let _ = this.update(cx, |this, cx| {
+                    this.message = None;
+                    this.error = Some("panel is no longer available".to_string());
+                    cx.notify();
+                });
+                return;
+            };
+            let lease = match surface.acquire_request_lease() {
+                Ok(lease) => lease,
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.message = None;
+                        this.error = Some(format!("panel generation is no longer active: {error}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
             let context = CallContext::new(
                 panel.owner.clone(),
                 format!("panel:{}", panel.panel_id),
@@ -733,6 +769,7 @@ impl ExtensionPanelView {
                 30_000,
             );
             let outcome = crate::extension::run_on_tokio(async move {
+                let _lease = lease;
                 let runtime = surface.runtime.clone();
                 match runtime
                     .call_tool(&action_for_call, payload.clone(), &context)
@@ -1691,10 +1728,14 @@ fn live_surface(
     stored: &PanelSurface,
     resolve: &dyn Fn(&str) -> Option<PanelSurface>,
 ) -> Option<PanelSurface> {
-    if !stored.runtime.is_shutdown() {
-        return None;
+    // Agent-authored panels are host-owned and do not belong to the Ferris
+    // publication root. Every extension panel, however, is resolved against
+    // the current root so a mounted card follows generation replacement even
+    // when the underlying runtime Arc is shared across generations.
+    if stored.owner.as_str() == "bos.agent" && !stored.runtime.is_shutdown() {
+        return Some(stored.clone());
     }
-    resolve(&stored.panel_id).filter(|fresh| !Arc::ptr_eq(&fresh.runtime, &stored.runtime))
+    resolve(&stored.panel_id).filter(|fresh| !fresh.runtime.is_shutdown())
 }
 
 fn summarize(value: &Value) -> String {
@@ -1923,6 +1964,7 @@ mod tests {
             tools: Arc::new(Vec::new()),
             workspace: None,
             root: std::path::PathBuf::from("/nonexistent-panel-root"),
+            generation: None,
         }
     }
 
@@ -2062,7 +2104,7 @@ mod tests {
         let looked_up = AtomicUsize::new(0);
         let resolve = |id: &str| {
             looked_up.fetch_add(1, Ordering::Relaxed);
-            (id == stored.panel_id).then(|| fresh.clone())
+            (id == stored.panel_id.as_str()).then(|| fresh.clone())
         };
         let resolved = live_surface(&stored, &resolve).expect("the live generation");
         assert_eq!(resolved.panel_id, stored.panel_id);
@@ -2074,15 +2116,21 @@ mod tests {
         assert_eq!(looked_up.load(Ordering::Relaxed), 1, "one lookup");
     }
 
-    /// A live surface is never relooked-up: the check is one atomic read, and
-    /// resolving on every render would put a host lock on the panel path.
+    /// A mounted extension panel resolves the current published generation
+    /// even when the runtime Arc is shared with the previous generation.
     #[test]
-    fn a_live_panel_is_never_relooked_up() {
+    fn a_live_extension_panel_resolves_the_current_publication() {
         let stored = surface_with(Arc::new(Swappable::alive()), None);
-        let resolved = live_surface(&stored, &|_: &str| -> Option<PanelSurface> {
-            panic!("a live panel must not be relooked up")
-        });
-        assert!(resolved.is_none(), "the stored surface is still live");
+        let fresh = surface_with(Arc::new(Swappable::alive()), None);
+        let looked_up = AtomicUsize::new(0);
+        let resolved = live_surface(&stored, &|id| {
+            looked_up.fetch_add(1, Ordering::Relaxed);
+            (id == stored.panel_id.as_str()).then(|| fresh.clone())
+        })
+        .expect("the current publication contains the panel");
+        assert_eq!(resolved.panel_id, stored.panel_id);
+        assert!(!Arc::ptr_eq(&resolved.runtime, &stored.runtime));
+        assert_eq!(looked_up.load(Ordering::Relaxed), 1);
     }
 
     /// A retired surface with no replacement keeps its own error: guessing at a
