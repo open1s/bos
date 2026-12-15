@@ -202,3 +202,28 @@ This is a source/document audit against the stated repository baseline. It is no
 The repository's extension specification reports a green baseline for Ferris core/runtime/SDK/BSH extension tests and the independence/conformance scripts at its documented revision. Those reported counts should be re-run against the exact commit used for each implementation PR.
 
 The next audit should inspect contribution sink implementations, runtime-specific host imports, storage and secret brokers, and the GUI/Runtime Host call graph at line-level before implementation starts.
+
+
+## 10. Implementation update — 2026-12-15
+
+The original gap inventory above was written before the December 15 publication-root integration. The following changes are now merged into `main`:
+
+| Area | Merged work | Result |
+|---|---|---|
+| Generation lifecycle | [#501](https://github.com/open1s/bos/pull/501), [#502](https://github.com/open1s/bos/pull/502), [#504](https://github.com/open1s/bos/pull/504) | Manager-backed contributions are staged by exact GenerationId, batch-published, retired with request/call drain protection, and can be suspended/resumed without removing command/panel surfaces. |
+| Agent request consistency | [#505](https://github.com/open1s/bos/pull/505) | One immutable contribution view is pinned across the complete logical Agent turn, including provider iterations and cached-engine paths. |
+| GUI publication | [#506](https://github.com/open1s/bos/pull/506) | Full command and panel descriptors are projected from the persistent root; panel operations acquire generation leases and reauthorize current tool capabilities. |
+| Sink cleanup | [#507](https://github.com/open1s/bos/pull/507) | Duplicate generation-aware sink declarations and an invalid obsolete lease accessor were removed. |
+| Integration coverage | [#509](https://github.com/open1s/bos/pull/509) | A host-level test checks one manager batch/revision, Agent view parity and GUI command/panel projection parity. |
+| CI coverage | [#510](https://github.com/open1s/bos/pull/510) | The release gate now runs the Ferris extension and GUI panel test filters and rustfmt checks. The first post-merge runs were still queued at the time of this update. |
+
+These merges close the earlier gaps around manager staging, generation identity, request pinning and GUI publication. They do not close the OS sandbox gap: the current Process Runtime still executes Node/Python processes without a complete OS-enforced sandbox.
+
+### Updated next steps
+
+1. **Story 5 — TypeScript SDK and authoring contract (2d):** RFC tracked by [#511](https://github.com/open1s/bos/issues/511), proposed in [ferris-typescript-extension-sdk.md](rfc/ferris-typescript-extension-sdk.md). It reuses the existing Process Runtime protocol and keeps native Ferris TypeScript separate from VS Code compatibility.
+2. **Story 6 — TypeScript scaffold and CLI prototype (3d):** `bsh ext new --template typescript`, build, validate and run a minimal process extension.
+3. **Story 7 — Local development/debug workflow (3d):** watch/rebuild, atomic generation reload, deterministic test host and Node inspector attach.
+4. **Separate VS Code Extension Host PoC:** continue only after the native authoring path is stable; preserve the upstream VS Code host boundary.
+
+The TypeScript SDK is not a security boundary. Until the Process Runtime has OS-enforced sandboxing, native TypeScript extensions require an explicit process-execution trust decision and must not be described as sandboxed.
