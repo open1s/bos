@@ -37,8 +37,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libxkbcommon-x11-dev libc++-dev pkg-config
+      - name: Format check
+        run: cargo fmt --all -- --check
       - name: Build
         run: cargo build -p bsh
+      - name: Ferris extension tests
+        run: |
+          ulimit -n 8192
+          cargo test -p bsh --lib extension::
+      - name: Extension panel tests
+        run: |
+          ulimit -n 8192
+          cargo test -p bsh --lib ui::extension_panel::
       - name: Attach, render, exit, Host survival
         run: bash scripts/ci/tui-release-gate.sh
 
@@ -51,6 +61,8 @@ jobs:
       - name: Compile and TUI tests
         run: |
           cargo check -p bsh --all-targets
+          cargo fmt --all -- --check
+          cargo test -p bsh --lib extension::
           cargo test -p bsh --lib tui::prefs
           cargo test -p bsh --lib tui::term
           cargo test -p bsh --lib tui::board
