@@ -1224,6 +1224,12 @@ fn validate_public_names(
             .iter()
             .map(|item| (contributed.extension.qualify(&item.id), "panel")),
     );
+    validate_public_name_claims(names)
+}
+
+fn validate_public_name_claims(
+    mut names: Vec<(String, &'static str)>,
+) -> Result<(), PreparedBshContributionsError> {
     names.sort_unstable();
     for pair in names.windows(2) {
         if pair[0].0 == pair[1].0 {
@@ -1770,6 +1776,169 @@ mod tests {
             max_output_bytes: 1024 * 1024,
             max_concurrent_calls: 4,
         }
+    }
+
+    #[test]
+    fn candidate_name_validation_rejects_same_kind_and_cross_kind_collisions() {
+        for claims in [
+            vec![
+                ("tool__duplicate".to_string(), "tool"),
+                ("tool__duplicate".to_string(), "tool"),
+            ],
+            vec![
+                ("tool__duplicate".to_string(), "command"),
+                ("tool__duplicate".to_string(), "panel"),
+            ],
+        ] {
+            assert!(matches!(
+                validate_public_name_claims(claims),
+                Err(PreparedBshContributionsError::DuplicatePublicName { .. })
+            ));
+        }
+        assert!(validate_public_name_claims(vec![
+            ("tool__one".to_string(), "tool"),
+            ("tool__two".to_string(), "command"),
+            ("tool__three".to_string(), "panel"),
+        ]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn prepared_candidate_does_not_mutate_live_host_surfaces_and_starts_closed() {
+        let scratch = Scratch::new("prepared-private");
+        let contributed = contributed(Vec::new(), TrustLevel::Builtin);
+        let generation = ferris_sdk::Generation::new(contributed.extension.clone());
+        let candidate = PreparedBshContributions::prepare(
+            generation,
+            &contributed,
+            policy(&scratch),
+            EventBus::new(),
+            None,
+        )
+        .expect("candidate");
+
+        let mut agent = agent::Agent::new(
+            agent::AgentConfig::default(),
+            Arc::new(agent::agent::agentic::LlmProvider::new()),
+        );
+        let registry = agent::plugins::PluginRegistry::new();
+        assert!(registry.is_empty());
+        assert!(agent.conditional_prompts().is_empty());
+        assert!(agent.live_skill_paths().is_empty());
+
+        let error = react::tool::registry::AsyncTool::run(
+            candidate.agent.tools()[0].dispatch().as_ref(),
+            &Value::Null,
+        )
+        .await
+        .expect_err("an unpublished candidate tool must fail closed");
+        assert!(error.to_string().contains("not published"), "{error}");
+        assert!(registry.is_empty());
+        assert!(agent.conditional_prompts().is_empty());
+        assert!(agent.live_skill_paths().is_empty());
+
+        candidate.abort();
+        assert!(candidate.calls.admit("after-abort").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn candidate_abort_is_scoped_to_one_generation_not_extension_id() {
+        let scratch = Scratch::new("prepared-generation-isolation");
+        let contributed = contributed(Vec::new(), TrustLevel::Builtin);
+        let first = PreparedBshContributions::prepare(
+            ferris_sdk::Generation::new(contributed.extension.clone()),
+            &contributed,
+            policy(&scratch),
+            EventBus::new(),
+            None,
+        )
+        .expect("first candidate");
+        let second = PreparedBshContributions::prepare(
+            ferris_sdk::Generation::new(contributed.extension.clone()),
+            &contributed,
+            policy(&scratch),
+            EventBus::new(),
+            None,
+        )
+        .expect("replacement candidate");
+
+        assert_ne!(first.generation_id(), second.generation_id());
+        first.abort();
+        assert!(first.calls.admit("first").await.is_none());
+        let second_call = second.calls.admit("second").await;
+        assert!(second_call.is_some(), "aborting an older generation must not close its replacement");
+        second.calls.finish("second");
+        drop(second_call);
+    }
+
+    #[tokio::test]
+    async fn candidate_staging_fails_closed_when_a_declared_skill_directory_is_invalid() {
+        let scratch = Scratch::new("prepared-invalid-skills");
+        let mut contributed = contributed(Vec::new(), TrustLevel::Builtin);
+        contributed.skills_dir = Some(scratch.0.join("missing-skills"));
+        let result = PreparedBshContributions::prepare(
+            ferris_sdk::Generation::new(contributed.extension.clone()),
+            &contributed,
+            policy(&scratch),
+            EventBus::new(),
+            None,
+        );
+        assert!(matches!(
+            result,
+            Err(PreparedBshContributionsError::Skills(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn candidate_prompt_and_context_normalization_preserves_policy_and_workspace_scope() {
+        use ferris_sdk::capability::GrantScope;
+        use ferris_sdk::host_runtime::declarative::TextContribution;
+
+        let scratch = Scratch::new("prepared-prompt-context");
+        let workspace = scratch.0.clone();
+        std::fs::create_dir_all(workspace.join("docs")).expect("docs");
+        std::fs::write(workspace.join("docs/index.md"), "design").expect("index");
+        let mut contributed = contributed(Vec::new(), TrustLevel::Builtin);
+        contributed.workspace = Some(workspace.clone());
+        contributed.prompts = vec![TextContribution {
+            id: ferris_sdk::types::ContributionId::parse("guide").expect("prompt id"),
+            description: "Guide".to_string(),
+            text: "Prompt body".to_string(),
+            scope: Vec::new(),
+        }];
+        contributed.contexts = vec![TextContribution {
+            id: ferris_sdk::types::ContributionId::parse("docs-context").expect("context id"),
+            description: "Docs context".to_string(),
+            text: "Context body".to_string(),
+            scope: vec!["docs/**/*.md".to_string()],
+        }];
+        let policy = policy(&scratch);
+        policy.grant(
+            contributed.extension.as_str(),
+            Capability::AgentPromptsProvide,
+            GrantScope::Any,
+            None,
+        ).expect("prompt grant");
+        policy.grant(
+            contributed.extension.as_str(),
+            Capability::AgentContextProvide,
+            GrantScope::Any,
+            None,
+        ).expect("context grant");
+
+        let candidate = PreparedBshContributions::prepare(
+            ferris_sdk::Generation::new(contributed.extension.clone()),
+            &contributed,
+            policy,
+            EventBus::new(),
+            Some(workspace),
+        ).expect("candidate");
+        let records = candidate.agent.conditional_prompts();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].kind, "prompt");
+        assert_eq!(records[0].text, "Prompt body");
+        assert_eq!(records[1].kind, "context");
+        assert_eq!(records[1].text, "Context body");
+        assert_eq!(records[1].scope, vec!["docs/**/*.md"]);
     }
 
     /// A prompt contribution is stored as task-scoped metadata, not appended
