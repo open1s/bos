@@ -1793,6 +1793,14 @@ mod tests {
             ],
             vec![
                 ("tool__duplicate".to_string(), "command"),
+                ("tool__duplicate".to_string(), "command"),
+            ],
+            vec![
+                ("tool__duplicate".to_string(), "panel"),
+                ("tool__duplicate".to_string(), "panel"),
+            ],
+            vec![
+                ("tool__duplicate".to_string(), "command"),
                 ("tool__duplicate".to_string(), "panel"),
             ],
         ] {
@@ -1901,13 +1909,21 @@ mod tests {
         assert_ne!(first.generation_id(), second.generation_id());
         first.abort();
         assert!(first.calls.admit("first").await.is_none());
-        let second_call = second.calls.admit("second").await;
-        assert!(
-            second_call.is_some(),
-            "aborting an older generation must not close its replacement"
-        );
-        second.calls.finish("second");
-        drop(second_call);
+        second.active.store(true, Ordering::SeqCst);
+        let first_error = react::tool::registry::AsyncTool::run(
+            second.agent.tools()[0].dispatch().as_ref(),
+            &Value::Null,
+        )
+        .await
+        .expect("the replacement generation remains independently activatable");
+        assert_eq!(first_error, Value::Null);
+        let old_error = react::tool::registry::AsyncTool::run(
+            first.agent.tools()[0].dispatch().as_ref(),
+            &Value::Null,
+        )
+        .await
+        .expect_err("aborting the old generation must keep its adapters closed");
+        assert!(old_error.to_string().contains("revoked"));
     }
 
     #[tokio::test]
