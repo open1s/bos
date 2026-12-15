@@ -782,6 +782,7 @@ impl AppliedExtension {
         match set_candidate_visibility(root, candidate, false) {
             Ok(()) => {
                 candidate.agent.tools().len()
+                    + candidate.agent.prompt_fragments().len()
                     + candidate.agent.conditional_prompts().len()
                     + candidate.agent.skills().len()
             }
@@ -802,6 +803,7 @@ impl AppliedExtension {
             Ok(()) => {
                 candidate.resume_calls();
                 candidate.agent.tools().len()
+                    + candidate.agent.prompt_fragments().len()
                     + candidate.agent.conditional_prompts().len()
                     + candidate.agent.skills().len()
             }
