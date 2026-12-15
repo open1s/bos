@@ -368,6 +368,9 @@ pub struct Agent {
     /// Extension skills that can change while the agent is shared.
     #[rkyv(with = qserde::rkyv::with::Skip)]
     live_skills: Arc<std::sync::RwLock<Vec<crate::skills::SkillContent>>>,
+    /// Shared host-owned publication source for immutable extension contributions.
+    #[rkyv(with = qserde::rkyv::with::Skip)]
+    contribution_projection: Option<super::contributions::AgentContributionProjection>,
     /// Whether skills are advertised as a catalogue rather than searched.
     #[rkyv(with = qserde::rkyv::with::Skip)]
     skill_catalogue: bool,
@@ -507,6 +510,7 @@ impl Agent {
             live_prompts: Arc::new(std::sync::RwLock::new(Vec::new())),
             conditional_prompts: Arc::new(std::sync::RwLock::new(Vec::new())),
             live_skills: Arc::new(std::sync::RwLock::new(Vec::new())),
+            contribution_projection: None,
             skill_catalogue: false,
             deferred_tools: Vec::new(),
             deferred_prefixes: Vec::new(),
@@ -569,6 +573,26 @@ impl Agent {
             llm.register_fallback(provider.model.clone(), vendor);
         }
         Self::new(config, Arc::new(llm))
+    }
+
+    /// Attach the host-owned contribution publication source to this Agent.
+    ///
+    /// Cloning the Agent clones the read-only projection handle, so both Agents
+    /// observe the same host publication source. This does not change the
+    /// existing live-overlay execution path.
+    pub fn set_contribution_projection(
+        &mut self,
+        projection: super::contributions::AgentContributionProjection,
+    ) {
+        self.contribution_projection = Some(projection);
+    }
+
+    /// The attached host-owned contribution projection, if one is configured.
+    #[must_use]
+    pub fn contribution_projection(
+        &self,
+    ) -> Option<&super::contributions::AgentContributionProjection> {
+        self.contribution_projection.as_ref()
     }
 
     /// Write a skill's `model:` tune over the build's own sampling.

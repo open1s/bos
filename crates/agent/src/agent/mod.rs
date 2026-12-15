@@ -3,6 +3,8 @@
 pub mod agentic;
 pub mod config;
 pub mod context;
+/// Immutable host-published contribution snapshots and read-only projections.
+pub mod contributions;
 pub mod generation;
 pub mod hooks;
 pub mod plugin;
@@ -12,6 +14,10 @@ pub mod tune;
 
 pub use self::agentic::{
     Agent, AgentConfig, ConditionalPrompt, DEFAULT_SYSTEM_PROMPT, FallbackProvider,
+};
+pub use contributions::{
+    AgentContributionProjection, AgentContributionRevision, AgentContributionSnapshot,
+    AgentContributionSnapshotError, AgentContributionSource, AgentToolContribution,
 };
 pub use context::{
     AgentReActApp, AgentReactContext, AgentSession, CHECKPOINT_PREAMBLE, COMPACTION_INSTRUCTION,
