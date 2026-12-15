@@ -108,11 +108,8 @@ impl PublishedContributionRoot {
     /// A later request acquisition or publication retries generations that are
     /// still in flight; no extension code is called while the queue is locked.
     pub(crate) fn reap_retired(&self) -> usize {
-        Self::reap_retired_queue(&self.retired)
-    }
-
-    fn reap_retired_queue(queue: &std::sync::Mutex<Vec<RetiredGeneration>>) -> usize {
-        let mut pending = queue
+        let mut pending = self
+            .retired
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = pending.len();
@@ -431,6 +428,8 @@ impl RetiredGeneration {
 pub(crate) enum PublicationError {
     #[error("publication revision conflict: expected {expected}, current {actual}")]
     RevisionConflict { expected: u64, actual: u64 },
+    #[error("visibility update exceeded {attempts} revision retries")]
+    RevisionRetryLimit { attempts: usize },
     #[error("publication revision overflow")]
     RevisionOverflow,
     #[error("an empty candidate batch cannot be published")]

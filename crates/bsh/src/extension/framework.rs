@@ -279,7 +279,6 @@ fn missing_port(name: &str) -> ExtError {
 /// Host sink that installs agent contributions for the manager.
 pub(crate) struct HostContributionSink {
     bundles: std::sync::Mutex<std::collections::HashMap<String, super::agent::Contributed>>,
-    leases: std::sync::Mutex<std::collections::HashMap<String, super::agent::ContributionLease>>,
     candidates: std::sync::Mutex<
         std::collections::HashMap<ferris_sdk::GenerationId, Arc<super::agent::PreparedBshContributions>>,
     >,
@@ -300,7 +299,6 @@ impl HostContributionSink {
     ) -> Self {
         Self {
             bundles: std::sync::Mutex::new(std::collections::HashMap::new()),
-            leases: std::sync::Mutex::new(std::collections::HashMap::new()),
             candidates: std::sync::Mutex::new(std::collections::HashMap::new()),
             infos: std::sync::Mutex::new(std::collections::HashMap::new()),
             root,
