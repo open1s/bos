@@ -479,3 +479,10 @@ If candidate collection or publication fails, BSH calls `ActivationSet::unload_l
 A retired candidate is retained by the publication root until its generation request count reaches zero. Reaping is retried on subsequent snapshot reads and request acquisitions. This prevents candidate-owned adapters from being finalized while an old request view still pins the generation. The separate #499 work item remains responsible for making the Agent's full logical turn hold such a request view across preparation, model iterations and tool dispatch.
 
 The direct legacy `ExtensionHost::apply` path is unchanged by this slice. GUI command/panel consumers are also not migrated here; they remain the scope of #500.
+
+
+## 20. Retirement drain and sink fail-closed behavior
+
+The BSH manager-backed `HostContributionSink::apply` compatibility entry point now fails closed. BSH activation must enter through `apply_generation`, ensuring the candidate and manager Activation share the same `GenerationId`; this prevents an accidental fallback to the old incremental live-install path. The standalone direct legacy `ExtensionHost::apply` remains separate and unchanged.
+
+A generation is not eligible for finalization merely because its logical request count is zero. The publication root also waits for the candidate's in-flight tool-call tracker to drain. The root retains retired candidates in a private queue and retries finalization on subsequent snapshot reads and request acquisitions. The queue recovers poisoned mutex state rather than silently dropping retired resources. A focused test covers a request pin held across retirement and finalization after release.
