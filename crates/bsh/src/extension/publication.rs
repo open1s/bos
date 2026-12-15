@@ -9,6 +9,7 @@ use agent::agent::{
 };
 
 use super::agent::PreparedBshContributions;
+use super::host::{CommandSurface, PanelSurface};
 
 type GenerationMap = BTreeMap<ferris_sdk::GenerationId, Arc<PreparedBshContributions>>;
 
@@ -20,8 +21,8 @@ pub(crate) struct PublishedContributionSnapshot {
     /// Commands and panels intentionally remain visible while a generation is suspended.
     agent_visible: BTreeSet<ferris_sdk::GenerationId>,
     agent: Arc<AgentContributionSnapshot>,
-    commands: Arc<[agent::plugins::PluginCommand]>,
-    panels: Arc<[agent::plugins::UiPanel]>,
+    commands: Arc<[CommandSurface]>,
+    panels: Arc<[PanelSurface]>,
 }
 
 impl PublishedContributionSnapshot {
@@ -33,16 +34,23 @@ impl PublishedContributionSnapshot {
         &self.agent
     }
 
-    pub(crate) fn commands(&self) -> &[agent::plugins::PluginCommand] {
+    pub(crate) fn commands(&self) -> &[CommandSurface] {
         &self.commands
     }
 
-    pub(crate) fn panels(&self) -> &[agent::plugins::UiPanel] {
+    pub(crate) fn panels(&self) -> &[PanelSurface] {
         &self.panels
     }
 
     pub(crate) fn generation_ids(&self) -> impl Iterator<Item = ferris_sdk::GenerationId> + '_ {
         self.generations.keys().copied()
+    }
+
+    pub(crate) fn extension_ids(&self) -> BTreeSet<String> {
+        self.generations
+            .values()
+            .map(|candidate| candidate.generation.extension().as_str().to_owned())
+            .collect()
     }
 }
 
@@ -78,8 +86,8 @@ impl PublishedContributionRoot {
                 generations: BTreeMap::new(),
                 agent_visible: BTreeSet::new(),
                 agent,
-                commands: Vec::<agent::plugins::PluginCommand>::new().into(),
-                panels: Vec::<agent::plugins::UiPanel>::new().into(),
+                commands: Vec::<CommandSurface>::new().into(),
+                panels: Vec::<PanelSurface>::new().into(),
             })),
             retired: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
@@ -234,6 +242,86 @@ impl PublishedContributionRoot {
             }
         }
 
+        for previous in &retired {
+            previous.generation.close_admission();
+        }
+        let published = Arc::new(next);
+        *current = Arc::clone(&published);
+        for candidate in &candidates {
+            candidate.activate_for_publication();
+        }
+        drop(current);
+
+        Ok(PublicationCommit {
+            snapshot: published,
+            retired: retired.into_iter().map(RetiredGeneration::new).collect(),
+        })
+    }
+
+    /// Atomically replace the entire manager-backed activation set.
+    /// Unlike `publish_batch`, generations omitted from `candidates` are
+    /// retired. This is the host rebuild boundary for disabled, removed or
+    /// preset-excluded extensions.
+    pub(crate) fn replace_all_batch(
+        &self,
+        expected_revision: u64,
+        candidates: Vec<Arc<PreparedBshContributions>>,
+    ) -> Result<PublicationCommit, PublicationError> {
+        let mut current = write(&self.current);
+        if current.revision != expected_revision {
+            return Err(PublicationError::RevisionConflict {
+                expected: expected_revision,
+                actual: current.revision,
+            });
+        }
+        if current.generations.is_empty() && candidates.is_empty() {
+            return Ok(PublicationCommit {
+                snapshot: Arc::clone(&current),
+                retired: Vec::new(),
+            });
+        }
+
+        let mut candidate_ids = BTreeSet::new();
+        let mut candidate_extensions = BTreeSet::new();
+        let mut generations = BTreeMap::new();
+        let mut agent_visible = BTreeSet::new();
+        for candidate in &candidates {
+            let id = candidate.generation_id();
+            if !candidate.is_prepared() {
+                return Err(PublicationError::CandidateNotPrepared(id));
+            }
+            if candidate.generation.admission() != ferris_sdk::GenerationAdmission::Open {
+                return Err(PublicationError::CandidateAdmissionClosed(id));
+            }
+            if current.generations.contains_key(&id) || !candidate_ids.insert(id) {
+                return Err(PublicationError::GenerationAlreadyPublished(id));
+            }
+            if !candidate_extensions.insert(candidate.generation.extension().as_str().to_owned()) {
+                return Err(PublicationError::DuplicateExtensionInBatch(
+                    candidate.generation.extension().as_str().to_owned(),
+                ));
+            }
+            generations.insert(id, Arc::clone(candidate));
+            agent_visible.insert(id);
+        }
+
+        let revision = next_revision(current.revision)?;
+        let next = build_snapshot(revision, generations, agent_visible)?;
+        let mut reserved = Vec::with_capacity(candidates.len());
+        for candidate in &candidates {
+            if candidate.reserve_publication() {
+                reserved.push(Arc::clone(candidate));
+            } else {
+                for candidate in reserved {
+                    candidate.cancel_publication_reservation();
+                }
+                return Err(PublicationError::CandidateNotPrepared(
+                    candidate.generation_id(),
+                ));
+            }
+        }
+
+        let retired: Vec<_> = current.generations.values().cloned().collect();
         for previous in &retired {
             previous.generation.close_admission();
         }
@@ -498,7 +586,7 @@ fn build_snapshot(
         panels.extend(candidate.panels.iter().cloned());
     }
     names.extend(commands.iter().map(|item| (item.name.clone(), "command")));
-    names.extend(panels.iter().map(|item| (item.id.clone(), "panel")));
+    names.extend(panels.iter().map(|item| (item.panel_id.clone(), "panel")));
     names.sort_by(|left, right| left.0.cmp(&right.0));
     for pair in names.windows(2) {
         if pair[0].0 == pair[1].0 {
@@ -518,7 +606,7 @@ fn build_snapshot(
         skills,
     )?);
     commands.sort_by(|left, right| left.name.cmp(&right.name));
-    panels.sort_by(|left, right| left.id.cmp(&right.id));
+    panels.sort_by(|left, right| left.panel_id.cmp(&right.panel_id));
 
     Ok(PublishedContributionSnapshot {
         revision,

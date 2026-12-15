@@ -334,6 +334,7 @@ impl HostContributionSink {
             .and_then(|mut candidates| candidates.remove(&generation))
     }
 
+
 }
 
 struct PreparedCandidateLease {
@@ -462,6 +463,8 @@ impl ferris_sdk::ContributionSink for HostContributionSink {
             root: Arc::clone(&self.root),
         }))
     }
+
+
 }
 
 /// Sink used when the host applies its own agent contributions separately.
