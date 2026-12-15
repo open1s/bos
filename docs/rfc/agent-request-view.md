@@ -281,6 +281,98 @@ The existing mutable `agent::plugins::PluginRegistry` can remain as a compatibil
 - The BSH publication root associates Ferris, Agent and command/panel projections with one revision.
 - No existing execution path is switched in this story; the current live overlay behavior remains unchanged.
 - Unit tests cover deterministic projection, duplicate rejection before publication, clone handle identity/visibility, and no mutation through the public projection API.
+## 4.4 Request pin acquisition contract
+
+The snapshot projection added in Story 2 is not sufficient to start a logical request. `current_snapshot()` can return an immutable snapshot after its represented generations have stopped admitting new work. Request execution must acquire the snapshot and its generation request pins as one host-owned operation.
+
+### Agent-facing contract
+
+The Agent crate should expose a request view that keeps both the immutable snapshot and an opaque host-owned lease alive:
+
+```rust
+pub trait AgentRequestLease: Send + Sync {}
+
+pub struct AgentRequestView {
+    snapshot: Arc<AgentContributionSnapshot>,
+    lease: Arc<dyn AgentRequestLease>,
+}
+
+impl AgentRequestView {
+    pub fn snapshot(&self) -> &Arc<AgentContributionSnapshot>;
+}
+
+pub trait AgentContributionSource: Send + Sync {
+    fn current_snapshot(&self) -> Arc<AgentContributionSnapshot>;
+
+    fn acquire_request_view(
+        &self,
+    ) -> Result<AgentRequestView, AgentRequestViewError>;
+}
+```
+
+The exact error shape may be refined during implementation, but acquisition must fail explicitly when the host cannot pin every generation represented by the current snapshot. It must never silently return an unpinned snapshot.
+
+The host creates the `AgentRequestView` only after acquiring all required request pins. The lease is opaque to Agent; it exists to keep those pins alive until the last clone of the logical request view is dropped. Cloning an `AgentRequestView` clones the same `Arc` lease and does not create a second logical request admission.
+
+`AgentContributionProjection::begin_request_view()` delegates to the source. `Agent::begin_request_view()` delegates to its attached projection and returns no view only for Agents that have no Ferris contribution source. Request execution must not use `current_snapshot()` as a substitute for this operation.
+
+### Host publication linearization
+
+The BSH publication owner must implement acquisition against the same root used for commit:
+
+1. Enter the short publication synchronization region.
+2. Read the current immutable publication root and its Agent snapshot.
+3. For every distinct GenerationId represented by that snapshot, atomically acquire a request pin while admission is open.
+4. If any pin fails, release the pins already acquired and return an explicit acquisition error (or retry against a newer root under a bounded policy).
+5. Return the snapshot and one composite request lease.
+6. Leave the synchronization region before prompt assembly, extension callbacks, tool execution, IPC or any await.
+
+Commit/retirement must coordinate with this operation. A request racing a commit must receive either the old root with valid pins for all of its generations or the new root with valid pins for all of its generations. It must never receive an old snapshot whose generations have already closed request admission.
+
+This is the request-side counterpart of the single publication linearization point in the Contribution Catalog RFC. A separately loaded snapshot Arc followed by later pin attempts is not equivalent.
+
+### Logical-turn integration
+
+The BSH call sequence is:
+
+```rust
+// After optional compaction, cancellation checks and action-intent install.
+let request_view = agent.begin_request_view()?;
+
+let injections = context_prepare::prepare(
+    agent,
+    request_view.as_ref(),
+    &input,
+    /* existing turn context */
+).await;
+
+let stream = agent.stream_with_view(input, request_view);
+```
+
+The exact signatures may differ. The view must be acquired once in `run_turn`, before `context_prepare::prepare`, and remain alive through the terminal state or drop of the entire Agent stream. Desktop Runner and Host AgentExecutor already share this `run_turn` boundary.
+
+The same view must govern conditional prompt activation, Agent prompt fragments, tool schema construction, skill discovery/loading, and the adapters used by every provider/tool iteration. A per-provider-request acquisition is too late and breaks the guarantee that a tool advertised earlier in the same turn remains routable.
+
+### Request pins versus call leases
+
+The request lease and per-dispatch call lease serve different purposes:
+
+- The request lease prevents normal retirement from destroying a generation that an already-started logical turn may still need.
+- A call lease accounts for one actual tool invocation and is released when that invocation completes, is cancelled, or is dropped.
+- A request lease does not bypass policy admission and does not itself authorize a tool call.
+- Explicit security revocation may invalidate request pins and cancel in-flight calls according to the security policy.
+- Retiring one generation must not terminate a shared runtime process while other generations still use it.
+
+The snapshot's dispatch adapter remains bound to the exact GenerationId. It acquires the generation's call lease before invoking the runtime and releases catalog synchronization before doing so.
+
+### Safe rollout boundary
+
+Do not switch model-visible tool schemas to the new snapshot while the ReAct engine still dispatches through adapters materialized from the mutable live overlay. That would advertise one revision and execute another.
+
+The implementation may add the request-view acquisition API and host pin machinery independently, but the execution cutover must switch prompt/skill/tool discovery and request-bound dispatch as one coherent behavior change. The existing engine cache must either be bypassed for request-bound Ferris adapters or redesigned so it cannot retain adapters from a previous revision. No task-local or process-global mutable "current request" slot is acceptable.
+
+Story 3 depends on the Contribution Catalog implementation in #478: generation identity/read-pin support, atomic publication and the BSH host projection must exist before `run_turn` can acquire a valid view. The Agent API alone cannot supply the missing generation admission guarantee.
+
 ## 5. Publication and compatibility
 
 Ferris prepares a complete candidate snapshot without mutating live Agent registries. It validates all namespaces and host projections, then commits the candidate through the Contribution Catalog's single publication point.
