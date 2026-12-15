@@ -91,6 +91,22 @@ pub trait ContributionSink: Send + Sync {
         agent: &mut (dyn std::any::Any + Send),
         registry: &mut (dyn std::any::Any + Send),
     ) -> Result<Box<dyn ContributionLease>, ExtError>;
+
+    /// Apply contributions against the exact activation generation allocated by
+    /// the manager. Existing sinks remain source-compatible; generation-aware
+    /// hosts should override this method and retain the supplied identity in
+    /// every staged adapter and revocation lease.
+    async fn apply_generation(
+        &self,
+        generation: Generation,
+        extension: &str,
+        contributions: Vec<Contribution>,
+        agent: &mut (dyn std::any::Any + Send),
+        registry: &mut (dyn std::any::Any + Send),
+    ) -> Result<Box<dyn ContributionLease>, ExtError> {
+        let _ = generation;
+        self.apply(extension, contributions, agent, registry).await
+    }
 }
 
 /// One scope level. The kind is registered by the host.
