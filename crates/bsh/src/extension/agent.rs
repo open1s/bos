@@ -1199,6 +1199,10 @@ impl PreparedBshContributions {
         self.generation.id()
     }
 
+    pub(crate) fn activate_for_publication(&self) {
+        self.active.store(true, Ordering::SeqCst);
+    }
+
     /// Discard only this candidate's adapters and in-flight admission state.
     pub(crate) fn abort(&self) {
         self.active.store(false, Ordering::SeqCst);
