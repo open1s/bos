@@ -560,6 +560,36 @@ impl ExtensionPanelView {
         }
     }
 
+    /// Replace the current immutable surface projection without throwing away
+    /// the user's selected panel, drill state or per-panel interaction state.
+    pub(crate) fn replace_surfaces(
+        &mut self,
+        panels: Vec<PanelSurface>,
+        cx: &mut Context<Self>,
+    ) {
+        let selected_id = self
+            .panels
+            .get(self.selected)
+            .map(|panel| panel.panel_id.clone());
+        self.panels = panels;
+        self.selected = selected_id
+            .and_then(|id| self.panels.iter().position(|panel| panel.panel_id == id))
+            .unwrap_or_else(|| self.selected.min(self.panels.len().saturating_sub(1)));
+        if let Some(panel) = self.panels.get(self.selected).cloned() {
+            self.rebind(&panel);
+            self.load_with(cx, true);
+        } else {
+            self.selected = 0;
+            self.document = None;
+            self.error = None;
+            self.message = None;
+            self.loading = false;
+            self.attempted = false;
+            self.drilled = false;
+        }
+        cx.notify();
+    }
+
     /// Point the view's copy of a panel at the runtime that just answered.
     fn rebind(&mut self, surface: &PanelSurface) {
         if let Some(index) = self
