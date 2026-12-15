@@ -286,8 +286,11 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
-        )
-        .expect_err("duplicate names must fail");
+        );
+        let error = match error {
+            Err(error) => error,
+            Ok(_) => panic!("duplicate names must fail"),
+        };
 
         assert_eq!(
             error,
@@ -321,14 +324,17 @@ mod tests {
 
     #[test]
     fn empty_tool_names_are_rejected() {
-        let error = AgentContributionSnapshot::try_new(
+        let result = AgentContributionSnapshot::try_new(
             AgentContributionRevision::new(1),
             vec![tool("")],
             Vec::new(),
             Vec::new(),
             Vec::new(),
-        )
-        .expect_err("empty names must fail");
+        );
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("empty names must fail"),
+        };
 
         assert_eq!(error, AgentContributionSnapshotError::EmptyToolName);
     }
