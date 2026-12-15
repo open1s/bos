@@ -275,7 +275,14 @@ mod tests {
         assert_eq!(snapshot.tools()[0].description(), "description for first");
         assert_eq!(snapshot.tools()[0].schema()["title"], "first");
         assert_eq!(snapshot.tools()[0].dispatch().name(), "first");
-        assert_eq!(snapshot.prompt_fragments(), ["prompt-a", "prompt-b"]);
+        assert_eq!(
+            snapshot
+                .prompt_fragments()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["prompt-a", "prompt-b"]
+        );
     }
 
     #[test]
