@@ -1852,6 +1852,11 @@ mod tests {
         let scratch = Scratch::new("prepared-private");
         let contributed = contributed(Vec::new(), TrustLevel::Builtin);
         let generation = ferris_sdk::Generation::new(contributed.extension.clone());
+        let agent = agent::Agent::new(
+            agent::AgentConfig::default(),
+            Arc::new(agent::agent::agentic::LlmProvider::new()),
+        );
+        let registry = agent::plugins::PluginRegistry::new();
         let candidate = PreparedBshContributions::prepare(
             generation,
             &contributed,
@@ -1860,12 +1865,6 @@ mod tests {
             None,
         )
         .expect("candidate");
-
-        let agent = agent::Agent::new(
-            agent::AgentConfig::default(),
-            Arc::new(agent::agent::agentic::LlmProvider::new()),
-        );
-        let registry = agent::plugins::PluginRegistry::new();
         assert!(registry.is_empty());
         assert!(agent.conditional_prompts().is_empty());
         assert!(agent.live_skill_paths().is_empty());
