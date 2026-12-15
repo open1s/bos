@@ -413,6 +413,15 @@ fn build_snapshot(
             .cmp(right.generation.extension().as_str())
     });
     for candidate in ordered_generations {
+        // Reserve public names even while Agent contributions are hidden, so
+        // resume cannot introduce a collision that was accepted during suspend.
+        names.extend(
+            candidate
+                .agent
+                .tools()
+                .iter()
+                .map(|tool| (tool.name().to_owned(), "tool")),
+        );
         if agent_visible.contains(&candidate.generation_id()) {
             tools.extend(candidate.agent.tools().iter().cloned());
             prompt_fragments.extend(candidate.agent.prompt_fragments().iter().cloned());
@@ -424,8 +433,6 @@ fn build_snapshot(
         commands.extend(candidate.commands.iter().cloned());
         panels.extend(candidate.panels.iter().cloned());
     }
-
-    names.extend(tools.iter().map(|tool| (tool.name().to_owned(), "tool")));
     names.extend(commands.iter().map(|item| (item.name.clone(), "command")));
     names.extend(panels.iter().map(|item| (item.id.clone(), "panel")));
     names.sort_by(|left, right| left.0.cmp(&right.0));
