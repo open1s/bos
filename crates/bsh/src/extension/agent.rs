@@ -1818,7 +1818,19 @@ mod tests {
         contributed.panels = vec![PanelContribution {
             id: ferris_sdk::types::ContributionId::parse("details").expect("panel id"),
             title: "Details".to_string(),
-            ..Default::default()
+            icon: None,
+            location: ferris_sdk::ui::PanelLocation::default(),
+            visibility: ferris_sdk::ui::PanelVisibility::default(),
+            theme: None,
+            theme_dark: None,
+            refresh_ms: None,
+            view: ferris_sdk::ui::UiDocument {
+                schema_version: ferris_sdk::ui::UI_SCHEMA_VERSION.to_string(),
+                root: ferris_sdk::ui::UiNode::Column {
+                    children: Vec::new(),
+                },
+            },
+            surface: None,
         }];
         let candidate = prepared_candidate(&scratch, &contributed);
         let root = Arc::new(crate::extension::publication::PublishedContributionRoot::new());
