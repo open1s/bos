@@ -82,6 +82,12 @@ impl PublishedContributionRoot {
         Arc::clone(&read(&self.current))
     }
 
+    pub(crate) fn projection(
+        root: &Arc<Self>,
+    ) -> agent::agent::AgentContributionProjection {
+        agent::agent::AgentContributionProjection::new(Arc::clone(root) as Arc<dyn AgentContributionSource>)
+    }
+
     /// Pin the exact root and every generation it exposes. Publication and
     /// retirement take the write lock, so the root and its admission leases
     /// cannot describe different revisions.
@@ -140,11 +146,11 @@ impl PublishedContributionRoot {
         generations.insert(candidate.generation_id(), Arc::clone(&candidate));
         let next = build_snapshot(revision, generations)?;
 
-        candidate.activate_for_publication();
         if let Some(retired) = &retired {
             retired.generation.close_admission();
         }
         *current = Arc::new(next);
+        candidate.activate_for_publication();
         drop(current);
 
         Ok(PublicationCommit {
