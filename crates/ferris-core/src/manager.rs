@@ -401,7 +401,13 @@ impl ExtensionManager {
                 });
             }
         };
-        let lease = match contributions.apply(id, listed, agent, registry).await {
+        // One manager-owned identity is shared by the contribution adapters,
+        // the activation handle and its eventual generation-scoped revocation.
+        let generation = crate::Generation::new(extension_id);
+        let lease = match contributions
+            .apply_generation(generation.clone(), id, listed, agent, registry)
+            .await
+        {
             Ok(lease) => lease,
             Err(error) => {
                 // The runtime already started; a failed contribution must not
@@ -415,6 +421,7 @@ impl ExtensionManager {
             extension: id.to_string(),
             version,
             runtime,
+            generation,
             leases,
         })
     }
@@ -547,7 +554,17 @@ pub struct Activation {
     pub version: String,
     /// Runtime holding the contributions.
     pub runtime: Arc<dyn Runtime>,
+    /// Exact lifecycle identity shared with the contribution sink.
+    generation: crate::Generation,
     leases: Vec<Box<dyn ContributionLease>>,
+}
+
+impl Activation {
+    /// The exact generation identity allocated for this activation.
+    #[must_use]
+    pub fn generation(&self) -> &crate::Generation {
+        &self.generation
+    }
 }
 
 /// Shut every activation down, collecting the failures instead of dropping them.
