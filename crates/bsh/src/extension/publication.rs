@@ -1,0 +1,343 @@
+//! One immutable publication root for Ferris-owned BSH contributions.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use agent::agent::{
+    AgentContributionRevision, AgentContributionSnapshot, AgentContributionSnapshotError,
+    AgentContributionSource, AgentToolContribution,
+};
+
+use super::agent::PreparedBshContributions;
+
+type GenerationMap = BTreeMap<ferris_sdk::GenerationId, Arc<PreparedBshContributions>>;
+
+/// The one published view consumed by Agent and BSH host projections.
+pub(crate) struct PublishedContributionSnapshot {
+    revision: u64,
+    generations: GenerationMap,
+    agent: Arc<AgentContributionSnapshot>,
+    commands: Arc<[agent::plugins::PluginCommand]>,
+    panels: Arc<[agent::plugins::UiPanel]>,
+}
+
+impl PublishedContributionSnapshot {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn agent(&self) -> &Arc<AgentContributionSnapshot> {
+        &self.agent
+    }
+
+    pub(crate) fn commands(&self) -> &[agent::plugins::PluginCommand] {
+        &self.commands
+    }
+
+    pub(crate) fn panels(&self) -> &[agent::plugins::UiPanel] {
+        &self.panels
+    }
+
+    pub(crate) fn generation_ids(&self) -> impl Iterator<Item = ferris_sdk::GenerationId> + '_ {
+        self.generations.keys().copied()
+    }
+}
+
+/// Host-owned publication authority. Readers clone one immutable root while
+/// writers serialize compare-and-swap publication under the same lock.
+pub(crate) struct PublishedContributionRoot {
+    current: RwLock<Arc<PublishedContributionSnapshot>>,
+}
+
+impl Default for PublishedContributionRoot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PublishedContributionRoot {
+    pub(crate) fn new() -> Self {
+        let agent = Arc::new(
+            AgentContributionSnapshot::try_new(
+                AgentContributionRevision::new(0),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("empty contribution snapshot is valid"),
+        );
+        Self {
+            current: RwLock::new(Arc::new(PublishedContributionSnapshot {
+                revision: 0,
+                generations: BTreeMap::new(),
+                agent,
+                commands: Arc::from([]),
+                panels: Arc::from([]),
+            })),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<PublishedContributionSnapshot> {
+        Arc::clone(&read(&self.current))
+    }
+
+    /// Pin the exact root and every generation it exposes. Publication and
+    /// retirement take the write lock, so the root and its admission leases
+    /// cannot describe different revisions.
+    pub(crate) fn acquire_request(
+        &self,
+    ) -> Result<ContributionRequestView, PublicationError> {
+        let current = read(&self.current);
+        let root = Arc::clone(&current);
+        let mut leases = Vec::with_capacity(root.generations.len());
+        for candidate in root.generations.values() {
+            let lease = candidate
+                .generation
+                .try_acquire_request()
+                .map_err(PublicationError::GenerationAdmission)?;
+            leases.push(lease);
+        }
+        drop(current);
+        Ok(ContributionRequestView { root, leases })
+    }
+
+    /// Replace the currently published generation for this extension. The
+    /// candidate becomes callable before the new root pointer is visible;
+    /// old admission closes while readers are excluded by the same lock.
+    pub(crate) fn publish(
+        &self,
+        expected_revision: u64,
+        candidate: Arc<PreparedBshContributions>,
+    ) -> Result<PublicationCommit, PublicationError> {
+        let mut current = write(&self.current);
+        if current.revision != expected_revision {
+            return Err(PublicationError::RevisionConflict {
+                expected: expected_revision,
+                actual: current.revision,
+            });
+        }
+        if candidate.generation.admission() != ferris_sdk::GenerationAdmission::Open {
+            return Err(PublicationError::CandidateAdmissionClosed(
+                candidate.generation_id(),
+            ));
+        }
+        if current.generations.contains_key(&candidate.generation_id()) {
+            return Err(PublicationError::GenerationAlreadyPublished(
+                candidate.generation_id(),
+            ));
+        }
+
+        let revision = next_revision(current.revision)?;
+        let mut generations = current.generations.clone();
+        let replaced_id = generations
+            .iter()
+            .find(|(_, existing)| {
+                existing.generation.extension() == candidate.generation.extension()
+            })
+            .map(|(id, _)| *id);
+        let retired = replaced_id.and_then(|id| generations.remove(&id));
+        generations.insert(candidate.generation_id(), Arc::clone(&candidate));
+        let next = build_snapshot(revision, generations)?;
+
+        candidate.activate_for_publication();
+        if let Some(retired) = &retired {
+            retired.generation.close_admission();
+        }
+        *current = Arc::new(next);
+        drop(current);
+
+        Ok(PublicationCommit {
+            snapshot: self.snapshot(),
+            retired: retired.map(RetiredGeneration::new),
+        })
+    }
+
+    /// Remove one exact generation. A stale generation ID cannot remove its
+    /// replacement, even when both share the same ExtensionId.
+    pub(crate) fn retire(
+        &self,
+        expected_revision: u64,
+        generation_id: ferris_sdk::GenerationId,
+    ) -> Result<PublicationCommit, PublicationError> {
+        let mut current = write(&self.current);
+        if current.revision != expected_revision {
+            return Err(PublicationError::RevisionConflict {
+                expected: expected_revision,
+                actual: current.revision,
+            });
+        }
+        let mut generations = current.generations.clone();
+        let retired = generations
+            .remove(&generation_id)
+            .ok_or(PublicationError::GenerationNotFound(generation_id))?;
+        let revision = next_revision(current.revision)?;
+        let next = build_snapshot(revision, generations)?;
+        retired.generation.close_admission();
+        *current = Arc::new(next);
+        drop(current);
+
+        Ok(PublicationCommit {
+            snapshot: self.snapshot(),
+            retired: Some(RetiredGeneration::new(retired)),
+        })
+    }
+}
+
+impl AgentContributionSource for PublishedContributionRoot {
+    fn current_snapshot(&self) -> Arc<AgentContributionSnapshot> {
+        Arc::clone(&read(&self.current).agent)
+    }
+}
+
+/// A request pins one root revision and all generations visible in it.
+pub(crate) struct ContributionRequestView {
+    root: Arc<PublishedContributionSnapshot>,
+    leases: Vec<ferris_sdk::GenerationRequestLease>,
+}
+
+impl ContributionRequestView {
+    pub(crate) fn revision(&self) -> u64 {
+        self.root.revision
+    }
+
+    pub(crate) fn agent(&self) -> &Arc<AgentContributionSnapshot> {
+        &self.root.agent
+    }
+
+    pub(crate) fn commands(&self) -> &[agent::plugins::PluginCommand] {
+        &self.root.commands
+    }
+
+    pub(crate) fn panels(&self) -> &[agent::plugins::UiPanel] {
+        &self.root.panels
+    }
+
+    pub(crate) fn pinned_generations(&self) -> impl Iterator<Item = ferris_sdk::GenerationId> + '_ {
+        self.leases.iter().map(ferris_sdk::GenerationRequestLease::generation_id)
+    }
+}
+
+/// Result of one atomic root publication.
+pub(crate) struct PublicationCommit {
+    pub(crate) snapshot: Arc<PublishedContributionSnapshot>,
+    pub(crate) retired: Option<RetiredGeneration>,
+}
+
+/// A removed generation retained until its already-pinned requests drain.
+pub(crate) struct RetiredGeneration {
+    candidate: Arc<PreparedBshContributions>,
+}
+
+impl RetiredGeneration {
+    fn new(candidate: Arc<PreparedBshContributions>) -> Self {
+        Self { candidate }
+    }
+
+    pub(crate) fn generation_id(&self) -> ferris_sdk::GenerationId {
+        self.candidate.generation_id()
+    }
+
+    pub(crate) fn is_drained(&self) -> bool {
+        self.candidate.generation.is_drained()
+    }
+
+    /// Finalize candidate-owned adapters only after all request pins are gone.
+    pub(crate) fn finalize_if_drained(&self) -> bool {
+        if !self.is_drained() {
+            return false;
+        }
+        self.candidate.abort();
+        true
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PublicationError {
+    #[error("publication revision conflict: expected {expected}, current {actual}")]
+    RevisionConflict { expected: u64, actual: u64 },
+    #[error("publication revision overflow")]
+    RevisionOverflow,
+    #[error("generation {0} is already present in the publication root")]
+    GenerationAlreadyPublished(ferris_sdk::GenerationId),
+    #[error("candidate generation {0} is not open for admission")]
+    CandidateAdmissionClosed(ferris_sdk::GenerationId),
+    #[error("generation {0} is not present in the publication root")]
+    GenerationNotFound(ferris_sdk::GenerationId),
+    #[error("generation request admission failed: {0}")]
+    GenerationAdmission(#[source] ferris_sdk::GenerationError),
+    #[error("duplicate published contribution name '{name}': {first_kind} conflicts with {second_kind}")]
+    DuplicateName {
+        name: String,
+        first_kind: &'static str,
+        second_kind: &'static str,
+    },
+    #[error("Agent contribution snapshot construction failed: {0}")]
+    AgentSnapshot(#[from] AgentContributionSnapshotError),
+}
+
+fn build_snapshot(
+    revision: u64,
+    generations: GenerationMap,
+) -> Result<PublishedContributionSnapshot, PublicationError> {
+    let mut tools: Vec<AgentToolContribution> = Vec::new();
+    let mut prompt_fragments = Vec::new();
+    let mut conditional_prompts = Vec::new();
+    let mut skills = Vec::new();
+    let mut commands = Vec::new();
+    let mut panels = Vec::new();
+    let mut names = Vec::<(String, &'static str)>::new();
+
+    for candidate in generations.values() {
+        tools.extend(candidate.agent.tools().iter().cloned());
+        prompt_fragments.extend(candidate.agent.prompt_fragments().iter().cloned());
+        conditional_prompts.extend(candidate.agent.conditional_prompts().iter().cloned());
+        skills.extend(candidate.agent.skills().iter().cloned());
+        commands.extend(candidate.commands.iter().cloned());
+        panels.extend(candidate.panels.iter().cloned());
+    }
+
+    names.extend(tools.iter().map(|tool| (tool.name().to_owned(), "tool")));
+    names.extend(commands.iter().map(|item| (item.name.clone(), "command")));
+    names.extend(panels.iter().map(|item| (item.id.clone(), "panel")));
+    names.sort_by(|left, right| left.0.cmp(&right.0));
+    for pair in names.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(PublicationError::DuplicateName {
+                name: pair[0].0.clone(),
+                first_kind: pair[0].1,
+                second_kind: pair[1].1,
+            });
+        }
+    }
+
+    let agent = Arc::new(AgentContributionSnapshot::try_new(
+        AgentContributionRevision::new(revision),
+        tools,
+        prompt_fragments,
+        conditional_prompts,
+        skills,
+    )?);
+    commands.sort_by(|left, right| left.name.cmp(&right.name));
+    panels.sort_by(|left, right| left.id.cmp(&right.id));
+
+    Ok(PublishedContributionSnapshot {
+        revision,
+        generations,
+        agent,
+        commands: commands.into(),
+        panels: panels.into(),
+    })
+}
+
+fn next_revision(current: u64) -> Result<u64, PublicationError> {
+    current.checked_add(1).ok_or(PublicationError::RevisionOverflow)
+}
+
+fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
