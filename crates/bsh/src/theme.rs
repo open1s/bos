@@ -925,6 +925,106 @@ pub(crate) fn sync(cx: &App) {
         };
         apply_extension_tokens(&mut palette);
         cell.set(palette);
+        publish_webview_theme(palette);
+    });
+}
+
+/// Publish the palette as the `--vscode-*` custom properties and theme kind
+/// extension webviews style themselves from.
+///
+/// A VS Code webview is handed the active theme this way, so an extension
+/// page written for VS Code (VisualJJ's views among them) reads its colours
+/// from `var(--vscode-*)` and branches on the `vscode-light`/`vscode-dark`
+/// class its body carries.
+fn publish_webview_theme(palette: Palette) {
+    let dark = !is_light(palette.page);
+    let hex = |color: u32| format!("#{color:06x}");
+    let rgba = |color: u32, alpha: f32| {
+        format!(
+            "rgba({}, {}, {}, {alpha:.2})",
+            (color >> 16) & 0xff,
+            (color >> 8) & 0xff,
+            color & 0xff
+        )
+    };
+    let widget = palette.new_session_fill;
+    let variables: Vec<(String, String)> = [
+        ("foreground", hex(palette.text)),
+        ("disabledForeground", hex(palette.faint)),
+        ("descriptionForeground", hex(palette.muted)),
+        ("errorForeground", hex(palette.error)),
+        ("focusBorder", hex(palette.accent)),
+        ("contrastBorder", hex(palette.border_strong)),
+        ("widget-shadow", rgba(0x000000, if dark { 0.36 } else { 0.16 })),
+        ("editor-background", hex(palette.page)),
+        ("editor-foreground", hex(palette.text)),
+        ("editorWidget-background", hex(widget)),
+        ("editorWidget-border", hex(palette.border)),
+        ("editorHoverWidget-background", hex(widget)),
+        ("editorHoverWidget-foreground", hex(palette.text)),
+        ("editorHoverWidget-border", hex(palette.border)),
+        ("sideBar-background", hex(palette.sidebar_bg)),
+        ("sideBar-foreground", hex(palette.text)),
+        ("panel-background", hex(palette.page)),
+        ("panel-border", hex(palette.border)),
+        ("panelTitle-activeForeground", hex(palette.text)),
+        ("panelTitle-inactiveForeground", hex(palette.muted)),
+        ("panelTitle-activeBorder", hex(palette.accent)),
+        ("button-background", hex(palette.accent)),
+        ("button-foreground", "#ffffff".to_string()),
+        ("button-hoverBackground", hex(sink(palette.accent, 0.12))),
+        ("button-border", "transparent".to_string()),
+        ("button-secondaryBackground", hex(palette.hover)),
+        ("button-secondaryForeground", hex(palette.text)),
+        ("button-secondaryHoverBackground", hex(palette.border)),
+        ("badge-background", hex(palette.accent)),
+        ("badge-foreground", "#ffffff".to_string()),
+        ("checkbox-background", hex(palette.page)),
+        ("checkbox-foreground", hex(palette.text)),
+        ("checkbox-border", hex(palette.border_strong)),
+        ("dropdown-background", hex(palette.page)),
+        ("dropdown-foreground", hex(palette.text)),
+        ("dropdown-border", hex(palette.border)),
+        ("input-background", hex(palette.page)),
+        ("input-foreground", hex(palette.text)),
+        ("input-placeholderForeground", hex(palette.faint)),
+        ("list-hoverBackground", hex(palette.hover)),
+        ("list-activeSelectionBackground", hex(palette.selected_row)),
+        ("list-activeSelectionForeground", hex(palette.text)),
+        ("tab-activeForeground", hex(palette.text)),
+        ("tab-unfocusedHoverBackground", hex(palette.hover)),
+        ("textLink-foreground", hex(palette.accent)),
+        ("textLink-activeForeground", hex(palette.accent)),
+        ("textPreformat-foreground", hex(palette.text)),
+        ("textBlockQuote-background", hex(widget)),
+        ("textBlockQuote-border", hex(palette.border)),
+        ("progressBar-background", hex(palette.accent)),
+        ("scrollbar-shadow", "transparent".to_string()),
+        ("scrollbarSlider-background", rgba(palette.text, 0.20)),
+        ("scrollbarSlider-hoverBackground", rgba(palette.text, 0.30)),
+        ("scrollbarSlider-activeBackground", rgba(palette.text, 0.40)),
+        ("charts-red", hex(palette.error)),
+        ("charts-blue", hex(palette.accent)),
+        ("charts-green", hex(palette.success)),
+        ("charts-yellow", hex(palette.warn)),
+        ("charts-purple", hex(blend(palette.accent, palette.error, 0.5))),
+        // A webview context menu is painted inside the page, so it needs the
+        // menu colours a native VS Code menu would take from the theme.
+        ("menu-background", hex(palette.new_session_fill)),
+        ("menu-foreground", hex(palette.text)),
+        ("menu-border", hex(palette.border_strong)),
+        ("menu-selectionBackground", hex(palette.accent)),
+        ("menu-selectionForeground", "#ffffff".to_string()),
+        ("menu-separatorBackground", hex(palette.border)),
+        ("menu-shadow", rgba(0x000000, if dark { 0.36 } else { 0.16 })),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_string(), value))
+    .collect();
+    ferris_sdk::host_runtime::webview::set_host_theme(ferris_sdk::host_runtime::webview::WebviewTheme {
+        kind: if dark { "vscode-dark" } else { "vscode-light" }.to_string(),
+        name: if dark { "BSH Dark" } else { "BSH Light" }.to_string(),
+        variables,
     });
 }
 /// Turn the window's vibrancy material on for dark and off for light.
@@ -1253,5 +1353,37 @@ mod tests {
         let names: Vec<String> = set.themes.iter().map(|t| t.name.to_string()).collect();
         assert!(names.contains(&"BSH Light".to_string()), "{names:?}");
         assert!(names.contains(&"BSH Dark".to_string()), "{names:?}");
+    }
+
+    /// Extension webviews are handed the active palette as `--vscode-*`
+    /// custom properties and a theme-kind class, the way VS Code hands one to
+    /// its own webviews; VisualJJ's views read their colours from both.
+    #[test]
+    fn the_palette_publishes_as_vscode_webview_theme() {
+        let mut palette = Palette::SHIPPED;
+        palette.page = 0x101014;
+        palette.text = 0xE6E6EC;
+        palette.accent = 0x6BA6FF;
+        super::publish_webview_theme(palette);
+        let theme = ferris_sdk::host_runtime::webview::host_theme();
+        assert_eq!(theme.kind, "vscode-dark");
+        assert_eq!(theme.name, "BSH Dark");
+        let value = |name: &str| {
+            theme
+                .variables
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(value("editor-background").as_deref(), Some("#101014"));
+        assert_eq!(value("foreground").as_deref(), Some("#e6e6ec"));
+        assert_eq!(value("focusBorder").as_deref(), Some("#6ba6ff"));
+        assert!(value("scrollbarSlider-background").is_some_and(|v| v.starts_with("rgba(")));
+
+        palette.page = Palette::SHIPPED.page;
+        super::publish_webview_theme(palette);
+        let light = ferris_sdk::host_runtime::webview::host_theme();
+        assert_eq!(light.kind, "vscode-light");
+        assert_eq!(light.name, "BSH Light");
     }
 }

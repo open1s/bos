@@ -64,6 +64,13 @@ impl WorkspaceState {
         self.documents.get(key).map(|doc| doc.version)
     }
 
+    /// The text of an open document, joined with its own line ending.
+    pub(super) fn document_text(&self, key: &str) -> Option<String> {
+        self.documents
+            .get(key)
+            .map(|doc| join_lines(&doc.lines, &doc.eol))
+    }
+
     /// Drop one editor, returning whether it existed.
     pub(super) fn close_editor(&mut self, id: u32) -> bool {
         if self.editors.remove(&id).is_none() {
@@ -493,6 +500,22 @@ pub(super) fn path_from_uri(uri: &Value) -> Option<PathBuf> {
         }
     }
     Some(PathBuf::from(decoded))
+}
+
+/// The path a URI names, relative to the open workspace when it lies inside
+/// it. Virtual schemes (`visualjj-diff`, …) keep the path they carry, which is
+/// the file the comparison is about.
+pub(super) fn display_path(uri: &Value, workspace: Option<&Path>) -> String {
+    let canonical = canonical_uri(uri);
+    let decoded = percent_decode(canonical["path"].as_str().unwrap_or_default());
+    let path = PathBuf::from(&decoded);
+    if let Some(root) = workspace
+        && let Ok(relative) = path.strip_prefix(root)
+        && !relative.as_os_str().is_empty()
+    {
+        return relative.to_string_lossy().replace('\\', "/");
+    }
+    decoded.trim_start_matches('/').to_string()
 }
 
 pub(super) fn canonical_uri(uri: &Value) -> Value {

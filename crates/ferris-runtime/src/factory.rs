@@ -185,7 +185,7 @@ pub fn build(
             #[cfg(unix)]
             {
                 let tools = runtime.descriptors();
-                let contributions = declarative::load_contributions(root, manifest)?;
+                let contributions = runtime.declarative();
                 finish(
                     manifest.id().as_str(),
                     Arc::new(runtime),

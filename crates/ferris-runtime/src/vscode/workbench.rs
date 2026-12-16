@@ -13,8 +13,13 @@
 use super::workspace::rpc_error;
 use super::*;
 
+use crate::editor::{EditorDiff, EditorDiffFile, EditorDocument};
+
 /// Contributed commands may run for a while; the host loop keeps pumping.
 const FORWARDED_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The most comparisons one multi-diff request carries to the host.
+const MAX_MULTI_DIFF_FILES: usize = 500;
 
 /// Which command ids this runtime can run itself.
 ///
@@ -26,18 +31,25 @@ pub(super) enum WorkbenchCommand {
     Open,
     OpenWith,
     Diff,
+    Changes,
+    MultiDiff,
     SaveAll,
     PickWorkspaceFolder,
     Forward,
 }
 
 impl WorkbenchCommand {
+    /// The extension host serves the public API commands itself and rewrites
+    /// them to the workbench ids (`vscode.diff` becomes `_workbench.diff`)
+    /// before calling `$executeCommand`, so both spellings arrive here.
     pub(super) fn parse(command: &str) -> Self {
         match command {
-            "setContext" => Self::SetContext,
-            "vscode.open" => Self::Open,
-            "vscode.openWith" => Self::OpenWith,
-            "vscode.diff" => Self::Diff,
+            "setContext" | "_setContext" => Self::SetContext,
+            "vscode.open" | "_workbench.open" => Self::Open,
+            "vscode.openWith" | "_workbench.openWith" => Self::OpenWith,
+            "vscode.diff" | "_workbench.diff" => Self::Diff,
+            "vscode.changes" | "_workbench.changes" => Self::Changes,
+            "_workbench.openMultiDiffEditor" => Self::MultiDiff,
             "workbench.action.files.saveAll" => Self::SaveAll,
             "_workbench.pickWorkspaceFolder" => Self::PickWorkspaceFolder,
             _ => Self::Forward,
@@ -63,9 +75,78 @@ impl ContextKeys {
     pub(super) fn keys(&self) -> impl Iterator<Item = &String> {
         self.values.keys()
     }
+
+    /// The keys and their values as one JSON object, for a reader that needs
+    /// the whole context at once, such as a webview context menu.
+    pub(super) fn snapshot(&self) -> Value {
+        Value::Object(
+            self.values
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        )
+    }
 }
 
 impl Session {
+    /// Read one side of a comparison: open the URI so the extension resolves
+    /// its content provider, then hand back the text that came out.
+    fn editor_document(&mut self, uri: &Value) -> Result<EditorDocument, Value> {
+        let key = self.open_document(uri)?;
+        let text = self.workspace_state.document_text(&key).unwrap_or_default();
+        Ok(EditorDocument {
+            label: workspace::display_path(uri, self.workspace.as_deref()),
+            text,
+        })
+    }
+
+    /// One comparison from the two URIs a diff command named. A side left out
+    /// is the absent file: `/dev/null` on that end of the patch.
+    fn editor_diff_file(
+        &mut self,
+        original: Option<&Value>,
+        modified: Option<&Value>,
+    ) -> Result<EditorDiffFile, Value> {
+        let present = |uri: Option<&Value>| uri.filter(|uri| !uri.is_null()).cloned();
+        let original = present(original);
+        let modified = present(modified);
+        let path = modified
+            .as_ref()
+            .or(original.as_ref())
+            .map(|uri| workspace::display_path(uri, self.workspace.as_deref()))
+            .unwrap_or_default();
+        let original = match original {
+            Some(uri) => Some(self.editor_document(&uri)?),
+            None => None,
+        };
+        let modified = match modified {
+            Some(uri) => Some(self.editor_document(&uri)?),
+            None => None,
+        };
+        Ok(EditorDiffFile {
+            path,
+            original,
+            modified,
+        })
+    }
+
+    /// Queue one diff for the host to show. An empty request is not a diff.
+    fn queue_editor_diff(&mut self, title: Option<&Value>, files: Vec<EditorDiffFile>) {
+        if files.is_empty() {
+            return;
+        }
+        let title = title
+            .and_then(Value::as_str)
+            .filter(|title| !title.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| files[0].path.clone());
+        let diff = EditorDiff { title, files };
+        match self.editor_diffs.lock() {
+            Ok(mut queued) => queued.push(diff),
+            Err(_) => log::warn!("the editor diff queue was poisoned"),
+        }
+    }
+
     /// Run one workbench command on behalf of the extension host.
     pub(super) fn execute_workbench_command(
         &mut self,
@@ -107,9 +188,42 @@ impl Session {
                 Ok(Reply::Empty)
             }
             WorkbenchCommand::Diff => {
-                for uri in args.iter().take(2) {
-                    self.open_document(uri)?;
+                let (Some(left), Some(right)) = (args.first(), args.get(1)) else {
+                    return Err(rpc_error("vscode.diff needs two resources"));
+                };
+                let file = self.editor_diff_file(Some(left), Some(right))?;
+                self.queue_editor_diff(args.get(2), vec![file]);
+                Ok(Reply::Empty)
+            }
+            WorkbenchCommand::Changes => {
+                let (Some(title), Some(resources)) = (args.first(), args.get(1)) else {
+                    return Err(rpc_error("vscode.changes needs a title and a resource list"));
+                };
+                let resources = resources.as_array().cloned().unwrap_or_default();
+                let mut files = Vec::new();
+                for resource in resources.iter().take(MAX_MULTI_DIFF_FILES) {
+                    // `[label, original, modified]`, either side absent for an
+                    // added or a removed file.
+                    let entries = resource.as_array().cloned().unwrap_or_default();
+                    let mut file = self.editor_diff_file(entries.get(1), entries.get(2))?;
+                    if let Some(label) = entries.first().filter(|label| !label.is_null()) {
+                        file.path = workspace::display_path(label, self.workspace.as_deref());
+                    }
+                    files.push(file);
                 }
+                self.queue_editor_diff(Some(title), files);
+                Ok(Reply::Empty)
+            }
+            WorkbenchCommand::MultiDiff => {
+                let options = args.first().cloned().unwrap_or(Value::Null);
+                let resources = options["resources"].as_array().cloned().unwrap_or_default();
+                let mut files = Vec::new();
+                for resource in resources.iter().take(MAX_MULTI_DIFF_FILES) {
+                    files.push(
+                        self.editor_diff_file(resource.get("originalUri"), resource.get("modifiedUri"))?,
+                    );
+                }
+                self.queue_editor_diff(options.get("title"), files);
                 Ok(Reply::Empty)
             }
             WorkbenchCommand::SaveAll => self.save_all_documents(),
@@ -180,6 +294,14 @@ mod tests {
             ("vscode.open", WorkbenchCommand::Open),
             ("vscode.openWith", WorkbenchCommand::OpenWith),
             ("vscode.diff", WorkbenchCommand::Diff),
+            ("vscode.changes", WorkbenchCommand::Changes),
+            // The ids the extension host rewrites those API commands to.
+            ("_setContext", WorkbenchCommand::SetContext),
+            ("_workbench.open", WorkbenchCommand::Open),
+            ("_workbench.openWith", WorkbenchCommand::OpenWith),
+            ("_workbench.diff", WorkbenchCommand::Diff),
+            ("_workbench.changes", WorkbenchCommand::Changes),
+            ("_workbench.openMultiDiffEditor", WorkbenchCommand::MultiDiff),
             ("workbench.action.files.saveAll", WorkbenchCommand::SaveAll),
             (
                 "_workbench.pickWorkspaceFolder",

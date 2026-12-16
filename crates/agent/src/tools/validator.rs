@@ -39,6 +39,11 @@ fn validate_object(schema: &serde_json::Value, args: &serde_json::Value) -> Resu
     let properties = schema.get("properties").and_then(|p| p.as_object());
     if schema.get("additionalProperties") == Some(&serde_json::Value::Bool(false)) {
         for field_name in args_obj.keys() {
+            // Framework metadata is injected beside the model's arguments, not
+            // declared by the tool's schema.
+            if react::tool::is_framework_metadata_key(field_name) {
+                continue;
+            }
             if !properties.is_some_and(|props| props.contains_key(field_name)) {
                 return Err(ToolError::invalid_field(field_name, "is not declared"));
             }
@@ -352,6 +357,31 @@ mod tests {
         let result = validate_args(&schema, &args);
         let error = result.expect_err("the third item is not a string");
         assert_eq!(error.field(), Some("items[1]"), "{error:?}");
+    }
+
+    /// The engine injects `__call_id__` beside the model's arguments, so a
+    /// strict schema must accept it while still refusing unknown model fields.
+    #[test]
+    fn framework_metadata_is_not_an_undeclared_field() {
+        let schema = json!({
+            "type": "object",
+            "properties": { "path": {"type": "string"} },
+            "required": ["path"],
+            "additionalProperties": false
+        });
+        assert!(
+            validate_args(
+                &schema,
+                &json!({"path": "a", react::tool::CALL_ID_ARG: "call-1"})
+            )
+            .is_ok()
+        );
+        let error = validate_args(
+            &schema,
+            &json!({"path": "a", react::tool::CALL_ID_ARG: "call-1", "extra": true}),
+        )
+        .expect_err("unknown model fields are still refused");
+        assert_eq!(error.field(), Some("extra"), "{error:?}");
     }
 
     /// A field-level rejection names the argument, so the model can repair

@@ -37,6 +37,10 @@ pub(super) const MAIN_THREAD_URLS: u8 = 48;
 pub(super) const MAIN_THREAD_FILE_SYSTEM_EVENTS: u8 = 53;
 pub(super) const MAIN_THREAD_POWER: u8 = 60;
 
+/// How long a `$download` request may take before it is refused; the extension
+/// host blocks on the reply, so a silent socket cannot be waited on forever.
+const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 impl Session {
     /// Dispatch the surfaces this runtime owns outside documents and workspace.
     pub(super) fn handle_surface_rpc(
@@ -163,7 +167,16 @@ impl Session {
         let Some(path) = path_from_uri(&target) else {
             return Err(rpc_error("download target must be a file URI"));
         };
-        let response = reqwest::blocking::get(url)
+        // A download the extension host waits on must end even when the socket
+        // stops answering, so the client carries connect and transfer deadlines.
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(DOWNLOAD_TIMEOUT)
+            .timeout(DOWNLOAD_TIMEOUT)
+            .build()
+            .map_err(|error| rpc_error(format!("download {url} failed: {error}")))?;
+        let response = client
+            .get(url)
+            .send()
             .map_err(|error| rpc_error(format!("download {url} failed: {error}")))?;
         if !response.status().is_success() {
             return Err(rpc_error(format!(

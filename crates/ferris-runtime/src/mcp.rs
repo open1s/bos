@@ -1313,6 +1313,12 @@ impl McpCore {
             return Err(self.cancellation_error());
         }
         let wire = self.wire_name(name);
+        // Engine-injected call metadata is framework state; third-party MCP
+        // servers must only receive the arguments the model supplied.
+        let mut arguments = arguments;
+        if let Some(map) = arguments.as_object_mut() {
+            map.remove("__call_id__");
+        }
         let mut guard = self.session.lock().map_err(|_| ExtensionError::Corrupt {
             path: self.root.clone(),
             message: "MCP session lock is poisoned".to_string(),
@@ -1974,8 +1980,15 @@ required = ["process.execute"]
             5000,
         );
         let (sender, mut receiver) = tokio::sync::mpsc::channel(32);
+        // `__call_id__` is injected by the ReAct engine beside the model's
+        // arguments; the MCP server's echo must not see it.
         let result = runtime
-            .call_tool_progress("echo", serde_json::json!({"x": 1}), &context, Some(sender))
+            .call_tool_progress(
+                "echo",
+                serde_json::json!({"x": 1, "__call_id__": "call-1"}),
+                &context,
+                Some(sender),
+            )
             .await
             .expect("call");
         assert_eq!(result.to_value(), serde_json::json!("{\"x\": 1}"));

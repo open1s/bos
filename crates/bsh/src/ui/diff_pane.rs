@@ -389,6 +389,37 @@ fn added_file_patch(label: &str, bytes: &[u8]) -> Option<String> {
     patch_for(label, &changes)
 }
 /// Build a unified diff from a change a tool request described.
+/// Build the comparison patch for a diff an extension asked the workbench to
+/// open (`vscode.diff`). The host queued both texts rather than a patch, so the
+/// unified diff is made here; a side the request did not carry is `/dev/null`
+/// on that end, and a file whose two sides agree is left out because comparing
+/// a file with itself shows nothing.
+pub(crate) fn extension_patch(
+    diff: &ferris_sdk::host_runtime::editor::EditorDiff,
+) -> String {
+    let mut patch = String::new();
+    for file in &diff.files {
+        let old = file.original.as_ref().map(|side| side.text.as_str()).unwrap_or("");
+        let new = file.modified.as_ref().map(|side| side.text.as_str()).unwrap_or("");
+        if old == new {
+            continue;
+        }
+        let old_label = match &file.original {
+            Some(_) => format!("a/{}", file.path),
+            None => "/dev/null".to_string(),
+        };
+        let new_label = match &file.modified {
+            Some(_) => format!("b/{}", file.path),
+            None => "/dev/null".to_string(),
+        };
+        let text = similar::TextDiff::from_lines(old, new);
+        let mut unified = text.unified_diff();
+        unified.header(&old_label, &new_label).context_radius(3);
+        patch.push_str(&unified.to_string());
+    }
+    patch
+}
+
 pub(crate) fn patch_for(path: &str, changes: &[(char, String)]) -> Option<String> {
     if changes.is_empty() {
         return None;
@@ -1099,6 +1130,49 @@ two"}"#,
         assert_eq!(files.len(), 1, "one file, two edits");
         assert_eq!(files[0].deleted, 2);
         assert_eq!(files[0].added, 2);
+    }
+
+    /// A `vscode.diff` request arrives as two texts, not as a patch, and the
+    /// pane still shows it because the patch is built from the sides first.
+    #[test]
+    fn an_extension_diff_request_becomes_a_parseable_patch() {
+        use ferris_sdk::host_runtime::editor::{EditorDiff, EditorDiffFile, EditorDocument};
+        let side = |text: &str| EditorDocument {
+            label: "side".to_string(),
+            text: text.to_string(),
+        };
+        let diff = EditorDiff {
+            title: "Before -> After".to_string(),
+            files: vec![
+                EditorDiffFile {
+                    path: "src/a.rs".to_string(),
+                    original: Some(side("one\ntwo\n")),
+                    modified: Some(side("one\nthree\n")),
+                },
+                EditorDiffFile {
+                    path: "src/b.rs".to_string(),
+                    original: None,
+                    modified: Some(side("new\n")),
+                },
+                // Equal sides are not a comparison and stay out of the patch.
+                EditorDiffFile {
+                    path: "src/c.rs".to_string(),
+                    original: Some(side("same\n")),
+                    modified: Some(side("same\n")),
+                },
+            ],
+        };
+        let patch = super::extension_patch(&diff);
+        let files = DiffFile::parse(&patch).unwrap_or_else(|error| panic!("{error}: {patch}"));
+        assert_eq!(files.len(), 2, "{patch}");
+        assert_eq!(files[0].path().as_ref(), "src/a.rs");
+        assert_eq!(files[0].additions(), 1);
+        assert_eq!(files[0].deletions(), 1);
+        assert_eq!(files[1].path().as_ref(), "src/b.rs");
+        assert!(
+            files[1].original_path().is_none(),
+            "an added file has no before-image: {patch}"
+        );
     }
 
     #[test]

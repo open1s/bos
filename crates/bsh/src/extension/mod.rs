@@ -105,11 +105,13 @@ pub(crate) fn store_root(settings: &crate::settings::Settings) -> std::path::Pat
     host::extension_root(settings)
 }
 pub(crate) mod market;
+pub(crate) mod vscode_market;
 
 pub(crate) use ferris_sdk::events::topics;
 pub(crate) use host::{
     CommandSurface, activate, approve_process, cached_commands, grant_required,
-    install_with_fibers, launch_surfaces, live_panel, panels, publish, statuses, themes, uninstall,
+    install_with_fibers, launch_surfaces, live_panel, panel_epoch, panels, publish, statuses,
+    take_editor_diffs, themes, uninstall,
 };
 
 /// Run the developer CLI and return the process exit code.

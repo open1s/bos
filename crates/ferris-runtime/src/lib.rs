@@ -12,6 +12,7 @@ pub use contract::*;
 pub mod cordis;
 #[cfg(feature = "declarative")]
 pub mod declarative;
+pub mod editor;
 #[cfg(feature = "extism")]
 pub mod extism;
 pub mod hook;
@@ -24,6 +25,8 @@ mod resolve;
 pub mod surface_runtime;
 #[cfg(unix)]
 pub mod vscode;
+#[cfg(unix)]
+pub mod webview;
 #[cfg(all(test, windows))]
 mod windows_job;
 

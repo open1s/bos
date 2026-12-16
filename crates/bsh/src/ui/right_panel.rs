@@ -5520,6 +5520,32 @@ impl Shell {
         }
     }
 
+    /// Whether an extension tab's native webview belongs on screen this frame:
+    /// the tab is the body on screen, the column is open, and nothing covers it.
+    pub(crate) fn extension_webview_wanted(&self, panel_id: &str) -> bool {
+        self.right.open
+            && !self.right.catalog_open
+            && self.right.active_extension.as_deref() == Some(panel_id)
+            && self.state.overlay == crate::state::Overlay::None
+            && self.image_lightbox.is_none()
+    }
+
+    /// Take every extension tab's native webview off the window except the one
+    /// on screen. The native view is not part of GPUI's paint, so a tab that
+    /// stops rendering leaves its view over the pane that replaced it.
+    pub(crate) fn sync_extension_webviews(&mut self, cx: &mut Context<Self>) {
+        let views: Vec<(String, Entity<crate::ui::extension_panel::ExtensionPanelView>)> = self
+            .right
+            .extension_tabs
+            .iter()
+            .map(|(id, view)| (id.clone(), view.clone()))
+            .collect();
+        for (id, view) in views {
+            let wanted = self.extension_webview_wanted(&id);
+            view.update(cx, |view, cx| view.set_visible(wanted, cx));
+        }
+    }
+
     /// What the pane says when there is no shell to draw.
     pub(crate) fn terminal_status_text(&self, running: bool) -> Option<(String, bool)> {
         let terminal = self.right.terminal.as_ref()?;
@@ -6329,7 +6355,7 @@ impl Shell {
             )
             .on_click(cx.listener(move |this, _event, window, cx| {
                 this.clear_right_search(window, cx);
-                this.open_extension_panel_tab(&click_id, window, cx);
+                this.open_extension_panel_tab(&click_id, cx);
             }))
     }
 
@@ -8603,12 +8629,7 @@ impl Shell {
     }
 
     /// Open an extension panel as its own dedicated tab in the strip.
-    pub(crate) fn open_extension_panel_tab(
-        &mut self,
-        panel_id: &str,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn open_extension_panel_tab(&mut self, panel_id: &str, cx: &mut Context<Self>) {
         // Prefer the live host's surface; the cached mount view is the
         // fallback when no host is open.
         let surface = crate::extension::live_panel(panel_id).or_else(|| {
@@ -11208,6 +11229,28 @@ impl Shell {
                 .collect();
         }
         self.show_comparison(rel.to_path_buf(), parsed, source, cx);
+    }
+
+    /// Open the comparisons extension views asked the workbench for
+    /// (`vscode.diff`). The host fills the queue off the UI thread; each entry
+    /// carries both texts, which the comparison pane takes as a patch.
+    pub(crate) fn open_extension_diffs(&mut self, cx: &mut Context<Self>) {
+        for diff in crate::extension::take_editor_diffs() {
+            let patch = diff_pane::extension_patch(&diff);
+            log::debug!(target: "bsh::extension", "opening extension diff '{}' ({} file(s), patch {} bytes)", diff.title, diff.files.len(), patch.len());
+            if patch.is_empty() {
+                continue;
+            }
+            let title = if diff.title.is_empty() {
+                diff.files
+                    .first()
+                    .map(|file| file.path.clone())
+                    .unwrap_or_default()
+            } else {
+                diff.title.clone()
+            };
+            self.open_diff_text(&title, &patch, cx);
+        }
     }
 
     /// Open a comparison that was built rather than read from a file.

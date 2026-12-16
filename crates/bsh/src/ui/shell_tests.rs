@@ -12177,6 +12177,10 @@ fn the_plugin_keys_resolve_in_both_locales() {
         "settings.pluginListHint",
         "settings.marketIntro",
         "settings.marketLocalOnly",
+        "settings.marketTabBsh",
+        "settings.marketTabVscode",
+        "settings.marketVscodeIdle",
+        "settings.marketVscodeSearching",
         "settings.marketApplyHint",
         "settings.marketRefresh",
         "settings.marketSearch",
@@ -27686,6 +27690,91 @@ fn the_terminal_surface_steps_aside_for_another_tab_or_an_overlay(cx: &mut TestA
     );
 }
 
+/// An extension tab's native webview follows the same rule as the terminal's
+/// surface: only the tab that is the body on screen keeps it, so a switch to
+/// another pane does not leave it floating over the pane that replaced it.
+#[gpui::test]
+fn an_extension_webview_steps_aside_for_another_tab_or_an_overlay(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let state = state_with_workspace_tree("extension-webview-presence");
+        let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+        Harness { shell }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+    let panel_id = "visualjj.timeline";
+
+    cx.update(|_, cx| {
+        shell.update(cx, |this, cx| {
+            this.right.open = true;
+            this.right.tab = None;
+            this.right.active_extension = Some(panel_id.to_string());
+            cx.notify();
+        });
+    });
+    assert!(
+        cx.update(|_, cx| shell.read(cx).extension_webview_wanted(panel_id)),
+        "the panel is open on the extension tab"
+    );
+
+    // The settings dialog is drawn in-window and would sit under the view.
+    cx.update(|_, cx| {
+        shell.update(cx, |this, cx| {
+            this.state.overlay = crate::state::Overlay::Settings;
+            cx.notify();
+        });
+    });
+    assert!(
+        !cx.update(|_, cx| shell.read(cx).extension_webview_wanted(panel_id)),
+        "an overlay takes the view down"
+    );
+    cx.update(|_, cx| {
+        shell.update(cx, |this, cx| {
+            this.state.overlay = crate::state::Overlay::None;
+            cx.notify();
+        });
+    });
+    assert!(
+        cx.update(|_, cx| shell.read(cx).extension_webview_wanted(panel_id)),
+        "and the view comes back with the overlay gone"
+    );
+
+    // Another tab in the body, a catalogue over it, and a closed panel hide it.
+    cx.update(|_, cx| {
+        shell.update(cx, |this, cx| {
+            this.show_right_tab(crate::ui::right_panel::RightTab::Files, cx);
+        });
+    });
+    assert!(
+        !cx.update(|_, cx| shell.read(cx).extension_webview_wanted(panel_id)),
+        "the Files tab owns the body"
+    );
+    cx.update(|_, cx| {
+        shell.update(cx, |this, cx| {
+            this.right.tab = None;
+            this.right.active_extension = Some(panel_id.to_string());
+            this.right.catalog_open = true;
+            cx.notify();
+        });
+    });
+    assert!(
+        !cx.update(|_, cx| shell.read(cx).extension_webview_wanted(panel_id)),
+        "the catalogue covers the body"
+    );
+    cx.update(|_, cx| {
+        shell.update(cx, |this, cx| {
+            this.right.catalog_open = false;
+            this.right.open = false;
+            cx.notify();
+        });
+    });
+    assert!(
+        !cx.update(|_, cx| shell.read(cx).extension_webview_wanted(panel_id)),
+        "a closed panel has no body"
+    );
+}
+
 /// A scratch session directory no other test shares.
 fn paging_scratch(label: &str) -> std::path::PathBuf {
     let dir = scratch_home(label);
@@ -37866,6 +37955,8 @@ fn the_market_search_narrows_the_git_provider(cx: &mut TestAppContext) {
                     description: "A minimal declarative BSH extension".to_string(),
                     path: "hello".to_string(),
                     hash: None,
+                    kind: None,
+                    vsix: None,
                 },
                 MarketEntry {
                     id: "com.example.computer-use".to_string(),
@@ -37874,6 +37965,8 @@ fn the_market_search_narrows_the_git_provider(cx: &mut TestAppContext) {
                     description: "Real macOS screen tools".to_string(),
                     path: "computer-use".to_string(),
                     hash: None,
+                    kind: None,
+                    vsix: None,
                 },
             ]);
             shell
@@ -38016,6 +38109,127 @@ fn the_market_search_narrows_the_git_provider(cx: &mut TestAppContext) {
         "and the whole list returns"
     );
 }
+
+/// The Market tab keeps BSH's own market and the VS Code marketplace on
+/// separate source tabs: each pane shows only its provider's source and rows.
+#[gpui::test]
+fn the_market_tabs_split_bsh_and_vscode_sources(cx: &mut TestAppContext) {
+    use super::settings::section_index;
+    use crate::extension::market::{MarketEntry, MarketKind};
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let state = AppState::with_store(scratch_store("extension-market-tabs"));
+        let section = section_index("extensions").expect("the extensions index");
+        let shell = cx.new(|cx| {
+            let mut shell = Shell::build_for_test(window, Some(section), state, cx);
+            shell.extensions_tab = 4;
+            // A seeded cache keeps the pane off the network.
+            shell.extension_market = Some(vec![MarketEntry {
+                id: "com.example.hello".to_string(),
+                name: "Hello".to_string(),
+                version: "1.0.0".to_string(),
+                description: "A minimal declarative BSH extension".to_string(),
+                path: "hello".to_string(),
+                hash: None,
+                kind: None,
+                vsix: None,
+            }]);
+            shell
+        });
+        Harness { shell }
+    });
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("extension-market-tab-bsh").is_some()
+            && cx.debug_bounds("extension-market-tab-vscode").is_some(),
+        "the Market tab offers both sources"
+    );
+    assert!(
+        cx.debug_bounds("extension-market-url").is_some(),
+        "the BSH tab opens first and shows its Git source"
+    );
+    assert!(
+        cx.debug_bounds("extension-market-com.example.hello")
+            .is_some(),
+        "the BSH tab lists the Git index"
+    );
+    assert!(
+        cx.debug_bounds("extension-market-vscode-source").is_none(),
+        "the gallery source belongs to its own tab"
+    );
+
+    // Typing on the BSH tab filters the local index and never asks the gallery.
+    set_market_query(&shell, cx, "visual");
+    assert_eq!(
+        cx.update(|_, cx| shell.read(cx).extension_market_vscode_pending.clone()),
+        None,
+        "the BSH tab does not query the VS Code marketplace"
+    );
+    assert!(
+        cx.debug_bounds("extension-market-empty-settings.marketNoMatches")
+            .is_some(),
+        "an unmatched search on the BSH tab says so"
+    );
+
+    // The gallery's rows are kept under the text that earned them, so seeding
+    // the answer keeps this test off the network.
+    cx.update(|_, cx| {
+        shell.update(cx, |shell, _| {
+            shell.extension_market_vscode = Some(vec![MarketEntry {
+                id: "visualjj.visualjj".to_string(),
+                name: "VisualJJ".to_string(),
+                version: "0.38.1".to_string(),
+                description: "Jujutsu GUI".to_string(),
+                path: String::new(),
+                hash: None,
+                kind: Some(MarketKind::Vscode),
+                vsix: Some("https://example.invalid/visualjj.vsix".to_string()),
+            }]);
+            shell.extension_market_vscode_answered = Some("visual".to_string());
+        });
+    });
+    let tab = cx
+        .debug_bounds("extension-market-tab-vscode")
+        .expect("the VS Code tab draws");
+    cx.simulate_click(tab.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("extension-market-vscode-source").is_some(),
+        "the VS Code tab names the gallery it searches"
+    );
+    assert!(
+        cx.debug_bounds("extension-market-url").is_none(),
+        "the Git source row belongs to the BSH tab"
+    );
+    assert!(
+        cx.debug_bounds("extension-market-visualjj.visualjj")
+            .is_some(),
+        "the VS Code tab lists the gallery's answer"
+    );
+    assert!(
+        cx.debug_bounds("extension-market-com.example.hello")
+            .is_none(),
+        "and not a Git index row"
+    );
+
+    let tab = cx
+        .debug_bounds("extension-market-tab-bsh")
+        .expect("the BSH tab draws");
+    cx.simulate_click(tab.center(), Modifiers::default());
+    set_market_query(&shell, cx, "");
+    assert!(
+        cx.debug_bounds("extension-market-com.example.hello")
+            .is_some(),
+        "returning to the BSH tab restores its index"
+    );
+    assert!(
+        cx.debug_bounds("extension-market-visualjj.visualjj")
+            .is_none(),
+        "and drops the gallery's rows"
+    );
+}
+
 /// A provider that advertises one entry per release still draws one row, and
 /// the version choice lives on that row instead of becoming a second row.
 #[gpui::test]
@@ -38036,6 +38250,8 @@ fn the_market_groups_one_extension_under_one_row(cx: &mut TestAppContext) {
                 description: "Ship extensions".to_string(),
                 path: format!("packages/com.example.devkit/{version}"),
                 hash: None,
+                kind: None,
+                vsix: None,
             };
             shell.extension_market = Some(vec![entry("1.1.0"), entry("2.0.0")]);
             shell
@@ -38103,6 +38319,8 @@ fn the_market_offers_use_for_an_installed_inactive_version(cx: &mut TestAppConte
                 description: "Ship extensions".to_string(),
                 path: format!("packages/com.example.devkit/{version}"),
                 hash: None,
+                kind: None,
+                vsix: None,
             };
             shell.extension_market = Some(vec![entry("1.1.0"), entry("2.0.0")]);
             shell.extension_statuses = Some(vec![ExtensionStatus {

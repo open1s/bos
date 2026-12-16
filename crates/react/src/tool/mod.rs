@@ -22,3 +22,29 @@ pub use error::{ToolError, ToolErrorCode};
 pub use metadata::ToolMetadata;
 pub use registry::{FnTool, Tool, ToolRegistry};
 pub use result::{ToolContinuation, ToolErrorInfo, ToolResult, ToolStatus};
+
+use serde_json::Value;
+
+/// Argument key the ReAct engine injects to bind a call to its model-facing
+/// call id. It is framework metadata, not a tool argument: tools may read it,
+/// but validators, session history, and outbound MCP payloads must not treat
+/// it as model-supplied input.
+pub const CALL_ID_ARG: &str = "__call_id__";
+
+/// Whether an argument key belongs to the framework metadata channel.
+pub fn is_framework_metadata_key(key: &str) -> bool {
+    key == CALL_ID_ARG
+}
+
+/// Drop framework metadata keys from an argument object in place.
+pub fn strip_framework_metadata(args: &mut Value) {
+    if let Some(map) = args.as_object_mut() {
+        map.retain(|key, _| !is_framework_metadata_key(key));
+    }
+}
+
+/// A copy of `args` with framework metadata keys removed.
+pub fn without_framework_metadata(mut args: Value) -> Value {
+    strip_framework_metadata(&mut args);
+    args
+}

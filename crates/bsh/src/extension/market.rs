@@ -29,6 +29,26 @@ pub(crate) fn configured_url(settings: &crate::settings::Settings) -> String {
     }
 }
 
+/// The package kind a market entry advertises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum MarketKind {
+    /// A native Ferris package carrying `extension.toml`.
+    Ferris,
+    /// A VS Code extension carrying `package.json`.
+    Vscode,
+}
+
+impl MarketKind {
+    /// The short label the market surfaces show.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            MarketKind::Ferris => "ferris",
+            MarketKind::Vscode => "vscode",
+        }
+    }
+}
+
 /// One package advertised by the provider.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct MarketEntry {
@@ -46,6 +66,31 @@ pub(crate) struct MarketEntry {
     /// Optional SHA-256 of the package directory.
     #[serde(default)]
     pub(crate) hash: Option<String>,
+    /// The package kind. When absent the host detects it from the checkout:
+    /// `extension.toml` means Ferris, `package.json` means VS Code.
+    #[serde(default)]
+    pub(crate) kind: Option<MarketKind>,
+    /// The VSIX archive of an entry that comes from the VS Code marketplace.
+    ///
+    /// Never read from an index: a Git index installs from its checkout, and
+    /// only the gallery provider sets this, so an index cannot point the
+    /// installer at an arbitrary URL.
+    #[serde(skip)]
+    pub(crate) vsix: Option<String>,
+}
+
+/// The kind one entry resolves to: the index's declaration when it carries
+/// one, else what the checkout's manifest files say.
+pub(crate) fn detect_kind(checkout: &Path, entry: &MarketEntry) -> MarketKind {
+    if let Some(kind) = entry.kind {
+        return kind;
+    }
+    let source = checkout.join(&entry.path);
+    if source.join("package.json").is_file() && !source.join("extension.toml").is_file() {
+        MarketKind::Vscode
+    } else {
+        MarketKind::Ferris
+    }
 }
 
 /// The provider's index document.
@@ -339,13 +384,35 @@ impl GitMarket {
     ) -> Result<ferris_sdk::package::Package, ExtensionError> {
         validate_entry(entry, &self.cache.join("index.json"))?;
         let source = self.cache.join(&entry.path);
-        if !source.join("extension.toml").is_file() {
+        let kind = detect_kind(&self.cache, entry);
+        let has_toml = source.join("extension.toml").is_file();
+        let has_package = source.join("package.json").is_file();
+        if !has_toml && !has_package {
+            let expected = match kind {
+                MarketKind::Ferris => "extension.toml",
+                MarketKind::Vscode => "package.json",
+            };
             return Err(ExtensionError::Manifest {
                 path: source,
-                message: format!("market entry {} has no extension.toml", entry.id),
+                message: format!("market entry {} has no {expected}", entry.id),
             });
         }
         let declared = Package::load(&source, ExtensionSource::Development, TrustLevel::Community)?;
+        let loaded_kind =
+            if declared.manifest.runtime.kind == ferris_sdk::types::RuntimeKind::Vscode {
+                MarketKind::Vscode
+            } else {
+                MarketKind::Ferris
+            };
+        if loaded_kind != kind {
+            return Err(ExtensionError::Manifest {
+                path: source,
+                message: format!(
+                    "market entry {} advertises {:?} but its package is {:?}",
+                    entry.id, kind, loaded_kind
+                ),
+            });
+        }
         if declared.id().as_str() != entry.id || declared.version() != entry.version {
             return Err(ExtensionError::Manifest {
                 path: source,
@@ -440,6 +507,8 @@ mod tests {
             description: String::new(),
             path: format!("packages/{id}/{version}"),
             hash: None,
+            kind: None,
+            vsix: None,
         }
     }
 
@@ -597,6 +666,8 @@ id = "echo"
             description: String::new(),
             path: "packages/com.example.hello/1.0.0".to_string(),
             hash: Some(committed.clone()),
+            kind: None,
+            vsix: None,
         };
 
         let store = ExtensionStore::open(root.join("store-a")).expect("store");
@@ -625,6 +696,125 @@ id = "echo"
             .to_string();
         assert!(error.contains(&"0".repeat(64)), "{error}");
         assert!(error.contains(&committed), "{error}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn vscode_package_json() -> String {
+        r#"{
+            "publisher": "example",
+            "name": "hello-vscode",
+            "version": "1.0.0",
+            "displayName": "Hello VS Code",
+            "description": "A market VS Code fixture",
+            "main": "./extension.js",
+            "engines": { "vscode": "^1.86.0" },
+            "activationEvents": ["onCommand:example.helloVscode"],
+            "contributes": { "commands": [{ "command": "example.helloVscode", "title": "Say Hello" }] }
+        }"#
+        .to_string()
+    }
+
+    #[test]
+    fn a_vscode_entry_installs_and_a_kind_mismatch_is_refused() {
+        let root = std::env::temp_dir().join(format!("bsh-market-vscode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let package = repo
+            .join("packages")
+            .join("example.hello-vscode")
+            .join("1.0.0");
+        std::fs::create_dir_all(&package).expect("package dirs");
+        std::fs::write(package.join("package.json"), vscode_package_json()).expect("manifest");
+        std::fs::write(
+            package.join("extension.js"),
+            "module.exports = { activate() {}, deactivate() {} };\n",
+        )
+        .expect("entry");
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "."]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "seed",
+            ],
+        );
+
+        let committed = package_hash_at_rev(&package, "HEAD").expect("commit hash");
+        let market = GitMarket {
+            cache: repo.clone(),
+            url: "file://test".to_string(),
+            revision: committed.clone(),
+        };
+        let entry = MarketEntry {
+            id: "example.hello-vscode".to_string(),
+            name: "Hello VS Code".to_string(),
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            path: "packages/example.hello-vscode/1.0.0".to_string(),
+            hash: Some(committed.clone()),
+            kind: Some(MarketKind::Vscode),
+            vsix: None,
+        };
+
+        let store = ExtensionStore::open(root.join("store-a")).expect("store");
+        let installed = market
+            .install(&store, &entry)
+            .expect("the vscode entry installs");
+        assert_eq!(installed.id().as_str(), "example.hello-vscode");
+        assert_eq!(
+            installed.manifest.runtime.kind,
+            ferris_sdk::types::RuntimeKind::Vscode,
+            "the installed package keeps the vscode runtime"
+        );
+
+        // An entry that claims the ferris kind while the checkout is a VS Code
+        // package is refused before any bytes are copied.
+        let mut mismatch = entry.clone();
+        mismatch.kind = Some(MarketKind::Ferris);
+        let store = ExtensionStore::open(root.join("store-b")).expect("store");
+        let error = market
+            .install(&store, &mismatch)
+            .expect_err("a kind mismatch is refused")
+            .to_string();
+        assert!(error.contains("advertises"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_kind_is_detected_from_the_checkout_when_the_index_is_silent() {
+        let root = std::env::temp_dir().join(format!("bsh-market-detect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let vscode = root.join("vscode-pkg");
+        std::fs::create_dir_all(&vscode).expect("dirs");
+        std::fs::write(vscode.join("package.json"), "{}").expect("package.json");
+        let ferris = root.join("ferris-pkg");
+        std::fs::create_dir_all(&ferris).expect("dirs");
+        std::fs::write(ferris.join("extension.toml"), "").expect("extension.toml");
+
+        let silent = MarketEntry {
+            id: "com.example.x".to_string(),
+            name: "X".to_string(),
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            path: String::new(),
+            hash: None,
+            kind: None,
+            vsix: None,
+        };
+        let mut vscode_entry = silent.clone();
+        vscode_entry.path = "vscode-pkg".to_string();
+        let mut ferris_entry = silent;
+        ferris_entry.path = "ferris-pkg".to_string();
+        assert_eq!(detect_kind(&root, &vscode_entry), MarketKind::Vscode);
+        assert_eq!(detect_kind(&root, &ferris_entry), MarketKind::Ferris);
 
         let _ = std::fs::remove_dir_all(&root);
     }

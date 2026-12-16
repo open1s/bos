@@ -13,7 +13,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
 use gpui_kit::*;
 
-use crate::extension::host::PanelSurface;
+use crate::extension::host::{PanelSurface, WebviewSpec};
 use crate::i18n::{Lang, tr, tr_args};
 use crate::theme;
 use ferris_sdk::host_runtime::CallContext;
@@ -203,6 +203,26 @@ pub(crate) struct ExtensionPanelView {
     refresh_pending: bool,
     /// How the view finds a panel's surface in the current host generation.
     surface_resolver: SurfaceResolver,
+    /// The native webview rendering a VS Code view panel, once built.
+    webview: Option<Entity<gpui_webview::WebView>>,
+    /// The panel id the webview fields below belong to.
+    webview_panel: Option<String>,
+    /// The extension-host handle of the open page, for disposal.
+    webview_handle: Option<String>,
+    /// The runtime that owns the open page, for disposal on switch.
+    webview_runtime: Option<Arc<dyn ferris_sdk::host_runtime::Runtime>>,
+    /// The loopback URL the page is served at.
+    webview_url: Option<String>,
+    /// Whether the extension host is resolving the view.
+    webview_loading: bool,
+    /// Why the webview could not open, if it failed.
+    webview_error: Option<String>,
+    /// Whether a native webview build is queued for the next frame.
+    webview_pending: bool,
+    /// Whether the open page was created by the extension rather than resolved
+    /// by the host. An extension page outlives the tab that shows it: the
+    /// extension disposes it, so leaving the panel only detaches the view.
+    webview_page_owned: bool,
 }
 
 impl ExtensionPanelView {
@@ -249,6 +269,15 @@ impl ExtensionPanelView {
             refresh_ms,
             refresh_pending: false,
             surface_resolver: Arc::new(crate::extension::live_panel),
+            webview: None,
+            webview_panel: None,
+            webview_handle: None,
+            webview_runtime: None,
+            webview_url: None,
+            webview_loading: false,
+            webview_error: None,
+            webview_pending: false,
+            webview_page_owned: false,
         };
         if let Some(panel) = view.panels.get(selected).cloned()
             && let Some(document) = panel.initial.clone()
@@ -310,6 +339,7 @@ impl ExtensionPanelView {
         if index >= self.panels.len() || index == self.selected {
             return;
         }
+        self.clear_webview();
         self.selected = index;
         self.revision = 0;
         self.host_backed = false;
@@ -382,11 +412,27 @@ impl ExtensionPanelView {
 
     /// Whether this frame should request the runtime's card.
     fn should_fetch(&self) -> bool {
-        !self.attempted && !self.loading
+        !self.attempted
+            && !self.loading
+            && !self
+                .panels
+                .get(self.selected)
+                .is_some_and(|panel| panel.webview.is_some())
     }
 
     /// Fetch the runtime's live card again.
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self
+            .panels
+            .get(self.selected)
+            .is_some_and(|panel| panel.webview.is_some())
+        {
+            // A webview panel reopens from the extension host rather than
+            // serving a declarative card.
+            self.clear_webview();
+            cx.notify();
+            return;
+        }
         self.drilled = false;
         self.error = None;
         self.message = None;
@@ -401,6 +447,13 @@ impl ExtensionPanelView {
     /// reader off a drill-down. Unlike the manual refresh, it leaves the
     /// drilled flag set, so a file diff stays on screen across ticks.
     fn tick_refresh(&mut self, cx: &mut Context<Self>) {
+        if self
+            .panels
+            .get(self.selected)
+            .is_some_and(|panel| panel.webview.is_some())
+        {
+            return;
+        }
         if !self.loading {
             self.attempted = false;
             self.load_with(cx, true);
@@ -573,21 +626,192 @@ impl ExtensionPanelView {
             .panels
             .get(self.selected)
             .map(|panel| panel.panel_id.clone());
+        // A page the extension just created opens the way VS Code reveals one:
+        // the newest page takes the selection, while pages already listed leave
+        // the reader on the panel they chose.
+        let opened = panels
+            .iter()
+            .filter(|panel| matches!(panel.webview, Some(WebviewSpec::Page { .. })))
+            .map(|panel| panel.panel_id.clone())
+            .filter(|id| !self.panels.iter().any(|panel| panel.panel_id == *id))
+            .next_back();
         self.panels = panels;
-        self.selected = selected_id
+        self.selected = opened
             .and_then(|id| self.panels.iter().position(|panel| panel.panel_id == id))
+            .or_else(|| {
+                selected_id.and_then(|id| {
+                    self.panels.iter().position(|panel| panel.panel_id == id)
+                })
+            })
             .unwrap_or_else(|| self.selected.min(self.panels.len().saturating_sub(1)));
         if let Some(panel) = self.panels.get(self.selected).cloned() {
             self.rebind(&panel);
-            self.load_with(cx, true);
+            if panel.webview.is_some() {
+                let same_page = self.webview_panel.as_deref() == Some(panel.panel_id.as_str())
+                    && self
+                        .webview_runtime
+                        .as_ref()
+                        .is_none_or(|runtime| Arc::ptr_eq(runtime, &panel.runtime));
+                if !same_page {
+                    self.clear_webview();
+                }
+            } else {
+                self.clear_webview();
+                self.load_with(cx, true);
+            }
         } else {
             self.selected = 0;
+            self.clear_webview();
             self.document = None;
             self.error = None;
             self.message = None;
             self.loading = false;
             self.attempted = false;
             self.drilled = false;
+        }
+        cx.notify();
+    }
+
+    /// Release the native view and close the extension page that owned it.
+    fn clear_webview(&mut self) {
+        if let (Some(runtime), Some(handle)) =
+            (self.webview_runtime.take(), self.webview_handle.take())
+        {
+            // A host-resolved view belongs to the tab that opened it; a page
+            // the extension created stays open until the extension disposes it.
+            if !self.webview_page_owned {
+                runtime.dispose_webview(&handle);
+            }
+        }
+        self.webview = None;
+        self.webview_panel = None;
+        self.webview_handle = None;
+        self.webview_url = None;
+        self.webview_loading = false;
+        self.webview_error = None;
+        self.webview_pending = false;
+        self.webview_page_owned = false;
+    }
+
+    /// Show or hide the native webview without dropping the loaded page. The
+    /// native view is not part of GPUI's paint, so a view that leaves the
+    /// render tree stays visible over the pane that replaced it until it is
+    /// told to hide, and it has to be told to show again because a hidden
+    /// webview skips its own prepaint.
+    pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let Some(webview) = self.webview.clone() else {
+            return;
+        };
+        if webview.read(cx).visible() == visible {
+            return;
+        }
+        webview.update(cx, |view, _| {
+            let _ = view.set_visible(visible);
+        });
+    }
+
+    /// Ask the extension host to resolve a view panel into a loopback page.
+    fn start_webview(&mut self, panel: &PanelSurface, cx: &mut Context<Self>) {
+        let Some(webview) = panel.webview.clone() else {
+            return;
+        };
+        self.clear_webview();
+        self.webview_panel = Some(panel.panel_id.clone());
+        let stored = panel.clone();
+        let resolve = Arc::clone(&self.surface_resolver);
+        match webview {
+            WebviewSpec::View { view_type } => {
+                self.webview_loading = true;
+                cx.spawn(async move |this, cx| {
+                    // A tab opened before a host rebuild still holds the retired
+                    // generation, which reports only that it is shut down; open
+                    // the page on the live generation instead.
+                    let Some(panel) = live_surface(&stored, &*resolve) else {
+                        let _ = this.update(cx, |this, cx| {
+                            this.webview_loading = false;
+                            this.webview_error = Some("panel is no longer available".to_string());
+                            cx.notify();
+                        });
+                        return;
+                    };
+                    let runtime = Arc::clone(&panel.runtime);
+                    let title = panel.title.clone();
+                    let panel_id = Some(panel.panel_id.clone());
+                    let requested = Arc::clone(&runtime);
+                    let result = crate::extension::run_on_tokio(async move {
+                        requested.open_webview_view(&view_type, &title).await
+                    })
+                    .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.webview_loading = false;
+                        match result {
+                            Ok(surface) => {
+                                this.rebind(&panel);
+                                this.webview_panel = panel_id;
+                                this.webview_runtime = Some(runtime);
+                                this.webview_handle = Some(surface.handle);
+                                this.webview_url = Some(surface.url);
+                            }
+                            Err(error) => {
+                                this.webview_error = Some(error.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            WebviewSpec::Page { handle, url } => {
+                self.webview_runtime = Some(Arc::clone(&panel.runtime));
+                self.webview_handle = Some(handle);
+                self.webview_url = Some(url);
+                self.webview_page_owned = true;
+            }
+        }
+    }
+
+    /// Queue the native view build for the next deferred frame.
+    fn ensure_webview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cfg!(test)
+            || self.webview.is_some()
+            || self.webview_pending
+            || self.webview_url.is_none()
+        {
+            return;
+        }
+        self.webview_pending = true;
+        let view = cx.entity();
+        window.defer(cx, move |window, cx| {
+            view.update(cx, |this, cx| this.build_webview(window, cx));
+        });
+    }
+
+    /// Attach the native webview to the loopback URL of the open page.
+    fn build_webview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.webview_pending = false;
+        if self.webview.is_some() {
+            return;
+        }
+        let Some(url) = self.webview_url.clone() else {
+            return;
+        };
+        let user_agent = if cfg!(target_os = "macos") {
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+        } else if cfg!(target_os = "windows") {
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        } else {
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        };
+        let builder = wry::WebViewBuilder::new().with_user_agent(user_agent);
+        match gpui_webview::WebView::build(builder, window, cx) {
+            Ok(view) => {
+                let entity = cx.new(|_| view);
+                entity.update(cx, |view, _| view.load_url(&url));
+                self.webview = Some(entity);
+            }
+            Err(error) => {
+                self.webview_error = Some(format!("the webview could not be created: {error}"));
+            }
         }
         cx.notify();
     }
@@ -614,6 +838,9 @@ impl ExtensionPanelView {
         let Some(panel) = self.panels.get(self.selected).cloned() else {
             return;
         };
+        if panel.webview.is_some() {
+            return;
+        }
         if !quiet {
             self.loading = true;
         }
@@ -1878,6 +2105,30 @@ impl Render for ExtensionPanelView {
                 .on_click(cx.listener(|this, _event, _window, cx| this.refresh(cx))),
         );
         root = root.child(chooser);
+        if let Some(panel) = self
+            .panels
+            .get(self.selected)
+            .filter(|panel| panel.webview.is_some())
+            .cloned()
+        {
+            if self.webview_panel.as_deref() != Some(panel.panel_id.as_str()) {
+                self.start_webview(&panel, cx);
+            }
+            self.ensure_webview(window, cx);
+            if let Some(webview) = self.webview.clone() {
+                return root.child(div().flex_1().min_h_0().w_full().child(webview));
+            }
+            if let Some(error) = self.webview_error.clone() {
+                return root.child(txt(error, 12.0, self.palette.error));
+            }
+            // The page is resolving or the native view is queued for the next
+            // frame; keep the frame's layout stable until it attaches.
+            return root.child(txt(
+                tr(self.lang, "right.extensions.loading"),
+                12.0,
+                self.palette.muted,
+            ));
+        }
         if self.loading {
             root = root.child(txt(
                 tr(self.lang, "right.extensions.loading"),
@@ -1916,7 +2167,7 @@ impl Render for ExtensionPanelView {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExtensionPanelView, PanelItem, live_surface};
+    use super::{ExtensionPanelView, PanelItem, WebviewSpec, live_surface};
     use crate::extension::host::PanelSurface;
     use crate::i18n::Lang;
     use crate::theme;
@@ -2026,6 +2277,7 @@ mod tests {
             workspace: None,
             root: std::path::PathBuf::from("/nonexistent-panel-root"),
             generation: None,
+            webview: None,
         }
     }
 
@@ -2795,6 +3047,163 @@ mod tests {
         assert!(
             vcx.debug_bounds("extension-panel-picker").is_some(),
             "the Extensions pane keeps its chooser"
+        );
+    }
+
+    #[derive(Default)]
+    struct WebviewRuntime {
+        opened: std::sync::Mutex<Vec<(String, String)>>,
+        disposed: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl Runtime for WebviewRuntime {
+        fn kind(&self) -> RuntimeKind {
+            RuntimeKind::Declarative
+        }
+
+        async fn tools(&self) -> Result<Vec<ToolDescriptor>, ExtensionError> {
+            Ok(Vec::new())
+        }
+
+        async fn call_tool(
+            &self,
+            _name: &str,
+            _arguments: Value,
+            _context: &CallContext,
+        ) -> Result<Value, ExtensionError> {
+            Ok(Value::Null)
+        }
+
+        async fn open_webview_view(
+            &self,
+            view_type: &str,
+            title: &str,
+        ) -> Result<ferris_sdk::host_runtime::webview::WebviewSurface, ExtensionError> {
+            self.opened
+                .lock()
+                .expect("opened")
+                .push((view_type.to_string(), title.to_string()));
+            Ok(ferris_sdk::host_runtime::webview::WebviewSurface {
+                handle: "webview-1".to_string(),
+                view_type: view_type.to_string(),
+                title: title.to_string(),
+                url: "http://127.0.0.1:4321/view/webview-1".to_string(),
+                panel: false,
+            })
+        }
+
+        fn dispose_webview(&self, handle: &str) {
+            self.disposed
+                .lock()
+                .expect("disposed")
+                .push(handle.to_string());
+        }
+    }
+
+    /// A VS Code webview view panel resolves through the extension host and
+    /// releases its page when the reader refreshes it.
+    #[gpui::test]
+    fn a_webview_panel_opens_its_extension_page_and_disposes_it_on_refresh(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::component::init);
+        cx.dispatcher.allow_parking();
+        let runtime = Arc::new(WebviewRuntime::default());
+        let mut surface = surface_with(runtime.clone(), None);
+        surface.panel_id = "com.example.visualjj.panel".to_string();
+        surface.title = "VisualJJ".to_string();
+        surface.webview = Some(WebviewSpec::View {
+            view_type: "visualjj.panel".to_string(),
+        });
+        let resolved = surface.clone();
+        let resolver =
+            Arc::new(move |id: &str| (id == resolved.panel_id.as_str()).then(|| resolved.clone()));
+        let view = cx.new(|_| {
+            ExtensionPanelView::new(vec![surface], Lang::En).with_surface_resolver(resolver)
+        });
+        let harness_view = view.clone();
+        let (_harness, vcx) = cx.add_window_view(move |_, _| PanelHarness { view: harness_view });
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        for _ in 0..40 {
+            vcx.run_until_parked();
+            if vcx.update(|_, cx| view.read(cx).webview_url.is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (url, opened) = vcx.update(|_, cx| {
+            (
+                view.read(cx).webview_url.clone(),
+                runtime.opened.lock().expect("opened").clone(),
+            )
+        });
+        assert_eq!(
+            opened,
+            vec![("visualjj.panel".to_string(), "VisualJJ".to_string())]
+        );
+        assert_eq!(url.as_deref(), Some("http://127.0.0.1:4321/view/webview-1"));
+
+        vcx.update(|_, cx| view.update(cx, |view, cx| view.refresh(cx)));
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            runtime.disposed.lock().expect("disposed").as_slice(),
+            ["webview-1"]
+        );
+    }
+
+    /// A webview tab that outlived a host rebuild must open its page on the
+    /// current generation, not the retired one that only reports that it is
+    /// shut down. This is the regression behind
+    /// `extension visualjj.visualjj runtime error: runtime is shut down`.
+    #[gpui::test]
+    fn a_webview_panel_opens_on_the_live_generation(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::component::init);
+        cx.dispatcher.allow_parking();
+        let retired = Arc::new(WebviewRuntime::default());
+        let live = Arc::new(WebviewRuntime::default());
+        let mut stored = surface_with(retired.clone(), None);
+        stored.panel_id = "visualjj.visualjj".to_string();
+        stored.title = "VisualJJ".to_string();
+        stored.webview = Some(WebviewSpec::View {
+            view_type: "visualjj.panel".to_string(),
+        });
+        let mut fresh = surface_with(live.clone(), None);
+        fresh.panel_id = stored.panel_id.clone();
+        fresh.title = stored.title.clone();
+        fresh.webview = stored.webview.clone();
+        let resolver =
+            Arc::new(move |id: &str| (id == fresh.panel_id.as_str()).then(|| fresh.clone()));
+        let view = cx.new(|_| {
+            ExtensionPanelView::new(vec![stored], Lang::En).with_surface_resolver(resolver)
+        });
+        let harness_view = view.clone();
+        let (_harness, vcx) = cx.add_window_view(move |_, _| PanelHarness { view: harness_view });
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        for _ in 0..40 {
+            vcx.run_until_parked();
+            if vcx.update(|_, cx| view.read(cx).webview_url.is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (url, error, opened, retired_calls) = vcx.update(|_, cx| {
+            (
+                view.read(cx).webview_url.clone(),
+                view.read(cx).webview_error.clone(),
+                live.opened.lock().expect("opened").clone(),
+                retired.opened.lock().expect("opened").clone(),
+            )
+        });
+        assert_eq!(error, None, "the live generation opens the page");
+        assert_eq!(url.as_deref(), Some("http://127.0.0.1:4321/view/webview-1"));
+        assert_eq!(
+            opened,
+            vec![("visualjj.panel".to_string(), "VisualJJ".to_string())]
+        );
+        assert!(
+            retired_calls.is_empty(),
+            "the retired generation is never called"
         );
     }
 }

@@ -60,8 +60,8 @@ Commands:
   integrations                        list declared external integrations
   language-check <id> <lang> <path>   run a language service's diagnostics tool
   integrate <id> <integration> [json] run an integration's tool or command
-  market [query]                      list the Git extension market
-  market install <id> [version]       install a market version (default: newest)
+  market [query]                      search the Git and VS Code markets
+  market install <id> [version]       install from the Git or VS Code market
   doctor                              check the store, hashes, dependencies and policy
   keygen <publisher> [--out <path>]   create an Ed25519 publisher key pair
   sign <path> --publisher <name> --key <file-or-base64>
@@ -1889,33 +1889,93 @@ fn command_market(args: &[String], root: Option<PathBuf>) -> Result<i32, String>
         let id = args
             .get(1)
             .ok_or_else(|| "usage: bsh ext market install <id> [version]".to_string())?;
-        let entry = match args.get(2).map(String::as_str) {
-            Some(version) => index
-                .entry(id, version)
-                .ok_or_else(|| format!("{id} {version} is not in the market"))?,
-            None => index
-                .newest(id)
-                .ok_or_else(|| format!("{id} is not in the market"))?,
+        let version = args.get(2).map(String::as_str);
+        let entry = match version {
+            Some(version) => index.entry(id, version),
+            None => index.newest(id),
         };
-        let package = market
-            .install(&store, entry)
+        if let Some(entry) = entry {
+            let package = market
+                .install(&store, entry)
+                .map_err(|error| error.to_string())?;
+            println!(
+                "installed {} {} from {}",
+                package.id(),
+                package.version(),
+                market.url()
+            );
+            return Ok(0);
+        }
+        // An id the Git index does not advertise may still be a VS Code
+        // marketplace extension.
+        let entry = crate::extension::vscode_market::entry(id, version)
+            .map_err(|error| error.to_string())?;
+        // A VSIX is tens of megabytes, so report how far the download has got:
+        // otherwise a slow link looks like a command that hung.
+        let mut shown = u64::MAX;
+        let package =
+            crate::extension::vscode_market::install(&store, &entry, &mut |received, total| {
+                let step = match total {
+                    Some(total) if total > 0 => (received.min(total) * 100 / total).min(100),
+                    _ => received / (1024 * 1024),
+                };
+                if step != shown {
+                    shown = step;
+                    match total {
+                        Some(total) => eprintln!(
+                            "downloading {}: {step}% ({received}/{total} bytes)",
+                            entry.id
+                        ),
+                        None => eprintln!("downloading {}: {received} bytes", entry.id),
+                    }
+                }
+            })
             .map_err(|error| error.to_string())?;
         println!(
             "installed {} {} from {}",
             package.id(),
             package.version(),
-            market.url()
+            crate::extension::vscode_market::MARKET_URL
         );
         return Ok(0);
     }
     let query = args.join(" ");
-    let entries = index.matching(&query);
-    println!("ID\tVERSION\tNAME\tPATH");
-    for entry in entries {
+    println!("ID\tVERSION\tKIND\tNAME\tSOURCE");
+    let mut listed: Vec<String> = Vec::new();
+    for entry in index.matching(&query) {
+        let kind = crate::extension::market::detect_kind(market.path(), entry);
         println!(
-            "{}\t{}\t{}\t{}",
-            entry.id, entry.version, entry.name, entry.path
+            "{}\t{}\t{}\t{}\t{}",
+            entry.id,
+            entry.version,
+            kind.label(),
+            entry.name,
+            entry.path
         );
+        listed.push(entry.id.clone());
+    }
+    // The same text is searched in the VS Code marketplace. An id the index
+    // already advertises is left out: that copy is hash-verified and installs
+    // from the index's checkout.
+    if !query.trim().is_empty() {
+        let gallery = crate::extension::vscode_market::search(
+            &query,
+            crate::extension::vscode_market::MAX_RESULTS,
+        )
+        .map_err(|error| error.to_string())?;
+        for entry in gallery
+            .into_iter()
+            .filter(|entry| !listed.contains(&entry.id))
+        {
+            println!(
+                "{}\t{}\t{}\t{}\t{}",
+                entry.id,
+                entry.version,
+                crate::extension::market::MarketKind::Vscode.label(),
+                entry.name,
+                entry.vsix.as_deref().unwrap_or("")
+            );
+        }
     }
     Ok(0)
 }

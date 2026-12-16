@@ -23,6 +23,11 @@ use crate::settings::parse_capacity;
 use crate::settings::resolve::DiscoveredSkill;
 use crate::theme;
 
+/// How long the Extensions pane waits on one market install before it frees the
+/// row again. The download bounds itself with its stall timeout; this is the
+/// backstop that keeps a stuck install from holding the label forever.
+const INSTALL_DEADLINE_SECS: u64 = 600;
+
 /// The rail, in display order; the index is the section number narrowest the
 /// state stores. Public within the crate so the command line can deep-link.
 pub(crate) const SECTIONS: [&str; 18] = [
@@ -7597,6 +7602,60 @@ impl Shell {
         .detach();
     }
 
+    /// Ask the VS Code marketplace for one search, off the UI thread.
+    fn search_vscode_market(&mut self, query: String, cx: &mut Context<Self>) {
+        self.extension_market_vscode_pending = Some(query.clone());
+        let (tx, rx) = async_channel::bounded(1);
+        let searched = query.clone();
+        self.state.runner.rt().spawn_blocking(move || {
+            let result = crate::extension::vscode_market::search(
+                &searched,
+                crate::extension::vscode_market::MAX_RESULTS,
+            );
+            let _ = tx.send_blocking(result);
+        });
+        cx.spawn(async move |this, cx| {
+            let receive = rx.recv();
+            futures::pin_mut!(receive);
+            let timer = cx
+                .background_executor()
+                .timer(std::time::Duration::from_secs(45));
+            futures::pin_mut!(timer);
+            let outcome = match futures::future::select(receive, timer).await {
+                futures::future::Either::Left((result, _)) => {
+                    result.map_err(|_| "market channel closed".to_string())
+                }
+                futures::future::Either::Right((_, _)) => Err("timeout".to_string()),
+            };
+            let answered = query.clone();
+            let _ = this.update(cx, |this, cx| {
+                // A newer keystroke owns the pane: an answer for text the
+                // field no longer holds is dropped, not shown.
+                if this.extension_market_vscode_pending.as_deref() != Some(answered.as_str()) {
+                    return;
+                }
+                this.extension_market_vscode_pending = None;
+                this.extension_market_vscode_answered = Some(answered);
+                match outcome {
+                    Ok(Ok(entries)) => {
+                        this.extension_market_vscode = Some(entries);
+                        this.extension_market_error = None;
+                    }
+                    Ok(Err(error)) => this.extension_market_error = Some(error.to_string()),
+                    Err(reason) => {
+                        this.extension_market_error = Some(if reason == "timeout" {
+                            tr(this.state.lang, "settings.marketTimeout").to_string()
+                        } else {
+                            reason
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Persist the editable Git market URL and reload the market.
     fn apply_extension_market_url(&mut self, cx: &mut Context<Self>) {
         let typed = self
@@ -7630,13 +7689,42 @@ impl Shell {
         }
         self.extension_market_installing = Some((id.clone(), version.clone()));
         self.extension_market_error = None;
+        self.extension_market_download.reset();
         cx.notify();
+        // A VS Code marketplace row installs the archive the gallery named; a
+        // Git market row installs from the checkout its index points at.
+        let vsix = self
+            .extension_market_vscode
+            .iter()
+            .flatten()
+            .find(|entry| entry.id == id && entry.version == version)
+            .and_then(|entry| entry.vsix.clone());
         let root = crate::extension::store_root(&self.state.settings);
         let url = crate::extension::market::configured_url(&self.state.settings);
+        let progress = self.extension_market_download.clone();
         let (tx, rx) = async_channel::bounded(1);
         self.state.runner.rt().spawn_blocking(move || {
             let store = ferris_sdk::package::ExtensionStore::open(&root);
             let result = store.map_err(|error| error.to_string()).and_then(|store| {
+                if let Some(vsix) = vsix {
+                    let entry = crate::extension::market::MarketEntry {
+                        id: id.clone(),
+                        name: String::new(),
+                        version: version.clone(),
+                        description: String::new(),
+                        path: String::new(),
+                        hash: None,
+                        kind: Some(crate::extension::market::MarketKind::Vscode),
+                        vsix: Some(vsix),
+                    };
+                    return crate::extension::vscode_market::install(
+                        &store,
+                        &entry,
+                        &mut |received, total| progress.report(received, total),
+                    )
+                    .map(|package| package.id().to_string())
+                    .map_err(|error| error.to_string());
+                }
                 let market = crate::extension::market::GitMarket::open(&root, &url);
                 let index = market.cached().map_err(|error| error.to_string())?;
                 // The version is pinned, not resolved to the newest: the row
@@ -7652,9 +7740,35 @@ impl Shell {
             let _ = tx.send_blocking(result);
         });
         cx.spawn(async move |this, cx| {
-            let result = rx.recv().await;
+            // The installing label names how much of the archive has arrived,
+            // so the pane repaints while the install runs: a slow download has
+            // to be visibly moving rather than looking hung. A backstop deadline
+            // frees the label even if the work never reports back.
+            let receive = rx.recv();
+            futures::pin_mut!(receive);
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs(INSTALL_DEADLINE_SECS);
+            let result = loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break Err("timeout".to_string());
+                }
+                let tick = cx
+                    .background_executor()
+                    .timer(remaining.min(std::time::Duration::from_millis(250)));
+                futures::pin_mut!(tick);
+                match futures::future::select(receive.as_mut(), tick).await {
+                    futures::future::Either::Left((result, _)) => {
+                        break result.map_err(|_| "market channel closed".to_string());
+                    }
+                    futures::future::Either::Right((_, _)) => {
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    }
+                }
+            };
             let _ = this.update(cx, |this, cx| {
                 this.extension_market_installing = None;
+                this.extension_market_download.reset();
                 match result {
                     Ok(Ok(_)) => {
                         this.extension_market_error = None;
@@ -7663,14 +7777,32 @@ impl Shell {
                         this.refresh_extension_surfaces(cx);
                     }
                     Ok(Err(error)) => this.extension_market_error = Some(error),
-                    Err(_) => {
-                        this.extension_market_error = Some("market channel closed".to_string())
+                    Err(reason) if reason == "timeout" => {
+                        this.extension_market_error = Some(
+                            tr(this.state.lang, "settings.extensionInstallTimeout").to_string(),
+                        )
                     }
+                    Err(error) => this.extension_market_error = Some(error),
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// The install button's label: the installing text while a download runs,
+    /// with how far the archive has got once the server has sent something.
+    fn extension_install_label(&self, lang: Lang) -> String {
+        let label = tr(lang, "settings.marketInstalling");
+        let (received, total) = self.extension_market_download.read();
+        if received == 0 {
+            return label.to_string();
+        }
+        let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+        match total {
+            Some(total) => format!("{label} {:.1}/{:.1} MB", mib(received), mib(total)),
+            None => format!("{label} {:.1} MB", mib(received)),
+        }
     }
 
     /// Switch an extension to one of its other installed versions.
@@ -7694,63 +7826,188 @@ impl Shell {
         cx.notify();
     }
 
+    /// The Market tab's source switch: BSH's own Git market or the VS Code
+    /// marketplace. Only the chosen provider is listed, so a search never
+    /// mixes an index row with a gallery row.
+    fn extension_market_source_tabs(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let lang = self.state.lang;
+        let mut strip = div()
+            .debug_selector(|| "extension-market-sources".to_string())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(18.0))
+            .mb(px(12.0))
+            .border_b_1()
+            .border_color(rgb(theme::border_soft()));
+        for (index, id, label) in [
+            (0usize, "bsh", tr(lang, "settings.marketTabBsh")),
+            (1, "vscode", tr(lang, "settings.marketTabVscode")),
+        ] {
+            let selected = self.extension_market_tab == index;
+            let selector = format!("extension-market-tab-{id}");
+            strip = strip.child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .flex()
+                    .items_center()
+                    .h(px(32.0))
+                    .px(px(2.0))
+                    .border_b_2()
+                    .border_color(if selected {
+                        rgb(theme::accent())
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .cursor_pointer()
+                    .child(txt(
+                        label,
+                        12.0,
+                        if selected {
+                            theme::text()
+                        } else {
+                            theme::muted()
+                        },
+                    ))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        if this.extension_market_tab != index {
+                            this.extension_market_tab = index;
+                            // An error from the provider being left belongs to
+                            // that pane, not the one being opened.
+                            this.extension_market_error = None;
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        strip.into_any_element()
+    }
+
     fn extension_market_rows(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         self.load_extension_market();
         let lang = self.state.lang;
         let query = self.extension_market_search.read(cx).value().to_string();
+        // The VS Code marketplace searches on its own server, so only a new
+        // search text asks it again; the answer is kept under the text that
+        // earned it. Only its own tab asks: the native tab reads the local Git
+        // index and never waits on the gallery.
+        let gallery_query = query.trim().to_string();
+        let vscode_tab = self.extension_market_tab == 1;
+        if vscode_tab
+            && !gallery_query.is_empty()
+            && self.extension_market_vscode_answered.as_deref() != Some(gallery_query.as_str())
+            && self.extension_market_vscode_pending.as_deref() != Some(gallery_query.as_str())
+        {
+            self.search_vscode_market(gallery_query.clone(), cx);
+        }
         let statuses = self.extension_statuses.clone().unwrap_or_default();
         let mut rows = Vec::new();
-        let refresh = div()
-            .id("extension-market-refresh")
-            .debug_selector(|| "extension-market-refresh".to_string())
-            .h(px(30.0))
-            .px(px(12.0))
-            .rounded(px(8.0))
-            .bg(rgb(theme::new_session_fill()))
-            .cursor_pointer()
-            .child(txt(tr(lang, "settings.marketRefresh"), 12.0, theme::text()))
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.refresh_extension_market(cx);
-            }));
-        let apply = div()
-            .id("extension-market-apply")
-            .debug_selector(|| "extension-market-apply".to_string())
-            .h(px(30.0))
-            .px(px(12.0))
-            .rounded(px(8.0))
-            .bg(rgb(theme::accent()))
-            .cursor_pointer()
-            .child(txt(tr(lang, "settings.marketApply"), 12.0, theme::page()))
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.apply_extension_market_url(cx);
-            }));
-        rows.push(
-            div()
-                .mb(px(12.0))
-                .debug_selector(|| "extension-market-url".to_string())
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(30.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .px(px(10.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(theme::new_session_fill()))
-                        .child(icon(IconName::Globe, 12.0, theme::faint()))
-                        .child(Input::new(&self.extension_market_url_input).appearance(false)),
-                )
-                .child(apply)
-                .child(refresh)
-                .into_any_element(),
-        );
+        rows.push(self.extension_market_source_tabs(cx));
+        if vscode_tab {
+            // The gallery URL is fixed, so this row names the provider and
+            // offers only a re-ask of the current search.
+            rows.push(
+                div()
+                    .mb(px(12.0))
+                    .debug_selector(|| "extension-market-vscode-source".to_string())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(30.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(theme::new_session_fill()))
+                            .child(icon(IconName::Globe, 12.0, theme::faint()))
+                            .child(txt(
+                                crate::extension::vscode_market::MARKET_URL.to_string(),
+                                12.0,
+                                theme::muted(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("extension-market-vscode-refresh")
+                            .debug_selector(|| "extension-market-vscode-refresh".to_string())
+                            .h(px(30.0))
+                            .px(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(theme::new_session_fill()))
+                            .cursor_pointer()
+                            .child(txt(tr(lang, "settings.marketRefresh"), 12.0, theme::text()))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                // Dropping the cached answer makes the next
+                                // frame ask the gallery again for this text.
+                                this.extension_market_vscode_answered = None;
+                                this.extension_market_vscode_pending = None;
+                                this.extension_market_error = None;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        } else {
+            let refresh = div()
+                .id("extension-market-refresh")
+                .debug_selector(|| "extension-market-refresh".to_string())
+                .h(px(30.0))
+                .px(px(12.0))
+                .rounded(px(8.0))
+                .bg(rgb(theme::new_session_fill()))
+                .cursor_pointer()
+                .child(txt(tr(lang, "settings.marketRefresh"), 12.0, theme::text()))
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.refresh_extension_market(cx);
+                }));
+            let apply = div()
+                .id("extension-market-apply")
+                .debug_selector(|| "extension-market-apply".to_string())
+                .h(px(30.0))
+                .px(px(12.0))
+                .rounded(px(8.0))
+                .bg(rgb(theme::accent()))
+                .cursor_pointer()
+                .child(txt(tr(lang, "settings.marketApply"), 12.0, theme::page()))
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.apply_extension_market_url(cx);
+                }));
+            rows.push(
+                div()
+                    .mb(px(12.0))
+                    .debug_selector(|| "extension-market-url".to_string())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(30.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(theme::new_session_fill()))
+                            .child(icon(IconName::Globe, 12.0, theme::faint()))
+                            .child(Input::new(&self.extension_market_url_input).appearance(false)),
+                    )
+                    .child(apply)
+                    .child(refresh)
+                    .into_any_element(),
+            );
+        }
         if let Some(error) = &self.extension_market_error {
             rows.push(
                 txt(error.clone(), 11.0, theme::error())
@@ -7758,11 +8015,27 @@ impl Shell {
                     .into_any_element(),
             );
         }
-        if self.extension_market_fetching {
+        if !vscode_tab && self.extension_market_fetching {
             rows.push(
                 txt(tr(lang, "settings.marketLoading"), 12.0, theme::muted())
                     .mb(px(8.0))
                     .into_any_element(),
+            );
+        }
+        let gallery_pending = vscode_tab
+            && self
+                .extension_market_vscode_pending
+                .as_deref()
+                .is_some_and(|pending| pending == gallery_query);
+        if gallery_pending {
+            rows.push(
+                txt(
+                    tr(lang, "settings.marketVscodeSearching"),
+                    12.0,
+                    theme::muted(),
+                )
+                .mb(px(8.0))
+                .into_any_element(),
             );
         }
         rows.push(
@@ -7772,21 +8045,43 @@ impl Shell {
                 .child(self.extension_market_search_field(cx))
                 .into_any_element(),
         );
-        let entries: Vec<_> = self
-            .extension_market
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|entry| {
-                crate::state::matches(&query, &entry.name)
-                    || crate::state::matches(&query, &entry.id)
-                    || crate::state::matches(&query, &entry.description)
-            })
-            .collect();
-        if entries.is_empty() && !self.extension_market_fetching {
+        let entries: Vec<_> = if vscode_tab {
+            // The gallery already matched its own answer, so its rows are the
+            // answer to this exact text and nothing else joins them.
+            if !gallery_query.is_empty()
+                && self.extension_market_vscode_answered.as_deref() == Some(gallery_query.as_str())
+            {
+                self.extension_market_vscode.clone().unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        } else {
+            self.extension_market
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|entry| {
+                    crate::state::matches(&query, &entry.name)
+                        || crate::state::matches(&query, &entry.id)
+                        || crate::state::matches(&query, &entry.description)
+                })
+                .collect()
+        };
+        let idle = if vscode_tab {
+            gallery_pending
+        } else {
+            self.extension_market_fetching
+        };
+        if entries.is_empty() && !idle {
             // A search that matches nothing is not the same fact as a provider
             // that advertised nothing, so the two states keep their own wording.
-            let key = if query.trim().is_empty() {
+            let key = if vscode_tab {
+                if gallery_query.is_empty() {
+                    "settings.marketVscodeIdle"
+                } else {
+                    "settings.marketNoMatches"
+                }
+            } else if query.trim().is_empty() {
                 "settings.marketGitEmpty"
             } else {
                 "settings.marketNoMatches"
@@ -7940,9 +8235,9 @@ impl Shell {
                     .cursor_pointer()
                     .child(txt(
                         if installing {
-                            tr(lang, "settings.marketInstalling")
+                            self.extension_install_label(lang)
                         } else {
-                            tr(lang, "settings.extensionInstall")
+                            tr(lang, "settings.extensionInstall").to_string()
                         },
                         11.0,
                         theme::page(),
@@ -7988,15 +8283,25 @@ impl Shell {
                             .gap(px(2.0))
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                div()
+                            .child({
+                                let mut name_row = div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(txt(name, 13.0, theme::text()))
-                                    .child(version_control),
-                            )
+                                    .child(txt(name, 13.0, theme::text()));
+                                // A VS Code entry wears its kind so the reader
+                                // can tell it from a native Ferris package.
+                                if let Some(kind) = first.kind {
+                                    name_row = name_row.child(
+                                        txt(kind.label(), 10.0, theme::faint())
+                                            .px(px(6.0))
+                                            .rounded(px(5.0))
+                                            .bg(rgb(theme::new_session_fill())),
+                                    );
+                                }
+                                name_row.child(version_control)
+                            })
                             .child(txt(format!("{id} · {description}"), 11.0, theme::muted()))
                             .child(txt(state_label, 11.0, theme::faint())),
                     )

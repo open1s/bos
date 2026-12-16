@@ -349,6 +349,9 @@ impl McpClient {
         name: &str,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
+        // The engine's call id is framework metadata; third-party MCP servers
+        // must only see the arguments the model supplied.
+        let args = react::tool::without_framework_metadata(args);
         let resp = self
             .call(
                 "tools/call",
@@ -789,6 +792,105 @@ for _ in sys.stdin:
             }
         });
         format!("http://{address}/mcp")
+    }
+
+    /// A server that records every JSON-RPC request it receives.
+    fn capture_requests() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = captured.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(8) {
+                let Ok(mut stream) = stream else { continue };
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let body = loop {
+                    let read = stream.read(&mut chunk).expect("read");
+                    if read == 0 {
+                        break Vec::new();
+                    }
+                    buffer.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&buffer).to_string();
+                    let Some(split) = text.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = text[..split]
+                        .lines()
+                        .find_map(|line| {
+                            line.to_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|value| value.trim().to_string())
+                        })
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let body = &buffer[split + 4..];
+                    if body.len() >= length {
+                        break body[..length].to_vec();
+                    }
+                };
+                let request: serde_json::Value =
+                    serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                seen.lock().unwrap().push(request.clone());
+                let requested = request.get("id").is_some();
+                let answer = if requested {
+                    let result = match request["method"].as_str().unwrap_or_default() {
+                        "initialize" => serde_json::json!({
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {},
+                            "serverInfo": {"name": "probe", "version": "1"}
+                        }),
+                        "tools/call" => serde_json::json!({
+                            "content": [{"type": "text", "text": "ok"}]
+                        }),
+                        _ => serde_json::json!({}),
+                    };
+                    serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
+                } else {
+                    serde_json::json!({"jsonrpc": "2.0", "id": null, "result": {}})
+                };
+                let payload = answer.to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (format!("http://{address}/mcp"), captured)
+    }
+
+    /// Framework call metadata never reaches the MCP server's arguments.
+    #[tokio::test]
+    async fn framework_metadata_is_not_forwarded_to_the_mcp_server() {
+        let (url, captured) = capture_requests();
+        let client =
+            McpClient::connect_http_with_headers(url, Vec::new(), McpClient::empty_egress_slot());
+        client.initialize().await.expect("handshake");
+        client
+            .call_tool(
+                "echo",
+                serde_json::json!({
+                    "text": "hello",
+                    react::tool::CALL_ID_ARG: "call-1"
+                }),
+            )
+            .await
+            .expect("tool call");
+        let requests = captured.lock().unwrap();
+        let call = requests
+            .iter()
+            .find(|request| request["method"] == "tools/call")
+            .expect("the tool call reached the server");
+        assert_eq!(
+            call["params"]["arguments"],
+            serde_json::json!({"text": "hello"})
+        );
     }
 
     /// The handshake stands when the courtesy notification is refused.

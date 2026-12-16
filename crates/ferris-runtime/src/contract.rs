@@ -349,6 +349,41 @@ pub trait Runtime: Send + Sync {
         })
     }
 
+    /// Webview views this runtime registered and can resolve on demand.
+    fn webview_views(&self) -> Vec<crate::webview::WebviewView> {
+        Vec::new()
+    }
+
+    /// Webview panels the runtime already created.
+    fn webview_panels(&self) -> Vec<crate::webview::WebviewSurface> {
+        Vec::new()
+    }
+
+    /// Resolve one registered webview view and return its loopback surface.
+    async fn open_webview_view(
+        &self,
+        view_type: &str,
+        title: &str,
+    ) -> Result<crate::webview::WebviewSurface, ExtensionError> {
+        let _ = (view_type, title);
+        Err(ExtensionError::UnsupportedRuntime {
+            kind: format!("{} webview view", self.kind()),
+        })
+    }
+
+    /// Release a webview page the host opened.
+    fn dispose_webview(&self, handle: &str) {
+        let _ = handle;
+    }
+
+    /// Diffs the extension asked the workbench to open since the last call.
+    ///
+    /// The queue is drained: each request is returned once, so the host shows
+    /// a diff one time however often it polls.
+    fn take_editor_diffs(&self) -> Vec<crate::editor::EditorDiff> {
+        Vec::new()
+    }
+
     /// Deliver any event the host queued for a subscriber.
     async fn pump(&self) -> Result<(), ExtensionError> {
         Ok(())
@@ -764,6 +799,32 @@ impl Runtime for LazyRuntime {
         self.inner.panel(id).await
     }
 
+    fn webview_views(&self) -> Vec<crate::webview::WebviewView> {
+        self.inner.webview_views()
+    }
+
+    fn webview_panels(&self) -> Vec<crate::webview::WebviewSurface> {
+        self.inner.webview_panels()
+    }
+
+    async fn open_webview_view(
+        &self,
+        view_type: &str,
+        title: &str,
+    ) -> Result<crate::webview::WebviewSurface, ExtensionError> {
+        let _lifecycle = self.lifecycle.read().await;
+        self.ensure().await?;
+        self.inner.open_webview_view(view_type, title).await
+    }
+
+    fn dispose_webview(&self, handle: &str) {
+        self.inner.dispose_webview(handle);
+    }
+
+    fn take_editor_diffs(&self) -> Vec<crate::editor::EditorDiff> {
+        self.inner.take_editor_diffs()
+    }
+
     /// Deliver an observe-hook batch to the wrapped runtime.
     async fn hook(&self, point: &str, payload: Value) -> Result<(), ExtensionError> {
         let _lifecycle = self.lifecycle.read().await;
@@ -1087,6 +1148,93 @@ tools = ["echo", "greet"]
             inner.activations.load(Ordering::Relaxed),
             1,
             "the refused activation never reached the inner runtime"
+        );
+    }
+
+    struct WebviewRuntime {
+        opened: std::sync::Mutex<Vec<String>>,
+        disposed: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Runtime for WebviewRuntime {
+        fn kind(&self) -> RuntimeKind {
+            RuntimeKind::Builtin
+        }
+
+        async fn tools(&self) -> Result<Vec<ToolDescriptor>, ExtensionError> {
+            Ok(Vec::new())
+        }
+
+        async fn call_tool(
+            &self,
+            _name: &str,
+            _arguments: Value,
+            _context: &CallContext,
+        ) -> Result<Value, ExtensionError> {
+            Ok(Value::Null)
+        }
+
+        fn webview_views(&self) -> Vec<crate::webview::WebviewView> {
+            vec![crate::webview::WebviewView {
+                view_type: "visualjj.panel".to_string(),
+                title: "VisualJJ".to_string(),
+            }]
+        }
+
+        async fn open_webview_view(
+            &self,
+            view_type: &str,
+            title: &str,
+        ) -> Result<crate::webview::WebviewSurface, ExtensionError> {
+            self.opened
+                .lock()
+                .expect("opened")
+                .push(view_type.to_string());
+            Ok(crate::webview::WebviewSurface {
+                handle: "webview-1".to_string(),
+                view_type: view_type.to_string(),
+                title: title.to_string(),
+                url: "http://127.0.0.1:4321/view/webview-1".to_string(),
+                panel: false,
+            })
+        }
+
+        fn dispose_webview(&self, handle: &str) {
+            self.disposed
+                .lock()
+                .expect("disposed")
+                .push(handle.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lazy_wrapper_forwards_webview_views_pages_and_disposal() {
+        let inner = Arc::new(WebviewRuntime {
+            opened: std::sync::Mutex::new(Vec::new()),
+            disposed: std::sync::Mutex::new(Vec::new()),
+        });
+        let runtime = LazyRuntime::new("com.example.webview", inner.clone());
+        assert_eq!(
+            runtime.webview_views(),
+            vec![crate::webview::WebviewView {
+                view_type: "visualjj.panel".to_string(),
+                title: "VisualJJ".to_string(),
+            }]
+        );
+        let surface = runtime
+            .open_webview_view("visualjj.panel", "VisualJJ")
+            .await
+            .expect("open page");
+        assert_eq!(surface.url, "http://127.0.0.1:4321/view/webview-1");
+        runtime.dispose_webview(&surface.handle);
+        assert_eq!(
+            inner.opened.lock().expect("opened").as_slice(),
+            ["visualjj.panel"]
+        );
+        assert_eq!(
+            inner.disposed.lock().expect("disposed").as_slice(),
+            ["webview-1"]
         );
     }
 }

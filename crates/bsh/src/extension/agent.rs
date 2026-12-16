@@ -1144,6 +1144,7 @@ impl PreparedBshContributions {
                 workspace: contributed.workspace.clone(),
                 root: contributed.root.clone(),
                 generation: Some(generation.clone()),
+                webview: None,
             });
         }
         for id in &contributed.declared_panels {
@@ -1170,7 +1171,23 @@ impl PreparedBshContributions {
                 workspace: contributed.workspace.clone(),
                 root: contributed.root.clone(),
                 generation: Some(generation.clone()),
+                webview: None,
             });
+        }
+        for panel in super::host::webview_view_panels(
+            &contributed.runtime,
+            &contributed.extension,
+            &contributed.root,
+            contributed.workspace.clone(),
+            &policy,
+            contributed.trust,
+            &panel_tools,
+            default_theme.clone(),
+            Some(generation.clone()),
+        ) {
+            if declared_panels.insert(panel.contribution_id.clone()) {
+                panels.push(panel);
+            }
         }
 
         let mut prompt_budget = 0usize;

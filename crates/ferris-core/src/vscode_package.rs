@@ -16,6 +16,17 @@ use crate::types::{
 /// The VS Code extension manifest file.
 pub const VSCODE_PACKAGE_FILE: &str = "package.json";
 
+/// The entry VS Code loads when a package declares no `main`.
+const DEFAULT_ENTRY: &str = "extension.js";
+
+/// Whether a package-relative path already names a JavaScript module.
+fn is_javascript(path: &str) -> bool {
+    matches!(
+        Path::new(path).extension().and_then(|value| value.to_str()),
+        Some("js" | "cjs" | "mjs")
+    )
+}
+
 /// Largest `package.json` accepted from an extension.
 pub const MAX_PACKAGE_JSON_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -92,8 +103,28 @@ impl VscodePackageJson {
     }
 
     /// The package-relative entry point, normalized to the manifest grammar.
-    pub fn entry(&self) -> Result<String, ExtensionError> {
-        let raw = self.main.as_deref().unwrap_or("./extension.js").trim();
+    ///
+    /// VS Code loads `main` through Node's `require()`, so it may name the file
+    /// without an extension (`./out/main`) or a directory with an `index`
+    /// module. Node's own lookup order is applied here; a `main` that names no
+    /// JavaScript file stays as written and the manifest validator reports it.
+    ///
+    /// `main` itself is optional. Without it a package still loads a root
+    /// `extension.js` when one exists; a package with neither is declarative —
+    /// themes, grammars, keymaps, snippets, language packs, extension packs —
+    /// and carries no code to run, so it has no entry at all.
+    pub fn entry(&self, root: &Path) -> Result<Option<String>, ExtensionError> {
+        let Some(raw) = self
+            .main
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(root
+                .join(DEFAULT_ENTRY)
+                .is_file()
+                .then(|| DEFAULT_ENTRY.to_string()));
+        };
         let mut normalized = raw;
         while let Some(rest) = normalized.strip_prefix("./") {
             normalized = rest;
@@ -102,7 +133,19 @@ impl VscodePackageJson {
             path: PathBuf::from(VSCODE_PACKAGE_FILE),
             message: format!("main: {reason}"),
         })?;
-        Ok(normalized.to_string())
+        if is_javascript(normalized) {
+            return Ok(Some(normalized.to_string()));
+        }
+        let candidates = ["js", "cjs", "mjs"]
+            .map(|extension| format!("{normalized}.{extension}"))
+            .into_iter()
+            .chain(["js", "cjs", "mjs"].map(|extension| format!("{normalized}/index.{extension}")));
+        for candidate in candidates {
+            if root.join(&candidate).is_file() {
+                return Ok(Some(candidate));
+            }
+        }
+        Ok(Some(normalized.to_string()))
     }
 
     /// The contributed VS Code commands, in declaration order.
@@ -129,7 +172,7 @@ impl VscodePackageJson {
     }
 
     /// Convert this VS Code manifest into the standard Ferris manifest.
-    pub fn to_manifest(&self) -> Result<Manifest, ExtensionError> {
+    pub fn to_manifest(&self, root: &Path) -> Result<Manifest, ExtensionError> {
         let id = self.id()?;
         let version = Version::parse(self.version.trim()).map_err(|error| {
             ExtensionError::InvalidVersion {
@@ -168,14 +211,20 @@ impl VscodePackageJson {
             },
             runtime: RuntimeSpec {
                 kind: RuntimeKind::Vscode,
-                entry: Some(self.entry()?),
+                entry: self.entry(root)?,
                 args: Vec::new(),
                 env: BTreeMap::new(),
                 startup: StartupPolicy::OnDemand,
                 protocol: None,
             },
             capabilities: crate::manifest::CapabilitiesSpec {
-                required: vec![Capability::ProcessExecute],
+                // Only a package with code spawns the extension host; a
+                // declarative package runs nothing and asks for nothing.
+                required: if self.entry(root)?.is_some() {
+                    vec![Capability::ProcessExecute]
+                } else {
+                    Vec::new()
+                },
                 optional: Vec::new(),
             },
             contributes: crate::manifest::ContributesSpec::default(),
@@ -198,7 +247,7 @@ pub struct VscodeCommand {
 
 /// Load a VS Code extension's `package.json` as a standard manifest.
 pub fn load_vscode_manifest(root: &Path) -> Result<Manifest, ExtensionError> {
-    VscodePackageJson::load(root)?.to_manifest()
+    VscodePackageJson::load(root)?.to_manifest(root)
 }
 
 /// Whether a directory looks like a VS Code extension package.
@@ -245,6 +294,60 @@ mod tests {
         assert!(manifest.validate().is_valid());
         let package = VscodePackageJson::load(&root).expect("package");
         assert_eq!(package.commands()[0].command, "visualjj.open-isl");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_extension_less_main_resolves_like_node() {
+        let root = scratch("extensionless");
+        std::fs::create_dir_all(root.join("out")).expect("out dir");
+        std::fs::write(root.join("out/main.js"), "module.exports = {};\n").expect("entry");
+        std::fs::write(
+            root.join("package.json"),
+            r#"{
+                "publisher": "rust-lang",
+                "name": "rust-analyzer",
+                "version": "0.3.3154",
+                "displayName": "rust-analyzer",
+                "main": "./out/main",
+                "engines": { "vscode": "^1.144.0" }
+            }"#,
+        )
+        .expect("write");
+        let manifest = load_vscode_manifest(&root).expect("manifest");
+        assert_eq!(manifest.runtime.entry.as_deref(), Some("out/main.js"));
+        let report = manifest.validate();
+        assert!(
+            report.is_valid(),
+            "the resolved entry satisfies the manifest grammar: {:?}",
+            report.errors
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_main_that_names_no_javascript_file_is_still_reported() {
+        let root = scratch("not-js");
+        std::fs::write(
+            root.join("package.json"),
+            r#"{
+                "publisher": "example",
+                "name": "missing",
+                "version": "1.0.0",
+                "main": "./out/missing"
+            }"#,
+        )
+        .expect("write");
+        let manifest = load_vscode_manifest(&root).expect("manifest");
+        let report = manifest.validate();
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|issue| issue.field == "runtime.entry"),
+            "an unresolved entry keeps its original text and fails validation: {:?}",
+            report.errors
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

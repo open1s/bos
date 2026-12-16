@@ -12,6 +12,8 @@ mod protocol;
 mod rpc;
 mod secrets;
 mod surface;
+mod webview;
+mod when;
 mod workbench;
 mod workspace;
 
@@ -27,11 +29,13 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ferris_core::manifest::Manifest;
+use ferris_core::manifest::validate_relative_path;
 use ferris_core::types::{ContributionId, ExtensionError, RuntimeKind};
 use ferris_core::vscode_package::{VscodeCommand, VscodePackageJson};
 use serde_json::{Map, Value, json};
 
 use crate::contract::{CallContext, Runtime, ToolDescriptor};
+use crate::declarative::{DeclarativeContributions, RawContribution};
 use frame::{Frame, FrameReader, FrameType, encode_frame};
 use rpc::{Arg, Message, Reply};
 use secrets::SecretState;
@@ -50,6 +54,9 @@ const PROXY_MAIN_THREAD_LOGGER: u8 = 28;
 const PROXY_MAIN_THREAD_STORAGE: u8 = 38;
 const PROXY_MAIN_THREAD_EXTENSION_SERVICE: u8 = 54;
 const PROXY_MAIN_THREAD_WINDOW: u8 = 59;
+const PROXY_MAIN_THREAD_WEBVIEWS: u8 = 44;
+const PROXY_MAIN_THREAD_WEBVIEW_PANELS: u8 = 45;
+const PROXY_MAIN_THREAD_WEBVIEW_VIEWS: u8 = 46;
 
 /// A runtime for VS Code extensions, backed by the RSCode extension host.
 pub struct VscodeRuntime {
@@ -65,13 +72,21 @@ struct Inner {
     workspace: Option<PathBuf>,
     data_root: PathBuf,
     defaults: Value,
-    host: VscodeHost,
+    host: Option<VscodeHost>,
     tools: Vec<ToolDescriptor>,
+    contributions: DeclarativeContributions,
     command_names: BTreeMap<String, String>,
     log: Arc<Mutex<VecDeque<String>>>,
     seen: Arc<Mutex<BTreeSet<(u8, String)>>>,
     session: Mutex<Option<Session>>,
+    webviews: crate::webview::WebviewHost,
+    /// Diffs the extension asked the workbench to open, waiting for the host
+    /// to drain them. Kept outside the session lock: the pump thread that
+    /// answers host requests also needs to queue into it.
+    editor_diffs: Arc<Mutex<Vec<crate::editor::EditorDiff>>>,
     stopped: AtomicBool,
+    /// Whether a relay thread is pumping the host for open webview pages.
+    relay: AtomicBool,
 }
 
 impl VscodeRuntime {
@@ -90,18 +105,22 @@ impl VscodeRuntime {
         }
         let package = VscodePackageJson::load(root)?;
         let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        let host = VscodeHost::resolve(&root)?;
-        let entry = manifest
-            .runtime
-            .entry
-            .clone()
-            .unwrap_or_else(|| "extension.js".into());
-        if !root.join(&entry).is_file() {
+        // A package without an entry carries no code to run: themes, grammars,
+        // snippets, keymaps and extension packs are declarative. Only a package
+        // with code needs the extension host and its interpreter.
+        let entry = manifest.runtime.entry.clone();
+        if let Some(entry) = &entry
+            && !root.join(entry).is_file()
+        {
             return Err(ExtensionError::Manifest {
                 path: root.join("package.json"),
                 message: format!("main entry {entry} does not exist"),
             });
         }
+        let host = match &entry {
+            Some(_) => Some(VscodeHost::resolve(&root)?),
+            None => None,
+        };
         let raw: Value = serde_json::from_slice(
             &std::fs::read(root.join("package.json")).map_err(|source| ExtensionError::Io {
                 path: root.join("package.json"),
@@ -116,14 +135,20 @@ impl VscodeRuntime {
         let activation_events = read_activation_events(package.id()?.as_str(), &description);
         let defaults = configuration_defaults(&description);
         let workspace = workspace.map(|path| std::fs::canonicalize(&path).unwrap_or(path));
-        let (tools, command_names) = command_tools(&package.commands());
+        let (tools, command_names) = if entry.is_some() {
+            command_tools(&package.commands())
+        } else {
+            (Vec::new(), BTreeMap::new())
+        };
         let id = package.id()?.as_str().to_string();
         let id_lower = id.to_lowercase();
         std::fs::create_dir_all(data_root).map_err(|source| ExtensionError::Io {
             path: data_root.to_path_buf(),
             source,
         })?;
-        let inner = Inner {
+        let contributions = vscode_contributions(&root, data_root, &description)?;
+        let webviews = crate::webview::WebviewHost::new(&id, &root, workspace.as_deref());
+        let inner = Arc::new(Inner {
             id,
             id_lower,
             root,
@@ -133,16 +158,70 @@ impl VscodeRuntime {
             data_root: data_root.to_path_buf(),
             host,
             tools,
+            contributions,
             command_names,
             defaults,
             log: Arc::new(Mutex::new(VecDeque::new())),
             seen: Arc::new(Mutex::new(BTreeSet::new())),
             session: Mutex::new(None),
+            webviews,
+            editor_diffs: Arc::new(Mutex::new(Vec::new())),
             stopped: AtomicBool::new(false),
-        };
-        Ok(Self {
-            inner: Arc::new(inner),
-        })
+            relay: AtomicBool::new(false),
+        });
+        let weak = Arc::downgrade(&inner);
+        inner
+            .webviews
+            .set_outbox(Arc::new(move |handle, json, buffers| {
+                if let Some(inner) = weak.upgrade()
+                    && let Ok(mut guard) = inner.session.lock()
+                    && let Some(session) = guard.as_mut()
+                {
+                    session.send_webview_message(handle, json, buffers);
+                }
+            }));
+        let weak = Arc::downgrade(&inner);
+        inner.webviews.set_menu(Arc::new(move |view_type, data| {
+            let Some(inner) = weak.upgrade() else {
+                return Vec::new();
+            };
+            // The keys the extension set through `setContext` gate the menu
+            // together with the page's own `data-vscode-context`.
+            let keys = inner
+                .session
+                .lock()
+                .ok()
+                .and_then(|guard| {
+                    guard
+                        .as_ref()
+                        .map(|session| session.context_keys.snapshot())
+                })
+                .unwrap_or(Value::Null);
+            webview::context_menu(&inner.description, view_type, &keys, data)
+        }));
+        let weak = Arc::downgrade(&inner);
+        inner
+            .webviews
+            .set_command_runner(Arc::new(move |command, args| {
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let Ok(mut guard) = inner.session.lock() else {
+                    return;
+                };
+                let Some(session) = guard.as_mut() else {
+                    return;
+                };
+                if let Err(error) =
+                    session.invoke_command(&command, args, Duration::from_secs(60))
+                {
+                    push_log(
+                        &session.log,
+                        format!("webview menu command '{command}' failed: {error}"),
+                    );
+                }
+            }));
+        Ok(Self { inner })
     }
 
     /// The commands declared by the package.
@@ -156,6 +235,11 @@ impl VscodeRuntime {
     ) -> Result<T, ExtensionError> {
         if self.inner.stopped.load(Ordering::SeqCst) {
             return Err(self.runtime_error("the runtime has been shut down"));
+        }
+        if self.inner.host.is_none() {
+            return Err(self.runtime_error(
+                "the package has no VS Code entry: it contributes declarative content only",
+            ));
         }
         let mut guard = self
             .inner
@@ -175,7 +259,68 @@ impl VscodeRuntime {
         if !session.is_alive() {
             *guard = None;
         }
+        drop(guard);
+        self.ensure_webview_relay();
         result.map_err(|error| self.runtime_error(error))
+    }
+
+    /// Keep pumping the extension host while a webview page is open.
+    ///
+    /// The extension answers webview messages through `MainThreadWebviews.$postMessage` and every other
+    /// host request, and between tool calls nothing else reads the socket. Without this relay those
+    /// requests sit in the channel and the page never leaves its loading state.
+    fn ensure_webview_relay(&self) {
+        if !self.inner.webviews.has_pages() || self.inner.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.inner.relay.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        let spawned = std::thread::Builder::new()
+            .name("bsh-vscode-webview-relay".to_string())
+            .spawn(move || {
+                loop {
+                    let mut idle = false;
+                    loop {
+                        if inner.stopped.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if !inner.webviews.has_pages() {
+                            idle = true;
+                            break;
+                        }
+                        let pumped = {
+                            let mut guard = match inner.session.lock() {
+                                Ok(guard) => guard,
+                                Err(_) => break,
+                            };
+                            match guard.as_mut() {
+                                Some(session) => session.pump(Duration::from_millis(20)),
+                                None => break,
+                            }
+                        };
+                        if !matches!(pumped, Ok(true)) {
+                            break;
+                        }
+                        // Yield the session lock so tool calls and page messages waiting on it
+                        // are not starved by this loop re-acquiring it immediately.
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    inner.relay.store(false, Ordering::SeqCst);
+                    // A page can open between the empty check and clearing the flag;
+                    // take the relay back so no open page is left without a pump.
+                    if !idle
+                        || !inner.webviews.has_pages()
+                        || inner.relay.swap(true, Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.inner.relay.store(false, Ordering::SeqCst);
+        }
     }
 
     fn runtime_error(&self, message: impl Into<String>) -> ExtensionError {
@@ -192,9 +337,16 @@ impl Runtime for VscodeRuntime {
         RuntimeKind::Vscode
     }
 
+    fn declarative(&self) -> DeclarativeContributions {
+        self.inner.contributions.clone()
+    }
+
     async fn activate(&self) -> Result<(), ExtensionError> {
         if self.inner.stopped.load(Ordering::SeqCst) {
             return Err(self.runtime_error("the runtime has been shut down"));
+        }
+        if self.inner.host.is_none() {
+            return Ok(());
         }
         let inner = Arc::clone(&self.inner);
         let result = tokio::task::spawn_blocking(move || {
@@ -265,6 +417,144 @@ impl Runtime for VscodeRuntime {
         .await
         .map_err(|error| self.runtime_error(format!("command task failed: {error}")))?
     }
+
+    fn webview_views(&self) -> Vec<crate::webview::WebviewView> {
+        let titles = webview_view_titles(&self.inner.description);
+        // Declared views are offered before the extension activates; activation
+        // only adds provider registrations for the same ids.
+        let mut view_types: BTreeSet<String> = webview_declared_view_ids(&self.inner.description)
+            .into_iter()
+            .collect();
+        view_types.extend(self.inner.webviews.views());
+        view_types
+            .into_iter()
+            .map(|view_type| crate::webview::WebviewView {
+                title: titles
+                    .get(&view_type)
+                    .cloned()
+                    .unwrap_or_else(|| view_type.clone()),
+                view_type,
+            })
+            .collect()
+    }
+
+    fn webview_panels(&self) -> Vec<crate::webview::WebviewSurface> {
+        self.inner
+            .webviews
+            .surfaces()
+            .into_iter()
+            .filter(|surface| surface.panel)
+            .collect()
+    }
+
+    async fn open_webview_view(
+        &self,
+        view_type: &str,
+        title: &str,
+    ) -> Result<crate::webview::WebviewSurface, ExtensionError> {
+        if let Some(existing) = self
+            .inner
+            .webviews
+            .surfaces()
+            .into_iter()
+            .find(|surface| !surface.panel && surface.view_type == view_type)
+        {
+            return Ok(existing);
+        }
+        let handle = self
+            .inner
+            .webviews
+            .open_view_page(view_type, title)
+            .map_err(|error| self.runtime_error(error))?;
+        let inner = Arc::clone(&self.inner);
+        let requested_view = view_type.to_string();
+        let requested_title = title.to_string();
+        let resolved_handle = handle.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut guard = inner
+                .session
+                .lock()
+                .map_err(|_| "session lock poisoned".to_string())?;
+            if guard.as_mut().is_some_and(|session| !session.is_alive()) {
+                *guard = None;
+            }
+            if guard.is_none() {
+                *guard = Some(Session::start(&inner)?);
+            }
+            guard
+                .as_mut()
+                .expect("session was just created")
+                .resolve_webview_view(&resolved_handle, &requested_view, &requested_title)
+        })
+        .await
+        .map_err(|error| self.runtime_error(format!("webview resolve task failed: {error}")))?;
+        if let Err(error) = result {
+            self.inner.webviews.dispose(&handle);
+            return Err(self.runtime_error(error));
+        }
+        self.ensure_webview_relay();
+        self.inner
+            .webviews
+            .surfaces()
+            .into_iter()
+            .find(|surface| surface.handle == handle)
+            .ok_or_else(|| self.runtime_error("webview view disappeared before it could open"))
+    }
+
+    fn dispose_webview(&self, handle: &str) {
+        self.inner.webviews.dispose(handle);
+    }
+
+    fn take_editor_diffs(&self) -> Vec<crate::editor::EditorDiff> {
+        match self.inner.editor_diffs.lock() {
+            Ok(mut queued) => std::mem::take(&mut *queued),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+/// View ids a package declares with `type: "webview"` under `contributes.views`.
+fn webview_declared_view_ids(description: &Value) -> Vec<String> {
+    let Some(views) = description
+        .get("contributes")
+        .and_then(|contributes| contributes.get("views"))
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for entries in views.values() {
+        for item in entries.as_array().into_iter().flatten() {
+            let id = item.get("id").and_then(Value::as_str);
+            let kind = item.get("type").and_then(Value::as_str);
+            if let (Some(id), Some("webview")) = (id, kind) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    ids
+}
+
+/// Display titles of the webview views a package contributes.
+fn webview_view_titles(description: &Value) -> BTreeMap<String, String> {
+    let mut titles = BTreeMap::new();
+    let Some(views) = description
+        .get("contributes")
+        .and_then(|contributes| contributes.get("views"))
+        .and_then(Value::as_object)
+    else {
+        return titles;
+    };
+    for entries in views.values() {
+        for item in entries.as_array().into_iter().flatten() {
+            let id = item.get("id").and_then(Value::as_str);
+            let name = item.get("name").and_then(Value::as_str);
+            if let (Some(id), Some(name)) = (id, name) {
+                titles.insert(id.to_string(), name.to_string());
+            }
+        }
+    }
+    titles
 }
 
 /// Build model-facing tool descriptors for the package's VS Code commands.
@@ -495,6 +785,220 @@ fn configuration_defaults(description: &Value) -> Value {
     Value::Object(defaults)
 }
 
+/// Translate a VS Code color theme into the host's palette tokens.
+///
+/// VS Code names its colors after workbench parts (`editor.background`,
+/// `sideBar.background`, ...); the host resolves semantic tokens (`page`,
+/// `sidebar_bg`, ...). Only colors that are hex literals are carried over, so a
+/// theme reference such as `editor.background: "#00000000"` still parses.
+const VSCODE_THEME_TOKENS: &[(&str, &[&str])] = &[
+    ("page", &["editor.background"]),
+    (
+        "sidebar_bg",
+        &["sideBar.background", "activityBar.background"],
+    ),
+    ("text", &["editor.foreground", "foreground"]),
+    (
+        "accent",
+        &[
+            "focusBorder",
+            "activityBar.activeBorder",
+            "button.background",
+        ],
+    ),
+    (
+        "border",
+        &["sideBar.border", "panel.border", "editorGroup.border"],
+    ),
+    ("border_soft", &["editorWidget.border", "panel.border"]),
+    (
+        "muted",
+        &["descriptionForeground", "editorLineNumber.foreground"],
+    ),
+    (
+        "faint",
+        &["disabledForeground", "editorLineNumber.activeForeground"],
+    ),
+    (
+        "hover",
+        &["list.hoverBackground", "toolbar.hoverBackground"],
+    ),
+    (
+        "selected_row",
+        &[
+            "list.activeSelectionBackground",
+            "list.inactiveSelectionBackground",
+        ],
+    ),
+    (
+        "new_session_fill",
+        &[
+            "editorWidget.background",
+            "input.background",
+            "editorGroupHeader.tabsBackground",
+        ],
+    ),
+    ("error", &["errorForeground", "editorError.foreground"]),
+    ("warn", &["editorWarning.foreground"]),
+    (
+        "success",
+        &[
+            "gitDecoration.addedResourceForeground",
+            "terminal.ansiGreen",
+        ],
+    ),
+];
+
+const BSH_THEME_TOKENS: &[&str] = &[
+    "page",
+    "sidebar_bg",
+    "sidebar",
+    "selected_row",
+    "selected-row",
+    "new_session_fill",
+    "new-session-fill",
+    "hover",
+    "text",
+    "muted",
+    "faint",
+    "border_soft",
+    "border-soft",
+    "border",
+    "border_strong",
+    "border-strong",
+    "accent",
+    "error",
+    "success",
+    "warn",
+    "user_bubble",
+];
+
+fn is_hex_color(raw: &str) -> bool {
+    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    (hex.len() == 6 || hex.len() == 8) && hex.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn translate_vscode_theme(raw: &Value, fallback_name: &str) -> Value {
+    let mut colors = Map::new();
+    if let Some(source) = raw.get("colors").and_then(Value::as_object) {
+        for token in BSH_THEME_TOKENS {
+            if let Some(value) = source.get(*token).and_then(Value::as_str)
+                && is_hex_color(value)
+            {
+                colors.insert((*token).to_string(), json!(value.trim()));
+            }
+        }
+        for (target, sources) in VSCODE_THEME_TOKENS {
+            if colors.contains_key(*target) {
+                continue;
+            }
+            if let Some(value) = sources
+                .iter()
+                .find_map(|source_key| source.get(*source_key).and_then(Value::as_str))
+                .filter(|value| is_hex_color(value))
+            {
+                colors.insert((*target).to_string(), json!(value.trim()));
+            }
+        }
+    }
+    let name = raw
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(fallback_name);
+    json!({ "name": name, "colors": Value::Object(colors) })
+}
+
+/// Contribution ids are lowercase ASCII; a VS Code label can be any text.
+fn theme_id(raw: &str, used: &mut BTreeSet<String>) -> Option<ContributionId> {
+    let mapped: String = raw
+        .chars()
+        .take(48)
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = mapped.trim_matches('-');
+    let base = if trimmed.is_empty() { "theme" } else { trimmed };
+    let mut candidate = base.to_string();
+    let mut suffix = 2u32;
+    while !used.insert(candidate.clone()) {
+        candidate = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    ContributionId::parse(candidate).ok()
+}
+
+/// Build the declarative contributions a VS Code package declares in its
+/// `package.json`: today the color themes, translated into host palettes.
+fn vscode_contributions(
+    root: &Path,
+    data_root: &Path,
+    description: &Value,
+) -> Result<DeclarativeContributions, ExtensionError> {
+    let mut contributions = DeclarativeContributions::default();
+    let Some(themes) = description
+        .get("contributes")
+        .and_then(|contributes| contributes.get("themes"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(contributions);
+    };
+    let directory = data_root.join("themes");
+    if !themes.is_empty() {
+        std::fs::create_dir_all(&directory).map_err(|source| ExtensionError::Io {
+            path: directory.clone(),
+            source,
+        })?;
+    }
+    let mut used = BTreeSet::new();
+    for theme in themes {
+        let Some(raw_path) = theme.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut relative = raw_path.trim();
+        while let Some(rest) = relative.strip_prefix("./") {
+            relative = rest;
+        }
+        let Ok(relative) = validate_relative_path(relative) else {
+            continue;
+        };
+        let source = root.join(relative);
+        let Ok(text) = std::fs::read_to_string(&source) else {
+            continue;
+        };
+        let Ok(document) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let label = theme
+            .get("label")
+            .and_then(Value::as_str)
+            .or_else(|| theme.get("id").and_then(Value::as_str))
+            .unwrap_or("theme");
+        let Some(id) = theme_id(label, &mut used) else {
+            continue;
+        };
+        let palette = translate_vscode_theme(&document, label);
+        let target = directory.join(format!("{}.json", id.as_str()));
+        let bytes = serde_json::to_vec_pretty(&palette).map_err(|error| ExtensionError::Json {
+            path: target.clone(),
+            message: error.to_string(),
+        })?;
+        std::fs::write(&target, bytes).map_err(|source| ExtensionError::Io {
+            path: target.clone(),
+            source,
+        })?;
+        contributions
+            .themes
+            .push(RawContribution { id, path: target });
+    }
+    Ok(contributions)
+}
+
 fn insert_default(root: &mut Map<String, Value>, key: &str, value: &Value) {
     let mut parts = key.split('.').peekable();
     let mut current = root;
@@ -644,6 +1148,10 @@ enum Incoming {
 
 impl ExtensionHost {
     fn start(inner: &Inner, init_data: &Value) -> Result<Self, String> {
+        let host = inner
+            .host
+            .as_ref()
+            .ok_or_else(|| "the package has no VS Code entry to run".to_string())?;
         let unique = unique_socket_id();
         let socket_path = std::env::temp_dir().join(format!(
             "bsh-vscode-exthost-{}-{unique}.sock",
@@ -656,10 +1164,10 @@ impl ExtensionHost {
             .set_nonblocking(true)
             .map_err(|error| error.to_string())?;
 
-        let mut command = Command::new(&inner.host.interpreter);
+        let mut command = Command::new(&host.interpreter);
         command
-            .args(&inner.host.runtime_args)
-            .arg(&inner.host.entry)
+            .args(&host.runtime_args)
+            .arg(&host.entry)
             .arg("--skipWorkspaceStorageLock")
             .env("VSCODE_EXTHOST_IPC_HOOK", &socket_path)
             .env("VSCODE_HANDLES_UNCAUGHT_ERRORS", "true")
@@ -678,7 +1186,7 @@ impl ExtensionHost {
         let mut owned = hostkit::proc::OwnedChild::spawn(&mut command).map_err(|error| {
             format!(
                 "spawn extension host {}: {error}",
-                inner.host.interpreter.display()
+                host.interpreter.display()
             )
         })?;
         if let Some(stderr) = owned.child_mut().stderr.take() {
@@ -901,6 +1409,8 @@ struct Session {
     workspace_state: workspace::WorkspaceState,
     activation_errors: HashMap<String, String>,
     commands: BTreeSet<String>,
+    webviews: crate::webview::WebviewHost,
+    editor_diffs: Arc<Mutex<Vec<crate::editor::EditorDiff>>>,
 }
 
 impl Session {
@@ -934,6 +1444,8 @@ impl Session {
             workspace_state,
             activation_errors: HashMap::new(),
             commands: BTreeSet::new(),
+            webviews: inner.webviews.clone(),
+            editor_diffs: Arc::clone(&inner.editor_diffs),
         };
         session.start_workbench()?;
         session.activate_extension()?;
@@ -1058,6 +1570,45 @@ impl Session {
         Ok(value)
     }
 
+    /// Ask the extension host to resolve one registered webview view.
+    fn resolve_webview_view(
+        &mut self,
+        handle: &str,
+        view_type: &str,
+        title: &str,
+    ) -> Result<(), String> {
+        let args = vec![
+            Arg::Json(json!(handle)),
+            Arg::Json(json!(view_type)),
+            Arg::Json(json!(title)),
+            Arg::Undefined,
+        ];
+        self.call_cancellable(
+            "ExtHostWebviewViews",
+            "$resolveWebviewView",
+            args,
+            Duration::from_secs(30),
+        )?;
+        Ok(())
+    }
+
+    /// Deliver one webview message to the extension host.
+    fn send_webview_message(&mut self, handle: &str, json_message: String, buffers: Vec<Vec<u8>>) {
+        let references: Vec<Value> = (0..buffers.len())
+            .map(|index| json!({ "$$ref$$": index }))
+            .collect();
+        let args = vec![
+            Arg::Json(json!(handle)),
+            Arg::Json(json!(json_message)),
+            Arg::JsonWithBuffers {
+                json: Value::Array(references),
+                buffers,
+            },
+        ];
+        let req = self.send_request("ExtHostWebviews", "$onMessage", args, false);
+        self.unawaited.insert(req);
+    }
+
     fn notify(&mut self, proxy: &str, method: &str, args: Vec<Value>) {
         let req = self.send_request(
             proxy,
@@ -1095,7 +1646,29 @@ impl Session {
         args: Vec<Arg>,
         timeout: Duration,
     ) -> Result<Reply, String> {
-        let req = self.send_request(proxy, method, args, false);
+        self.call_inner(proxy, method, args, timeout, false)
+    }
+
+    /// Invoke one extension-host method that takes a cancellation token.
+    fn call_cancellable(
+        &mut self,
+        proxy: &str,
+        method: &str,
+        args: Vec<Arg>,
+        timeout: Duration,
+    ) -> Result<Reply, String> {
+        self.call_inner(proxy, method, args, timeout, true)
+    }
+
+    fn call_inner(
+        &mut self,
+        proxy: &str,
+        method: &str,
+        args: Vec<Arg>,
+        timeout: Duration,
+        cancellable: bool,
+    ) -> Result<Reply, String> {
+        let req = self.send_request(proxy, method, args, cancellable);
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(result) = self.results.remove(&req) {
@@ -1198,6 +1771,9 @@ impl Session {
             _ => Value::Null,
         };
         if let Some(outcome) = self.handle_workspace_rpc(rpc_id, method, args) {
+            return outcome;
+        }
+        if let Some(outcome) = self.handle_webview_rpc(rpc_id, method, args) {
             return outcome;
         }
         if let Some(outcome) = self.handle_surface_rpc(rpc_id, method, args) {
@@ -1441,9 +2017,14 @@ fn stable_hash(bytes: &[u8]) -> u64 {
 
 fn init_data(inner: &Inner) -> Value {
     let identifier = extension_identifier(&inner.id);
-    let product = &inner.host.product;
-    let version = product["version"].as_str().unwrap_or("1.98.0");
-    let name = product["nameLong"].as_str().unwrap_or("BSH");
+    let host = inner.host.as_ref();
+    let product = host.map(|host| &host.product);
+    let version = product
+        .and_then(|product| product["version"].as_str())
+        .unwrap_or("1.98.0");
+    let name = product
+        .and_then(|product| product["nameLong"].as_str())
+        .unwrap_or("BSH");
     let mut activation_events = Map::new();
     if !inner.activation_events.is_empty() {
         activation_events.insert(inner.id_lower.clone(), json!(inner.activation_events));
@@ -1473,10 +2054,14 @@ fn init_data(inner: &Inner) -> Value {
             "isExtensionDevelopmentDebug": false,
             "appName": name,
             "appHost": "desktop",
-            "appRoot": file_uri(&inner.host.app_root),
+            "appRoot": host
+                .map(|host| file_uri(&host.app_root))
+                .unwrap_or(Value::Null),
             "appLanguage": "en-US",
             "isExtensionTelemetryLoggingOnly": false,
-            "appUriScheme": product["urlProtocol"].as_str().unwrap_or("bsh"),
+            "appUriScheme": product
+                .and_then(|product| product["urlProtocol"].as_str())
+                .unwrap_or("bsh"),
             "globalStorageHome": file_uri(&global_storage),
             "workspaceStorageHome": file_uri(&workspace_storage),
             "extensionLogLevel": []
@@ -1518,8 +2103,12 @@ fn proxy_id(name: &str) -> u8 {
         "ExtHostStatusBar" => 111,
         "ExtHostExtensionService" => 113,
         "ExtHostTerminalService" => 115,
+        "ExtHostSearch" => 118,
         "ExtHostWorkspace" => 120,
         "ExtHostWindow" => 121,
+        "ExtHostWebviews" => 123,
+        "ExtHostWebviewPanels" => 124,
+        "ExtHostWebviewViews" => 126,
         "ExtHostEditorTabs" => 128,
         "ExtHostTelemetry" => 164,
         "ExtHostSecretState" => 131,
@@ -1669,6 +2258,46 @@ mod tests {
     use super::*;
     use crate::contract::CallContext;
 
+    /// Every `"ExtHost..."` literal in a source file, as the proxy name it spells.
+    ///
+    /// Only identifier-shaped names count, so prose in comments is skipped.
+    fn ext_host_proxy_names(source: &str) -> Vec<&str> {
+        source
+            .match_indices("\"ExtHost")
+            .filter_map(|(start, _)| {
+                let rest = &source[start + 1..];
+                rest.find('"').map(|end| &rest[..end])
+            })
+            .filter(|name| {
+                name.len() > "ExtHost".len() && name.chars().all(|c| c.is_ascii_alphanumeric())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_ext_host_proxy_name_has_a_wire_id() {
+        // The extension host looks the id up in its own proxy table, so a name
+        // left out of `proxy_id` arrives as actor 0 and fails as "Unknown actor".
+        let sources = [
+            include_str!("vscode.rs"),
+            include_str!("vscode/workspace.rs"),
+            include_str!("vscode/workbench.rs"),
+            include_str!("vscode/surface.rs"),
+            include_str!("vscode/edits.rs"),
+            include_str!("vscode/secrets.rs"),
+            include_str!("vscode/webview.rs"),
+        ];
+        let mut unknown: Vec<String> = sources
+            .iter()
+            .flat_map(|source| ext_host_proxy_names(source))
+            .filter(|name| proxy_id(name) == 0)
+            .map(str::to_owned)
+            .collect();
+        unknown.sort();
+        unknown.dedup();
+        assert!(unknown.is_empty(), "no wire id for: {unknown:?}");
+    }
+
     #[test]
     fn vscode_commands_map_to_valid_tool_ids_and_back() {
         let commands = vec![
@@ -1714,6 +2343,65 @@ mod tests {
     }
 
     #[test]
+    fn a_vscode_color_theme_becomes_a_host_palette_contribution() {
+        let root = std::env::temp_dir().join(format!(
+            "ferris-vscode-theme-{}-{}",
+            std::process::id(),
+            stable_hash(b"theme")
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("themes")).expect("theme directory");
+        std::fs::write(
+            root.join("package.json"),
+            r##"{
+                "name": "nord-theme",
+                "publisher": "example",
+                "version": "1.0.0",
+                "engines": { "vscode": "*" },
+                "contributes": {
+                    "themes": [
+                        { "label": "Nord", "uiTheme": "vs-dark", "path": "./themes/nord.json" }
+                    ]
+                }
+            }"##,
+        )
+        .expect("package.json");
+        std::fs::write(
+            root.join("themes/nord.json"),
+            r##"{
+                "name": "Nord",
+                "colors": {
+                    "editor.background": "#2e3440",
+                    "sideBar.background": "#2b303b",
+                    "editor.foreground": "#d8dee9",
+                    "focusBorder": "#88c0d0",
+                    "editorError.foreground": "#bf616a",
+                    "terminal.ansiGreen": "#a3be8c",
+                    "not-a-color": "inherit"
+                }
+            }"##,
+        )
+        .expect("theme file");
+        let manifest = ferris_core::vscode_package::load_vscode_manifest(&root).expect("manifest");
+        let data_root = root.join("data");
+        let runtime = VscodeRuntime::new(&manifest, &root, &data_root, None).expect("runtime");
+        let themes = &runtime.inner.contributions.themes;
+        assert_eq!(themes.len(), 1);
+        assert_eq!(themes[0].id.as_str(), "nord");
+        let palette: Value =
+            serde_json::from_slice(&std::fs::read(&themes[0].path).expect("palette file"))
+                .expect("palette json");
+        assert_eq!(palette["name"], "Nord");
+        assert_eq!(palette["colors"]["page"], "#2e3440");
+        assert_eq!(palette["colors"]["sidebar_bg"], "#2b303b");
+        assert_eq!(palette["colors"]["text"], "#d8dee9");
+        assert_eq!(palette["colors"]["accent"], "#88c0d0");
+        assert_eq!(palette["colors"]["error"], "#bf616a");
+        assert_eq!(palette["colors"]["success"], "#a3be8c");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn activates_a_real_vscode_extension_when_a_path_is_given() {
         let Ok(path) = std::env::var("FERRIS_VSCODE_TEST_PATH") else {
             return;
@@ -1727,11 +2415,12 @@ mod tests {
         let runtime = VscodeRuntime::new(&manifest, &root, &data_root, workspace).expect("runtime");
         let tools = runtime.descriptors();
         assert!(!tools.is_empty());
-        let package =
-            ferris_core::vscode_package::VscodePackageJson::load(&root).expect("package");
+        let package = ferris_core::vscode_package::VscodePackageJson::load(&root).expect("package");
         let commands = package.commands();
-        let unique_commands: BTreeSet<&str> =
-            commands.iter().map(|command| command.command.as_str()).collect();
+        let unique_commands: BTreeSet<&str> = commands
+            .iter()
+            .map(|command| command.command.as_str())
+            .collect();
         assert_eq!(
             tools.len(),
             unique_commands.len(),
@@ -1804,5 +2493,167 @@ mod tests {
                 println!("FULL {line}");
             }
         }
+    }
+
+    /// Real-extension check: open a contributed webview view, load its page from
+    /// our server, and prove a message round-trips through the extension host.
+    /// VisualJJ echoes `{ type: "heartbeat" }` back to the page, so the answer
+    /// arriving on the page's event stream means both relay directions work.
+    #[test]
+    fn resolves_a_real_webview_view_when_a_path_and_view_are_given() {
+        let (Ok(path), Ok(view_type)) = (
+            std::env::var("FERRIS_VSCODE_TEST_PATH"),
+            std::env::var("FERRIS_VSCODE_TEST_VIEW"),
+        ) else {
+            return;
+        };
+        let root = PathBuf::from(path);
+        let manifest = ferris_core::vscode_package::load_vscode_manifest(&root).expect("manifest");
+        let workspace = std::env::var_os("FERRIS_VSCODE_TEST_WORKSPACE").map(PathBuf::from);
+        let data_root =
+            std::env::temp_dir().join(format!("ferris-vscode-view-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_root);
+        let runtime = VscodeRuntime::new(&manifest, &root, &data_root, workspace).expect("runtime");
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio");
+        tokio.block_on(async {
+            runtime.activate().await.expect("activate");
+            let surface = runtime
+                .open_webview_view(&view_type, "View test")
+                .await
+                .expect("webview view");
+            let html = runtime
+                .inner
+                .webviews
+                .html(&surface.handle)
+                .unwrap_or_default();
+            assert!(
+                !html.is_empty(),
+                "the view provider set no html for {view_type}"
+            );
+            let rest = surface.url.split("://").nth(1).expect("url host");
+            let (host, _) = rest.split_once('/').expect("url path");
+            let port: u16 = host.rsplit(':').next().unwrap().parse().expect("port");
+            use std::io::{Read, Write};
+            let exchange = |target: &str| {
+                let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                write!(stream, "GET {target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                let mut body = String::new();
+                let _ = stream.read_to_string(&mut body);
+                body
+            };
+            let page = exchange(&format!("/view/{}", surface.handle));
+            if std::env::var_os("FERRIS_VSCODE_TEST_DUMP_HTML").is_some() {
+                let _ = std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/vscode-page.html"), &page);
+            }
+            {
+                // Fetch every resource the page names, relative to its base.
+                let body = page.split_once("\r\n\r\n").map(|(_, body)| body).unwrap_or("");
+                let base = body
+                    .split("<base href=\"")
+                    .nth(1)
+                    .and_then(|rest| rest.split_once('"'))
+                    .map(|(href, _)| href.to_string())
+                    .unwrap_or_default();
+                let mut refs: Vec<String> = Vec::new();
+                for key in ["src=\"", "href=\""] {
+                    let mut rest = body;
+                    while let Some((_, tail)) = rest.split_once(key) {
+                        let Some((value, after)) = tail.split_once('"') else { break };
+                        rest = after;
+                        if value.is_empty() || value == base {
+                            // `<base>` names the document base, it is not fetched.
+                            continue;
+                        }
+                        if value.starts_with("http://") || value.starts_with("https://") {
+                            refs.push(value.to_string());
+                        } else if !base.is_empty() {
+                            refs.push(format!("{base}{value}"));
+                        }
+                    }
+                }
+                for reference in refs {
+                    let path = reference
+                        .split_once("://")
+                        .and_then(|(_, rest)| rest.split_once('/'))
+                        .map(|(_, path)| format!("/{path}"))
+                        .unwrap_or_default();
+                    let reply = exchange(&path);
+                    let status = reply.lines().next().unwrap_or("").to_string();
+                    println!("RESOURCE {reference} -> {status}");
+                    assert!(status.contains("200"), "resource failed: {reference} -> {status}");
+                }
+            }
+            let bridge = format!("/bridge/{}", surface.handle);
+            assert!(
+                page.starts_with("HTTP/1.1 200") && page.contains(&bridge),
+                "the page did not serve the bridge script: {}",
+                &page[..page.len().min(400)]
+            );
+            let script = exchange(&bridge);
+            assert!(
+                script.starts_with("HTTP/1.1 200") && script.contains("acquireVsCodeApi"),
+                "the bridge script was not served: {}",
+                &script[..script.len().min(400)]
+            );
+            let handle = surface.handle.clone();
+            let (ready, subscribed) = std::sync::mpsc::channel();
+            let events = std::thread::spawn(move || {
+                let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                write!(stream, "GET /events/{handle} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+                let mut seen = String::new();
+                let mut buffer = [0u8; 4096];
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while std::time::Instant::now() < deadline && !seen.contains("probe-1") {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                    match stream.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            seen.push_str(&String::from_utf8_lossy(&buffer[..read]));
+                            let _ = ready.send(());
+                        }
+                        Err(_) => {}
+                    }
+                }
+                seen
+            });
+            subscribed
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("the event stream must answer before the page posts");
+            // VisualJJ posts its protocol as JSON text, so the message value is a
+            // string and the bridge sends the JSON encoding of that string.
+            let message = "{\"type\":\"heartbeat\",\"id\":\"probe-1\"}";
+            let body = serde_json::json!({
+                "message": serde_json::to_string(message).unwrap(),
+                "buffers": [],
+            })
+            .to_string();
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(
+                stream,
+                "POST /message/{} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                surface.handle,
+                body.len(),
+                body
+            )
+            .unwrap();
+            let mut reply = Vec::new();
+            let _ = stream.read_to_end(&mut reply);
+            let reply = String::from_utf8_lossy(&reply).to_string();
+            assert!(
+                reply.contains("\"ok\":true"),
+                "the server refused the page message: {reply}"
+            );
+            let seen = events.join().expect("event thread");
+            assert!(
+                seen.contains("probe-1"),
+                "the extension never answered the page message; events were: {seen}\n{}",
+                log_tail(&runtime.inner.log)
+            );
+            runtime.shutdown().await.expect("shutdown");
+        });
     }
 }

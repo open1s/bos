@@ -80,6 +80,11 @@ pub const REPEAT_FAILURE_NOTE: &str = "The same tool failure has repeated three 
 /// The number of identical failures that closes the tool loop.
 const REPEAT_FAILURE_LIMIT: usize = 3;
 
+/// What the model is told when a tool exchange repeated the previous one and
+/// its record was dropped: without the note the next request is byte-identical
+/// to the one that produced the duplicate, so the model repeats it again.
+pub const REPEAT_EXCHANGE_NOTE: &str = "You called this tool again with the same arguments and received the same result; that duplicate exchange was dropped and not recorded. Do not call it again with the same arguments: use the result already in the conversation, or act differently.";
+
 /// Counts identical failed tool results so a retry loop cannot run forever.
 #[derive(Default)]
 struct RepeatedFailure {
@@ -186,6 +191,48 @@ fn call_fingerprint(args: &Value) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     encoded.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
+}
+
+/// Whether `history` already ends with this exact tool exchange: the same
+/// tool, the same arguments and the same result, with nothing but assistant
+/// text or reasoning since. A user turn or a different tool call between them
+/// breaks the run, so only a consecutive repeat matches.
+fn repeats_last_exchange(history: &[LlmMessage], name: &str, args: &Value, result: &str) -> bool {
+    let result_index = history
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, message)| match message {
+            LlmMessage::Assistant { .. } | LlmMessage::AssistantReasoning { .. } => None,
+            LlmMessage::ToolResult { .. } => Some(Some(index)),
+            _ => Some(None),
+        })
+        .flatten();
+    let Some(result_index) = result_index else {
+        return false;
+    };
+    let LlmMessage::ToolResult {
+        tool_call_id,
+        content,
+    } = &history[result_index]
+    else {
+        return false;
+    };
+    if content != result {
+        return false;
+    }
+    for message in history[..result_index].iter().rev() {
+        match message {
+            LlmMessage::Assistant { .. } | LlmMessage::AssistantReasoning { .. } => continue,
+            LlmMessage::AssistantToolCall {
+                tool_call_id: id,
+                name: call_name,
+                args: call_args,
+            } if id == tool_call_id => return call_name == name && call_args == args,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// The prompt overhead a mid-turn budget must leave room for.
@@ -496,14 +543,15 @@ impl<A: ReActApp> ReActEngine<A> {
         self.tools.register_sync(t);
     }
 
-    /// Inject `__call_id__` into the input JSON so the tool can observe its
-    /// own call_id. The call_id is the engine's id for this invocation; tools
-    /// use it together with the abort mechanism exposed by the binding layer
-    /// (AbortSignal for JS, a Python-side signal object for nbos).
+    /// Inject the framework call id into the input JSON so the tool can
+    /// observe its own call_id. The call_id is the engine's id for this
+    /// invocation; tools use it together with the abort mechanism exposed by
+    /// the binding layer (AbortSignal for JS, a Python-side signal object for
+    /// nbos).
     fn inject_call_id(&self, input: &mut Value, call_id: &str) {
         if let Value::Object(map) = input {
             map.insert(
-                "__call_id__".to_string(),
+                crate::tool::CALL_ID_ARG.to_string(),
                 Value::String(call_id.to_string()),
             );
         } else {
@@ -511,22 +559,61 @@ impl<A: ReActApp> ReActEngine<A> {
             // tools. Re-wrap as an object so we can attach the call_id.
             let original = std::mem::replace(input, Value::Null);
             *input = serde_json::json!({
-                "__call_id__": call_id,
+                crate::tool::CALL_ID_ARG: call_id,
                 "input": original,
             });
         }
     }
 
-    /// Strip the engine-injected `__call_id__` from args before they are
-    /// recorded in the session. The session is sent back to the LLM as
-    /// context; if the injected call_id leaked into it, the LLM would start
-    /// echoing `__call_id__` in its own tool-call arguments.
+    /// Strip framework metadata from args before they are recorded in the
+    /// session. The session is sent back to the LLM as context; if the
+    /// injected call_id leaked into it, the LLM would start echoing it in its
+    /// own tool-call arguments.
     fn strip_call_id(args: &Value) -> Value {
-        let mut clean = args.clone();
-        if let Some(obj) = clean.as_object_mut() {
-            obj.remove("__call_id__");
+        crate::tool::without_framework_metadata(args.clone())
+    }
+
+    /// Tell the model its duplicate exchange was dropped. The history kept one
+    /// copy, so the next request would otherwise be the same prompt that just
+    /// produced the duplicate and the model would ask again.
+    fn note_repeat_exchange(request: &mut LlmRequest, recorded: bool) {
+        if !recorded {
+            request
+                .host_guidance
+                .push(HostGuidance::new("repeat-exchange", REPEAT_EXCHANGE_NOTE));
         }
-        clean
+    }
+
+    /// Record one finished tool exchange in the session, unless it repeats the
+    /// exchange the history already ends with.
+    ///
+    /// A consecutive repeat asks the same question of the same tool and gets
+    /// the same result back, so the duplicate tells the next request nothing
+    /// new: it is dropped instead of recorded and the history keeps one copy.
+    /// Returns whether the exchange was recorded.
+    fn record_tool_exchange(
+        session: &mut A::Session,
+        call_id: &str,
+        name: &str,
+        args: Value,
+        result: &str,
+    ) -> bool
+    where
+        A::Session: ReactSession,
+    {
+        if let Some(history) = session.history()
+            && repeats_last_exchange(history, name, &args, result)
+        {
+            log::debug!("dropping a repeated tool exchange: {name}");
+            return false;
+        }
+        session.push(LlmMessage::AssistantToolCall {
+            tool_call_id: call_id.to_string(),
+            name: name.to_string(),
+            args,
+        });
+        session.push(LlmMessage::tool_result(call_id, result));
+        true
     }
     /// Add the tool definitions a find_tool result just returned to the
     /// live context, so the next model step can call them by name. The definitions
@@ -927,27 +1014,15 @@ impl<A: ReActApp> ReActEngine<A> {
                                         tool: observed.clone(),
                                         discovered: self.schema_budget.was_revealed(&observed),
                                     });
-
-                                    session.push(LlmMessage::AssistantToolCall {
-                                        tool_call_id: call_id.clone(),
-                                        name: name.clone(),
-                                        args: Self::strip_call_id(&args),
-                                    });
-                                    session.push(LlmMessage::ToolResult {
-                                        tool_call_id: call_id,
-                                        content: result_text.clone(),
-                                    });
-                                } else {
-                                    session.push(LlmMessage::AssistantToolCall {
-                                        tool_call_id: call_id.clone(),
-                                        name: name.clone(),
-                                        args: Self::strip_call_id(&args),
-                                    });
-                                    session.push(LlmMessage::ToolResult {
-                                        tool_call_id: call_id,
-                                        content: result_text.clone(),
-                                    });
                                 }
+                                let recorded = Self::record_tool_exchange(
+                                    session,
+                                    &call_id,
+                                    &name,
+                                    Self::strip_call_id(&args),
+                                    &result_text,
+                                );
+                                Self::note_repeat_exchange(&mut request, recorded);
                                 let failure_text = result_text;
                                 if repeated.note(
                                     &observed,
@@ -1224,27 +1299,15 @@ impl<A: ReActApp> ReActEngine<A> {
                                         tool: observed.clone(),
                                         discovered: self.schema_budget.was_revealed(&observed),
                                     });
-
-                                    session.push(LlmMessage::AssistantToolCall {
-                                        tool_call_id: call_id.clone(),
-                                        name: name.clone(),
-                                        args: Self::strip_call_id(&args),
-                                    });
-                                    session.push(LlmMessage::ToolResult {
-                                        tool_call_id: call_id,
-                                        content: result_text.clone(),
-                                    });
-                                } else {
-                                    session.push(LlmMessage::AssistantToolCall {
-                                        tool_call_id: call_id.clone(),
-                                        name: name.clone(),
-                                        args: Self::strip_call_id(&args),
-                                    });
-                                    session.push(LlmMessage::ToolResult {
-                                        tool_call_id: call_id,
-                                        content: result_text.clone(),
-                                    });
                                 }
+                                let recorded = Self::record_tool_exchange(
+                                    session,
+                                    &call_id,
+                                    &name,
+                                    Self::strip_call_id(&args),
+                                    &result_text,
+                                );
+                                Self::note_repeat_exchange(&mut request, recorded);
                                 let failure_text = result_text;
                                 if repeated.note(
                                     &observed,
@@ -1647,8 +1710,14 @@ impl<A: ReActApp> ReActEngine<A> {
                                 ms: tool_started.elapsed().as_millis() as u64,
                             });
 
-                            session.push(LlmMessage::assistant_tool_call(call_id.clone(), name.clone(), Self::strip_call_id(&args)));
-                            session.push(LlmMessage::tool_result(call_id.clone(), result_text.clone()));
+                            let recorded = Self::record_tool_exchange(
+                                session,
+                                &call_id,
+                                &name,
+                                Self::strip_call_id(&args),
+                                &result_text,
+                            );
+                            Self::note_repeat_exchange(&mut request, recorded);
                             if repeated.note(&observed, &Self::strip_call_id(&args), &result_text) {
                                 closing = true;
                                 request
@@ -2106,6 +2175,114 @@ mod repeat_guard_tests {
         assert_eq!(full["status"], "success");
         assert_eq!(full["summary"], "bash completed");
         assert_eq!(full["data"]["sandbox"], "heel", "the full payload is kept");
+    }
+}
+
+#[cfg(test)]
+mod exchange_dedupe_tests {
+    use super::repeats_last_exchange;
+    use crate::llm::LlmMessage;
+    use serde_json::{Value, json};
+
+    fn call(id: &str, name: &str, args: Value) -> LlmMessage {
+        LlmMessage::assistant_tool_call(id, name, args)
+    }
+
+    fn result(id: &str, content: &str) -> LlmMessage {
+        LlmMessage::tool_result(id, content)
+    }
+
+    #[test]
+    fn the_same_query_and_result_recorded_twice_is_a_repeat() {
+        let history = vec![
+            LlmMessage::user_text("go"),
+            call("call-1", "read_file", json!({ "path": "a.rs" })),
+            result("call-1", "{\"data\":\"same\"}"),
+        ];
+        assert!(repeats_last_exchange(
+            &history,
+            "read_file",
+            &json!({ "path": "a.rs" }),
+            "{\"data\":\"same\"}"
+        ));
+    }
+
+    #[test]
+    fn a_different_argument_result_or_tool_is_not_a_repeat() {
+        let history = vec![
+            LlmMessage::user_text("go"),
+            call("call-1", "read_file", json!({ "path": "a.rs" })),
+            result("call-1", "{\"data\":\"same\"}"),
+        ];
+        assert!(!repeats_last_exchange(
+            &history,
+            "read_file",
+            &json!({ "path": "b.rs" }),
+            "{\"data\":\"same\"}"
+        ));
+        assert!(!repeats_last_exchange(
+            &history,
+            "read_file",
+            &json!({ "path": "a.rs" }),
+            "{\"data\":\"other\"}"
+        ));
+        assert!(!repeats_last_exchange(
+            &history,
+            "find_tool",
+            &json!({ "path": "a.rs" }),
+            "{\"data\":\"same\"}"
+        ));
+    }
+
+    /// The model's words between two calls do not make the second call new.
+    #[test]
+    fn assistant_text_between_the_exchanges_keeps_the_repeat() {
+        let history = vec![
+            call("call-1", "read_file", json!({ "path": "a.rs" })),
+            result("call-1", "{\"data\":\"same\"}"),
+            LlmMessage::assistant_reasoning("still the same file"),
+            LlmMessage::assistant("let me check again"),
+        ];
+        assert!(repeats_last_exchange(
+            &history,
+            "read_file",
+            &json!({ "path": "a.rs" }),
+            "{\"data\":\"same\"}"
+        ));
+    }
+
+    /// Only a consecutive repeat is a duplicate: a different call in between
+    /// makes the third exchange a fresh question.
+    #[test]
+    fn a_call_in_between_ends_the_run() {
+        let history = vec![
+            call("call-1", "read_file", json!({ "path": "a.rs" })),
+            result("call-1", "{\"data\":\"same\"}"),
+            call("call-2", "read_file", json!({ "path": "b.rs" })),
+            result("call-2", "{\"data\":\"other\"}"),
+        ];
+        assert!(!repeats_last_exchange(
+            &history,
+            "read_file",
+            &json!({ "path": "a.rs" }),
+            "{\"data\":\"same\"}"
+        ));
+    }
+
+    /// A new user turn asks again on purpose: its call is not a duplicate.
+    #[test]
+    fn a_user_turn_ends_the_run() {
+        let history = vec![
+            call("call-1", "read_file", json!({ "path": "a.rs" })),
+            result("call-1", "{\"data\":\"same\"}"),
+            LlmMessage::user_text("run it again"),
+        ];
+        assert!(!repeats_last_exchange(
+            &history,
+            "read_file",
+            &json!({ "path": "a.rs" }),
+            "{\"data\":\"same\"}"
+        ));
     }
 }
 

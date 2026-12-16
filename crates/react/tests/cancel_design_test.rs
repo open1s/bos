@@ -187,6 +187,24 @@ async fn run_tool_injects_call_id_into_args() {
         Some(true),
         "after_tool_result hook did not receive the tool result"
     );
+
+    // Session history is sent back to the LLM; framework metadata must not
+    // leak into the recorded tool-call arguments.
+    let recorded = session
+        .history
+        .iter()
+        .find_map(|message| match message {
+            react::llm::LlmMessage::AssistantToolCall {
+                tool_call_id, args, ..
+            } if tool_call_id == "call-123" => Some(args),
+            _ => None,
+        })
+        .expect("the assistant tool call was recorded in session history");
+    assert_eq!(
+        recorded,
+        &json!({"user_key": "abc"}),
+        "session history must record the model's arguments without framework metadata"
+    );
 }
 
 #[tokio::test]

@@ -20,6 +20,7 @@ use ferris_sdk::composable::{
 use ferris_sdk::events::{EventBus, ExtensionEvent, lifecycle_event, topics};
 use ferris_sdk::host_runtime::builtin::{BuiltinRuntime, ClosureExtension};
 use ferris_sdk::host_runtime::declarative::DeclarativeContributions;
+use ferris_sdk::host_runtime::editor::EditorDiff;
 use ferris_sdk::host_runtime::{CallContext, LazyRuntime, Runtime, ToolDescriptor, empty_schema};
 use ferris_sdk::lifecycle::{Health, LifecycleManager};
 use ferris_sdk::package::{ExtensionStore, Package, write_atomic};
@@ -245,6 +246,15 @@ pub(crate) struct CommandSurface {
     pub(crate) template: String,
 }
 
+/// How a panel reaches an extension webview page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WebviewSpec {
+    /// A contributed view resolved on first open.
+    View { view_type: String },
+    /// A webview panel the extension already created.
+    Page { handle: String, url: String },
+}
+
 /// One panel the host can mount in the UI.
 #[derive(Clone)]
 pub(crate) struct PanelSurface {
@@ -290,6 +300,8 @@ pub(crate) struct PanelSurface {
     /// Manager-owned generation gate for panels published through the root.
     /// Legacy and Agent-authored panels have no generation gate.
     pub(crate) generation: Option<ferris_sdk::Generation>,
+    /// The VS Code webview page this panel renders, when it is one.
+    pub(crate) webview: Option<WebviewSpec>,
 }
 
 impl PanelSurface {
@@ -303,6 +315,136 @@ impl PanelSurface {
             .map(ferris_sdk::Generation::try_acquire_request)
             .transpose()
     }
+}
+
+/// Project a runtime's contributed webview views into host panels. Each view
+/// becomes a right-side panel whose document is fetched as a VS Code webview.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn webview_view_panels(
+    runtime: &Arc<dyn Runtime>,
+    owner: &ExtensionId,
+    root: &Path,
+    workspace: Option<PathBuf>,
+    policy: &Arc<PolicyEngine>,
+    trust: TrustLevel,
+    tools: &Arc<Vec<ToolDescriptor>>,
+    theme: Option<ThemePalette>,
+    generation: Option<ferris_sdk::Generation>,
+) -> Vec<PanelSurface> {
+    runtime
+        .webview_views()
+        .into_iter()
+        .filter_map(|view| {
+            let id = ContributionId::parse(view.view_type.clone()).ok()?;
+            Some(PanelSurface {
+                panel_id: owner.qualify(&id),
+                contribution_id: id.as_str().to_string(),
+                title: view.title,
+                icon: None,
+                location: PanelLocation::Right,
+                visibility: PanelVisibility::Visible,
+                runtime: Arc::clone(runtime),
+                owner: owner.clone(),
+                theme: theme.clone(),
+                initial: None,
+                surface: None,
+                theme_dark: None,
+                refresh_ms: None,
+                policy: Arc::clone(policy),
+                trust,
+                tools: Arc::clone(tools),
+                workspace: workspace.clone(),
+                root: root.to_path_buf(),
+                generation: generation.clone(),
+                webview: Some(WebviewSpec::View {
+                    view_type: view.view_type,
+                }),
+            })
+        })
+        .collect()
+}
+
+/// The contribution id a webview page is listed under. The handle and view type
+/// an extension chose are free-form, while a contribution id carries a dotted
+/// lowercase grammar, so characters the grammar refuses fold to '-'.
+fn webview_page_contribution(handle: &str, view_type: &str) -> Option<ContributionId> {
+    let fold = |raw: &str| -> String {
+        let mut segment: String = raw
+            .chars()
+            .map(|character| {
+                let character = character.to_ascii_lowercase();
+                if character.is_ascii_lowercase()
+                    || character.is_ascii_digit()
+                    || character == '-'
+                    || character == '_'
+                {
+                    character
+                } else {
+                    '-'
+                }
+            })
+            .take(56)
+            .collect();
+        while !segment
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_lowercase() || character.is_ascii_digit())
+        {
+            segment.insert(0, 'w');
+        }
+        segment
+    };
+    ContributionId::parse(format!("webview.{}.{}", fold(view_type), fold(handle))).ok()
+}
+
+/// Project the pages a runtime has open as host panels. Unlike a view, a page
+/// is created by the extension itself (VS Code `createWebviewPanel`); the host
+/// keeps no document for it, so the panel list follows the pages the runtime
+/// reports until the extension disposes them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn webview_page_panels(
+    runtime: &Arc<dyn Runtime>,
+    owner: &ExtensionId,
+    root: &Path,
+    workspace: Option<PathBuf>,
+    policy: &Arc<PolicyEngine>,
+    trust: TrustLevel,
+    tools: &Arc<Vec<ToolDescriptor>>,
+    theme: Option<ThemePalette>,
+    generation: Option<ferris_sdk::Generation>,
+) -> Vec<PanelSurface> {
+    runtime
+        .webview_panels()
+        .into_iter()
+        .filter_map(|page| {
+            let id = webview_page_contribution(&page.handle, &page.view_type)?;
+            Some(PanelSurface {
+                panel_id: owner.qualify(&id),
+                contribution_id: id.as_str().to_string(),
+                title: page.title,
+                icon: None,
+                location: PanelLocation::Right,
+                visibility: PanelVisibility::Visible,
+                runtime: Arc::clone(runtime),
+                owner: owner.clone(),
+                theme: theme.clone(),
+                initial: None,
+                surface: None,
+                theme_dark: None,
+                refresh_ms: None,
+                policy: Arc::clone(policy),
+                trust,
+                tools: Arc::clone(tools),
+                workspace: workspace.clone(),
+                root: root.to_path_buf(),
+                generation: generation.clone(),
+                webview: Some(WebviewSpec::Page {
+                    handle: page.handle,
+                    url: page.url,
+                }),
+            })
+        })
+        .collect()
 }
 
 /// Aggregate tool-call counters.
@@ -2268,6 +2410,7 @@ impl ExtensionHost {
         self.last_stamp = self.stamp();
         self.start_event_pump();
         self.warm_startup_runtimes();
+        note_panels_changed();
         Ok(())
     }
 
@@ -2360,6 +2503,8 @@ impl ExtensionHost {
             .spawn(move || {
                 let mut failures: std::collections::HashMap<String, u32> =
                     std::collections::HashMap::new();
+                let mut opened: std::collections::HashMap<String, Vec<(String, String)>> =
+                    std::collections::HashMap::new();
                 loop {
                     if watched.load(Ordering::SeqCst) != generation {
                         break;
@@ -2373,9 +2518,35 @@ impl ExtensionHost {
                     if live.is_empty() {
                         break;
                     }
+                    // A page an extension creates or disposes changes the panel
+                    // list the shell offers, so report it from the thread that
+                    // already polls every runtime.
+                    for (id, runtime) in &live {
+                        // The handle and title together: a page the extension
+                        // renames relabels its tab without reopening it.
+                        let pages: Vec<(String, String)> = runtime
+                            .webview_panels()
+                            .into_iter()
+                            .map(|page| (page.handle, page.title))
+                            .collect();
+                        let known = opened.get(id).map(Vec::as_slice).unwrap_or(&[]);
+                        if known != pages.as_slice() {
+                            opened.insert(id.clone(), pages);
+                            note_panels_changed();
+                        }
+                    }
                     let mut failed = false;
                     reactor.block_on(async {
                         for (id, runtime) in &live {
+                            for diff in runtime.take_editor_diffs() {
+                                log::debug!(
+                                    target: "bsh::extension",
+                                    "{id} asked to open {} ({} file(s))",
+                                    diff.title,
+                                    diff.files.len()
+                                );
+                                push_editor_diff(diff);
+                            }
                             match runtime.pump().await {
                                 Ok(()) => {
                                     failures.remove(id);
@@ -2545,7 +2716,8 @@ impl ExtensionHost {
                 || !contributions.contexts.is_empty()
                 || skills_dir.is_some()
                 || !entry.package.manifest.services.provides.is_empty()
-                || !entry.package.manifest.services.requires.is_empty();
+                || !entry.package.manifest.services.requires.is_empty()
+                || !runtime.webview_views().is_empty();
             if !has_agent_contribution {
                 continue;
             }
@@ -2641,7 +2813,8 @@ impl ExtensionHost {
                 || !contributions.contexts.is_empty()
                 || skills_dir.is_some()
                 || !entry.package.manifest.services.provides.is_empty()
-                || !entry.package.manifest.services.requires.is_empty();
+                || !entry.package.manifest.services.requires.is_empty()
+                || !runtime.webview_views().is_empty();
             if !has_agent_contribution {
                 continue;
             }
@@ -2693,6 +2866,7 @@ impl ExtensionHost {
                             &publication_root,
                         ),
                     );
+                    note_panels_changed();
                 }
                 Err(error) => {
                     log::error!("empty extension activation set could not be published: {error}");
@@ -2751,6 +2925,7 @@ impl ExtensionHost {
         agent.set_contribution_projection(
             super::publication::PublishedContributionRoot::projection(&publication_root),
         );
+        note_panels_changed();
 
         for id in plan.order {
             let Some(activation) = set.take(&id) else {
@@ -3436,6 +3611,7 @@ impl ExtensionHost {
                     workspace: self.config.workspace.clone(),
                     root: entry.package.root.clone(),
                     generation: None,
+                    webview: None,
                 });
             }
             for id in &entry.package.manifest.contributes.panels {
@@ -3462,7 +3638,38 @@ impl ExtensionHost {
                     workspace: self.config.workspace.clone(),
                     root: entry.package.root.clone(),
                     generation: None,
+                    webview: None,
                 });
+            }
+            let owner = entry.package.id().clone();
+            let tools = Arc::new(entry.tools.clone());
+            for panel in webview_view_panels(
+                runtime,
+                &owner,
+                &entry.package.root,
+                self.config.workspace.clone(),
+                &self.policy,
+                entry.package.trust,
+                &tools,
+                theme.clone(),
+                None,
+            ) {
+                if declared.insert(panel.contribution_id.clone()) {
+                    surfaces.push(panel);
+                }
+            }
+            for panel in webview_page_panels(
+                runtime,
+                &owner,
+                &entry.package.root,
+                self.config.workspace.clone(),
+                &self.policy,
+                entry.package.trust,
+                &tools,
+                theme.clone(),
+                None,
+            ) {
+                surfaces.push(panel);
             }
         }
 
@@ -3488,6 +3695,7 @@ impl ExtensionHost {
                 workspace: self.config.workspace.clone(),
                 root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
                 generation: None,
+                webview: None,
             });
         }
         surfaces.sort_by(|left, right| left.panel_id.cmp(&right.panel_id));
@@ -3563,6 +3771,7 @@ impl ExtensionHost {
                     workspace: self.config.workspace.clone(),
                     root: entry.package.root.clone(),
                     generation: None,
+                    webview: None,
                 });
             }
             if let Some(id) = entry
@@ -3593,7 +3802,42 @@ impl ExtensionHost {
                     workspace: self.config.workspace.clone(),
                     root: entry.package.root.clone(),
                     generation: None,
+                    webview: None,
                 });
+            }
+            let owner = entry.package.id().clone();
+            let tools = Arc::new(entry.tools.clone());
+            if let Some(surface) = webview_view_panels(
+                runtime,
+                &owner,
+                &entry.package.root,
+                self.config.workspace.clone(),
+                &self.policy,
+                entry.package.trust,
+                &tools,
+                load_theme(entry, None),
+                None,
+            )
+            .into_iter()
+            .find(|surface| surface.panel_id == panel_id)
+            {
+                return Some(surface);
+            }
+            if let Some(surface) = webview_page_panels(
+                runtime,
+                &owner,
+                &entry.package.root,
+                self.config.workspace.clone(),
+                &self.policy,
+                entry.package.trust,
+                &tools,
+                load_theme(entry, None),
+                None,
+            )
+            .into_iter()
+            .find(|surface| surface.panel_id == panel_id)
+            {
+                return Some(surface);
             }
         }
         for view in super::agent_surface::views() {
@@ -3619,6 +3863,7 @@ impl ExtensionHost {
                     workspace: self.config.workspace.clone(),
                     root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
                     generation: None,
+                    webview: None,
                 });
             }
         }
@@ -4176,6 +4421,52 @@ fn startup_allows(package: &Package, config: &HostConfig) -> bool {
 /// The process-wide host. One per configuration; a changed configuration opens
 /// a fresh host and drops the previous runtimes.
 static HOST: OnceLock<Mutex<Option<ExtensionHost>>> = OnceLock::new();
+
+/// Bumped whenever the panels the loaded extensions offer may have changed, so
+/// the shell can rebuild its panel list without polling the host every frame.
+static PANEL_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Say that the extension panel set may have changed.
+pub(crate) fn note_panels_changed() {
+    PANEL_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+/// The current panel epoch; a shell that mounted the panels at the same epoch
+/// is up to date.
+pub(crate) fn panel_epoch() -> u64 {
+    PANEL_EPOCH.load(Ordering::Acquire)
+}
+
+/// Diffs extensions asked the workbench to open, waiting for the shell to show
+/// them. The event pump fills this from the windowless thread; the shell drains
+/// it on its own tick, so neither waits on the other.
+static EDITOR_DIFFS: OnceLock<Mutex<Vec<EditorDiff>>> = OnceLock::new();
+
+/// How many undrawn extension diffs are kept before the oldest is dropped.
+const EDITOR_DIFF_BACKLOG: usize = 16;
+
+fn editor_diff_slot() -> &'static Mutex<Vec<EditorDiff>> {
+    EDITOR_DIFFS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Queue one extension diff for the shell.
+pub(crate) fn push_editor_diff(diff: EditorDiff) {
+    let Ok(mut queue) = editor_diff_slot().lock() else {
+        return;
+    };
+    if queue.len() >= EDITOR_DIFF_BACKLOG {
+        queue.remove(0);
+    }
+    queue.push(diff);
+}
+
+/// Take the extension diffs queued since the last tick.
+pub(crate) fn take_editor_diffs() -> Vec<EditorDiff> {
+    match editor_diff_slot().lock() {
+        Ok(mut queue) => std::mem::take(&mut *queue),
+        Err(_) => Vec::new(),
+    }
+}
 
 /// The live event bus, published outside the host lock.
 static BUS: OnceLock<std::sync::RwLock<Option<Arc<EventBus>>>> = OnceLock::new();

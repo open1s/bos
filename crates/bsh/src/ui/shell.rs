@@ -229,6 +229,36 @@ pub(crate) struct QuestionProgress {
     pub(crate) picks: Vec<Vec<String>>,
 }
 
+/// How far the market download running now has got: the bytes on disk and the
+/// archive size the server named, 0 when it named none. The download thread
+/// writes it and the installing label reads it on each repaint, so a slow
+/// archive shows it is moving instead of looking hung.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MarketDownloadProgress {
+    received: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    total: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl MarketDownloadProgress {
+    pub(crate) fn report(&self, received: u64, total: Option<u64>) {
+        self.received
+            .store(received, std::sync::atomic::Ordering::Relaxed);
+        self.total
+            .store(total.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Bytes received and the archive's size, when the server named one.
+    pub(crate) fn read(&self) -> (u64, Option<u64>) {
+        let received = self.received.load(std::sync::atomic::Ordering::Relaxed);
+        let total = self.total.load(std::sync::atomic::Ordering::Relaxed);
+        (received, (total > 0).then_some(total))
+    }
+
+    pub(crate) fn reset(&self) {
+        self.report(0, None);
+    }
+}
+
 pub(crate) struct Shell {
     /// The model list the last successful fetch returned, if any.
     pub(crate) models_fetched: Option<Vec<String>>,
@@ -857,6 +887,12 @@ pub(crate) struct Shell {
     /// Panels declared for the main column.
     pub(crate) center_extension_panels:
         Option<Entity<crate::ui::extension_panel::ExtensionPanelView>>,
+    /// The extension panel epoch the mounted panels were built at.
+    pub(crate) extension_panel_epoch: u64,
+    /// Webview pages the shell has already revealed as their own tab. A page the
+    /// extension disposes drops out of the set, so the same panel id listed
+    /// again is a new page the reader has not seen.
+    pub(crate) revealed_webview_pages: std::collections::BTreeSet<String>,
     /// Panels declared for the right panel mount.
     pub(crate) right_extension_panels:
         Option<Entity<crate::ui::extension_panel::ExtensionPanelView>>,
@@ -877,8 +913,21 @@ pub(crate) struct Shell {
     pub(crate) extension_market_error: Option<String>,
     /// Whether a market refresh is in flight.
     pub(crate) extension_market_fetching: bool,
+    /// The Market tab's source: 0 for the BSH Git market, 1 for the VS Code
+    /// marketplace. The two panes list different providers, so only one is
+    /// drawn at a time.
+    pub(crate) extension_market_tab: usize,
+    /// VS Code marketplace results for the Market tab's search.
+    pub(crate) extension_market_vscode: Option<Vec<crate::extension::market::MarketEntry>>,
+    /// The search the VS Code marketplace answered, so a keystroke asks it
+    /// again only when the text it would search changes.
+    pub(crate) extension_market_vscode_answered: Option<String>,
+    /// The search the VS Code marketplace is answering right now.
+    pub(crate) extension_market_vscode_pending: Option<String>,
     /// The market entry currently being installed, as its id and version.
     pub(crate) extension_market_installing: Option<(String, String)>,
+    /// How far that install's download has got, shown on the installing label.
+    pub(crate) extension_market_download: MarketDownloadProgress,
     /// The market version the reader picked per extension id.
     pub(crate) extension_market_versions: std::collections::HashMap<String, String>,
     /// Editable Git URL for the extension market.
@@ -1171,6 +1220,7 @@ impl Shell {
             let workspace = (!root.is_empty()).then(|| std::path::PathBuf::from(root));
             crate::extension::panels(&state.settings, workspace.as_deref(), None)
         };
+        let extension_panel_epoch = crate::extension::panel_epoch();
         let mut center_panels = Vec::new();
         let mut left_panels = Vec::new();
         let mut right_panels = Vec::new();
@@ -2030,6 +2080,8 @@ impl Shell {
             plugins_generation: 0,
             plugins_ready: false,
             extension_commands: crate::extension::cached_commands(),
+            extension_panel_epoch,
+            revealed_webview_pages: std::collections::BTreeSet::new(),
             center_extension_panels,
             left_extension_panels,
             right_extension_panels,
@@ -2040,7 +2092,12 @@ impl Shell {
             extension_market: None,
             extension_market_error: None,
             extension_market_fetching: false,
+            extension_market_tab: 0,
+            extension_market_vscode: None,
+            extension_market_vscode_answered: None,
+            extension_market_vscode_pending: None,
             extension_market_installing: None,
+            extension_market_download: MarketDownloadProgress::default(),
             extension_market_versions: std::collections::HashMap::new(),
             extension_market_url_input,
             extension_market_search,
@@ -2363,6 +2420,34 @@ impl Shell {
                     .timer(std::time::Duration::from_millis(120))
                     .await;
                 if this.update(cx, |this, cx| this.sync_browser(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // Extension views ask for comparisons (`vscode.diff`) through the host's
+        // queue instead of holding the shell, so the shell is what turns a
+        // request into the comparison pane.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                if this
+                    .update(cx, |this, cx| {
+                        this.open_extension_diffs(cx);
+                        // A generation published after the shell mounted its
+                        // panels (a VS Code extension activating at startup,
+                        // say) changes the panel list; the epoch says so
+                        // without asking the host to rebuild every tick.
+                        let epoch = crate::extension::panel_epoch();
+                        if epoch != this.extension_panel_epoch {
+                            this.extension_panel_epoch = epoch;
+                            this.refresh_extension_command_panel_projections(cx);
+                        }
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -2860,6 +2945,7 @@ impl Shell {
         self.extension_commands = crate::extension::cached_commands();
         let panels = crate::extension::panels(&self.state.settings, workspace.as_deref(), None);
         let lang = self.state.lang;
+        self.reveal_extension_webview_pages(&panels, cx);
         let take = |location: PanelLocation| {
             panels
                 .iter()
@@ -2902,6 +2988,39 @@ impl Shell {
         } else {
             self.bottom_extension_panels =
                 Some(cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(bottom, lang)));
+        }
+    }
+
+    /// A webview page an extension opened (`createWebviewPanel`) becomes its own
+    /// tab in the right strip, the way VS Code reveals a panel the extension
+    /// created. A page the reader has already seen stays where they put it; a
+    /// page the extension disposed takes its tab with it.
+    fn reveal_extension_webview_pages(
+        &mut self,
+        panels: &[crate::extension::host::PanelSurface],
+        cx: &mut Context<Self>,
+    ) {
+        use crate::extension::host::WebviewSpec;
+        let pages: std::collections::BTreeSet<String> = panels
+            .iter()
+            .filter(|panel| matches!(panel.webview, Some(WebviewSpec::Page { .. })))
+            .map(|panel| panel.panel_id.clone())
+            .collect();
+        let fresh: Vec<String> = pages
+            .difference(&self.revealed_webview_pages)
+            .cloned()
+            .collect();
+        let gone: Vec<String> = self
+            .revealed_webview_pages
+            .difference(&pages)
+            .cloned()
+            .collect();
+        self.revealed_webview_pages = pages;
+        for id in gone {
+            self.close_extension_tab(&id, cx);
+        }
+        for id in fresh {
+            self.open_extension_panel_tab(&id, cx);
         }
     }
 
@@ -7048,6 +7167,7 @@ impl Render for Shell {
             let wanted = self.terminal_surface_wanted();
             view.update(cx, |view, _| view.set_visible(wanted));
         }
+        self.sync_extension_webviews(cx);
         self.browser_ensure_webview(window, cx);
         for stale in self.browser_render_stale.drain(..) {
             let _ = window.drop_image(stale);

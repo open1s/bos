@@ -179,6 +179,74 @@ module.exports = { activate, deactivate() {} };
     host.shutdown().await;
 }
 
+/// A declarative VS Code theme installs and activates without an extension
+/// host, and its palette reaches the host's theme surfaces.
+#[tokio::test]
+async fn a_declarative_vscode_theme_installs_and_offers_its_palette() {
+    let root = scratch("vscode-theme");
+    std::fs::create_dir_all(root.join("workspace")).expect("workspace");
+    let source = root.join("source");
+    std::fs::create_dir_all(source.join("themes")).expect("themes");
+    std::fs::write(
+        source.join("package.json"),
+        r##"{
+            "publisher": "example",
+            "name": "nord-theme",
+            "version": "1.0.0",
+            "displayName": "Nord Theme",
+            "engines": { "vscode": "^1.86.0" },
+            "contributes": {
+                "themes": [
+                    { "label": "Nord", "uiTheme": "vs-dark", "path": "./themes/nord.json" }
+                ]
+            }
+        }"##,
+    )
+    .expect("package.json");
+    std::fs::write(
+        source.join("themes/nord.json"),
+        r##"{
+            "name": "Nord",
+            "colors": {
+                "editor.background": "#2e3440",
+                "sideBar.background": "#2b303b",
+                "editor.foreground": "#d8dee9",
+                "focusBorder": "#88c0d0"
+            }
+        }"##,
+    )
+    .expect("theme");
+
+    let store = ExtensionStore::open(&root).expect("store");
+    let package = store.install(&source).expect("install");
+    assert_eq!(package.id().as_str(), "example.nord-theme");
+    assert!(package.manifest.capabilities.required.is_empty());
+    let mut host = ExtensionHost::open(config(&root)).expect("host");
+    let status = host
+        .statuses()
+        .into_iter()
+        .find(|status| status.id == "example.nord-theme")
+        .expect("theme status");
+    assert!(status.applied, "theme package applies: {:?}", status.error);
+    assert_eq!(status.runtime, "vscode");
+    assert!(status.tools.is_empty(), "a theme contributes no commands");
+
+    let themes = host.theme_surfaces();
+    let palette = themes
+        .get("ext.example.nord-theme.nord")
+        .expect("the theme palette is published");
+    assert_eq!(palette.name, "Nord");
+    assert_eq!(
+        palette.colors.get("page").map(String::as_str),
+        Some("#2e3440")
+    );
+    assert_eq!(
+        palette.colors.get("sidebar_bg").map(String::as_str),
+        Some("#2b303b")
+    );
+    host.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_git_market_install_reaches_the_installed_inventory() {
     let root = scratch("market");
@@ -237,6 +305,116 @@ async fn a_git_market_install_reaches_the_installed_inventory() {
     assert!(status.applied, "market package applies: {:?}", status.error);
     assert_eq!(status.trust, "community");
     assert!(status.tools.iter().any(|tool| tool.ends_with("__echo")));
+    host.shutdown().await;
+}
+
+/// A VS Code extension advertised by the Git market installs through the
+/// market path and reaches the installed inventory with its vscode runtime.
+#[tokio::test]
+async fn a_vscode_market_entry_installs_through_the_market() {
+    if ferris_sdk::host_runtime::bridge::find_interpreter().is_none() {
+        eprintln!("skipping VS Code market e2e: no Node interpreter for the extension host");
+        return;
+    }
+    let root = scratch("market-vscode");
+    std::fs::create_dir_all(root.join("workspace")).expect("workspace");
+    let provider = GitMarket::open(&root, "https://example.invalid/provider")
+        .path()
+        .to_path_buf();
+    let package = provider
+        .join("packages")
+        .join("example.hello-vscode")
+        .join("1.0.0");
+    std::fs::create_dir_all(&package).expect("provider dirs");
+    std::fs::write(
+        package.join("package.json"),
+        r#"{
+            "publisher": "example",
+            "name": "hello-vscode",
+            "version": "1.0.0",
+            "displayName": "Hello VS Code",
+            "main": "./extension.js",
+            "engines": { "vscode": "^1.86.0" },
+            "activationEvents": ["onCommand:example.helloVscode"],
+            "contributes": { "commands": [{ "command": "example.helloVscode", "title": "Say Hello" }] }
+        }"#,
+    )
+    .expect("package.json");
+    std::fs::write(
+        package.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+
+function activate(context) {
+    context.subscriptions.push(
+        vscode.commands.registerCommand('example.helloVscode', (name) => {
+            return `hello ${name || 'world'} from market vscode`;
+        }),
+    );
+}
+
+module.exports = { activate, deactivate() {} };
+"#,
+    )
+    .expect("extension.js");
+    std::fs::write(
+        provider.join("index.json"),
+        r#"{"schema_version":1,"extensions":[{"id":"example.hello-vscode","name":"Hello VS Code","version":"1.0.0","description":"a vscode market fixture","path":"packages/example.hello-vscode/1.0.0","kind":"vscode"}]}"#,
+    )
+    .expect("index");
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", "."],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "seed",
+        ],
+    ] {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&provider)
+            .args(&args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &root)
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    let store = ExtensionStore::open(&root).expect("store");
+    let market = GitMarket::open(&root, "https://example.invalid/provider");
+    let index = market.cached().expect("cached index");
+    let entry = index.newest("example.hello-vscode").expect("entry");
+    let installed = market.install(&store, entry).expect("market install");
+    assert_eq!(installed.id().as_str(), "example.hello-vscode");
+    assert_eq!(
+        installed.manifest.runtime.kind,
+        ferris_sdk::types::RuntimeKind::Vscode,
+        "the market install keeps the vscode runtime"
+    );
+    grant_all(
+        &store,
+        installed.id(),
+        &installed.manifest.capabilities.required,
+    );
+
+    let mut host = ExtensionHost::open(config(&root)).expect("host");
+    let status = host
+        .statuses()
+        .into_iter()
+        .find(|status| status.id == "example.hello-vscode")
+        .expect("installed status");
+    assert!(
+        status.applied,
+        "vscode market package applies: {:?}",
+        status.error
+    );
+    assert_eq!(status.runtime, "vscode");
     host.shutdown().await;
 }
 
@@ -1456,4 +1634,52 @@ fn e2e_text(content: &str) -> react::llm::LlmResponse {
         system_fingerprint: None,
         nvext: None,
     })
+}
+
+#[tokio::test]
+async fn probe_real_vscode_extensions() {
+    let Ok(list) = std::env::var("BOS_VSCODE_PROBE") else {
+        return;
+    };
+    let root = scratch("vscode-probe");
+    std::fs::create_dir_all(root.join("workspace")).expect("workspace");
+    let store = ExtensionStore::open(&root).expect("store");
+    for path in list.split(':').filter(|part| !part.is_empty()) {
+        match store.install(Path::new(path)) {
+            Ok(package) => {
+                eprintln!(
+                    "PROBE installed {} {} runtime={:?} required={:?}",
+                    package.id(),
+                    package.version(),
+                    package.manifest.runtime.kind,
+                    package.manifest.capabilities.required
+                );
+                grant_all(
+                    &store,
+                    package.id(),
+                    &package.manifest.capabilities.required,
+                );
+            }
+            Err(error) => eprintln!("PROBE install {path} failed: {error}"),
+        }
+    }
+    let mut host = ExtensionHost::open(config(&root)).expect("host");
+    for status in host.statuses() {
+        if status.runtime == "builtin" {
+            continue;
+        }
+        eprintln!(
+            "PROBE status id={} applied={} runtime={} tools={} commands={} panels={} state={:?} health={:?} error={:?}",
+            status.id,
+            status.applied,
+            status.runtime,
+            status.tools.len(),
+            status.commands.len(),
+            status.panels.len(),
+            status.state,
+            status.health,
+            status.error
+        );
+    }
+    host.shutdown().await;
 }

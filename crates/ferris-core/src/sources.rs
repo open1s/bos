@@ -289,48 +289,249 @@ fn git_package_root(destination: &Path, subpath: Option<&str>) -> Result<PathBuf
     Ok(root)
 }
 
+/// How long one transfer window may run. A blocking reqwest timeout bounds the
+/// whole request, so a healthy transfer is never handed a longer deadline than
+/// this: a slow link finishes across several resumed windows, and a dead socket
+/// stops at the end of its window instead of holding the install forever.
+const DOWNLOAD_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How many windows in a row may bring no new byte before the download counts
+/// as dead rather than slow.
+const DOWNLOAD_STALL_WINDOWS: usize = 3;
+
+/// Hard cap on windows, so a trickle of a few bytes per window still ends.
+const DOWNLOAD_MAX_WINDOWS: usize = 200;
+
+/// The blocking client every fetch shares: no request may wait forever on a
+/// connection that never answers.
+fn http_client(timeout: std::time::Duration) -> Result<reqwest::blocking::Client, reqwest::Error> {
+    reqwest::blocking::Client::builder()
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .build()
+}
+
 /// Download an archive into the cache.
+///
+/// The body streams to disk so a large archive (a VSIX is tens of megabytes)
+/// never has to fit in memory, and a transport failure part-way through is
+/// retried instead of surfacing as a corrupt package: the CDN drops slow
+/// connections regularly. A retry asks only for the bytes still missing, so a
+/// dropped connection does not restart an archive that is already most of the
+/// way here. Each attempt runs under a deadline, so a socket that never answers
+/// ends the install instead of hanging it; a transfer cut by that deadline is
+/// resumed, which lets a link slower than the deadline still finish. A wrong
+/// status, an oversized body and a hash mismatch are final.
 pub fn download(
     url: &str,
     cache_root: &Path,
     expected_hash: Option<&str>,
+) -> Result<PathBuf, ExtensionError> {
+    download_with(url, cache_root, expected_hash, &mut |_, _| {})
+}
+
+/// Download an archive into the cache, reporting after every chunk how many
+/// bytes are on disk and how large the server promised the archive to be, when
+/// it named a size.
+pub fn download_with(
+    url: &str,
+    cache_root: &Path,
+    expected_hash: Option<&str>,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<PathBuf, ExtensionError> {
+    download_in(url, cache_root, expected_hash, DOWNLOAD_WINDOW, progress)
+}
+
+/// The download loop with its transfer window named, so a test can prove a
+/// silent socket ends the download without waiting out the production window.
+fn download_in(
+    url: &str,
+    cache_root: &Path,
+    expected_hash: Option<&str>,
+    window: std::time::Duration,
+    progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<PathBuf, ExtensionError> {
     std::fs::create_dir_all(cache_root).map_err(|source| ExtensionError::Io {
         path: cache_root.to_path_buf(),
         source,
     })?;
     let target = cache_root.join(format!("download-{}-{}.tar.gz", sanitize(url), unix_now()));
-    let response = reqwest::blocking::get(url).map_err(|error| ExtensionError::Corrupt {
+    let part = target.with_extension("part");
+    let client = http_client(window).map_err(|error| ExtensionError::Corrupt {
         path: target.clone(),
         message: error.to_string(),
     })?;
-    if !response.status().is_success() {
-        return Err(ExtensionError::Corrupt {
-            path: target,
-            message: format!("HTTP {}", response.status()),
-        });
-    }
-    let bytes = response.bytes().map_err(|error| ExtensionError::Corrupt {
-        path: target.clone(),
-        message: error.to_string(),
-    })?;
-    if bytes.len() > MAX_DOWNLOAD_BYTES {
-        return Err(ExtensionError::Limit {
-            extension: url.to_string(),
-            message: format!("download is larger than {MAX_DOWNLOAD_BYTES} bytes"),
-        });
-    }
-    if let Some(expected) = expected_hash {
-        let digest = hex_digest(Sha256::digest(&bytes));
-        if !digest.eq_ignore_ascii_case(expected) {
-            return Err(ExtensionError::Corrupt {
-                path: target,
-                message: "archive hash does not match the index".to_string(),
-            });
+    let mut windows = 0;
+    let mut stalled = 0;
+    // Windows that brought new bytes are resumed at once; only a window that
+    // brought nothing is a failure worth backing off from.
+    let mut best = 0u64;
+    loop {
+        windows += 1;
+        match fetch_archive(&client, url, &target, expected_hash, progress) {
+            Ok(()) => return Ok(target),
+            Err((error, retryable)) if retryable && windows < DOWNLOAD_MAX_WINDOWS => {
+                let on_disk = std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
+                if on_disk > best {
+                    best = on_disk;
+                    stalled = 0;
+                } else {
+                    stalled += 1;
+                }
+                if stalled >= DOWNLOAD_STALL_WINDOWS {
+                    let _ = std::fs::remove_file(&part);
+                    return Err(error);
+                }
+                if stalled > 0 {
+                    // Back off only when nothing arrived: a resumed transfer
+                    // that is still moving should not wait.
+                    let backoff = window.min(std::time::Duration::from_secs(stalled as u64));
+                    std::thread::sleep(backoff);
+                }
+            }
+            Err((error, _)) => {
+                // A download that gave up leaves no half-written archive behind.
+                let _ = std::fs::remove_file(&part);
+                return Err(error);
+            }
         }
     }
-    write_atomic(&target, &bytes)?;
-    Ok(target)
+}
+
+/// Stream one download attempt to `target`; the bool marks a transport failure
+/// worth retrying. Bytes an earlier attempt left on disk are kept and asked
+/// for with a `Range` header instead of being downloaded again.
+fn fetch_archive(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    target: &Path,
+    expected_hash: Option<&str>,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<(), (ExtensionError, bool)> {
+    let corrupt = |message: String, retryable: bool| {
+        (
+            ExtensionError::Corrupt {
+                path: target.to_path_buf(),
+                message,
+            },
+            retryable,
+        )
+    };
+    let part = target.with_extension("part");
+    let already = std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
+    let mut request = client.get(url);
+    if already > 0 {
+        request = request.header(reqwest::header::RANGE, format!("bytes={already}-"));
+    }
+    let mut response = request
+        .send()
+        .map_err(|error| corrupt(error.to_string(), true))?;
+    let status = response.status();
+    // A server that ignores the range answers 200 with the whole archive, and
+    // the bytes on disk are dropped; one that honours it answers 206 and names
+    // in `Content-Range` where its body starts.
+    let (mut written, total) = if already > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
+        match content_range(&response) {
+            // A body that starts anywhere but where the file ends would leave
+            // a hole, so the next attempt starts over instead.
+            Some((start, total)) if start == already => (already, total),
+            _ => {
+                let _ = std::fs::remove_file(&part);
+                return Err(corrupt(
+                    format!("HTTP {status} answers an unusable range"),
+                    true,
+                ));
+            }
+        }
+    } else if status.is_success() {
+        (0, response.content_length())
+    } else {
+        return Err(corrupt(format!("HTTP {status}"), false));
+    };
+    let mut file = if written > 0 {
+        std::fs::OpenOptions::new().append(true).open(&part)
+    } else {
+        std::fs::File::create(&part)
+    }
+    .map_err(|source| {
+        (
+            ExtensionError::Io {
+                path: part.clone(),
+                source,
+            },
+            false,
+        )
+    })?;
+    progress(written, total);
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = response
+            .read(&mut buffer)
+            .map_err(|error| corrupt(error.to_string(), true))?;
+        if read == 0 {
+            break;
+        }
+        written += read as u64;
+        if written > MAX_DOWNLOAD_BYTES as u64 {
+            let _ = std::fs::remove_file(&part);
+            return Err((
+                ExtensionError::Limit {
+                    extension: url.to_string(),
+                    message: format!("download is larger than {MAX_DOWNLOAD_BYTES} bytes"),
+                },
+                false,
+            ));
+        }
+        std::io::Write::write_all(&mut file, &buffer[..read]).map_err(|source| {
+            (
+                ExtensionError::Io {
+                    path: part.clone(),
+                    source,
+                },
+                false,
+            )
+        })?;
+        progress(written, total);
+    }
+    drop(file);
+    // A body shorter than the size the server named is a connection that died
+    // mid-archive: what arrived stays on disk for the retry to resume from.
+    if let Some(total) = total
+        && written < total
+    {
+        return Err(corrupt(
+            format!("download stopped after {written} of {total} bytes"),
+            true,
+        ));
+    }
+    if let Some(expected) = expected_hash {
+        let digest = file_digest(&part).map_err(|source| {
+            (
+                ExtensionError::Io {
+                    path: part.clone(),
+                    source,
+                },
+                false,
+            )
+        })?;
+        if !digest.eq_ignore_ascii_case(expected) {
+            let _ = std::fs::remove_file(&part);
+            return Err(corrupt(
+                "archive hash does not match the index".to_string(),
+                false,
+            ));
+        }
+    }
+    std::fs::rename(&part, target).map_err(|source| {
+        (
+            ExtensionError::Io {
+                path: target.to_path_buf(),
+                source,
+            },
+            false,
+        )
+    })?;
+    Ok(())
 }
 
 /// Extract a tar.gz or ZIP archive into a cache directory and find its package root.
@@ -808,10 +1009,17 @@ fn package_root_in(directory: &Path) -> Result<PathBuf, ExtensionError> {
 
 /// Fetch and parse a registry index.
 pub fn fetch_index(url: &str) -> Result<IndexDocument, ExtensionError> {
-    let response = reqwest::blocking::get(url).map_err(|error| ExtensionError::Corrupt {
+    let client = http_client(DOWNLOAD_WINDOW).map_err(|error| ExtensionError::Corrupt {
         path: PathBuf::from(url),
         message: error.to_string(),
     })?;
+    let response = client
+        .get(url)
+        .send()
+        .map_err(|error| ExtensionError::Corrupt {
+            path: PathBuf::from(url),
+            message: error.to_string(),
+        })?;
     if !response.status().is_success() {
         return Err(ExtensionError::Corrupt {
             path: PathBuf::from(url),
@@ -917,6 +1125,44 @@ fn hex_digest(bytes: impl AsRef<[u8]>) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// Where a partial response starts and how large its archive is, read from
+/// `Content-Range: bytes <start>-<end>/<total>`. A `*` size means the server
+/// did not name one, and the range's own end is all that is known.
+fn content_range(response: &reqwest::blocking::Response) -> Option<(u64, Option<u64>)> {
+    let value = response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
+    let (range, size) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.trim().parse().ok()?;
+    let end: u64 = end.trim().parse().ok()?;
+    if end < start {
+        return None;
+    }
+    let size = match size.trim() {
+        "*" => Some(end + 1),
+        named => Some(named.parse().ok()?),
+    };
+    Some((start, size))
+}
+
+/// The SHA-256 of a file on disk, in lowercase hex.
+fn file_digest(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex_digest(hasher.finalize()))
 }
 
 #[cfg(test)]
@@ -1251,6 +1497,178 @@ tools = ["echo"]
                 "{subpath:?} must be refused end-to-end"
             );
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn read_head(stream: &mut std::net::TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if std::io::Read::read(stream, &mut byte).unwrap_or(0) == 0 {
+                break;
+            }
+            head.push(byte[0]);
+        }
+        String::from_utf8_lossy(&head).to_string()
+    }
+
+    /// One scripted HTTP answer, written to the connection that asked for it.
+    type Responder = Box<dyn Fn(&str) -> Vec<u8> + Send + 'static>;
+
+    /// A local server answering one scripted response per connection, so a test
+    /// can play a stalled CDN and the retry that follows it.
+    fn serve_scripted(responses: Vec<Responder>) -> (String, std::sync::mpsc::Receiver<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (head_tx, head_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for answer in responses {
+                let (mut stream, _) = listener.accept().expect("request");
+                let head = read_head(&mut stream);
+                let _ = stream.write_all(&answer(&head));
+                let _ = stream.flush();
+                let _ = head_tx.send(head);
+            }
+        });
+        (address.to_string(), head_rx)
+    }
+
+    /// A server that accepts connections and never answers, the way an edge
+    /// that lost its backend behaves while the client waits on a response.
+    fn serve_silent(connections: usize) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for _ in 0..connections {
+                if let Ok((stream, _)) = listener.accept() {
+                    held.push(stream);
+                }
+            }
+            // Hold the sockets open longer than the client's own deadline, so
+            // the deadline is what ends the attempt rather than the server.
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            drop(held);
+        });
+        address.to_string()
+    }
+
+    #[test]
+    fn a_socket_that_never_answers_ends_the_download() {
+        let root = scratch("silent");
+        let address = serve_silent(DOWNLOAD_STALL_WINDOWS);
+        let started = std::time::Instant::now();
+        let error = download_in(
+            &format!("http://{address}/package.tar.gz"),
+            &root,
+            None,
+            std::time::Duration::from_millis(200),
+            &mut |_, _| {},
+        )
+        .expect_err("a server that never answers must fail the download");
+        assert!(
+            matches!(error, ExtensionError::Corrupt { .. }),
+            "a stalled download must report a corrupt fetch, got {error:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the download ended on its own deadline instead of hanging: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            std::fs::read_dir(&root).expect("cache").next().is_none(),
+            "a failed download leaves nothing in the cache"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The body of an archive large enough that the stalled half stays below
+    /// the read buffer of a single chunk.
+    fn resumable_body() -> Vec<u8> {
+        (0..200_000u32).map(|index| (index % 251) as u8).collect()
+    }
+
+    #[test]
+    fn a_dropped_download_resumes_from_the_bytes_on_disk() {
+        let root = scratch("resume");
+        let body = resumable_body();
+        let half = body.len() / 2;
+        let (first, second) = (body.clone(), body.clone());
+        let (address, heads) = serve_scripted(vec![
+            Box::new(move |_head: &str| {
+                let mut answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    first.len()
+                )
+                .into_bytes();
+                answer.extend_from_slice(&first[..half]);
+                answer
+            }),
+            Box::new(move |_head: &str| {
+                let rest = &second[half..];
+                let mut answer = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {half}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    second.len() - 1,
+                    second.len(),
+                    rest.len()
+                )
+                .into_bytes();
+                answer.extend_from_slice(rest);
+                answer
+            }),
+        ]);
+
+        let archive = download(&format!("http://{address}/package.tar.gz"), &root, None)
+            .expect("the download resumes and completes");
+        assert_eq!(std::fs::read(&archive).expect("archive"), body);
+        let _first = heads
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the first request arrives");
+        let retry = heads
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the retry request arrives");
+        assert!(
+            retry
+                .to_ascii_lowercase()
+                .contains(&format!("range: bytes={half}-")),
+            "the retry must ask only for the missing bytes: {retry}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_server_that_ignores_the_range_restarts_from_zero() {
+        let root = scratch("no-range");
+        let body = resumable_body();
+        let half = body.len() / 2;
+        let (first, second) = (body.clone(), body.clone());
+        let (address, heads) = serve_scripted(vec![
+            Box::new(move |_head: &str| {
+                let mut answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    first.len()
+                )
+                .into_bytes();
+                answer.extend_from_slice(&first[..half]);
+                answer
+            }),
+            Box::new(move |_head: &str| {
+                let mut answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    second.len()
+                )
+                .into_bytes();
+                answer.extend_from_slice(&second);
+                answer
+            }),
+        ]);
+
+        let archive = download(&format!("http://{address}/package.tar.gz"), &root, None)
+            .expect("the second attempt starts over and completes");
+        assert_eq!(std::fs::read(&archive).expect("archive"), body);
+        let _ = heads
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("both requests arrive");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

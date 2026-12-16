@@ -547,14 +547,13 @@ impl Manifest {
                     }
                 }
             }
+            // A VS Code package without code (theme, grammar, snippets, keymaps,
+            // language pack, extension pack) has no entry to run.
+            RuntimeKind::Vscode if self.runtime.entry.is_none() => {}
             RuntimeKind::Cordis | RuntimeKind::Vscode => match &self.runtime.entry {
                 None => report.error(
                     "runtime.entry",
-                    if self.runtime.kind == RuntimeKind::Vscode {
-                        "the VS Code runtime needs a package-relative JavaScript entry"
-                    } else {
-                        "the Cordis runtime needs a package-relative JavaScript entry"
-                    },
+                    "the Cordis runtime needs a package-relative JavaScript entry",
                 ),
                 Some(entry) => match validate_relative_path(entry) {
                     Ok(path) => {
@@ -587,7 +586,10 @@ impl Manifest {
                 },
             },
         }
-        if matches!(self.runtime.kind, RuntimeKind::Cordis | RuntimeKind::Vscode)
+        // Only a runtime that actually starts a process must request process.execute;
+        // a declarative VS Code package runs nothing.
+        if (self.runtime.kind == RuntimeKind::Cordis
+            || (self.runtime.kind == RuntimeKind::Vscode && self.runtime.entry.is_some()))
             && !self
                 .capabilities
                 .required
