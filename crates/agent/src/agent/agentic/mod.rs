@@ -305,6 +305,14 @@ pub struct ConditionalPrompt {
     pub diagnostic: Option<String>,
 }
 
+/// The cached prompt assembly and the task/revision key it was built for.
+type SystemPromptCacheEntry = (
+    String,
+    Option<super::contributions::AgentContributionRevision>,
+    Option<u64>,
+    PromptAssembly,
+);
+
 /// Agent is the main abstraction for AI agents with LLM integration,
 /// tool registries, and skill management.
 #[qserde::Archive]
@@ -435,14 +443,7 @@ pub struct Agent {
     /// the source of truth for diagnostics (issue #346): no consumer needs to
     /// re-derive inclusion from rendered strings.
     #[rkyv(with = qserde::rkyv::with::Skip)]
-    system_prompt_cache: std::sync::Mutex<
-        Option<(
-            String,
-            Option<super::contributions::AgentContributionRevision>,
-            Option<u64>,
-            PromptAssembly,
-        )>,
-    >,
+    system_prompt_cache: std::sync::Mutex<Option<SystemPromptCacheEntry>>,
     #[rkyv(with = qserde::rkyv::with::Skip)]
     last_stream_tokens: std::sync::Mutex<Option<(u64, u64)>>,
     /// Cached prompt tokens from the same stream, when the provider reported them.
@@ -747,7 +748,12 @@ impl Agent {
                 .unwrap_or_else(|_| ToolRegistry::new())
         });
         names.extend(legacy_tools.list());
-        names.extend(view.snapshot().tools().iter().map(|tool| tool.name().to_owned()));
+        names.extend(
+            view.snapshot()
+                .tools()
+                .iter()
+                .map(|tool| tool.name().to_owned()),
+        );
         names.sort();
         names.dedup();
         names
@@ -812,7 +818,9 @@ impl Agent {
             for name in registry.async_tool_names() {
                 if registry.is_mcp_tool(&name)
                     || self.is_deferred_tool(&name)
-                    || registry.get_async(&name).is_some_and(|tool| tool.deferred())
+                    || registry
+                        .get_async(&name)
+                        .is_some_and(|tool| tool.deferred())
                 {
                     names.insert(name);
                 }
@@ -1057,6 +1065,7 @@ impl Agent {
             .as_deref()
             .map(react::llm::ReasoningEffort::from_name);
         request.api_mode = react::llm::ApiMode::from_name(&sampling.api_mode);
+        request.dedup_context();
         Some(request)
     }
 
@@ -1732,7 +1741,6 @@ impl Agent {
         let mut aged_withheld: Vec<react::tool::admission::WithheldTool> = Vec::new();
         let tools: Vec<react::llm::LlmTool> = all_tools
             .iter()
-            .cloned()
             .filter(|tool| {
                 if withheld.contains(&tool.name) || self.is_deferred_tool(&tool.name) {
                     return false;
@@ -1750,6 +1758,7 @@ impl Agent {
                 });
                 false
             })
+            .cloned()
             .collect();
         let (tools, mut scoped_withheld) = match (
             self.classified_action_intent(),
@@ -1806,8 +1815,7 @@ impl Agent {
         all_tools: &[react::llm::LlmTool],
         withheld: &HashSet<String>,
     ) -> react::tool::admission::Admission {
-        let (mut candidates, mut intent_withheld) =
-            self.scope_candidates_from(all_tools, withheld);
+        let (mut candidates, mut intent_withheld) = self.scope_candidates_from(all_tools, withheld);
         let search = !withheld.is_empty() || !intent_withheld.is_empty();
         let mut policy = self.admission_policy(search);
         if search {

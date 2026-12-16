@@ -128,20 +128,16 @@ impl PublishedContributionRoot {
         before - pending.len()
     }
 
-    pub(crate) fn projection(
-        root: &Arc<Self>,
-    ) -> agent::agent::AgentContributionProjection {
+    pub(crate) fn projection(root: &Arc<Self>) -> agent::agent::AgentContributionProjection {
         agent::agent::AgentContributionProjection::new(
-            Arc::clone(root) as Arc<dyn AgentContributionSource>,
+            Arc::clone(root) as Arc<dyn AgentContributionSource>
         )
     }
 
     /// Pin the exact root and every generation it exposes. Publication and
     /// retirement take the write lock, so the root and its admission leases
     /// cannot describe different revisions.
-    pub(crate) fn acquire_request(
-        &self,
-    ) -> Result<ContributionRequestView, PublicationError> {
+    pub(crate) fn acquire_request(&self) -> Result<ContributionRequestView, PublicationError> {
         self.reap_retired();
         let current = read(&self.current);
         let root = Arc::clone(&current);
@@ -427,12 +423,13 @@ impl AgentContributionSource for PublishedContributionRoot {
 
     fn acquire_request_view(
         &self,
-    ) -> Result<agent::agent::contributions::AgentRequestView, agent::agent::contributions::AgentRequestViewError> {
-        let request = self
-            .acquire_request()
-            .map_err(|error| {
-                agent::agent::contributions::AgentRequestViewError::Admission(error.to_string())
-            })?;
+    ) -> Result<
+        agent::agent::contributions::AgentRequestView,
+        agent::agent::contributions::AgentRequestViewError,
+    > {
+        let request = self.acquire_request().map_err(|error| {
+            agent::agent::contributions::AgentRequestViewError::Admission(error.to_string())
+        })?;
         let snapshot = Arc::clone(request.agent());
         Ok(agent::agent::contributions::AgentRequestView::new(
             snapshot,
@@ -537,7 +534,9 @@ pub(crate) enum PublicationError {
     GenerationNotFound(ferris_sdk::GenerationId),
     #[error("generation request admission failed: {0}")]
     GenerationAdmission(#[source] ferris_sdk::GenerationError),
-    #[error("duplicate published contribution name '{name}': {first_kind} conflicts with {second_kind}")]
+    #[error(
+        "duplicate published contribution name '{name}': {first_kind} conflicts with {second_kind}"
+    )]
     DuplicateName {
         name: String,
         first_kind: &'static str,
@@ -622,13 +621,17 @@ fn build_snapshot(
 }
 
 fn next_revision(current: u64) -> Result<u64, PublicationError> {
-    current.checked_add(1).ok_or(PublicationError::RevisionOverflow)
+    current
+        .checked_add(1)
+        .ok_or(PublicationError::RevisionOverflow)
 }
 
 fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+    lock.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

@@ -15,15 +15,15 @@ pub mod tune;
 pub use self::agentic::{
     Agent, AgentConfig, ConditionalPrompt, DEFAULT_SYSTEM_PROMPT, FallbackProvider,
 };
-pub use contributions::{
-    AgentContributionProjection, AgentContributionRevision, AgentContributionSnapshot,
-    AgentContributionSnapshotError, AgentContributionSource, AgentRequestLease, AgentRequestView,
-    AgentRequestViewError, AgentToolContribution,
-};
 pub use context::{
     AgentReActApp, AgentReactContext, AgentSession, CHECKPOINT_PREAMBLE, COMPACTION_INSTRUCTION,
     CompactionFailure, CompactionOutcome, MAX_STEER_DEPTH, MessageContext, SteerMailbox,
     SteerMessage,
+};
+pub use contributions::{
+    AgentContributionProjection, AgentContributionRevision, AgentContributionSnapshot,
+    AgentContributionSnapshotError, AgentContributionSource, AgentRequestLease, AgentRequestView,
+    AgentRequestViewError, AgentToolContribution,
 };
 pub use generation::{
     Decision, GenerationPipeline, Mode, PolicyContext as GenerationPolicyContext,

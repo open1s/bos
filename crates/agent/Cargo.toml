@@ -20,6 +20,7 @@ ureq = "3.3"
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+regex = "1"
 semver = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }

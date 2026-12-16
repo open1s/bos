@@ -568,11 +568,7 @@ impl ExtensionPanelView {
 
     /// Replace the current immutable surface projection without throwing away
     /// the user's selected panel, drill state or per-panel interaction state.
-    pub(crate) fn replace_surfaces(
-        &mut self,
-        panels: Vec<PanelSurface>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn replace_surfaces(&mut self, panels: Vec<PanelSurface>, cx: &mut Context<Self>) {
         let selected_id = self
             .panels
             .get(self.selected)
@@ -804,16 +800,15 @@ impl ExtensionPanelView {
             if requires_tool && current_descriptor.is_none() {
                 let _ = this.update(cx, |this, cx| {
                     this.message = None;
-                    this.error = Some("panel tool is no longer contributed by this generation".to_string());
+                    this.error =
+                        Some("panel tool is no longer contributed by this generation".to_string());
                     cx.notify();
                 });
                 return;
             }
             if let Some(current) = current_descriptor {
-                let scope = ferris_sdk::capability::call_scope(
-                    &payload,
-                    surface.workspace.as_deref(),
-                );
+                let scope =
+                    ferris_sdk::capability::call_scope(&payload, surface.workspace.as_deref());
                 if let Err(error) = ferris_sdk::capability::authorize_each(
                     &surface.policy,
                     surface.owner.as_str(),
@@ -2290,9 +2285,8 @@ mod tests {
                 Some(document($root)),
             );
             let resolved = surface.clone();
-            let resolver = Arc::new(move |id: &str| {
-                (id == resolved.panel_id).then(|| resolved.clone())
-            });
+            let resolver =
+                Arc::new(move |id: &str| (id == resolved.panel_id).then(|| resolved.clone()));
             let view = $cx.new(|_| {
                 ExtensionPanelView::new(vec![surface], Lang::En).with_surface_resolver(resolver)
             });
@@ -2572,9 +2566,8 @@ mod tests {
             None,
         );
         let resolved = surface.clone();
-        let resolver = Arc::new(move |id: &str| {
-            (id == resolved.panel_id).then(|| resolved.clone())
-        });
+        let resolver =
+            Arc::new(move |id: &str| (id == resolved.panel_id).then(|| resolved.clone()));
         let view = cx.new(|_| {
             ExtensionPanelView::new(vec![surface], Lang::En).with_surface_resolver(resolver)
         });

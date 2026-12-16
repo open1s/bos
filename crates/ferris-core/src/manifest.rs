@@ -547,10 +547,14 @@ impl Manifest {
                     }
                 }
             }
-            RuntimeKind::Cordis => match &self.runtime.entry {
+            RuntimeKind::Cordis | RuntimeKind::Vscode => match &self.runtime.entry {
                 None => report.error(
                     "runtime.entry",
-                    "the Cordis runtime needs a package-relative JavaScript entry",
+                    if self.runtime.kind == RuntimeKind::Vscode {
+                        "the VS Code runtime needs a package-relative JavaScript entry"
+                    } else {
+                        "the Cordis runtime needs a package-relative JavaScript entry"
+                    },
                 ),
                 Some(entry) => match validate_relative_path(entry) {
                     Ok(path) => {
@@ -583,7 +587,7 @@ impl Manifest {
                 },
             },
         }
-        if self.runtime.kind == RuntimeKind::Cordis
+        if matches!(self.runtime.kind, RuntimeKind::Cordis | RuntimeKind::Vscode)
             && !self
                 .capabilities
                 .required
@@ -591,7 +595,11 @@ impl Manifest {
         {
             report.error(
                 "capabilities.required",
-                "the Cordis runtime spawns Node and must request process.execute",
+                if self.runtime.kind == RuntimeKind::Vscode {
+                    "the VS Code runtime spawns the extension host and must request process.execute"
+                } else {
+                    "the Cordis runtime spawns Node and must request process.execute"
+                },
             );
         }
         if self.runtime.args.len() > 64 {

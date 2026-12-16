@@ -110,19 +110,34 @@ impl SkillIndex {
 
     /// Rank metadata-only matches for a query.
     pub fn search(&self, query: &str, limit: usize) -> Vec<SkillMatch> {
-        let query = query.trim();
+        let query = Query::new(query);
         if query.is_empty() {
             return Vec::new();
         }
-        let mut matches: Vec<SkillMatch> = self
+        let documents: Vec<(&SkillMetadata, SkillText)> = self
             .entries
             .values()
-            .map(|metadata| SkillMatch {
-                metadata: metadata.clone(),
-                score: score_metadata(query, metadata),
-                semantic: None,
+            .map(|metadata| (metadata, SkillText::new(metadata)))
+            .collect();
+        let texts: Vec<&dyn SearchText> = documents
+            .iter()
+            .map(|(_, text)| text as &dyn SearchText)
+            .collect();
+        let weights = term_weights(&query, &texts);
+        let idf = |term: &str| weights.get(term).copied().unwrap_or(1.0);
+        let mut matches: Vec<SkillMatch> = documents
+            .iter()
+            .filter_map(|(metadata, text)| {
+                let score = text.score(&query, &idf);
+                if score == 0 {
+                    return None;
+                }
+                Some(SkillMatch {
+                    metadata: (*metadata).clone(),
+                    score,
+                    semantic: None,
+                })
             })
-            .filter(|matched| matched.score > 0)
             .collect();
         matches.sort_by(|left, right| {
             right
@@ -661,39 +676,139 @@ pub fn terms(text: &str) -> Vec<String> {
     out
 }
 
+/// A query tokenised once for ranking.
+#[derive(Debug, Clone)]
+pub struct Query {
+    normalized: String,
+    terms: Vec<String>,
+}
+
+impl Query {
+    /// Tokenise one query.
+    pub fn new(query: &str) -> Self {
+        Self {
+            normalized: query.trim().to_lowercase(),
+            terms: terms(query),
+        }
+    }
+
+    /// The trimmed, lowercased query.
+    pub fn normalized(&self) -> &str {
+        &self.normalized
+    }
+
+    /// Whether the query has no words to rank by.
+    pub fn is_empty(&self) -> bool {
+        self.normalized.is_empty()
+    }
+
+    /// The distinct terms the query is scored by.
+    pub fn terms(&self) -> &[String] {
+        &self.terms
+    }
+}
+
+/// One document a query is ranked against.
+pub trait SearchText {
+    /// Whether any indexed field carries `term`.
+    fn carries(&self, term: &str) -> bool;
+}
+
+/// Inverse document frequency for one term: in a catalogue of thousands a
+/// term one entry carries outweighs a term every entry carries, while a small
+/// catalogue keeps the base weights unchanged.
+pub fn inverse_document_frequency(term_matches: usize, documents: usize) -> f64 {
+    if documents == 0 {
+        return 1.0;
+    }
+    let total = documents as f64;
+    let matched = term_matches as f64;
+    (1.0 + (total - matched + 0.5) / (matched + 0.5))
+        .ln()
+        .max(1.0)
+}
+
+/// The IDF weight of every query term against one corpus.
+pub fn term_weights(query: &Query, documents: &[&dyn SearchText]) -> HashMap<String, f64> {
+    query
+        .terms()
+        .iter()
+        .map(|term| {
+            let matched = documents
+                .iter()
+                .filter(|document| document.carries(term))
+                .count();
+            (
+                term.clone(),
+                inverse_document_frequency(matched, documents.len()),
+            )
+        })
+        .collect()
+}
+
+/// A Skill's lowercased searchable fields, folded once per query.
+pub struct SkillText {
+    name: String,
+    description: String,
+    category: String,
+    tags: Vec<String>,
+}
+
+impl SkillText {
+    /// Fold one Skill's metadata into its searchable fields.
+    pub fn new(metadata: &SkillMetadata) -> Self {
+        Self {
+            name: metadata.name.to_lowercase(),
+            description: metadata.description.to_lowercase(),
+            category: metadata.category.as_str().to_lowercase(),
+            tags: metadata.tags.iter().map(|tag| tag.to_lowercase()).collect(),
+        }
+    }
+
+    /// How well this Skill answers `query`, with `idf` damping common terms.
+    pub fn score(&self, query: &Query, idf: &impl Fn(&str) -> f64) -> i64 {
+        if query.is_empty() {
+            return 0;
+        }
+        let mut score = 0f64;
+        if self.name == query.normalized() {
+            score += 120.0;
+        } else if self.name.starts_with(query.normalized()) {
+            score += 60.0;
+        }
+        for term in query.terms() {
+            let weight = idf(term);
+            if self.name.contains(term.as_str()) {
+                score += 25.0 * weight;
+            }
+            if self.tags.iter().any(|tag| tag == term) {
+                score += 18.0 * weight;
+            } else if self.tags.iter().any(|tag| tag.contains(term.as_str())) {
+                score += 10.0 * weight;
+            }
+            if self.category.contains(term.as_str()) {
+                score += 12.0 * weight;
+            }
+            if self.description.contains(term.as_str()) {
+                score += 6.0 * weight;
+            }
+        }
+        score.round() as i64
+    }
+}
+
+impl SearchText for SkillText {
+    fn carries(&self, term: &str) -> bool {
+        self.name.contains(term)
+            || self.description.contains(term)
+            || self.category.contains(term)
+            || self.tags.iter().any(|tag| tag.contains(term))
+    }
+}
+
 /// Lexical relevance of one Skill to a query.
 pub fn score_metadata(query: &str, metadata: &SkillMetadata) -> i64 {
-    let normalized = query.trim().to_lowercase();
-    if normalized.is_empty() {
-        return 0;
-    }
-    let name = metadata.name.to_lowercase();
-    let description = metadata.description.to_lowercase();
-    let category = metadata.category.as_str();
-    let tags: Vec<String> = metadata.tags.iter().map(|tag| tag.to_lowercase()).collect();
-    let mut score = 0i64;
-    if name == normalized {
-        score += 120;
-    } else if name.starts_with(&normalized) {
-        score += 60;
-    }
-    for term in terms(query) {
-        if name.contains(&term) {
-            score += 25;
-        }
-        if tags.iter().any(|tag| tag == &term) {
-            score += 18;
-        } else if tags.iter().any(|tag| tag.contains(&term)) {
-            score += 10;
-        }
-        if category.contains(&term) {
-            score += 12;
-        }
-        if description.contains(&term) {
-            score += 6;
-        }
-    }
-    score
+    SkillText::new(metadata).score(&Query::new(query), &|_| 1.0)
 }
 
 /// The metadata fields an embedding provider may see.
@@ -1019,6 +1134,26 @@ mod tests {
         assert!(precision / count >= 0.32, "precision regressed");
         assert!(recall / count >= 0.99, "recall regressed");
         assert!(mrr / count >= 0.8, "rank regressed");
+    }
+
+    /// A word every entry carries must not outrank the word one entry
+    /// carries: at thousands of skills, the rare term decides.
+    #[test]
+    fn a_common_word_does_not_drown_the_specific_one() {
+        let mut entries: Vec<SkillMetadata> = (0..2_000)
+            .map(|index| {
+                metadata(
+                    &format!("fleet-deploy-{index}"),
+                    "Deploy a service to the fleet",
+                )
+            })
+            .collect();
+        entries.push(metadata("sourdough", "Bake sourdough bread"));
+        let index = SkillIndex::from_metadata(entries);
+
+        let matches = index.search("fleet bread", 5);
+        assert_eq!(matches[0].metadata.name, "sourdough", "{matches:?}");
+        assert_eq!(matches.len(), 5, "the shortlist is bounded by the limit");
     }
 
     #[test]

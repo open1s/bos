@@ -309,7 +309,6 @@ pub struct SkillContent {
     pub skill_dir: PathBuf,
 }
 
-
 /// A strict candidate Skill load failed. No partial candidate is returned.
 #[derive(Debug, thiserror::Error)]
 pub enum StrictSkillLoadError {
@@ -395,10 +394,12 @@ impl SkillLoader {
                 source,
             })?;
             let path = entry.path();
-            let file_type = entry.file_type().map_err(|source| StrictSkillLoadError::Io {
-                path: path.clone(),
-                source,
-            })?;
+            let file_type = entry
+                .file_type()
+                .map_err(|source| StrictSkillLoadError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
             if file_type.is_symlink() {
                 return Err(StrictSkillLoadError::Symlink(path));
             }
@@ -467,13 +468,9 @@ impl SkillLoader {
                     actual: actual_digest,
                 });
             }
-            let content = String::from_utf8(bytes).map_err(|_| {
-                StrictSkillLoadError::Metadata {
-                    path: manifest.clone(),
-                    source: SkillMetadataError::Frontmatter(
-                        "manifest is not valid UTF-8".to_string(),
-                    ),
-                }
+            let content = String::from_utf8(bytes).map_err(|_| StrictSkillLoadError::Metadata {
+                path: manifest.clone(),
+                source: SkillMetadataError::Frontmatter("manifest is not valid UTF-8".to_string()),
             })?;
             skills.push(SkillContent {
                 metadata,
@@ -1055,7 +1052,10 @@ mod tests {
 
         let skills = SkillLoader::load_directory_strict(root.path()).expect("strict load");
         assert_eq!(
-            skills.iter().map(|skill| skill.metadata.name.as_str()).collect::<Vec<_>>(),
+            skills
+                .iter()
+                .map(|skill| skill.metadata.name.as_str())
+                .collect::<Vec<_>>(),
             vec!["alpha", "zeta"]
         );
         assert_eq!(skills[0].instructions, "A body.");
@@ -1086,8 +1086,11 @@ mod tests {
         let root = tempfile::tempdir().expect("root");
         let invalid = root.path().join("invalid");
         std::fs::create_dir_all(&invalid).expect("invalid dir");
-        std::fs::write(invalid.join("SKILL.md"), b"---\nname: invalid\ndescription: \xff\n---")
-            .expect("invalid bytes");
+        std::fs::write(
+            invalid.join("SKILL.md"),
+            b"---\nname: invalid\ndescription: \xff\n---",
+        )
+        .expect("invalid bytes");
         assert!(matches!(
             SkillLoader::load_directory_strict(root.path()),
             Err(super::StrictSkillLoadError::Metadata { .. })
@@ -1120,5 +1123,4 @@ mod tests {
             Err(super::StrictSkillLoadError::Io { .. })
         ));
     }
-
 }

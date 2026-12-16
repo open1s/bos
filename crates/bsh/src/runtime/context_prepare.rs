@@ -120,11 +120,8 @@ pub(crate) async fn prepare(
             || agent.conditional_prompts(),
             |view| agent.conditional_prompts_for_view(view),
         );
-        let extension_plan = crate::extension::activation::activate(
-            &conditional_prompts,
-            task_text,
-            &tool_names,
-        );
+        let extension_plan =
+            crate::extension::activation::activate(&conditional_prompts, task_text, &tool_names);
         let mut extension_omissions = Vec::new();
         for active in &extension_plan.active {
             for selected in &active.prompts {
@@ -228,10 +225,8 @@ pub(crate) async fn prepare(
         );
         // Identity inputs are derived from the actual advertised tools,
         // adapter and memory revision, not hard-coded labels (#432).
-        let tools_for_request = request_view.map_or_else(
-            || agent.all_tools(),
-            |view| agent.all_tools_for_view(view),
-        );
+        let tools_for_request =
+            request_view.map_or_else(|| agent.all_tools(), |view| agent.all_tools_for_view(view));
         let tool_schema_digest = crate::context_assembly::digest_text(
             &serde_json::to_string(&tools_for_request).unwrap_or_default(),
         );

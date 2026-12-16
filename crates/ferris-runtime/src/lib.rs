@@ -22,6 +22,8 @@ pub mod mcp;
 pub mod process;
 mod resolve;
 pub mod surface_runtime;
+#[cfg(unix)]
+pub mod vscode;
 #[cfg(all(test, windows))]
 mod windows_job;
 

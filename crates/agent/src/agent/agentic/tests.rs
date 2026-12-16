@@ -3278,15 +3278,21 @@ impl LlmClient<AgentSession, AgentReactContext> for DiscoveringLlm {
         context: &mut AgentReactContext,
     ) -> Result<LlmResponse, LlmError> {
         let step = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // The discovery result must join the NEXT request's tool array; that is
-        // the step where the model calls the reported tool directly.
-        if step == 1 {
+        // A query search lists names only, so the model asks for the chosen
+        // tool's schema by exact name before calling it. A name search already
+        // carries the schema and joins the next request's tool array.
+        let needs_name_lookup = !self.find_args.contains("\"name\"");
+        let direct_step = if needs_name_lookup { 2 } else { 1 };
+        if step == direct_step {
             let names = context.tools.iter().map(|tool| tool.name.clone()).collect();
             *self.advertised.lock().unwrap() = names;
         }
         Ok(match step {
             0 => make_tool_call_response("find_tool", &self.find_args),
-            1 => make_tool_call_response(&self.direct, "{\"query\":\"bug\"}"),
+            1 if needs_name_lookup => {
+                make_tool_call_response("find_tool", &format!("{{\"name\":\"{}\"}}", self.direct))
+            }
+            s if s == direct_step => make_tool_call_response(&self.direct, "{\"query\":\"bug\"}"),
             _ => make_text_response("Final Answer: found the issues".to_string()),
         })
     }
@@ -3385,8 +3391,12 @@ async fn a_withheld_mcp_tool_is_found_and_run_through_the_agent() {
     );
     assert_eq!(
         *hook_names.lock().unwrap(),
-        vec!["find_tool".to_string(), "github_search".to_string()],
-        "the second hook sees the real discovered tool"
+        vec![
+            "find_tool".to_string(),
+            "find_tool".to_string(),
+            "github_search".to_string()
+        ],
+        "the query search, the exact-name schema lookup, then the real discovered tool"
     );
 }
 

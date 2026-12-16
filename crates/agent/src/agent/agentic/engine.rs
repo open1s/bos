@@ -266,9 +266,7 @@ impl Agent {
         let request_admission = request_view.map(|view| self.tool_admission_for_view(view));
         let request_schema_withheld = request_admission.as_ref().map_or_else(
             || Arc::clone(&self.schema_withheld),
-            |admission| {
-                Arc::new(std::sync::RwLock::new(admission.withheld_set()))
-            },
+            |admission| Arc::new(std::sync::RwLock::new(admission.withheld_set())),
         );
         let request_registry_view = if request_view.is_some() {
             Arc::new(std::sync::RwLock::new(
@@ -285,7 +283,9 @@ impl Agent {
             |view| {
                 self.initial_tool_scope.is_some()
                     || !self.policy_withheld_names_for_view(view).is_empty()
-                    || request_admission.as_ref().is_some_and(|admission| admission.has_withheld())
+                    || request_admission
+                        .as_ref()
+                        .is_some_and(|admission| admission.has_withheld())
                     || view
                         .snapshot()
                         .tools()
@@ -610,7 +610,8 @@ impl Agent {
             *cache = None;
         }
         let context = self.prepare_context();
-        self.assemble_for(task, context.tools.as_slice(), None).await
+        self.assemble_for(task, context.tools.as_slice(), None)
+            .await
     }
 
     /// Assemble the prompt from the same request-pinned contribution revision
@@ -624,7 +625,8 @@ impl Agent {
             *cache = None;
         }
         let context = self.prepare_context_for_view(Some(view));
-        self.assemble_for(task, context.tools.as_slice(), Some(view)).await
+        self.assemble_for(task, context.tools.as_slice(), Some(view))
+            .await
     }
 
     /// Run the agent using ReAct engine. Uses the agent's existing session
@@ -1376,7 +1378,12 @@ mod web_tool_tests {
         let view = AgentRequestView::new(Arc::new(snapshot), Arc::new(()));
 
         let context = agent.prepare_context_for_view(Some(&view));
-        assert!(context.tools.iter().any(|tool| tool.name == "request_view_tool"));
+        assert!(
+            context
+                .tools
+                .iter()
+                .any(|tool| tool.name == "request_view_tool")
+        );
         agent
             .build_react_engine_for_view(Some(&view))
             .expect("fresh engine with request-view adapter");

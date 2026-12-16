@@ -454,6 +454,9 @@ impl ManifestV2 {
 
 /// Load a package manifest in either 1.x or 2.0 form.
 pub fn load_package_manifest(root: &Path) -> Result<Manifest, ExtensionError> {
+    if crate::vscode_package::is_vscode_package(root) {
+        return crate::vscode_package::load_vscode_manifest(root);
+    }
     let path = root.join(MANIFEST_FILE);
     let text = std::fs::read_to_string(&path).map_err(|source| ExtensionError::Io {
         path: path.clone(),

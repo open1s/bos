@@ -41,6 +41,9 @@ uuid.workspace = true
 libc = "0.2"
 log = "0.4"
 base64 = "0.23.1"
+globset = "0.4"
+ignore = "0.4"
+regex = "1"
 reqwest = { workspace = true, features = ["blocking"] }
 tempfile = "3"
 extism = { version = "1.41.0", default-features = false, optional = true }

@@ -1184,16 +1184,22 @@ impl Shell {
             }
         }
         let center_extension_panels = (!center_panels.is_empty()).then(|| {
-            cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(center_panels, state.lang))
+            cx.new(|_| {
+                crate::ui::extension_panel::ExtensionPanelView::new(center_panels, state.lang)
+            })
         });
         let left_extension_panels = (!left_panels.is_empty()).then(|| {
             cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(left_panels, state.lang))
         });
         let right_extension_panels = (!right_panels.is_empty()).then(|| {
-            cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(right_panels, state.lang))
+            cx.new(|_| {
+                crate::ui::extension_panel::ExtensionPanelView::new(right_panels, state.lang)
+            })
         });
         let bottom_extension_panels = (!bottom_panels.is_empty()).then(|| {
-            cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(bottom_panels, state.lang))
+            cx.new(|_| {
+                crate::ui::extension_panel::ExtensionPanelView::new(bottom_panels, state.lang)
+            })
         });
         // The tree order the sidebar last chose, from the settings file.
         state.sort =
@@ -2865,41 +2871,37 @@ impl Shell {
         if center.is_empty() {
             self.center_extension_panels = None;
         } else if let Some(view) = self.center_extension_panels.as_ref() {
-            let _ = view.update(cx, |view, cx| view.replace_surfaces(center, cx));
+            view.update(cx, |view, cx| view.replace_surfaces(center, cx));
         } else {
-            self.center_extension_panels = Some(cx.new(|_| {
-                crate::ui::extension_panel::ExtensionPanelView::new(center, lang)
-            }));
+            self.center_extension_panels =
+                Some(cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(center, lang)));
         }
         let left = take(PanelLocation::Left);
         if left.is_empty() {
             self.left_extension_panels = None;
         } else if let Some(view) = self.left_extension_panels.as_ref() {
-            let _ = view.update(cx, |view, cx| view.replace_surfaces(left, cx));
+            view.update(cx, |view, cx| view.replace_surfaces(left, cx));
         } else {
-            self.left_extension_panels = Some(cx.new(|_| {
-                crate::ui::extension_panel::ExtensionPanelView::new(left, lang)
-            }));
+            self.left_extension_panels =
+                Some(cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(left, lang)));
         }
         let right = take(PanelLocation::Right);
         if right.is_empty() {
             self.right_extension_panels = None;
         } else if let Some(view) = self.right_extension_panels.as_ref() {
-            let _ = view.update(cx, |view, cx| view.replace_surfaces(right, cx));
+            view.update(cx, |view, cx| view.replace_surfaces(right, cx));
         } else {
-            self.right_extension_panels = Some(cx.new(|_| {
-                crate::ui::extension_panel::ExtensionPanelView::new(right, lang)
-            }));
+            self.right_extension_panels =
+                Some(cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(right, lang)));
         }
         let bottom = take(PanelLocation::Bottom);
         if bottom.is_empty() {
             self.bottom_extension_panels = None;
         } else if let Some(view) = self.bottom_extension_panels.as_ref() {
-            let _ = view.update(cx, |view, cx| view.replace_surfaces(bottom, cx));
+            view.update(cx, |view, cx| view.replace_surfaces(bottom, cx));
         } else {
-            self.bottom_extension_panels = Some(cx.new(|_| {
-                crate::ui::extension_panel::ExtensionPanelView::new(bottom, lang)
-            }));
+            self.bottom_extension_panels =
+                Some(cx.new(|_| crate::ui::extension_panel::ExtensionPanelView::new(bottom, lang)));
         }
     }
 

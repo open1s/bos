@@ -201,7 +201,10 @@ impl AgentRequestView {
     /// Construct a request view after the host has atomically acquired every
     /// generation pin represented by the snapshot.
     #[must_use]
-    pub fn new(snapshot: Arc<AgentContributionSnapshot>, lease: Arc<dyn AgentRequestLease>) -> Self {
+    pub fn new(
+        snapshot: Arc<AgentContributionSnapshot>,
+        lease: Arc<dyn AgentRequestLease>,
+    ) -> Self {
         Self {
             snapshot,
             _lease: lease,
@@ -236,15 +239,21 @@ impl AgentRequestView {
     }
 
     pub(crate) fn legacy_skills(&self) -> Option<&[SkillContent]> {
-        self.legacy_skills.as_deref().map(|skills| skills.as_slice())
+        self.legacy_skills
+            .as_deref()
+            .map(|skills| skills.as_slice())
     }
 
     pub(crate) fn legacy_prompts(&self) -> Option<&[String]> {
-        self.legacy_prompts.as_deref().map(|prompts| prompts.as_slice())
+        self.legacy_prompts
+            .as_deref()
+            .map(|prompts| prompts.as_slice())
     }
 
     pub(crate) fn legacy_conditional_prompts(&self) -> Option<&[ConditionalPrompt]> {
-        self.legacy_conditional_prompts.as_deref().map(|prompts| prompts.as_slice())
+        self.legacy_conditional_prompts
+            .as_deref()
+            .map(|prompts| prompts.as_slice())
     }
 
     /// The immutable contribution snapshot pinned by this logical request.
@@ -252,7 +261,6 @@ impl AgentRequestView {
     pub fn snapshot(&self) -> &Arc<AgentContributionSnapshot> {
         &self.snapshot
     }
-
 }
 
 /// Why a host could not acquire a request-pinned contribution view.
@@ -371,7 +379,11 @@ mod tests {
 
         assert_eq!(snapshot.revision().get(), 7);
         assert_eq!(
-            snapshot.tools().iter().map(AgentToolContribution::name).collect::<Vec<_>>(),
+            snapshot
+                .tools()
+                .iter()
+                .map(AgentToolContribution::name)
+                .collect::<Vec<_>>(),
             vec!["first", "second"]
         );
         assert_eq!(snapshot.tools()[0].description(), "description for first");
@@ -443,9 +455,7 @@ mod tests {
 
         let source = Arc::new(Source(RwLock::new(snapshot(3))));
         let projection = AgentContributionProjection::new(source.clone());
-        let mut agent = crate::agent::Agent::from_config(
-            crate::agent::AgentConfig::default(),
-        );
+        let mut agent = crate::agent::Agent::from_config(crate::agent::AgentConfig::default());
         agent.set_contribution_projection(projection);
         let cloned = agent.clone();
 
@@ -519,11 +529,11 @@ mod tests {
             }
         }
 
-        let mut agent = crate::agent::Agent::from_config(
-            crate::agent::AgentConfig::default(),
-        );
+        let mut agent = crate::agent::Agent::from_config(crate::agent::AgentConfig::default());
         agent
-            .add_live_async_tool(Arc::new(TestTool { name: "legacy_tool" }))
+            .add_live_async_tool(Arc::new(TestTool {
+                name: "legacy_tool",
+            }))
             .expect("register legacy tool");
         let snapshot = AgentContributionSnapshot::try_new(
             AgentContributionRevision::new(21),

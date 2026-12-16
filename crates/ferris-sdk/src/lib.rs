@@ -14,10 +14,12 @@ pub use ferris_core::{
     CapabilityRegistry, CapabilitySpec, ContributionLease, ContributionSink, HostSpec, LeaseHost,
     Risk, Runtime, RuntimeResolver, Scope, ScopePath, ServiceContractRegistry,
 };
+// Core data types are Tokio-free; host bindings need them without the facade.
+pub use ferris_core::{capability, types};
 #[cfg(feature = "tokio")]
 pub use ferris_core::{
-    capability, composable, config, events, lifecycle, manager, manifest_v2, package, resolver,
-    signing, sources, surface, terminal, types, ui,
+    composable, config, events, lifecycle, manager, manifest_v2, package, resolver, signing,
+    sources, surface, terminal, ui,
 };
 #[cfg(feature = "host-runtime")]
 pub use ferris_runtime as host_runtime;
@@ -28,11 +30,11 @@ pub use ferris_core::manifest::{
 };
 /// The memory records contract: extensions on the Durable Record Kernel.
 pub use ferris_core::memory;
+pub use ferris_core::types::{ExtensionId, Requirement, StartupPolicy, TrustLevel};
+pub use ferris_core::{Contribution, ContributionRef, InvokeContext, RuntimeContext};
 pub use ferris_core::{
     Generation, GenerationAdmission, GenerationError, GenerationId, GenerationRequestLease,
 };
-pub use ferris_core::types::{ExtensionId, Requirement, StartupPolicy, TrustLevel};
-pub use ferris_core::{Contribution, ContributionRef, InvokeContext, RuntimeContext};
 pub use semver::Version;
 pub use toml;
 

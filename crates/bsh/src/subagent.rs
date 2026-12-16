@@ -1582,14 +1582,24 @@ mod tests {
         registry.finish(&quiet, String::new(), (1, 1), Vec::new());
         assert!(registry.interrupt(&stopped));
         let answers = registry.take_undelivered_answers("s");
-        assert_eq!(answers.len(), 2, "both settled children answer: {answers:?}");
-        let quiet_answer = answers.iter().find(|answer| answer.id == quiet).expect("quiet");
+        assert_eq!(
+            answers.len(),
+            2,
+            "both settled children answer: {answers:?}"
+        );
+        let quiet_answer = answers
+            .iter()
+            .find(|answer| answer.id == quiet)
+            .expect("quiet");
         assert!(
             quiet_answer.text.contains("no final message"),
             "a turn that wrote nothing says so: {}",
             quiet_answer.text
         );
-        let stopped_answer = answers.iter().find(|answer| answer.id == stopped).expect("stopped");
+        let stopped_answer = answers
+            .iter()
+            .find(|answer| answer.id == stopped)
+            .expect("stopped");
         assert_eq!(
             stopped_answer.text, "the run failed: interrupted by the parent turn",
             "a stopped turn answers with why it ended"

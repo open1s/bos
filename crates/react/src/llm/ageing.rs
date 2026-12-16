@@ -85,7 +85,9 @@ pub fn fold_duplicate_results(messages: &mut [LlmMessage], policy: &AgeingPolicy
         }
     }
 
-    let mut newest: HashMap<u64, usize> = HashMap::new();
+    // Keyed by the body itself, so a repeat is byte-identical by construction
+    // and no digest collision can fold a different result.
+    let mut newest: HashMap<&str, usize> = HashMap::new();
     for (index, message) in messages.iter().enumerate() {
         let LlmMessage::ToolResult { content, .. } = message else {
             continue;
@@ -93,7 +95,7 @@ pub fn fold_duplicate_results(messages: &mut [LlmMessage], policy: &AgeingPolicy
         if content.len() < policy.min_fold_bytes {
             continue;
         }
-        newest.insert(hash(content), index);
+        newest.insert(content.as_str(), index);
     }
     if newest.is_empty() {
         return report;
@@ -123,21 +125,10 @@ pub fn fold_duplicate_results(messages: &mut [LlmMessage], policy: &AgeingPolicy
         if content.len() < policy.min_fold_bytes {
             continue;
         }
-        let Some(&later) = newest.get(&hash(content)) else {
+        let Some(&later) = newest.get(content.as_str()) else {
             continue;
         };
         if later <= index {
-            continue;
-        }
-        // A hash collision must not fold a different result.
-        let LlmMessage::ToolResult {
-            content: later_content,
-            ..
-        } = &messages[later]
-        else {
-            continue;
-        };
-        if later_content != content {
             continue;
         }
         let tool = tool_of_call
@@ -204,13 +195,14 @@ pub fn fold_duplicate_skill_bodies(
         report.bytes_before += block.body.len();
     }
 
-    // The newest message that carries each identical block.
-    let mut newest: HashMap<u64, usize> = HashMap::new();
+    // The newest message that carries each identical block, keyed by the body
+    // itself so only a byte-identical block is ever folded into a stub.
+    let mut newest: HashMap<&str, usize> = HashMap::new();
     for block in &blocks {
         if block.body.len() < policy.min_fold_bytes {
             continue;
         }
-        newest.insert(hash(&block.body), block.message);
+        newest.insert(block.body.as_str(), block.message);
     }
 
     let mut folds: Vec<(usize, Option<usize>, usize, usize, String)> = Vec::new();
@@ -218,9 +210,11 @@ pub fn fold_duplicate_skill_bodies(
         if block.body.len() < policy.min_fold_bytes {
             continue;
         }
-        let Some(&later) = newest.get(&hash(&block.body)) else {
+        let Some(&later) = newest.get(block.body.as_str()) else {
             continue;
         };
+        // One message carrying two copies of a block is folded by neither: the
+        // two stubs would point at each other.
         if later <= block.message {
             continue;
         }
@@ -349,11 +343,16 @@ fn elided_idle_skill(name: &str) -> String {
     )
 }
 
-/// Every skill block in the history, in message order.
+/// Every skill block a reader turn carries, in message order. Host-authored
+/// system and developer text is never a fold target: ageing the policy a model
+/// must obey is not a size optimisation.
 fn skill_blocks(messages: &[LlmMessage]) -> Vec<SkillBlock> {
     let mut blocks = Vec::new();
     for (message_index, message) in messages.iter().enumerate() {
-        if let Some(Some(text)) = message_text(message, None) {
+        if !matches!(message, LlmMessage::User { .. }) {
+            continue;
+        }
+        if let Some(text) = message_text(message, None) {
             scan_skill_blocks(message_index, None, text, &mut blocks);
         }
         if let Some(parts) = message_part_texts(message) {
@@ -392,22 +391,17 @@ fn scan_skill_blocks(message: usize, part: Option<usize>, text: &str, out: &mut 
     }
 }
 
-/// The text of a message, or of one of its parts.
-fn message_text(message: &LlmMessage, part: Option<usize>) -> Option<Option<&str>> {
-    match (message, part) {
-        (LlmMessage::System { content }, None) => Some(Some(content.as_str())),
-        (LlmMessage::Developer { content }, None) => Some(Some(content.as_str())),
-        (LlmMessage::User { content }, None) => Some(match content {
-            crate::llm::types::Content::Text(text) => Some(text.as_str()),
-            crate::llm::types::Content::Parts(_) => None,
-        }),
-        (LlmMessage::User { content }, Some(index)) => Some(match content {
-            crate::llm::types::Content::Text(_) => None,
-            crate::llm::types::Content::Parts(parts) => match parts.get(index) {
-                Some(crate::llm::types::ContentPart::Text { text }) => Some(text.as_str()),
-                _ => None,
-            },
-        }),
+/// The text of a user message, or of one of its parts.
+fn message_text(message: &LlmMessage, part: Option<usize>) -> Option<&str> {
+    let LlmMessage::User { content } = message else {
+        return None;
+    };
+    match (content, part) {
+        (crate::llm::types::Content::Text(text), None) => Some(text.as_str()),
+        (crate::llm::types::Content::Parts(parts), Some(index)) => match parts.get(index) {
+            Some(crate::llm::types::ContentPart::Text { text }) => Some(text.as_str()),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -432,21 +426,16 @@ fn message_part_texts(message: &LlmMessage) -> Option<Vec<(usize, &str)>> {
     )
 }
 
-/// The text a replacement is written back into.
+/// The user-message text a replacement is written back into.
 fn message_text_mut(message: &mut LlmMessage, part: Option<usize>) -> Option<&mut String> {
-    match (message, part) {
-        (LlmMessage::System { content }, None) => Some(content),
-        (LlmMessage::Developer { content }, None) => Some(content),
-        (LlmMessage::User { content }, None) => match content {
-            crate::llm::types::Content::Text(text) => Some(text),
-            crate::llm::types::Content::Parts(_) => None,
-        },
-        (LlmMessage::User { content }, Some(index)) => match content {
-            crate::llm::types::Content::Text(_) => None,
-            crate::llm::types::Content::Parts(parts) => match parts.get_mut(index) {
-                Some(crate::llm::types::ContentPart::Text { text }) => Some(text),
-                _ => None,
-            },
+    let LlmMessage::User { content } = message else {
+        return None;
+    };
+    match (content, part) {
+        (crate::llm::types::Content::Text(text), None) => Some(text),
+        (crate::llm::types::Content::Parts(parts), Some(index)) => match parts.get_mut(index) {
+            Some(crate::llm::types::ContentPart::Text { text }) => Some(text),
+            _ => None,
         },
         _ => None,
     }
@@ -478,14 +467,6 @@ fn turn_of_carrier(messages: &[LlmMessage], index: usize) -> usize {
         .filter(|message| matches!(message, LlmMessage::User { .. }))
         .count()
         .max(1)
-}
-
-/// A stable, cheap digest of one result body.
-fn hash(text: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut hasher);
-    hasher.finish()
 }
 
 #[cfg(test)]
@@ -823,5 +804,64 @@ mod tests {
         let report = fold_duplicate_results(&mut messages, &AgeingPolicy::default());
         assert_eq!(report.folded, 0);
         assert!(identical(&messages, &once), "a second pass changes nothing");
+    }
+
+    /// Two different bodies are never one duplicate, whatever they measure.
+    #[test]
+    fn bodies_of_equal_length_but_different_text_never_fold() {
+        let first = body("first");
+        let second = body("other");
+        assert_eq!(first.len(), second.len());
+        let mut messages = vec![
+            user(&skill_block("deploy", &first)),
+            user("again"),
+            user(&skill_block("deploy", &second)),
+            call("a", "read_file"),
+            result("a", &first),
+            call("b", "read_file"),
+            result("b", &second),
+        ];
+        let before = messages.clone();
+        let policy = AgeingPolicy::default().with_idle_skill_turns(AGED_SKILL_IDLE_TURNS);
+        assert_eq!(fold_duplicate_results(&mut messages, &policy).folded, 0);
+        assert_eq!(
+            fold_duplicate_skill_bodies(&mut messages, &policy).folded,
+            0
+        );
+        assert!(identical(&messages, &before), "nothing was rewritten");
+    }
+
+    /// Host policy is never a dedup target: a system or developer message keeps
+    /// its text even when it repeats a skill block the reader also carries.
+    #[test]
+    fn host_policy_text_is_never_folded_or_aged() {
+        let body = "p".repeat(600);
+        let block = skill_block("deploy", &body);
+        let mut messages = vec![
+            LlmMessage::system(format!("POLICY\n{block}")),
+            LlmMessage::developer(format!("GUIDANCE\n{block}")),
+            user(&block),
+            user("again"),
+            user(&block),
+        ];
+        for turn in 0..AGED_SKILL_IDLE_TURNS {
+            messages.push(user(&format!("unrelated work {turn}")));
+        }
+        let before = messages.clone();
+        let policy = AgeingPolicy::default().with_idle_skill_turns(AGED_SKILL_IDLE_TURNS);
+
+        fold_duplicate_skill_bodies(&mut messages, &policy);
+        age_idle_skill_bodies(&mut messages, &policy);
+
+        assert!(
+            same_as(&messages[0], &before[0]),
+            "the system policy is untouched: {:?}",
+            messages[0]
+        );
+        assert!(
+            same_as(&messages[1], &before[1]),
+            "the developer guidance is untouched: {:?}",
+            messages[1]
+        );
     }
 }

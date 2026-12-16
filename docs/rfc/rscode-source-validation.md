@@ -218,6 +218,51 @@ The official VS Code architecture distinguishes local Node.js, web Worker and re
 
 Only start after BSH has a canonical document model, monotonic document version, incremental change stream, dirty/save semantics and UTF-16 boundary conversion tests.
 
+### 10.1 MainThread completeness gate (implemented)
+
+Milestone 3 is implemented in `crates/ferris-runtime/src/vscode/`. The hard part
+is not answering the requests an extension sends on the happy path; it is
+noticing the ones nothing answers. A dropped `MainThread` request leaves an
+unresolved promise inside the extension host, which surfaces much later as an
+extension that "activated but did nothing".
+
+The gate has three parts, all in the crate:
+
+- `tools/vscode-mainthread-audit.py` reads the pinned host bundle
+  (`bootstrap-exthost.js`), recovers the numeric proxy table from `MainContext`,
+  and extracts every `$method` the bundle calls on a `MainThread*` proxy. Passing
+  `--implemented <files>` reports the delta against the Rust handlers, `--json`
+  emits machine-readable output, and `--fixture` writes the recorded surface.
+- `tests/fixtures/vscode-mainthread-surface.txt` is that recorded surface: one
+  `id proxy $method` line per request, with `#` comments for provenance.
+- `src/vscode/protocol.rs` holds `MAIN_THREAD_PROXIES` (the pinned id table) and
+  `OUT_OF_SCOPE`, a declared per-proxy policy that answers registrations,
+  dismisses prompts, returns empty enumerations, or refuses work this runtime
+  cannot perform with a typed error naming the reason.
+
+`Session::unanswered` is the only fallback, and it answers from that table. A
+method that is neither handled nor declared logs `unhandled MainThread request`
+and is reported by `every_recorded_method_is_answered_or_declared`. Tests also
+reject a declaration that has since grown a real handler, a declaration the
+pinned host never calls, and a method declared twice, so the table cannot rot
+into decoration.
+
+Because proxies injected through constructor parameters are invisible to static
+analysis, the integration test is the authoritative check: it activates a real
+extension and asserts every request the host actually sent is in the fixture.
+New methods found that way are appended by hand, which keeps the fixture a
+reviewed record rather than a generated dump. Re-run with:
+
+```bash
+FERRIS_VSCODE_TEST_PATH=~/.vscode/extensions/<publisher>.<name>-<version> \
+FERRIS_VSCODE_TEST_WORKSPACE=$PWD \
+  cargo test -p ferris-runtime activates_a_real_vscode_extension -- --nocapture
+```
+
+`visualjj` 0.38.1 (darwin-arm64) is the reference extension: it exercises
+commands, configuration, context keys, secrets, the filesystem and the SCM
+surface in one activation.
+
 ## 11. Source references
 
 - RSCode repository: https://github.com/rokartur/rscode

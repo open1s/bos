@@ -249,6 +249,27 @@ impl ferris_sdk::RuntimeResolver for FerrisRuntimeResolver {
                 .map_err(runtime_error)?;
                 Arc::new(inner) as Arc<dyn ferris_sdk::host_runtime::Runtime>
             }
+            ferris_sdk::types::RuntimeKind::Vscode => {
+                #[cfg(unix)]
+                {
+                    let inner = ferris_sdk::host_runtime::vscode::VscodeRuntime::new(
+                        manifest,
+                        root,
+                        data_root,
+                        self.workspace.clone(),
+                    )
+                    .map_err(runtime_error)?;
+                    Arc::new(inner) as Arc<dyn ferris_sdk::host_runtime::Runtime>
+                }
+                #[cfg(not(unix))]
+                {
+                    return Err(ExtError {
+                        code: ferris_sdk::ErrorCode::Runtime,
+                        message: "the VS Code runtime needs a Unix host".to_string(),
+                        details: serde_json::Value::Null,
+                    });
+                }
+            }
             other => {
                 return Err(ExtError {
                     code: ferris_sdk::ErrorCode::Runtime,
@@ -280,7 +301,10 @@ fn missing_port(name: &str) -> ExtError {
 pub(crate) struct HostContributionSink {
     bundles: std::sync::Mutex<std::collections::HashMap<String, super::agent::Contributed>>,
     candidates: std::sync::Mutex<
-        std::collections::HashMap<ferris_sdk::GenerationId, Arc<super::agent::PreparedBshContributions>>,
+        std::collections::HashMap<
+            ferris_sdk::GenerationId,
+            Arc<super::agent::PreparedBshContributions>,
+        >,
     >,
     infos: std::sync::Mutex<std::collections::HashMap<String, crate::plugins::PluginInfo>>,
     root: Arc<super::publication::PublishedContributionRoot>,
@@ -333,8 +357,6 @@ impl HostContributionSink {
             .ok()
             .and_then(|mut candidates| candidates.remove(&generation))
     }
-
-
 }
 
 struct PreparedCandidateLease {
@@ -397,7 +419,8 @@ impl ferris_sdk::ContributionSink for HostContributionSink {
     ) -> Result<Box<dyn ferris_sdk::ContributionLease>, ExtError> {
         Err(ExtError {
             code: ferris_sdk::ErrorCode::Contribution,
-            message: "BSH Ferris activation requires the manager-owned generation-aware sink hook".to_string(),
+            message: "BSH Ferris activation requires the manager-owned generation-aware sink hook"
+                .to_string(),
             details: serde_json::Value::Null,
         })
     }
@@ -416,7 +439,10 @@ impl ferris_sdk::ContributionSink for HostContributionSink {
         if generation.extension().as_str() != extension {
             return Err(ExtError {
                 code: ferris_sdk::ErrorCode::Contribution,
-                message: format!("manager generation belongs to {}, not {extension}", generation.extension()),
+                message: format!(
+                    "manager generation belongs to {}, not {extension}",
+                    generation.extension()
+                ),
                 details: serde_json::Value::Null,
             });
         }
@@ -448,23 +474,23 @@ impl ferris_sdk::ContributionSink for HostContributionSink {
         if let Ok(mut infos) = self.infos.lock() {
             infos.insert(extension.to_string(), candidate.metadata.clone());
         }
-        if let Ok(mut candidates) = self.candidates.lock() {
-            if candidates.insert(generation_id, Arc::clone(&candidate)).is_some() {
-                candidate.abort();
-                return Err(ExtError {
-                    code: ferris_sdk::ErrorCode::Contribution,
-                    message: format!("duplicate staged generation {generation_id}"),
-                    details: serde_json::Value::Null,
-                });
-            }
+        if let Ok(mut candidates) = self.candidates.lock()
+            && candidates
+                .insert(generation_id, Arc::clone(&candidate))
+                .is_some()
+        {
+            candidate.abort();
+            return Err(ExtError {
+                code: ferris_sdk::ErrorCode::Contribution,
+                message: format!("duplicate staged generation {generation_id}"),
+                details: serde_json::Value::Null,
+            });
         }
         Ok(Box::new(PreparedCandidateLease {
             candidate,
             root: Arc::clone(&self.root),
         }))
     }
-
-
 }
 
 /// Sink used when the host applies its own agent contributions separately.

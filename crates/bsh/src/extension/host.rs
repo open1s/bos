@@ -788,7 +788,10 @@ impl AppliedExtension {
             }
             Err(error) => {
                 candidate.resume_calls();
-                log::warn!("extension {}: could not suspend published contributions: {error}", self.extension_id);
+                log::warn!(
+                    "extension {}: could not suspend published contributions: {error}",
+                    self.extension_id
+                );
                 0
             }
         }
@@ -808,7 +811,10 @@ impl AppliedExtension {
                     + candidate.agent.skills().len()
             }
             Err(error) => {
-                log::warn!("extension {}: could not resume published contributions: {error}", self.extension_id);
+                log::warn!(
+                    "extension {}: could not resume published contributions: {error}",
+                    self.extension_id
+                );
                 0
             }
         }
@@ -1237,7 +1243,10 @@ impl Drop for ExtensionHost {
     fn drop(&mut self) {
         for _ in 0..8 {
             let revision = self.publication_root.snapshot().revision();
-            match self.publication_root.replace_all_batch(revision, Vec::new()) {
+            match self
+                .publication_root
+                .replace_all_batch(revision, Vec::new())
+            {
                 Ok(publication) => {
                     self.publication_root.retain_retired(publication.retired);
                     return;
@@ -2680,7 +2689,9 @@ impl ExtensionHost {
                 Ok(publication) => {
                     publication_root.retain_retired(publication.retired);
                     agent.set_contribution_projection(
-                        super::publication::PublishedContributionRoot::projection(&publication_root),
+                        super::publication::PublishedContributionRoot::projection(
+                            &publication_root,
+                        ),
                     );
                 }
                 Err(error) => {
@@ -2727,7 +2738,9 @@ impl ExtensionHost {
         let publication = match publication_root.replace_all_batch(expected_revision, candidates) {
             Ok(commit) => commit,
             Err(error) => {
-                log::error!("extension publication failed; staged candidates were aborted: {error}");
+                log::error!(
+                    "extension publication failed; staged candidates were aborted: {error}"
+                );
                 let _ = super::block_on_tokio_scoped(
                     set.unload_leases(&mut super::framework::HostNoopHost),
                 );
@@ -2735,9 +2748,9 @@ impl ExtensionHost {
             }
         };
         publication_root.retain_retired(publication.retired);
-        agent.set_contribution_projection(super::publication::PublishedContributionRoot::projection(
-            &publication_root,
-        ));
+        agent.set_contribution_projection(
+            super::publication::PublishedContributionRoot::projection(&publication_root),
+        );
 
         for id in plan.order {
             let Some(activation) = set.take(&id) else {
@@ -3382,7 +3395,9 @@ impl ExtensionHost {
         let mut surfaces = snapshot.panels().to_vec();
 
         for entry in self.loaded.values() {
-            if self.manager_backed.load(Ordering::Acquire) || published_extensions.contains(entry.package.id().as_str()) {
+            if self.manager_backed.load(Ordering::Acquire)
+                || published_extensions.contains(entry.package.id().as_str())
+            {
                 continue;
             }
             if !entry.applied
@@ -3501,7 +3516,11 @@ impl ExtensionHost {
     /// syncing all surfaces here would invalidate unrelated panel revisions.
     pub(crate) fn live_panel(&mut self, panel_id: &str) -> Option<PanelSurface> {
         let snapshot = self.publication_root.snapshot();
-        if let Some(panel) = snapshot.panels().iter().find(|panel| panel.panel_id == panel_id) {
+        if let Some(panel) = snapshot
+            .panels()
+            .iter()
+            .find(|panel| panel.panel_id == panel_id)
+        {
             return Some(panel.clone());
         }
         let published_extensions = snapshot.extension_ids();
@@ -3552,7 +3571,7 @@ impl ExtensionHost {
                 .contributes
                 .panels
                 .iter()
-                .find(|id| entry.package.id().qualify(*id) == panel_id)
+                .find(|id| entry.package.id().qualify(id) == panel_id)
             {
                 return Some(PanelSurface {
                     panel_id: panel_id.to_string(),
@@ -5058,13 +5077,19 @@ mod tests {
             .iter()
             .filter(|activation| activation.candidate.is_some())
             .count();
-        assert!(candidate_count > 0, "the fixture activates Agent contributions");
+        assert!(
+            candidate_count > 0,
+            "the fixture activates Agent contributions"
+        );
         assert_eq!(published.generation_ids().count(), candidate_count);
         let request_view = agent
             .begin_request_view()
             .expect("Agent pins the host publication")
             .expect("manager-backed Agent has a publication source");
-        assert_eq!(request_view.snapshot().revision(), published.agent().revision());
+        assert_eq!(
+            request_view.snapshot().revision(),
+            published.agent().revision()
+        );
 
         // GUI command and panel readers are projections of the same root.
         let published_command_names = published
@@ -5090,7 +5115,12 @@ mod tests {
             .map(|panel| panel.panel_id)
             .collect::<BTreeSet<_>>();
         assert_eq!(host_panel_ids, published_panel_ids);
-        assert!(published.panels().iter().all(|panel| panel.generation.is_some()));
+        assert!(
+            published
+                .panels()
+                .iter()
+                .all(|panel| panel.generation.is_some())
+        );
         drop(request_view);
 
         // The service-test builtin published its typed service on activation.

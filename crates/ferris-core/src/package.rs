@@ -51,6 +51,10 @@ pub struct Package {
     pub source_path: Option<PathBuf>,
 }
 
+fn is_package_root(path: &Path) -> bool {
+    path.join(MANIFEST_FILE).is_file() || crate::vscode_package::is_vscode_package(path)
+}
+
 impl Package {
     /// Load the package at `root`.
     pub fn load(
@@ -1114,7 +1118,7 @@ impl ExtensionStore {
                 source,
             })?
             .filter_map(Result::ok)
-            .filter(|entry| entry.path().join(MANIFEST_FILE).is_file())
+            .filter(|entry| is_package_root(&entry.path()))
             .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
             .collect();
         versions.sort_by_key(|version| {
@@ -1129,7 +1133,7 @@ impl ExtensionStore {
         id: &ExtensionId,
         version: &str,
     ) -> Result<ExtensionState, ExtensionError> {
-        if !self.version_root(id, version).join(MANIFEST_FILE).is_file() {
+        if !is_package_root(&self.version_root(id, version)) {
             return Err(ExtensionError::NotInstalled {
                 id: format!("{id} {version}"),
             });
@@ -1235,7 +1239,7 @@ impl ExtensionStore {
             let mut version_dirs: Vec<PathBuf> = versions
                 .filter_map(Result::ok)
                 .map(|entry| entry.path())
-                .filter(|path| path.join(MANIFEST_FILE).is_file())
+                .filter(|path| is_package_root(path))
                 .collect();
             version_dirs.sort();
             for version_dir in version_dirs {

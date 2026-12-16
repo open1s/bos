@@ -74,6 +74,111 @@ async fn the_declarative_example_applies_all_file_contributions() {
     host.shutdown().await;
 }
 
+/// A VS Code package installs through the store, activates in the extension
+/// host, and runs its contributed command through the agent tool path.
+#[cfg_attr(
+    windows,
+    ignore = "the VS Code extension host does not resolve a drive-letter entry on Windows"
+)]
+#[tokio::test]
+async fn a_vscode_package_installs_activates_and_runs_its_command() {
+    if ferris_sdk::host_runtime::bridge::find_interpreter().is_none() {
+        eprintln!("skipping VS Code e2e: no Node interpreter for the extension host");
+        return;
+    }
+    let root = scratch("vscode-command");
+    std::fs::create_dir_all(root.join("workspace")).expect("workspace");
+    let source = root.join("source");
+    std::fs::create_dir_all(&source).expect("source");
+    std::fs::write(
+        source.join("package.json"),
+        r#"{
+            "publisher": "example",
+            "name": "hello-vscode",
+            "version": "1.0.0",
+            "displayName": "Hello VS Code",
+            "main": "./extension.js",
+            "engines": { "vscode": "^1.86.0" },
+            "activationEvents": ["onCommand:example.helloVscode"],
+            "contributes": {
+                "commands": [{ "command": "example.helloVscode", "title": "Say Hello" }]
+            }
+        }"#,
+    )
+    .expect("package.json");
+    std::fs::write(
+        source.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+
+function activate(context) {
+    context.subscriptions.push(
+        vscode.commands.registerCommand('example.helloVscode', (name) => {
+            return `hello ${name || 'world'} from vscode`;
+        }),
+    );
+}
+
+module.exports = { activate, deactivate() {} };
+"#,
+    )
+    .expect("extension.js");
+
+    let store = ExtensionStore::open(&root).expect("store");
+    let package = store.install(&source).expect("install");
+    assert_eq!(package.id().as_str(), "example.hello-vscode");
+    grant_all(
+        &store,
+        package.id(),
+        &package.manifest.capabilities.required,
+    );
+    let host = ExtensionHost::open(config(&root)).expect("host");
+    let status = host
+        .statuses()
+        .into_iter()
+        .find(|status| status.id == "example.hello-vscode")
+        .expect("vscode status");
+    assert!(status.applied, "vscode package applies: {:?}", status.error);
+    assert_eq!(status.runtime, "vscode");
+    let qualified = status
+        .tools
+        .iter()
+        .find(|tool| tool.ends_with("__example_hellovscode"))
+        .cloned()
+        .expect("the contributed command is registered as a tool");
+
+    let mut agent = ::agent::Agent::from_config(::agent::AgentConfig::default());
+    let mut registry = ::agent::plugins::PluginRegistry::default();
+    let applied = host.apply_with_fibers(&mut agent, &mut registry, None, "session");
+    let view = agent
+        .begin_request_view()
+        .expect("pin host publication")
+        .expect("host publication is attached");
+    let tool = view
+        .snapshot()
+        .tools()
+        .iter()
+        .find(|tool| tool.name() == qualified)
+        .expect("the command reaches the agent")
+        .dispatch()
+        .clone();
+    let out = react::tool::registry::AsyncTool::run(
+        &*tool,
+        &serde_json::json!({"arguments": ["ferris"]}),
+    )
+    .await
+    .expect("command runs");
+    let text = serde_json::to_string(&out).expect("command result");
+    assert!(
+        text.contains("hello ferris from vscode"),
+        "the extension command returned its value: {text}"
+    );
+
+    drop(applied);
+    let mut host = host;
+    host.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_git_market_install_reaches_the_installed_inventory() {
     let root = scratch("market");

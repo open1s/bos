@@ -169,10 +169,12 @@ const result = await agent.ask('What is 2+2?');
 
 ## Code Comments and Documentation
 
-Follow **minimal but meaningful comments**: default to no comment. Add one only
+Follow **no code comment but meaningful comments**: default to no comment. Add one only
 when it carries information the code, names, types, and structure do not
 already communicate - non-obvious intent, an invariant, a constraint, or a
 safety contract. Prefer self-explanatory code over narration.
+
+- **No code comments, No code comments.** Code comment only allow less than code 1%.
 
 - **Do not narrate code.** Do not add line-by-line comments for assignments,
   loops, conditionals, straightforward transformations, or obvious function

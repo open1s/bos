@@ -32,6 +32,7 @@ fn refresh_provider_snapshot<S: ReactSession, C: ReactContext>(
     if !request.context_blocks.is_empty() {
         provider.context_blocks = request.context_blocks.clone();
     }
+    provider.dedup_context();
     request.provider_request = Some(provider);
 }
 

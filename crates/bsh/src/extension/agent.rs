@@ -548,6 +548,7 @@ impl ExtensionTool {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_generation(
         contributed: &Contributed,
         descriptor: ToolDescriptor,
@@ -1049,7 +1050,9 @@ pub(crate) enum PreparedBshContributionsError {
         actual: String,
         generation: ferris_sdk::GenerationId,
     },
-    #[error("duplicate public contribution name '{name}': {first_kind} conflicts with {second_kind}")]
+    #[error(
+        "duplicate public contribution name '{name}': {first_kind} conflicts with {second_kind}"
+    )]
     DuplicatePublicName {
         name: String,
         first_kind: &'static str,
@@ -1272,10 +1275,7 @@ impl PreparedBshContributions {
             .collect();
         let prompts = self.agent.conditional_prompts().to_vec();
         let skills = self.agent.skills().to_vec();
-        let skill_paths = skills
-            .iter()
-            .map(|skill| skill.skill_dir.clone())
-            .collect();
+        let skill_paths = skills.iter().map(|skill| skill.skill_dir.clone()).collect();
         ContributionLease {
             owner: self.generation.extension().as_str().to_owned(),
             tools,
@@ -1294,9 +1294,9 @@ impl PreparedBshContributions {
         self.calls.set_suspended(true);
         self.calls.cancel_all();
         let calls = Arc::clone(&self.calls);
-        crate::extension::block_on_tokio(async move {
-            calls.wait_empty(Duration::from_secs(2)).await
-        })
+        crate::extension::block_on_tokio(
+            async move { calls.wait_empty(Duration::from_secs(2)).await },
+        )
     }
 
     /// Reopen calls only after the generation's Agent projection is visible.
@@ -1313,8 +1313,6 @@ impl PreparedBshContributions {
     pub(crate) fn calls_drained(&self) -> bool {
         self.calls.in_flight() == 0
     }
-
-
 
     pub(crate) fn is_prepared(&self) -> bool {
         self.lifecycle.load(Ordering::Acquire) == CANDIDATE_PREPARED
@@ -1384,9 +1382,7 @@ impl PreparedBshContributions {
     }
 }
 
-fn validate_public_names(
-    contributed: &Contributed,
-) -> Result<(), PreparedBshContributionsError> {
+fn validate_public_names(contributed: &Contributed) -> Result<(), PreparedBshContributionsError> {
     let mut names = Vec::<(String, &'static str)>::new();
     names.extend(
         contributed
@@ -1980,9 +1976,7 @@ mod tests {
 
     #[test]
     fn publication_exposes_agent_commands_and_panels_from_one_revision() {
-        use ferris_sdk::host_runtime::declarative::{
-            CommandContribution, PanelContribution,
-        };
+        use ferris_sdk::host_runtime::declarative::{CommandContribution, PanelContribution};
 
         let scratch = Scratch::new("publication-coherent-view");
         let mut contributed = contributed(Vec::new(), TrustLevel::Builtin);
@@ -2034,9 +2028,7 @@ mod tests {
 
     #[test]
     fn generation_visibility_changes_agent_projection_but_preserves_host_surfaces() {
-        use ferris_sdk::host_runtime::declarative::{
-            CommandContribution, PanelContribution,
-        };
+        use ferris_sdk::host_runtime::declarative::{CommandContribution, PanelContribution};
 
         let scratch = Scratch::new("publication-generation-visibility");
         let mut contributed = contributed(Vec::new(), TrustLevel::Builtin);
@@ -2062,7 +2054,9 @@ mod tests {
             refresh_ms: None,
             view: ferris_sdk::ui::UiDocument {
                 schema_version: ferris_sdk::ui::UI_SCHEMA_VERSION.to_string(),
-                root: ferris_sdk::ui::UiNode::Column { children: Vec::new() },
+                root: ferris_sdk::ui::UiNode::Column {
+                    children: Vec::new(),
+                },
             },
             surface: None,
         }];
@@ -2119,65 +2113,85 @@ mod tests {
     #[test]
     fn retired_generation_is_retained_until_request_pins_are_released() {
         let scratch = Scratch::new("publication-retired-generation-drain");
-        let candidate = prepared_candidate(
-            &scratch,
-            &contributed(Vec::new(), TrustLevel::Builtin),
-        );
+        let candidate = prepared_candidate(&scratch, &contributed(Vec::new(), TrustLevel::Builtin));
         let generation = candidate.generation.clone();
         let generation_id = candidate.generation_id();
         let root = crate::extension::publication::PublishedContributionRoot::new();
         root.publish(0, Arc::clone(&candidate)).expect("publish");
         let request = root.acquire_request().expect("pin generation");
 
-        let retired = root.retire(1, generation_id).expect("retire exact generation");
+        let retired = root
+            .retire(1, generation_id)
+            .expect("retire exact generation");
         root.retain_retired(retired.retired);
-        assert_eq!(generation.admission(), ferris_sdk::GenerationAdmission::Closed);
-        assert_eq!(root.reap_retired(), 0, "the request pin retains the candidate");
+        assert_eq!(
+            generation.admission(),
+            ferris_sdk::GenerationAdmission::Closed
+        );
+        assert_eq!(
+            root.reap_retired(),
+            0,
+            "the request pin retains the candidate"
+        );
 
         drop(request);
-        assert_eq!(generation.admission(), ferris_sdk::GenerationAdmission::Revoked);
-        assert_eq!(root.reap_retired(), 0, "the final request drop already reaped it");
+        assert_eq!(
+            generation.admission(),
+            ferris_sdk::GenerationAdmission::Revoked
+        );
+        assert_eq!(
+            root.reap_retired(),
+            0,
+            "the final request drop already reaped it"
+        );
     }
 
     #[test]
     fn final_request_view_drop_reaps_a_retired_generation() {
         let scratch = Scratch::new("publication-request-view-drop-reaps");
-        let candidate = prepared_candidate(
-            &scratch,
-            &contributed(Vec::new(), TrustLevel::Builtin),
-        );
+        let candidate = prepared_candidate(&scratch, &contributed(Vec::new(), TrustLevel::Builtin));
         let generation = candidate.generation.clone();
         let generation_id = candidate.generation_id();
         let root = Arc::new(crate::extension::publication::PublishedContributionRoot::new());
         root.publish(0, Arc::clone(&candidate)).expect("publish");
-        let projection = crate::extension::publication::PublishedContributionRoot::projection(&root);
-        let request = projection.begin_request_view().expect("pin Agent request view");
+        let projection =
+            crate::extension::publication::PublishedContributionRoot::projection(&root);
+        let request = projection
+            .begin_request_view()
+            .expect("pin Agent request view");
 
-        let retired = root.retire(1, generation_id).expect("retire exact generation");
+        let retired = root
+            .retire(1, generation_id)
+            .expect("retire exact generation");
         root.retain_retired(retired.retired);
-        assert_eq!(generation.admission(), ferris_sdk::GenerationAdmission::Closed);
+        assert_eq!(
+            generation.admission(),
+            ferris_sdk::GenerationAdmission::Closed
+        );
 
         drop(request);
-        assert_eq!(generation.admission(), ferris_sdk::GenerationAdmission::Revoked);
+        assert_eq!(
+            generation.admission(),
+            ferris_sdk::GenerationAdmission::Revoked
+        );
     }
 
     #[test]
     fn generation_visibility_rejects_stale_revision_without_mutating_root() {
         let scratch = Scratch::new("publication-generation-visibility-cas");
-        let candidate = prepared_candidate(
-            &scratch,
-            &contributed(Vec::new(), TrustLevel::Builtin),
-        );
+        let candidate = prepared_candidate(&scratch, &contributed(Vec::new(), TrustLevel::Builtin));
         let generation_id = candidate.generation_id();
         let root = crate::extension::publication::PublishedContributionRoot::new();
         root.publish(0, candidate).expect("publish");
 
         assert!(matches!(
             root.set_generation_agent_visible(0, generation_id, false),
-            Err(crate::extension::publication::PublicationError::RevisionConflict {
-                expected: 0,
-                actual: 1
-            })
+            Err(
+                crate::extension::publication::PublicationError::RevisionConflict {
+                    expected: 0,
+                    actual: 1
+                }
+            )
         ));
         assert_eq!(root.snapshot().revision(), 1);
         assert_eq!(root.snapshot().agent().tools().len(), 1);
@@ -2200,7 +2214,9 @@ mod tests {
             refresh_ms: None,
             view: ferris_sdk::ui::UiDocument {
                 schema_version: ferris_sdk::ui::UI_SCHEMA_VERSION.to_string(),
-                root: ferris_sdk::ui::UiNode::Column { children: Vec::new() },
+                root: ferris_sdk::ui::UiNode::Column {
+                    children: Vec::new(),
+                },
             },
             surface: None,
         }];
@@ -2221,20 +2237,23 @@ mod tests {
             panel.acquire_request_lease().is_err(),
             "a stale UI surface must not start a new call after retirement"
         );
-        assert_eq!(generation.admission(), ferris_sdk::GenerationAdmission::Closed);
+        assert_eq!(
+            generation.admission(),
+            ferris_sdk::GenerationAdmission::Closed
+        );
 
         drop(in_flight);
         assert_eq!(root.reap_retired(), 1);
-        assert_eq!(generation.admission(), ferris_sdk::GenerationAdmission::Revoked);
+        assert_eq!(
+            generation.admission(),
+            ferris_sdk::GenerationAdmission::Revoked
+        );
     }
 
     #[test]
     fn replace_all_batch_retires_generations_omitted_from_the_activation_set() {
         let scratch = Scratch::new("publication-replace-all-empty");
-        let candidate = prepared_candidate(
-            &scratch,
-            &contributed(Vec::new(), TrustLevel::Builtin),
-        );
+        let candidate = prepared_candidate(&scratch, &contributed(Vec::new(), TrustLevel::Builtin));
         let generation = candidate.generation.clone();
         let root = crate::extension::publication::PublishedContributionRoot::new();
         root.publish(0, candidate).expect("initial publish");
@@ -2246,13 +2265,23 @@ mod tests {
         assert_eq!(commit.snapshot.revision(), 2);
         assert_eq!(commit.snapshot.generation_ids().count(), 0);
         assert_eq!(commit.retired.len(), 1);
-        let retired = commit.retired.into_iter().next().expect("retired generation");
-        assert_eq!(generation.admission(), ferris_sdk::GenerationAdmission::Closed);
+        let retired = commit
+            .retired
+            .into_iter()
+            .next()
+            .expect("retired generation");
+        assert_eq!(
+            generation.admission(),
+            ferris_sdk::GenerationAdmission::Closed
+        );
 
         drop(request);
         assert!(retired.is_drained());
         assert!(retired.finalize_if_drained());
-        assert_eq!(generation.admission(), ferris_sdk::GenerationAdmission::Revoked);
+        assert_eq!(
+            generation.admission(),
+            ferris_sdk::GenerationAdmission::Revoked
+        );
     }
 
     #[test]
@@ -2266,13 +2295,19 @@ mod tests {
         let request = root.acquire_request().expect("pin first root");
         assert_eq!(request.revision(), 1);
         assert_eq!(request.agent().revision().get(), 1);
-        assert_eq!(request.pinned_generations().collect::<Vec<_>>(), vec![first_id]);
+        assert_eq!(
+            request.pinned_generations().collect::<Vec<_>>(),
+            vec![first_id]
+        );
 
         let replacement = prepared_candidate(&scratch, &contributed);
         let replacement_id = replacement.generation_id();
         let second_commit = root.publish(1, replacement).expect("replace generation");
         assert_eq!(second_commit.snapshot.revision(), 2);
-        assert_eq!(second_commit.snapshot.generation_ids().collect::<Vec<_>>(), vec![replacement_id]);
+        assert_eq!(
+            second_commit.snapshot.generation_ids().collect::<Vec<_>>(),
+            vec![replacement_id]
+        );
         assert_eq!(request.revision(), 1);
         assert_eq!(request.agent().revision().get(), 1);
 
@@ -2284,7 +2319,10 @@ mod tests {
         assert_eq!(retired.generation_id(), first_id);
         assert!(!retired.is_drained());
         assert!(!retired.finalize_if_drained());
-        assert_eq!(first_commit.snapshot.generation_ids().collect::<Vec<_>>(), vec![first_id]);
+        assert_eq!(
+            first_commit.snapshot.generation_ids().collect::<Vec<_>>(),
+            vec![first_id]
+        );
 
         drop(request);
         assert!(retired.is_drained());
@@ -2336,12 +2374,12 @@ mod tests {
                 actual: 1
             }
         ));
-        let invocation = react::tool::registry::AsyncTool::run(
-            stale_tool.as_ref(),
-            &Value::Null,
-        )
-        .await;
-        assert!(invocation.is_err(), "failed CAS must leave candidate closed");
+        let invocation =
+            react::tool::registry::AsyncTool::run(stale_tool.as_ref(), &Value::Null).await;
+        assert!(
+            invocation.is_err(),
+            "failed CAS must leave candidate closed"
+        );
         assert_eq!(root.snapshot().revision(), 1);
         assert!(!root.snapshot().generation_ids().any(|id| id == stale_id));
     }
@@ -2395,9 +2433,14 @@ mod tests {
         assert_eq!(root.snapshot().revision(), 0);
         assert!(first.is_prepared());
 
-        let commit = root.publish(0, first).expect("first candidate remains usable");
+        let commit = root
+            .publish(0, first)
+            .expect("first candidate remains usable");
         assert_eq!(commit.snapshot.revision(), 1);
-        assert_eq!(commit.snapshot.generation_ids().collect::<Vec<_>>(), vec![first_id]);
+        assert_eq!(
+            commit.snapshot.generation_ids().collect::<Vec<_>>(),
+            vec![first_id]
+        );
     }
 
     #[test]

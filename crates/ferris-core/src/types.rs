@@ -253,6 +253,9 @@ pub enum RuntimeKind {
     /// A DeepSeek Harness / Cordis package whose payload is `apply(ctx, config)`,
     /// executed by the sandboxed Node bridge.
     Cordis,
+    /// A VS Code extension (`package.json` + extension entry) hosted by the
+    /// RSCode extension-host runtime.
+    Vscode,
 }
 
 impl RuntimeKind {
@@ -266,6 +269,7 @@ impl RuntimeKind {
             "extism" => Ok(Self::Extism),
             "wasm-component" => Ok(Self::WasmComponent),
             "cordis" => Ok(Self::Cordis),
+            "vscode" => Ok(Self::Vscode),
             other => Err(ExtensionError::Manifest {
                 path: std::path::PathBuf::from("extension.toml"),
                 message: format!("unknown runtime kind {other:?}"),
@@ -283,6 +287,7 @@ impl RuntimeKind {
             Self::Extism => "extism",
             Self::WasmComponent => "wasm-component",
             Self::Cordis => "cordis",
+            Self::Vscode => "vscode",
         }
     }
 }

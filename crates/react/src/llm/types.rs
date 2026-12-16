@@ -1097,9 +1097,40 @@ pub struct ProviderRequestSource {
     pub tokens: usize,
 }
 
-/// The immutable, typed description of the context that produced a request
-/// (issue #421).
+/// The unique items in request order. Only an exact repeat is dropped, so
+/// dedup can never discard a stricter view of the same content: a block that
+/// differs in trust, role, precedence, source or provenance is kept beside
+/// its twin.
+fn unique_refs<T: PartialEq>(items: &[T]) -> Vec<&T> {
+    let mut unique: Vec<&T> = Vec::with_capacity(items.len());
+    for item in items {
+        if !unique.contains(&item) {
+            unique.push(item);
+        }
+    }
+    unique
+}
+
+fn retain_unique<T: PartialEq>(items: &mut Vec<T>) {
+    let mut unique: Vec<T> = Vec::with_capacity(items.len());
+    for item in items.drain(..) {
+        if !unique.contains(&item) {
+            unique.push(item);
+        }
+    }
+    *items = unique;
+}
+
 impl ProviderRequest {
+    /// Drop repeated host guidance and context blocks from this request. Every
+    /// ReAct step pushes its own guidance onto the turn's request, so a long
+    /// turn otherwise repeats the same note in the system prompt and the same
+    /// framed block in the wire history.
+    pub fn dedup_context(&mut self) {
+        retain_unique(&mut self.context_blocks);
+        retain_unique(&mut self.host_guidance);
+    }
+
     /// The system prompt exactly as an adapter must serialize it: the authored
     /// prompt, then the host guidance for this call.
     pub fn wire_system_prompt(&self) -> Option<String> {
@@ -1114,7 +1145,7 @@ impl ProviderRequest {
         out.push_str(
             "This section is written by the harness, not by the reader. It is runtime policy for this request only.\n",
         );
-        for guidance in &self.host_guidance {
+        for guidance in unique_refs(&self.host_guidance) {
             out.push_str("- [");
             out.push_str(&guidance.purpose);
             out.push_str("] ");
@@ -1135,9 +1166,8 @@ impl ProviderRequest {
             .iter()
             .rposition(|message| matches!(message, LlmMessage::User { .. }))
             .unwrap_or(messages.len());
-        let context: Vec<LlmMessage> = self
-            .context_blocks
-            .iter()
+        let context: Vec<LlmMessage> = unique_refs(&self.context_blocks)
+            .into_iter()
             .map(|block| match block.role {
                 ContextRole::Assistant => LlmMessage::assistant(block.wire_text()),
                 ContextRole::User => LlmMessage::user(block.wire_text()),
@@ -1181,9 +1211,8 @@ impl ProviderRequest {
                 })
                 .map(|(role, chars)| serde_json::json!({"role": role, "chars": chars}))
                 .collect::<Vec<_>>(),
-            "host_guidance": self
-                .host_guidance
-                .iter()
+            "host_guidance": unique_refs(&self.host_guidance)
+                .into_iter()
                 .map(|guidance| {
                     serde_json::json!({
                         "origin": "host",
@@ -1192,9 +1221,8 @@ impl ProviderRequest {
                     })
                 })
                 .collect::<Vec<_>>(),
-            "context_blocks": self
-                .context_blocks
-                .iter()
+            "context_blocks": unique_refs(&self.context_blocks)
+                .into_iter()
                 .map(|block| {
                     serde_json::json!({
                         "source": block.source,
@@ -1220,7 +1248,8 @@ impl ProviderRequest {
     }
 }
 
-/// The immutable semantic request for one provider call (issue #427).
+/// The immutable, typed description of the context that produced a request
+/// (issue #421), and the semantic request for one provider call (issue #427).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProviderRequest {
     /// Composition identity (SHA-256 hex, no block text).
@@ -1933,5 +1962,84 @@ mod tests {
             matches!(&wire[3], super::LlmMessage::AssistantToolCall { .. }),
             "the tool call keeps its place: {wire:?}"
         );
+    }
+
+    /// A repeated context block rides the wire once, and a twin that differs in
+    /// trust, precedence or source is kept: dedup never launders untrusted data
+    /// into a trusted role and never drops the stricter precedence.
+    #[test]
+    fn repeated_context_blocks_ride_once_and_a_stricter_twin_is_kept() {
+        let untrusted = super::ContextBlock::untrusted("retrieved-memory", "remembered");
+        let mut request = super::ProviderRequest {
+            messages: vec![super::LlmMessage::user("current request")],
+            context_blocks: vec![
+                untrusted.clone(),
+                super::ContextBlock::non_authoritative("retrieved-memory", "remembered"),
+                untrusted.clone(),
+                super::ContextBlock::untrusted("retrieved-memory", "remembered")
+                    .with_precedence(super::Precedence::Low),
+                untrusted,
+            ],
+            ..Default::default()
+        };
+
+        let wire = request.wire_messages();
+        assert_eq!(
+            wire.len(),
+            4,
+            "three distinct blocks plus the input: {wire:?}"
+        );
+        assert!(
+            matches!(&wire[0], super::LlmMessage::User { content }
+                if content.as_text().unwrap_or_default().contains("trust=\"untrusted-data\"")),
+            "the untrusted view stays first and untrusted: {wire:?}"
+        );
+        assert!(
+            matches!(&wire[1], super::LlmMessage::Assistant { content }
+                if content.contains("trust=\"non-authoritative\"")),
+            "the trusted view is kept beside it, never merged: {wire:?}"
+        );
+        assert!(
+            matches!(&wire[2], super::LlmMessage::User { content }
+                if content.as_text().unwrap_or_default().contains("precedence=\"low\"")),
+            "the low-precedence twin is kept: {wire:?}"
+        );
+        let audit = request.audit();
+        assert_eq!(audit["context_blocks"].as_array().map(Vec::len), Some(3));
+
+        request.dedup_context();
+        assert_eq!(request.context_blocks.len(), 3);
+        assert_eq!(
+            request.context_blocks[0].trust,
+            super::ContextTrust::UntrustedData
+        );
+        assert_eq!(request.context_blocks[2].precedence, super::Precedence::Low);
+    }
+
+    /// Every ReAct step pushes its guidance onto the same request, so the same
+    /// note is composed into the system prompt once while distinct notes stay.
+    #[test]
+    fn repeated_host_guidance_is_composed_once() {
+        let mut request = super::ProviderRequest {
+            system_prompt: Some("POLICY".to_string()),
+            host_guidance: vec![
+                super::HostGuidance::new("truncated", "Continue where you stopped."),
+                super::HostGuidance::new("action-retry", "Call a tool now."),
+                super::HostGuidance::new("truncated", "Continue where you stopped."),
+            ],
+            ..Default::default()
+        };
+
+        let wire = request.wire_system_prompt().expect("a prompt");
+        assert_eq!(wire.matches("[truncated]").count(), 1, "{wire}");
+        assert_eq!(wire.matches("[action-retry]").count(), 1, "{wire}");
+        assert_eq!(
+            request.audit()["host_guidance"].as_array().map(Vec::len),
+            Some(2)
+        );
+
+        request.dedup_context();
+        assert_eq!(request.host_guidance.len(), 2);
+        assert_eq!(request.host_guidance[0].purpose, "truncated");
     }
 }

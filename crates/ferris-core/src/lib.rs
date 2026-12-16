@@ -30,6 +30,7 @@ pub mod surface;
 pub mod terminal;
 pub mod types;
 pub mod ui;
+pub mod vscode_package;
 
 pub use dispatch::DispatchMode;
 pub use generation::{

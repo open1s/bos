@@ -169,6 +169,33 @@ pub fn build(
                 manifest.resources.output_bytes(),
             )
         }
+        RuntimeKind::Vscode => {
+            #[cfg(unix)]
+            let runtime = crate::vscode::VscodeRuntime::new(
+                manifest,
+                root,
+                &ports.data_root,
+                ports.workspace.clone(),
+            )?;
+            #[cfg(not(unix))]
+            return Err(ExtensionError::Runtime {
+                extension: manifest.id().as_str().to_string(),
+                message: "the VS Code runtime needs a Unix host".to_string(),
+            });
+            #[cfg(unix)]
+            {
+                let tools = runtime.descriptors();
+                let contributions = declarative::load_contributions(root, manifest)?;
+                finish(
+                    manifest.id().as_str(),
+                    Arc::new(runtime),
+                    tools,
+                    contributions,
+                    &ports,
+                    manifest.resources.output_bytes(),
+                )
+            }
+        }
         RuntimeKind::Builtin => Err(ExtensionError::Manifest {
             path: root.join("extension.toml"),
             message: "the builtin runtime is linked in; an installed package cannot claim it"

@@ -12,8 +12,8 @@
 # invalidates the file.
 #
 # temperature: 0.2        # 0.0..=2.0; lower is steadier
-# max_tokens: 8192        # completion cap for one request
-# reasoning_effort: high  # `off`/`none` disable it
+max_tokens: 32768        # completion cap for one request
+reasoning_effort: high  # `off`/`none` disable it
 # api_mode: chat          # chat | responses
 #
 # A value no request may carry (temperature outside 0.0..=2.0, max_tokens: 0, a

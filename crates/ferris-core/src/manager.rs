@@ -931,8 +931,8 @@ mod tests {
             Arc::new(MockResolver),
             Arc::new(GenerationCaptureSink(Arc::clone(&captured))),
         );
-        let example = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../examples/extensions/hello");
+        let example =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/extensions/hello");
         manager.install(&example).expect("install");
         let plan = manager.plan().expect("plan");
         let mut host = TestHost;
@@ -946,7 +946,10 @@ mod tests {
         // The manager-owned identity is observable from the activation and is
         // the same identity delivered to the generation-aware sink.
         assert_eq!(active.len(), 1);
-        assert_eq!(*captured.lock().expect("generation capture lock"), Some(generation_id));
+        assert_eq!(
+            *captured.lock().expect("generation capture lock"),
+            Some(generation_id)
+        );
         active.unload(&mut host).await.expect("unload");
     }
 

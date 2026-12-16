@@ -163,6 +163,12 @@ impl ToolRegistry {
         self.tools.iter()
     }
 
+    /// Iterate over the asynchronous tools without cloning their names or
+    /// handles, so a search over thousands of tools visits each once.
+    pub fn async_iter(&self) -> impl Iterator<Item = (&String, &Arc<dyn AsyncTool>)> {
+        self.async_tools.iter()
+    }
+
     /// Mark `name` as originating from MCP.
     pub fn mark_mcp_tool(&mut self, name: &str) {
         self.mcp_tool_names.insert(name.to_string());

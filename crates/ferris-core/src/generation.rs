@@ -155,12 +155,13 @@ impl Generation {
                 admission: state.admission,
             });
         }
-        state.active_requests = state
-            .active_requests
-            .checked_add(1)
-            .ok_or(GenerationError::RequestCountOverflow {
-                generation: self.inner.id,
-            })?;
+        state.active_requests =
+            state
+                .active_requests
+                .checked_add(1)
+                .ok_or(GenerationError::RequestCountOverflow {
+                    generation: self.inner.id,
+                })?;
         drop(state);
 
         Ok(GenerationRequestLease {

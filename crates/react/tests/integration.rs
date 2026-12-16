@@ -682,3 +682,92 @@ async fn the_preamble_before_a_tool_call_stays_in_the_session() {
         "the model's words come before its call: {messages:?}"
     );
 }
+
+/// A provider that keeps the typed snapshot of every call it receives.
+struct SnapshotLlm(Arc<std::sync::Mutex<Vec<react::llm::ProviderRequest>>>);
+
+#[async_trait]
+impl LlmClient<LlmSession, LlmContext> for SnapshotLlm {
+    async fn complete(
+        &self,
+        _persona: Option<String>,
+        request: LlmRequest,
+        _session: &mut LlmSession,
+        _context: &mut LlmContext,
+    ) -> LlmResponseResult {
+        if let Some(snapshot) = request.provider_request.clone() {
+            self.0.lock().unwrap().push(snapshot);
+        }
+        Ok(make_text_response("done".to_string(), true))
+    }
+
+    async fn stream_complete(
+        &self,
+        _persona: Option<String>,
+        request: LlmRequest,
+        _session: &mut LlmSession,
+        _context: &mut LlmContext,
+    ) -> Result<TokenStream, LlmError> {
+        if let Some(snapshot) = request.provider_request.clone() {
+            self.0.lock().unwrap().push(snapshot);
+        }
+        Ok(Box::pin(futures::stream::iter(vec![
+            Ok(react::llm::StreamToken::Text("done".into())),
+            Ok(react::llm::StreamToken::Done),
+        ])))
+    }
+
+    fn supports_tools(&self) -> bool {
+        false
+    }
+    fn provider_name(&self) -> &'static str {
+        "snapshot-mock"
+    }
+}
+
+/// The react layer sends a repeated context block once, and keeps the framed
+/// block the host handed over rather than a weaker copy of it.
+#[tokio::test]
+async fn a_repeated_context_block_reaches_the_provider_once() {
+    use react::llm::{ContextBlock, LlmMessage};
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut engine = ReActEngineBuilder::<TestApp>::new()
+        .llm(Box::new(SnapshotLlm(seen.clone())))
+        .max_steps(1)
+        .build()
+        .unwrap();
+
+    let mut session = LlmSession::default();
+    let mut context = LlmContext::default();
+    let mut request = LlmRequest::new("test");
+    request.input = react::llm::Content::text("what did we decide?");
+    let block = ContextBlock::untrusted("retrieved-memory", "the launch moved to Friday");
+    request.context_blocks = vec![block.clone(), block.clone()];
+
+    engine
+        .react(None, request, &mut session, &mut context)
+        .await
+        .expect("the turn runs");
+
+    let seen = seen.lock().unwrap();
+    let sent = seen.first().expect("the provider was called");
+    assert_eq!(
+        sent.context_blocks.len(),
+        1,
+        "the repeat was dropped: {:?}",
+        sent.context_blocks
+    );
+    assert_eq!(sent.context_blocks[0], block);
+    let wire = sent.wire_messages();
+    let carried = wire
+        .iter()
+        .filter(|message| {
+            matches!(message, LlmMessage::User { content }
+                if content
+                    .as_text()
+                    .is_some_and(|text| text.contains("the launch moved to Friday")))
+        })
+        .count();
+    assert_eq!(carried, 1, "the block rides one framed turn: {wire:?}");
+}

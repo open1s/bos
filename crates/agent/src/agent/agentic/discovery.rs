@@ -1,5 +1,6 @@
 //! On-demand tool discovery: one search tool that reveals schemas in place.
 
+use crate::skills::index::{Query, SearchText, SkillText, term_weights};
 use crate::tools::{FunctionTool, ToolRegistry};
 use react::llm::LlmTool;
 use serde_json::{Value, json};
@@ -10,10 +11,12 @@ use std::sync::{Arc, RwLock};
 pub const FIND_TOOL: &str = "find_tool";
 
 /// The description both the definition and the tool carry.
-const FIND_DESCRIPTION: &str = "Find a tool you were not given directly, by what you need to do or by its exact name. Returns each match's description and full JSON Schema for its arguments. The reported tools are added to your tool list, so call them directly by name with args matching that schema. Tools already in your list are not returned. Use it before concluding a capability is missing, and before you script the work in bash: a dedicated tool may already exist.";
+const FIND_DESCRIPTION: &str = "Find a tool you were not given directly, by what you need to do, by a regular expression, or by its exact name. Query and regex return only matching names and descriptions. Pass an exact name to get that tool's full JSON Schema for its arguments and add it to your tool list, then call it directly by name with args matching that schema. Tools already in your list are not returned. Use it before concluding a capability is missing, and before you script the work in bash: a dedicated tool may already exist.";
 
-/// Most tools one search describes in full.
-const FIND_DESCRIBED: usize = 3;
+/// Most matching tools one search lists with their descriptions.
+const FIND_LISTED: usize = 10;
+/// The largest `limit` argument one search honors.
+const FIND_LISTED_MAX: usize = 20;
 /// The longest description one result keeps.
 const FIND_DESCRIPTION_CHARS: usize = 200;
 /// The byte budget for one search result.
@@ -33,15 +36,19 @@ pub fn find_tool_schema() -> Value {
         "properties": {
             "query": {
                 "type": "string",
-                "description": "What you need to do, in words. Omit to list every tool name."
+                "description": "What you need to do, in words; returns matching tool names and descriptions ranked by relevance."
+            },
+            "regex": {
+                "type": "string",
+                "description": "A case-insensitive regular expression matched against tool names and descriptions; returns only matching names and descriptions."
             },
             "name": {
                 "type": "string",
-                "description": "An exact tool name; returns just that one, with its full argument schema."
+                "description": "An exact tool name; returns just that one, with its full argument schema, and adds it to your tool list."
             },
             "limit": {
                 "type": "integer",
-                "description": "How many tools to describe in full, schema included (default 3, max 5)."
+                "description": "How many matching tools to list with their descriptions (default 10, max 20)."
             }
         }
     })
@@ -51,12 +58,14 @@ pub fn find_tool_schema() -> Value {
 pub const FIND_SKILL: &str = "find_skill";
 
 /// The description both the definition and the tool carry.
-const FIND_SKILL_DESCRIPTION: &str = "Check this before starting work a skill might cover: find a skill by what you need to do. Returns the best matches with their descriptions; read one with load_skill. Call it with no query to list every skill name.";
+const FIND_SKILL_DESCRIPTION: &str = "Check this before starting work a skill might cover: find a skill by what you need to do, by a regular expression, or by its exact name. Query and regex return only matching names and descriptions; read one with load_skill. Pass an exact name to get that skill's metadata.";
 
-/// Most skills one search describes in full.
-const FIND_SKILL_DESCRIBED: usize = 3;
+/// Most matching skills one search lists with their descriptions.
+const FIND_SKILL_LISTED: usize = 10;
+/// The largest `limit` argument one skill search honors.
+const FIND_SKILL_LISTED_MAX: usize = 20;
 /// Most skill names a result lists without describing them.
-const FIND_SKILL_NAMES: usize = 100;
+const FIND_SKILL_NAMES: usize = 80;
 /// The byte budget for one skill search.
 const FIND_SKILL_BUDGET: usize = 2_048;
 
@@ -97,11 +106,19 @@ pub fn find_skill_schema() -> Value {
         "properties": {
             "query": {
                 "type": "string",
-                "description": "What you need to do, in words. Omit to list every skill name."
+                "description": "What you need to do, in words; returns matching skill names and descriptions ranked by relevance."
+            },
+            "regex": {
+                "type": "string",
+                "description": "A case-insensitive regular expression matched against skill names and descriptions; returns only matching names and descriptions."
             },
             "name": {
                 "type": "string",
-                "description": "An exact skill name; returns just that one."
+                "description": "An exact skill name; returns just that one with its metadata."
+            },
+            "limit": {
+                "type": "integer",
+                "description": "How many matching skills to list with their descriptions (default 10, max 20)."
             }
         }
     })
@@ -150,7 +167,7 @@ fn skill_entries(
     entries
 }
 
-/// One skill search: an exact name, a ranked query, or every name.
+/// One skill search: an exact name, a regex, or a ranked query.
 fn search_skills(entries: &[SkillEntry], args: &Value) -> Value {
     if let Some(name) = args.get("name").and_then(Value::as_str) {
         return match entries.iter().find(|entry| entry.metadata.name == name) {
@@ -163,57 +180,106 @@ fn search_skills(entries: &[SkillEntry], args: &Value) -> Value {
                 "skill_dir": entry.dir,
                 "hint": "Call load_skill with this name to read its instructions.",
             }),
-            None => json!({
-                "error": format!("No skill named '{name}'. Search by what you need instead."),
-            }),
+            None => {
+                let near = near_names(
+                    name,
+                    entries.iter().map(|entry| entry.metadata.name.as_str()),
+                );
+                let mut value = json!({
+                    "error": format!("No skill named '{name}'. Search by what you need instead."),
+                });
+                if !near.is_empty() {
+                    value["near_names"] = json!(near);
+                }
+                value
+            }
         };
     }
 
+    let pattern = args
+        .get("regex")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty());
+    let matcher = match pattern {
+        Some(pattern) => match regex::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .build()
+        {
+            Ok(matcher) => Some(matcher),
+            Err(error) => {
+                return json!({
+                    "error": format!("Invalid regex '{pattern}': {error}"),
+                    "hint": "Pass a valid regular expression in regex, or describe the skill in query.",
+                });
+            }
+        },
+        None => None,
+    };
+
     let query = args.get("query").and_then(Value::as_str).unwrap_or("");
-    if query.trim().is_empty() {
-        let names: Vec<&str> = entries
-            .iter()
-            .map(|entry| entry.metadata.name.as_str())
-            .take(FIND_SKILL_NAMES)
-            .collect();
+    if matcher.is_none() && query.trim().is_empty() {
         return json!({
-            "total": entries.len(),
-            "names": names,
-            "hint": "Call find_skill with a query or a name, then load_skill to read one.",
+            "error": "find_skill needs a query, a regex, or a name.",
+            "hint": "Pass {query: \"what you need to do\"} or {regex: \"pattern\"} to return only matching skills.",
         });
     }
 
-    let mut ranked: Vec<(i64, &SkillEntry)> = entries
-        .iter()
-        .map(|entry| {
-            (
-                crate::skills::index::score_metadata(query, &entry.metadata),
-                entry,
-            )
-        })
-        .filter(|(score, _)| *score > 0)
-        .collect();
+    let mut ranked: Vec<(i64, &SkillEntry)> = match &matcher {
+        Some(matcher) => entries
+            .iter()
+            .filter_map(|entry| {
+                let by_name = matcher.is_match(&entry.metadata.name);
+                (by_name || matcher.is_match(&entry.metadata.description))
+                    .then_some((i64::from(by_name), entry))
+            })
+            .collect(),
+        None => {
+            let parsed = Query::new(query);
+            let documents: Vec<(&SkillEntry, SkillText)> = entries
+                .iter()
+                .map(|entry| (entry, SkillText::new(&entry.metadata)))
+                .collect();
+            let texts: Vec<&dyn SearchText> = documents
+                .iter()
+                .map(|(_, text)| text as &dyn SearchText)
+                .collect();
+            let weights = term_weights(&parsed, &texts);
+            let idf = |term: &str| weights.get(term).copied().unwrap_or(1.0);
+            documents
+                .iter()
+                .filter_map(|(entry, text)| {
+                    let value = text.score(&parsed, &idf);
+                    (value > 0).then_some((value, *entry))
+                })
+                .collect()
+        }
+    };
     ranked.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then(a.1.metadata.name.cmp(&b.1.metadata.name))
     });
 
-    let mut described = Vec::new();
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(FIND_SKILL_LISTED)
+        .clamp(1, FIND_SKILL_LISTED_MAX);
+
+    let mut listed = Vec::new();
     let mut spent = 0usize;
-    for (_, entry) in ranked.iter().take(FIND_SKILL_DESCRIBED) {
+    for (_, entry) in ranked.iter().take(limit) {
         spent += entry.metadata.name.len() + entry.metadata.description.len();
-        if spent > FIND_SKILL_BUDGET && !described.is_empty() {
+        if spent > FIND_SKILL_BUDGET && !listed.is_empty() {
             break;
         }
-        described.push(json!({
+        listed.push(json!({
             "name": entry.metadata.name,
             "description": clip(&entry.metadata.description, FIND_DESCRIPTION_CHARS),
-            "version": entry.metadata.version.display(),
-            "category": entry.metadata.category.as_str(),
-            "tags": entry.metadata.tags,
         }));
     }
-    let described_names: Vec<String> = described
+    let listed_names: Vec<String> = listed
         .iter()
         .filter_map(|value| value.get("name").and_then(Value::as_str))
         .map(str::to_string)
@@ -221,16 +287,34 @@ fn search_skills(entries: &[SkillEntry], args: &Value) -> Value {
     let names_only: Vec<&str> = ranked
         .iter()
         .map(|(_, entry)| entry.metadata.name.as_str())
-        .filter(|name| !described_names.iter().any(|described| described == name))
+        .filter(|name| !listed_names.iter().any(|listed| listed == name))
         .take(FIND_SKILL_NAMES)
         .collect();
 
     json!({
         "total": entries.len(),
-        "skills": described,
+        "matched": ranked.len(),
+        "skills": listed,
         "other_names": names_only,
         "hint": "Call load_skill with one of these names to read its instructions.",
     })
+}
+
+/// The registered names a reader's near miss resembles, sorted and bounded.
+fn near_names<'a>(requested: &str, names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let needle = requested.trim().to_ascii_lowercase();
+    if needle.len() <= 2 {
+        return Vec::new();
+    }
+    let mut near: Vec<&'a str> = names
+        .filter(|candidate| {
+            let candidate = candidate.to_ascii_lowercase();
+            candidate.contains(&needle) || needle.contains(candidate.as_str())
+        })
+        .collect();
+    near.sort();
+    near.truncate(8);
+    near
 }
 
 /// The host's withheld-name policy, snapshotted when the search was built.
@@ -283,10 +367,10 @@ struct Catalogue<'a> {
 
 /// What an exact-name lookup found.
 enum Lookup {
-    /// Withheld from the request, with its description and schema.
-    Withheld(String, Value),
+    /// Withheld from the request; the caller asks for its schema explicitly.
+    Withheld(ToolEntry),
     /// Registered, but already in the model's own tool list.
-    Advertised(String, Value),
+    Advertised(ToolEntry),
     /// Not registered at all.
     Missing,
 }
@@ -296,82 +380,58 @@ impl Catalogue<'_> {
         deferred || mcp || self.withheld.matches(name)
     }
 
-    fn entries(&self) -> Vec<ToolEntry> {
-        let mut out: Vec<ToolEntry> = Vec::new();
+    /// Every registered tool as a search ranks it, with whether discovery may
+    /// offer it. No argument schema is built: a search over thousands of tools
+    /// ranks names, descriptions and metadata only.
+    fn scan(&self) -> Vec<(Candidate, bool)> {
+        let mut out: Vec<(Candidate, bool)> = Vec::new();
         for registry in [self.registry, self.live].into_iter().flatten() {
             for (name, tool) in registry.iter() {
-                if !self.is_withheld(name, tool.deferred(), registry.is_mcp_tool(name)) {
-                    continue;
-                }
-                out.push(ToolEntry {
-                    name: name.clone(),
-                    description: tool.description(),
-                    schema: tool.json_schema(),
-                    metadata: tool.metadata().cloned().unwrap_or_default(),
-                });
+                let candidate = Candidate::new(name, tool.description(), tool.metadata());
+                let withheld = self.is_withheld(name, tool.deferred(), registry.is_mcp_tool(name));
+                out.push((candidate, withheld));
             }
-            for name in registry.async_tool_names() {
-                if let Some(tool) = registry.get_async(&name) {
-                    if !self.is_withheld(&name, tool.deferred(), registry.is_mcp_tool(&name)) {
-                        continue;
-                    }
-                    out.push(ToolEntry {
-                        name: name.clone(),
-                        description: tool.description(),
-                        schema: tool.json_schema(),
-                        metadata: tool.metadata().cloned().unwrap_or_default(),
-                    });
-                }
+            for (name, tool) in registry.async_iter() {
+                let candidate = Candidate::new(name, tool.description(), tool.metadata());
+                let withheld = self.is_withheld(name, tool.deferred(), registry.is_mcp_tool(name));
+                out.push((candidate, withheld));
             }
         }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        out.dedup_by(|a, b| a.name == b.name);
+        out.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+        out.dedup_by(|a, b| a.0.name == b.0.name);
         out
     }
 
-    /// Advertised tools that answer the query.
-    fn advertised_matches(&self, query: &str, limit: usize) -> Vec<ToolEntry> {
-        let mut out: Vec<ToolEntry> = Vec::new();
-        for registry in [self.registry, self.live].into_iter().flatten() {
-            for (name, tool) in registry.iter() {
-                if self.is_withheld(name, tool.deferred(), registry.is_mcp_tool(name)) {
-                    continue;
-                }
-                let entry = ToolEntry {
-                    name: name.clone(),
-                    description: tool.description(),
-                    schema: tool.json_schema(),
-                    metadata: tool.metadata().cloned().unwrap_or_default(),
-                };
-                if score(query, &entry) > 0 {
-                    out.push(entry);
-                }
-            }
-            for name in registry.async_tool_names() {
-                if let Some(tool) = registry.get_async(&name) {
-                    if self.is_withheld(&name, tool.deferred(), registry.is_mcp_tool(&name)) {
-                        continue;
-                    }
-                    let entry = ToolEntry {
-                        name: name.clone(),
-                        description: tool.description(),
-                        schema: tool.json_schema(),
-                        metadata: tool.metadata().cloned().unwrap_or_default(),
-                    };
-                    if score(query, &entry) > 0 {
-                        out.push(entry);
-                    }
-                }
-            }
+    /// The withheld tools a search may offer.
+    fn candidates(&self) -> Vec<Candidate> {
+        self.scan()
+            .into_iter()
+            .filter_map(|(candidate, withheld)| withheld.then_some(candidate))
+            .collect()
+    }
+
+    /// Advertised tools that answer the query, best first.
+    fn advertised_matches(&self, query: &str, limit: usize) -> Vec<Candidate> {
+        let query = Query::new(query);
+        if query.is_empty() || limit == 0 {
+            return Vec::new();
         }
-        out.sort_by(|a, b| {
-            score(query, b)
-                .cmp(&score(query, a))
-                .then(a.name.cmp(&b.name))
-        });
-        out.dedup_by(|a, b| a.name == b.name);
-        out.truncate(limit);
-        out
+        let mut scored: Vec<(i64, Candidate)> = self
+            .scan()
+            .into_iter()
+            .filter_map(|(candidate, withheld)| {
+                if withheld {
+                    return None;
+                }
+                let value = candidate.text.score(&query, &|_| 1.0);
+                (value > 0).then_some((value, candidate))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.name.cmp(&b.1.name)));
+        let mut seen = BTreeSet::new();
+        scored.retain(|(_, candidate)| seen.insert(candidate.name.clone()));
+        scored.truncate(limit);
+        scored.into_iter().map(|(_, candidate)| candidate).collect()
     }
 
     /// Every withheld tool's name, sorted.
@@ -383,12 +443,9 @@ impl Catalogue<'_> {
                     out.push(name.clone());
                 }
             }
-            for name in registry.async_tool_names() {
-                let is_withheld = registry.get_async(&name).is_some_and(|tool| {
-                    self.is_withheld(&name, tool.deferred(), registry.is_mcp_tool(&name))
-                });
-                if is_withheld {
-                    out.push(name);
+            for (name, tool) in registry.async_iter() {
+                if self.is_withheld(name, tool.deferred(), registry.is_mcp_tool(name)) {
+                    out.push(name.clone());
                 }
             }
         }
@@ -429,17 +486,35 @@ impl Catalogue<'_> {
         for registry in [self.registry, self.live].into_iter().flatten() {
             let found = registry
                 .get(name)
-                .map(|tool| (tool.deferred(), tool.description(), tool.json_schema()))
+                .map(|tool| {
+                    (
+                        tool.deferred(),
+                        tool.description(),
+                        tool.json_schema(),
+                        tool.metadata().cloned().unwrap_or_default(),
+                    )
+                })
                 .or_else(|| {
-                    registry
-                        .get_async(name)
-                        .map(|tool| (tool.deferred(), tool.description(), tool.json_schema()))
+                    registry.get_async(name).map(|tool| {
+                        (
+                            tool.deferred(),
+                            tool.description(),
+                            tool.json_schema(),
+                            tool.metadata().cloned().unwrap_or_default(),
+                        )
+                    })
                 });
-            if let Some((deferred, description, schema)) = found {
+            if let Some((deferred, description, schema, metadata)) = found {
+                let entry = ToolEntry {
+                    name: name.to_string(),
+                    description,
+                    schema,
+                    metadata,
+                };
                 return if self.is_withheld(name, deferred, registry.is_mcp_tool(name)) {
-                    Lookup::Withheld(description, schema)
+                    Lookup::Withheld(entry)
                 } else {
-                    Lookup::Advertised(description, schema)
+                    Lookup::Advertised(entry)
                 };
             }
         }
@@ -480,37 +555,45 @@ fn search(catalogue: &Catalogue<'_>, args: &Value) -> Value {
             .unwrap_or_else(|| requested.to_string());
         let name = canonical.as_str();
         return match catalogue.get(name) {
-            Lookup::Withheld(description, schema) => json!({
-                "name": name,
-                "description": description,
-                "parameters": schema,
-                "hint": format!(
+            Lookup::Withheld(entry) => {
+                let hint = format!(
                     "Call {name} directly with arguments matching parameters; it is now in your tool list."
-                ),
-            }),
-            Lookup::Advertised(description, schema) => json!({
-                "name": name,
-                "description": description,
-                "parameters": schema,
-                "hint": format!(
+                );
+                json!({
+                    "name": entry.name,
+                    "description": entry.description,
+                    "parameters": entry.schema,
+                    // A declared version is the schema's revision, so a changed
+                    // definition is priced again rather than reusing a stale one.
+                    "version": entry.metadata.version,
+                    // The model keeps calling the surface name; these carry the
+                    // authoritative runtime identity alongside it.
+                    "capability_id": entry.metadata.capability_id,
+                    "capability_version": entry.metadata.capability_version,
+                    "provider": entry.metadata.provider,
+                    "hint": hint,
+                })
+            }
+            Lookup::Advertised(entry) => {
+                let hint = format!(
                     "'{name}' is already in your tool list - call it directly with these arguments."
-                ),
-            }),
+                );
+                json!({
+                    "name": entry.name,
+                    "description": entry.description,
+                    "parameters": entry.schema,
+                    "version": entry.metadata.version,
+                    "capability_id": entry.metadata.capability_id,
+                    "capability_version": entry.metadata.capability_version,
+                    "provider": entry.metadata.provider,
+                    "hint": hint,
+                })
+            }
             Lookup::Missing => {
                 // A near miss is the second wasted round trip: name what does
                 // exist, so the model can correct itself in the same step.
                 let names = catalogue.names();
-                let needle = requested.to_ascii_lowercase();
-                let near: Vec<&str> = names
-                    .iter()
-                    .filter(|candidate| {
-                        let candidate = candidate.to_ascii_lowercase();
-                        needle.len() > 2
-                            && (candidate.contains(&needle) || needle.contains(candidate.as_str()))
-                    })
-                    .map(String::as_str)
-                    .take(8)
-                    .collect();
+                let near = near_names(requested, names.iter().map(String::as_str));
                 if near.is_empty() {
                     json!({
                         "error": format!("No tool named '{requested}'. Search by what you need instead."),
@@ -525,60 +608,85 @@ fn search(catalogue: &Catalogue<'_>, args: &Value) -> Value {
         };
     }
 
-    let entries = catalogue.entries();
+    let pattern = args
+        .get("regex")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty());
+    let matcher = match pattern {
+        Some(pattern) => match regex::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .build()
+        {
+            Ok(matcher) => Some(matcher),
+            Err(error) => {
+                return json!({
+                    "error": format!("Invalid regex '{pattern}': {error}"),
+                    "hint": "Pass a valid regular expression in regex, or describe the tool in query.",
+                });
+            }
+        },
+        None => None,
+    };
+
     let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+    if matcher.is_none() && query.trim().is_empty() {
+        return json!({
+            "error": "find_tool needs a query, a regex, or a name.",
+            "hint": "Pass {query: \"what you need to do\"} or {regex: \"pattern\"} to return only matching tools.",
+        });
+    }
+
+    let candidates = catalogue.candidates();
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
         .map(|n| n as usize)
-        .unwrap_or(FIND_DESCRIBED)
-        .clamp(1, 5);
+        .unwrap_or(FIND_LISTED)
+        .clamp(1, FIND_LISTED_MAX);
 
-    if query.trim().is_empty() {
-        // A listing is the escape hatch when the model cannot name what it
-        // needs: every tool's name, nothing else.
-        let names: Vec<&str> = entries
+    let parsed = Query::new(query);
+    let mut ranked: Vec<(i64, &Candidate)> = match &matcher {
+        Some(matcher) => candidates
             .iter()
-            .map(|entry| entry.name.as_str())
-            .take(FIND_NAMES)
-            .collect();
-        return json!({
-            "total": entries.len(),
-            "names": names,
-            "hint": "Call find_tool with a query or a name to get a tool's arguments; reported tools join your tool list.",
-        });
-    }
-
-    let mut ranked: Vec<(i64, &ToolEntry)> = entries
-        .iter()
-        .map(|entry| (score(query, entry), entry))
-        .filter(|(score, _)| *score > 0)
-        .collect();
+            .filter_map(|candidate| {
+                let by_name = matcher.is_match(&candidate.name);
+                (by_name || matcher.is_match(&candidate.description))
+                    .then_some((i64::from(by_name), candidate))
+            })
+            .collect(),
+        None => {
+            let texts: Vec<&dyn SearchText> = candidates
+                .iter()
+                .map(|candidate| &candidate.text as &dyn SearchText)
+                .collect();
+            let weights = term_weights(&parsed, &texts);
+            let idf = |term: &str| weights.get(term).copied().unwrap_or(1.0);
+            candidates
+                .iter()
+                .filter_map(|candidate| {
+                    let value = candidate.text.score(&parsed, &idf);
+                    (value > 0).then_some((value, candidate))
+                })
+                .collect()
+        }
+    };
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.name.cmp(&b.1.name)));
 
-    let mut described = Vec::new();
+    let mut listed = Vec::new();
     let mut spent = 0usize;
     for (_, entry) in ranked.iter().take(limit) {
-        spent += entry.name.len() + entry.description.len() + entry.schema.to_string().len();
-        if spent > FIND_BUDGET && !described.is_empty() {
+        spent += entry.name.len() + entry.description.len();
+        if spent > FIND_BUDGET && !listed.is_empty() {
             break;
         }
-        described.push(json!({
+        listed.push(json!({
             "name": entry.name,
             "description": clip(&entry.description, FIND_DESCRIPTION_CHARS),
-            "parameters": entry.schema,
-            // A declared version is the schema's revision, so a changed
-            // definition is priced again rather than reusing a stale one.
-            "version": entry.metadata.version,
-            // The model keeps calling the surface name; these carry the
-            // authoritative runtime identity alongside it.
-            "capability_id": entry.metadata.capability_id,
-            "capability_version": entry.metadata.capability_version,
-            "provider": entry.metadata.provider,
         }));
     }
 
-    let described_names: Vec<String> = described
+    let listed_names: Vec<String> = listed
         .iter()
         .filter_map(|value| value.get("name").and_then(Value::as_str))
         .map(str::to_string)
@@ -586,16 +694,17 @@ fn search(catalogue: &Catalogue<'_>, args: &Value) -> Value {
     let names_only: Vec<&str> = ranked
         .iter()
         .map(|(_, entry)| entry.name.as_str())
-        .filter(|name| !described_names.iter().any(|described| described == name))
+        .filter(|name| !listed_names.iter().any(|listed| listed == name))
         .take(FIND_NAMES)
         .collect();
 
     let advertised = catalogue.advertised_matches(query, limit.min(3));
     let mut result = json!({
-        "total": entries.len(),
-        "tools": described,
+        "total": candidates.len(),
+        "matched": ranked.len(),
+        "tools": listed,
         "other_names": names_only,
-        "hint": "Call the reported tools directly by name with args matching parameters. Call find_tool with {name: \"<tool>\"} for the full schema of any name in other_names.",
+        "hint": "Call find_tool with {name: \"<tool>\"} to get a tool's argument schema and add it to your tool list, then call it directly. The same lookup works for any name in other_names.",
     });
     if !advertised.is_empty() {
         result["advertised"] = Value::Array(
@@ -605,7 +714,6 @@ fn search(catalogue: &Catalogue<'_>, args: &Value) -> Value {
                     json!({
                         "name": entry.name,
                         "description": clip(&entry.description, FIND_DESCRIPTION_CHARS),
-                        "parameters": entry.schema,
                         "hint": "Already in your tool list; call it directly.",
                     })
                 })
@@ -630,7 +738,7 @@ fn clip(text: &str, limit: usize) -> String {
     out
 }
 
-/// One withheld tool as discovery sees it.
+/// One withheld tool as an exact-name lookup returns it.
 struct ToolEntry {
     name: String,
     description: String,
@@ -638,61 +746,113 @@ struct ToolEntry {
     metadata: react::tool::ToolMetadata,
 }
 
-/// How well one tool answers the query.
-fn score(query: &str, entry: &ToolEntry) -> i64 {
-    let normalized = query.trim().to_lowercase();
-    if normalized.is_empty() {
-        return 0;
-    }
-    let name = entry.name.to_lowercase();
-    let description = entry.description.to_lowercase();
-    let category = entry
-        .metadata
-        .category
-        .as_deref()
-        .unwrap_or("")
-        .to_lowercase();
-    let tags: Vec<String> = entry
-        .metadata
-        .tags
-        .iter()
-        .map(|tag| tag.to_lowercase())
-        .collect();
-    let intents: Vec<String> = entry
-        .metadata
-        .intents
-        .iter()
-        .map(|intent| intent.to_lowercase())
-        .collect();
-    let mut total = 0i64;
-    if name == normalized {
-        total += 120;
-    } else if name.starts_with(&normalized) {
-        total += 60;
-    }
-    for term in crate::skills::index::terms(query) {
-        if name.contains(&term) {
-            total += 25;
-        }
-        if tags.iter().any(|tag| tag.contains(&term)) {
-            total += 18;
-        }
-        if intents.iter().any(|intent| intent.contains(&term)) {
-            total += 18;
-        }
-        if category.contains(&term) {
-            total += 12;
-        }
-        if description.contains(&term) {
-            total += 6;
+/// One searchable tool without its argument schema: ranking needs only the
+/// name, the description and the metadata.
+struct Candidate {
+    name: String,
+    description: String,
+    text: ToolText,
+}
+
+impl Candidate {
+    fn new(name: &str, description: String, metadata: Option<&react::tool::ToolMetadata>) -> Self {
+        let text = ToolText::new(name, &description, metadata);
+        Self {
+            name: name.to_string(),
+            description,
+            text,
         }
     }
-    total
+}
+
+/// One tool's lowercased searchable fields, folded once per query.
+struct ToolText {
+    name: String,
+    description: String,
+    category: String,
+    tags: Vec<String>,
+    intents: Vec<String>,
+}
+
+impl ToolText {
+    fn new(name: &str, description: &str, metadata: Option<&react::tool::ToolMetadata>) -> Self {
+        Self {
+            name: name.to_lowercase(),
+            description: description.to_lowercase(),
+            category: metadata
+                .and_then(|metadata| metadata.category.as_deref())
+                .unwrap_or("")
+                .to_lowercase(),
+            tags: metadata
+                .map(|metadata| metadata.tags.iter().map(|tag| tag.to_lowercase()).collect())
+                .unwrap_or_default(),
+            intents: metadata
+                .map(|metadata| {
+                    metadata
+                        .intents
+                        .iter()
+                        .map(|intent| intent.to_lowercase())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// How well this tool answers `query`, with `idf` damping common terms.
+    fn score(&self, query: &Query, idf: &impl Fn(&str) -> f64) -> i64 {
+        if query.is_empty() {
+            return 0;
+        }
+        let mut total = 0f64;
+        if self.name == query.normalized() {
+            total += 120.0;
+        } else if self.name.starts_with(query.normalized()) {
+            total += 60.0;
+        }
+        for term in query.terms() {
+            let weight = idf(term);
+            if self.name.contains(term.as_str()) {
+                total += 25.0 * weight;
+            }
+            if self.tags.iter().any(|tag| tag.contains(term.as_str())) {
+                total += 18.0 * weight;
+            }
+            if self
+                .intents
+                .iter()
+                .any(|intent| intent.contains(term.as_str()))
+            {
+                total += 18.0 * weight;
+            }
+            if self.category.contains(term.as_str()) {
+                total += 12.0 * weight;
+            }
+            if self.description.contains(term.as_str()) {
+                total += 6.0 * weight;
+            }
+        }
+        total.round() as i64
+    }
+}
+
+impl SearchText for ToolText {
+    fn carries(&self, term: &str) -> bool {
+        self.name.contains(term)
+            || self.description.contains(term)
+            || self.category.contains(term)
+            || self.tags.iter().any(|tag| tag.contains(term))
+            || self.intents.iter().any(|intent| intent.contains(term))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn score(query: &str, entry: &ToolEntry) -> i64 {
+        ToolText::new(&entry.name, &entry.description, Some(&entry.metadata))
+            .score(&Query::new(query), &|_| 1.0)
+    }
 
     fn entry(name: &str, description: &str) -> ToolEntry {
         entry_with_metadata(name, description, react::tool::ToolMetadata::default())
@@ -823,15 +983,13 @@ mod tests {
 
         let tagged_results = search_skills(&entries, &json!({"query": "deploy"}));
         assert_eq!(tagged_results["skills"][0]["name"], "release");
-        assert_eq!(tagged_results["skills"][0]["tags"][0], "deploy");
-        assert_eq!(tagged_results["skills"][0]["version"], "1.0.0");
 
         let category_results = search_skills(&entries, &json!({"query": "data"}));
         assert_eq!(category_results["skills"][0]["name"], "ops");
     }
 
     #[test]
-    fn a_skill_search_without_words_lists_every_name() {
+    fn a_skill_search_without_a_query_or_regex_returns_an_error() {
         let entries = skill_entries(
             &[
                 skill("alpha", "first", false),
@@ -840,9 +998,63 @@ mod tests {
             None,
         );
         let result = search_skills(&entries, &json!({}));
-        let names = result["names"].as_array().unwrap();
-        assert_eq!(names.len(), 2);
-        assert_eq!(result["total"], 2);
+        assert!(result.get("names").is_none(), "{result}");
+        assert!(result.get("skills").is_none(), "{result}");
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("query"),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn a_skill_regex_returns_only_matching_skills() {
+        let entries = skill_entries(
+            &[
+                skill("git-commit", "Write a commit message", false),
+                skill("git-push", "Push commits to a remote", false),
+                skill("docs", "Write documentation", false),
+            ],
+            None,
+        );
+        let result = search_skills(&entries, &json!({"regex": "^git-"}));
+        let names: Vec<&str> = result["skills"]
+            .as_array()
+            .expect("skills")
+            .iter()
+            .filter_map(|skill| skill["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["git-commit", "git-push"], "{result}");
+        assert!(
+            result["other_names"]
+                .as_array()
+                .expect("other_names")
+                .is_empty(),
+            "unmatched skills are not returned: {result}"
+        );
+        assert!(result["skills"][0].get("version").is_none(), "{result}");
+
+        let by_description = search_skills(&entries, &json!({"regex": "documentation"}));
+        assert_eq!(by_description["skills"][0]["name"], "docs");
+
+        let case_insensitive = search_skills(&entries, &json!({"regex": "GIT-COMMIT"}));
+        assert_eq!(case_insensitive["skills"][0]["name"], "git-commit");
+    }
+
+    #[test]
+    fn an_invalid_skill_regex_returns_an_error() {
+        let entries = skill_entries(&[skill("alpha", "first", false)], None);
+        let result = search_skills(&entries, &json!({"regex": "("}));
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Invalid regex"),
+            "{result}"
+        );
+        assert!(result.get("skills").is_none(), "{result}");
     }
 
     #[test]
@@ -854,12 +1066,12 @@ mod tests {
             ],
             None,
         );
-        let result = search_skills(&entries, &json!({}));
-        let names: Vec<&str> = result["names"]
+        let result = search_skills(&entries, &json!({"regex": "."}));
+        let names: Vec<&str> = result["skills"]
             .as_array()
             .unwrap()
             .iter()
-            .filter_map(|name| name.as_str())
+            .filter_map(|skill| skill["name"].as_str())
             .collect();
         assert_eq!(names, vec!["shared"]);
     }
@@ -908,7 +1120,7 @@ mod tests {
     }
 
     #[test]
-    fn a_search_describes_the_matching_tool_and_names_the_rest() {
+    fn a_search_lists_the_matching_tool_with_name_and_description_only() {
         let registry =
             registry_with(&[("create_issue", "Open a tracker issue"), ("deploy", "Ship")]);
         let catalogue = Catalogue {
@@ -919,11 +1131,10 @@ mod tests {
         let result = search(&catalogue, &json!({"query": "open an issue"}));
         let tools = result["tools"].as_array().unwrap();
         assert_eq!(tools[0]["name"], "create_issue");
-        // A query result carries the schema itself, not a shorthand of it:
-        // the model sends that JSON back in the direct call.
-        assert_eq!(
-            tools[0]["parameters"]["properties"]["x"]["type"],
-            json!("string")
+        assert_eq!(tools[0]["description"], "Open a tracker issue");
+        assert!(
+            tools[0].get("parameters").is_none(),
+            "a search result leaves the schema for the exact-name lookup: {result}"
         );
         // Only tools that matched are listed: an unrelated tool is not
         // offered in the "other names" tail, because nothing recommends it.
@@ -949,7 +1160,16 @@ mod tests {
             live: None,
             withheld: Withheld::default(),
         };
-        let entries = catalogue.entries();
+        let entries: Vec<ToolEntry> = catalogue
+            .candidates()
+            .into_iter()
+            .map(|candidate| ToolEntry {
+                metadata: react::tool::ToolMetadata::default(),
+                name: candidate.name,
+                description: candidate.description,
+                schema: json!({}),
+            })
+            .collect();
         let cases: [(&str, &str); 5] = [
             ("commit changes", "git_commit"),
             ("push commits", "git_push"),
@@ -1015,10 +1235,10 @@ mod tests {
             live: None,
             withheld: Withheld::default(),
         };
-        let result = search(&catalogue, &json!({"query": "design"}));
-        assert_eq!(result["tools"][0]["capability_id"], "extdev/design");
-        assert_eq!(result["tools"][0]["capability_version"], "2.1.0");
-        assert_eq!(result["tools"][0]["provider"], "builtin");
+        let result = search(&catalogue, &json!({"name": "design"}));
+        assert_eq!(result["capability_id"], "extdev/design");
+        assert_eq!(result["capability_version"], "2.1.0");
+        assert_eq!(result["provider"], "builtin");
     }
 
     #[test]
@@ -1033,12 +1253,14 @@ mod tests {
             view,
             Withheld::default(),
         );
-        let listed = find.run(&json!({})).expect("the search runs");
-        let names: Vec<&str> = listed["names"]
+        let listed = find
+            .run(&json!({"regex": "fresh"}))
+            .expect("the search runs");
+        let names: Vec<&str> = listed["tools"]
             .as_array()
-            .expect("names")
+            .expect("tools")
             .iter()
-            .filter_map(Value::as_str)
+            .filter_map(|tool| tool["name"].as_str())
             .collect();
         assert!(names.contains(&"fresh"), "{listed}");
         assert!(!names.contains(&"stale"), "{listed}");
@@ -1199,7 +1421,7 @@ mod tests {
     }
 
     #[test]
-    fn a_search_without_words_lists_names() {
+    fn a_search_without_a_query_or_regex_returns_an_error() {
         let registry = registry_with(&[("alpha", "does alpha"), ("beta", "does beta")]);
         let catalogue = Catalogue {
             registry: Some(&registry),
@@ -1207,8 +1429,82 @@ mod tests {
             withheld: Withheld::default(),
         };
         let result = search(&catalogue, &json!({}));
-        assert_eq!(result["names"].as_array().unwrap().len(), 2);
-        assert_eq!(result["total"], 2);
+        assert!(result.get("names").is_none(), "{result}");
+        assert!(result.get("tools").is_none(), "{result}");
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("query"),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn a_regex_search_returns_only_matching_tools() {
+        let registry = registry_with(&[
+            ("read_file", "Read a UTF-8 text file"),
+            ("write_file", "Write a UTF-8 text file"),
+            ("grep", "Search code with a regular expression"),
+            ("bash", "Run a shell command"),
+        ]);
+        let catalogue = Catalogue {
+            registry: Some(&registry),
+            live: None,
+            withheld: Withheld::default(),
+        };
+        let result = search(&catalogue, &json!({"regex": "^(read|write)_"}));
+        let names: Vec<&str> = result["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["read_file", "write_file"], "{result}");
+        assert!(
+            result["other_names"]
+                .as_array()
+                .expect("other_names")
+                .is_empty(),
+            "unmatched tools are not returned: {result}"
+        );
+
+        let by_description = search(&catalogue, &json!({"regex": "shell"}));
+        let names: Vec<&str> = by_description["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["bash"], "{by_description}");
+
+        let case_insensitive = search(&catalogue, &json!({"regex": "READ_FILE"}));
+        let names: Vec<&str> = case_insensitive["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["read_file"], "{case_insensitive}");
+    }
+
+    #[test]
+    fn an_invalid_regex_returns_an_error() {
+        let registry = registry_with(&[("alpha", "does alpha")]);
+        let catalogue = Catalogue {
+            registry: Some(&registry),
+            live: None,
+            withheld: Withheld::default(),
+        };
+        let result = search(&catalogue, &json!({"regex": "("}));
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Invalid regex"),
+            "{result}"
+        );
+        assert!(result.get("tools").is_none(), "{result}");
     }
 
     #[test]
@@ -1277,11 +1573,11 @@ mod tests {
         );
     }
 
-    /// A shortlisted tool comes back with the JSON Schema the call has to
-    /// match, not a rendering of it: the model sends args field for field, and
-    /// a shorthand drops the nesting, the required list and the defaults.
+    /// The exact-name lookup carries the JSON Schema the call has to match,
+    /// not a rendering of it: the model sends args field for field, and a
+    /// shorthand drops the nesting, the required list and the defaults.
     #[test]
-    fn a_search_returns_the_argument_schema_a_call_has_to_match() {
+    fn an_exact_name_lookup_returns_the_argument_schema_a_call_has_to_match() {
         let mut registry = ToolRegistry::new();
         registry
             .register(Arc::new(FunctionTool::new(
@@ -1305,16 +1601,119 @@ mod tests {
             withheld: Withheld::default(),
         };
 
-        let result = search(&catalogue, &json!({"query": "open an issue"}));
-        let parameters = &result["tools"][0]["parameters"];
+        let query = search(&catalogue, &json!({"query": "open an issue"}));
+        assert!(
+            query["tools"][0].get("parameters").is_none(),
+            "a query lists names and descriptions only: {query}"
+        );
+
+        let result = search(&catalogue, &json!({"name": "create_issue"}));
+        let parameters = &result["parameters"];
         assert_eq!(parameters["required"], json!(["title"]));
         assert_eq!(
             parameters["properties"]["title"]["description"],
             json!("Issue title")
         );
         assert!(
-            result["tools"][0].get("schema").is_none(),
+            result.get("schema").is_none(),
             "the free-form rendering is gone: {result}"
+        );
+    }
+
+    /// A tool that counts how often its argument schema is materialized.
+    struct SchemaCounter {
+        name: String,
+        builds: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::tools::Tool for SchemaCounter {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn description(&self) -> String {
+            format!("Inspect one fleet node {}", self.name)
+        }
+
+        fn json_schema(&self) -> Value {
+            self.builds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            json!({"type": "object", "properties": {"node": {"type": "string"}}})
+        }
+
+        fn run(&self, _input: &Value) -> Result<Value, crate::tools::ToolError> {
+            Ok(json!({"ok": true}))
+        }
+    }
+
+    /// Thousands of tools: a search stays bounded, finds the tool the query
+    /// names, and builds no argument schema it does not return.
+    #[test]
+    fn a_search_over_thousands_of_tools_stays_bounded_and_schema_free() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let builds = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        for index in 0..2_000 {
+            let name = if index == 1_234 {
+                "fleet_restart_node".to_string()
+            } else {
+                format!("fleet_inspect_{index}")
+            };
+            registry
+                .register(Arc::new(SchemaCounter {
+                    name: name.clone(),
+                    builds: Arc::clone(&builds),
+                }))
+                .expect("register");
+            registry.mark_mcp_tool(&name);
+        }
+        let before = builds.load(Ordering::SeqCst);
+        let catalogue = Catalogue {
+            registry: Some(&registry),
+            live: None,
+            withheld: Withheld::default(),
+        };
+
+        let result = search(&catalogue, &json!({"query": "restart a node in the fleet"}));
+        assert_eq!(result["total"], 2_000);
+        assert_eq!(result["tools"][0]["name"], "fleet_restart_node", "{result}");
+        assert!(result["tools"].as_array().expect("tools").len() <= FIND_LISTED);
+        assert!(
+            result.to_string().len() <= FIND_BUDGET + FIND_BUDGET / 2,
+            "the result stays inside its budget: {} bytes",
+            result.to_string().len()
+        );
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            before,
+            "a search builds no schema it does not return"
+        );
+    }
+
+    /// Thousands of skills: the search stays a bounded shortlist and the one
+    /// relevant skill beats thousands sharing only a common word.
+    #[test]
+    fn a_skill_search_over_thousands_stays_bounded() {
+        let mut skills: Vec<crate::skills::SkillContent> = (0..2_000)
+            .map(|index| {
+                skill(
+                    &format!("fleet-deploy-{index}"),
+                    "Deploy a service to the fleet",
+                    false,
+                )
+            })
+            .collect();
+        skills.push(skill("sourdough", "Bake sourdough bread", false));
+        let entries = skill_entries(&skills, None);
+
+        let result = search_skills(&entries, &json!({"query": "fleet bread"}));
+        assert_eq!(result["skills"][0]["name"], "sourdough", "{result}");
+        assert_eq!(result["total"], 2_001);
+        assert!(result["skills"].as_array().expect("skills").len() <= FIND_SKILL_LISTED);
+        assert!(
+            result["other_names"].as_array().expect("other_names").len() <= FIND_SKILL_NAMES,
+            "the tail of names is bounded"
         );
     }
 }

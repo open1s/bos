@@ -3118,8 +3118,7 @@ fn attach_recv_mail_tool(agent: &mut Agent, binding: MailboxBinding) {
                             // a stopped turn, a refused delivery - is still an
                             // answer: waiting on mail that will not come is how
                             // a parent sits on a child that is already done.
-                            answered =
-                                binding.registry.take_undelivered_answers(&binding.own);
+                            answered = binding.registry.take_undelivered_answers(&binding.own);
                             (!drained.is_empty() || !answered.is_empty()).then_some(drained)
                         })
                         .await
@@ -8589,12 +8588,6 @@ mod tests {
     async fn an_installed_extension_reaches_the_turn() {
         let mut settings = bare();
         settings.global.general.capability_registry = true;
-        // A private extension root keeps this build's publication root from
-        // being replaced by sibling tests that build concurrently against the
-        // process-wide host store.
-        settings.save_root = Some(
-            std::env::temp_dir().join(format!("bsh-caps-extension-{}", std::process::id())),
-        );
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../agent/tests/fixtures/extensions/dsh-echo");
         settings
@@ -9717,7 +9710,7 @@ mod tests {
             "the widest prompt is the one with the mail pair"
         );
         assert!(
-            prompt.len() < 21_500,
+            prompt.len() < 18_200,
             "the system prompt rides on every step: {} bytes",
             prompt.len()
         );

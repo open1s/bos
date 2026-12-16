@@ -483,6 +483,32 @@ fn validate_runtime(package: &Package) -> Result<(), String> {
                 .map(|_| ())
                 .map_err(|error| error.to_string())
         }
+        RuntimeKind::Vscode => {
+            let entry = package
+                .manifest
+                .runtime
+                .entry
+                .as_deref()
+                .ok_or_else(|| "runtime.entry is missing".to_string())?;
+            if !package.root.join(entry).is_file() {
+                return Err(format!("runtime.entry {entry} is missing"));
+            }
+            #[cfg(unix)]
+            {
+                ferris_sdk::host_runtime::vscode::VscodeRuntime::new(
+                    &package.manifest,
+                    &package.root,
+                    &std::env::temp_dir().join("bsh-ext-validate-vscode"),
+                    None,
+                )
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+            }
+            #[cfg(not(unix))]
+            {
+                Err("the VS Code runtime needs a Unix host".to_string())
+            }
+        }
         RuntimeKind::Builtin => Err(
             "the builtin runtime is linked into the host; a package may not claim it".to_string(),
         ),
@@ -1562,6 +1588,24 @@ fn command_mock(args: &[String]) -> Result<i32, String> {
                 .map_err(|error| error.to_string())?
                 .with_authorization(std::sync::Arc::clone(&policy), TrustLevel::Local),
             ),
+            RuntimeKind::Vscode => {
+                #[cfg(unix)]
+                {
+                    std::sync::Arc::new(
+                        ferris_sdk::host_runtime::vscode::VscodeRuntime::new(
+                            &package.manifest,
+                            &path,
+                            &data_root,
+                            None,
+                        )
+                        .map_err(|error| error.to_string())?,
+                    )
+                }
+                #[cfg(not(unix))]
+                {
+                    return Err("the VS Code runtime needs a Unix host".to_string());
+                }
+            }
             RuntimeKind::Builtin => {
                 return Err("the built-in runtime has no development mock".to_string());
             }
