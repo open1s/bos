@@ -351,7 +351,7 @@ projection!(view_subagent {
 
 // A message sent: the address it went to, the state of the exchange, and - when
 // the send waited - the answer, which is the field the turn acts on.
-projection!(view_send_mail {
+projection!(view_talk_to {
     "to" => "to": Keep::Always,
     "subagent_id" => "subagent_id": Keep::Always,
     "status" => "status": Keep::Always,
@@ -362,7 +362,7 @@ projection!(view_send_mail {
     "note" => "note": Keep::NonEmpty,
 });
 
-projection!(view_recv_mail {
+projection!(view_listen {
     "address" => "address": Keep::Always,
     "messages" => "messages": Keep::Always,
     "roster" => "roster": Keep::Always,
@@ -493,7 +493,7 @@ pub(crate) const VIEW_TOOLS: &[&str] = &[
     "job_output",
     "list_dir",
     "mcp_gateway",
-    "recv_mail",
+    "listen",
     "patch_surface",
     "present_surface",
     "read_file",
@@ -504,7 +504,7 @@ pub(crate) const VIEW_TOOLS: &[&str] = &[
     "schedule_edit",
     "schedule_list",
     "sed",
-    "send_mail",
+    "talk_to",
     "subagent",
     "surface_catalogue",
     "task_cancel",
@@ -549,7 +549,7 @@ pub(crate) fn view_for(name: &str) -> Option<fn(&Value) -> Value> {
         "job_output" => view_job_output,
         "list_dir" => view_list_dir,
         "mcp_gateway" => view_mcp_gateway,
-        "recv_mail" => view_recv_mail,
+        "listen" => view_listen,
         "patch_surface" => view_patch_surface,
         "present_surface" => view_present_surface,
         "read_file" => view_read_file,
@@ -560,7 +560,7 @@ pub(crate) fn view_for(name: &str) -> Option<fn(&Value) -> Value> {
         "schedule_edit" => view_schedule_mutation,
         "schedule_list" => view_schedule_list,
         "sed" => view_sed,
-        "send_mail" => view_send_mail,
+        "talk_to" => view_talk_to,
         "subagent" => view_subagent,
         "surface_catalogue" => view_surface_catalogue,
         "task_cancel" => view_task_cancel,
@@ -779,7 +779,7 @@ mod tests {
         "job_output",
         "list_dir",
         "mcp_gateway",
-        "recv_mail",
+        "listen",
         "patch_surface",
         "present_surface",
         "read_file",
@@ -790,7 +790,7 @@ mod tests {
         "schedule_edit",
         "schedule_list",
         "sed",
-        "send_mail",
+        "talk_to",
         "subagent",
         "surface_catalogue",
         "task_cancel",
@@ -861,14 +861,14 @@ mod tests {
     #[test]
     fn the_inbox_view_keeps_the_messages_and_how_to_answer_them() {
         let data = model_data(
-            "recv_mail",
+            "listen",
             json!({
                 "address": "session",
                 "messages": [{
                     "id": "p1-7",
                     "from": "sub-1",
                     "reply_to": "sub-1",
-                    "how_to_reply": "Answer with the send_mail tool: send_mail(to: \"sub-1\", in_reply_to: \"p1-7\", message: \"<your answer>\").",
+                    "how_to_reply": "Answer with the talk_to tool: talk_to(to: \"sub-1\", in_reply_to: \"p1-7\", message: \"<your answer>\").",
                     "subject": "where the parser lives",
                     "in_reply_to": null,
                     "text": "the parser is in src/parse.rs",
@@ -889,7 +889,7 @@ mod tests {
         assert!(
             data["messages"][0]["how_to_reply"]
                 .as_str()
-                .is_some_and(|how| how.contains("send_mail")),
+                .is_some_and(|how| how.contains("talk_to")),
             "the answer path reaches the model: {data}"
         );
     }

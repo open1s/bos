@@ -35,9 +35,9 @@ pub(crate) const MCP_GATEWAY: &str = "The mcp tool reaches the configured MCP se
 /// The standing rule for agent-to-agent mail: WHEN to write instead of acting,
 /// and how an answer gets back. It is keyed on the mail tools rather than on
 /// `subagent`, so a child that can only read its inbox still reads it.
-pub(crate) const PEER_MAIL: &str = "## Writing to another agent\n\n`recv_mail` prints your address and the roster you may write to: parent, siblings and the agents you started, all one hop away.\n\nWrite with `send_mail` when the answer needs that agent's own context or its own turn: a second workstream, a part that must run in parallel, work that outlives this turn, or a question only that agent can answer. What this turn can read, grep or run itself, do not mail: a round trip costs a turn and loses context.\n\nMail is never injected into a streaming turn, so say in the message that you expect an answer. Answer the mail you receive with its `how_to_reply` call before the turn ends, and read the inbox with `recv_mail` before finishing a turn you wrote in: the sender cannot see your turn, so an answer left only in your own final reply reaches nobody.";
+pub(crate) const PEER_MAIL: &str = "## Writing to another agent\n\n`listen` prints your address and the roster you may write to: parent, siblings and the agents you started, all one hop away.\n\nWrite with `talk_to` when the answer needs that agent's own context or its own turn: a second workstream, a part that must run in parallel, work that outlives this turn, or a question only that agent can answer. What this turn can read, grep or run itself, do not mail: a round trip costs a turn and loses context.\n\nMail is never injected into a streaming turn, so say in the message that you expect an answer. Answer the mail you receive with its `how_to_reply` call before the turn ends, and read the inbox with `listen` before finishing a turn you wrote in: the sender cannot see your turn, so an answer left only in your own final reply reaches nobody.";
 /// The standing rule appended when the `subagent` tool is registered.
-pub(crate) const SUBAGENT_GUIDANCE: &str = "## Delegating with subagents\n\nStart independent delegations with `subagent` together in one assistant message. Each call returns immediately with a subagent_id; the child keeps running in the background and the parent continues with useful work. Split a job that divides into independent workstreams: a focused deep pass that returns a concise result, or parts that can run in parallel. Do NOT use them for one trivial step or for steps that share tight sequential state with this turn.\n\n1. State a short plan naming the independent parts.\n2. Call subagent once per part with a complete prompt: the intent, goal, relevant paths and context, constraints, expected output format, and what to report. A child has its own context and the same tools; it does not see this conversation unless the prompt contains the needed context.\n3. Run at most three children at once; put additional parts in later waves.\n4. Read the answers with `recv_mail`, then reconcile conflicts and do the final verification yourself. A finished child's answer waits in your inbox, not in your context: do not finish a turn that started subagents before reading it.\n\nA child is not a dead end: `send_mail` writes into the run's inbox and a finished child starts a new turn with it; prefer that over a second child with the same brief. When a child is going the wrong way, `interrupt_agent` stops it and frees its slot, so delegate again with what you learned. Who you may write to, and how an answer reaches you, is the mail rule above.";
+pub(crate) const SUBAGENT_GUIDANCE: &str = "## Delegating with subagents\n\nStart independent delegations with `subagent` together in one assistant message. Each call returns immediately with a subagent_id; the child keeps running in the background and the parent continues with useful work. Split a job that divides into independent workstreams: a focused deep pass that returns a concise result, or parts that can run in parallel. Do NOT use them for one trivial step or for steps that share tight sequential state with this turn.\n\n1. State a short plan naming the independent parts.\n2. Call subagent once per part with a complete prompt: the intent, goal, relevant paths and context, constraints, expected output format, and what to report. A child has its own context and the same tools; it does not see this conversation unless the prompt contains the needed context.\n3. Run at most three children at once; put additional parts in later waves.\n4. Read the answers with `listen`, then reconcile conflicts and do the final verification yourself. A finished child's answer waits in your inbox, not in your context: do not finish a turn that started subagents before reading it.\n\nA child is not a dead end: `talk_to` writes into the run's inbox and a finished child starts a new turn with it; prefer that over a second child with the same brief. When a child is going the wrong way, `interrupt_agent` stops it and frees its slot, so delegate again with what you learned. Who you may write to, and how an answer reaches you, is the mail rule above.";
 /// The ordered per-tool guidance, ending with the subagent rule so a child
 /// that removes that section removes only its own tail.
 pub(crate) const TOOL_GUIDANCE: &[(&str, &str)] = &[
@@ -81,8 +81,8 @@ pub(crate) const KNOWN_TOOLS: &[&str] = &[
     "read_file",
     "read_files",
     "sed",
-    "send_mail",
-    "recv_mail",
+    "talk_to",
+    "listen",
     "interrupt_agent",
     "subagent",
     "update_plan",
@@ -319,7 +319,7 @@ pub(crate) fn append_mail_guidance(agent: &mut Agent) {
         .registry()
         .map(|registry| registry.list())
         .unwrap_or_default();
-    let mail: Vec<&str> = ["send_mail", "recv_mail"]
+    let mail: Vec<&str> = ["talk_to", "listen"]
         .into_iter()
         .filter(|name| names.iter().any(|carried| carried == name))
         .collect();
@@ -641,7 +641,7 @@ mod tests {
     /// mechanics mails what it could have read itself.
     #[test]
     fn the_mail_rule_says_when_to_write_and_when_not_to() {
-        assert!(PEER_MAIL.contains("Write with `send_mail` when"));
+        assert!(PEER_MAIL.contains("Write with `talk_to` when"));
         assert!(PEER_MAIL.contains("a part that must run in parallel"));
         assert!(PEER_MAIL.contains("do not mail"), "{PEER_MAIL}");
         assert!(
@@ -661,7 +661,7 @@ mod tests {
     fn a_mail_only_build_reads_the_peer_rule() {
         let mut agent = Agent::from_config(agent::AgentConfig::default());
         agent.add_tool(std::sync::Arc::new(agent::tools::FunctionTool::new(
-            "recv_mail",
+            "listen",
             "read your own inbox",
             serde_json::json!({"type": "object"}),
             |_args| Ok(serde_json::json!("ok")),
@@ -677,8 +677,8 @@ mod tests {
             agent
                 .required_tools()
                 .iter()
-                .any(|name| name == "recv_mail"),
-            "the rule names recv_mail, so the schema budget keeps it"
+                .any(|name| name == "listen"),
+            "the rule names listen, so the schema budget keeps it"
         );
         assert!(
             !agent.config().system_prompt.contains(SUBAGENT_GUIDANCE),

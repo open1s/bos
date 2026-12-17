@@ -661,7 +661,7 @@ impl SubagentRegistry {
     }
 
     /// Send a settled run's answer to the inbox of the agent that started it,
-    /// so the parent reads it with `recv_mail` even when the child wrote no
+    /// so the parent reads it with `listen` even when the child wrote no
     /// mail itself.
     pub(crate) async fn announce(&self, id: &str) {
         let Some(run) = self.run(id) else {

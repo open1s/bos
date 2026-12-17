@@ -48,10 +48,10 @@ Two things an agent could not do became ordinary: write to another agent and
 read the answer when it wants it, and tune the model its workspace runs on from
 a file in the workspace itself.
 
-- **Every agent has an address, and mail is one call.** `send_mail` writes to a
+- **Every agent has an address, and mail is one call.** `talk_to` writes to a
   parent, a sibling or a child (`to`), quoting the id it answers
-  (`in_reply_to`), and `recv_mail` prints the agent's own address and the roster
-  it may reach before draining the inbox. `send_mail` defaults to
+  (`in_reply_to`), and `listen` prints the agent's own address and the roster
+  it may reach before draining the inbox. `talk_to` defaults to
   `wait_seconds` 0: it delivers, returns the receipt and leaves the answer for a
   later read, so a sender that does not need the reply never blocks. Passing
   `wait_seconds` (up to 300) waits for the answer and returns it as `reply`.
@@ -65,7 +65,7 @@ a file in the workspace itself.
   keeps two installations on one machine apart. `peer:<name>` addresses an
   enrolled federated peer, whose answer is a task read with `federation_await`.
 - **The answer path travels with the message.** Each copy carries `reply_to` and
-  `how_to_reply` - the ready-to-call `send_mail` that answers it, quoting the id
+  `how_to_reply` - the ready-to-call `talk_to` that answers it, quoting the id
   - so an agent rebuilt from its own transcript replies without being told the
   protocol first. A reply is matched by `in_reply_to` and falls back to the
   oldest message from that sender, so a recipient that forgets to quote still
@@ -74,8 +74,8 @@ a file in the workspace itself.
   moment it exists and a quiet recipient costs nothing until the deadline.
 - **Subagents answer through mail.** A child's final message lands in the
   starter's inbox when the run settles - success or failure - and the child's
-  prompt names the parent that started it and `send_mail` as the way back, so
-  the parent reads the answer with `recv_mail`. `subagent_result` is gone and
+  prompt names the parent that started it and `talk_to` as the way back, so
+  the parent reads the answer with `listen`. `subagent_result` is gone and
   the delegation guidance ends with the same instructions. A standing system
   prompt says when writing is worth a turn and when the turn's own read, grep or
   run is not, and it is keyed on the mail tools rather than on `subagent`, so an

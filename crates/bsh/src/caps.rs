@@ -1431,9 +1431,9 @@ fn build_agent_for_session_inner(
                 .unwrap_or_default(),
             crate::context::RuntimeFacts::from_effective(&eff),
             SubagentTools {
-                message: !off_tool("send_mail"),
+                message: !off_tool("talk_to"),
                 interrupt: !off_tool("interrupt_agent"),
-                mailbox: !off_tool("recv_mail"),
+                mailbox: !off_tool("listen"),
             },
         ));
         task_subagents = Some(context.clone());
@@ -1921,6 +1921,7 @@ pub(crate) fn workspace_tool_scope() -> react::tool::admission::InitialToolScope
             "job_kill",
             "job_list",
             "job_output",
+            "listen",
             "list_dir",
             "mcp",
             "patch",
@@ -1931,6 +1932,7 @@ pub(crate) fn workspace_tool_scope() -> react::tool::admission::InitialToolScope
             "run_code",
             "sed",
             "subagent",
+            "talk_to",
             "update_plan",
             "web_search",
             "write_file",
@@ -2205,11 +2207,11 @@ pub(crate) struct SubagentContext {
 /// Which delegation companions a turn carries beside `subagent`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SubagentTools {
-    /// Whether `send_mail` may continue a child's conversation.
+    /// Whether `talk_to` may continue a child's conversation.
     pub(crate) message: bool,
     /// Whether `interrupt_agent` may stop a running child.
     pub(crate) interrupt: bool,
-    /// Whether `recv_mail` may drain this agent's inbox.
+    /// Whether `listen` may drain this agent's inbox.
     pub(crate) mailbox: bool,
 }
 
@@ -2501,9 +2503,9 @@ pub(crate) fn rebuild_child_agent(
                         .is_none_or(|tools| tools.iter().any(|tool| tool == name))
             };
             SubagentTools {
-                message: carries("send_mail"),
+                message: carries("talk_to"),
                 interrupt: carries("interrupt_agent"),
-                mailbox: carries("recv_mail"),
+                mailbox: carries("listen"),
             }
         },
     );
@@ -2606,12 +2608,12 @@ pub(crate) async fn stream_child(
 /// The child gets its own context and never reads the parent's conversation, so
 /// who started it and how to answer are facts only the brief can supply. The
 /// run's final message is delivered to the parent's inbox when it settles;
-/// `send_mail` is how the child reaches the parent before that.
+/// `talk_to` is how the child reaches the parent before that.
 fn child_brief(parent: &str, prompt: &str) -> String {
     format!(
         "{prompt}\n\n[You were started by the agent at address \"{parent}\", which cannot see this turn. \
          Your final message is delivered to its inbox when this turn ends, so make it the answer it \
-         needs. send_mail(to: \"{parent}\", message: \"<your result>\") reaches it sooner, and is how \
+         needs. talk_to(to: \"{parent}\", message: \"<your result>\") reaches it sooner, and is how \
          you ask a question before you are done.]"
     )
 }
@@ -2621,7 +2623,7 @@ pub(crate) fn attach_subagent_tool(agent: &mut Agent, context: Arc<SubagentConte
     let message_context = Arc::clone(&context);
     let tool = agent::tools::AsyncFunctionTool::from_fn(
         "subagent",
-        "Delegate ONE self-contained part of a large job to a focused child agent with its own context; write a complete prompt and run up to three children at once. Returns immediately with a subagent_id; the child keeps running in the background and its answer is delivered to your inbox (read it with recv_mail) when it finishes. Do not use it for a trivial single step or tightly coupled sequential work.",
+        "Delegate ONE self-contained part of a large job to a focused child agent with its own context; write a complete prompt and run up to three children at once. Returns immediately with a subagent_id; the child keeps running in the background and its answer is delivered to your inbox (read it with listen) when it finishes. Do not use it for a trivial single step or tightly coupled sequential work.",
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -2651,7 +2653,7 @@ pub(crate) fn attach_subagent_tool(agent: &mut Agent, context: Arc<SubagentConte
                     "status": "running",
                     "title": title,
                     "note": format!(
-                        "The child runs in the background and its answer is delivered to the inbox of the agent at \"{parent}\" when it finishes; read it with recv_mail before you finish the turn. Its mail address is the subagent_id, so you can also write to it mid-run with send_mail."
+                        "The child runs in the background and its answer is delivered to the inbox of the agent at \"{parent}\" when it finishes; read it with listen before you finish the turn. Its mail address is the subagent_id, so you can also write to it mid-run with talk_to."
                     )
                 }))
             }
@@ -2716,9 +2718,9 @@ pub(crate) struct MailboxBinding {
     title: String,
     /// Whether this agent is a run or the conversation's own turn.
     kind: crate::mailbox::PartyKind,
-    /// Whether `send_mail` is installed.
+    /// Whether `talk_to` is installed.
     send: bool,
-    /// Whether `recv_mail` is installed.
+    /// Whether `listen` is installed.
     read: bool,
 }
 
@@ -2736,10 +2738,10 @@ pub(crate) fn attach_mailbox_tools(
         parent: binding.parent.clone(),
     });
     if binding.send {
-        attach_send_mail_tool(agent, binding.clone(), delegate);
+        attach_talk_to_tool(agent, binding.clone(), delegate);
     }
     if binding.read {
-        attach_recv_mail_tool(agent, binding);
+        attach_listen_tool(agent, binding);
     }
     crate::prompts::append_mail_guidance(agent);
 }
@@ -2753,32 +2755,32 @@ pub(crate) fn attach_mailbox_tools(
 fn reply_instruction(from: &str, id: Option<&str>) -> String {
     match id {
         Some(id) => format!(
-            "Answer with the send_mail tool: send_mail(to: \"{from}\", in_reply_to: \"{id}\", message: \"<your answer>\"). \
+            "Answer with the talk_to tool: talk_to(to: \"{from}\", in_reply_to: \"{id}\", message: \"<your answer>\"). \
              The sender waits on that answer, and a turn that ends without sending it carries nothing back."
         ),
         None => format!(
-            "Answer with the send_mail tool: send_mail(to: \"{from}\", message: \"<your answer>\"). \
+            "Answer with the talk_to tool: talk_to(to: \"{from}\", message: \"<your answer>\"). \
              The sender waits on that answer, and a turn that ends without sending it carries nothing back."
         ),
     }
 }
 
 /// Install the tool that writes into another agent's inbox.
-fn attach_send_mail_tool(
+fn attach_talk_to_tool(
     agent: &mut Agent,
     binding: MailboxBinding,
     delegate: Option<Arc<SubagentContext>>,
 ) {
     let tool = agent::tools::AsyncFunctionTool::from_fn(
-        "send_mail",
-        "Write a message into another agent's inbox: your parent, a sibling, a child you started, or (as peer:<name>) an enrolled BSH peer. Use it when the answer needs that agent's own context or its own turn, not for what this turn can read itself. The result carries the message id, which you quote as in_reply_to when you answer mail from your own inbox - the way a reply names what it answers. The copy the recipient gets names that same answer path - your address, this id, and the send_mail call that carries the answer back - so a recipient that follows its mail answers you instead of ending its turn with nothing sent. A local recipient reads it with the recv_mail tool; a finished child of yours starts a new turn with it instead, rebuilt from its own transcript. The recipient cannot see this conversation, so the message must carry its own context. Pass wait_seconds to get the answer back in this one call instead of reading your inbox afterwards.",
+        "talk_to",
+        "Write a message into another agent's inbox: your parent, a sibling, a child you started, or (as peer:<name>) an enrolled BSH peer. Use it when the answer needs that agent's own context or its own turn, not for what this turn can read itself. The result carries the message id, which you quote as in_reply_to when you answer mail from your own inbox - the way a reply names what it answers. The copy the recipient gets names that same answer path - your address, this id, and the talk_to call that carries the answer back - so a recipient that follows its mail answers you instead of ending its turn with nothing sent. A local recipient reads it with the listen tool; a finished child of yours starts a new turn with it instead, rebuilt from its own transcript. The recipient cannot see this conversation, so the message must carry its own context. Pass wait_seconds to get the answer back in this one call instead of reading your inbox afterwards.",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "to": { "type": "string", "description": "An address: your parent's, a sibling's or child's run id, or peer:<name> for a federated peer. recv_mail lists every address you can reach." },
+                "to": { "type": "string", "description": "An address: your parent's, a sibling's or child's run id, or peer:<name> for a federated peer. listen lists every address you can reach." },
                 "message": { "type": "string", "description": "The message, with the context the recipient needs to act on it." },
                 "subject": { "type": "string", "description": "A one-line summary the recipient sees before the body; keep the body self-contained regardless." },
-                "in_reply_to": { "type": "string", "description": "The id of the message you are answering, as recv_mail reported it. It lets the sender match your answer to its question without reading its inbox for it." },
+                "in_reply_to": { "type": "string", "description": "The id of the message you are answering, as listen reported it. It lets the sender match your answer to its question without reading its inbox for it." },
                 "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 300, "description": "Block up to this long for the answer and return it as `reply`: the message the recipient writes back, the result of the turn a finished child starts with this message, or a peer's settled task. 0 sends and returns at once." }
             },
             "required": ["to", "message"]
@@ -2801,7 +2803,7 @@ fn attach_send_mail_tool(
                     .to_string();
                 if to.is_empty() {
                     return Err(ToolError::InvalidInput(
-                        "to is required; the recv_mail tool lists every address this agent can reach"
+                        "to is required; the listen tool lists every address this agent can reach"
                             .to_string(),
                     ));
                 }
@@ -2877,12 +2879,12 @@ fn attach_send_mail_tool(
                 // another conversation is indistinguishable from an unknown one.
                 let Some(party) = binding.registry.mailbox().party(&to) else {
                     return Err(ToolError::InvalidInput(format!(
-                        "no address {to:?}; the recv_mail tool lists the addresses you can reach"
+                        "no address {to:?}; the listen tool lists the addresses you can reach"
                     )));
                 };
                 if party.session != binding.session {
                     return Err(ToolError::InvalidInput(format!(
-                        "no address {to:?}; the recv_mail tool lists the addresses you can reach"
+                        "no address {to:?}; the listen tool lists the addresses you can reach"
                     )));
                 }
                 if to == binding.own {
@@ -2915,7 +2917,7 @@ fn attach_send_mail_tool(
                     });
                     if wait == 0 {
                         payload["note"] = serde_json::Value::String(
-                            "The message waits in the recipient's inbox until it calls the recv_mail tool; nothing is injected into a running turn. Its copy carries how_to_reply - your address and this id - so keep the id: an answer quoting it is matched to this message. Pass wait_seconds to get the answer in this call."
+                            "The message waits in the recipient's inbox until it calls the listen tool; nothing is injected into a running turn. Its copy carries how_to_reply - your address and this id - so keep the id: an answer quoting it is matched to this message. Pass wait_seconds to get the answer in this call."
                                 .to_string(),
                         );
                         return Ok(payload);
@@ -2925,7 +2927,7 @@ fn attach_send_mail_tool(
                         &mut payload,
                         await_answer(&binding.registry, &binding.own, &to, &sent, wait).await,
                         format!(
-                            "No answer within {wait}s. The message is in the inbox, and its copy carries how_to_reply, so a running child answers when it reads it with `recv_mail`; sending again after its turn ends starts a new one. A run's own answer also lands in your inbox when it settles."
+                            "No answer within {wait}s. The message is in the inbox, and its copy carries how_to_reply, so a running child answers when it reads it with `listen`; sending again after its turn ends starts a new one. A run's own answer also lands in your inbox when it settles."
                         ),
                     );
                     Ok(payload)
@@ -2962,7 +2964,7 @@ fn attach_send_mail_tool(
                         return Ok(serde_json::json!({
                             "to": to,
                             "status": "queued",
-                            "note": "The child started a turn while this call was made; the message - with the send_mail call that answers it - starts the next one. Its answer lands in your inbox; read it with recv_mail."
+                            "note": "The child started a turn while this call was made; the message - with the talk_to call that answers it - starts the next one. Its answer lands in your inbox; read it with listen."
                         }));
                     }
                     return deliver().await;
@@ -2974,7 +2976,7 @@ fn attach_send_mail_tool(
                     return Ok(serde_json::json!({
                         "to": to,
                         "status": "started",
-                        "note": "The child is answering in the background; its prompt names the send_mail call that answers you. Pass wait_seconds to get its answer here, or read it with recv_mail before you finish the turn."
+                        "note": "The child is answering in the background; its prompt names the talk_to call that answers you. Pass wait_seconds to get its answer here, or read it with listen before you finish the turn."
                     }));
                 }
                 let mut payload = serde_json::json!({
@@ -2985,7 +2987,7 @@ fn attach_send_mail_tool(
                     &mut payload,
                     await_answer(&context.registry, &binding.own, &to, "", wait).await,
                     format!(
-                        "The child is still running after {wait}s; its answer lands in your inbox when it settles - read it with recv_mail before you finish the turn."
+                        "The child is still running after {wait}s; its answer lands in your inbox when it settles - read it with listen before you finish the turn."
                     ),
                 );
                 Ok(payload)
@@ -2993,9 +2995,9 @@ fn attach_send_mail_tool(
         },
     );
     if let Err(error) = agent.try_add_async_tool(crate::tool_view::wrap_async(Arc::new(
-        DeclaredAsyncTool::new(Arc::new(tool), declare("send_mail")),
+        DeclaredAsyncTool::new(Arc::new(tool), declare("talk_to")),
     ))) {
-        warn!("send_mail tool was not registered: {error}");
+        warn!("talk_to tool was not registered: {error}");
     }
 }
 
@@ -3086,10 +3088,10 @@ fn record_exchange(payload: &mut serde_json::Value, exchange: Option<Exchange>, 
 }
 
 /// Install the tool that reads this agent's own inbox.
-fn attach_recv_mail_tool(agent: &mut Agent, binding: MailboxBinding) {
+fn attach_listen_tool(agent: &mut Agent, binding: MailboxBinding) {
     let tool = agent::tools::AsyncFunctionTool::from_fn(
-        "recv_mail",
-        "Read your own inbox: every message other agents sent you, plus your own address and the roster of addresses you can write to. Each message carries reply_to (the sender's address), its id, and how_to_reply - the exact send_mail call that answers it. wait_seconds (0-300) waits for the first one and returns the moment it is delivered. Reading drains the inbox - nothing is injected into a running turn. A message that arrived because someone else waited on it must be answered with that send_mail call before your turn ends: the sender cannot see your turn, so an answer you only write into your own reply reaches nobody.",
+        "listen",
+        "Read your own inbox: every message other agents sent you, plus your own address and the roster of addresses you can write to. Each message carries reply_to (the sender's address), its id, and how_to_reply - the exact talk_to call that answers it. wait_seconds (0-300) waits for the first one and returns the moment it is delivered. Reading drains the inbox - nothing is injected into a running turn. A message that arrived because someone else waited on it must be answered with that talk_to call before your turn ends: the sender cannot see your turn, so an answer you only write into your own reply reaches nobody.",
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -3216,9 +3218,9 @@ fn attach_recv_mail_tool(agent: &mut Agent, binding: MailboxBinding) {
         },
     );
     if let Err(error) = agent.try_add_async_tool(crate::tool_view::wrap_async(Arc::new(
-        DeclaredAsyncTool::new(Arc::new(tool), declare("recv_mail")),
+        DeclaredAsyncTool::new(Arc::new(tool), declare("listen")),
     ))) {
-        warn!("recv_mail tool was not registered: {error}");
+        warn!("listen tool was not registered: {error}");
     }
 }
 
@@ -3247,11 +3249,11 @@ async fn continue_child(
 fn attach_subagent_interrupt_tool(agent: &mut Agent, context: Arc<SubagentContext>) {
     let tool = agent::tools::AsyncFunctionTool::from_fn(
         "interrupt_agent",
-        "Stop a running subagent. The child's turn is aborted and its slot is released; the run is marked failed with 'interrupted by the parent turn', and any prompts queued behind it are dropped. A run that already settled is reported unchanged, not stopped. Use it when a child is clearly going the wrong way; continue the same child with send_mail, or delegate again with a corrected prompt.",
+        "Stop a running subagent. The child's turn is aborted and its slot is released; the run is marked failed with 'interrupted by the parent turn', and any prompts queued behind it are dropped. A run that already settled is reported unchanged, not stopped. Use it when a child is clearly going the wrong way; continue the same child with talk_to, or delegate again with a corrected prompt.",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "subagent_id": { "type": "string", "description": "The id the subagent tool returned; recv_mail prints the roster of the agents you can reach." }
+                "subagent_id": { "type": "string", "description": "The id the subagent tool returned; listen prints the roster of the agents you can reach." }
             },
             "required": ["subagent_id"]
         }),
@@ -3266,18 +3268,18 @@ fn attach_subagent_interrupt_tool(agent: &mut Agent, context: Arc<SubagentContex
                     .to_string();
                 if id.is_empty() {
                     return Err(ToolError::InvalidInput(
-                        "subagent_id is required; recv_mail prints the roster of the agents you can reach"
+                        "subagent_id is required; listen prints the roster of the agents you can reach"
                             .to_string(),
                     ));
                 }
                 let Some(run) = context.registry.run(&id) else {
                     return Err(ToolError::InvalidInput(format!(
-                        "no subagent run '{id}'; recv_mail prints the roster of the agents you can reach"
+                        "no subagent run '{id}'; listen prints the roster of the agents you can reach"
                     )));
                 };
                 if run.session != context.session {
                     return Err(ToolError::InvalidInput(format!(
-                        "no subagent run '{id}'; recv_mail prints the roster of the agents you can reach"
+                        "no subagent run '{id}'; listen prints the roster of the agents you can reach"
                     )));
                 }
                 if !run.status.is_running() {
@@ -3285,7 +3287,7 @@ fn attach_subagent_interrupt_tool(agent: &mut Agent, context: Arc<SubagentContex
                         "subagent_id": id,
                         "interrupted": false,
                         "status": run.status.as_str(),
-                        "note": "The run already settled; its answer is in your inbox - read it with recv_mail."
+                        "note": "The run already settled; its answer is in your inbox - read it with listen."
                     }));
                 }
                 if !run.hosted_locally() {
@@ -3301,7 +3303,7 @@ fn attach_subagent_interrupt_tool(agent: &mut Agent, context: Arc<SubagentContex
                             "subagent_id": id,
                             "interrupted": false,
                             "status": now.status.as_str(),
-                            "note": "The run settled before it could be stopped; its answer is in your inbox - read it with recv_mail."
+                            "note": "The run settled before it could be stopped; its answer is in your inbox - read it with listen."
                         }));
                     }
                     return Err(ToolError::Failed(format!(
@@ -3312,7 +3314,7 @@ fn attach_subagent_interrupt_tool(agent: &mut Agent, context: Arc<SubagentContex
                     "subagent_id": id,
                     "interrupted": true,
                     "status": "failed",
-                    "note": "The child's turn was stopped and its slot released. Continue the same child with send_mail (it is rebuilt from its transcript), or start a new subagent if the work needs a fresh context."
+                    "note": "The child's turn was stopped and its slot released. Continue the same child with talk_to (it is rebuilt from its transcript), or start a new subagent if the work needs a fresh context."
                 }))
             }
         },
@@ -9680,9 +9682,45 @@ mod tests {
             agent
                 .required_tools()
                 .iter()
-                .any(|name| name == "recv_mail"),
+                .any(|name| name == "listen"),
             "the rule names the mail tools, so the schema budget keeps them"
         );
+    }
+
+    /// The mail pair is a direct tool: an agent carrying both advertises them
+    /// in its initial request, not behind a `find_tool` reveal.
+    #[test]
+    fn a_work_turn_advertises_the_mail_pair_directly() {
+        use std::sync::Arc;
+        let registry = Arc::new(crate::subagent::SubagentRegistry::default());
+        let mut agent = agent::Agent::from_config(agent::AgentConfig::default());
+        super::attach_mailbox_tools(
+            &mut agent,
+            super::MailboxBinding {
+                registry,
+                session: "direct-session".to_string(),
+                own: "direct-session".to_string(),
+                parent: String::new(),
+                title: "session".to_string(),
+                kind: crate::mailbox::PartyKind::Root,
+                send: true,
+                read: true,
+            },
+            None,
+        );
+        agent.set_initial_tool_scope(super::workspace_tool_scope());
+        agent.set_action_intent(react::llm::ActionIntent::Action);
+        let names: Vec<String> = agent
+            .model_tools()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        for core in ["talk_to", "listen"] {
+            assert!(
+                names.iter().any(|name| name == core),
+                "{core} is advertised without discovery: {names:?}"
+            );
+        }
     }
 
     /// The system prompt rides on EVERY step of EVERY turn, so its size is a
@@ -15929,7 +15967,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
     }
 
     /// A settled run answers into the inbox of the agent that started it, so
-    /// the parent reads the child's final message with `recv_mail`.
+    /// the parent reads the child's final message with `listen`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_settled_run_answers_into_its_parents_inbox() {
         let registry = crate::subagent::SubagentRegistry::default();
@@ -15950,10 +15988,10 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         assert_eq!(inbox[0].text, "the answer");
     }
 
-    /// `send_mail` writes into the recipient's inbox rather than into its
+    /// `talk_to` writes into the recipient's inbox rather than into its
     /// running turn, refuses an address it cannot reach, and RESUMES a settled
     /// or stopped run by rebuilding its child from the rows the run produced.
-    /// `recv_mail` is what makes the inbox readable, and the roster it prints is
+    /// `listen` is what makes the inbox readable, and the roster it prints is
     /// how a reply is addressed.
     #[test]
     fn a_stopped_run_reads_as_an_answer_in_its_parents_inbox() {
@@ -15983,8 +16021,8 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             .agent
             .registry()
             .expect("registry")
-            .get_async("recv_mail")
-            .expect("recv_mail is attached to a readable turn");
+            .get_async("listen")
+            .expect("listen is attached to a readable turn");
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
             let id = registry
@@ -16018,7 +16056,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 messages[0]["how_to_reply"]
                     .as_str()
                     .expect("how_to_reply")
-                    .contains(&format!("send_mail(to: \"{id}\"")),
+                    .contains(&format!("talk_to(to: \"{id}\"")),
                 "the answer path still names the run: {inbox}"
             );
             let again = read
@@ -16033,13 +16071,13 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         });
     }
 
-    /// `send_mail` writes into the recipient's inbox rather than into its
+    /// `talk_to` writes into the recipient's inbox rather than into its
     /// running turn, refuses an address it cannot reach, and RESUMES a settled
     /// or stopped run by rebuilding its child from the rows the run produced.
-    /// `recv_mail` is what makes the inbox readable, and the roster it prints is
+    /// `listen` is what makes the inbox readable, and the roster it prints is
     /// how a reply is addressed.
     #[test]
-    fn send_mail_delivers_to_an_inbox_and_resumes_a_settled_run() {
+    fn talk_to_delivers_to_an_inbox_and_resumes_a_settled_run() {
         use std::sync::Arc;
         let registry = Arc::new(crate::subagent::SubagentRegistry::default());
         let mut settings = bare();
@@ -16066,8 +16104,8 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             .agent
             .registry()
             .expect("registry")
-            .get_async("send_mail")
-            .expect("send_mail is attached to a writable turn");
+            .get_async("talk_to")
+            .expect("talk_to is attached to a writable turn");
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
             let id = registry
@@ -16151,7 +16189,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 .expect("the resumed prompt is a row");
             assert!(row.starts_with("again\n\n"), "{row}");
             assert!(
-                row.contains("send_mail(to: \"inbox-session\""),
+                row.contains("talk_to(to: \"inbox-session\""),
                 "the call that answers the sender rides in the prompt: {row}"
             );
 
@@ -16171,8 +16209,8 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 .agent
                 .registry()
                 .expect("registry")
-                .get_async("recv_mail")
-                .expect("recv_mail rides the same turn as send_mail")
+                .get_async("listen")
+                .expect("listen rides the same turn as talk_to")
                 .run(&serde_json::json!({}))
                 .await
                 .expect("the inbox answers");
@@ -16186,7 +16224,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 .as_str()
                 .expect("every message names the call that answers it");
             assert!(
-                how.contains("send_mail(to: \"child-7\"") && how.contains(&receipt.id),
+                how.contains("talk_to(to: \"child-7\"") && how.contains(&receipt.id),
                 "the answer path names the sender and this message: {how}"
             );
             assert_eq!(read["messages"][0]["subject"], "where the parser lives");
@@ -16204,7 +16242,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 .agent
                 .registry()
                 .expect("registry")
-                .get_async("recv_mail")
+                .get_async("listen")
                 .expect("messages")
                 .run(&serde_json::json!({}))
                 .await
@@ -16233,7 +16271,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             "the address that started the run: {brief}"
         );
         assert!(
-            brief.contains("send_mail(to: \"session-7\", message: \"<your result>\")"),
+            brief.contains("talk_to(to: \"session-7\", message: \"<your result>\")"),
             "the exact call that answers the parent: {brief}"
         );
         assert!(
@@ -16290,7 +16328,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                     .expect("the mailbox tool")
                     .clone()
             };
-            let asked = tool(&root, "send_mail")
+            let asked = tool(&root, "talk_to")
                 .run(&serde_json::json!({
                     "to": child_id.clone(),
                     "message": "where is the parser?"
@@ -16299,7 +16337,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 .expect("the request is delivered");
             assert_eq!(asked["status"], "delivered");
 
-            let received = tool(&child, "recv_mail")
+            let received = tool(&child, "listen")
                 .run(&serde_json::json!({}))
                 .await
                 .expect("the child reads its inbox");
@@ -16310,7 +16348,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             assert_eq!(from, "reply-session", "the request says where to answer");
             assert_eq!(received["messages"][0]["text"], "where is the parser?");
 
-            let answered = tool(&child, "send_mail")
+            let answered = tool(&child, "talk_to")
                 .run(&serde_json::json!({
                     "to": from,
                     "message": "the parser is in src/parse.rs"
@@ -16319,7 +16357,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 .expect("the reply is delivered to the from address");
             assert_eq!(answered["status"], "delivered");
 
-            let reply = tool(&root, "recv_mail")
+            let reply = tool(&root, "listen")
                 .run(&serde_json::json!({}))
                 .await
                 .expect("the root reads its inbox");
@@ -16331,11 +16369,11 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         });
     }
 
-    /// Getting an answer is one call: `send_mail` with `wait_seconds` returns
+    /// Getting an answer is one call: `talk_to` with `wait_seconds` returns
     /// the reply the recipient writes back, and takes it out of the inbox so a
-    /// later `recv_mail` does not read the answer twice.
+    /// later `listen` does not read the answer twice.
     #[test]
-    fn send_mail_returns_the_answer_in_the_same_call() {
+    fn talk_to_returns_the_answer_in_the_same_call() {
         use std::sync::Arc;
         let registry = Arc::new(crate::subagent::SubagentRegistry::default());
         let mut settings = bare();
@@ -16362,8 +16400,8 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             .agent
             .registry()
             .expect("registry")
-            .get_async("send_mail")
-            .expect("send_mail is attached to a writable turn");
+            .get_async("talk_to")
+            .expect("talk_to is attached to a writable turn");
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
             let id = registry
@@ -16577,12 +16615,12 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         let send = child
             .registry()
             .expect("registry")
-            .get_async("send_mail")
+            .get_async("talk_to")
             .expect("a child carries the send tool");
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
             // The root's own turn is what opens the parent party in production;
-            // here it is open already, as `attach_send_mail_tool` leaves it.
+            // here it is open already, as `attach_talk_to_tool` leaves it.
             let sent = send
                 .run(&serde_json::json!({ "to": "session", "message": "the parser is in src/parse.rs" }))
                 .await

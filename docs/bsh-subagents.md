@@ -49,39 +49,39 @@ The subagent tool does NOT wait for the child. It returns immediately with a
 `subagent_id` and `status: "running"`, and the child is detached on the runner's
 Tokio runtime, so the parent turn keeps working while it runs. The child's final
 message is delivered to the inbox of the agent that started it when the run
-settles - success or failure - so the parent reads the answer with `recv_mail`,
-and a `send_mail` that passed `wait_seconds` returns it in that call. The child's
-prompt says the same, and names `send_mail` as the way to reach the parent
+settles - success or failure - so the parent reads the answer with `listen`,
+and a `talk_to` that passed `wait_seconds` returns it in that call. The child's
+prompt says the same, and names `talk_to` as the way to reach the parent
 before it finishes. The full result and the child transcript stay in the run
 registry and the subagent menu.
 
 Every parent turn also carries the roster, not only the tool results: a
 `subagents` context block lists this conversation's runs with their id, title,
 state and elapsed time, and says what each state means - read a done run's
-answer with `recv_mail`, read a failed run's error there, expect a running run
-to report with `send_mail` or to settle. It is a live projection like the plan:
+answer with `listen`, read a failed run's error there, expect a running run
+to report with `talk_to` or to settle. It is a live projection like the plan:
 the next turn's roster replaces the previous row instead of stacking, and
-`recv_mail`'s own roster rows carry the same `status` and `elapsed_ms`. A waiting
+`listen`'s own roster rows carry the same `status` and `elapsed_ms`. A waiting
 parent therefore knows whether a child is running, done or failed without
 spending a call, and the menu and the model read one registry.
 
-A child is not a dead end once it starts: `send_mail` continues it. A message
+A child is not a dead end once it starts: `talk_to` continues it. A message
 to a running child lands in that run's inbox - the same non-injection rule a
-streaming turn follows - so the child reads it when it next calls `recv_mail`.
+streaming turn follows - so the child reads it when it next calls `listen`.
 On a settled, stopped or restored child the message instead starts a new turn:
 it reopens the run and continues the SAME conversation, with the child rebuilt
 from the rows it produced (a stop drops its process, a restart never had one)
 and seeded with them. Stopping a child is therefore not a dead end either;
 delegate again only when the work needs a fresh context.
 
-An exchange is one call only when the sender says so: `send_mail` defaults to
+An exchange is one call only when the sender says so: `talk_to` defaults to
 `wait_seconds` 0, which sends, returns the delivery status and leaves the answer
-for a later `recv_mail` read - a sender that does not need the reply never spends
+for a later `listen` read - a sender that does not need the reply never spends
 the round trip. Passing `wait_seconds` (up to 300) waits and returns the answer
 as `reply` instead. What counts as the answer depends on the address - the
 mail a party writes back, the result a run settles with (or its error, reported
 as `failed`), or a peer's settled task - and taking it removes it from the
-inbox, so a later `recv_mail` does not read it twice. A wait that runs out says
+inbox, so a later `listen` does not read it twice. A wait that runs out says
 so and leaves the message in place; it never hides a recipient that already
 failed.
 
@@ -106,11 +106,11 @@ An envelope carries `id`, `from`, `subject`, `text`, `in_reply_to` and `at_ms`.
 handle both sides quote: `deliver` returns it as a receipt, so the sender knows
 which message it is waiting on, and the recipient passes it as `in_reply_to`
 when it answers. What the recipient reads also carries `reply_to` and
-`how_to_reply`, the ready-to-call `send_mail` that answers this message, and a
-finished child resumed through `send_mail` gets the same instruction inside its
+`how_to_reply`, the ready-to-call `talk_to` that answers this message, and a
+finished child resumed through `talk_to` gets the same instruction inside its
 prompt - the answer path travels with the message, so an agent rebuilt from its
 own transcript can reply without being told the protocol first. A reply is thus
-a normal `send_mail` with `to` set to the `from` it just read, plus the id it
+a normal `talk_to` with `to` set to the `from` it just read, plus the id it
 quotes; nothing is inferred from `parent` or the roster, which only say who else
 exists. A wait matches the answer by `in_reply_to` first and falls back to the
 oldest message from that sender, so a recipient that forgets to quote still
@@ -123,7 +123,7 @@ a settled run's answer fires it again after the delivery - so a waiter woken by
 a settle finds the answer in its inbox instead of reading an empty one. The wait
 itself does not depend on the child having written anything: a run that settles
 with a result answers a `wait_seconds` wait even when it never called
-`send_mail`, which is the case that used to run a sender to its deadline. A
+`talk_to`, which is the case that used to run a sender to its deadline. A
 waiting reader registers on the signal and then reads, so a
 delivery that lands between the read and the wait wakes it instead of being
 missed, and an answer is read the moment it exists - no 200 ms tick, no busy
@@ -247,7 +247,7 @@ a backend only where the answers differ:
 Everything that used to assume a local child asks `hosted_locally()` first: the
 registry refuses to queue or reopen a follow-up on an external run, `interrupt`
 reports "not stopped here" instead of claiming a stop it did not make, and
-`send_mail`/`interrupt_agent` say so instead of rebuilding a local child over
+`talk_to`/`interrupt_agent` say so instead of rebuilding a local child over
 a transcript BSH only mirrors, and the composer refuses the prompt with its own
 notice rather than the generic "still running" one. Until the ACP Client lands,
 nothing creates an external run; a save that names one still restores and still
@@ -271,7 +271,7 @@ restart cannot collide with an earlier child's file.
 
 A follow-up uses the live child Agent while it exists. After a restart the
 registry restores only the transcript, so the first prompt rebuilds the child
-from its saved Session (see the rebuild note above; the model's `send_mail`
+from its saved Session (see the rebuild note above; the model's `talk_to`
 rebuilds from the run's own rows on the same principle). The registry no longer
 evicts settled runs, so a child stays continuable for the life of the process,
 and a stopped run is continuable too: the stop drops its process, not its
