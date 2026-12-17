@@ -22225,6 +22225,54 @@ fn a_file_step_opens_in_the_right_panel_editor(cx: &mut TestAppContext) {
     );
     assert_eq!(files, 1, "with the file opened as a tab");
 }
+
+/// An extension's `vscode.open` request opens the workspace file as a Files tab,
+/// while a request outside the workspace is skipped instead of creating a bogus tab.
+#[gpui::test]
+fn an_extension_file_open_lands_in_the_files_pane(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let mut state = state_with_turns("extension-open", 1);
+        tests_pin_reference_defaults(&mut state);
+        let root = state.workspace_root().expect("a workspace root");
+        std::fs::write(root.join("extension-open.txt"), "hello\n").expect("a file");
+        let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+        Harness { shell }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+
+    crate::extension::push_editor_open(ferris_sdk::host_runtime::editor::EditorOpen {
+        path: "extension-open.txt".to_string(),
+        in_workspace: true,
+    });
+    crate::extension::push_editor_open(ferris_sdk::host_runtime::editor::EditorOpen {
+        path: "/outside/extension-open.txt".to_string(),
+        in_workspace: false,
+    });
+    cx.update(|window, cx| {
+        shell.update(cx, |this, cx| this.open_extension_opens(window, cx));
+    });
+
+    let (open, tab, rels, error) = cx.update(|_, cx| {
+        let shell = shell.read(cx);
+        (
+            shell.right.open,
+            shell.right.tab,
+            shell
+                .files
+                .tabs
+                .iter()
+                .map(|tab| tab.rel.clone())
+                .collect::<Vec<_>>(),
+            shell.files.error.clone(),
+        )
+    });
+    assert!(open, "the panel is revealed");
+    assert_eq!(tab, Some(RightTab::Files), "on the files pane");
+    assert_eq!(rels, vec![std::path::PathBuf::from("extension-open.txt")]);
+    assert_eq!(error, None, "the workspace file resolves: {error:?}");
+}
 /// A pinned comment marks its line, and the reader reads it in the thread
 /// panel under the code instead of in a card over the line it is about.
 #[gpui::test]

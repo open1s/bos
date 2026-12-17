@@ -656,7 +656,10 @@ impl WebviewHost {
             None => Vec::new(),
         };
         if std::env::var_os("FERRIS_WEBVIEW_TRACE").is_some() {
-            eprintln!("webview menu {handle} context={context} items={}", items.len());
+            eprintln!(
+                "webview menu {handle} context={context} items={}",
+                items.len()
+            );
         }
         let body = json!({ "items": items }).to_string();
         respond(stream, 200, "application/json", body.as_bytes())
@@ -666,7 +669,12 @@ impl WebviewHost {
     ///
     /// The command runs on its own thread: a contributed command may take a
     /// while, and the page should get its answer — and close the menu — now.
-    fn serve_command(&self, stream: &mut TcpStream, handle: &str, body: &[u8]) -> Result<(), String> {
+    fn serve_command(
+        &self,
+        stream: &mut TcpStream,
+        handle: &str,
+        body: &[u8],
+    ) -> Result<(), String> {
         let payload: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
         let Some(command) = payload.get("command").and_then(Value::as_str) else {
             return respond(stream, 400, "application/json", b"{\"ok\":false}");
@@ -884,10 +892,16 @@ fn render_page(html: &str, handle: &str, port: u16) -> String {
 /// The custom properties every page needs before the host theme's own, for
 /// the fonts and metrics VS Code always defines.
 const BASE_VARIABLES: &[(&str, &str)] = &[
-    ("font-family", "-apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif"),
+    (
+        "font-family",
+        "-apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif",
+    ),
     ("font-weight", "normal"),
     ("font-size", "13px"),
-    ("editor-font-family", "Menlo, Monaco, \"Courier New\", monospace"),
+    (
+        "editor-font-family",
+        "Menlo, Monaco, \"Courier New\", monospace",
+    ),
     ("editor-font-weight", "normal"),
     ("editor-font-size", "13px"),
 ];
@@ -1468,7 +1482,7 @@ mod tests {
 
         // Fetch the page, then a resource under the allowed root and one outside it.
         let url = url_parts(&surface.url);
-        let (status, body) = http_get(url.0, &url.1);
+        let (status, body) = http_get(url.0, url.1);
         assert_eq!(status, 200);
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("/bridge/webview-1"));
@@ -1487,7 +1501,8 @@ mod tests {
 
     #[test]
     fn a_page_carries_the_host_theme_as_vscode_custom_properties_and_a_body_kind() {
-        let root = std::env::temp_dir().join(format!("ferris-webview-theme-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("ferris-webview-theme-{}", std::process::id()));
         std::fs::create_dir_all(&root).expect("dir");
         set_host_theme(WebviewTheme {
             kind: "vscode-dark".to_string(),
@@ -1508,14 +1523,19 @@ mod tests {
         let (status, body) = http_get(port, path);
         assert_eq!(status, 200);
         let page = String::from_utf8_lossy(&body);
-        assert!(page.contains(&format!(r#"<link rel="stylesheet" href="http://127.0.0.1:{port}/theme/{handle}">"#)));
+        assert!(page.contains(&format!(
+            r#"<link rel="stylesheet" href="http://127.0.0.1:{port}/theme/{handle}">"#
+        )));
         assert!(page.contains(
             r#"<body class="webview view vscode-dark" data-vscode-theme-kind="vscode-dark" data-vscode-theme-name="BSH Dark">"#
         ));
         let (status, body) = http_get(port, &format!("/theme/{handle}"));
         assert_eq!(status, 200);
         let css = String::from_utf8_lossy(&body);
-        assert!(css.contains("--vscode-editor-background: #101014;"), "{css}");
+        assert!(
+            css.contains("--vscode-editor-background: #101014;"),
+            "{css}"
+        );
         assert!(css.contains("--vscode-foreground: #e6e6e6;"), "{css}");
         assert!(css.contains("--vscode-editor-font-family:"), "{css}");
         assert!(css.contains("padding: 0 20px;"), "{css}");
@@ -1621,7 +1641,9 @@ mod tests {
         host.set_command_runner(Arc::new(move |command, args| {
             sink.lock().unwrap().push((command, args));
         }));
-        let handle = host.open_view_page("visualjj.isl", "VisualJJ").expect("page");
+        let handle = host
+            .open_view_page("visualjj.isl", "VisualJJ")
+            .expect("page");
         let surface = host.surfaces().into_iter().next().expect("surface");
         let (port, _) = url_parts(&surface.url);
 
@@ -1634,7 +1656,10 @@ mod tests {
         assert_eq!(status, 200);
         let payload: Value = serde_json::from_slice(&body).expect("json");
         assert_eq!(payload["items"][0]["label"], "Go to Commit");
-        assert_eq!(payload["items"][0]["command"], "visualjj.commit.go-to-commit");
+        assert_eq!(
+            payload["items"][0]["command"],
+            "visualjj.commit.go-to-commit"
+        );
 
         // Picking the item runs the command the extension registered.
         let picked = payload["items"][0].clone();

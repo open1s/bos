@@ -674,10 +674,7 @@ mod tests {
             "an inbox is useless without the rule for answering into it"
         );
         assert!(
-            agent
-                .required_tools()
-                .iter()
-                .any(|name| name == "listen"),
+            agent.required_tools().iter().any(|name| name == "listen"),
             "the rule names listen, so the schema budget keeps it"
         );
         assert!(

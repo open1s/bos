@@ -384,6 +384,14 @@ pub trait Runtime: Send + Sync {
         Vec::new()
     }
 
+    /// Files the extension asked the workbench to open since the last call.
+    ///
+    /// The queue is drained: each request is returned once, so the host shows
+    /// a file one time however often it polls.
+    fn take_editor_opens(&self) -> Vec<crate::editor::EditorOpen> {
+        Vec::new()
+    }
+
     /// Deliver any event the host queued for a subscriber.
     async fn pump(&self) -> Result<(), ExtensionError> {
         Ok(())
@@ -823,6 +831,10 @@ impl Runtime for LazyRuntime {
 
     fn take_editor_diffs(&self) -> Vec<crate::editor::EditorDiff> {
         self.inner.take_editor_diffs()
+    }
+
+    fn take_editor_opens(&self) -> Vec<crate::editor::EditorOpen> {
+        self.inner.take_editor_opens()
     }
 
     /// Deliver an observe-hook batch to the wrapped runtime.

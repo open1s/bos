@@ -1151,6 +1151,7 @@ impl Session {
                 let uri = arg_json(args, 0);
                 let options = arg_json(args, 1);
                 let key = self.open_document(&uri)?;
+                self.queue_editor_open(&uri);
                 let number = self.workspace_state.next_editor_id;
                 self.workspace_state.next_editor_id += 1;
                 let selection = if let Some(range) = options.get("selection") {
@@ -1239,10 +1240,10 @@ impl Session {
                 }
                 Ok(Reply::Empty)
             }
-            "$tryRevealRange"
-            | "$trySetDecorations"
-            | "$trySetDecorationsFast"
-            | "$tryInsertSnippet" => Ok(Reply::Empty),
+            "$tryRevealRange" => Ok(Reply::Empty),
+            "$trySetDecorations" => Ok(Reply::Empty),
+            "$trySetDecorationsFast" => Ok(Reply::Empty),
+            "$tryInsertSnippet" => Ok(Reply::Empty),
             _ => self.unanswered(MAIN_THREAD_TEXT_EDITORS, method),
         }
     }
@@ -1388,6 +1389,19 @@ impl Session {
                 self.save_document(&key)?;
                 Ok(Reply::Json(uri))
             }
+            "$getWorkspaceFolderLocations" => {
+                let folders: Vec<Value> = self
+                    .workspace
+                    .as_ref()
+                    .map(|path| {
+                        vec![json!({
+                            "folder": file_uri(path),
+                            "locations": []
+                        })]
+                    })
+                    .unwrap_or_default();
+                Ok(Reply::Json(json!(folders)))
+            }
             "$checkExists" => {
                 let folders = arg_json(args, 0);
                 let includes = arg_json(args, 1);
@@ -1403,18 +1417,8 @@ impl Session {
                     let Some(root) = path_from_uri(&canonical_uri(folder)) else {
                         continue;
                     };
-                    for pattern in &patterns {
-                        let options = json!({
-                            "includePattern": pattern,
-                            "maxResults": 1,
-                            "disregardIgnoreFiles": true
-                        });
-                        if search_files(&root, &options)
-                            .map(|uris| !uris.is_empty())
-                            .unwrap_or(false)
-                        {
-                            return Ok(Reply::Json(json!(format!("workspaceContains:{pattern}"))));
-                        }
+                    if let Some(pattern) = workspace_contains_file(&root, &patterns) {
+                        return Ok(Reply::Json(json!(format!("workspaceContains:{pattern}"))));
                     }
                 }
                 Ok(Reply::Json(Value::Null))
@@ -1436,10 +1440,6 @@ impl Session {
                 ))
             }
             "$validateDetectedEncoding" => Ok(Reply::Json(arg_json(args, 1))),
-            "$registerCanonicalUriProvider"
-            | "$unregisterCanonicalUriProvider"
-            | "$registerEditSessionIdentityProvider"
-            | "$unregisterEditSessionIdentityProvider" => Ok(Reply::Empty),
             "$updateWorkspaceFolders" => {
                 push_log(
                     &self.log,
@@ -1903,6 +1903,69 @@ fn line_window(line: &str, match_start: usize, chars_per_line: usize) -> (String
         .nth(start_char)
         .map_or(line.len(), |(offset, _)| offset);
     (preview, line[..byte_offset].encode_utf16().count())
+}
+
+fn workspace_contains_file(root: &Path, patterns: &[String]) -> Option<String> {
+    use ignore::WalkBuilder;
+
+    let compiled: Vec<(String, globset::GlobMatcher)> = patterns
+        .iter()
+        .filter_map(|pattern| {
+            let glob = globset::GlobBuilder::new(&normalize_glob(pattern))
+                .literal_separator(true)
+                .build()
+                .ok()?;
+            Some((pattern.clone(), glob.compile_matcher()))
+        })
+        .collect();
+    if compiled.is_empty() {
+        return None;
+    }
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .follow_links(false)
+        .parents(true)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .sort_by_file_path(|a, b| a.cmp(b));
+    let skip_dirs = [
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        ".bsh",
+        "target",
+        "dist",
+    ];
+    builder.filter_entry(move |entry| {
+        if entry.depth() == 0 {
+            return true;
+        }
+        let name = entry.file_name().to_string_lossy();
+        !(entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false)
+            && skip_dirs.iter().any(|skip| *skip == name))
+    });
+    for entry in builder.build().flatten() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let Ok(relative) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        if let Some((pattern, _)) = compiled
+            .iter()
+            .find(|(_, matcher)| matcher.is_match(&relative))
+        {
+            return Some(pattern.clone());
+        }
+    }
+    None
 }
 
 fn search_files(root: &Path, options: &Value) -> Result<Vec<Value>, Value> {

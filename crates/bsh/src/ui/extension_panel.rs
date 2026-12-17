@@ -639,9 +639,7 @@ impl ExtensionPanelView {
         self.selected = opened
             .and_then(|id| self.panels.iter().position(|panel| panel.panel_id == id))
             .or_else(|| {
-                selected_id.and_then(|id| {
-                    self.panels.iter().position(|panel| panel.panel_id == id)
-                })
+                selected_id.and_then(|id| self.panels.iter().position(|panel| panel.panel_id == id))
             })
             .unwrap_or_else(|| self.selected.min(self.panels.len().saturating_sub(1)));
         if let Some(panel) = self.panels.get(self.selected).cloned() {

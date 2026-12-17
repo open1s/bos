@@ -20,7 +20,7 @@ use ferris_sdk::composable::{
 use ferris_sdk::events::{EventBus, ExtensionEvent, lifecycle_event, topics};
 use ferris_sdk::host_runtime::builtin::{BuiltinRuntime, ClosureExtension};
 use ferris_sdk::host_runtime::declarative::DeclarativeContributions;
-use ferris_sdk::host_runtime::editor::EditorDiff;
+use ferris_sdk::host_runtime::editor::{EditorDiff, EditorOpen};
 use ferris_sdk::host_runtime::{CallContext, LazyRuntime, Runtime, ToolDescriptor, empty_schema};
 use ferris_sdk::lifecycle::{Health, LifecycleManager};
 use ferris_sdk::package::{ExtensionStore, Package, write_atomic};
@@ -368,32 +368,31 @@ pub(crate) fn webview_view_panels(
 /// an extension chose are free-form, while a contribution id carries a dotted
 /// lowercase grammar, so characters the grammar refuses fold to '-'.
 fn webview_page_contribution(handle: &str, view_type: &str) -> Option<ContributionId> {
-    let fold = |raw: &str| -> String {
-        let mut segment: String = raw
-            .chars()
-            .map(|character| {
-                let character = character.to_ascii_lowercase();
-                if character.is_ascii_lowercase()
-                    || character.is_ascii_digit()
-                    || character == '-'
-                    || character == '_'
-                {
-                    character
-                } else {
-                    '-'
-                }
-            })
-            .take(56)
-            .collect();
-        while !segment
-            .chars()
-            .next()
-            .is_some_and(|character| character.is_ascii_lowercase() || character.is_ascii_digit())
-        {
-            segment.insert(0, 'w');
-        }
-        segment
-    };
+    let fold =
+        |raw: &str| -> String {
+            let mut segment: String = raw
+                .chars()
+                .map(|character| {
+                    let character = character.to_ascii_lowercase();
+                    if character.is_ascii_lowercase()
+                        || character.is_ascii_digit()
+                        || character == '-'
+                        || character == '_'
+                    {
+                        character
+                    } else {
+                        '-'
+                    }
+                })
+                .take(56)
+                .collect();
+            while !segment.chars().next().is_some_and(|character| {
+                character.is_ascii_lowercase() || character.is_ascii_digit()
+            }) {
+                segment.insert(0, 'w');
+            }
+            segment
+        };
     ContributionId::parse(format!("webview.{}.{}", fold(view_type), fold(handle))).ok()
 }
 
@@ -2547,6 +2546,15 @@ impl ExtensionHost {
                                 );
                                 push_editor_diff(diff);
                             }
+                            for open in runtime.take_editor_opens() {
+                                log::debug!(
+                                    target: "bsh::extension",
+                                    "{id} asked to open file {} (workspace={})",
+                                    open.path,
+                                    open.in_workspace
+                                );
+                                push_editor_open(open);
+                            }
                             match runtime.pump().await {
                                 Ok(()) => {
                                     failures.remove(id);
@@ -4463,6 +4471,35 @@ pub(crate) fn push_editor_diff(diff: EditorDiff) {
 /// Take the extension diffs queued since the last tick.
 pub(crate) fn take_editor_diffs() -> Vec<EditorDiff> {
     match editor_diff_slot().lock() {
+        Ok(mut queue) => std::mem::take(&mut *queue),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Files extensions asked the workbench to open, waiting for the shell.
+static EDITOR_OPENS: OnceLock<Mutex<Vec<EditorOpen>>> = OnceLock::new();
+
+/// How many undrawn extension file opens are kept before the oldest is dropped.
+const EDITOR_OPEN_BACKLOG: usize = 32;
+
+fn editor_open_slot() -> &'static Mutex<Vec<EditorOpen>> {
+    EDITOR_OPENS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Queue one extension file open for the shell.
+pub(crate) fn push_editor_open(open: EditorOpen) {
+    let Ok(mut queue) = editor_open_slot().lock() else {
+        return;
+    };
+    if queue.len() >= EDITOR_OPEN_BACKLOG {
+        queue.remove(0);
+    }
+    queue.push(open);
+}
+
+/// Take the extension file opens queued since the last tick.
+pub(crate) fn take_editor_opens() -> Vec<EditorOpen> {
+    match editor_open_slot().lock() {
         Ok(mut queue) => std::mem::take(&mut *queue),
         Err(_) => Vec::new(),
     }

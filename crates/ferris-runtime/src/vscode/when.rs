@@ -132,14 +132,9 @@ fn compare(value: Option<&Value>, operator: Operator, operand: &str) -> bool {
                 !matched
             }
         }
-        Operator::Greater
-        | Operator::GreaterOrEqual
-        | Operator::Less
-        | Operator::LessOrEqual => {
-            let (Some(left), Ok(right)) = (
-                value.and_then(Value::as_f64),
-                operand.parse::<f64>(),
-            ) else {
+        Operator::Greater | Operator::GreaterOrEqual | Operator::Less | Operator::LessOrEqual => {
+            let (Some(left), Ok(right)) = (value.and_then(Value::as_f64), operand.parse::<f64>())
+            else {
                 return false;
             };
             match operator {
@@ -400,7 +395,10 @@ mod tests {
         assert!(!matches("element == 'commit'", &context));
         assert!(matches("element != 'commit'", &context));
         assert!(matches("element == \"file\" || canSplitUp", &context));
-        assert!(matches("(element == 'file' || canSplitUp) && !canTrack", &context));
+        assert!(matches(
+            "(element == 'file' || canSplitUp) && !canTrack",
+            &context
+        ));
     }
 
     #[test]

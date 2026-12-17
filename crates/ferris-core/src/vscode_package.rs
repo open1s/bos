@@ -49,6 +49,9 @@ pub struct VscodePackageJson {
     /// Package-relative JavaScript entry point.
     #[serde(default)]
     pub main: Option<String>,
+    /// Package-relative browser entry point, used when `main` is absent.
+    #[serde(default)]
+    pub browser: Option<String>,
     /// VS Code engine requirement.
     #[serde(default)]
     pub engines: Option<VscodeEngines>,
@@ -117,6 +120,7 @@ impl VscodePackageJson {
         let Some(raw) = self
             .main
             .as_deref()
+            .or(self.browser.as_deref())
             .map(str::trim)
             .filter(|value| !value.is_empty())
         else {

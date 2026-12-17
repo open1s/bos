@@ -57,6 +57,61 @@ impl WorkbenchCommand {
     }
 }
 
+/// Whether the host replied that no extension registers this command.
+fn host_lacks_command(error: &Value, command: &str) -> bool {
+    let missing = format!("Contributed command '{command}' does not exist.");
+    error["message"]
+        .as_str()
+        .is_some_and(|message| message.contains(&missing))
+        || error["stack"]
+            .as_str()
+            .is_some_and(|stack| stack.contains(&missing))
+}
+
+/// Command id prefixes owned by VS Code's workbench, not by an extension.
+///
+/// The extension host has no handler for these because a real workbench runs
+/// them against its windows and views. Accepting them as no-ops matches what
+/// VS Code does when the precondition they serve is false.
+const BUILTIN_COMMAND_PREFIXES: &[&str] = &[
+    "workbench.",
+    "_workbench.",
+    "_open.",
+    "vscode.",
+    "_vscode.",
+    "editor.",
+    "_editor.",
+    "notebook.",
+    "_notebook.",
+    "chat.",
+    "_chat.",
+    "terminal.",
+    "_terminal.",
+    "debug.",
+    "_debug.",
+    "tasks.",
+    "_tasks.",
+    "git.",
+    "scm.",
+];
+
+/// Whether the id belongs to VS Code's built-in command surface.
+fn is_builtin_command(command: &str) -> bool {
+    BUILTIN_COMMAND_PREFIXES
+        .iter()
+        .any(|prefix| command.starts_with(prefix))
+}
+
+/// Whether a command is the workbench-generated focus action for a view the
+/// package declares. A view's focus command is not contributed or registered;
+/// the workbench creates it for every view id.
+fn is_declared_view_focus(command: &str, description: &Value) -> bool {
+    let Some(view) = command.strip_suffix(".focus") else {
+        return false;
+    };
+    declared_view_ids(description).iter().any(|id| id == view)
+}
+
 /// Which context keys extensions have set through `setContext`.
 #[derive(Default, Debug, Clone, PartialEq)]
 pub(super) struct ContextKeys {
@@ -185,6 +240,7 @@ impl Session {
                     return Err(rpc_error(format!("{command} needs a resource")));
                 };
                 self.open_document(uri)?;
+                self.queue_editor_open(uri);
                 Ok(Reply::Empty)
             }
             WorkbenchCommand::Diff => {
@@ -197,7 +253,9 @@ impl Session {
             }
             WorkbenchCommand::Changes => {
                 let (Some(title), Some(resources)) = (args.first(), args.get(1)) else {
-                    return Err(rpc_error("vscode.changes needs a title and a resource list"));
+                    return Err(rpc_error(
+                        "vscode.changes needs a title and a resource list",
+                    ));
                 };
                 let resources = resources.as_array().cloned().unwrap_or_default();
                 let mut files = Vec::new();
@@ -219,9 +277,10 @@ impl Session {
                 let resources = options["resources"].as_array().cloned().unwrap_or_default();
                 let mut files = Vec::new();
                 for resource in resources.iter().take(MAX_MULTI_DIFF_FILES) {
-                    files.push(
-                        self.editor_diff_file(resource.get("originalUri"), resource.get("modifiedUri"))?,
-                    );
+                    files.push(self.editor_diff_file(
+                        resource.get("originalUri"),
+                        resource.get("modifiedUri"),
+                    )?);
                 }
                 self.queue_editor_diff(options.get("title"), files);
                 Ok(Reply::Empty)
@@ -243,27 +302,54 @@ impl Session {
                 })
             }
             WorkbenchCommand::Forward => {
-                // Not a workbench command: the extension host owns the registry
-                // of contributed commands, so forward it there and relay the
-                // result. That is what a workbench does for any command it does
-                // not own, and it keeps extension-to-extension commands working.
+                // Not a command this runtime runs itself: the extension host
+                // owns the registry of contributed commands, so forward it
+                // there and relay the result. That is what a workbench does
+                // for any command it does not own.
                 let mut forwarded = vec![json!(command)];
                 forwarded.extend(args.iter().cloned());
-                let reply = self
-                    .call(
-                        "ExtHostCommands",
-                        "$executeContributedCommand",
-                        forwarded.into_iter().map(Arg::from_value).collect(),
-                        FORWARDED_COMMAND_TIMEOUT,
-                    )
-                    .map_err(|error| {
+                match self.call_checked(
+                    "ExtHostCommands",
+                    "$executeContributedCommand",
+                    forwarded.into_iter().map(Arg::from_value).collect(),
+                    FORWARDED_COMMAND_TIMEOUT,
+                ) {
+                    Ok(reply) => Ok(reply),
+                    Err(CallFailure::Host(Some(error))) if host_lacks_command(&error, command) => {
+                        if is_builtin_command(command)
+                            || is_declared_view_focus(command, &self.description)
+                        {
+                            // A VS Code built-in or generated view command,
+                            // which a real workbench runs against a window.
+                            // Without one there is nothing to act on, so it
+                            // resolves the way VS Code answers a command whose
+                            // precondition fails: with no effect.
+                            push_log(
+                                &self.log,
+                                format!(
+                                    "built-in command '{command}' has no workbench window here; accepted as a no-op"
+                                ),
+                            );
+                            Ok(Reply::Empty)
+                        } else {
+                            let error = error_text(&error);
+                            push_log(&self.log, format!("unknown command '{command}': {error}"));
+                            Err(rpc_error(format!("command '{command}' failed: {error}")))
+                        }
+                    }
+                    Err(failure) => {
+                        let error = failure.describe(
+                            "ExtHostCommands",
+                            "$executeContributedCommand",
+                            &self.log,
+                        );
                         push_log(
                             &self.log,
                             format!("forwarded command '{command}' failed: {error}"),
                         );
-                        rpc_error(format!("command '{command}' failed: {error}"))
-                    })?;
-                Ok(reply)
+                        Err(rpc_error(format!("command '{command}' failed: {error}")))
+                    }
+                }
             }
         }
     }
@@ -301,7 +387,10 @@ mod tests {
             ("_workbench.openWith", WorkbenchCommand::OpenWith),
             ("_workbench.diff", WorkbenchCommand::Diff),
             ("_workbench.changes", WorkbenchCommand::Changes),
-            ("_workbench.openMultiDiffEditor", WorkbenchCommand::MultiDiff),
+            (
+                "_workbench.openMultiDiffEditor",
+                WorkbenchCommand::MultiDiff,
+            ),
             ("workbench.action.files.saveAll", WorkbenchCommand::SaveAll),
             (
                 "_workbench.pickWorkspaceFolder",
@@ -309,6 +398,36 @@ mod tests {
             ),
         ] {
             assert_eq!(WorkbenchCommand::parse(command), expected, "{command}");
+        }
+    }
+
+    #[test]
+    fn host_error_names_the_missing_command() {
+        let command = "workbench.action.lockEditorGroup";
+        let error = json!({
+            "name": "Error",
+            "message": format!("Contributed command '{command}' does not exist."),
+        });
+        assert!(host_lacks_command(&error, command));
+        assert!(!host_lacks_command(&error, "visualjj.isl.focus"));
+        assert!(!host_lacks_command(&json!("other"), command));
+    }
+
+    #[test]
+    fn built_in_commands_are_told_apart_from_contributed_ids() {
+        for command in [
+            "workbench.action.lockEditorGroup",
+            "workbench.action.files.save",
+            "editor.action.formatDocument",
+            "terminal.action.focus",
+            "notebook.cell.execute",
+            "_workbench.action.openSettings",
+            "_open.mergeEditor",
+        ] {
+            assert!(is_builtin_command(command), "{command}");
+        }
+        for command in ["visualjj.isl.focus", "git-graph.open", "workbenchish.run"] {
+            assert!(!is_builtin_command(command), "{command}");
         }
     }
 

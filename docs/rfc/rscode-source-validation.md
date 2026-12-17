@@ -230,9 +230,13 @@ The gate has three parts, all in the crate:
 
 - `tools/vscode-mainthread-audit.py` reads the pinned host bundle
   (`bootstrap-exthost.js`), recovers the numeric proxy table from `MainContext`,
-  and extracts every `$method` the bundle calls on a `MainThread*` proxy. Passing
-  `--implemented <files>` reports the delta against the Rust handlers, `--json`
-  emits machine-readable output, and `--fixture` writes the recorded surface.
+  and extracts every `$method` the bundle calls on a `MainThread*` proxy. It
+  follows constructor-injected proxy fields, aliases and superclass fields. A
+  small `MANUAL_SURFACE` table records the remaining calls made through dynamic
+  authentication-provider construction and a helper-function proxy argument.
+  Passing `--implemented <files>` reports the delta against the Rust handlers,
+  `--json` emits machine-readable output, and `--fixture` writes the recorded
+  surface including that manual table.
 - `tests/fixtures/vscode-mainthread-surface.txt` is that recorded surface: one
   `id proxy $method` line per request, with `#` comments for provenance.
 - `src/vscode/protocol.rs` holds `MAIN_THREAD_PROXIES` (the pinned id table) and
@@ -246,6 +250,20 @@ and is reported by `every_recorded_method_is_answered_or_declared`. Tests also
 reject a declaration that has since grown a real handler, a declaration the
 pinned host never calls, and a method declared twice, so the table cannot rot
 into decoration.
+
+The catalog the host receives is not only the active package: it scans
+`<app-root>/extensions/*/package.json` as built-ins (`isBuiltin: true`), scans
+sibling user extensions beside the package, synthesizes the
+`vscode.github-authentication` stub when the app does not ship it, and appends
+the active package. `myExtensions` is the dependency closure over that catalog,
+configuration defaults are aggregated across every catalog extension's
+`contributes.configuration`, and activation events are emitted for every
+catalog extension that has code (`main` or `browser`), including commands,
+language configurations and views read from `contributes`. A package with a
+`browser` entry and no `main` is accepted. Workspace queries include
+`$checkExists` (glob matching against the workspace) and
+`$getWorkspaceFolderLocations`; `<view-id>.focus` commands are accepted as
+no-ops because no workbench view is rendered.
 
 Because proxies injected through constructor parameters are invisible to static
 analysis, the integration test is the authoritative check: it activates a real
@@ -262,6 +280,101 @@ FERRIS_VSCODE_TEST_WORKSPACE=$PWD \
 `visualjj` 0.38.1 (darwin-arm64) is the reference extension: it exercises
 commands, configuration, context keys, secrets, the filesystem and the SCM
 surface in one activation.
+
+### 10.2 Implemented state and declared limits
+
+The runtime is headless; it hosts the real extension host and answers the
+MainThread side without a VS Code workbench window, renderer or OS shell. The
+split between state-backed handlers and declared policy is therefore explicit:
+
+- **State-backed handlers:** workspace data and folders, configuration
+  get/update with aggregated defaults, `$checkExists`, extension storage,
+  secret storage, document/editor state, virtual document content providers,
+  text and file search over the local filesystem, workspace edits, diagnostics,
+  commands and contributed-command execution; workspace file opens from
+  `vscode.open`, `vscode.openWith` and `vscode.window.showTextDocument` are
+  queued as `EditorOpen` for the host shell (BSH opens them as Files tabs),
+  while comparisons are queued as `EditorDiff` for its comparison pane;
+  context keys and `when` clauses,
+  webview panels/views including the page/message bridge, SCM registration and
+  input state, status bar/output/logger logging, clipboard, editor-tab state,
+  dialogs that honestly report cancellation, progress notifications, quick
+  pick/input cancellation, terminal registration notifications, testing profile
+  registration, GitHub authentication through the local `gh` session, and
+  extension lock requests.
+- **Accepted or defaulted policy:** provider registrations for language
+  features, tree views, comments, timeline, chat/agents/sessions, MCP
+  collections, debug adapters/configurations, notebook kernels, speech,
+  decoration/custom editor providers, tunnel/managed-socket ports and remote
+  agent hosts. Extensions activate and their promises resolve, but the runtime
+  owns no matching view or engine, so the registration is never queried.
+- **Refused with a typed RPC error:** interactive sign-in/URI prompts, debug
+  session start/stop and custom adapter requests, dropped/pasted
+  `LanguageFeatures` file data, tree-view reveal/drop data, notebook
+  open/save/create/execution, task execution, test runs and coverage, chat
+  artifact automations, GitHub API client calls, browser tabs/CDP sessions,
+  tunnels/browser tunnel proxy, MCP server connections, AI model/tool
+  invocation and embedding computation.
+
+Known boundaries relative to RSCode: there is no editor/workbench renderer, so
+UI-facing provider registrations are accepted but not displayed; BSH consumes
+the `EditorOpen` and `EditorDiff` queues, but opens outside the workspace or on
+virtual schemes are logged and skipped rather than turned into invented
+workspace tabs, and workbench-only commands without a BSH surface (such as
+`_open.mergeEditor`) are accepted as no-ops; there is no
+debug adapter, task runner, test runner, notebook host, remote extension host
+or web Worker host; GitHub API requests are refused rather than proxied; and
+the transport uses a Unix domain socket (`UnixListener`/`UnixStream`), not a
+Windows named pipe. Live `$deltaExtensions` profile replacement is not
+implemented either: the host owns one catalog for the session lifetime.
+
+### 10.3 Real-extension validation
+
+`tools/vscode-extension-smoke.sh` runs the live activation test once per
+installed extension and reports activation, command outcome, unhandled
+MainThread requests and unrecorded requests. Extensions without a contributed
+command are still activated and checked against the completeness gate.
+
+Running it against the 105 extensions under `~/.vscode/extensions` (with
+`FERRIS_VSCODE_TEST_WORKSPACE` set to the repository root) produced:
+
+- **103 activated** with `0` unhandled and `0` unrecorded MainThread requests.
+- **11 command errors**, all from commands that expect editor state or
+  arguments; those are recorded separately and do not fail the gate.
+- **2 activation failures caused by extension-side guards, not protocol gaps:**
+  `ms-vscode.cpp-devtools-0.9.3` refuses to activate outside Microsoft-branded
+  VS Code, and `kangping.protobuf-1.1.6` dereferences
+  `vscode.window.activeTextEditor.document` while its module initializes, which
+  is undefined in a headless session with no open editor. Both still had every
+  MainThread request they sent answered or declared (`0` unhandled, `0`
+  unrecorded).
+
+A smoke pass over built-in extensions from the pinned RSCode app activated
+`git` (including its `vscode.git-base` dependency), `ipynb`,
+`markdown-language-features`, `typescript-language-features` and
+`references-view` with `0` unhandled and `0` unrecorded requests. The built-in
+`github` extension failed activation because it imports the app-only
+`@vscode/internal-github` module, which the standalone extension host does not
+provide.
+
+The VisualJJ 0.38.1 webview context-menu flow behind the "Open File" report
+was also exercised end to end. `/menu` resolved the contributed
+`webview/context` item `visualjj.file.open-file`; `/command` invoked it; the
+page's `platform/openFile` message made VisualJJ call `vscode.open`, which the
+host rewrote to `_workbench.open`; the runtime answered it and queued
+`EditorOpen { path: "Cargo.toml", in_workspace: true }`. The gated test
+`visualjj_open_file_reaches_the_host_queue_when_a_path_and_workspace_are_given`
+reproduces that flow with:
+
+```bash
+FERRIS_VSCODE_TEST_PATH=~/.vscode/extensions/visualjj.visualjj-0.38.1-darwin-arm64 \
+FERRIS_VSCODE_TEST_WORKSPACE=$PWD \
+  cargo test -p ferris-runtime visualjj_open_file_reaches_the_host_queue -- --nocapture
+```
+
+The BSH test `an_extension_file_open_lands_in_the_files_pane` drains that queue
+into an `extension-open.txt` Files tab and confirms a non-workspace request is
+ignored.
 
 ## 11. Source references
 

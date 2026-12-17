@@ -31,7 +31,7 @@ use async_trait::async_trait;
 use ferris_core::manifest::Manifest;
 use ferris_core::manifest::validate_relative_path;
 use ferris_core::types::{ContributionId, ExtensionError, RuntimeKind};
-use ferris_core::vscode_package::{VscodeCommand, VscodePackageJson};
+use ferris_core::vscode_package::VscodePackageJson;
 use serde_json::{Map, Value, json};
 
 use crate::contract::{CallContext, Runtime, ToolDescriptor};
@@ -58,6 +58,8 @@ const PROXY_MAIN_THREAD_WEBVIEWS: u8 = 44;
 const PROXY_MAIN_THREAD_WEBVIEW_PANELS: u8 = 45;
 const PROXY_MAIN_THREAD_WEBVIEW_VIEWS: u8 = 46;
 
+const EDITOR_OPEN_BACKLOG: usize = 32;
+
 /// A runtime for VS Code extensions, backed by the RSCode extension host.
 pub struct VscodeRuntime {
     inner: Arc<Inner>,
@@ -68,14 +70,13 @@ struct Inner {
     id_lower: String,
     root: PathBuf,
     description: Value,
-    activation_events: Vec<String>,
+    all_extensions: Vec<Value>,
+    my_extensions: BTreeSet<String>,
     workspace: Option<PathBuf>,
     data_root: PathBuf,
     defaults: Value,
     host: Option<VscodeHost>,
-    tools: Vec<ToolDescriptor>,
     contributions: DeclarativeContributions,
-    command_names: BTreeMap<String, String>,
     log: Arc<Mutex<VecDeque<String>>>,
     seen: Arc<Mutex<BTreeSet<(u8, String)>>>,
     session: Mutex<Option<Session>>,
@@ -84,6 +85,9 @@ struct Inner {
     /// to drain them. Kept outside the session lock: the pump thread that
     /// answers host requests also needs to queue into it.
     editor_diffs: Arc<Mutex<Vec<crate::editor::EditorDiff>>>,
+    /// Files the extension asked the workbench to open, drained alongside
+    /// diffs for the same reason.
+    editor_opens: Arc<Mutex<Vec<crate::editor::EditorOpen>>>,
     stopped: AtomicBool,
     /// Whether a relay thread is pumping the host for open webview pages.
     relay: AtomicBool,
@@ -132,20 +136,21 @@ impl VscodeRuntime {
             message: error.to_string(),
         })?;
         let description = extension_description(raw, package.id()?.as_str(), &root);
-        let activation_events = read_activation_events(package.id()?.as_str(), &description);
-        let defaults = configuration_defaults(&description);
         let workspace = workspace.map(|path| std::fs::canonicalize(&path).unwrap_or(path));
-        let (tools, command_names) = if entry.is_some() {
-            command_tools(&package.commands())
-        } else {
-            (Vec::new(), BTreeMap::new())
-        };
         let id = package.id()?.as_str().to_string();
         let id_lower = id.to_lowercase();
         std::fs::create_dir_all(data_root).map_err(|source| ExtensionError::Io {
             path: data_root.to_path_buf(),
             source,
         })?;
+        let (all_extensions, my_extensions) = extension_catalog(
+            &root,
+            host.as_ref().map(|host| host.app_root.as_path()),
+            data_root,
+            &id,
+            &description,
+        );
+        let defaults = configuration_defaults_for(&all_extensions);
         let contributions = vscode_contributions(&root, data_root, &description)?;
         let webviews = crate::webview::WebviewHost::new(&id, &root, workspace.as_deref());
         let inner = Arc::new(Inner {
@@ -153,19 +158,19 @@ impl VscodeRuntime {
             id_lower,
             root,
             description,
-            activation_events,
+            all_extensions,
+            my_extensions,
             workspace,
             data_root: data_root.to_path_buf(),
             host,
-            tools,
             contributions,
-            command_names,
             defaults,
             log: Arc::new(Mutex::new(VecDeque::new())),
             seen: Arc::new(Mutex::new(BTreeSet::new())),
             session: Mutex::new(None),
             webviews,
             editor_diffs: Arc::new(Mutex::new(Vec::new())),
+            editor_opens: Arc::new(Mutex::new(Vec::new())),
             stopped: AtomicBool::new(false),
             relay: AtomicBool::new(false),
         });
@@ -212,8 +217,7 @@ impl VscodeRuntime {
                 let Some(session) = guard.as_mut() else {
                     return;
                 };
-                if let Err(error) =
-                    session.invoke_command(&command, args, Duration::from_secs(60))
+                if let Err(error) = session.invoke_command(&command, args, Duration::from_secs(60))
                 {
                     push_log(
                         &session.log,
@@ -224,9 +228,10 @@ impl VscodeRuntime {
         Ok(Self { inner })
     }
 
-    /// The commands declared by the package.
+    /// VS Code contributed commands are host commands, not model tools, so
+    /// the runtime offers no agent tool descriptors.
     pub fn descriptors(&self) -> Vec<ToolDescriptor> {
-        self.inner.tools.clone()
+        Vec::new()
     }
 
     fn call_session<T>(
@@ -394,18 +399,8 @@ impl Runtime for VscodeRuntime {
         Ok(self.descriptors())
     }
 
-    async fn call_tool(
-        &self,
-        name: &str,
-        arguments: Value,
-        _context: &CallContext,
-    ) -> Result<Value, ExtensionError> {
-        let command = self
-            .inner
-            .command_names
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| name.to_string());
+    async fn command(&self, id: &str, arguments: Value) -> Result<Value, ExtensionError> {
+        let command = id.to_string();
         let args = command_arguments(arguments);
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
@@ -416,6 +411,15 @@ impl Runtime for VscodeRuntime {
         })
         .await
         .map_err(|error| self.runtime_error(format!("command task failed: {error}")))?
+    }
+
+    async fn call_tool(
+        &self,
+        name: &str,
+        arguments: Value,
+        _context: &CallContext,
+    ) -> Result<Value, ExtensionError> {
+        self.command(name, arguments).await
     }
 
     fn webview_views(&self) -> Vec<crate::webview::WebviewView> {
@@ -511,6 +515,33 @@ impl Runtime for VscodeRuntime {
             Err(_) => Vec::new(),
         }
     }
+
+    fn take_editor_opens(&self) -> Vec<crate::editor::EditorOpen> {
+        match self.inner.editor_opens.lock() {
+            Ok(mut queued) => std::mem::take(&mut *queued),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+/// View ids a package declares under `contributes.views`.
+fn declared_view_ids(description: &Value) -> Vec<String> {
+    let Some(views) = description
+        .get("contributes")
+        .and_then(|contributes| contributes.get("views"))
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for entries in views.values() {
+        for item in entries.as_array().into_iter().flatten() {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    ids
 }
 
 /// View ids a package declares with `type: "webview"` under `contributes.views`.
@@ -557,78 +588,6 @@ fn webview_view_titles(description: &Value) -> BTreeMap<String, String> {
     titles
 }
 
-/// Build model-facing tool descriptors for the package's VS Code commands.
-/// Commands whose ids do not fit BSH's contribution grammar are mapped to a
-/// sanitized id and resolved back to the original command on invocation.
-fn command_tools(commands: &[VscodeCommand]) -> (Vec<ToolDescriptor>, BTreeMap<String, String>) {
-    let reserved: BTreeSet<String> = commands
-        .iter()
-        .filter_map(|command| ContributionId::parse(command.command.clone()).ok())
-        .map(|id| id.as_str().to_string())
-        .collect();
-    let mut emitted = BTreeSet::new();
-    let mut seen = BTreeSet::new();
-    let mut names = BTreeMap::new();
-    let mut tools = Vec::new();
-    for command in commands {
-        if !seen.insert(command.command.clone()) {
-            continue;
-        }
-        let id = match ContributionId::parse(command.command.clone()) {
-            Ok(id) if emitted.insert(id.as_str().to_string()) => id,
-            Ok(_) => continue,
-            Err(_) => {
-                let base = sanitize_command_id(&command.command);
-                let mut candidate = base.clone();
-                let mut suffix = 2u32;
-                while reserved.contains(&candidate) || emitted.contains(&candidate) {
-                    candidate = format!("{base}-{suffix}");
-                    suffix += 1;
-                }
-                emitted.insert(candidate.clone());
-                ContributionId::parse(candidate).expect("sanitized command id is valid")
-            }
-        };
-        names.insert(id.as_str().to_string(), command.command.clone());
-        tools.push(ToolDescriptor {
-            id,
-            description: command.title.clone(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "arguments": {
-                        "type": "array",
-                        "items": {},
-                        "description": "Positional arguments passed to the VS Code command."
-                    }
-                }
-            }),
-            capabilities: Vec::new(),
-        });
-    }
-    (tools, names)
-}
-
-fn sanitize_command_id(command: &str) -> String {
-    let mapped: String = command
-        .chars()
-        .take(48)
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
-                character.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let trimmed = mapped.trim_matches(|character| character == '_' || character == '-');
-    if trimmed.is_empty() {
-        "command".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
 fn command_arguments(arguments: Value) -> Vec<Value> {
     match arguments {
         Value::Null => Vec::new(),
@@ -644,6 +603,153 @@ fn command_arguments(arguments: Value) -> Vec<Value> {
         }
         other => vec![other],
     }
+}
+
+fn extension_description_id(description: &Value) -> Option<String> {
+    if let Some(id) = description
+        .get("identifier")
+        .and_then(|identifier| identifier.get("value"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        return Some(id.to_string());
+    }
+    let publisher = description.get("publisher").and_then(Value::as_str)?;
+    let name = description.get("name").and_then(Value::as_str)?;
+    Some(format!("{publisher}.{name}"))
+}
+
+fn package_version(description: &Value) -> (Vec<u64>, String) {
+    let raw = description
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let core = raw.split(['-', '+']).next().unwrap_or_default();
+    let parts = core
+        .split('.')
+        .map(|part| part.parse::<u64>().unwrap_or_default())
+        .collect();
+    (parts, raw.to_string())
+}
+
+fn scan_extension_directory(directory: &Path, builtin: bool, into: &mut BTreeMap<String, Value>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(path.join("package.json")) else {
+            continue;
+        };
+        let Ok(raw) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let Some(publisher) = raw.get("publisher").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(name) = raw.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if publisher.is_empty() || name.is_empty() {
+            continue;
+        }
+        let id = format!("{publisher}.{name}");
+        let mut description = extension_description(raw, &id, &path);
+        if let Some(object) = description.as_object_mut() {
+            object.insert("isBuiltin".into(), json!(builtin));
+            object.insert("isUserBuiltin".into(), json!(false));
+        }
+        let key = id.to_lowercase();
+        if let Some(existing) = into.get(&key) {
+            let (existing_parts, existing_raw) = package_version(existing);
+            let (candidate_parts, candidate_raw) = package_version(&description);
+            if (candidate_parts, candidate_raw) <= (existing_parts, existing_raw) {
+                continue;
+            }
+        }
+        into.insert(key, description);
+    }
+}
+
+fn synthesize_builtin(directory: &Path, id: &str) {
+    let name = id.rsplit('.').next().unwrap_or("builtin");
+    let publisher = id.split('.').next().unwrap_or("vscode");
+    let _ = std::fs::create_dir_all(directory);
+    let entry = directory.join("extension.js");
+    if !entry.is_file() {
+        let _ = std::fs::write(
+            &entry,
+            "exports.activate = function () {};\nexports.deactivate = function () {};\n",
+        );
+    }
+    let manifest = json!({
+        "name": name,
+        "publisher": publisher,
+        "version": "1.0.0",
+        "displayName": name,
+        "engines": { "vscode": "*" },
+        "main": "./extension.js",
+        "activationEvents": ["*"]
+    });
+    let _ = std::fs::write(
+        directory.join("package.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
+    );
+}
+
+fn extension_catalog(
+    root: &Path,
+    app_root: Option<&Path>,
+    data_root: &Path,
+    own_id: &str,
+    own_description: &Value,
+) -> (Vec<Value>, BTreeSet<String>) {
+    let mut catalog: BTreeMap<String, Value> = BTreeMap::new();
+    if let Some(app_root) = app_root {
+        scan_extension_directory(&app_root.join("extensions"), true, &mut catalog);
+    }
+    if let Some(parent) = root.parent() {
+        scan_extension_directory(parent, false, &mut catalog);
+    }
+    let stub_id = "vscode.github-authentication";
+    if !catalog.contains_key(stub_id) {
+        let directory = data_root
+            .join("builtin-extensions")
+            .join("vscode.github-authentication");
+        synthesize_builtin(&directory, stub_id);
+        let mut builtins = BTreeMap::new();
+        scan_extension_directory(&data_root.join("builtin-extensions"), true, &mut builtins);
+        if let Some(description) = builtins.remove(stub_id) {
+            catalog.insert(stub_id.to_string(), description);
+        }
+    }
+    catalog.insert(own_id.to_lowercase(), own_description.clone());
+    let mut my_extensions = BTreeSet::new();
+    let mut pending = vec![own_id.to_lowercase()];
+    while let Some(id) = pending.pop() {
+        if !my_extensions.insert(id.clone()) {
+            continue;
+        }
+        let Some(description) = catalog.get(&id) else {
+            continue;
+        };
+        for dependency in description
+            .get("extensionDependencies")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let dependency = dependency.to_lowercase();
+            if catalog.contains_key(&dependency) {
+                pending.push(dependency);
+            }
+        }
+    }
+    (catalog.into_values().collect(), my_extensions)
 }
 
 fn extension_description(mut raw: Value, id: &str, root: &Path) -> Value {
@@ -693,6 +799,29 @@ fn extension_identifier(id: &str) -> Value {
     json!({ "value": id, "_lower": id.to_lowercase() })
 }
 
+fn editor_open_for_uri(uri: &Value, workspace: Option<&Path>) -> crate::editor::EditorOpen {
+    let canonical = workspace::canonical_uri(uri);
+    let Some(path) = workspace::path_from_uri(&canonical) else {
+        return crate::editor::EditorOpen {
+            path: workspace::uri_key(&canonical),
+            in_workspace: false,
+        };
+    };
+    if let Some(root) = workspace
+        && let Ok(relative) = path.strip_prefix(root)
+        && !relative.as_os_str().is_empty()
+    {
+        return crate::editor::EditorOpen {
+            path: relative.to_string_lossy().replace('\\', "/"),
+            in_workspace: true,
+        };
+    }
+    crate::editor::EditorOpen {
+        path: path.to_string_lossy().replace('\\', "/"),
+        in_workspace: false,
+    }
+}
+
 fn file_uri(path: &Path) -> Value {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     json!({
@@ -703,6 +832,22 @@ fn file_uri(path: &Path) -> Value {
         "query": "",
         "fragment": ""
     })
+}
+
+fn activation_events_for<'a>(
+    extensions: impl IntoIterator<Item = &'a Value>,
+) -> Map<String, Value> {
+    let mut activation = Map::new();
+    for description in extensions {
+        let Some(id) = extension_description_id(description) else {
+            continue;
+        };
+        let events = read_activation_events(&id, description);
+        if !events.is_empty() {
+            activation.insert(id.to_lowercase(), json!(events));
+        }
+    }
+    activation
 }
 
 fn read_activation_events(id: &str, description: &Value) -> Vec<String> {
@@ -761,25 +906,28 @@ fn read_activation_events(id: &str, description: &Value) -> Vec<String> {
     events
 }
 
-fn configuration_defaults(description: &Value) -> Value {
+fn configuration_defaults_for(descriptions: &[Value]) -> Value {
     let mut defaults = Map::new();
-    let Some(contributes) = description.get("contributes") else {
-        return Value::Object(defaults);
-    };
-    let configurations: Vec<&Value> = match contributes.get("configuration") {
-        Some(Value::Array(items)) => items.iter().collect(),
-        Some(value @ Value::Object(_)) => vec![value],
-        _ => Vec::new(),
-    };
-    for configuration in configurations {
-        let Some(properties) = configuration.get("properties").and_then(Value::as_object) else {
+    for description in descriptions {
+        let Some(contributes) = description.get("contributes") else {
             continue;
         };
-        for (key, schema) in properties {
-            let Some(default) = schema.get("default") else {
+        let configurations: Vec<&Value> = match contributes.get("configuration") {
+            Some(Value::Array(items)) => items.iter().collect(),
+            Some(value @ Value::Object(_)) => vec![value],
+            _ => Vec::new(),
+        };
+        for configuration in configurations {
+            let Some(properties) = configuration.get("properties").and_then(Value::as_object)
+            else {
                 continue;
             };
-            insert_default(&mut defaults, key, default);
+            for (key, schema) in properties {
+                let Some(default) = schema.get("default") else {
+                    continue;
+                };
+                insert_default(&mut defaults, key, default);
+            }
         }
     }
     Value::Object(defaults)
@@ -1370,6 +1518,60 @@ fn push_log(log: &Arc<Mutex<VecDeque<String>>>, line: impl Into<String>) {
     }
 }
 
+/// A GitHub session sourced from the `gh` CLI, when one is signed in.
+///
+/// BSH has no account UI of its own, so sign-in rides on the credential the
+/// user's terminal already has: `gh auth status` names the active account and
+/// `gh auth token` reads its token. An extension asking for a `github`
+/// session gets the answer `gh` would give.
+fn gh_github_session() -> Option<Value> {
+    let gh = hostkit::programs::executable("gh")?;
+    let status = Command::new(&gh)
+        .args(["auth", "status", "--json", "hosts"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !status.status.success() {
+        return None;
+    }
+    let parsed: Value = serde_json::from_slice(&status.stdout).ok()?;
+    let hosts = parsed.get("hosts")?.as_object()?;
+    let account = hosts
+        .values()
+        .filter_map(Value::as_array)
+        .flatten()
+        .find(|entry| entry.get("active") == Some(&json!(true)))
+        .or_else(|| hosts.values().filter_map(Value::as_array).flatten().next())?;
+    let login = account.get("login")?.as_str()?;
+    let token = Command::new(&gh)
+        .args(["auth", "token"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())?;
+    if token.is_empty() {
+        return None;
+    }
+    let scopes: Vec<String> = account
+        .get("scopes")
+        .and_then(Value::as_str)
+        .map(|scopes| {
+            scopes
+                .split(',')
+                .map(|scope| scope.trim().to_string())
+                .filter(|scope| !scope.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(json!({
+        "id": "github",
+        "accessToken": token,
+        "account": { "id": login, "label": login },
+        "scopes": scopes,
+    }))
+}
+
 fn log_tail(log: &Arc<Mutex<VecDeque<String>>>) -> String {
     match log.lock() {
         Ok(log) => log
@@ -1386,12 +1588,34 @@ fn log_tail(log: &Arc<Mutex<VecDeque<String>>>) -> String {
     }
 }
 
+/// Why a call into the extension host produced no reply.
+enum CallFailure {
+    /// The host answered with an RPC error payload.
+    Host(Option<Value>),
+    /// No answer arrived: the call timed out or the host exited.
+    Transport(String),
+}
+
+impl CallFailure {
+    fn describe(self, proxy: &str, method: &str, log: &Arc<Mutex<VecDeque<String>>>) -> String {
+        match self {
+            Self::Host(error) => format!(
+                "{proxy}.{method} failed: {}\n{}",
+                error.map(|value| error_text(&value)).unwrap_or_default(),
+                log_tail(log)
+            ),
+            Self::Transport(message) => message,
+        }
+    }
+}
+
 struct Session {
     host: ExtensionHost,
     next_request: u32,
     results: HashMap<u32, Result<Reply, Option<Value>>>,
     unawaited: HashSet<u32>,
     description: Value,
+    extensions: BTreeMap<String, Value>,
     defaults: Value,
     id: String,
     id_lower: String,
@@ -1411,6 +1635,7 @@ struct Session {
     commands: BTreeSet<String>,
     webviews: crate::webview::WebviewHost,
     editor_diffs: Arc<Mutex<Vec<crate::editor::EditorDiff>>>,
+    editor_opens: Arc<Mutex<Vec<crate::editor::EditorOpen>>>,
 }
 
 impl Session {
@@ -1427,6 +1652,14 @@ impl Session {
             results: HashMap::new(),
             unawaited: HashSet::new(),
             description: inner.description.clone(),
+            extensions: inner
+                .all_extensions
+                .iter()
+                .filter_map(|description| {
+                    extension_description_id(description)
+                        .map(|id| (id.to_lowercase(), description.clone()))
+                })
+                .collect(),
             defaults: inner.defaults.clone(),
             id: inner.id.clone(),
             id_lower: inner.id_lower.clone(),
@@ -1446,6 +1679,7 @@ impl Session {
             commands: BTreeSet::new(),
             webviews: inner.webviews.clone(),
             editor_diffs: Arc::clone(&inner.editor_diffs),
+            editor_opens: Arc::clone(&inner.editor_opens),
         };
         session.start_workbench()?;
         session.activate_extension()?;
@@ -1488,11 +1722,7 @@ impl Session {
             "$acceptEditorTabModel",
             vec![json!([{ "isActive": true, "viewColumn": 0, "groupId": 0, "tabs": [] }])],
         );
-        let mut activation = Map::new();
-        let events = self.activation_events_for_init();
-        if !events.is_empty() {
-            activation.insert(self.id_lower.clone(), json!(events));
-        }
+        let activation = activation_events_for(self.extensions.values());
         let delta = json!({
             "versionId": 1,
             "toRemove": [],
@@ -1513,8 +1743,22 @@ impl Session {
         Ok(())
     }
 
-    fn activation_events_for_init(&self) -> Vec<String> {
-        read_activation_events(&self.id, &self.description)
+    /// Record that the workbench should show one document an extension opened.
+    ///
+    /// Only local files inside the open workspace can become workspace tabs;
+    /// paths outside it keep their absolute or URI form so the host can report
+    /// the boundary instead of opening the wrong file.
+    fn queue_editor_open(&mut self, uri: &Value) {
+        let open = editor_open_for_uri(uri, self.workspace.as_deref());
+        match self.editor_opens.lock() {
+            Ok(mut queued) => {
+                if queued.len() >= EDITOR_OPEN_BACKLOG {
+                    queued.remove(0);
+                }
+                queued.push(open);
+            }
+            Err(_) => log::warn!("the editor open queue was poisoned"),
+        }
     }
 
     fn activate_extension(&mut self) -> Result<(), String> {
@@ -1647,6 +1891,19 @@ impl Session {
         timeout: Duration,
     ) -> Result<Reply, String> {
         self.call_inner(proxy, method, args, timeout, false)
+            .map_err(|failure| failure.describe(proxy, method, &self.log))
+    }
+
+    /// Like [`Self::call`], but keeps a host error payload so the caller can
+    /// tell "the host rejected this request" apart from "nothing answered".
+    fn call_checked(
+        &mut self,
+        proxy: &str,
+        method: &str,
+        args: Vec<Arg>,
+        timeout: Duration,
+    ) -> Result<Reply, CallFailure> {
+        self.call_inner(proxy, method, args, timeout, false)
     }
 
     /// Invoke one extension-host method that takes a cancellation token.
@@ -1658,6 +1915,7 @@ impl Session {
         timeout: Duration,
     ) -> Result<Reply, String> {
         self.call_inner(proxy, method, args, timeout, true)
+            .map_err(|failure| failure.describe(proxy, method, &self.log))
     }
 
     fn call_inner(
@@ -1667,33 +1925,29 @@ impl Session {
         args: Vec<Arg>,
         timeout: Duration,
         cancellable: bool,
-    ) -> Result<Reply, String> {
+    ) -> Result<Reply, CallFailure> {
         let req = self.send_request(proxy, method, args, cancellable);
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(result) = self.results.remove(&req) {
                 return match result {
                     Ok(reply) => Ok(reply),
-                    Err(error) => Err(format!(
-                        "{proxy}.{method} failed: {}\n{}",
-                        error.map(|value| error_text(&value)).unwrap_or_default(),
-                        log_tail(&self.log)
-                    )),
+                    Err(error) => Err(CallFailure::Host(error)),
                 };
             }
             let left = deadline
                 .checked_duration_since(Instant::now())
                 .ok_or_else(|| {
-                    format!(
+                    CallFailure::Transport(format!(
                         "{proxy}.{method} timed out after {timeout:?}\n{}",
                         log_tail(&self.log)
-                    )
+                    ))
                 })?;
-            if !self.pump(left)? {
-                return Err(format!(
+            if !self.pump(left).map_err(CallFailure::Transport)? {
+                return Err(CallFailure::Transport(format!(
                     "extension host exited during {proxy}.{method}\n{}",
                     log_tail(&self.log)
-                ));
+                )));
             }
         }
     }
@@ -1804,16 +2058,6 @@ impl Session {
                     );
                 }
                 "$executeCommand" => return self.execute_workbench_command(&arg(0), &arg(1)),
-                "$publishTestRunProfile" => {
-                    push_log(
-                        &self.log,
-                        format!(
-                            "test run profile '{}' published; no test explorer runs it",
-                            arg(0)["label"].as_str().unwrap_or_default()
-                        ),
-                    );
-                }
-                "$removeTestProfile" => {}
                 _ => return self.unanswered(rpc_id, method),
             },
             PROXY_MAIN_THREAD_CONSOLE => match method {
@@ -1870,8 +2114,8 @@ impl Session {
             PROXY_MAIN_THREAD_EXTENSION_SERVICE => match method {
                 "$getExtension" => {
                     let id = arg(0).as_str().unwrap_or_default().to_lowercase();
-                    if id == self.id_lower {
-                        return Ok(Reply::Json(self.description.clone()));
+                    if let Some(description) = self.extensions.get(&id) {
+                        return Ok(Reply::Json(description.clone()));
                     }
                     return Ok(Reply::Empty);
                 }
@@ -1915,6 +2159,7 @@ impl Session {
                     push_log(&self.log, format!("activating {id} failed: {message}"));
                     self.activation_errors.insert(id, message);
                 }
+                "$acquireExtensionLock" | "$releaseExtensionLock" => {}
                 "$onExtensionRuntimeError" => {
                     push_log(
                         &self.log,
@@ -1934,14 +2179,36 @@ impl Session {
                 return self.unanswered(rpc_id, method);
             }
             PROXY_MAIN_THREAD_AUTHENTICATION => match method {
-                "$getAccounts" => return Ok(Reply::Json(json!([]))),
+                "$getAccounts" => {
+                    let accounts = match gh_github_session() {
+                        Some(session) => json!([{
+                            "id": session["account"]["id"],
+                            "label": session["account"]["label"],
+                            "providerId": "github",
+                        }]),
+                        None => json!([]),
+                    };
+                    return Ok(Reply::Json(accounts));
+                }
                 "$ensureProvider" => return Ok(Reply::Empty),
                 "$getSession" => {
+                    let provider = arg(0).as_str().unwrap_or_default().to_lowercase();
+                    if provider == "github"
+                        && let Some(session) = gh_github_session()
+                    {
+                        push_log(
+                            &self.log,
+                            format!(
+                                "authentication provider '{provider}' served the gh session for {}",
+                                session["account"]["label"]
+                            ),
+                        );
+                        return Ok(Reply::Json(session));
+                    }
                     push_log(
                         &self.log,
                         format!(
-                            "authentication provider '{}' has no session",
-                            arg(0).as_str().unwrap_or_default()
+                            "authentication provider '{provider}' has no session (gh is not signed in)"
                         ),
                     );
                     return Ok(Reply::Empty);
@@ -1950,20 +2217,6 @@ impl Session {
             },
             3 => {
                 if method == "$selectChatModels" {
-                    return Ok(Reply::Json(json!([])));
-                }
-                return self.unanswered(rpc_id, method);
-            }
-            5 => {
-                if matches!(
-                    method,
-                    "$provideCustomAgents"
-                        | "$provideInstructions"
-                        | "$provideSkills"
-                        | "$provideSlashCommands"
-                        | "$provideHooks"
-                        | "$providePlugins"
-                ) {
                     return Ok(Reply::Json(json!([])));
                 }
                 return self.unanswered(rpc_id, method);
@@ -2016,7 +2269,6 @@ fn stable_hash(bytes: &[u8]) -> u64 {
 }
 
 fn init_data(inner: &Inner) -> Value {
-    let identifier = extension_identifier(&inner.id);
     let host = inner.host.as_ref();
     let product = host.map(|host| &host.product);
     let version = product
@@ -2025,10 +2277,12 @@ fn init_data(inner: &Inner) -> Value {
     let name = product
         .and_then(|product| product["nameLong"].as_str())
         .unwrap_or("BSH");
-    let mut activation_events = Map::new();
-    if !inner.activation_events.is_empty() {
-        activation_events.insert(inner.id_lower.clone(), json!(inner.activation_events));
-    }
+    let activation_events = activation_events_for(inner.all_extensions.iter());
+    let my_extensions: Vec<Value> = inner
+        .my_extensions
+        .iter()
+        .map(|id| extension_identifier(id))
+        .collect();
     let workspace = inner.workspace.as_ref().map(|path| {
         let name = path
             .file_name()
@@ -2069,9 +2323,9 @@ fn init_data(inner: &Inner) -> Value {
         "workspace": workspace,
         "extensions": {
             "versionId": 1,
-            "allExtensions": [inner.description],
+            "allExtensions": inner.all_extensions,
             "activationEvents": activation_events,
-            "myExtensions": [identifier]
+            "myExtensions": my_extensions
         },
         "telemetryInfo": {
             "sessionId": "bsh.session",
@@ -2298,47 +2552,31 @@ mod tests {
         assert!(unknown.is_empty(), "no wire id for: {unknown:?}");
     }
 
+    /// The GitHub session the auth proxy serves comes from `gh`. When the
+    /// machine has no signed-in `gh`, the honest answer is "no session", which
+    /// is what an extension sees as `undefined` from `getSession`.
     #[test]
-    fn vscode_commands_map_to_valid_tool_ids_and_back() {
-        let commands = vec![
-            VscodeCommand {
-                command: "visualjj.open-isl".to_string(),
-                title: "Open".to_string(),
-            },
-            VscodeCommand {
-                command: "example.helloVscode".to_string(),
-                title: "Say Hello".to_string(),
-            },
-        ];
-        let (tools, names) = command_tools(&commands);
-        assert_eq!(tools.len(), 2);
-        assert_eq!(tools[0].id.as_str(), "visualjj.open-isl");
-        let mapped = tools[1].id.as_str();
-        assert_ne!(mapped, "example.helloVscode");
-        assert_eq!(
-            names.get(mapped).map(String::as_str),
-            Some("example.helloVscode")
+    fn a_signed_in_gh_yields_a_github_session() {
+        let signed_in = Command::new("gh")
+            .args(["auth", "status"])
+            .stderr(Stdio::null())
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        if !signed_in {
+            return;
+        }
+        let session = gh_github_session().expect("a signed-in gh yields a session");
+        assert_eq!(session["id"], json!("github"));
+        assert!(
+            session["accessToken"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty())
         );
-    }
-
-    #[test]
-    fn command_id_mapping_avoids_existing_contribution_ids() {
-        let commands = vec![
-            VscodeCommand {
-                command: "example_hellovscode".to_string(),
-                title: "Lowercase".to_string(),
-            },
-            VscodeCommand {
-                command: "example.helloVscode".to_string(),
-                title: "Camel".to_string(),
-            },
-        ];
-        let (tools, names) = command_tools(&commands);
-        assert_eq!(tools[0].id.as_str(), "example_hellovscode");
-        assert_eq!(tools[1].id.as_str(), "example_hellovscode-2");
-        assert_eq!(
-            names.get("example_hellovscode-2").map(String::as_str),
-            Some("example.helloVscode")
+        assert!(
+            session["account"]["label"]
+                .as_str()
+                .is_some_and(|l| !l.is_empty())
         );
     }
 
@@ -2402,6 +2640,142 @@ mod tests {
     }
 
     #[test]
+    fn activation_events_cover_every_catalog_extension_with_code() {
+        let command = json!({
+            "publisher": "me",
+            "name": "command",
+            "main": "./a.js",
+            "contributes": {
+                "commands": [{ "command": "me.run", "title": "Run" }],
+                "languages": [{ "id": "alpha", "configuration": "./language.json" }],
+                "views": { "explorer": [{ "id": "me.view" }] }
+            }
+        });
+        let browser = json!({
+            "publisher": "me",
+            "name": "browser",
+            "browser": "./b.js",
+            "contributes": { "commands": [{ "command": "me.browse", "title": "Browse" }] }
+        });
+        let declarative = json!({
+            "publisher": "me",
+            "name": "theme",
+            "contributes": { "themes": [{ "label": "T", "uiTheme": "vs-dark", "path": "./t.json" }] }
+        });
+        let explicit = json!({
+            "publisher": "me",
+            "name": "explicit",
+            "main": "./d.js",
+            "activationEvents": ["onUri", "onLanguage:rust"]
+        });
+        let descriptions = [command, browser, declarative, explicit];
+        let map = activation_events_for(descriptions.iter());
+        let events = |id: &str| {
+            let mut values: Vec<String> = map
+                .get(id)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            values.sort();
+            values
+        };
+        assert_eq!(
+            events("me.command"),
+            ["onCommand:me.run", "onLanguage:alpha", "onView:me.view"]
+        );
+        assert_eq!(events("me.browser"), ["onCommand:me.browse"]);
+        assert_eq!(
+            events("me.explicit"),
+            ["onLanguage:rust", "onUri:me.explicit"]
+        );
+        assert!(
+            !map.contains_key("me.theme"),
+            "declarative extensions have no activation code"
+        );
+    }
+
+    #[test]
+    fn extension_catalog_scans_builtins_and_dependency_closure() {
+        let base = std::env::temp_dir().join(format!(
+            "ferris-vscode-catalog-{}-{}",
+            std::process::id(),
+            stable_hash(b"catalog")
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("extensions");
+        let own = workspace.join("own");
+        let dependency = workspace.join("dep");
+        let builtin = base.join("app/extensions/builtin");
+        for (directory, publisher, name) in [
+            (&own, "me", "own"),
+            (&dependency, "dep", "ext"),
+            (&builtin, "vscode", "builtin"),
+        ] {
+            std::fs::create_dir_all(directory).expect("extension directory");
+            std::fs::write(
+                directory.join("package.json"),
+                serde_json::to_vec(&json!({
+                    "publisher": publisher,
+                    "name": name,
+                    "version": "1.0.0",
+                    "engines": { "vscode": "*" },
+                    "main": "./extension.js"
+                }))
+                .expect("package"),
+            )
+            .expect("package.json");
+        }
+        std::fs::write(
+            dependency.join("package.json"),
+            serde_json::to_vec(&json!({
+                "publisher": "dep",
+                "name": "ext",
+                "version": "1.0.0",
+                "engines": { "vscode": "*" },
+                "main": "./extension.js",
+                "extensionDependencies": ["vscode.builtin"]
+            }))
+            .expect("package"),
+        )
+        .expect("dependency package.json");
+        let own_description = json!({
+            "publisher": "me",
+            "name": "own",
+            "version": "1.0.0",
+            "engines": { "vscode": "*" },
+            "main": "./extension.js",
+            "extensionDependencies": ["dep.ext", "missing.ext"]
+        });
+        let data_root = base.join("data");
+        let (all, mine) = extension_catalog(
+            &own,
+            Some(&base.join("app")),
+            &data_root,
+            "me.own",
+            &own_description,
+        );
+        let by_id: BTreeMap<String, Value> = all
+            .into_iter()
+            .map(|description| (extension_description_id(&description).unwrap(), description))
+            .collect();
+        assert_eq!(by_id["vscode.builtin"]["isBuiltin"], json!(true));
+        assert_eq!(by_id["dep.ext"]["isBuiltin"], json!(false));
+        assert!(by_id.contains_key("vscode.github-authentication"));
+        assert_eq!(
+            mine,
+            BTreeSet::from([
+                "dep.ext".to_string(),
+                "me.own".to_string(),
+                "vscode.builtin".to_string(),
+            ])
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn activates_a_real_vscode_extension_when_a_path_is_given() {
         let Ok(path) = std::env::var("FERRIS_VSCODE_TEST_PATH") else {
             return;
@@ -2413,57 +2787,55 @@ mod tests {
             std::env::temp_dir().join(format!("ferris-vscode-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data_root);
         let runtime = VscodeRuntime::new(&manifest, &root, &data_root, workspace).expect("runtime");
-        let tools = runtime.descriptors();
-        assert!(!tools.is_empty());
         let package = ferris_core::vscode_package::VscodePackageJson::load(&root).expect("package");
         let commands = package.commands();
-        let unique_commands: BTreeSet<&str> = commands
-            .iter()
-            .map(|command| command.command.as_str())
-            .collect();
-        assert_eq!(
-            tools.len(),
-            unique_commands.len(),
-            "every contributed command must become a tool"
+        assert!(
+            !commands.is_empty(),
+            "the real-extension fixture should contribute commands"
         );
-        for tool in &tools {
-            let original = runtime
-                .inner
-                .command_names
-                .get(tool.id.as_str())
-                .cloned()
-                .unwrap_or_else(|| tool.id.as_str().to_string());
-            assert!(
-                unique_commands.contains(original.as_str()),
-                "tool {} does not map back to a contributed command",
-                tool.id
-            );
-        }
         let tokio = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("tokio");
-        tokio.block_on(async {
-            runtime.activate().await.expect("activate");
-            if let Ok(command) = std::env::var("FERRIS_VSCODE_TEST_COMMAND") {
-                let context = CallContext::new(
-                    manifest.id().clone(),
-                    "test",
-                    std::env::var_os("FERRIS_VSCODE_TEST_WORKSPACE").map(PathBuf::from),
-                    30_000,
-                );
+        let activation = tokio.block_on(async {
+            let tools = Runtime::tools(&runtime).await.expect("tools");
+            assert!(
+                tools.is_empty(),
+                "contributed VS Code commands must not become agent tools: {tools:?}"
+            );
+            let activation = runtime.activate().await;
+            if activation.is_ok()
+                && let Ok(command) = std::env::var("FERRIS_VSCODE_TEST_COMMAND")
+            {
                 let arguments: Vec<Value> = std::env::var("FERRIS_VSCODE_TEST_ARGUMENTS")
                     .ok()
                     .and_then(|raw| serde_json::from_str(&raw).ok())
                     .unwrap_or_default();
-                let value = runtime
-                    .call_tool(&command, json!({ "arguments": arguments }), &context)
-                    .await
-                    .expect("command");
-                println!("command result: {value}");
+                match Runtime::command(&runtime, &command, json!({ "arguments": arguments })).await
+                {
+                    Ok(value) => println!("command result: {value}"),
+                    // A sweep over installed extensions runs commands that
+                    // expect editor state or arguments. That failure says
+                    // nothing about the MainThread surface, so the smoke
+                    // harness records it and still checks the gate below.
+                    Err(error)
+                        if std::env::var_os("FERRIS_VSCODE_TEST_ALLOW_COMMAND_ERROR").is_some() =>
+                    {
+                        println!("command error: {error}");
+                    }
+                    Err(error) => panic!("command: {error:?}"),
+                }
             }
             runtime.shutdown().await.expect("shutdown");
+            activation
         });
+        if std::env::var_os("FERRIS_VSCODE_TEST_FULL_LOG").is_some()
+            && let Ok(log) = runtime.inner.log.lock()
+        {
+            for line in log.iter() {
+                println!("FULL {line}");
+            }
+        }
         let recorded: BTreeSet<(u8, String)> = protocol::recorded_entries()
             .into_iter()
             .map(|(id, _, method)| (id, method))
@@ -2486,13 +2858,7 @@ mod tests {
         );
         let logs = log_tail(&runtime.inner.log);
         println!("logs:\n{logs}");
-        if std::env::var_os("FERRIS_VSCODE_TEST_FULL_LOG").is_some()
-            && let Ok(log) = runtime.inner.log.lock()
-        {
-            for line in log.iter() {
-                println!("FULL {line}");
-            }
-        }
+        activation.expect("activate");
     }
 
     /// Real-extension check: open a contributed webview view, load its page from
@@ -2654,6 +3020,178 @@ mod tests {
                 log_tail(&runtime.inner.log)
             );
             runtime.shutdown().await.expect("shutdown");
+        });
+    }
+
+    #[test]
+    fn editor_open_requests_keep_workspace_files_relative_and_reject_outsiders() {
+        let base = std::env::temp_dir().join(format!("ferris-editor-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("workspace");
+        let inside = workspace.join("src").join("main.rs");
+        std::fs::create_dir_all(inside.parent().expect("parent")).expect("directories");
+        std::fs::write(&inside, "fn main() {}\n").expect("file");
+        let outside = base.join("outside.txt");
+        std::fs::write(&outside, "outside\n").expect("file");
+        let workspace = std::fs::canonicalize(&workspace).expect("workspace");
+        assert_eq!(
+            editor_open_for_uri(&file_uri(&inside), Some(&workspace)),
+            crate::editor::EditorOpen {
+                path: "src/main.rs".to_string(),
+                in_workspace: true,
+            }
+        );
+        let outside = editor_open_for_uri(&file_uri(&outside), Some(&workspace));
+        assert!(!outside.in_workspace);
+        assert_eq!(
+            outside.path,
+            std::fs::canonicalize(base.join("outside.txt"))
+                .expect("outside")
+                .to_string_lossy()
+                .replace('\\', "/")
+        );
+        assert!(!editor_open_for_uri(&file_uri(&inside), None).in_workspace);
+        let virtual_uri = json!({
+            "$mid": 1,
+            "scheme": "visualjj-diff",
+            "path": "/workspace/src/main.rs",
+        });
+        let virtual_open = editor_open_for_uri(&virtual_uri, Some(&workspace));
+        assert!(!virtual_open.in_workspace);
+        assert!(virtual_open.path.starts_with("visualjj-diff://"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Real-extension check: VisualJJ's webview context menu "Open File"
+    /// (`visualjj.file.open-file`) plus the page's `platform/openFile` message
+    /// reaches the host as a workspace file-open request.
+    #[test]
+    fn visualjj_open_file_reaches_the_host_queue_when_a_path_and_workspace_are_given() {
+        let (Ok(path), Ok(workspace)) = (
+            std::env::var("FERRIS_VSCODE_TEST_PATH"),
+            std::env::var("FERRIS_VSCODE_TEST_WORKSPACE"),
+        ) else {
+            return;
+        };
+        let root = PathBuf::from(path);
+        let workspace = PathBuf::from(workspace);
+        let manifest = ferris_core::vscode_package::load_vscode_manifest(&root).expect("manifest");
+        let data_root =
+            std::env::temp_dir().join(format!("ferris-vscode-open-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_root);
+        let runtime =
+            VscodeRuntime::new(&manifest, &root, &data_root, Some(workspace)).expect("runtime");
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio");
+        tokio.block_on(async {
+            runtime.activate().await.expect("activate");
+            let surface = runtime
+                .open_webview_view("visualjj.isl", "VisualJJ")
+                .await
+                .expect("visualjj view");
+            let rest = surface.url.split("://").nth(1).expect("url host");
+            let (host, _) = rest.split_once('/').expect("url path");
+            let port: u16 = host.rsplit(':').next().unwrap().parse().expect("port");
+            let handle = surface.handle.clone();
+            let post = |target: &str, body: Value| {
+                use std::io::{Read, Write};
+                let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                let body = body.to_string();
+                write!(
+                    stream,
+                    "POST {target} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                let mut reply = String::new();
+                let _ = stream.read_to_string(&mut reply);
+                reply
+            };
+            let page_message = |message: &str| {
+                json!({
+                    "message": serde_json::to_string(message).unwrap(),
+                    "buffers": [],
+                })
+            };
+            let ready = post(
+                &format!("/message/{handle}"),
+                page_message("{\"type\":\"ready\"}"),
+            );
+            assert!(ready.contains("\"ok\":true"), "ready message refused: {ready}");
+            std::thread::sleep(Duration::from_secs(2));
+            let context = json!({
+                "element": "file",
+                "path": "Cargo.toml",
+                "change_id": "zzzzzzzz",
+                "canRevert": false,
+                "canSplitUp": false,
+                "canTrack": false,
+                "canUntrack": false,
+                "canDelete": false,
+                "preventDefaultContextMenuItems": true,
+                "webviewId": "visualjj.isl"
+            });
+            let menu = post(&format!("/menu/{handle}"), json!({ "context": context }));
+            let body = menu
+                .split_once("\r\n\r\n")
+                .map(|(_, body)| body)
+                .unwrap_or(&menu);
+            let parsed: Value = serde_json::from_str(body.trim()).expect("menu JSON");
+            let item = parsed["items"]
+                .as_array()
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .find(|item| item["command"] == "visualjj.file.open-file")
+                })
+                .cloned()
+                .expect("Open File context menu item");
+            let command = post(
+                &format!("/command/{handle}"),
+                json!({ "command": item["command"], "args": item["args"] }),
+            );
+            assert!(
+                command.contains("\"ok\":true"),
+                "menu command refused: {command}"
+            );
+            std::thread::sleep(Duration::from_secs(1));
+            let _ = runtime.take_editor_opens();
+            let message = post(
+                &format!("/message/{handle}"),
+                page_message("{\"type\":\"platform/openFile\",\"path\":\"Cargo.toml\"}"),
+            );
+            assert!(
+                message.contains("\"ok\":true"),
+                "page message refused: {message}"
+            );
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut seen = Vec::new();
+            let opened = loop {
+                seen.extend(runtime.take_editor_opens());
+                if let Some(open) = seen.iter().find(|open| open.path == "Cargo.toml").cloned() {
+                    break Some(open);
+                }
+                if Instant::now() >= deadline {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            runtime.shutdown().await.expect("shutdown");
+            let open = opened.unwrap_or_else(|| {
+                panic!(
+                    "no editor open request for Cargo.toml; saw {seen:?}\n{}",
+                    log_tail(&runtime.inner.log)
+                )
+            });
+            assert_eq!(
+                open,
+                crate::editor::EditorOpen {
+                    path: "Cargo.toml".to_string(),
+                    in_workspace: true,
+                }
+            );
         });
     }
 }

@@ -2425,16 +2425,17 @@ impl Shell {
             }
         })
         .detach();
-        // Extension views ask for comparisons (`vscode.diff`) through the host's
-        // queue instead of holding the shell, so the shell is what turns a
-        // request into the comparison pane.
-        cx.spawn(async move |this, cx| {
+        // Extension views ask for files (`vscode.open`) and comparisons
+        // (`vscode.diff`) through the host's queues instead of holding the
+        // shell, so the shell is what turns each request into a tab or pane.
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(200))
                     .await;
                 if this
-                    .update(cx, |this, cx| {
+                    .update_in(cx, |this, window, cx| {
+                        this.open_extension_opens(window, cx);
                         this.open_extension_diffs(cx);
                         // A generation published after the shell mounted its
                         // panels (a VS Code extension activating at startup,

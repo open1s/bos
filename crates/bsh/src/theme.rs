@@ -955,7 +955,10 @@ fn publish_webview_theme(palette: Palette) {
         ("errorForeground", hex(palette.error)),
         ("focusBorder", hex(palette.accent)),
         ("contrastBorder", hex(palette.border_strong)),
-        ("widget-shadow", rgba(0x000000, if dark { 0.36 } else { 0.16 })),
+        (
+            "widget-shadow",
+            rgba(0x000000, if dark { 0.36 } else { 0.16 }),
+        ),
         ("editor-background", hex(palette.page)),
         ("editor-foreground", hex(palette.text)),
         ("editorWidget-background", hex(widget)),
@@ -1007,7 +1010,10 @@ fn publish_webview_theme(palette: Palette) {
         ("charts-blue", hex(palette.accent)),
         ("charts-green", hex(palette.success)),
         ("charts-yellow", hex(palette.warn)),
-        ("charts-purple", hex(blend(palette.accent, palette.error, 0.5))),
+        (
+            "charts-purple",
+            hex(blend(palette.accent, palette.error, 0.5)),
+        ),
         // A webview context menu is painted inside the page, so it needs the
         // menu colours a native VS Code menu would take from the theme.
         ("menu-background", hex(palette.new_session_fill)),
@@ -1016,16 +1022,21 @@ fn publish_webview_theme(palette: Palette) {
         ("menu-selectionBackground", hex(palette.accent)),
         ("menu-selectionForeground", "#ffffff".to_string()),
         ("menu-separatorBackground", hex(palette.border)),
-        ("menu-shadow", rgba(0x000000, if dark { 0.36 } else { 0.16 })),
+        (
+            "menu-shadow",
+            rgba(0x000000, if dark { 0.36 } else { 0.16 }),
+        ),
     ]
     .into_iter()
     .map(|(name, value)| (name.to_string(), value))
     .collect();
-    ferris_sdk::host_runtime::webview::set_host_theme(ferris_sdk::host_runtime::webview::WebviewTheme {
-        kind: if dark { "vscode-dark" } else { "vscode-light" }.to_string(),
-        name: if dark { "BSH Dark" } else { "BSH Light" }.to_string(),
-        variables,
-    });
+    ferris_sdk::host_runtime::webview::set_host_theme(
+        ferris_sdk::host_runtime::webview::WebviewTheme {
+            kind: if dark { "vscode-dark" } else { "vscode-light" }.to_string(),
+            name: if dark { "BSH Dark" } else { "BSH Light" }.to_string(),
+            variables,
+        },
+    );
 }
 /// Turn the window's vibrancy material on for dark and off for light.
 #[cfg(target_os = "macos")]

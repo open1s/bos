@@ -87,8 +87,8 @@ impl Session {
                 self.webviews.set_title(&handle, &title);
                 Some(Ok(Reply::Empty))
             }
-            (PROXY_MAIN_THREAD_WEBVIEW_PANELS, "$setIconPath")
-            | (PROXY_MAIN_THREAD_WEBVIEW_PANELS, "$reveal") => Some(Ok(Reply::Empty)),
+            (PROXY_MAIN_THREAD_WEBVIEW_PANELS, "$setIconPath") => Some(Ok(Reply::Empty)),
+            (PROXY_MAIN_THREAD_WEBVIEW_PANELS, "$reveal") => Some(Ok(Reply::Empty)),
             (PROXY_MAIN_THREAD_WEBVIEW_VIEWS, "$registerWebviewViewProvider") => {
                 let view_type = text_arg(1);
                 self.webviews.register_view(&view_type);
@@ -105,9 +105,11 @@ impl Session {
                 self.webviews.set_title(&handle, &title);
                 Some(Ok(Reply::Empty))
             }
-            (PROXY_MAIN_THREAD_WEBVIEW_VIEWS, "$setWebviewViewDescription")
-            | (PROXY_MAIN_THREAD_WEBVIEW_VIEWS, "$setWebviewViewBadge")
-            | (PROXY_MAIN_THREAD_WEBVIEW_VIEWS, "$show") => Some(Ok(Reply::Empty)),
+            (PROXY_MAIN_THREAD_WEBVIEW_VIEWS, "$setWebviewViewDescription") => {
+                Some(Ok(Reply::Empty))
+            }
+            (PROXY_MAIN_THREAD_WEBVIEW_VIEWS, "$setWebviewViewBadge") => Some(Ok(Reply::Empty)),
+            (PROXY_MAIN_THREAD_WEBVIEW_VIEWS, "$show") => Some(Ok(Reply::Empty)),
             _ => None,
         }
     }
@@ -156,7 +158,10 @@ pub(super) fn context_menu(
         let Some(command) = entry.get("command").and_then(Value::as_str) else {
             continue;
         };
-        let when = entry.get("when").and_then(Value::as_str).unwrap_or_default();
+        let when = entry
+            .get("when")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if !super::when::matches(when, &keys) {
             continue;
         }
@@ -330,7 +335,10 @@ mod tests {
                 "preventDefaultContextMenuItems": true,
             }),
         );
-        assert_eq!(labels(&items), ["Create PR", "Ship Now", "-", "New Thread Here"]);
+        assert_eq!(
+            labels(&items),
+            ["Create PR", "Ship Now", "-", "New Thread Here"]
+        );
         assert_eq!(items[0]["command"], "visualjj.commit.create-pr");
         // The command receives the page's context, which is where VisualJJ's
         // handlers read `change_id` and `commit_id` from.

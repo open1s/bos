@@ -9679,10 +9679,7 @@ mod tests {
             "an address with mail tools but no rule mails what it could read itself"
         );
         assert!(
-            agent
-                .required_tools()
-                .iter()
-                .any(|name| name == "listen"),
+            agent.required_tools().iter().any(|name| name == "listen"),
             "the rule names the mail tools, so the schema budget keeps them"
         );
     }

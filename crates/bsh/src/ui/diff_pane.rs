@@ -394,13 +394,19 @@ fn added_file_patch(label: &str, bytes: &[u8]) -> Option<String> {
 /// unified diff is made here; a side the request did not carry is `/dev/null`
 /// on that end, and a file whose two sides agree is left out because comparing
 /// a file with itself shows nothing.
-pub(crate) fn extension_patch(
-    diff: &ferris_sdk::host_runtime::editor::EditorDiff,
-) -> String {
+pub(crate) fn extension_patch(diff: &ferris_sdk::host_runtime::editor::EditorDiff) -> String {
     let mut patch = String::new();
     for file in &diff.files {
-        let old = file.original.as_ref().map(|side| side.text.as_str()).unwrap_or("");
-        let new = file.modified.as_ref().map(|side| side.text.as_str()).unwrap_or("");
+        let old = file
+            .original
+            .as_ref()
+            .map(|side| side.text.as_str())
+            .unwrap_or("");
+        let new = file
+            .modified
+            .as_ref()
+            .map(|side| side.text.as_str())
+            .unwrap_or("");
         if old == new {
             continue;
         }

@@ -238,7 +238,18 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
         proxy: "MainThreadAuthentication",
         response: Response::Dismissed,
         reason: "sign-in needs an interactive window, which this runtime does not open",
-        methods: &["$promptForClientRegistration"],
+        methods: &[
+            "$promptForClientRegistration",
+            "$promptForResourceClientSecret",
+            "$showContinueNotification",
+            "$showDeviceCodeModal",
+        ],
+    },
+    OutOfScope {
+        proxy: "MainThreadAuthentication",
+        response: Response::Refused,
+        reason: "waiting for a URI callback needs an interactive browser window",
+        methods: &["$waitForUriHandler"],
     },
     OutOfScope {
         proxy: "MainThreadAuthentication",
@@ -249,6 +260,7 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
             "$registerDynamicAuthenticationProvider",
             "$sendDidChangeDynamicProviderInfo",
             "$sendDidChangeSessions",
+            "$setSessionsForDynamicAuthProvider",
             "$unregisterAuthenticationProvider",
         ],
     },
@@ -299,16 +311,35 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
         response: Response::Accepted,
         reason: "chat participants are registered; this runtime renders no chat surface",
         methods: &[
+            "$handleAnchorResolve",
+            "$handleProgressChunk",
             "$onDidChangeCustomizations",
             "$onDidChangePromptFiles",
             "$registerAgent",
+            "$registerAgentCompletionsProvider",
             "$registerChatParticipantDetectionProvider",
             "$registerChatSessionCustomizationProvider",
             "$registerPromptFileProvider",
             "$transferActiveChatSession",
+            "$unregisterAgent",
+            "$unregisterAgentCompletionsProvider",
             "$unregisterChatParticipantDetectionProvider",
+            "$updateAgent",
             "$unregisterChatSessionCustomizationProvider",
             "$unregisterPromptFileProvider",
+        ],
+    },
+    OutOfScope {
+        proxy: "MainThreadChatAgents2",
+        response: Response::Empty,
+        reason: "this runtime defines no custom agents, hooks, instructions, plugins, skills, or slash commands",
+        methods: &[
+            "$provideCustomAgents",
+            "$provideHooks",
+            "$provideInstructions",
+            "$providePlugins",
+            "$provideSkills",
+            "$provideSlashCommands",
         ],
     },
     // 6 MainThreadCodeMapper
@@ -353,6 +384,23 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
         reason: "repository change notifications are accepted; no git extension host consumes them",
         methods: &["$onDidChangeRepository"],
     },
+    // 11 MainThreadComments
+    OutOfScope {
+        proxy: "MainThreadComments",
+        response: Response::Accepted,
+        reason: "comment controllers and threads are recorded; no editor renders comment UI",
+        methods: &[
+            "$createCommentThread",
+            "$deleteCommentThread",
+            "$hideCommentThread",
+            "$registerCommentController",
+            "$revealCommentThread",
+            "$unregisterCommentController",
+            "$updateCommentControllerFeatures",
+            "$updateCommentThread",
+            "$updateCommentingRanges",
+        ],
+    },
     // 14 MainThreadDebugService
     OutOfScope {
         proxy: "MainThreadDebugService",
@@ -362,6 +410,7 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
             "$acceptDAError",
             "$acceptDAExit",
             "$acceptDAMessage",
+            "$appendDebugConsole",
             "$registerBreakpoints",
             "$registerDebugAdapterDescriptorFactory",
             "$registerDebugConfigurationProvider",
@@ -369,6 +418,7 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
             "$registerDebugVisualizer",
             "$registerDebugVisualizerTree",
             "$sessionCached",
+            "$setDebugSessionName",
             "$unregisterBreakpoints",
             "$unregisterDebugAdapterDescriptorFactory",
             "$unregisterDebugConfigurationProvider",
@@ -380,7 +430,11 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
         proxy: "MainThreadDebugService",
         response: Response::Refused,
         reason: "no debug adapter host runs in this runtime",
-        methods: &["$startDebugging"],
+        methods: &[
+            "$customDebugAdapterRequest",
+            "$getDebugProtocolBreakpoint",
+            "$startDebugging",
+        ],
     },
     OutOfScope {
         proxy: "MainThreadDebugService",
@@ -398,6 +452,61 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
             "$registerDecorationProvider",
             "$unregisterDecorationProvider",
         ],
+    },
+    // 20 MainThreadTextEditors
+    OutOfScope {
+        proxy: "MainThreadTextEditors",
+        response: Response::Accepted,
+        reason: "decoration types are registered; no editor in this runtime renders decorations",
+        methods: &[
+            "$registerTextEditorDecorationType",
+            "$removeTextEditorDecorationType",
+        ],
+    },
+    // 21 MainThreadEditorInsets
+    OutOfScope {
+        proxy: "MainThreadEditorInsets",
+        response: Response::Accepted,
+        reason: "editor inset updates are recorded; no editor inset renders here",
+        methods: &[
+            "$disposeEditorInset",
+            "$postMessage",
+            "$setHtml",
+            "$setOptions",
+        ],
+    },
+    OutOfScope {
+        proxy: "MainThreadEditorInsets",
+        response: Response::Refused,
+        reason: "creating an editor inset needs an editor widget",
+        methods: &["$createEditorInset"],
+    },
+    // 24 MainThreadTreeViews
+    OutOfScope {
+        proxy: "MainThreadTreeViews",
+        response: Response::Accepted,
+        reason: "tree view providers, badges and refreshes are accepted; this runtime lists no tree and renders no badge",
+        methods: &[
+            "$disposeTree",
+            "$logResolveTreeNodeFailure",
+            "$refresh",
+            "$registerTreeViewDataProvider",
+            "$setBadge",
+            "$setMessage",
+            "$setTitle",
+        ],
+    },
+    OutOfScope {
+        proxy: "MainThreadTreeViews",
+        response: Response::Refused,
+        reason: "resolving dropped tree data needs a registered tree view and file provider",
+        methods: &["$resolveDropFileData"],
+    },
+    OutOfScope {
+        proxy: "MainThreadTreeViews",
+        response: Response::Refused,
+        reason: "revealing a tree item needs a tree view",
+        methods: &["$reveal"],
     },
     // 26 MainThreadLanguageFeatures
     OutOfScope {
@@ -453,19 +562,18 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
             "$unregister",
         ],
     },
-    // 30 MainThreadOutputService
     OutOfScope {
-        proxy: "MainThreadOutputService",
-        response: Response::Accepted,
-        reason: "test run configuration is recorded; no test explorer applies it",
-        methods: &["$updateTestRunConfig"],
+        proxy: "MainThreadLanguageFeatures",
+        response: Response::Refused,
+        reason: "resolving dropped or pasted file data needs a document editor",
+        methods: &["$resolveDocumentOnDropFileData", "$resolvePasteFileData"],
     },
-    // 31 MainThreadProgress
+    // 27 MainThreadLanguages
     OutOfScope {
-        proxy: "MainThreadProgress",
-        response: Response::Dismissed,
-        reason: "a client secret prompt needs an interactive window",
-        methods: &["$promptForResourceClientSecret"],
+        proxy: "MainThreadLanguages",
+        response: Response::Accepted,
+        reason: "language status items are recorded; no status bar displays them",
+        methods: &["$removeLanguageStatus"],
     },
     // 32 MainThreadQuickDiff
     OutOfScope {
@@ -474,11 +582,22 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
         reason: "quick diff providers are registered; no editor shows a diff gutter",
         methods: &[
             "$createSourceControlDiffInformation",
+            "$disposeSourceControlDiffInformation",
             "$registerQuickDiffProvider",
             "$unregisterQuickDiffProvider",
         ],
     },
     // 33 MainThreadAgentEditorComments
+    OutOfScope {
+        proxy: "MainThreadAgentEditorComments",
+        response: Response::Accepted,
+        reason: "agent editor comment changes are recorded; nothing renders editor comments",
+        methods: &[
+            "$addComment",
+            "$deleteComment",
+            "$disposeAgentEditorComments",
+        ],
+    },
     OutOfScope {
         proxy: "MainThreadAgentEditorComments",
         response: Response::Refused,
@@ -513,56 +632,26 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
             "$unregisterProvider",
         ],
     },
-    // 42 MainThreadTerminalService
+    // 43 MainThreadTerminalShellIntegration
     OutOfScope {
-        proxy: "MainThreadTerminalService",
-        response: Response::Accepted,
-        reason: "terminal providers and process notifications are accepted; the runtime never launches a shell, so no process exists to report",
-        methods: &[
-            "$registerCompletionProvider",
-            "$registerProcessSupport",
-            "$registerProfileProvider",
-            "$registerQuickFixProvider",
-            "$sendProcessExit",
-            "$sendProcessProperty",
-            "$sendProcessReady",
-            "$setEnvironmentVariableCollection",
-            "$startLinkProvider",
-            "$stopLinkProvider",
-            "$unregisterCompletionProvider",
-            "$unregisterProfileProvider",
-            "$unregisterQuickFixProvider",
-        ],
+        proxy: "MainThreadTerminalShellIntegration",
+        response: Response::Refused,
+        reason: "terminal shell integration has no shell process to execute commands in",
+        methods: &["$executeCommand"],
     },
-    // 44 MainThreadWebviews
+    // 80 MainThreadChatStatus
     OutOfScope {
-        proxy: "MainThreadWebviews",
+        proxy: "MainThreadChatStatus",
         response: Response::Accepted,
-        reason: "webview options are accepted; no renderer applies them",
-        methods: &["$setOptions"],
+        reason: "chat status entries are accepted; this runtime renders no chat status surface",
+        methods: &["$disposeEntry", "$setEntry"],
     },
     // 45 MainThreadWebviewPanels
-    OutOfScope {
-        proxy: "MainThreadWebviewPanels",
-        response: Response::Refused,
-        reason: "a webview panel needs a renderer, which this runtime does not have",
-        methods: &["$createWebviewPanel"],
-    },
     OutOfScope {
         proxy: "MainThreadWebviewPanels",
         response: Response::Accepted,
         reason: "webview serializers are registered; no panel is ever created",
         methods: &["$registerSerializer", "$unregisterSerializer"],
-    },
-    // 46 MainThreadWebviewViews
-    OutOfScope {
-        proxy: "MainThreadWebviewViews",
-        response: Response::Accepted,
-        reason: "webview view providers are registered; no sidebar exists to host the view",
-        methods: &[
-            "$registerWebviewViewProvider",
-            "$unregisterWebviewViewProvider",
-        ],
     },
     // 47 MainThreadCustomEditors
     OutOfScope {
@@ -605,6 +694,7 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
             "$registerCanonicalUriProvider",
             "$registerEditSessionIdentityProvider",
             "$unregisterCanonicalUriProvider",
+            "$unregisterEditSessionIdentityProvider",
         ],
     },
     // 52 MainThreadFileSystem
@@ -640,6 +730,12 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
     OutOfScope {
         proxy: "MainThreadTask",
         response: Response::Refused,
+        reason: "executing a task needs a task runner process",
+        methods: &["$executeTask", "$getTaskExecution"],
+    },
+    OutOfScope {
+        proxy: "MainThreadTask",
+        response: Response::Refused,
         reason: "a task id is only meaningful with a task runner",
         methods: &["$createTaskId"],
     },
@@ -665,6 +761,37 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
         response: Response::Refused,
         reason: "no task process is running",
         methods: &["$terminateTask"],
+    },
+    // 61 MainThreadGitHub
+    OutOfScope {
+        proxy: "MainThreadGitHub",
+        response: Response::Accepted,
+        reason: "github client release notifications are accepted; this runtime hosts no GitHub API client",
+        methods: &["$releaseClient"],
+    },
+    OutOfScope {
+        proxy: "MainThreadGitHub",
+        response: Response::Refused,
+        reason: "this runtime has no GitHub API client for extension requests",
+        methods: &[
+            "$createGist",
+            "$createGitHubPullRequest",
+            "$createGitHubRepository",
+            "$forkGitHubRepository",
+            "$getAnonymousClient",
+            "$getClient",
+            "$getGist",
+            "$getGitHubCommitAuthor",
+            "$getGitHubRepository",
+            "$getGitHubRepositoryViewerInfo",
+            "$getGitHubUser",
+            "$listGitHubAssignableUsers",
+            "$listGitHubBranches",
+            "$listGitHubPullRequests",
+            "$listGitHubRepositories",
+            "$listGitHubRulesetConnection",
+            "$searchGitHubRepositories",
+        ],
     },
     // 62 MainThreadLabelService
     OutOfScope {
@@ -702,12 +829,22 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
         reason: "opening a notebook needs a notebook document host",
         methods: &["$tryOpenNotebook"],
     },
+    OutOfScope {
+        proxy: "MainThreadNotebookDocuments",
+        response: Response::Refused,
+        reason: "saving a notebook needs a notebook document host",
+        methods: &["$trySaveNotebook"],
+    },
     // 65 MainThreadNotebookEditors
     OutOfScope {
         proxy: "MainThreadNotebookEditors",
         response: Response::Refused,
-        reason: "showing a notebook needs a notebook editor",
-        methods: &["$tryShowNotebookDocument"],
+        reason: "notebook editor actions need a notebook editor this runtime does not host",
+        methods: &[
+            "$tryRevealRange",
+            "$trySetSelections",
+            "$tryShowNotebookDocument",
+        ],
     },
     // 66 MainThreadNotebookKernels
     OutOfScope {
@@ -719,6 +856,7 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
             "$addKernelDetectionTask",
             "$addKernelSourceActionProvider",
             "$beginNotebookExecution",
+            "$completeExecution",
             "$completeNotebookExecution",
             "$emitNotebookKernelSourceActionsChangeEvent",
             "$postMessage",
@@ -726,6 +864,7 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
             "$removeKernel",
             "$removeKernelDetectionTask",
             "$removeKernelSourceActionProvider",
+            "$updateExecution",
             "$updateKernel",
             "$updateNotebookPriority",
             "$variablesUpdated",
@@ -735,7 +874,7 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
         proxy: "MainThreadNotebookKernels",
         response: Response::Refused,
         reason: "no notebook execution host runs in this runtime",
-        methods: &["$createNotebookExecution"],
+        methods: &["$createExecution", "$createNotebookExecution"],
     },
     // 67 MainThreadNotebookRenderers
     OutOfScope {
@@ -752,14 +891,12 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
         methods: &[
             "$closeTunnel",
             "$hasTunnelProvider",
+            "$onFoundNewCandidates",
             "$registerPortsAttributesProvider",
             "$setCandidateFilter",
             "$setCandidatePortSource",
+            "$setRemoteTunnelService",
             "$setTunnelProvider",
-            "$startSendingCommandEvents",
-            "$startSendingDataEvents",
-            "$stopSendingCommandEvents",
-            "$stopSendingDataEvents",
             "$unregisterPortsAttributesProvider",
         ],
     },
@@ -774,6 +911,19 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
         response: Response::Refused,
         reason: "opening a tunnel needs a forwarding host",
         methods: &["$openTunnel"],
+    },
+    // 72 MainThreadBrowserTunnelProxy
+    OutOfScope {
+        proxy: "MainThreadBrowserTunnelProxy",
+        response: Response::Refused,
+        reason: "no browser network tunnel host runs in this runtime",
+        methods: &[
+            "$closeNetworkConnection",
+            "$endNetworkConnection",
+            "$openNetworkConnection",
+            "$readNetworkConnection",
+            "$writeNetworkConnection",
+        ],
     },
     // 71 MainThreadManagedSockets
     OutOfScope {
@@ -796,22 +946,11 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
         methods: &[
             "$emitTimelineChangeEvent",
             "$emitWorkspaceTimelineChangeEvent",
-            "$logResolveTreeNodeFailure",
-            "$refresh",
             "$registerTimelineProvider",
             "$registerWorkspaceTimelineProvider",
-            "$setBadge",
-            "$setMessage",
-            "$setTitle",
             "$unregisterTimelineProvider",
             "$unregisterWorkspaceTimelineProvider",
         ],
-    },
-    OutOfScope {
-        proxy: "MainThreadTimeline",
-        response: Response::Refused,
-        reason: "revealing a timeline entry needs a timeline view",
-        methods: &["$reveal"],
     },
     // 74 MainThreadChatArtifactIntegrations
     OutOfScope {
@@ -835,7 +974,6 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
             "$onDidChangeProvider",
             "$registerProvider",
             "$unregisterProvider",
-            "$updateChatSessionItemControllerCapabilities",
         ],
     },
     // 75 MainThreadTesting
@@ -844,14 +982,20 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
         response: Response::Accepted,
         reason: "test controllers are registered; the runtime runs no test host",
         methods: &[
-            "$disposeLinkPresentationWatcher",
+            "$appendCoverage",
+            "$applyTestRunUpdates",
             "$finishedExtensionTestRun",
+            "$finishedTestRunTask",
             "$markTestRetired",
             "$publishDiff",
             "$registerTestController",
             "$startedExtensionTestRun",
+            "$startedTestRunTask",
+            "$subscribeToDiffs",
             "$unregisterTestController",
+            "$unsubscribeFromDiffs",
             "$updateController",
+            "$updateTestRunConfig",
         ],
     },
     OutOfScope {
@@ -877,8 +1021,25 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
     OutOfScope {
         proxy: "MainThreadMcp",
         response: Response::Accepted,
-        reason: "mcp collections are recorded; this runtime starts no mcp server",
-        methods: &["$deleteMcpCollection", "$upsertMcpCollection"],
+        reason: "mcp collections and lifecycle notifications are recorded; this runtime starts no mcp server",
+        methods: &[
+            "$deleteMcpCollection",
+            "$logMcpAuthSetup",
+            "$onDidChangeState",
+            "$onDidPublishLog",
+            "$onDidReceiveMessage",
+            "$upsertMcpCollection",
+        ],
+    },
+    OutOfScope {
+        proxy: "MainThreadMcp",
+        response: Response::Refused,
+        reason: "this runtime starts no mcp client connection",
+        methods: &[
+            "$checkMcpServerAllowed",
+            "$getTokenForProviderId",
+            "$getTokenFromServerMetadata",
+        ],
     },
     // 78 MainThreadAiRelatedInformation
     OutOfScope {
@@ -939,6 +1100,7 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
         methods: &[
             "$acceptLinkPresentationProviderData",
             "$createLinkPresentationWatcher",
+            "$disposeLinkPresentationWatcher",
             "$registerLinkPresentationProvider",
             "$unregisterLinkPresentationProvider",
         ],
@@ -960,6 +1122,8 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
             "$unregisterChatSessionContentProvider",
             "$unregisterChatSessionItemController",
             "$updateChatSessionInputState",
+            "$updateChatSessionItemControllerCapabilities",
+            "$updateChatSessionItems",
         ],
     },
     OutOfScope {
@@ -999,16 +1163,23 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
         methods: &[
             "$acceptChatDebugEvent",
             "$registerChatDebugLogProvider",
-            "$releaseClient",
+            "$subscribeToCoreDebugEvents",
             "$unregisterChatDebugLogProvider",
+            "$unsubscribeFromCoreDebugEvents",
         ],
     },
     // 89 MainThreadBrowsers
     OutOfScope {
         proxy: "MainThreadBrowsers",
         response: Response::Refused,
-        reason: "opening a browser tab needs a browser host",
-        methods: &["$openBrowserTab"],
+        reason: "browser tabs and CDP sessions need a browser host",
+        methods: &[
+            "$closeBrowserTab",
+            "$closeCDPSession",
+            "$openBrowserTab",
+            "$sendCDPMessage",
+            "$startCDPSession",
+        ],
     },
     // 90 MainThreadRemoteAgentHosts
     OutOfScope {
@@ -1016,20 +1187,6 @@ pub(super) const OUT_OF_SCOPE: &[OutOfScope] = &[
         response: Response::Accepted,
         reason: "remote agent hosts are registered; the runtime connects to none",
         methods: &["$registerRemoteAgentHost", "$unregisterRemoteAgentHost"],
-    },
-    // entries: 76 methods: 291
-    OutOfScope {
-        proxy: "MainThreadSCM",
-        response: Response::Accepted,
-        reason: "source control state is pushed to a view this runtime does not render, so no explorer lists the resources",
-        methods: &[
-            "$registerGroups",
-            "$registerSourceControl",
-            "$setInputBoxEnablement",
-            "$setInputBoxVisibility",
-            "$updateGroup",
-            "$updateSourceControl",
-        ],
     },
 ];
 
@@ -1070,6 +1227,7 @@ mod tests {
         include_str!("../vscode.rs"),
         include_str!("workspace.rs"),
         include_str!("surface.rs"),
+        include_str!("webview.rs"),
         include_str!("workbench.rs"),
         include_str!("edits.rs"),
         include_str!("secrets.rs"),
@@ -1077,19 +1235,186 @@ mod tests {
 
     use super::recorded_entries as surface;
 
-    /// Whether a handler names this method as a match arm or a comparison.
+    /// The numeric id a `const NAME: u8 = N;` line gives a proxy constant.
+    fn constant_id(name: &str) -> Option<u8> {
+        for source in ANSWERING_SOURCES {
+            for line in source.lines() {
+                let line = line.trim();
+                let Some(rest) = line
+                    .strip_prefix("const ")
+                    .or_else(|| line.strip_prefix("pub(super) const "))
+                else {
+                    continue;
+                };
+                let Some((key, value)) = rest.split_once(':') else {
+                    continue;
+                };
+                if key.trim() != name {
+                    continue;
+                }
+                let value = value.split_once('=')?.1.trim().trim_end_matches(';');
+                if let Ok(id) = value.trim().parse::<u8>() {
+                    return Some(id);
+                }
+            }
+        }
+        None
+    }
+
+    /// The proxy a `(PROXY_CONST, "$method")` tuple arm names, if the line is one.
+    fn tuple_proxy_id(line: &str, method: &str) -> Option<u8> {
+        let index = line.find(&format!(", \"{method}\")"))?;
+        let before = &line[..index];
+        let open = before.rfind('(')?;
+        let ident = before[open + 1..].trim();
+        if ident.is_empty() || !ident.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        if let Ok(id) = ident.parse::<u8>() {
+            return Some(id);
+        }
+        constant_id(ident)
+    }
+
+    /// Maps each `handle_*` function to the proxy id that dispatches to it.
+    fn handler_proxies() -> std::collections::BTreeMap<String, u8> {
+        let mut proxies = std::collections::BTreeMap::new();
+        for source in ANSWERING_SOURCES {
+            for line in source.lines() {
+                let Some((left, right)) = line.split_once("=>") else {
+                    continue;
+                };
+                let Some(rest) = right.trim_start().strip_prefix("self.") else {
+                    continue;
+                };
+                let name = rest.split('(').next().unwrap_or_default().trim();
+                if !name.starts_with("handle_") {
+                    continue;
+                }
+                let ident = left.trim();
+                let id = ident.parse::<u8>().ok().or_else(|| constant_id(ident));
+                if let Some(id) = id {
+                    proxies.insert(name.to_string(), id);
+                }
+            }
+        }
+        proxies
+    }
+
+    /// The proxy a direct `PROXY => match method` block answers, if the line
+    /// opens one.
+    fn direct_proxy_block(line: &str) -> Option<u8> {
+        let (left, right) = line.split_once("=>")?;
+        let left = left.trim();
+        if left.is_empty() || left.contains(char::is_whitespace) {
+            return None;
+        }
+        let right = right.trim();
+        if !(right.starts_with("match method") || right.starts_with('{')) {
+            return None;
+        }
+        left.parse::<u8>().ok().or_else(|| constant_id(left))
+    }
+
+    struct CodeAnswers {
+        pairs: BTreeSet<(u8, String)>,
+        wildcard: BTreeSet<String>,
+    }
+
+    /// Every method the Rust sources answer, keyed by the proxy it answers.
     ///
     /// The check is textual on purpose: it is a review aid, not a type system.
     /// A method is answered when a handler line mentions it next to `=>`, `==`
-    /// or `!=`, which is how every dispatch in this module is written.
-    fn answered_by_code(method: &str) -> bool {
-        let needle = format!("\"{method}\"");
-        ANSWERING_SOURCES.iter().any(|source| {
-            source.lines().any(|line| {
-                line.contains(&needle)
-                    && (line.contains("=>") || line.contains("==") || line.contains("!="))
-            })
+    /// or `!=`, which is how every dispatch in this module is written. A tuple
+    /// arm `(PROXY_CONST, "$method")` answers only the proxy it names, and a
+    /// `handle_*` function or direct `PROXY_X => match method` block only
+    /// answers its own proxy, because the upstream protocol reuses method names
+    /// across proxies (`$postMessage` is on webviews, notebook kernels and
+    /// notebook renderers alike). A line outside any such context answers all
+    /// proxies, matching the source layout of shared helper functions.
+    fn code_answers() -> &'static CodeAnswers {
+        static ANSWERS: std::sync::OnceLock<CodeAnswers> = std::sync::OnceLock::new();
+        ANSWERS.get_or_init(|| {
+            let handler_proxies = handler_proxies();
+            let mut answers = CodeAnswers {
+                pairs: BTreeSet::new(),
+                wildcard: BTreeSet::new(),
+            };
+            for source in ANSWERING_SOURCES {
+                let mut current_fn: Option<String> = None;
+                let mut fn_indent = 0;
+                let mut direct_stack: Vec<(usize, u8)> = Vec::new();
+                for line in source.lines() {
+                    let trimmed = line.trim_start();
+                    let indent = line.len() - trimmed.len();
+                    if current_fn.is_some() && indent <= fn_indent && trimmed.starts_with('}') {
+                        current_fn = None;
+                    }
+                    while direct_stack
+                        .last()
+                        .is_some_and(|(opener, _)| indent <= *opener)
+                    {
+                        direct_stack.pop();
+                    }
+                    if let Some(rest) = trimmed
+                        .strip_prefix("pub(super) fn ")
+                        .or_else(|| trimmed.strip_prefix("fn "))
+                    {
+                        current_fn = Some(
+                            rest.split('(')
+                                .next()
+                                .unwrap_or_default()
+                                .trim()
+                                .to_string(),
+                        );
+                        fn_indent = indent;
+                    }
+                    if let Some(block_id) = direct_proxy_block(trimmed) {
+                        direct_stack.push((indent, block_id));
+                    }
+                    if !(line.contains("=>") || line.contains("==") || line.contains("!=")) {
+                        continue;
+                    }
+                    let mut rest = line;
+                    while let Some(start) = rest.find("\"$") {
+                        let after = &rest[start + 1..];
+                        let Some(end) = after[1..].find('"') else {
+                            break;
+                        };
+                        let method = &after[..=end];
+                        let context = tuple_proxy_id(line, method)
+                            .or_else(|| {
+                                current_fn
+                                    .as_deref()
+                                    .and_then(|name| handler_proxies.get(name).copied())
+                            })
+                            .or_else(|| direct_stack.last().map(|(_, id)| *id));
+                        match context {
+                            Some(id) => {
+                                answers.pairs.insert((id, method.to_string()));
+                            }
+                            None => {
+                                answers.wildcard.insert(method.to_string());
+                            }
+                        }
+                        rest = &after[end + 1..];
+                    }
+                }
+            }
+            answers
         })
+    }
+
+    fn answered_by_code(proxy: &str, method: &str) -> bool {
+        let Some(id) = MAIN_THREAD_PROXIES
+            .iter()
+            .find(|(_, name, _)| *name == proxy)
+            .map(|(id, _, _)| *id)
+        else {
+            return false;
+        };
+        let answers = code_answers();
+        answers.pairs.contains(&(id, method.to_string())) || answers.wildcard.contains(method)
     }
 
     #[test]
@@ -1122,7 +1447,7 @@ mod tests {
     fn every_recorded_method_is_answered_or_declared() {
         let mut missing = Vec::new();
         for (id, proxy, method) in surface() {
-            if answered_by_code(&method) || policy(id, &method).is_some() {
+            if answered_by_code(&proxy, &method) || policy(id, &method).is_some() {
                 continue;
             }
             missing.push(format!("{proxy}.{method}"));
@@ -1162,7 +1487,7 @@ mod tests {
         for entry in OUT_OF_SCOPE {
             for method in entry.methods {
                 assert!(
-                    !answered_by_code(method),
+                    !answered_by_code(entry.proxy, method),
                     "{}.{method} has a handler and a declared policy; drop the stale declaration",
                     entry.proxy
                 );

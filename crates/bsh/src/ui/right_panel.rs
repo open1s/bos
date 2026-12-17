@@ -5534,7 +5534,10 @@ impl Shell {
     /// on screen. The native view is not part of GPUI's paint, so a tab that
     /// stops rendering leaves its view over the pane that replaced it.
     pub(crate) fn sync_extension_webviews(&mut self, cx: &mut Context<Self>) {
-        let views: Vec<(String, Entity<crate::ui::extension_panel::ExtensionPanelView>)> = self
+        let views: Vec<(
+            String,
+            Entity<crate::ui::extension_panel::ExtensionPanelView>,
+        )> = self
             .right
             .extension_tabs
             .iter()
@@ -11250,6 +11253,29 @@ impl Shell {
                 diff.title.clone()
             };
             self.open_diff_text(&title, &patch, cx);
+        }
+    }
+
+    /// Open workspace files extension views asked the workbench for
+    /// (`vscode.open`). Each request names a workspace-relative file when the
+    /// URI lies inside the open workspace; the Files pane opens it as a tab.
+    pub(crate) fn open_extension_opens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for open in crate::extension::take_editor_opens() {
+            log::debug!(
+                target: "bsh::extension",
+                "opening extension file '{}' (workspace={})",
+                open.path,
+                open.in_workspace
+            );
+            if !open.in_workspace {
+                log::warn!(
+                    target: "bsh::extension",
+                    "extension file '{}' is outside the open workspace or uses a virtual scheme; no file tab was opened",
+                    open.path
+                );
+                continue;
+            }
+            self.open_file(std::path::Path::new(&open.path), window, cx);
         }
     }
 

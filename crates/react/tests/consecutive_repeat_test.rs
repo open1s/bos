@@ -198,7 +198,12 @@ async fn the_same_query_and_result_is_recorded_once() {
     let mut session = LlmSession::default();
     let mut context = LlmContext::default();
     let answer = engine
-        .react(None, LlmRequest::new("test-model"), &mut session, &mut context)
+        .react(
+            None,
+            LlmRequest::new("test-model"),
+            &mut session,
+            &mut context,
+        )
         .await
         .expect("the turn runs");
 
@@ -233,7 +238,9 @@ async fn the_same_query_and_result_is_recorded_once() {
         "the request that asked the question carried no repeat note"
     );
     assert!(
-        guidance[2].iter().any(|purpose| purpose == "repeat-exchange"),
+        guidance[2]
+            .iter()
+            .any(|purpose| purpose == "repeat-exchange"),
         "the dropped duplicate is reported to the model so it stops asking: {guidance:?}"
     );
 }

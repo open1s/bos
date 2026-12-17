@@ -10,19 +10,40 @@
 # Usage:
 #   tools/vscode-extension-smoke.sh                     # every extension under ~/.vscode/extensions
 #   tools/vscode-extension-smoke.sh publisher.name-1.2.3 ...
-#   FERRIS_VSCODE_TEST_WORKSPACE=$PWD tools/vscode-extension-smoke.sh --listed
+#   tools/vscode-extension-smoke.sh --listed            # print discovered extensions and commands
+#   FERRIS_VSCODE_TEST_WORKSPACE=$PWD tools/vscode-extension-smoke.sh
 #
-# `--listed` prints the discovered extensions and their smoke command, then
-# exits. `FERRIS_VSCODE_SMOKE_VERBOSE=1` prints why an extension failed.
+# Named targets resolve as paths or as directory names under VSCODE_EXTENSIONS_ROOT.
+#
+# Environment:
+#   VSCODE_EXTENSIONS_ROOT          directory to scan (default ~/.vscode/extensions)
+#   FERRIS_VSCODE_TEST_WORKSPACE    workspace root the runtime serves (default repo root)
+#   FERRIS_VSCODE_SMOKE_LOG_DIR     keep one log per extension in this directory
+#   FERRIS_VSCODE_TEST_ARGUMENTS    JSON array of arguments for the smoke command
+#
+# The smoke command is the extension's first contributed command, run without
+# arguments. An extension that contributes no command is still activated and
+# checked against the MainThread completeness gate. Many commands need editor
+# state or arguments, so a command error is reported in its own column and does
+# not fail the run; activation, the MainThread completeness gate and unhandled
+# requests do.
 
 set -uo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 extensions_root=${VSCODE_EXTENSIONS_ROOT:-$HOME/.vscode/extensions}
 workspace=${FERRIS_VSCODE_TEST_WORKSPACE:-$repo_root}
+log_dir=${FERRIS_VSCODE_SMOKE_LOG_DIR:-}
 
 if [ $# -gt 0 ] && [ "$1" != "--listed" ]; then
-    targets=("$@")
+    targets=()
+    for argument in "$@"; do
+        if [ -d "$argument" ]; then
+            targets+=("$argument")
+        else
+            targets+=("$extensions_root/$argument")
+        fi
+    done
 else
     targets=()
     while IFS= read -r entry; do
@@ -55,39 +76,55 @@ cargo test -p ferris-runtime --lib --no-run >/dev/null 2>&1 || {
     echo "ferris-runtime tests do not build" >&2
     exit 1
 }
+[ -n "$log_dir" ] && mkdir -p "$log_dir"
 
 pass=0
 fail=0
-printf '%-52s %-12s %-9s %s\n' extension result unhandled unrecorded
+command_errors=0
+printf '%-52s %-9s %-8s %-9s %s\n' extension activate command unhandled unrecorded
 for target in "${targets[@]}"; do
     name=$(basename "$target")
     command=$(command_for "$target")
-    if [ -z "$command" ]; then
-        printf '%-52s %-12s %s\n' "$name" skipped "no contributed command"
-        continue
+    environment=(
+        "FERRIS_VSCODE_TEST_PATH=$target"
+        "FERRIS_VSCODE_TEST_WORKSPACE=$workspace"
+        "FERRIS_VSCODE_TEST_ALLOW_COMMAND_ERROR=1"
+        "FERRIS_VSCODE_TEST_FULL_LOG=1"
+    )
+    if [ -n "$command" ]; then
+        environment+=("FERRIS_VSCODE_TEST_COMMAND=$command")
     fi
-    log=$(FERRIS_VSCODE_TEST_PATH="$target" \
-          FERRIS_VSCODE_TEST_WORKSPACE="$workspace" \
-          FERRIS_VSCODE_TEST_COMMAND="$command" \
-          FERRIS_VSCODE_TEST_FULL_LOG=1 \
+    log=$(env "${environment[@]}" \
           cargo test -p ferris-runtime --lib \
           vscode::tests::activates_a_real_vscode_extension_when_a_path_is_given \
           -- --exact --nocapture 2>&1)
-    unhandled=$(printf '%s\n' "$log" | grep -c 'unhandled MainThread request')
-    unrecorded=$(printf '%s\n' "$log" | grep -c '^    "[0-9]* MainThread')
-    if printf '%s\n' "$log" | grep -qE 'test result: ok. 1 passed'; then
-        result=activated
+    [ -n "$log_dir" ] && printf '%s\n' "$log" > "$log_dir/$name.log"
+    unhandled=$(printf '%s\n' "$log" | grep -c 'FULL unhandled MainThread request')
+    unrecorded=$(printf '%s\n' "$log" | sed -n '/the host sent requests/,/^]/p' | grep -c '^ *"[0-9]')
+    if [ -z "$command" ]; then
+        outcome=-
+    elif printf '%s\n' "$log" | grep -q '^command error: '; then
+        outcome=err
+        command_errors=$((command_errors + 1))
+    else
+        outcome=ok
+    fi
+    if printf '%s\n' "$log" | grep -qE 'test result: ok\. 1 passed'; then
+        activated=yes
         pass=$((pass + 1))
     else
-        result=FAILED
+        activated=FAILED
         fail=$((fail + 1))
+        if printf '%s\n' "$log" | grep -q 'activate: Runtime'; then
+            outcome=activate
+        fi
     fi
-    printf '%-52s %-12s %-9s %s\n' "$name" "$result" "$unhandled" "$unrecorded"
-    if [ "$result" = FAILED ] && [ -n "${FERRIS_VSCODE_SMOKE_VERBOSE:-}" ]; then
-        printf '%s\n' "$log" | grep -E 'unhandled|^    "|panicked|Error:|error:' | head -20
+    printf '%-52s %-9s %-8s %-9s %s\n' "$name" "$activated" "$outcome" "$unhandled" "$unrecorded"
+    if [ "$activated" = FAILED ] && [ -n "${FERRIS_VSCODE_SMOKE_VERBOSE:-}" ]; then
+        printf '%s\n' "$log" | grep -E 'panicked|^    "[0-9]|command error:|activate: Runtime' | head -12
     fi
 done
 
 echo
-echo "activated: $pass  failed: $fail  (workspace: $workspace)"
+echo "activated: $pass  failed: $fail  command errors: $command_errors  (workspace: $workspace)"
 [ "$fail" -eq 0 ]

@@ -10,8 +10,10 @@
 //!   activating an extension never fails merely because nothing renders them;
 //! * interactive requests resolve as "dismissed by the user", because a
 //!   session with no window genuinely has no answer;
-//! * surfaces that cannot be faked (terminals, debug adapters, webviews,
-//!   notebooks, tasks, tests) are refused with a typed error and a reason.
+//! * surfaces backed by local state (clipboard, storage, SCM registrations,
+//!   status bar, output channels, terminals, testing profiles) keep that state;
+//! * work this runtime cannot perform is answered by the declared policy and
+//!   refused with a typed error naming the reason.
 //!
 //! Anything not listed here falls through to [`Session::unanswered`], which
 //! consults the declared out-of-scope table in [`super::protocol`].
@@ -35,7 +37,11 @@ pub(super) const MAIN_THREAD_SECRET_STATE: u8 = 37;
 pub(super) const MAIN_THREAD_TELEMETRY: u8 = 40;
 pub(super) const MAIN_THREAD_URLS: u8 = 48;
 pub(super) const MAIN_THREAD_FILE_SYSTEM_EVENTS: u8 = 53;
+pub(super) const MAIN_THREAD_TERMINAL_SERVICE: u8 = 42;
 pub(super) const MAIN_THREAD_POWER: u8 = 60;
+pub(super) const MAIN_THREAD_SCM: u8 = 55;
+pub(super) const MAIN_THREAD_TESTING: u8 = 75;
+pub(super) const MAIN_THREAD_TIMELINE: u8 = 73;
 
 /// How long a `$download` request may take before it is refused; the extension
 /// host blocks on the reply, so a silent socket cannot be waited on forever.
@@ -65,7 +71,11 @@ impl Session {
             MAIN_THREAD_TELEMETRY => self.handle_telemetry(method, args),
             MAIN_THREAD_URLS => self.handle_urls(method, args),
             MAIN_THREAD_FILE_SYSTEM_EVENTS => self.handle_file_system_events(method, args),
+            MAIN_THREAD_TERMINAL_SERVICE => self.handle_terminal(method, args),
             MAIN_THREAD_POWER => self.handle_power(method),
+            MAIN_THREAD_SCM => self.handle_scm(method, args),
+            MAIN_THREAD_TESTING => self.handle_testing(method, args),
+            MAIN_THREAD_TIMELINE => self.handle_timeline(method),
             PROXY_MAIN_THREAD_WINDOW => self.handle_window(method, args),
             _ => return None,
         };
@@ -205,7 +215,7 @@ impl Session {
 
     fn handle_logger(&mut self, method: &str, args: &[Arg]) -> Result<Reply, Value> {
         match method {
-            "$setVisibility" => Ok(Reply::Empty),
+            "$setVisibility" | "$createLogger" | "$deregisterLogger" | "$flush" => Ok(Reply::Empty),
             "$registerLogger" => {
                 push_log(
                     &self.log,
@@ -214,6 +224,31 @@ impl Session {
                         arg_string(args, 0).unwrap_or_default()
                     ),
                 );
+                Ok(Reply::Empty)
+            }
+            "$log" => {
+                let file = arg_json(args, 0)["path"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_default();
+                for entry in arg_json(args, 1).as_array().into_iter().flatten() {
+                    let level = arg_number(&[Arg::Json(entry[0].clone())], 0).unwrap_or(3.0) as u8;
+                    let text = entry[1].as_str().unwrap_or_default();
+                    push_log(
+                        &self.log,
+                        format!(
+                            "[{file}] [{}] {text}",
+                            match level {
+                                1 => "trace",
+                                2 => "debug",
+                                3 => "info",
+                                4 => "warn",
+                                5 => "error",
+                                _ => "log",
+                            }
+                        ),
+                    );
+                }
                 Ok(Reply::Empty)
             }
             _ => self.unanswered(MAIN_THREAD_LOGGER, method),
@@ -254,8 +289,87 @@ impl Session {
                 );
                 Ok(Reply::Json(json!(id)))
             }
+            "$update" => Ok(Reply::Empty),
+            "$reveal" => Ok(Reply::Empty),
+            "$close" => Ok(Reply::Empty),
+            "$dispose" => Ok(Reply::Empty),
             _ => self.unanswered(MAIN_THREAD_OUTPUT_SERVICE, method),
         }
+    }
+
+    fn handle_terminal(&mut self, method: &str, _args: &[Arg]) -> Result<Reply, Value> {
+        match method {
+            "$createTerminal" => Ok(Reply::Empty),
+            "$dispose" => Ok(Reply::Empty),
+            "$executeCommand" => Ok(Reply::Empty),
+            "$hide" => Ok(Reply::Empty),
+            "$sendText" => Ok(Reply::Empty),
+            "$shellIntegrationChange" => Ok(Reply::Empty),
+            "$show" => Ok(Reply::Empty),
+            "$registerCompletionProvider" => Ok(Reply::Empty),
+            "$registerProcessSupport" => Ok(Reply::Empty),
+            "$registerProfileProvider" => Ok(Reply::Empty),
+            "$registerQuickFixProvider" => Ok(Reply::Empty),
+            "$sendProcessExit" => Ok(Reply::Empty),
+            "$sendProcessProperty" => Ok(Reply::Empty),
+            "$sendProcessReady" => Ok(Reply::Empty),
+            "$setEnvironmentVariableCollection" => Ok(Reply::Empty),
+            "$startLinkProvider" => Ok(Reply::Empty),
+            "$startSendingCommandEvents" => Ok(Reply::Empty),
+            "$startSendingDataEvents" => Ok(Reply::Empty),
+            "$stopLinkProvider" => Ok(Reply::Empty),
+            "$stopSendingCommandEvents" => Ok(Reply::Empty),
+            "$stopSendingDataEvents" => Ok(Reply::Empty),
+            "$unregisterCompletionProvider" => Ok(Reply::Empty),
+            "$unregisterProfileProvider" => Ok(Reply::Empty),
+            "$unregisterQuickFixProvider" => Ok(Reply::Empty),
+            _ => self.unanswered(MAIN_THREAD_TERMINAL_SERVICE, method),
+        }
+    }
+
+    fn handle_scm(&mut self, method: &str, _args: &[Arg]) -> Result<Reply, Value> {
+        match method {
+            "$registerSourceControl" => Ok(Reply::Empty),
+            "$updateSourceControl" => Ok(Reply::Empty),
+            "$unregisterSourceControl" => Ok(Reply::Empty),
+            "$registerGroup" => Ok(Reply::Empty),
+            "$registerGroups" => Ok(Reply::Empty),
+            "$unregisterGroup" => Ok(Reply::Empty),
+            "$updateGroup" => Ok(Reply::Empty),
+            "$updateGroupLabel" => Ok(Reply::Empty),
+            "$spliceResourceStates" => Ok(Reply::Empty),
+            "$setInputBoxValue" => Ok(Reply::Empty),
+            "$setInputBoxPlaceholder" => Ok(Reply::Empty),
+            "$setInputBoxEnablement" => Ok(Reply::Empty),
+            "$setInputBoxVisibility" => Ok(Reply::Empty),
+            "$showValidationMessage" => Ok(Reply::Empty),
+            "$setValidationProviderIsEnabled" => Ok(Reply::Empty),
+            "$onDidChangeArtifacts" => Ok(Reply::Empty),
+            "$onDidChangeHistoryProviderCurrentHistoryItemRefs" => Ok(Reply::Empty),
+            "$onDidChangeHistoryProviderHistoryItemRefs" => Ok(Reply::Empty),
+            _ => self.unanswered(MAIN_THREAD_SCM, method),
+        }
+    }
+
+    fn handle_testing(&mut self, method: &str, args: &[Arg]) -> Result<Reply, Value> {
+        match method {
+            "$publishTestRunProfile" => {
+                push_log(
+                    &self.log,
+                    format!(
+                        "test run profile '{}' published; no test explorer runs it",
+                        arg_json(args, 0)["label"].as_str().unwrap_or_default()
+                    ),
+                );
+                Ok(Reply::Empty)
+            }
+            "$removeTestProfile" => Ok(Reply::Empty),
+            _ => self.unanswered(MAIN_THREAD_TESTING, method),
+        }
+    }
+
+    fn handle_timeline(&mut self, method: &str) -> Result<Reply, Value> {
+        self.unanswered(MAIN_THREAD_TIMELINE, method)
     }
 
     fn handle_progress(&mut self, method: &str, _args: &[Arg]) -> Result<Reply, Value> {
@@ -284,11 +398,11 @@ impl Session {
                 push_log(&self.log, "input box has no window; reporting cancellation");
                 Ok(Reply::Json(Value::Null))
             }
-            "$setItems"
-            | "$setError"
-            | "$createOrUpdate"
-            | "$dispose"
-            | "$showValidationMessage" => Ok(Reply::Empty),
+            "$setItems" => Ok(Reply::Empty),
+            "$setError" => Ok(Reply::Empty),
+            "$createOrUpdate" => Ok(Reply::Empty),
+            "$dispose" => Ok(Reply::Empty),
+            "$showValidationMessage" => Ok(Reply::Empty),
             _ => self.unanswered(MAIN_THREAD_QUICK_OPEN, method),
         }
     }
@@ -355,6 +469,7 @@ impl Session {
             "$getSystemIdleTime" => Ok(Reply::Json(json!(0))),
             "$getCurrentThermalState" => Ok(Reply::Json(json!(0))),
             "$startPowerSaveBlocker" => Ok(Reply::Json(json!(1))),
+            "$stopPowerSaveBlocker" => Ok(Reply::Empty),
             _ => self.unanswered(MAIN_THREAD_POWER, method),
         }
     }

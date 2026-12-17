@@ -1,10 +1,21 @@
 //! Editor surfaces a runtime asks the host to open.
 //!
-//! A VS Code extension never draws a diff itself: it runs a workbench command
-//! (`vscode.diff`, `_workbench.openMultiDiffEditor`) and the editor shows the
-//! two sides. A host with its own comparison surface renders the same request
-//! from the two documents, so the runtime hands over the texts rather than the
-//! URIs it read them from.
+//! A VS Code extension never draws a file or diff itself: it runs a command
+//! (`vscode.open`, `vscode.diff`, `_workbench.openMultiDiffEditor`) and the
+//! editor shows the result. A host with its own file and comparison surfaces
+//! renders the same request from the path or the two documents, so the runtime
+//! hands over workspace-relative paths and texts rather than the URIs it read
+//! them from.
+
+/// A file an extension asked the workbench to open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorOpen {
+    /// Workspace-relative path for a local file inside the open workspace;
+    /// otherwise the absolute file path or URI string.
+    pub path: String,
+    /// Whether the request names a local file inside the open workspace.
+    pub in_workspace: bool,
+}
 
 /// One side of a comparison: the label a reader sees and the file's text.
 #[derive(Debug, Clone, PartialEq, Eq)]
