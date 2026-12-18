@@ -809,30 +809,32 @@ impl Agent {
         view: &super::contributions::AgentRequestView,
     ) -> HashSet<String> {
         let mut names = HashSet::new();
-        let mut take = |registry: &ToolRegistry| {
-            for (name, tool) in registry.iter() {
-                if tool.deferred() || registry.is_mcp_tool(name) || self.is_deferred_tool(name) {
-                    names.insert(name.clone());
+        {
+            let mut take = |registry: &ToolRegistry| {
+                for (name, tool) in registry.iter() {
+                    if tool.deferred() || registry.is_mcp_tool(name) || self.is_deferred_tool(name)
+                    {
+                        names.insert(name.clone());
+                    }
                 }
-            }
-            for name in registry.async_tool_names() {
-                if registry.is_mcp_tool(&name)
-                    || self.is_deferred_tool(&name)
-                    || registry
-                        .get_async(&name)
-                        .is_some_and(|tool| tool.deferred())
-                {
-                    names.insert(name);
+                for name in registry.async_tool_names() {
+                    if registry.is_mcp_tool(&name)
+                        || self.is_deferred_tool(&name)
+                        || registry
+                            .get_async(&name)
+                            .is_some_and(|tool| tool.deferred())
+                    {
+                        names.insert(name);
+                    }
                 }
+            };
+            if let Some(registry) = self.registry.as_deref() {
+                take(registry);
             }
-        };
-        if let Some(registry) = self.registry.as_deref() {
-            take(registry);
+            if let Some(registry) = view.legacy_tools() {
+                take(registry);
+            }
         }
-        if let Some(registry) = view.legacy_tools() {
-            take(registry);
-        }
-        drop(take);
         for contribution in view.snapshot().tools() {
             if contribution.dispatch().deferred() || self.is_deferred_tool(contribution.name()) {
                 names.insert(contribution.name().to_owned());

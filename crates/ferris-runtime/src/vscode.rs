@@ -233,7 +233,7 @@ impl VscodeRuntime {
     }
 
     /// The contributed commands as agent tools: one descriptor per declared
-    /// command, each carrying the tool id [`command_tool_id`] derives from it.
+    /// command, under the contribution id that command folds to.
     pub fn descriptors(&self) -> Vec<ToolDescriptor> {
         self.inner
             .commands

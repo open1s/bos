@@ -633,8 +633,7 @@ impl ExtensionPanelView {
             .iter()
             .filter(|panel| matches!(panel.webview, Some(WebviewSpec::Page { .. })))
             .map(|panel| panel.panel_id.clone())
-            .filter(|id| !self.panels.iter().any(|panel| panel.panel_id == *id))
-            .next_back();
+            .rfind(|id| !self.panels.iter().any(|panel| panel.panel_id == *id));
         self.panels = panels;
         self.selected = opened
             .and_then(|id| self.panels.iter().position(|panel| panel.panel_id == id))
