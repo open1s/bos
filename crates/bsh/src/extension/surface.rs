@@ -672,6 +672,32 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_panel_naming_its_own_tool_is_admitted() {
+        // The shipped Git panel declares a Refresh button over the `refresh`
+        // tool its package contributes.
+        let git = UiDocument {
+            schema_version: "1.0".to_string(),
+            root: UiNode::Column {
+                children: vec![UiNode::Button {
+                    label: "Refresh".to_string(),
+                    action: "refresh".to_string(),
+                    style: ButtonStyle::Primary,
+                    icon: None,
+                }],
+            },
+        };
+        let mut host = SurfaceHost::new();
+        let report = host.sync(&[PanelAdmission {
+            panel_id: "vcs__git",
+            location: PanelLocation::Right,
+            document: Some(&git),
+            surface: None,
+        }]);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(host.instance_of("vcs__git").is_some());
+    }
+
+    #[test]
     fn panels_become_instances_in_their_slot() {
         let mut host = SurfaceHost::new();
         let right = view();

@@ -615,13 +615,17 @@ impl Walk<'_> {
         if self.bindings.contains_key(action) {
             return;
         }
-        if self.legacy && is_contribution_id(action) {
+        // A 1.0 document carries no binding table: its controls name an
+        // in-package contribution, in the grammar the manifest accepts.
+        if self.legacy && crate::types::validate_contribution_id(action).is_ok() {
             return;
         }
-        self.report.error(
-            field,
-            format!("{action:?} is not a binding this document declares"),
-        );
+        let reason = if self.legacy {
+            format!("{action:?} is not a contribution id")
+        } else {
+            format!("{action:?} is not a binding this document declares")
+        };
+        self.report.error(field, reason);
     }
 
     fn tree(&mut self, node: &crate::ui::UiTreeNode) {
@@ -658,16 +662,6 @@ impl Walk<'_> {
 
 fn default_true() -> bool {
     true
-}
-
-fn is_contribution_id(value: &str) -> bool {
-    value.split('.').count() >= 2
-        && value.split('.').all(|part| {
-            !part.is_empty()
-                && part
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        })
 }
 
 fn valid_image_source(src: &str) -> bool {
@@ -884,6 +878,33 @@ mod tests {
         let surface = SurfaceDocument::from_ui(legacy);
         ensure_valid(surface.validate()).expect("a 1.0 document still validates");
         assert_eq!(surface.schema_version, LEGACY_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_legacy_1_0_document_may_name_a_bare_tool() {
+        // The shipped Git panel declares `"action": "refresh"` over the tool
+        // the same package contributes under that id.
+        let legacy: UiDocument = serde_json::from_value(serde_json::json!({
+            "schema_version": "1.0",
+            "root": {
+                "type": "column",
+                "children": [
+                    { "type": "button", "label": "Refresh", "action": "refresh" },
+                    { "type": "button", "label": "Commit", "action": "com.acme.vcs.commit" }
+                ]
+            }
+        }))
+        .expect("document");
+        let surface = SurfaceDocument::from_ui(legacy);
+        ensure_valid(surface.validate()).expect("a bare tool id is a contribution id");
+        let bad: UiDocument = serde_json::from_value(serde_json::json!({
+            "schema_version": "1.0",
+            "root": { "type": "button", "label": "Go", "action": "not a contribution id" }
+        }))
+        .expect("document");
+        let report = SurfaceDocument::from_ui(bad).validate();
+        assert!(!report.is_valid());
+        assert!(report.errors.iter().any(|issue| issue.field == "surface.action"));
     }
 
     #[test]

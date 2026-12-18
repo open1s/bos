@@ -201,7 +201,7 @@ impl<'de> Deserialize<'de> for ContributionId {
     }
 }
 
-/// Check the dotted contribution identifier grammar.
+/// Check the contribution identifier grammar.
 pub fn validate_contribution_id(raw: &str) -> Result<(), String> {
     if raw.is_empty() || raw.len() > 96 {
         return Err("a contribution id must be 1..=96 bytes".to_string());

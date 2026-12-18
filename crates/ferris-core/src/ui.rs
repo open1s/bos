@@ -859,7 +859,7 @@ fn action_id(field: &str, action: &str, state: &mut WalkState<'_>) {
     if ContributionId::parse(action).is_err() {
         state.report.error(
             field,
-            "must be a dotted contribution id owned by the extension",
+            "must be a contribution id owned by the extension",
         );
     }
 }
