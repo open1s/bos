@@ -904,7 +904,12 @@ mod tests {
         .expect("document");
         let report = SurfaceDocument::from_ui(bad).validate();
         assert!(!report.is_valid());
-        assert!(report.errors.iter().any(|issue| issue.field == "surface.action"));
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|issue| issue.field == "surface.action")
+        );
     }
 
     #[test]
