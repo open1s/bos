@@ -39,6 +39,19 @@ use std::collections::BTreeMap;
 
 use ferris_core::{ExtError, RuntimeKindSpec};
 
+/// Whether this host can run a VS Code extension package: the runtime is
+/// Unix-only and needs an installed VS Code extension host.
+pub fn vscode_host_available() -> bool {
+    #[cfg(unix)]
+    {
+        vscode::host_available()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// Runtime kinds compiled into this crate with default features.
 pub const STANDARD_KINDS: &[&str] = &["builtin", "declarative", "process"];
 

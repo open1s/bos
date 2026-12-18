@@ -26,6 +26,14 @@ fn examples() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/extensions")
 }
 
+/// Whether a VS Code package that carries code can run here: an extension
+/// host app with its interpreter must be installed. Without one only
+/// declarative packages (themes, grammars, snippets) load.
+fn vscode_host_ready() -> bool {
+    ferris_sdk::host_runtime::vscode_host_available()
+        && ferris_sdk::host_runtime::bridge::find_interpreter().is_some()
+}
+
 fn config(root: &Path) -> HostConfig {
     HostConfig {
         root: root.to_path_buf(),
@@ -82,8 +90,8 @@ async fn the_declarative_example_applies_all_file_contributions() {
 )]
 #[tokio::test]
 async fn a_vscode_package_installs_activates_and_runs_its_command() {
-    if ferris_sdk::host_runtime::bridge::find_interpreter().is_none() {
-        eprintln!("skipping VS Code e2e: no Node interpreter for the extension host");
+    if !vscode_host_ready() {
+        eprintln!("skipping VS Code e2e: no VS Code extension host is installed");
         return;
     }
     let root = scratch("vscode-command");
@@ -181,6 +189,7 @@ module.exports = { activate, deactivate() {} };
 
 /// A declarative VS Code theme installs and activates without an extension
 /// host, and its palette reaches the host's theme surfaces.
+#[cfg_attr(windows, ignore = "the VS Code runtime needs a Unix host")]
 #[tokio::test]
 async fn a_declarative_vscode_theme_installs_and_offers_its_palette() {
     let root = scratch("vscode-theme");
@@ -310,10 +319,11 @@ async fn a_git_market_install_reaches_the_installed_inventory() {
 
 /// A VS Code extension advertised by the Git market installs through the
 /// market path and reaches the installed inventory with its vscode runtime.
+#[cfg_attr(windows, ignore = "the VS Code runtime needs a Unix host")]
 #[tokio::test]
 async fn a_vscode_market_entry_installs_through_the_market() {
-    if ferris_sdk::host_runtime::bridge::find_interpreter().is_none() {
-        eprintln!("skipping VS Code market e2e: no Node interpreter for the extension host");
+    if !vscode_host_ready() {
+        eprintln!("skipping VS Code market e2e: no VS Code extension host is installed");
         return;
     }
     let root = scratch("market-vscode");

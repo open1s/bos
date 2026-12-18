@@ -326,6 +326,12 @@ mod tests {
                         "versions": [
                             {
                                 "version": "0.37.0",
+                                "files": [
+                                    { "assetType": VSIX_ASSET, "source": "https://example.invalid/0.37.0-neutral.vsix" }
+                                ]
+                            },
+                            {
+                                "version": "0.37.0",
                                 "targetPlatform": "darwin-arm64",
                                 "files": [
                                     { "assetType": VSIX_ASSET, "source": "https://example.invalid/0.37.0-darwin-arm64.vsix" }
@@ -376,18 +382,16 @@ mod tests {
             entry.path.is_empty(),
             "a gallery entry has no checkout path"
         );
+        // A host with a 0.38.1 archive of its own gets it; any other host
+        // falls back to the neutral 0.37.0, which runs everywhere.
         let host = host_target();
-        let expected = if host.as_deref() == Some("darwin-arm64") {
-            "https://example.invalid/0.38.1-darwin-arm64.vsix"
-        } else if host.as_deref() == Some("win32-x64") {
-            "https://example.invalid/0.38.1-win32-x64.vsix"
-        } else {
-            ""
+        let (version, expected) = match host.as_deref() {
+            Some("darwin-arm64") => ("0.38.1", "https://example.invalid/0.38.1-darwin-arm64.vsix"),
+            Some("win32-x64") => ("0.38.1", "https://example.invalid/0.38.1-win32-x64.vsix"),
+            _ => ("0.37.0", "https://example.invalid/0.37.0-neutral.vsix"),
         };
-        if !expected.is_empty() {
-            assert_eq!(entry.version, "0.38.1");
-            assert_eq!(entry.vsix.as_deref(), Some(expected));
-        }
+        assert_eq!(entry.version, version);
+        assert_eq!(entry.vsix.as_deref(), Some(expected));
     }
 
     #[test]

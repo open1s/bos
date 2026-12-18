@@ -2766,15 +2766,17 @@ async fn an_action_turn_is_sent_back_to_work_on_the_streaming_path() {
 }
 
 /// Each ReAct step gets a fresh typed request; messages produced by a tool call
-/// are present in the NEXT request (issue #427).
+/// are present in the NEXT request (issue #427). The two calls differ, so the
+/// engine records both: an exchange that repeats the previous one is dropped by
+/// the repeat guard and never reaches the next request.
 #[tokio::test]
 async fn each_tool_step_gets_a_fresh_complete_request_snapshot() {
     use futures::StreamExt;
 
     let (agent, requests) = action_agent_recording(
         vec![
-            Step::Tool("read_file", "{}"),
-            Step::Tool("read_file", "{}"),
+            Step::Tool("read_file", r#"{"path":"a"}"#),
+            Step::Tool("read_file", r#"{"path":"b"}"#),
             Step::Text("Final Answer: done"),
         ],
         true,
