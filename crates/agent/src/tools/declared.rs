@@ -48,6 +48,10 @@ impl Tool for DeclaredTool {
         self.inner.json_schema()
     }
 
+    fn model_view(&self, payload: &Value) -> Value {
+        self.inner.model_view(payload)
+    }
+
     fn to_openai_definition(&self) -> ToolDefinition {
         self.inner.to_openai_definition()
     }
@@ -119,6 +123,10 @@ impl AsyncTool for DeclaredAsyncTool {
 
     fn json_schema(&self) -> Value {
         self.inner.json_schema()
+    }
+
+    fn model_view(&self, payload: &Value) -> Value {
+        self.inner.model_view(payload)
     }
 
     fn to_openai_definition(&self) -> ToolDefinition {

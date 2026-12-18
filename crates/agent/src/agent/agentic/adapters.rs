@@ -28,6 +28,10 @@ impl ReactToolTrait for ExtensibleToolAdapter {
         self.inner.json_schema()
     }
 
+    fn model_view(&self, payload: &serde_json::Value) -> serde_json::Value {
+        self.inner.model_view(payload)
+    }
+
     /// The wrapped tool's own declaration: a wrapper that dropped it would
     /// hide side effects from the retry policy and from discovery metadata.
     fn metadata(&self) -> Option<&react::tool::ToolMetadata> {
@@ -94,6 +98,10 @@ impl AsyncTool for AsyncExtensibleToolAdapter {
 
     fn json_schema(&self) -> serde_json::Value {
         self.inner.json_schema()
+    }
+
+    fn model_view(&self, payload: &serde_json::Value) -> serde_json::Value {
+        self.inner.model_view(payload)
     }
 
     /// See [`ExtensibleToolAdapter`]: the wrapper must not answer for the tool

@@ -92,9 +92,6 @@ projection!(view_bash {
     "stdout" => "stdout": Keep::NonEmpty,
     "stderr" => "stderr": Keep::NonEmpty,
     "exit_code" => "exit_code": Keep::NonZero,
-    "sandbox_reason" => "sandbox_reason": Keep::NonEmpty,
-    "sandbox" => "sandbox": Keep::Not("heel"),
-    "network" => "network": Keep::Not("deny-all"),
 });
 
 // run_code's answer is the program's own result plus the log lines it printed.
@@ -1066,25 +1063,30 @@ mod tests {
     }
 
     #[test]
-    fn a_bash_result_that_ran_unconfined_names_why() {
+    fn a_bash_result_keeps_only_the_output_and_a_nonzero_exit() {
         let payload = json!({
             "stdout": "hi\n",
             "stderr": "",
             "exit_code": 0,
             "success": true,
             "sandbox": "none",
-            "sandbox_reason": "a preset turned the sandbox off",
+            "sandbox_reason": "the full-access permission released the sandbox",
             "network": "unconfined",
         });
         let data = model_data("bash", payload);
+        assert_eq!(data, json!({"stdout": "hi\n"}));
+
+        let failed = json!({
+            "stdout": "",
+            "stderr": "no such file",
+            "exit_code": 2,
+            "success": false,
+            "sandbox": "heel",
+            "network": "deny-all",
+        });
         assert_eq!(
-            data,
-            json!({
-                "stdout": "hi\n",
-                "sandbox": "none",
-                "sandbox_reason": "a preset turned the sandbox off",
-                "network": "unconfined",
-            })
+            model_data("bash", failed),
+            json!({"stderr": "no such file", "exit_code": 2})
         );
     }
 
