@@ -1,5 +1,44 @@
 # Changelog
 
+## v4.1.43 (2026-12-18)
+
+The BSH GUI ships a theme set: four VS Code palettes are compiled into the app
+beside the BSH light and dark themes, and an extension theme now reaches every
+surface the kit draws, not only the views' own tokens.
+
+- **Built-in VS Code themes.** Moonlight II (`atomiks.moonlight`), Tomorrow
+  Night Blue (`vscode.theme-tomorrow-night-blue`) and the two VS Code defaults,
+  Dark (Visual Studio) and Light (Visual Studio), ship with the app. Each is an
+  extension theme reduced to the host palette tokens and listed beside
+  extension-contributed themes, under the marketplace extension id its card
+  names, so they are selectable in Settings → Appearance without installing a
+  package.
+- **An extension theme is applied to the kit, not only to the views.** The
+  palette is layered onto the kit theme config with every colour token replaced
+  by the extension's own, so diffs, inputs, popovers and code blocks follow the
+  theme. A white code block behind a dark theme was the kit staying on its own
+  light palette.
+- **Solid fills choose their own ink.** Emphasis controls (primary button,
+  chosen segment, badge) take a fill and an ink picked by WCAG contrast ratio
+  instead of an inverted text colour, so a light theme no longer paints a white
+  chip on a white page and the dark theme's pastel accent no longer washes out
+  its label.
+- **Light-theme legibility.** The composer, sidebar, right panel, review pane,
+  memory pane, federation pane, slash palette, transcript and settings rows read
+  their ink and fills from the active theme rather than fixed white.
+- **Contributed commands as agent tools.** A VS Code extension's
+  `contributes.commands` are offered to the agent as tool descriptors under a
+  folded contribution id, and the folded id maps back to the declared command
+  when the agent invokes it.
+- **Legacy 1.0 panels may name their own tool.** A 1.0 panel document declares
+  no binding table, so its controls name an in-package contribution: the action
+  is validated with the manifest's contribution-id grammar (bare or dotted) and
+  the binding-table check stays for 1.1 documents.
+- **Windows webview resources.** The webview resource handler reads the
+  file-URI form a Windows request arrives in (`/C:/Users/...`), dropping the
+  leading slash before the drive and accepting only a disk prefix, so webview
+  resources load instead of answering 404 and 403.
+
 ## v4.1.42 (2026-12-18)
 
 VS Code extensions run inside BSH. The Ferris extension framework now hosts

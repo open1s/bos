@@ -41,16 +41,16 @@
 
 ---
 
-> **Release 4.1.42 — VS Code extensions run inside BSH.** The Ferris extension
-> framework now hosts VS Code extensions on a Bun-based extension host: the
-> marketplace tab searches and installs VSIX packages beside native Ferris
-> extensions, contributed commands and panels appear in the BSH command palette
-> and sidebar, and webview panels render through a local HTTP surface with a
-> full `acquireVsCodeApi()` bridge. The contribution publication root is now
-> atomic and generation-scoped, so a Ferris extension's commands, panels and
-> tools publish as one immutable revision that the agent and host both see. See
-> [VS Code extension support](#vs-code-extension-support) and the
-> [changelog](CHANGELOG.md) for the full set.
+> **Release 4.1.43 — a built-in theme set for the BSH GUI.** Moonlight II,
+> Tomorrow Night Blue and the two VS Code defaults, Dark (Visual Studio) and
+> Light (Visual Studio), ship inside the app beside the BSH light and dark
+> themes and are selectable in Settings → Appearance without installing a
+> package. An extension theme is now layered onto the kit as well as the views,
+> so diffs, inputs, popovers and code blocks follow the palette instead of
+> staying on the kit's own palette, and emphasis controls pick their ink by
+> contrast instead of inverting the text colour. See
+> [Built-in themes](#built-in-themes) and the [changelog](CHANGELOG.md) for the
+> full set.
 
 ## What is BOS?
 
@@ -474,6 +474,8 @@ BSH provides a native GPUI environment for developing, using and operating agent
 - **Browser pane** — embedded WebView for browsing alongside an agent.
 - **Code editor** — file tree, tabs, diffs and tree-sitter language grammars.
 - **Settings and credentials** — provider configuration and an encrypted vault.
+- **Themes** — the BSH light and dark themes, four built-in VS Code palettes,
+  and any extension-contributed theme, applied to the whole window.
 - **Bilingual interface** — English and Chinese.
 - **Extensions** — add tools, commands, panels, prompts, contexts, skills, themes, language services, agent roles, workflows, storage and hooks.
 - **Review and audit** — file changesets with structural diffs, findings and
@@ -497,6 +499,29 @@ BSH provides a native GPUI environment for developing, using and operating agent
 | ![BSH extension manager placeholder](docs/assets/bsh-showcase/extensions.png) | ![BSH settings placeholder](docs/assets/bsh-showcase/settings.png) |
 
 Replacement instructions: [BSH screenshot guide](docs/assets/bsh-showcase/README.md).
+
+### Built-in themes
+
+Four VS Code palettes are compiled into BSH and listed in **Settings →
+Appearance** beside extension-contributed themes, so a theme is one click away
+without installing a package. Each card names the marketplace extension that
+ships the palette, and the choice is kept as `extension_theme` in
+`~/.bos/bsh/settings.toml`:
+
+| Theme | Extension theme id |
+|---|---|
+| Moonlight II | `ext.atomiks.moonlight.moonlight-ii` |
+| Tomorrow Night Blue | `ext.vscode.theme-tomorrow-night-blue.tomorrow-night-blue` |
+| Dark (Visual Studio) | `ext.vscode.theme-defaults.visual-studio-dark` |
+| Light (Visual Studio) | `ext.vscode.theme-defaults.visual-studio-light` |
+
+A theme chooses its own light or dark mode from its page colour, and it is
+applied to the kit as well as to the views: diffs, inputs, popovers and code
+blocks take the palette too, so no surface keeps the kit's own colour behind a
+theme that chose another. Emphasis controls pick the ink that contrasts with
+their fill, so a light theme no longer paints a white label on a white chip.
+Selecting the kit card clears the selection and returns to the BSH theme of the
+current mode.
 
 ## Ferris Extension Framework
 
@@ -547,6 +572,7 @@ contributions appear in BSH alongside native Ferris extensions.
 | **Workspace** | `vscode.workspace` APIs map to the BSH workspace: file system, configuration, tasks, terminals and debug |
 | **Secrets** | `vscode.secrets` stores extension secrets in the BSH encrypted vault |
 | **When clauses** | `when` clause expressions evaluate against BSH context keys to control visibility and enablement |
+| **Themes** | Extension themes apply to the whole window, and four marketplace palettes ship built in (see [Built-in themes](#built-in-themes)) |
 
 The contribution publication root is atomic and generation-scoped: a Ferris
 extension's commands, panels, tools and other contributions publish as one

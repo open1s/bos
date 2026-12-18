@@ -41,7 +41,7 @@
 
 ---
 
-> **4.1.42 版本 —— VS Code 扩展在 BSH 中运行。** Ferris 扩展框架现在通过基于 Bun 的扩展宿主运行 VS Code 扩展：市场标签页可搜索并安装 VSIX 包，与原生 Ferris 扩展并列；扩展贡献的命令和面板出现在 BSH 命令面板和侧边栏中；Webview 面板通过本地 HTTP 服务和完整的 `acquireVsCodeApi()` 桥接渲染。贡献发布根现在是原子且按代际隔离的，Ferris 扩展的命令、面板和工具作为一个不可变修订版发布，Agent 和宿主同时可见。详见 [VS Code 扩展支持](#vs-code-扩展支持)与[更新日志](CHANGELOG.md)。
+> **4.1.43 版本 —— BSH GUI 自带一套主题。** Moonlight II、Tomorrow Night Blue 以及 VS Code 的两个默认主题 Dark (Visual Studio) 与 Light (Visual Studio) 已内置在应用中，与 BSH 浅色/深色主题并列，在 设置 → 外观 中无需安装扩展包即可选用。扩展主题现在同时作用于 kit 组件与视图：Diff、输入框、弹层和代码块都跟随所选配色，不再停留在 kit 自身的配色上；强调色控件的文字颜色按对比度选择，而不是简单反色。详见[内置主题](#内置主题)与[更新日志](CHANGELOG.md)。
 
 ## BOS 是什么？
 
@@ -405,6 +405,7 @@ BSH 提供基于 GPUI 的原生环境，用于开发、使用和运营 Agent。�
 - **浏览器面板** —— 在 Agent 工作空间中使用嵌入式 WebView。
 - **代码编辑器** —— 文件树、标签页、Diff 和 tree-sitter 语言语法。
 - **设置与凭据** —— Provider 配置和加密 Vault。
+- **主题** —— BSH 浅色/深色主题、四个内置 VS Code 配色，以及任意扩展提供的主题，作用于整个窗口。
 - **双语界面** —— 中文与英文。
 - **扩展能力** —— 增加工具、命令、面板、提示词、上下文、技能、主题、语言服务、Agent 角色、工作流、存储和 Hooks。
 - **审查与审计** —— 文件变更集、结构化 Diff、发现项与决策，并与工具调用审计时间线互通。
@@ -424,6 +425,19 @@ BSH 提供基于 GPUI 的原生环境，用于开发、使用和运营 Agent。�
 | ![BSH 扩展管理器占位图](docs/assets/bsh-showcase/extensions.png) | ![BSH 设置占位图](docs/assets/bsh-showcase/settings.png) |
 
 替换要求：[BSH 截图替换指南](docs/assets/bsh-showcase/README.md)。
+
+### 内置主题
+
+四个 VS Code 配色内置在 BSH 中，与扩展提供的主题并列显示在 **设置 → 外观** 中，无需安装扩展包即可切换。每张卡片以提供该配色的市场扩展命名，选择结果保存在 `~/.bos/bsh/settings.toml` 的 `extension_theme`：
+
+| 主题 | 扩展主题 ID |
+|---|---|
+| Moonlight II | `ext.atomiks.moonlight.moonlight-ii` |
+| Tomorrow Night Blue | `ext.vscode.theme-tomorrow-night-blue.tomorrow-night-blue` |
+| Dark (Visual Studio) | `ext.vscode.theme-defaults.visual-studio-dark` |
+| Light (Visual Studio) | `ext.vscode.theme-defaults.visual-studio-light` |
+
+主题根据自己的页面颜色决定浅色或深色模式，并且同时作用于 kit 组件与视图：Diff、输入框、弹层和代码块都使用所选配色，不会出现主题已换色而某个界面仍保留 kit 自身配色的情况。强调色控件按对比度选择文字颜色，浅色主题不会再在白底上出现白色文字。选择 kit 卡片会清除扩展主题，回到当前模式下的 BSH 主题。
 
 ## Ferris 扩展框架
 
@@ -472,6 +486,7 @@ VS Code 市场或本地 VSIX 文件安装，其贡献与原生 Ferris 扩展并�
 | **工作区** | `vscode.workspace` API 映射到 BSH 工作区：文件系统、配置、任务、终端和调试 |
 | **Secrets** | `vscode.secrets` 将扩展密钥存储在 BSH 加密 Vault 中 |
 | **When 子句** | `when` 子句表达式根据 BSH 上下文键求值，控制可见性和启用状态 |
+| **主题** | 扩展主题作用于整个窗口，另有四个市场配色内置提供（见[内置主题](#内置主题)） |
 
 贡献发布根是原子且按代际隔离的：Ferris 扩展的命令、面板、工具和其他贡献作为
 一个不可变修订版发布，Agent Runtime 和 BSH 宿主同时消费，因此半激活的扩展不会
