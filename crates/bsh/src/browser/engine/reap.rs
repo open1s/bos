@@ -933,6 +933,52 @@ mod tests {
         command.spawn().expect("a marked sleeper")
     }
 
+    /// Block until a pid is no longer a LIVE process, or panic with `why`: a
+    /// killed grandchild leaves the group at once, but its corpse stays a
+    /// zombie until whatever adopted it reaps it - which is the kernel's
+    /// business, not the killer's. A zombie is not a live engine (see
+    /// `Owner::is_empty`), so the test waits for liveness to end rather than
+    /// for the pid to disappear.
+    #[cfg(unix)]
+    fn wait_not_live(pid: u32, why: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while SystemProcesses.alive(pid) && !is_zombie(pid) {
+            assert!(Instant::now() < deadline, "pid {pid} {why}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Whether the process table lists `pid` as an unreaped corpse.
+    #[cfg(all(unix, target_os = "linux"))]
+    fn is_zombie(pid: u32) -> bool {
+        // stat is "pid (comm) state ...": state follows the last ')'.
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                let close = stat.rfind(')')?;
+                stat[close + 1..]
+                    .split_whitespace()
+                    .next()
+                    .map(|state| state == "Z")
+            })
+            .unwrap_or(false)
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn is_zombie(pid: u32) -> bool {
+        std::process::Command::new("ps")
+            .args(["-o", "state=", "-p", &pid.to_string()])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .trim_start()
+                    .starts_with('Z')
+            })
+            .unwrap_or(false)
+    }
+
     /// Block until the child is really gone, so a failed kill is reported as
     /// one instead of as a passing test.
     fn wait_for_exit(child: &mut std::process::Child) {
@@ -1213,10 +1259,7 @@ mod tests {
             "the tree kill must confirm an empty group"
         );
         wait_for_exit(&mut child);
-        assert!(
-            !SystemProcesses.alive(grandchild),
-            "pid {grandchild} is in the root's group and must die with it"
-        );
+        wait_not_live(grandchild, "is in the root's group and must die with it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1308,10 +1351,7 @@ mod tests {
         let report = reap_orphans(&dir, &table);
         assert_eq!(report.reaped, vec![root_pid], "{report:?}");
         wait_for_exit(&mut child);
-        assert!(
-            !SystemProcesses.alive(grandchild),
-            "pid {grandchild} is in the reaped group and must die with it"
-        );
+        wait_not_live(grandchild, "is in the reaped group and must die with it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1359,10 +1399,7 @@ mod tests {
         assert!(kill.killed.contains(&detached_pid), "{kill:?}");
         wait_for_exit(&mut root);
         wait_for_exit(&mut detached);
-        assert!(
-            !SystemProcesses.alive(group_child),
-            "the root's group child dies with the group kill"
-        );
+        wait_not_live(group_child, "dies with the root's group kill");
         assert!(
             profile.exists(),
             "the profile is the caller's to remove, never the kill's"
@@ -1439,10 +1476,7 @@ mod tests {
             vec![marker.clone()],
             "the stale record is cleared only after the marker is clean: {report:?}"
         );
-        assert!(
-            !SystemProcesses.alive(member),
-            "the surviving member {member} is killed by its marker"
-        );
+        wait_not_live(member, "is killed by its marker");
         assert!(
             !pid_dir(&dir).join(format!("{marker}.pid")).exists(),
             "nothing names the marker any more, so the record goes"
