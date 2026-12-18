@@ -1,0 +1,21 @@
+{
+  "name": "Moonlight II",
+  "colors": {
+    "page": "#222436",
+    "sidebar_bg": "#1e2030",
+    "selected_row": "#2f334d",
+    "new_session_fill": "#2f334d",
+    "hover": "#2f334d",
+    "text": "#c8d3f5",
+    "muted": "#828bb8",
+    "faint": "#444a73",
+    "border_soft": "#2f334d",
+    "border": "#191a2a",
+    "border_strong": "#444a73",
+    "accent": "#7cafff",
+    "error": "#ff5370",
+    "success": "#c3e88d",
+    "warn": "#ffc777",
+    "user_bubble": "#2f334d"
+  }
+}

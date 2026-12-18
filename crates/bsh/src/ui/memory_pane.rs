@@ -26,7 +26,7 @@ where
     let id = id.into();
     let selector = id.to_string();
     let (fg, bg) = if primary {
-        (0xFFFFFF, theme::accent())
+        (theme::accent_ink(), theme::accent())
     } else {
         (theme::text(), theme::new_session_fill())
     };
@@ -1022,7 +1022,7 @@ impl Shell {
                 linear_color_stop(opaque(theme::accent()), 0.0),
                 linear_color_stop(opaque(0x6366F1), 1.0),
             ))
-            .child(icon(IconName::BookOpen, 23.0, 0xFFFFFF));
+            .child(icon(IconName::BookOpen, 23.0, theme::accent_ink()));
         let titles = div()
             .flex()
             .flex_col()

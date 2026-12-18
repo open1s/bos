@@ -1326,7 +1326,7 @@ impl Shell {
                                 .on_click(cx.listener(|this, _event, window, cx| {
                                     this.commit_note(window, cx);
                                 }))
-                                .child(txt(save, theme::CHIP_SIZE, 0xffffff)),
+                                .child(txt(save, theme::CHIP_SIZE, theme::accent_ink())),
                         )
                         .child(
                             div()

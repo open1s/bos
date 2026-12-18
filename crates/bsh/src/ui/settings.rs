@@ -1469,7 +1469,7 @@ impl Shell {
                         .items_center()
                         .cursor_pointer()
                         .hover(|s| s.opacity(0.9))
-                        .child(txt(tr(lang, "settings.save"), 13.0, 0xFFFFFF))
+                        .child(txt(tr(lang, "settings.save"), 13.0, theme::accent_ink()))
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.save_settings(cx);
                         })),
@@ -2141,6 +2141,14 @@ impl Shell {
         let glow_a = theme::blend_into(accent, theme::page(), 0.58);
         let glow_b = theme::blend_into(0x2DD4BF, theme::page(), 0.72);
         let rim = theme::blend_into(violet, theme::page(), 0.70);
+        // The dark card is the tint at 12% over the page, where a white mark
+        // carries no identity: the glyph takes the section colour lifted off
+        // it, while the light theme keeps the reference's white-on-tint mark.
+        let glyph_ink = if theme::is_dark() {
+            theme::lift(tint, 0.35)
+        } else {
+            0xFFFFFF
+        };
         let inner = div()
             .relative()
             .w_full()
@@ -2259,7 +2267,7 @@ impl Shell {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(icon(glyph, 29.0, 0xFFFFFF)),
+                            .child(icon(glyph, 29.0, glyph_ink)),
                     )
                     .child(
                         div()
@@ -3803,6 +3811,7 @@ impl Shell {
         let sandbox_on = self.state.settings.global.general.sandbox_active();
         let mut rows: Vec<AnyElement> = Vec::new();
         if self.preset_editor.is_none() {
+            let ink = theme::accent_ink();
             rows.push(
                 div()
                     .w_full()
@@ -3828,9 +3837,9 @@ impl Shell {
                             .gap(px(6.0))
                             .cursor_pointer()
                             .hover(|style| style.opacity(0.9))
-                            .child(icon(IconName::Plus, 13.0, 0xFFFFFF))
+                            .child(icon(IconName::Plus, 13.0, ink))
                             .child(
-                                txt(tr(lang, "settings.presetNew"), 12.0, 0xFFFFFF)
+                                txt(tr(lang, "settings.presetNew"), 12.0, ink)
                                     .font_weight(FontWeight::MEDIUM),
                             )
                             .on_click(cx.listener(|this, _event, _window, cx| {
@@ -4179,10 +4188,14 @@ impl Shell {
                                 .px(px(12.0))
                                 .py(px(5.0))
                                 .rounded(px(8.0))
-                                .bg(rgb(theme::text()))
+                                .bg(rgb(theme::solid_fill()))
                                 .cursor_pointer()
                                 .hover(|style| style.opacity(0.9))
-                                .child(txt(tr(lang, "settings.presetSave"), 12.0, theme::page()))
+                                .child(txt(
+                                    tr(lang, "settings.presetSave"),
+                                    12.0,
+                                    theme::solid_ink(),
+                                ))
                                 .on_click(cx.listener(|this, _event, window, cx| {
                                     this.save_preset_editor(window, cx);
                                 })),
@@ -6389,7 +6402,7 @@ impl Shell {
                     .px(px(12.0))
                     .rounded(px(8.0))
                     .bg(if chosen {
-                        rgb(theme::text())
+                        rgb(theme::solid_fill())
                     } else {
                         rgb(theme::page())
                     })
@@ -6399,7 +6412,11 @@ impl Shell {
                     .child(txt(
                         label,
                         14.0,
-                        if chosen { theme::page() } else { theme::text() },
+                        if chosen {
+                            theme::solid_ink()
+                        } else {
+                            theme::text()
+                        },
                     ))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         match owned.clone() {
@@ -6485,7 +6502,7 @@ impl Shell {
                     .px(px(12.0))
                     .rounded(px(8.0))
                     .bg(if chosen {
-                        rgb(theme::text())
+                        rgb(theme::solid_fill())
                     } else {
                         rgb(theme::page())
                     })
@@ -6495,7 +6512,11 @@ impl Shell {
                     .child(txt(
                         label,
                         12.0,
-                        if chosen { theme::page() } else { theme::text() },
+                        if chosen {
+                            theme::solid_ink()
+                        } else {
+                            theme::text()
+                        },
                     ))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.models_add_route = kind;
@@ -6719,9 +6740,9 @@ impl Shell {
             .h(px(36.0))
             .px(px(14.0))
             .rounded(px(8.0))
-            .bg(rgb(theme::text()))
+            .bg(rgb(theme::solid_fill()))
             .cursor_pointer()
-            .child(txt(lang.tr("settings.create"), 14.0, theme::page()))
+            .child(txt(lang.tr("settings.create"), 14.0, theme::solid_ink()))
             .on_click(cx.listener({
                 let owned = owned.clone();
                 move |this, _event, _window, cx| {
@@ -8459,15 +8480,15 @@ impl Shell {
         )];
         for (id, palette) in &theme_surfaces {
             let mut swatches = Vec::new();
-            for token in [
-                "background",
-                "sidebar",
-                "primary",
-                "foreground",
-                "border",
-                "secondary",
+            for tokens in [
+                &["page"][..],
+                &["sidebar_bg", "sidebar"][..],
+                &["accent", "primary"][..],
+                &["text", "foreground"][..],
+                &["border"][..],
+                &["new_session_fill", "new-session-fill", "secondary"][..],
             ] {
-                if let Some(color) = palette.color(token) {
+                if let Some(color) = tokens.iter().find_map(|token| palette.color(token)) {
                     swatches.push(color);
                 }
             }
@@ -8527,6 +8548,8 @@ impl Shell {
                             Some(colors) => theme::set_extension_tokens(&colors),
                             None => theme::clear_extension_tokens(),
                         }
+                        let mode = this.state.draft().global.general.theme_mode.clone();
+                        theme::apply_here(&mode, cx);
                         cx.notify();
                     }))
                     .child(

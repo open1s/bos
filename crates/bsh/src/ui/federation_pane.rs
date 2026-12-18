@@ -364,7 +364,7 @@ fn hero(
             linear_color_stop(opaque(theme::accent()), 0.0),
             linear_color_stop(opaque(VIOLET), 1.0),
         ))
-        .child(icon(IconName::GitBranch, 23.0, 0xFFFFFF));
+        .child(icon(IconName::GitBranch, 23.0, theme::accent_ink()));
 
     let titles = div()
         .flex()
@@ -625,7 +625,7 @@ where
     F: Fn(&mut Shell, &mut Context<Shell>) + 'static,
 {
     let (fg, bg, border) = if primary {
-        (0xFFFFFF, theme::accent(), theme::accent())
+        (theme::accent_ink(), theme::accent(), theme::accent())
     } else {
         (theme::text(), theme::page(), theme::border())
     };
@@ -755,7 +755,7 @@ where
     let id = id.into();
     let selector = id.to_string();
     let (fg, bg) = if primary {
-        (0xFFFFFF, theme::accent())
+        (theme::accent_ink(), theme::accent())
     } else {
         (theme::text(), theme::new_session_fill())
     };

@@ -1,0 +1,21 @@
+{
+  "name": "Light (Visual Studio)",
+  "colors": {
+    "page": "#ffffff",
+    "sidebar_bg": "#f3f3f3",
+    "selected_row": "#e4e6f1",
+    "new_session_fill": "#f3f3f3",
+    "hover": "#e8e8e8",
+    "text": "#000000",
+    "muted": "#6f6f6f",
+    "faint": "#919191",
+    "border_soft": "#e8e8e8",
+    "border": "#d4d4d4",
+    "border_strong": "#767676",
+    "accent": "#007acc",
+    "error": "#cd3131",
+    "success": "#098658",
+    "warn": "#bf8803",
+    "user_bubble": "#e4e6f1"
+  }
+}

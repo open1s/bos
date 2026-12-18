@@ -1736,7 +1736,11 @@ impl Shell {
                                     .h(px(2.0))
                                     .w(px(if on { 20.0 } else { 12.0 }))
                                     .rounded(px(2.0))
-                                    .bg(rgb(if on { theme::text() } else { theme::border() }))
+                                    .bg(rgb(if on {
+                                        theme::solid_fill()
+                                    } else {
+                                        theme::border()
+                                    }))
                                     .when(!on, |bar| {
                                         bar.group_hover(bar_group, |s| {
                                             s.w(px(18.0)).bg(rgb(theme::faint()))

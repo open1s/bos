@@ -37913,6 +37913,28 @@ fn the_extensions_pane_keeps_mcp_and_skills(cx: &mut TestAppContext) {
         cx.debug_bounds("extension-theme-card-kit").is_some(),
         "the Kit theme is the first card"
     );
+    assert!(
+        cx.debug_bounds("extension-theme-card-ext.atomiks.moonlight.moonlight-ii")
+            .is_some(),
+        "the bundled Moonlight II theme is offered beside the Kit theme"
+    );
+    assert!(
+        cx.debug_bounds(
+            "extension-theme-card-ext.vscode.theme-tomorrow-night-blue.tomorrow-night-blue"
+        )
+        .is_some(),
+        "the bundled Tomorrow Night Blue theme is offered beside the Kit theme"
+    );
+    assert!(
+        cx.debug_bounds("extension-theme-card-ext.vscode.theme-defaults.visual-studio-dark")
+            .is_some(),
+        "the bundled Visual Studio dark theme is offered beside the Kit theme"
+    );
+    assert!(
+        cx.debug_bounds("extension-theme-card-ext.vscode.theme-defaults.visual-studio-light")
+            .is_some(),
+        "the bundled Visual Studio light theme is offered beside the Kit theme"
+    );
     cx.update(|_, cx| {
         shell.update(cx, |shell, _| {
             shell.state.draft_mut().global.general.extension_theme = Some("stale".to_string());

@@ -346,8 +346,8 @@ impl Shell {
                     .px(px(7.0))
                     .py(px(2.0))
                     .rounded(px(6.0))
-                    .bg(rgb(theme::text()))
-                    .child(txt("HARNESS", 10.0, theme::page())),
+                    .bg(rgb(theme::solid_fill()))
+                    .child(txt("HARNESS", 10.0, theme::solid_ink())),
             )
     }
 

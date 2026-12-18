@@ -6121,6 +6121,7 @@ impl Shell {
         let checked = self.state.settings.global.general.launcher_on_start;
         let can_open =
             !self.right_search_matches().is_empty() || !self.launcher_recent_rows().is_empty();
+        let ink = theme::accent_ink();
         let checkbox = div()
             .id("right-launcher-startup")
             .debug_selector(|| "right-launcher-startup".to_string())
@@ -6144,7 +6145,7 @@ impl Shell {
             .justify_center()
             .cursor_pointer()
             .when(checked, |check| {
-                check.child(icon(IconName::Check, 11.0, 0xFFFFFF))
+                check.child(icon(IconName::Check, 11.0, theme::accent_ink()))
             })
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 this.state.settings.global.general.launcher_on_start = !checked;
@@ -6164,8 +6165,8 @@ impl Shell {
             .bg(rgb(theme::accent()))
             .opacity(if can_open { 1.0 } else { 0.4 })
             .when(can_open, |button| button.cursor_pointer())
-            .child(icon(IconName::Play, 14.0, 0xFFFFFF))
-            .child(txt(lang.tr("right.start.open"), 12.0, 0xFFFFFF).font_weight(FontWeight::MEDIUM))
+            .child(icon(IconName::Play, 14.0, ink))
+            .child(txt(lang.tr("right.start.open"), 12.0, ink).font_weight(FontWeight::MEDIUM))
             .on_click(cx.listener(move |this, _event, window, cx| {
                 if can_open {
                     this.open_first_launcher_item(window, cx);

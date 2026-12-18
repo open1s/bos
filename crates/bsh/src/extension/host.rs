@@ -4815,6 +4815,40 @@ pub(crate) fn surface_ingest(bytes: &[u8]) -> Result<(), String> {
     }
 }
 
+/// Themes compiled into the app and listed beside extension-contributed themes.
+///
+/// Each entry is an extension theme reduced to the host palette tokens; the ids
+/// keep the marketplace extension id so a card reads as the theme it ships.
+const BUILTIN_THEMES: &[(&str, &str)] = &[
+    (
+        "ext.atomiks.moonlight.moonlight-ii",
+        include_str!("../assets/moonlight-theme.json"),
+    ),
+    (
+        "ext.vscode.theme-tomorrow-night-blue.tomorrow-night-blue",
+        include_str!("../assets/tomorrow-night-blue-theme.json"),
+    ),
+    (
+        "ext.vscode.theme-defaults.visual-studio-dark",
+        include_str!("../assets/visual-studio-dark-theme.json"),
+    ),
+    (
+        "ext.vscode.theme-defaults.visual-studio-light",
+        include_str!("../assets/visual-studio-light-theme.json"),
+    ),
+];
+
+fn builtin_themes() -> BTreeMap<String, ThemePalette> {
+    BUILTIN_THEMES
+        .iter()
+        .filter_map(|(id, raw)| {
+            serde_json::from_str::<ThemePalette>(raw)
+                .ok()
+                .map(|palette| ((*id).to_string(), palette))
+        })
+        .collect()
+}
+
 /// The extension themes the current configuration offers.
 pub(crate) fn themes(
     settings: &crate::settings::Settings,
@@ -4824,7 +4858,7 @@ pub(crate) fn themes(
     let slot = HOST.get_or_init(|| Mutex::new(None));
     let mut guard = match slot.lock() {
         Ok(guard) => guard,
-        Err(_) => return BTreeMap::new(),
+        Err(_) => return builtin_themes(),
     };
     let reopen = guard.as_ref().is_none_or(|host| host.config != config);
     if reopen {
@@ -4832,7 +4866,7 @@ pub(crate) fn themes(
             Ok(host) => *guard = Some(host),
             Err(error) => {
                 log::warn!("extension host could not open: {error}");
-                return BTreeMap::new();
+                return builtin_themes();
             }
         }
     } else if let Some(host) = guard.as_mut()
@@ -4840,10 +4874,12 @@ pub(crate) fn themes(
     {
         log::warn!("extension host could not refresh: {error}");
     }
-    guard
+    let mut themes = guard
         .as_ref()
         .map(ExtensionHost::theme_surfaces)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    themes.extend(builtin_themes());
+    themes
 }
 
 /// Uninstall one package from the managed store.
@@ -5361,6 +5397,43 @@ mod tests {
     use super::*;
     use ferris_sdk::capability::GrantScope;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn built_in_themes_are_offered_without_an_installed_package() {
+        let themes = builtin_themes();
+        let moonlight = themes
+            .get("ext.atomiks.moonlight.moonlight-ii")
+            .expect("Moonlight II palette");
+        assert_eq!(moonlight.name, "Moonlight II");
+        assert_eq!(moonlight.color("page"), Some(0x222436));
+        assert_eq!(moonlight.color("sidebar_bg"), Some(0x1e2030));
+        assert_eq!(moonlight.color("accent"), Some(0x7cafff));
+        assert_eq!(moonlight.color("text"), Some(0xc8d3f5));
+        let tomorrow = themes
+            .get("ext.vscode.theme-tomorrow-night-blue.tomorrow-night-blue")
+            .expect("Tomorrow Night Blue palette");
+        assert_eq!(tomorrow.name, "Tomorrow Night Blue");
+        assert_eq!(tomorrow.color("page"), Some(0x002451));
+        assert_eq!(tomorrow.color("sidebar_bg"), Some(0x001c40));
+        assert_eq!(tomorrow.color("accent"), Some(0xbbdaff));
+        assert_eq!(tomorrow.color("text"), Some(0xffffff));
+        let vs_dark = themes
+            .get("ext.vscode.theme-defaults.visual-studio-dark")
+            .expect("Visual Studio dark palette");
+        assert_eq!(vs_dark.name, "Dark (Visual Studio)");
+        assert_eq!(vs_dark.color("page"), Some(0x1e1e1e));
+        assert_eq!(vs_dark.color("sidebar_bg"), Some(0x252526));
+        assert_eq!(vs_dark.color("accent"), Some(0x007acc));
+        assert_eq!(vs_dark.color("text"), Some(0xd4d4d4));
+        let vs_light = themes
+            .get("ext.vscode.theme-defaults.visual-studio-light")
+            .expect("Visual Studio light palette");
+        assert_eq!(vs_light.name, "Light (Visual Studio)");
+        assert_eq!(vs_light.color("page"), Some(0xffffff));
+        assert_eq!(vs_light.color("sidebar_bg"), Some(0xf3f3f3));
+        assert_eq!(vs_light.color("accent"), Some(0x007acc));
+        assert_eq!(vs_light.color("text"), Some(0x000000));
+    }
 
     static TEST_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 

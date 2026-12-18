@@ -1,11 +1,12 @@
 //! The palette and layout metrics.
 use gpui_kit::component::{
     ActiveTheme as _,
-    theme::{Theme, ThemeMode, ThemeRegistry},
+    theme::{Theme, ThemeColor, ThemeConfig, ThemeMode, ThemeRegistry},
 };
 use gpui_kit::*;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 /// The 16 colour tokens the views read.
 #[derive(Clone, Copy)]
@@ -900,33 +901,262 @@ pub(crate) const INSET: f32 = 64.0;
 /// The code face.
 pub(crate) const CODE_FONT: &str = "Menlo";
 /// Copy the active kit theme into this thread's token block.
-pub(crate) fn sync(cx: &App) {
-    let t = cx.theme();
-    let fg = t.foreground;
-    let bg = t.background;
+///
+/// An extension theme is layered onto the kit theme here, not only onto the
+/// views' own tokens: the kit's components (diffs, inputs, popovers, code
+/// blocks) read the kit theme, and leaving them on the kit's light or dark
+/// palette was what kept a white code block and diff behind a dark theme.
+pub(crate) fn sync(cx: &mut App) {
+    if let Some(config) = extension_config(cx) {
+        Theme::update(cx, |theme| theme.apply_config(&config));
+    }
+    let palette = palette_of(cx.theme());
     PALETTE.with(|cell| {
-        let mut palette = Palette {
-            page: hx(t.background),
-            sidebar_bg: hx(t.sidebar),
-            selected_row: hx_over(t.sidebar_accent, t.sidebar),
-            new_session_fill: hx(t.secondary),
-            hover: hx(t.secondary_hover),
-            text: hx(fg),
-            muted: hx(t.muted_foreground),
-            faint: blend(hx(t.muted_foreground), hx(bg), 0.30),
-            border_soft: hx_over(t.border, bg),
-            border: mix(fg, bg, 0.16),
-            border_strong: mix(fg, bg, 0.32),
-            accent: hx(t.primary),
-            error: hx(t.danger),
-            success: hx(t.success),
-            warn: hx(t.warning),
-            user_bubble: hx(t.secondary),
-        };
+        let mut palette = palette;
         apply_extension_tokens(&mut palette);
         cell.set(palette);
         publish_webview_theme(palette);
     });
+}
+
+/// The 16 view tokens a kit [`ThemeColor`] resolves to, before extension
+/// overrides.
+fn palette_of(t: &ThemeColor) -> Palette {
+    let fg = t.foreground;
+    let bg = t.background;
+    Palette {
+        page: hx(bg),
+        sidebar_bg: hx(t.sidebar),
+        selected_row: hx_over(t.sidebar_accent, t.sidebar),
+        new_session_fill: hx(t.secondary),
+        hover: hx(t.secondary_hover),
+        text: hx(fg),
+        muted: hx(t.muted_foreground),
+        faint: blend(hx(t.muted_foreground), hx(bg), 0.30),
+        border_soft: hx_over(t.border, bg),
+        border: mix(fg, bg, 0.16),
+        border_strong: mix(fg, bg, 0.32),
+        accent: hx(t.primary),
+        error: hx(t.danger),
+        success: hx(t.success),
+        warn: hx(t.warning),
+        user_bubble: hx(t.secondary),
+    }
+}
+
+/// The light or dark mode an installed extension palette asks for, from its
+/// page colour.
+fn extension_mode() -> Option<&'static str> {
+    EXTENSION_TOKENS.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|(token, _)| token == "page")
+            .map(|(_, color)| if is_light(*color) { "light" } else { "dark" })
+    })
+}
+
+/// The kit theme config for the active extension palette: the BSH config of
+/// the mode the palette asks for, with every colour token replaced by the
+/// extension's own, so the kit's components follow the extension theme too.
+fn extension_config(cx: &App) -> Option<Rc<ThemeConfig>> {
+    if EXTENSION_TOKENS.with(|cell| cell.borrow().is_empty()) {
+        return None;
+    }
+    let mode = extension_mode().unwrap_or_else(|| {
+        if cx.theme().mode.is_dark() {
+            "dark"
+        } else {
+            "light"
+        }
+    });
+    let name: SharedString = if mode == "dark" {
+        "BSH Dark"
+    } else {
+        "BSH Light"
+    }
+    .into();
+    let base = ThemeRegistry::global(cx).themes().get(&name).cloned()?;
+    let mut probe = Theme::default();
+    probe.apply_config(&base);
+    let mut palette = palette_of(&probe.colors);
+    apply_extension_tokens(&mut palette);
+    let mut value = serde_json::to_value(&*base).ok()?;
+    let colors = value.get_mut("colors")?.as_object_mut()?;
+    for (key, color) in kit_colors(palette) {
+        colors.insert(key.to_string(), serde_json::Value::String(color));
+    }
+    let mut config: ThemeConfig = serde_json::from_value(value).ok()?;
+    config.name = "Extension".into();
+    Some(Rc::new(config))
+}
+
+/// The kit's colour tokens for a palette, keyed by [`ThemeConfig`]'s colour
+/// names. Derived from the 16 view tokens so no kit surface has a colour the
+/// extension theme did not choose.
+fn kit_colors(p: Palette) -> Vec<(&'static str, String)> {
+    let hex = |color: u32| format!("#{color:06x}");
+    let alpha = |color: u32, a: u32| format!("#{color:06x}{a:02x}");
+    let on = |color: u32| {
+        if contrast_ratio(color, p.page) > contrast_ratio(color, 0xFFFFFF) {
+            p.page
+        } else {
+            0xFFFFFF
+        }
+    };
+    let hover_accent = blend(p.accent, p.text, 0.15);
+    let active_accent = blend(p.accent, p.page, 0.25);
+    let error_hover = blend(p.error, p.text, 0.12);
+    let error_active = blend(p.error, p.page, 0.20);
+    let success_hover = blend(p.success, p.text, 0.12);
+    let success_active = blend(p.success, p.page, 0.20);
+    let warn_hover = blend(p.warn, p.text, 0.12);
+    let warn_active = blend(p.warn, p.page, 0.20);
+    let info_hover = blend(p.accent, p.text, 0.12);
+    let info_active = blend(p.accent, p.page, 0.20);
+    let cyan = blend(p.success, p.accent, 0.55);
+    let magenta = blend(p.error, p.accent, 0.50);
+    vec![
+        ("background", hex(p.page)),
+        ("foreground", hex(p.text)),
+        ("border", hex(p.border)),
+        ("input.border", hex(p.border)),
+        ("window.border", hex(p.border)),
+        ("ring", hex(p.accent)),
+        ("caret", hex(p.accent)),
+        ("overlay", alpha(0x000000, 0x80)),
+        ("sidebar.background", hex(p.sidebar_bg)),
+        ("sidebar.foreground", hex(p.text)),
+        ("sidebar.border", hex(p.border)),
+        ("sidebar.accent.background", hex(p.selected_row)),
+        ("sidebar.accent.foreground", hex(p.text)),
+        ("sidebar.primary.background", hex(p.accent)),
+        ("sidebar.primary.foreground", hex(on(p.accent))),
+        ("primary.background", hex(p.accent)),
+        ("primary.foreground", hex(on(p.accent))),
+        ("primary.hover.background", hex(hover_accent)),
+        ("primary.active.background", hex(active_accent)),
+        ("accent.background", hex(p.hover)),
+        ("accent.foreground", hex(p.text)),
+        ("secondary.background", hex(p.new_session_fill)),
+        ("secondary.foreground", hex(p.text)),
+        ("secondary.hover.background", hex(p.hover)),
+        ("secondary.active.background", hex(p.selected_row)),
+        ("muted.background", hex(p.new_session_fill)),
+        ("muted.foreground", hex(p.muted)),
+        ("popover.background", hex(p.new_session_fill)),
+        ("popover.foreground", hex(p.text)),
+        ("group_box.background", hex(p.new_session_fill)),
+        ("group_box.foreground", hex(p.text)),
+        ("group_box.title.foreground", hex(p.text)),
+        ("accordion.background", hex(p.page)),
+        ("button.background", hex(p.new_session_fill)),
+        ("button.foreground", hex(p.text)),
+        ("button.hover.background", hex(p.hover)),
+        ("button.active.background", hex(p.selected_row)),
+        ("button.primary.background", hex(p.accent)),
+        ("button.primary.foreground", hex(on(p.accent))),
+        ("button.primary.hover.background", hex(hover_accent)),
+        ("button.primary.active.background", hex(active_accent)),
+        ("button.secondary.background", hex(p.new_session_fill)),
+        ("button.secondary.foreground", hex(p.text)),
+        ("button.secondary.hover.background", hex(p.hover)),
+        ("button.secondary.active.background", hex(p.selected_row)),
+        ("button.danger.background", hex(p.error)),
+        ("button.danger.foreground", hex(on(p.error))),
+        ("button.danger.hover.background", hex(error_hover)),
+        ("button.danger.active.background", hex(error_active)),
+        ("button.success.background", hex(p.success)),
+        ("button.success.foreground", hex(on(p.success))),
+        ("button.success.hover.background", hex(success_hover)),
+        ("button.success.active.background", hex(success_active)),
+        ("button.warning.background", hex(p.warn)),
+        ("button.warning.foreground", hex(on(p.warn))),
+        ("button.warning.hover.background", hex(warn_hover)),
+        ("button.warning.active.background", hex(warn_active)),
+        ("button.info.background", hex(p.accent)),
+        ("button.info.foreground", hex(on(p.accent))),
+        ("button.info.hover.background", hex(info_hover)),
+        ("button.info.active.background", hex(info_active)),
+        ("danger.background", hex(p.error)),
+        ("danger.foreground", hex(on(p.error))),
+        ("danger.hover.background", hex(error_hover)),
+        ("danger.active.background", hex(error_active)),
+        ("success.background", hex(p.success)),
+        ("success.foreground", hex(on(p.success))),
+        ("success.hover.background", hex(success_hover)),
+        ("success.active.background", hex(success_active)),
+        ("warning.background", hex(p.warn)),
+        ("warning.foreground", hex(on(p.warn))),
+        ("warning.hover.background", hex(warn_hover)),
+        ("warning.active.background", hex(warn_active)),
+        ("info.background", hex(p.accent)),
+        ("info.foreground", hex(on(p.accent))),
+        ("info.hover.background", hex(info_hover)),
+        ("info.active.background", hex(info_active)),
+        ("list.background", hex(p.new_session_fill)),
+        ("list.hover.background", hex(p.hover)),
+        ("list.active.background", hex(p.selected_row)),
+        ("list.active.border", hex(p.accent)),
+        ("list.even.background", hex(p.new_session_fill)),
+        ("list.head.background", hex(p.new_session_fill)),
+        ("table.background", hex(p.page)),
+        ("table.head.background", hex(p.new_session_fill)),
+        ("table.head.foreground", hex(p.muted)),
+        ("table.foot.background", hex(p.new_session_fill)),
+        ("table.foot.foreground", hex(p.muted)),
+        ("table.even.background", hex(p.new_session_fill)),
+        ("table.hover.background", hex(p.hover)),
+        ("table.active.background", hex(p.selected_row)),
+        ("table.active.border", hex(p.accent)),
+        ("table.row.border", hex(p.border_soft)),
+        ("tab.background", "#00000000".to_string()),
+        ("tab.active.background", hex(p.new_session_fill)),
+        ("tab.foreground", hex(p.muted)),
+        ("tab.active.foreground", hex(p.text)),
+        ("tab_bar.background", hex(p.page)),
+        ("tab_bar.segmented.background", hex(p.new_session_fill)),
+        ("title_bar.background", hex(p.page)),
+        ("title_bar.border", hex(p.border)),
+        ("status_bar.background", hex(p.page)),
+        ("status_bar.border", hex(p.border)),
+        ("description_list.label.background", hex(p.new_session_fill)),
+        ("description_list.label.foreground", hex(p.text)),
+        ("skeleton.background", hex(p.new_session_fill)),
+        ("switch.background", hex(p.selected_row)),
+        ("switch.thumb.background", hex(p.text)),
+        ("slider.background", hex(p.accent)),
+        ("slider.thumb.background", hex(p.text)),
+        ("progress.bar.background", hex(p.accent)),
+        ("selection.background", alpha(p.accent, 0x3D)),
+        ("drop_target.background", alpha(p.accent, 0x24)),
+        ("drag.border", hex(p.accent)),
+        ("scrollbar.background", "#00000000".to_string()),
+        ("scrollbar.thumb.background", alpha(p.text, 0x26)),
+        ("scrollbar.thumb.hover.background", alpha(p.text, 0x40)),
+        ("link", hex(p.accent)),
+        ("link.hover", hex(blend(p.accent, p.text, 0.20))),
+        ("link.active", hex(active_accent)),
+        ("chart.1", hex(p.accent)),
+        ("chart.2", hex(p.success)),
+        ("chart.3", hex(p.warn)),
+        ("chart.4", hex(p.error)),
+        ("chart.5", hex(magenta)),
+        ("chart.bullish", hex(p.success)),
+        ("chart.bearish", hex(p.error)),
+        ("chart.grid", hex(p.border_soft)),
+        ("base.blue", hex(p.accent)),
+        ("base.blue.light", hex(blend(p.accent, p.text, 0.20))),
+        ("base.cyan", hex(cyan)),
+        ("base.cyan.light", hex(blend(cyan, p.text, 0.20))),
+        ("base.green", hex(p.success)),
+        ("base.green.light", hex(blend(p.success, p.text, 0.20))),
+        ("base.magenta", hex(magenta)),
+        ("base.magenta.light", hex(blend(magenta, p.text, 0.20))),
+        ("base.red", hex(p.error)),
+        ("base.red.light", hex(blend(p.error, p.text, 0.20))),
+        ("base.yellow", hex(p.warn)),
+        ("base.yellow.light", hex(blend(p.warn, p.text, 0.20))),
+    ]
 }
 
 /// Publish the palette as the `--vscode-*` custom properties and theme kind
@@ -1056,9 +1286,9 @@ pub(crate) fn toggle(window: &mut Window, cx: &mut App) {
         ThemeMode::Dark
     };
     Theme::change(next, Some(window), cx);
-    #[cfg(target_os = "macos")]
-    set_vibrancy(window, next.is_dark());
     sync(cx);
+    #[cfg(target_os = "macos")]
+    set_vibrancy(window, cx.theme().mode.is_dark());
 }
 /// Resolve a saved mode name to "light" or "dark".
 fn resolve(name: &str, window: Option<&mut Window>, cx: &mut App) -> String {
@@ -1086,19 +1316,21 @@ pub(crate) fn apply(name: &str, window: &mut Window, cx: &mut App) {
     install(cx);
     Theme::change(theme_mode(&resolved), Some(&mut *window), cx);
     sync(cx);
+    #[cfg(target_os = "macos")]
+    set_vibrancy(window, cx.theme().mode.is_dark());
 }
 /// Apply a saved mode name when the caller has no window (the settings pane).
 pub(crate) fn apply_here(name: &str, cx: &mut App) {
     let resolved = resolve(name, None, cx);
-    #[cfg(target_os = "macos")]
-    if let Some(handle) = cx.active_window() {
-        let dark = resolved == "dark";
-        let _ = handle.update(cx, |_, window, _| set_vibrancy(window, dark));
-    }
     Theme::change(theme_mode(&resolved), None, cx);
     install(cx);
     Theme::change(theme_mode(&resolved), None, cx);
     sync(cx);
+    #[cfg(target_os = "macos")]
+    if let Some(handle) = cx.active_window() {
+        let dark = cx.theme().mode.is_dark();
+        let _ = handle.update(cx, |_, window, _| set_vibrancy(window, dark));
+    }
 }
 /// The BSH theme set: the kit's palettes with BSH's colours layered on.
 const THEME_SET: &str = include_str!("assets/bsh-theme.json");
@@ -1163,6 +1395,55 @@ fn mix(a: Hsla, b: Hsla, t: f32) -> u32 {
 fn is_light(color: u32) -> bool {
     let ch = |shift: u32| ((color >> shift) & 0xff) as f32 / 255.0;
     0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0) > 0.5
+}
+
+/// WCAG relative luminance of a packed `0xRRGGBB` colour.
+fn luminance(color: u32) -> f32 {
+    let channel = |shift: u32| {
+        let v = ((color >> shift) & 0xff) as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+/// WCAG contrast ratio between two packed colours.
+fn contrast_ratio(a: u32, b: u32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The ink a solid fill carries: whichever of `fill`'s page colour and white
+/// contrasts better. The dark theme's accent is a pastel blue that white
+/// washes out on, so its labels take the page's graphite instead.
+pub(crate) fn ink_on(fill: u32) -> u32 {
+    let page = page();
+    if contrast_ratio(fill, page) > contrast_ratio(fill, 0xFFFFFF) {
+        page
+    } else {
+        0xFFFFFF
+    }
+}
+
+/// The ink a solid accent fill carries; see [`ink_on`].
+pub(crate) fn accent_ink() -> u32 {
+    ink_on(accent())
+}
+
+/// The fill a solid emphasis control (primary button, chosen segment, badge)
+/// carries. The light theme inverts its ink colour into the fill; the dark
+/// theme's ink is near-white, which would paint a white chip on a dark page,
+/// so it takes the accent instead.
+pub(crate) fn solid_fill() -> u32 {
+    if is_dark() { accent() } else { text() }
+}
+
+/// The ink [`solid_fill`] reads on.
+pub(crate) fn solid_ink() -> u32 {
+    if is_dark() { accent_ink() } else { page() }
 }
 
 /// The terminal's text size for a content size setting.
@@ -1235,6 +1516,31 @@ mod tests {
         let mut fresh = Palette::SHIPPED;
         apply_extension_tokens(&mut fresh);
         assert_eq!(fresh.page, Palette::SHIPPED.page);
+    }
+
+    /// The kit's default button is a neutral surface, never the accent: BSH
+    /// builds its row and list controls as plain `Button::new`, so an accent
+    /// `button.background` painted whole extension panels blue.
+    #[test]
+    fn the_kit_default_button_is_a_surface_not_the_accent() {
+        let palette = Palette::SHIPPED;
+        let colors = super::kit_colors(palette);
+        let color = |key: &str| {
+            colors
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(
+            color("button.background"),
+            Some(format!("#{:06x}", palette.new_session_fill)),
+            "a default button is the neutral fill"
+        );
+        assert_eq!(
+            color("button.primary.background"),
+            Some(format!("#{:06x}", palette.accent)),
+            "only the primary button takes the accent"
+        );
     }
 
     /// The terminal sits one point under the body, at every step of the Font

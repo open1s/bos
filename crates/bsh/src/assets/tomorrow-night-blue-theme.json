@@ -1,0 +1,21 @@
+{
+  "name": "Tomorrow Night Blue",
+  "colors": {
+    "page": "#002451",
+    "sidebar_bg": "#001c40",
+    "selected_row": "#003f8e",
+    "new_session_fill": "#00346e",
+    "hover": "#00346e",
+    "text": "#ffffff",
+    "muted": "#7285b7",
+    "faint": "#404f7d",
+    "border_soft": "#00346e",
+    "border": "#001733",
+    "border_strong": "#404f7d",
+    "accent": "#bbdaff",
+    "error": "#ff9da4",
+    "success": "#d1f1a9",
+    "warn": "#ffeead",
+    "user_bubble": "#00346e"
+  }
+}

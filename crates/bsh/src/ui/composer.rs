@@ -14,9 +14,6 @@ use super::todo_panel::spinner;
 use super::{DivExt, IconName, hairline_all, icon, txt};
 use crate::theme;
 
-/// The glyph colour on the filled primary control.
-const ON_ACCENT: u32 = 0xffffff;
-
 /// The reference's select-slot chip, measured from `PermissionSelect.module.css`
 /// (`wXeviG_*`), `ModelSelect.module.css` (`cl2Rlq_*`) and the permission JSX:
 /// `.trigger{height:28px;border-radius:var(--dsw-radius-sm);gap:4px;
@@ -1138,14 +1135,14 @@ impl Shell {
                     .w(px(ATTACHMENT_REMOVE))
                     .h(px(ATTACHMENT_REMOVE))
                     .rounded_full()
-                    .bg(rgb(theme::text()))
+                    .bg(rgb(theme::solid_fill()))
                     .opacity(0.0)
                     .group_hover(group.clone(), |style| style.opacity(1.0))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon(IconName::X, 12.0, theme::page()))
+                    .child(icon(IconName::X, 12.0, theme::solid_ink()))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.remove_attachment(index);
                         cx.notify();
@@ -1193,11 +1190,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let shell = cx.entity();
-        let on_accent = if theme::is_dark() {
-            theme::page()
-        } else {
-            ON_ACCENT
-        };
+        let on_accent = theme::accent_ink();
         let turn: SharedString = lang.tr("input.stop").into();
         let session: SharedString = lang.tr("commands.stopSession").into();
         // The caret paints no fill: a text-sized quad cannot follow the pill's
@@ -1282,13 +1275,7 @@ impl Shell {
         let label: SharedString = lang
             .tr(if stops { "input.stop" } else { "input.send" })
             .into();
-        // The dark accent is a soft pastel blue, so its glyph is the page's
-        // graphite rather than white; light keeps the white-on-blue mark.
-        let on_accent = if theme::is_dark() {
-            theme::page()
-        } else {
-            ON_ACCENT
-        };
+        let on_accent = theme::accent_ink();
         let glyph = if stops {
             div()
                 .debug_selector(|| "composer-stop-mark".to_string())

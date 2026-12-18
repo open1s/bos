@@ -1,0 +1,21 @@
+{
+  "name": "Dark (Visual Studio)",
+  "colors": {
+    "page": "#1e1e1e",
+    "sidebar_bg": "#252526",
+    "selected_row": "#37373d",
+    "new_session_fill": "#2d2d30",
+    "hover": "#2a2d2e",
+    "text": "#d4d4d4",
+    "muted": "#a6a6a6",
+    "faint": "#6b6b6b",
+    "border_soft": "#252526",
+    "border": "#303031",
+    "border_strong": "#454545",
+    "accent": "#007acc",
+    "error": "#f44747",
+    "success": "#b5cea8",
+    "warn": "#cca700",
+    "user_bubble": "#2d2d30"
+  }
+}

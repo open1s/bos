@@ -216,7 +216,7 @@ impl Shell {
                     .rounded(px(8.0))
                     .bg(rgb(theme::accent()))
                     .disabled(stale)
-                    .child(txt(tr(lang, "review.approve"), 11.5, 0xFFFFFF))
+                    .child(txt(tr(lang, "review.approve"), 11.5, theme::accent_ink()))
                     .on_click(cx.listener({
                         let change_set = changeset.id.clone();
                         move |this, _, _, cx| {
