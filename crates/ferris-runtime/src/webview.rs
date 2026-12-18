@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, Weak};
@@ -714,7 +714,7 @@ impl WebviewHost {
         if resource_scheme(authority) != "file" {
             return respond(stream, 404, "text/plain", b"unsupported resource scheme");
         }
-        let path = percent_decode(&raw_path);
+        let path = resource_path(&raw_path);
         let roots = {
             let state = self
                 .inner
@@ -728,10 +728,14 @@ impl WebviewHost {
         };
         let relative = Path::new(&path);
         if relative.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::CurDir | Component::Prefix(_)
-            )
+            // A disk prefix is how an absolute Windows path starts and is what
+            // the roots check below constrains; any other prefix (a UNC share,
+            // a device path) is a way out of the roots and is refused here.
+            matches!(component, Component::ParentDir | Component::CurDir)
+                || matches!(
+                    component,
+                    Component::Prefix(prefix) if !matches!(prefix.kind(), Prefix::Disk(_))
+                )
         }) {
             return respond(stream, 403, "text/plain", b"forbidden");
         }
@@ -1350,6 +1354,21 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+/// The filesystem path a `/resource/` URL names. A file URI reaches the server
+/// with a slash before the drive, `/C:/Users/...`, and that slash is not a
+/// directory name, so it comes off before the path is used. The roots check
+/// downstream is what confines the result, on every host alike.
+fn resource_path(raw_path: &str) -> String {
+    let decoded = percent_decode(raw_path);
+    let bytes = decoded.as_bytes();
+    let drive =
+        bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':';
+    if drive {
+        return decoded[1..].to_string();
+    }
+    decoded
+}
+
 /// The URI scheme of a rewritten resource origin, such as `file+`.
 ///
 /// VS Code sometimes percent-encodes the `+` in `file%2B.vscode-resource...`,
@@ -1444,6 +1463,42 @@ mod tests {
         assert!(!page.contains("vscode-resource.vscode-cdn.net"));
     }
 
+    /// The URL for one file under the webview's root, in the file-URI form the
+    /// page rewrite produces: forward slashes, and a leading slash before a
+    /// Windows drive (`/C:/Users/...`).
+    fn resource_url(handle: &str, path: &Path) -> String {
+        let path = path.to_string_lossy().replace('\\', "/");
+        let path = if path.starts_with('/') {
+            path
+        } else {
+            format!("/{path}")
+        };
+        format!("/resource/{handle}/file+{path}")
+    }
+
+    #[test]
+    fn a_file_uri_drive_keeps_its_drive_and_drops_the_leading_slash() {
+        assert_eq!(
+            resource_path("/C:/Users/me/media/a.css"),
+            "C:/Users/me/media/a.css"
+        );
+        assert_eq!(
+            resource_path("/c%3A/Users/me/a.css"),
+            "c:/Users/me/a.css",
+            "a real file URI percent-encodes the colon"
+        );
+        assert_eq!(
+            resource_path("/Users/me/a.css"),
+            "/Users/me/a.css",
+            "a plain absolute path keeps its root"
+        );
+        assert_eq!(
+            resource_path("/cd:/tmp"),
+            "/cd:/tmp",
+            "a drive is one letter"
+        );
+    }
+
     #[test]
     fn percent_decode_handles_escaped_paths() {
         assert_eq!(percent_decode("/a%20b/c%2Bd"), "/a b/c+d");
@@ -1490,11 +1545,13 @@ mod tests {
         let (status, body) = http_get(url.0, &format!("/bridge/{handle}"));
         assert_eq!(status, 200);
         assert!(String::from_utf8_lossy(&body).contains("acquireVsCodeApi"));
-        let resource = format!("/resource/{handle}/file+{}/media/style.css", root.display());
+        let resource = resource_url(&handle, &root.join("media/style.css"));
         let (status, body) = http_get(url.0, &resource);
         assert_eq!(status, 200);
         assert_eq!(body, b"body{}");
-        let (status, _) = http_get(url.0, &format!("/resource/{handle}/file+/etc/hosts"));
+        // The temp directory holds the root and is not inside it.
+        let outside = resource_url(&handle, &std::env::temp_dir());
+        let (status, _) = http_get(url.0, &outside);
         assert_eq!(status, 403);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1555,7 +1612,7 @@ mod tests {
         let handle = host.open_view_page("main", "View").expect("page");
         let surface = host.surfaces().into_iter().next().expect("surface");
         let url = url_parts(&surface.url);
-        let resource = format!("/resource/{handle}/file+{}/media/big.js", root.display());
+        let resource = resource_url(&handle, &root.join("media/big.js"));
         let (status, body) = http_get(url.0, &resource);
         assert_eq!(status, 200);
         assert_eq!(body.len(), big.len());
