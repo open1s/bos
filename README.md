@@ -41,14 +41,16 @@
 
 ---
 
-> **Release 4.1.36 — long conversations stop getting more expensive.** A request
-> now sends only the work the next step needs: a tool definition the conversation
-> stopped using leaves the tool array, a repeated tool result folds into its newest
-> copy, an idle skill body becomes one line naming the skill, and a host context
-> block is injected once instead of once per turn. Sampling can be tuned per
-> workspace as well, behind a setting that is off by default. See
-> [Pay for the work, not for the repetition](#pay-for-the-work-not-for-the-repetition)
-> and the [changelog](CHANGELOG.md) for the full set.
+> **Release 4.1.42 — VS Code extensions run inside BSH.** The Ferris extension
+> framework now hosts VS Code extensions on a Bun-based extension host: the
+> marketplace tab searches and installs VSIX packages beside native Ferris
+> extensions, contributed commands and panels appear in the BSH command palette
+> and sidebar, and webview panels render through a local HTTP surface with a
+> full `acquireVsCodeApi()` bridge. The contribution publication root is now
+> atomic and generation-scoped, so a Ferris extension's commands, panels and
+> tools publish as one immutable revision that the agent and host both see. See
+> [VS Code extension support](#vs-code-extension-support) and the
+> [changelog](CHANGELOG.md) for the full set.
 
 ## What is BOS?
 
@@ -507,6 +509,7 @@ Replacement instructions: [BSH screenshot guide](docs/assets/bsh-showcase/README
 | **WASM Component** | Portable components using the WebAssembly Component Model and WIT |
 | **Extism** | Existing Extism plugins |
 | **MCP** | Reuse an MCP server through an adapter |
+| **VS Code** | Run VS Code extensions on a Bun-based extension host |
 | **Built-in** | First-party Rust functionality linked into the host |
 
 Create and validate a package:
@@ -526,6 +529,35 @@ Start here:
 - [Extension examples](examples/extensions/)
 
 **Security note:** extension capability authorization and operating-system isolation are separate controls. Enforcement differs by operating system and runtime. Consult the [BSH extension platform](docs/bsh-extension.md) and [security policy](SECURITY.md) for the current contract and limitations.
+
+### VS Code extension support
+
+BSH runs VS Code extensions through the Ferris framework. The extension host
+starts on Bun, connects back over a Unix socket, and speaks the upstream
+`PersistentProtocol` handshake and RPC messages. VS Code extensions are
+installed from the VS Code marketplace or from a local VSIX file, and their
+contributions appear in BSH alongside native Ferris extensions.
+
+| Capability | What it does |
+|---|---|
+| **Marketplace** | The extension manager's Market tab searches the VS Code gallery and installs VSIX packages beside native Ferris extensions |
+| **Commands** | Contributed commands appear in the BSH command palette and are invoked through `ExtHostCommands.$executeContributedCommand` |
+| **Panels and views** | Contributed views and panels render in the BSH sidebar and editor area |
+| **Webviews** | Extension webviews render through a local HTTP surface with `acquireVsCodeApi()`, `postMessage` relay and SSE streaming |
+| **Workspace** | `vscode.workspace` APIs map to the BSH workspace: file system, configuration, tasks, terminals and debug |
+| **Secrets** | `vscode.secrets` stores extension secrets in the BSH encrypted vault |
+| **When clauses** | `when` clause expressions evaluate against BSH context keys to control visibility and enablement |
+
+The contribution publication root is atomic and generation-scoped: a Ferris
+extension's commands, panels, tools and other contributions publish as one
+immutable revision that both the agent runtime and the BSH host consume, so a
+half-activated extension never leaves the UI in an inconsistent state.
+
+Design documents:
+[VS Code extension compatibility architecture](docs/rfc/vscode-extension-compatibility.md) ·
+[RSCode validation](docs/rfc/vscode-host-rscode-validation.md) ·
+[Workbench bridge](docs/rfc/vscode-workbench-bridge.md) ·
+[Package security](docs/rfc/vscode-package-security.md)
 
 ## Model configuration
 
@@ -594,6 +626,7 @@ contract is in the [settings spec](docs/bsh-settings-spec.md).
 | [Python user guide](docs/python-user-guide.md) | Use BOS from Python |
 | [JavaScript user guide](docs/javascript-user-guide.md) | Use BOS from Node.js and JavaScript |
 | [BSH extension platform](docs/bsh-extension.md) | Manifest, providers, lifecycle, capabilities, CLI and security |
+| [VS Code extension support](docs/rfc/vscode-extension-compatibility.md) | Run VS Code extensions on the Ferris extension host |
 | [ACP integration](docs/acp.md) · [RFC](docs/rfc/acp-shared-runtime.md) | Run BSH as an agent inside an editor, and as a client of an external agent |
 | [Ferris Cordis-inspired evolution RFC](docs/ferris-cordis-evolution-rfc.md) | Target composition, activation generations, services, events, effects, provider lifecycle and migration plan |
 | [BSH Built-in Tools 2.0](docs/bsh-built-in-tools-2.0.md) | LLM-oriented tool contracts, batch file operations, output budgets and benchmark plan |

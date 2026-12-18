@@ -41,7 +41,7 @@
 
 ---
 
-> **4.1.36 版本 —— 长对话不再越聊越贵。** 请求只发送下一步真正需要的工作：对话不再使用的工具定义会离开工具数组，重复的工具结果折叠进最新的一份，闲置的 Skill 正文压缩为一行指向该 Skill 的引用，宿主上下文块每轮只注入一次而不是每轮一份。采样参数也可以按工作空间调整，默认关闭。详见[只为真正的工作付费](#只为真正的工作付费)与[更新日志](CHANGELOG.md)。
+> **4.1.42 版本 —— VS Code 扩展在 BSH 中运行。** Ferris 扩展框架现在通过基于 Bun 的扩展宿主运行 VS Code 扩展：市场标签页可搜索并安装 VSIX 包，与原生 Ferris 扩展并列；扩展贡献的命令和面板出现在 BSH 命令面板和侧边栏中；Webview 面板通过本地 HTTP 服务和完整的 `acquireVsCodeApi()` 桥接渲染。贡献发布根现在是原子且按代际隔离的，Ferris 扩展的命令、面板和工具作为一个不可变修订版发布，Agent 和宿主同时可见。详见 [VS Code 扩展支持](#vs-code-扩展支持)与[更新日志](CHANGELOG.md)。
 
 ## BOS 是什么？
 
@@ -436,6 +436,7 @@ BSH 提供基于 GPUI 的原生环境，用于开发、使用和运营 Agent。�
 | **WASM Component** | 使用 WebAssembly Component Model 与 WIT 的可移植组件 |
 | **Extism** | 接入现有 Extism 插件 |
 | **MCP** | 通过 Adapter 复用 MCP Server |
+| **VS Code** | 在基于 Bun 的扩展宿主上运行 VS Code 扩展 |
 | **Built-in** | 集成到宿主的第一方 Rust 能力 |
 
 创建并验证扩展：
@@ -455,6 +456,32 @@ bsh ext doctor
 - [扩展示例](examples/extensions/)
 
 **安全说明：**扩展能力授权与操作系统级隔离是不同的控制层。实际执行能力因操作系统和扩展运行时而异。当前契约与限制请参阅 [BSH 扩展平台](docs/bsh-extension.md) 和 [安全策略](SECURITY.md)。
+
+### VS Code 扩展支持
+
+BSH 通过 Ferris 框架运行 VS Code 扩展。扩展宿主在 Bun 上启动，通过 Unix Socket
+回连，并使用上游 `PersistentProtocol` 握手和 RPC 消息通信。VS Code 扩展可从
+VS Code 市场或本地 VSIX 文件安装，其贡献与原生 Ferris 扩展并列出现在 BSH 中。
+
+| 能力 | 说明 |
+|---|---|
+| **市场** | 扩展管理器的 Market 标签页搜索 VS Code 市场并安装 VSIX 包，与原生 Ferris 扩展并列 |
+| **命令** | 扩展贡献的命令出现在 BSH 命令面板中，通过 `ExtHostCommands.$executeContributedCommand` 调用 |
+| **面板与视图** | 扩展贡献的视图和面板渲染在 BSH 侧边栏和编辑区中 |
+| **Webview** | 扩展 Webview 通过本地 HTTP 服务渲染，支持 `acquireVsCodeApi()`、`postMessage` 中继和 SSE 流 |
+| **工作区** | `vscode.workspace` API 映射到 BSH 工作区：文件系统、配置、任务、终端和调试 |
+| **Secrets** | `vscode.secrets` 将扩展密钥存储在 BSH 加密 Vault 中 |
+| **When 子句** | `when` 子句表达式根据 BSH 上下文键求值，控制可见性和启用状态 |
+
+贡献发布根是原子且按代际隔离的：Ferris 扩展的命令、面板、工具和其他贡献作为
+一个不可变修订版发布，Agent Runtime 和 BSH 宿主同时消费，因此半激活的扩展不会
+让 UI 处于不一致状态。
+
+设计文档：
+[VS Code 扩展兼容架构](docs/rfc/vscode-extension-compatibility.md) ·
+[RSCode 验证](docs/rfc/vscode-host-rscode-validation.md) ·
+[Workbench 桥接](docs/rfc/vscode-workbench-bridge.md) ·
+[包安全](docs/rfc/vscode-package-security.md)
 
 ## 模型配置
 
@@ -488,6 +515,7 @@ model = "nvidia/your-model"
 | [Python 使用指南](docs/python-user-guide.md) | 在 Python 中使用 BOS |
 | [JavaScript 使用指南](docs/javascript-user-guide.md) | 在 Node.js / JavaScript 中使用 BOS |
 | [BSH 扩展平台](docs/bsh-extension.md) | Manifest、Provider、生命周期、Capability、CLI 与安全 |
+| [VS Code 扩展支持](docs/rfc/vscode-extension-compatibility.md) | 在 Ferris 扩展宿主上运行 VS Code 扩展 |
 | [ACP 集成](docs/acp.md) · [RFC](docs/rfc/acp-shared-runtime.md) | 在编辑器内把 BSH 作为 Agent 运行，以及把 BSH 作为外部 Agent 的客户端 |
 | [BSH 内置工具 2.0](docs/bsh-built-in-tools-2.0.md) | 面向 LLM 的工具契约、批量文件操作、输出预算与基准测试计划 |
 | [生成策略 ADR](docs/rfc/generation-policy.md) | 可选策略轮如何影响采样参数：校验、审计字段与当前限制 |

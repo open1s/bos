@@ -1,5 +1,48 @@
 # Changelog
 
+## v4.1.42 (2026-12-18)
+
+VS Code extensions run inside BSH. The Ferris extension framework now hosts
+VS Code extensions on a Bun-based extension host, the marketplace searches and
+installs VSIX packages, and the contribution publication root is atomic and
+generation-scoped.
+
+- **VS Code extension host.** A Bun-based extension host starts, connects back
+  over a Unix socket, and speaks the upstream `PersistentProtocol` handshake and
+  RPC messages. VS Code extensions are activated through
+  `ExtHostExtensionService.$activate` and their contributed commands are invoked
+  through `ExtHostCommands.$executeContributedCommand`. The host implements the
+  `vscode.workspace`, `vscode.window`, `vscode.commands`, `vscode.secrets`,
+  `vscode.tasks`, `vscode.debug` and `vscode.extensions` API surfaces, mapped to
+  BSH's own workspace, terminal, vault and task subsystems.
+- **VS Code marketplace.** The extension manager's Market tab searches the VS
+  Code gallery and installs VSIX packages beside native Ferris extensions. The
+  gallery client queries the `extensionquery` API, resolves the VSIX asset, and
+  hands the archive to the Ferris package store for installation and trust
+  evaluation.
+- **Webview rendering.** Extension webviews render through a local HTTP surface
+  that rewrites `asWebviewUri` resources, injects the `acquireVsCodeApi()`
+  bridge script, relays `postMessage` in both directions, and keeps one SSE
+  stream per open page for extension-to-webview messages.
+- **Atomic contribution publication.** The Ferris contribution publication root
+  is now one immutable revision: commands, panels, tools and other contributions
+  publish as a single snapshot that both the Agent runtime and the BSH host
+  consume. A half-activated extension never leaves the UI in an inconsistent
+  state. The publication root is generation-scoped, so a Ferris extension's
+  contributions are visible only within their activation generation.
+- **Generation-scoped contribution visibility.** The Agent runtime preserves
+  contribution projections across clones and pins them across logical turns, so
+  a tool discovered in one turn remains callable in the next without re-discovery.
+- **Strict immutable skill staging.** The skill loader stages skills as immutable
+  candidates with strict input validation, so a skill that fails validation never
+  reaches the agent's context.
+- **CI release gate.** The BSH release gate now runs Ferris extension and GUI
+  panel tests, so a release cannot ship with a broken extension host or panel
+  surface.
+- **TypeScript SDK contract.** The Ferris TypeScript extension SDK authoring
+  contract is defined, giving extension authors a typed API surface for building
+  Ferris extensions in TypeScript.
+
 ## v4.1.41 (2026-12-13)
 
 The two stops stopped sharing one button, and each stop now reaches the agent the
