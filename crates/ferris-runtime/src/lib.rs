@@ -25,7 +25,6 @@ mod resolve;
 pub mod surface_runtime;
 #[cfg(unix)]
 pub mod vscode;
-#[cfg(unix)]
 pub mod webview;
 #[cfg(all(test, windows))]
 mod windows_job;
