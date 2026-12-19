@@ -615,19 +615,28 @@ const TRAJ_OVERDRAW: f32 = 480.0;
 const TRAJ_FIRST_VIEWPORT: f32 = 800.0;
 
 /// A log row's height, exact by construction.
-fn traj_row_height(summary: bool) -> f32 {
-    if summary { TRAJ_SUMMARY_H } else { TRAJ_ROW_H }
+fn traj_row_height(summary: bool, delta: f32) -> f32 {
+    if summary {
+        TRAJ_SUMMARY_H + delta
+    } else {
+        TRAJ_ROW_H + delta
+    }
 }
 
 /// The window's band, and the exact height of the rows on either side.
-fn traj_band_of(plan: &[TrajRow], view_top: f32, view_h: f32) -> (usize, usize, f32, f32) {
+fn traj_band_of(
+    plan: &[TrajRow],
+    view_top: f32,
+    view_h: f32,
+    delta: f32,
+) -> (usize, usize, f32, f32) {
     let band_top = view_top - TRAJ_OVERDRAW;
     let band_bottom = view_top + view_h + TRAJ_OVERDRAW;
     let mut top = TRAJ_LIST_PAD_Y;
     let mut first: Option<usize> = None;
     let mut end = 0usize;
     for (position, row) in plan.iter().enumerate() {
-        let height = traj_row_height(row.2.is_some());
+        let height = traj_row_height(row.2.is_some(), delta);
         if first.is_none() && top + height > band_top {
             first = Some(position);
         }
@@ -641,11 +650,11 @@ fn traj_band_of(plan: &[TrajRow], view_top: f32, view_h: f32) -> (usize, usize, 
     let end = end.max(first);
     let leading: f32 = plan[..first]
         .iter()
-        .map(|row| traj_row_height(row.2.is_some()))
+        .map(|row| traj_row_height(row.2.is_some(), delta))
         .sum();
     let trailing: f32 = plan[end..]
         .iter()
-        .map(|row| traj_row_height(row.2.is_some()))
+        .map(|row| traj_row_height(row.2.is_some(), delta))
         .sum();
     (first, end, leading, trailing)
 }
@@ -699,6 +708,11 @@ pub(crate) fn traj_cells_built() -> usize {
 }
 
 impl Shell {
+    /// How far the content font setting moves this tab's type from its base.
+    fn traj_delta(&self) -> f32 {
+        theme::delta_at(self.state.draft().global.general.content_font_size)
+    }
+
     /// The trajectory log this frame draws, shared rather than copied.
     pub(crate) fn traj_log(&self) -> std::rc::Rc<Vec<Event>> {
         self.traj_events.borrow_mut().get(self)
@@ -794,12 +808,22 @@ impl Shell {
     /// The chip the log puts in front of every line.
     fn traj_chip(&self, event: &Event) -> Div {
         // Measured (.kindSlot): 76px, right-aligned - 44px in zh, where the
-        // words are two characters rather than nine.
-        let slot = if self.state.lang == crate::i18n::Lang::Zh {
+        // words are two characters rather than nine. The slot keeps room for
+        // the label when the content font size moves the type.
+        let delta = self.traj_delta();
+        let label = self.state.lang.tr(event.kind.key());
+        let base: f32 = if self.state.lang == crate::i18n::Lang::Zh {
             44.0
         } else {
             76.0
         };
+        let size = 10.0 + delta;
+        let text_w = if self.state.lang == crate::i18n::Lang::Zh {
+            label.chars().count() as f32 * size
+        } else {
+            label.chars().count() as f32 * size * 0.62
+        };
+        let slot = base.max(text_w + 10.0);
         div()
             .w(px(slot))
             .flex_none()
@@ -811,8 +835,9 @@ impl Shell {
     /// The inline pill: measured .kindTag, 19px tall at radius-xs, 0 5px
     /// padding, 10px at weight 650.
     fn traj_badge(&self, label: String, ink: u32) -> Div {
+        let delta = self.traj_delta();
         div()
-            .h(px(19.0))
+            .h(px(19.0 + delta))
             .px(px(5.0))
             .flex()
             .items_center()
@@ -821,9 +846,9 @@ impl Shell {
             .rounded(px(4.0))
             .bg(rgb(theme::hover()))
             .child(
-                txt(label, 10.0, ink)
+                txt(label, 10.0 + delta, ink)
                     .font_weight(FontWeight::BOLD)
-                    .line_height(px(16.0)),
+                    .line_height(px(16.0 + delta)),
             )
     }
 
@@ -836,6 +861,7 @@ impl Shell {
     /// search field.
     fn render_trajectory_runs(&self, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
+        let delta = self.traj_delta();
         let events = self.traj_log_cached(cx);
         if events.is_empty() {
             return div()
@@ -845,7 +871,7 @@ impl Shell {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(txt(lang.tr("traj.empty"), 12.0, theme::muted()))
+                .child(txt(lang.tr("traj.empty"), 12.0 + delta, theme::muted()))
                 .into_any_element();
         }
         let mut runs: Vec<usize> = events.iter().map(|event| event.turn).collect();
@@ -925,7 +951,7 @@ impl Shell {
                     .items_center()
                     .gap(px(10.0))
                     .child(
-                        txt(run_label, 22.0, theme::text())
+                        txt(run_label, 22.0 + delta, theme::text())
                             .font_weight(FontWeight::SEMIBOLD)
                             .flex_shrink(1.0)
                             .min_w_0()
@@ -934,7 +960,7 @@ impl Shell {
                     .child(
                         div()
                             .flex_none()
-                            .h(px(22.0))
+                            .h(px(22.0 + delta))
                             .px(px(8.0))
                             .rounded(px(999.0))
                             .bg(rgb(theme::soft(status_ink)))
@@ -948,7 +974,7 @@ impl Shell {
                                     .rounded_full()
                                     .bg(rgb(status_ink)),
                             )
-                            .child(txt(status_label, 10.0, status_ink)),
+                            .child(txt(status_label, 10.0 + delta, status_ink)),
                     )
                     .child(div().flex_1())
                     .child(
@@ -956,7 +982,7 @@ impl Shell {
                             .flex_none()
                             .id("traj-timeline-toggle")
                             .debug_selector(|| "traj-timeline-toggle".to_string())
-                            .h(px(28.0))
+                            .h(px(28.0 + delta))
                             .px(px(10.0))
                             .rounded(px(8.0))
                             .border_1()
@@ -965,7 +991,7 @@ impl Shell {
                             .items_center()
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(theme::hover())))
-                            .child(txt(lang.tr("traj.timeline"), 11.0, theme::muted()))
+                            .child(txt(lang.tr("traj.timeline"), 11.0 + delta, theme::muted()))
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.traj_runs = false;
                                 cx.notify();
@@ -977,7 +1003,7 @@ impl Shell {
                                 .flex_none()
                                 .id("traj-pause")
                                 .debug_selector(|| "traj-pause".to_string())
-                                .h(px(28.0))
+                                .h(px(28.0 + delta))
                                 .px(px(12.0))
                                 .rounded(px(8.0))
                                 .border_1()
@@ -992,7 +1018,7 @@ impl Shell {
                                             .build(window, cx)
                                     }
                                 })
-                                .child(txt(lang.tr("traj.pause"), 11.0, theme::muted())),
+                                .child(txt(lang.tr("traj.pause"), 11.0 + delta, theme::muted())),
                         )
                     })
                     .when(live, |row| {
@@ -1001,7 +1027,7 @@ impl Shell {
                                 .flex_none()
                                 .id("traj-stop-run")
                                 .debug_selector(|| "traj-stop-run".to_string())
-                                .h(px(28.0))
+                                .h(px(28.0 + delta))
                                 .px(px(12.0))
                                 .rounded(px(8.0))
                                 .border_1()
@@ -1010,7 +1036,7 @@ impl Shell {
                                 .items_center()
                                 .cursor_pointer()
                                 .hover(|style| style.bg(rgb(theme::hover())))
-                                .child(txt(lang.tr("traj.stopRun"), 11.0, theme::error()))
+                                .child(txt(lang.tr("traj.stopRun"), 11.0 + delta, theme::error()))
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.stop_active(cx);
                                 })),
@@ -1031,7 +1057,7 @@ impl Shell {
                         lang.tr("traj.durationLabel"),
                         duration_label(duration),
                     ),
-                    11.5,
+                    11.5 + delta,
                     theme::muted(),
                 )
                 // The session line is one long nowrap sentence; at a narrowed
@@ -1056,17 +1082,17 @@ impl Shell {
                         .flex()
                         .items_center()
                         .gap(px(10.0))
-                        .child(txt(lang.tr("traj.progress"), 11.5, theme::muted()).flex_1())
+                        .child(txt(lang.tr("traj.progress"), 11.5 + delta, theme::muted()).flex_1())
                         .child(txt(
                             crate::i18n::tr_args(
                                 lang,
                                 "traj.stepsOf",
                                 &[("done", done.to_string()), ("total", total.to_string())],
                             ),
-                            11.5,
+                            11.5 + delta,
                             theme::text(),
                         ))
-                        .child(txt(format!("{percent}%"), 14.0, theme::text())),
+                        .child(txt(format!("{percent}%"), 14.0 + delta, theme::text())),
                 )
                 .child(
                     div()
@@ -1143,7 +1169,7 @@ impl Shell {
                 .flex_col()
                 .gap(px(10.0))
                 .child(
-                    txt(lang.tr("traj.detailTitle"), 13.0, theme::text())
+                    txt(lang.tr("traj.detailTitle"), 13.0 + delta, theme::text())
                         .font_weight(FontWeight::SEMIBOLD),
                 )
                 .child(
@@ -1152,7 +1178,11 @@ impl Shell {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(txt(lang.tr("traj.selectStep"), 11.5, theme::muted())),
+                        .child(txt(
+                            lang.tr("traj.selectStep"),
+                            11.5 + delta,
+                            theme::muted(),
+                        )),
                 )
                 .into_any_element()
         };
@@ -1220,6 +1250,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lang = self.state.lang;
+        let delta = self.traj_delta();
         let mut history = div().flex().flex_col().gap(px(2.0));
         for turn in runs.iter().copied().filter(|turn| *turn != current_turn) {
             let failed = events
@@ -1235,7 +1266,7 @@ impl Shell {
                 div()
                     .id(SharedString::from(format!("traj-run-{turn}")))
                     .debug_selector(move || format!("traj-run-{turn}"))
-                    .h(px(32.0))
+                    .h(px(32.0 + delta))
                     .px(px(8.0))
                     .rounded(px(8.0))
                     .flex()
@@ -1247,7 +1278,7 @@ impl Shell {
                     .child(
                         txt(
                             format!("{} #{}", lang.tr("traj.run"), turn),
-                            11.5,
+                            11.5 + delta,
                             theme::text(),
                         )
                         .flex_1()
@@ -1256,7 +1287,7 @@ impl Shell {
                     )
                     .child(txt(
                         status,
-                        10.0,
+                        10.0 + delta,
                         if failed {
                             theme::error()
                         } else {
@@ -1301,13 +1332,17 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(txt(lang.tr("traj.runsTitle"), 11.0, theme::faint()))
+            .child(txt(lang.tr("traj.runsTitle"), 11.0 + delta, theme::faint()))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-                    .child(txt(lang.tr("traj.currentRun"), 10.0, theme::faint()))
+                    .child(txt(
+                        lang.tr("traj.currentRun"),
+                        10.0 + delta,
+                        theme::faint(),
+                    ))
                     .child(
                         div()
                             .id("traj-current-run")
@@ -1338,7 +1373,7 @@ impl Shell {
                                     )))
                                     .child(txt(
                                         format!("{} #{}", lang.tr("traj.run"), current_turn),
-                                        12.0,
+                                        12.0 + delta,
                                         theme::text(),
                                     )),
                             )
@@ -1349,7 +1384,7 @@ impl Shell {
                                     lang.tr("traj.steps"),
                                     current_status
                                 ),
-                                10.0,
+                                10.0 + delta,
                                 theme::faint(),
                             ))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -1364,7 +1399,11 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .child(txt(lang.tr("traj.historyRuns"), 10.0, theme::faint()))
+                    .child(txt(
+                        lang.tr("traj.historyRuns"),
+                        10.0 + delta,
+                        theme::faint(),
+                    ))
                     .child(history),
             )
             .into_any_element()
@@ -1378,6 +1417,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lang = self.state.lang;
+        let delta = self.traj_delta();
         let running = event.live && run_live;
         let failed = event.kind == Kind::Error;
         let status = if failed {
@@ -1483,7 +1523,7 @@ impl Shell {
                             .items_center()
                             .gap(px(8.0))
                             .child(
-                                txt(title, 13.0, theme::text())
+                                txt(title, 13.0 + delta, theme::text())
                                     .font_weight(FontWeight::MEDIUM)
                                     .flex_1()
                                     .min_w_0()
@@ -1503,19 +1543,19 @@ impl Shell {
                                             }
                                         )
                                     })
-                                    .h(px(18.0))
+                                    .h(px(18.0 + delta))
                                     .px(px(6.0))
                                     .rounded(px(999.0))
                                     .bg(rgb(theme::soft(ink)))
                                     .flex()
                                     .flex_none()
                                     .items_center()
-                                    .child(txt(status, 9.0, ink).whitespace_nowrap()),
+                                    .child(txt(status, 9.0 + delta, ink).whitespace_nowrap()),
                             ),
                     )
-                    .child(txt(description, 11.5, theme::muted()))
+                    .child(txt(description, 11.5 + delta, theme::muted()))
                     .when(!meta.is_empty(), |card| {
-                        card.child(txt(meta, 10.0, theme::faint()))
+                        card.child(txt(meta, 10.0 + delta, theme::faint()))
                     })
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.traj_select = Some(index);
@@ -1528,6 +1568,7 @@ impl Shell {
 
     fn traj_run_waiting(&self) -> AnyElement {
         let lang = self.state.lang;
+        let delta = self.traj_delta();
         div()
             .debug_selector(|| "traj-run-waiting".to_string())
             .flex()
@@ -1559,14 +1600,19 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-                    .child(txt(lang.tr("traj.finalResponse"), 13.0, theme::muted()))
-                    .child(txt(lang.tr("traj.waiting"), 11.0, theme::faint())),
+                    .child(txt(
+                        lang.tr("traj.finalResponse"),
+                        13.0 + delta,
+                        theme::muted(),
+                    ))
+                    .child(txt(lang.tr("traj.waiting"), 11.0 + delta, theme::faint())),
             )
             .into_any_element()
     }
 
     pub(crate) fn traj_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.state.lang;
+        let delta = self.traj_delta();
         let actual = self.traj_actual_duration;
         let duration_tip = if actual {
             lang.tr("traj.useEqualWidth")
@@ -1603,7 +1649,7 @@ impl Shell {
             div()
                 .debug_selector(move || id.to_string())
                 .id(SharedString::from(id))
-                .h(px(24.0))
+                .h(px(24.0 + delta))
                 .px(px(9.0))
                 .flex()
                 .flex_row()
@@ -1614,11 +1660,11 @@ impl Shell {
                 .rounded(px(8.0))
                 .when(on, |cell| cell.bg(rgb(theme::soft(theme::accent()))))
                 .child(if on {
-                    txt(label, 12.0, theme::accent()).into_any_element()
+                    txt(label, 12.0 + delta, theme::accent()).into_any_element()
                 } else {
-                    txt(label, 12.0, theme::faint()).into_any_element()
+                    txt(label, 12.0 + delta, theme::faint()).into_any_element()
                 })
-                .child(txt(glyph, 10.0, theme::faint()))
+                .child(txt(glyph, 10.0 + delta, theme::faint()))
                 .tooltip(move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                 })
@@ -1627,7 +1673,7 @@ impl Shell {
             .flex()
             .flex_row()
             .items_center()
-            .h(px(38.0))
+            .h(px(38.0 + delta))
             .px(px(10.0))
             .gap(px(8.0))
             .border_b_1()
@@ -1683,14 +1729,14 @@ impl Shell {
                     div()
                         .id("traj-older")
                         .debug_selector(|| "traj-older".to_string())
-                        .h(px(24.0))
+                        .h(px(24.0 + delta))
                         .px(px(9.0))
                         .rounded(px(8.0))
                         .flex()
                         .items_center()
                         .cursor_pointer()
                         .hover(|style| style.bg(rgb(theme::hover())))
-                        .child(txt(lang.tr("traj.loadOlder"), 11.0, theme::muted()))
+                        .child(txt(lang.tr("traj.loadOlder"), 11.0 + delta, theme::muted()))
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.request_older_page(cx);
                         })),
@@ -1700,7 +1746,7 @@ impl Shell {
                 div()
                     .id("traj-runs-toggle")
                     .debug_selector(|| "traj-runs-toggle".to_string())
-                    .h(px(24.0))
+                    .h(px(24.0 + delta))
                     .px(px(9.0))
                     .rounded(px(8.0))
                     .border_1()
@@ -1709,7 +1755,11 @@ impl Shell {
                     .items_center()
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme::hover())))
-                    .child(txt(self.state.lang.tr("traj.runs"), 11.0, theme::muted()))
+                    .child(txt(
+                        self.state.lang.tr("traj.runs"),
+                        11.0 + delta,
+                        theme::muted(),
+                    ))
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.traj_runs = true;
                         cx.notify();
@@ -1724,8 +1774,8 @@ impl Shell {
                     .items_center()
                     .gap(px(4.0))
                     .px(px(8.0))
-                    .h(px(26.0))
-                    .w(px(180.0))
+                    .h(px(26.0 + delta))
+                    .w(px(180.0 + delta * 8.0))
                     .flex_none()
                     .rounded(px(8.0))
                     .border_1()
@@ -1743,6 +1793,8 @@ impl Shell {
 
     /// The three-lane strip.
     pub(crate) fn traj_lanes(&self, events: &[Event], cx: &mut Context<Self>) -> impl IntoElement {
+        let delta = self.traj_delta();
+        let label_w = 44.0 + delta * 3.0;
         // Build every lane before drawing any: the axis is the UNION of their
         // events, so a block's x depends on lanes other than its own.
         let lanes = [
@@ -1776,7 +1828,7 @@ impl Shell {
             .debug_selector(|| "traj-strip".to_string())
             .flex()
             .flex_col()
-            .h(px(50.0))
+            .h(px(50.0 + delta * 3.0))
             .relative()
             .overflow_hidden()
             .border_b_1()
@@ -1789,7 +1841,7 @@ impl Shell {
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(px(44.0))
+                    .left(px(label_w))
                     .w(px(28.0))
                     .flex()
                     .items_center()
@@ -1804,7 +1856,7 @@ impl Shell {
                             .child(spinner())
                             .into_any_element()
                     } else {
-                        txt("\u{2039}", 13.0, theme::muted())
+                        txt("\u{2039}", 13.0 + delta, theme::muted())
                             .opacity(0.72)
                             .into_any_element()
                     })
@@ -1963,12 +2015,12 @@ impl Shell {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .h(px(14.0))
+                            .h(px(14.0 + delta))
                             .child(
                                 // The label column: 44 wide, split by a hairline, text
                                 // right-aligned 3px in at 10px.
                                 div()
-                                    .w(px(44.0))
+                                    .w(px(label_w))
                                     .h_full()
                                     .flex_none()
                                     .flex()
@@ -1977,7 +2029,11 @@ impl Shell {
                                     .pr(px(3.0))
                                     .border_r_1()
                                     .border_color(rgb(theme::border_soft()))
-                                    .child(txt(self.state.lang.tr(key), 10.0, theme::faint())),
+                                    .child(txt(
+                                        self.state.lang.tr(key),
+                                        10.0 + delta,
+                                        theme::faint(),
+                                    )),
                             )
                             .child(track)
                     }),
@@ -2049,6 +2105,7 @@ impl Shell {
         summary: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let delta = self.traj_delta();
         let hover = theme::border_soft();
         let row = div()
             .debug_selector(move || format!("traj-collapsed-{index}"))
@@ -2060,7 +2117,7 @@ impl Shell {
             .gap(px(8.0))
             .flex_shrink_0()
             .when(opens_turn, |row| row.pt(px(4.0)))
-            .h(px(20.0))
+            .h(px(20.0 + delta))
             .pl(px(36.0))
             .pr(px(4.0))
             .cursor_pointer()
@@ -2084,10 +2141,10 @@ impl Shell {
                     .flex_row()
                     .items_center()
                     .min_w_0()
-                    .text_size(px(12.0))
-                    .line_height(px(16.0))
+                    .text_size(px(12.0 + delta))
+                    .line_height(px(16.0 + delta))
                     .child(
-                        txt("\u{2026}", 12.0, theme::faint())
+                        txt("\u{2026}", 12.0 + delta, theme::faint())
                             .mr(px(6.0))
                             .font_weight(FontWeight::BOLD),
                     )
@@ -2098,7 +2155,7 @@ impl Shell {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(txt(summary.to_string(), 12.0, theme::muted())),
+                            .child(txt(summary.to_string(), 12.0 + delta, theme::muted())),
                     ),
             );
         super::hairline_bottom(row)
@@ -2113,6 +2170,7 @@ impl Shell {
         opens_turn: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let delta = self.traj_delta();
         let on = self.traj_select == Some(index);
         // A sub-call sits one rail in from the call that was running when it
         // started, the way the reference indents its nested step rows.
@@ -2133,7 +2191,7 @@ impl Shell {
             // A new turn is parted by four pixels of air, not by a rule: the
             // reference's 2px border made a heavy grid with the row hairlines.
             .when(opens_turn, |row| row.pt(px(4.0)))
-            .h(px(30.0))
+            .h(px(30.0 + delta))
             // A margin, not padding: padding moves the content inside the row's
             // box, so the row would still start on the same edge.
             .ml(px(indent))
@@ -2160,7 +2218,10 @@ impl Shell {
                     .text_ellipsis()
                     .whitespace_nowrap()
                     .when(is_call, |cell| cell.font_family(theme::code_font()))
-                    .child(txt(event.title.clone(), 12.0, theme::text()).line_height(px(18.0))),
+                    .child(
+                        txt(event.title.clone(), 12.0 + delta, theme::text())
+                            .line_height(px(18.0 + delta)),
+                    ),
             )
             .when(!event.outcome.is_empty(), |row| {
                 row.child(
@@ -2172,8 +2233,12 @@ impl Shell {
                         .whitespace_nowrap()
                         .when(is_call, |cell| cell.font_family(theme::code_font()))
                         .child(
-                            txt(format!("\u{2192} {}", event.outcome), 12.0, theme::faint())
-                                .line_height(px(18.0)),
+                            txt(
+                                format!("\u{2192} {}", event.outcome),
+                                12.0 + delta,
+                                theme::faint(),
+                            )
+                            .line_height(px(18.0 + delta)),
                         ),
                 )
             })
@@ -2193,6 +2258,7 @@ impl Shell {
     }
 
     fn traj_detail_at(&self, event: &Event, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let delta = self.traj_delta();
         let tabs = [
             self.state.lang.tr("traj.summary"),
             self.state.lang.tr("traj.preview"),
@@ -2241,8 +2307,12 @@ impl Shell {
                 .flex()
                 .flex_row()
                 .gap(px(12.0))
-                .child(txt(label, 12.0, theme::muted()).w(px(72.0)).flex_none())
-                .child(txt(value, 12.0, theme::text()))
+                .child(
+                    txt(label, 12.0 + delta, theme::muted())
+                        .w(px(72.0 + delta * 3.0))
+                        .flex_none(),
+                )
+                .child(txt(value, 12.0 + delta, theme::text()))
         };
         div()
             .debug_selector(|| "traj-detail".to_string())
@@ -2261,7 +2331,7 @@ impl Shell {
                     .items_center()
                     .gap(px(8.0))
                     .px(px(14.0))
-                    .h(px(40.0))
+                    .h(px(40.0 + delta))
                     .border_b_1()
                     .border_color(rgb(theme::border()))
                     .child(self.traj_chip(event))
@@ -2272,7 +2342,7 @@ impl Shell {
                             event.turn,
                             self.state.lang.tr("traj.message"),
                         ),
-                        13.0,
+                        13.0 + delta,
                         theme::muted(),
                     ))
                     .child(div().flex_1())
@@ -2301,7 +2371,7 @@ impl Shell {
                     .flex_row()
                     .gap(px(16.0))
                     .px(px(14.0))
-                    .h(px(36.0))
+                    .h(px(36.0 + delta))
                     .items_center()
                     .border_b_1()
                     .border_color(rgb(theme::border()))
@@ -2320,7 +2390,7 @@ impl Shell {
                             // one step above the table's 12.
                             .child(txt(
                                 label,
-                                13.0,
+                                13.0 + delta,
                                 if on { theme::accent() } else { theme::muted() },
                             ))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -2389,7 +2459,9 @@ impl Shell {
                         panel.child(preview)
                     })
                     .when(self.traj_tab != 1 && self.traj_tab != 4, |panel| {
-                        panel.child(txt(body, 12.0, theme::text()).line_height(px(20.0)))
+                        panel.child(
+                            txt(body, 12.0 + delta, theme::text()).line_height(px(20.0 + delta)),
+                        )
                     }),
             )
             .into_any_element()
@@ -2398,21 +2470,25 @@ impl Shell {
     /// The Permission/Policy tab: the decision behind one call.
     fn policy_body(&self, verdict: &PolicyVerdict, _cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
+        let delta = self.traj_delta();
+        let label_w = 96.0 + delta * 4.0;
         let preset = self.state.preset_cell(&verdict.preset);
-        let row = |label: String, value: String| {
-            div()
-                .debug_selector(|| format!("policy-row-{label}"))
-                .flex()
-                .flex_row()
-                .gap(px(12.0))
-                .child(txt(label, 12.0, theme::muted()).w(px(96.0)).flex_none())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(txt(value, 12.0, theme::text()).line_height(px(20.0))),
-                )
-        };
+        let row =
+            |label: String, value: String| {
+                div()
+                    .debug_selector(|| format!("policy-row-{label}"))
+                    .flex()
+                    .flex_row()
+                    .gap(px(12.0))
+                    .child(
+                        txt(label, 12.0 + delta, theme::muted())
+                            .w(px(label_w))
+                            .flex_none(),
+                    )
+                    .child(div().flex_1().min_w_0().child(
+                        txt(value, 12.0 + delta, theme::text()).line_height(px(20.0 + delta)),
+                    ))
+            };
         let verdict_ink = if verdict.allowed {
             theme::success()
         } else {
@@ -2440,11 +2516,13 @@ impl Shell {
                     .flex_row()
                     .gap(px(12.0))
                     .child(
-                        txt(lang.tr("traj.policyVerdict"), 12.0, theme::muted())
-                            .w(px(96.0))
+                        txt(lang.tr("traj.policyVerdict"), 12.0 + delta, theme::muted())
+                            .w(px(label_w))
                             .flex_none(),
                     )
-                    .child(txt(verdict_label, 12.0, verdict_ink).font_weight(FontWeight::BOLD)),
+                    .child(
+                        txt(verdict_label, 12.0 + delta, verdict_ink).font_weight(FontWeight::BOLD),
+                    ),
             );
         if let Some(rule) = &verdict.rule {
             column = column.child(row(lang.tr("traj.policyRule"), rule.clone()));
@@ -2460,8 +2538,8 @@ impl Shell {
                 .items_center()
                 .gap(px(12.0))
                 .child(
-                    txt(lang.tr("traj.policyPreset"), 12.0, theme::muted())
-                        .w(px(96.0))
+                    txt(lang.tr("traj.policyPreset"), 12.0 + delta, theme::muted())
+                        .w(px(label_w))
                         .flex_none(),
                 )
                 .child(
@@ -2476,11 +2554,11 @@ impl Shell {
                 ),
         );
         column
-            .child(
-                div()
-                    .mt(px(8.0))
-                    .child(txt(lang.tr("traj.policyNote"), 11.0, theme::faint())),
-            )
+            .child(div().mt(px(8.0)).child(txt(
+                lang.tr("traj.policyNote"),
+                11.0 + delta,
+                theme::faint(),
+            )))
             .into_any_element()
     }
 
@@ -2533,7 +2611,8 @@ impl Shell {
             TRAJ_FIRST_VIEWPORT
         };
         let view_top = -f32::from(self.traj_scroll.offset().y);
-        let (first, end, leading, trailing) = traj_band_of(plan, view_top, view_h);
+        let delta = self.traj_delta();
+        let (first, end, leading, trailing) = traj_band_of(plan, view_top, view_h, delta);
         let mut rows: Vec<AnyElement> = Vec::with_capacity(2 + end.saturating_sub(first));
         if leading > 0.0 {
             rows.push(traj_spacer(leading));
@@ -2559,12 +2638,13 @@ impl Shell {
     /// draw it.
     pub(crate) fn traj_offset_of_event(&self, event: usize, summary: bool) -> Option<f32> {
         let frame = self.traj_frame();
+        let delta = self.traj_delta();
         let mut top = TRAJ_LIST_PAD_Y;
         for (index, _, folded) in frame.rows.iter() {
             if *index == event && folded.is_some() == summary {
                 return Some(top);
             }
-            top += traj_row_height(folded.is_some());
+            top += traj_row_height(folded.is_some(), delta);
         }
         None
     }
@@ -2572,12 +2652,13 @@ impl Shell {
     /// First / previous / next / last for the run's step list.
     fn traj_run_pager(&self, page: usize, pages: usize, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
+        let delta = self.traj_delta();
         div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .h(px(24.0))
+            .h(px(24.0 + delta))
             .child(self.traj_run_page_button(
                 "traj-run-first",
                 lang.tr("transcript.pageFirst"),
@@ -2590,7 +2671,11 @@ impl Shell {
                 page.saturating_sub(1),
                 cx,
             ))
-            .child(txt(format!("{}/{}", page + 1, pages), 10.5, theme::faint()))
+            .child(txt(
+                format!("{}/{}", page + 1, pages),
+                10.5 + delta,
+                theme::faint(),
+            ))
             .child(self.traj_run_page_button(
                 "traj-run-next",
                 lang.tr("transcript.pageNext"),
@@ -2613,17 +2698,18 @@ impl Shell {
         page: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let delta = self.traj_delta();
         div()
             .id(SharedString::from(id))
             .debug_selector(move || id.to_string())
-            .h(px(22.0))
+            .h(px(22.0 + delta))
             .px(px(6.0))
             .rounded(px(6.0))
             .flex()
             .items_center()
             .cursor_pointer()
             .hover(|style| style.bg(rgb(theme::hover())))
-            .child(txt(label, 10.5, theme::muted()))
+            .child(txt(label, 10.5 + delta, theme::muted()))
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 this.traj_run_page = page;
                 cx.notify();
@@ -3256,7 +3342,7 @@ mod tests {
             (2700.0, 300.0, 73, 100),
         ] {
             let (got_first, got_end, leading, trailing) =
-                super::traj_band_of(&plan, view_top, view_h);
+                super::traj_band_of(&plan, view_top, view_h, 0.0);
             assert_eq!(
                 (got_first, got_end),
                 (first, end),
@@ -3277,8 +3363,10 @@ mod tests {
     /// window's arithmetic counts it.
     #[test]
     fn the_window_counts_a_summary_row_at_its_own_height() {
-        assert_eq!(super::traj_row_height(false), 30.0);
-        assert_eq!(super::traj_row_height(true), 20.0);
+        assert_eq!(super::traj_row_height(false, 0.0), 30.0);
+        assert_eq!(super::traj_row_height(true, 0.0), 20.0);
+        assert_eq!(super::traj_row_height(false, 4.0), 34.0);
+        assert_eq!(super::traj_row_height(true, 4.0), 24.0);
         let plan: Vec<super::TrajRow> = vec![
             (0, false, None),
             (1, false, Some("summary".to_string())),
@@ -3286,22 +3374,22 @@ mod tests {
             (3, false, Some("summary".to_string())),
         ];
         assert_eq!(
-            super::traj_band_of(&plan, 0.0, 10_000.0),
+            super::traj_band_of(&plan, 0.0, 10_000.0, 0.0),
             (0, 4, 0.0, 0.0),
             "a view taller than the log keeps every row"
         );
         // An empty log has no band and no spacers.
-        assert_eq!(super::traj_band_of(&[], 0.0, 300.0), (0, 0, 0.0, 0.0));
+        assert_eq!(super::traj_band_of(&[], 0.0, 300.0, 0.0), (0, 0, 0.0, 0.0));
         // A view past the end (a search just shrank the log under a scrolled
         // reader) has no row in its band: one leading spacer holds the height.
         let ten: Vec<super::TrajRow> = (0..10).map(|index| (index, false, None)).collect();
         assert_eq!(
-            super::traj_band_of(&ten, 10_000.0, 300.0),
+            super::traj_band_of(&ten, 10_000.0, 300.0, 0.0),
             (10, 10, 300.0, 0.0)
         );
         // A view above the log builds nothing and leaves one trailing spacer.
         assert_eq!(
-            super::traj_band_of(&ten, -10_000.0, 300.0),
+            super::traj_band_of(&ten, -10_000.0, 300.0, 0.0),
             (0, 0, 0.0, 300.0)
         );
     }

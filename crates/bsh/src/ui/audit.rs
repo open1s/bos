@@ -740,6 +740,22 @@ impl Shell {
     const MEASURE_W: f32 = 96.0;
     /// The measure bar's thickness.
     const MEASURE_H: f32 = 5.0;
+
+    /// The additive content-font delta the Audit tab follows, so its text grows
+    /// and shrinks with the General content font size.
+    fn audit_delta(&self) -> f32 {
+        theme::delta_at(self.state.draft().global.general.content_font_size)
+    }
+
+    /// The rendered height of one turn row at the current content font size.
+    fn audit_turn_row_h(&self) -> f32 {
+        Self::TURN_ROW_H + self.audit_delta() * 2.0
+    }
+
+    /// The rendered height of one flat table row at the current font size.
+    fn audit_flat_row_h(&self) -> f32 {
+        Self::FLAT_ROW_H + self.audit_delta() * 2.0
+    }
     /// The flat event list the table filters: one row per turn opening, tool
     /// call and policy refusal, newest first.
     fn flat_events(view: &AuditView, lang: crate::i18n::Lang) -> Vec<FlatEvent> {
@@ -800,6 +816,7 @@ impl Shell {
     /// selected event's inline inspector.
     fn render_audit_table(&self, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
+        let delta = self.audit_delta();
         let Some(_session) = self.state.active_session() else {
             return div()
                 .debug_selector(|| "audit".to_string())
@@ -808,7 +825,7 @@ impl Shell {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(txt(lang.tr("empty.none"), 12.0, theme::muted()))
+                .child(txt(lang.tr("empty.none"), 12.0 + delta, theme::muted()))
                 .into_any_element();
         };
         let view = self.audit_view_cached(cx);
@@ -839,7 +856,7 @@ impl Shell {
         let control = |id: &'static str, label: String, active: bool| -> Button {
             Button::new(id)
                 .ghost()
-                .h(px(34.0))
+                .h(px(34.0 + delta * 1.2))
                 .px(px(12.0))
                 .rounded(px(10.0))
                 .border_1()
@@ -849,7 +866,7 @@ impl Shell {
                     theme::border_soft()
                 }))
                 .bg(rgb(theme::page()))
-                .child(txt(label, 11.5, theme::text()))
+                .child(txt(label, 11.5 + delta, theme::text()))
                 .child(icon(IconName::ChevronDown, 11.0, theme::faint()))
         };
 
@@ -970,8 +987,8 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .child(txt(label, 11.0, theme::muted()))
-                .child(txt(value, 24.0, color).font_weight(FontWeight::SEMIBOLD))
+                .child(txt(label, 11.0 + delta, theme::muted()))
+                .child(txt(value, 24.0 + delta, color).font_weight(FontWeight::SEMIBOLD))
         };
         let integrity = if view.policy.error.is_some() {
             lang.tr("audit.degraded")
@@ -1024,7 +1041,7 @@ impl Shell {
             let building = self.audit_cache.borrow().building.is_some();
             table_rows.push(
                 div()
-                    .h(px(120.0))
+                    .h(px(120.0 + delta * 4.0))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1034,14 +1051,15 @@ impl Shell {
                         } else {
                             "audit.empty"
                         }),
-                        11.5,
+                        11.5 + delta,
                         theme::muted(),
                     ))
                     .into_any_element(),
             );
         } else {
+            let row_h = self.audit_flat_row_h();
             let (first, end, leading, trailing) =
-                audit_band_from(filtered.len(), Self::FLAT_ROW_H, 0.0, view_top, view_h);
+                audit_band_from(filtered.len(), row_h, 0.0, view_top, view_h);
             if leading > 0.0 {
                 table_rows.push(audit_spacer(leading));
             }
@@ -1066,27 +1084,27 @@ impl Shell {
             .bg(rgb(theme::page()))
             .child(
                 div()
-                    .h(px(38.0))
+                    .h(px(38.0 + delta * 1.2))
                     .px(px(14.0))
                     .flex()
                     .items_center()
                     .gap(px(10.0))
                     .border_b_1()
                     .border_color(rgb(theme::border_soft()))
-                    .child(txt(lang.tr("audit.eventsTitle"), 12.0, theme::text()).flex_1())
+                    .child(txt(lang.tr("audit.eventsTitle"), 12.0 + delta, theme::text()).flex_1())
                     .child(txt(
                         crate::i18n::tr_args(
                             lang,
                             "audit.records",
                             &[("count", filtered.len().to_string())],
                         ),
-                        10.5,
+                        10.5 + delta,
                         theme::faint(),
                     )),
             )
             .child(
                 div()
-                    .h(px(30.0))
+                    .h(px(30.0 + delta * 1.2))
                     .px(px(12.0))
                     .flex()
                     .items_center()
@@ -1094,24 +1112,24 @@ impl Shell {
                     .border_b_1()
                     .border_color(rgb(theme::border_soft()))
                     .child(
-                        txt(lang.tr("audit.time"), 10.0, theme::faint())
-                            .w(px(86.0))
+                        txt(lang.tr("audit.time"), 10.0 + delta, theme::faint())
+                            .w(px(audit_text_w(86.0, delta)))
                             .flex_none(),
                     )
                     .child(
-                        txt(lang.tr("audit.eventType"), 10.0, theme::faint())
-                            .w(px(132.0))
+                        txt(lang.tr("audit.eventType"), 10.0 + delta, theme::faint())
+                            .w(px(audit_text_w(132.0, delta)))
                             .flex_none(),
                     )
                     .child(
-                        txt(lang.tr("audit.actor"), 10.0, theme::faint())
-                            .w(px(104.0))
+                        txt(lang.tr("audit.actor"), 10.0 + delta, theme::faint())
+                            .w(px(audit_text_w(104.0, delta)))
                             .flex_none(),
                     )
-                    .child(txt(lang.tr("audit.resource"), 10.0, theme::faint()).flex_1())
+                    .child(txt(lang.tr("audit.resource"), 10.0 + delta, theme::faint()).flex_1())
                     .child(
-                        txt(lang.tr("audit.result"), 10.0, theme::faint())
-                            .w(px(76.0))
+                        txt(lang.tr("audit.result"), 10.0 + delta, theme::faint())
+                            .w(px(audit_text_w(76.0, delta)))
                             .flex_none(),
                     ),
             )
@@ -1135,36 +1153,36 @@ impl Shell {
                     .is_some_and(|floor| floor > 0);
                 let rows = filtered.len();
                 let pages = rows.div_ceil(Self::AUDIT_PAGE_ROWS).max(1);
-                let stride = Self::AUDIT_PAGE_ROWS as f32 * Self::FLAT_ROW_H;
+                let row_h = self.audit_flat_row_h();
+                let stride = Self::AUDIT_PAGE_ROWS as f32 * row_h;
                 let view = f32::from(self.audit_scroll.bounds().size.height);
                 let current = ((-f32::from(self.audit_scroll.offset().y)) / stride)
                     .round()
                     .max(0.0) as usize;
                 let current = current.min(pages - 1);
-                let target = |page: usize| {
-                    (page as f32 * stride).min((rows as f32 * Self::FLAT_ROW_H - view).max(0.0))
-                };
+                let target =
+                    |page: usize| (page as f32 * stride).min((rows as f32 * row_h - view).max(0.0));
                 let button = |id: &'static str, label: String, page: usize| {
                     let to = target(page);
                     let selector = id.to_string();
                     div()
                         .id(SharedString::from(id))
                         .debug_selector(move || selector.clone())
-                        .h(px(22.0))
+                        .h(px(22.0 + delta * 1.2))
                         .px(px(6.0))
                         .rounded(px(6.0))
                         .flex()
                         .items_center()
                         .cursor_pointer()
                         .hover(|style| style.bg(rgb(theme::hover())))
-                        .child(txt(label, 10.5, theme::muted()))
+                        .child(txt(label, 10.5 + delta, theme::muted()))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.audit_scroll.set_offset(point(px(0.0), px(-to)));
                             cx.notify();
                         }))
                 };
                 let mut footer = div()
-                    .h(px(32.0))
+                    .h(px(32.0 + delta * 1.2))
                     .px(px(14.0))
                     .flex()
                     .items_center()
@@ -1181,7 +1199,7 @@ impl Shell {
                         ))
                         .child(txt(
                             format!("{}/{}", current + 1, pages),
-                            10.5,
+                            10.5 + delta,
                             theme::faint(),
                         ))
                         .child(button(
@@ -1192,13 +1210,17 @@ impl Shell {
                         .child(button("audit-last", lang.tr("paging.last"), pages - 1));
                 }
                 footer
-                    .child(txt(lang.tr("audit.partialNote"), 10.0, theme::faint()).flex_1())
+                    .child(txt(lang.tr("audit.partialNote"), 10.0 + delta, theme::faint()).flex_1())
                     .when(older, |row| {
                         row.child(
                             div()
                                 .id("audit-older")
                                 .cursor_pointer()
-                                .child(txt(lang.tr("audit.loadOlder"), 10.0, theme::accent()))
+                                .child(txt(
+                                    lang.tr("audit.loadOlder"),
+                                    10.0 + delta,
+                                    theme::accent(),
+                                ))
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.request_older_page(cx);
                                 })),
@@ -1223,7 +1245,7 @@ impl Shell {
                 lang.tr("audit.outcome.failed")
             };
             let field = |label: String, value: String, color: u32, mono: bool| {
-                let value = txt(value, 11.5, color);
+                let value = txt(value, 11.5 + delta, color);
                 let value = if mono {
                     value.font_family("monospace")
                 } else {
@@ -1233,7 +1255,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(3.0))
-                    .child(txt(label, 9.5, theme::faint()))
+                    .child(txt(label, 9.5 + delta, theme::faint()))
                     .child(value)
             };
             let at = event
@@ -1281,13 +1303,15 @@ impl Shell {
                 .flex_col()
                 .child(
                     div()
-                        .h(px(42.0))
+                        .h(px(42.0 + delta * 1.2))
                         .px(px(14.0))
                         .flex()
                         .items_center()
                         .border_b_1()
                         .border_color(rgb(theme::border_soft()))
-                        .child(txt(lang.tr("audit.detailTitle"), 12.0, theme::text()).flex_1())
+                        .child(
+                            txt(lang.tr("audit.detailTitle"), 12.0 + delta, theme::text()).flex_1(),
+                        )
                         .child(
                             div()
                                 .id("audit-detail-close")
@@ -1320,7 +1344,7 @@ impl Shell {
                         .child(
                             txt(
                                 format!("{} · {status}", event.kind.label(lang)),
-                                12.0,
+                                12.0 + delta,
                                 theme::text(),
                             )
                             .font_weight(FontWeight::MEDIUM),
@@ -1388,12 +1412,12 @@ impl Shell {
                                 .flex()
                                 .flex_col()
                                 .gap(px(8.0))
-                                .child(txt(lang.tr("audit.related"), 10.0, theme::faint()))
+                                .child(txt(lang.tr("audit.related"), 10.0 + delta, theme::faint()))
                                 .child(
                                     div()
                                         .id("audit-view-trajectory")
                                         .debug_selector(|| "audit-view-trajectory".to_string())
-                                        .h(px(34.0))
+                                        .h(px(34.0 + delta * 1.2))
                                         .px(px(10.0))
                                         .rounded(px(8.0))
                                         .bg(rgb(theme::new_session_fill()))
@@ -1404,13 +1428,13 @@ impl Shell {
                                         .hover(|s| s.bg(rgb(theme::hover())))
                                         .child(txt(
                                             format!("{} #{turn}", lang.tr("traj.run")),
-                                            11.0,
+                                            11.0 + delta,
                                             theme::text(),
                                         ))
                                         .child(div().flex_1())
                                         .child(txt(
                                             lang.tr("audit.viewTrajectory"),
-                                            10.5,
+                                            10.5 + delta,
                                             theme::accent(),
                                         ))
                                         .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -1440,14 +1464,22 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
-                .child(txt(lang.tr("audit.detailTitle"), 12.0, theme::text()))
+                .child(txt(
+                    lang.tr("audit.detailTitle"),
+                    12.0 + delta,
+                    theme::text(),
+                ))
                 .child(
                     div()
                         .flex_1()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(txt(lang.tr("audit.selectEvent"), 11.0, theme::muted())),
+                        .child(txt(
+                            lang.tr("audit.selectEvent"),
+                            11.0 + delta,
+                            theme::muted(),
+                        )),
                 )
                 .into_any_element()
         };
@@ -1467,7 +1499,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(txt(lang.tr("audit.overview"), 11.0, theme::faint()))
+                    .child(txt(lang.tr("audit.overview"), 11.0 + delta, theme::faint()))
                     .child(
                         div()
                             .flex()
@@ -1479,7 +1511,7 @@ impl Shell {
                             .child(range_control)
                             .child(
                                 div()
-                                    .h(px(34.0))
+                                    .h(px(34.0 + delta * 1.2))
                                     .flex_1()
                                     .min_w(px(140.0))
                                     .max_w(px(340.0))
@@ -1503,7 +1535,7 @@ impl Shell {
                                 div()
                                     .id("audit-export")
                                     .debug_selector(|| "audit-export".to_string())
-                                    .h(px(34.0))
+                                    .h(px(34.0 + delta * 1.2))
                                     .px(px(12.0))
                                     .rounded(px(10.0))
                                     .border_1()
@@ -1513,7 +1545,11 @@ impl Shell {
                                     .gap(px(6.0))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgb(theme::hover())))
-                                    .child(txt(lang.tr("audit.export"), 11.0, theme::muted()))
+                                    .child(txt(
+                                        lang.tr("audit.export"),
+                                        11.0 + delta,
+                                        theme::muted(),
+                                    ))
                                     .child(icon(IconName::ExternalLink, 11.0, theme::muted()))
                                     .on_click(cx.listener(|this, _event, window, cx| {
                                         this.export_audit(window, cx);
@@ -1523,7 +1559,7 @@ impl Shell {
                                 div()
                                     .id("audit-refresh")
                                     .debug_selector(|| "audit-refresh".to_string())
-                                    .h(px(34.0))
+                                    .h(px(34.0 + delta * 1.2))
                                     .px(px(12.0))
                                     .rounded(px(10.0))
                                     .border_1()
@@ -1533,7 +1569,11 @@ impl Shell {
                                     .gap(px(6.0))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgb(theme::hover())))
-                                    .child(txt(lang.tr("audit.refresh"), 11.0, theme::muted()))
+                                    .child(txt(
+                                        lang.tr("audit.refresh"),
+                                        11.0 + delta,
+                                        theme::muted(),
+                                    ))
                                     .child(icon(IconName::RefreshCw, 11.0, theme::muted()))
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.audit_cache.borrow_mut().key = None;
@@ -1586,6 +1626,7 @@ impl Shell {
         #[cfg(test)]
         AUDIT_FLAT_ROWS_BUILT.with(|built| built.set(built.get() + 1));
         let active = self.audit_event == Some(index);
+        let delta = self.audit_delta();
         let ink = if event.denied {
             theme::error()
         } else if event.ok {
@@ -1616,7 +1657,7 @@ impl Shell {
             .id(SharedString::from(format!("audit-event-{index}")))
             .debug_selector(move || format!("audit-event-{index}"))
             .relative()
-            .h(px(Self::FLAT_ROW_H))
+            .h(px(self.audit_flat_row_h()))
             .flex_none()
             .px(px(12.0))
             .flex()
@@ -1634,16 +1675,20 @@ impl Shell {
                     .h(px(1.0))
                     .bg(rgb(theme::border_soft())),
             )
-            .child(txt(time, 11.0, theme::faint()).w(px(86.0)).flex_none())
             .child(
-                txt(event.kind.label(lang), 11.5, theme::text())
-                    .w(px(132.0))
+                txt(time, 11.0 + delta, theme::faint())
+                    .w(px(audit_text_w(86.0, delta)))
+                    .flex_none(),
+            )
+            .child(
+                txt(event.kind.label(lang), 11.5 + delta, theme::text())
+                    .w(px(audit_text_w(132.0, delta)))
                     .flex_none()
                     .truncate(),
             )
             .child(
-                txt(event.actor.clone(), 11.5, theme::muted())
-                    .w(px(104.0))
+                txt(event.actor.clone(), 11.5 + delta, theme::muted())
+                    .w(px(audit_text_w(104.0, delta)))
                     .flex_none()
                     .truncate(),
             )
@@ -1654,7 +1699,7 @@ impl Shell {
                     } else {
                         event.target.clone()
                     },
-                    11.5,
+                    11.5 + delta,
                     theme::text(),
                 )
                 .flex_1()
@@ -1662,16 +1707,21 @@ impl Shell {
                 .truncate(),
             )
             .child(
-                div().w(px(76.0)).flex_none().flex().justify_end().child(
-                    div()
-                        .h(px(20.0))
-                        .px(px(8.0))
-                        .rounded(px(999.0))
-                        .bg(rgb(theme::soft(ink)))
-                        .flex()
-                        .items_center()
-                        .child(txt(status, 10.0, ink).whitespace_nowrap()),
-                ),
+                div()
+                    .w(px(audit_text_w(76.0, delta)))
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        div()
+                            .h(px(20.0 + delta * 1.2))
+                            .px(px(8.0))
+                            .rounded(px(999.0))
+                            .bg(rgb(theme::soft(ink)))
+                            .flex()
+                            .items_center()
+                            .child(txt(status, 10.0 + delta, ink).whitespace_nowrap()),
+                    ),
             )
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 this.audit_event = Some(index);
@@ -1681,6 +1731,7 @@ impl Shell {
     }
 
     fn audit_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let delta = self.audit_delta();
         let modes = [
             self.state.lang.tr("traj.duration"),
             self.state.lang.tr("traj.turns"),
@@ -1691,7 +1742,7 @@ impl Shell {
             .flex_row()
             .flex_wrap()
             .items_center()
-            .min_h(px(38.0))
+            .min_h(px(38.0 + delta * 1.2))
             .py(px(6.0))
             .px(px(10.0))
             .gap(px(8.0))
@@ -1712,7 +1763,7 @@ impl Shell {
                         div()
                             .debug_selector(|| format!("audit-mode-{index}"))
                             .id(SharedString::from(format!("audit-mode-{index}")))
-                            .h(px(24.0))
+                            .h(px(24.0 + delta * 1.2))
                             .px(px(9.0))
                             .flex()
                             .items_center()
@@ -1721,11 +1772,13 @@ impl Shell {
                             .when(on, |cell| {
                                 cell.bg(rgb(theme::soft(theme::accent()))).child(txt(
                                     label,
-                                    12.0,
+                                    12.0 + delta,
                                     theme::accent(),
                                 ))
                             })
-                            .when(!on, |cell| cell.child(txt(other, 12.0, theme::faint())))
+                            .when(!on, |cell| {
+                                cell.child(txt(other, 12.0 + delta, theme::faint()))
+                            })
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 this.audit_mode = index;
                                 cx.notify();
@@ -1761,7 +1814,7 @@ impl Shell {
                             div()
                                 .id(SharedString::from(format!("audit-category-{}", key)))
                                 .flex_none()
-                                .h(px(22.0))
+                                .h(px(22.0 + delta * 1.2))
                                 .px(px(7.0))
                                 .flex()
                                 .items_center()
@@ -1770,12 +1823,12 @@ impl Shell {
                                 .when(on, |cell| {
                                     cell.bg(rgb(theme::soft(theme::accent()))).child(txt(
                                         label.clone(),
-                                        10.0,
+                                        10.0 + delta,
                                         theme::accent(),
                                     ))
                                 })
                                 .when(!on, |cell| {
-                                    cell.child(txt(label.clone(), 10.0, theme::faint()))
+                                    cell.child(txt(label.clone(), 10.0 + delta, theme::faint()))
                                 })
                                 .on_click(cx.listener(move |this, _event, _window, cx| {
                                     this.audit_category = category;
@@ -1796,7 +1849,7 @@ impl Shell {
                     .items_center()
                     .gap(px(4.0))
                     .px(px(8.0))
-                    .h(px(26.0))
+                    .h(px(26.0 + delta * 1.2))
                     .w(px(180.0))
                     .min_w(px(140.0))
                     .flex_none()
@@ -1816,7 +1869,7 @@ impl Shell {
                 div()
                     .debug_selector(|| "audit-review".to_string())
                     .id("audit-review")
-                    .h(px(24.0))
+                    .h(px(24.0 + delta * 1.2))
                     .px(px(9.0))
                     .flex()
                     .items_center()
@@ -1828,7 +1881,7 @@ impl Shell {
                     .child(icon(IconName::GitCompareArrows, 11.0, theme::muted()))
                     .child(txt(
                         self.state.lang.tr("review.openReview"),
-                        12.0,
+                        12.0 + delta,
                         theme::muted(),
                     ))
                     .on_click(cx.listener(|this, _event, _window, cx| {
@@ -1841,7 +1894,7 @@ impl Shell {
                 div()
                     .debug_selector(|| "audit-export".to_string())
                     .id("audit-export")
-                    .h(px(24.0))
+                    .h(px(24.0 + delta * 1.2))
                     .px(px(9.0))
                     .flex()
                     .items_center()
@@ -1853,7 +1906,7 @@ impl Shell {
                     .child(icon(IconName::Download, 11.0, theme::muted()))
                     .child(txt(
                         self.state.lang.tr("audit.export"),
-                        12.0,
+                        12.0 + delta,
                         theme::muted(),
                     ))
                     .on_click(cx.listener(|this, _event, window, cx| {
@@ -1865,6 +1918,7 @@ impl Shell {
     /// The deterministic summary line: every figure is a count over the records.
     fn audit_summary(&self, view: &AuditView) -> impl IntoElement {
         let lang = self.state.lang;
+        let delta = self.audit_delta();
         let totals = view.totals;
         // The run-on sentence is gone: every figure is a cell in the grid
         // below, so there is nothing to join here.
@@ -1885,22 +1939,24 @@ impl Shell {
         };
         let cell = move |label: String, value: String, ink: u32| {
             div()
-                .min_w(px(Self::STAT_CELL_MIN_W))
+                .min_w(px(audit_text_w(Self::STAT_CELL_MIN_W, delta)))
                 .flex_grow(1.0)
                 .flex()
                 .flex_col()
                 .gap(px(1.0))
                 .child(
-                    txt(value, 17.0, ink)
+                    txt(value, 17.0 + delta, ink)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .line_height(px(Self::STAT_VALUE_H)),
+                        .line_height(px(Self::STAT_VALUE_H + delta)),
                 )
                 .child(
                     div()
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .child(txt(label, 11.0, theme::faint()).line_height(px(14.0))),
+                        .child(
+                            txt(label, 11.0 + delta, theme::faint()).line_height(px(14.0 + delta)),
+                        ),
                 )
         };
         let mut grid = div()
@@ -1961,7 +2017,7 @@ impl Shell {
         if let Some(listed) = rules_line {
             grid = grid.child(
                 div()
-                    .min_w(px(Self::STAT_CELL_MIN_W))
+                    .min_w(px(audit_text_w(Self::STAT_CELL_MIN_W, delta)))
                     .flex_grow(1.0)
                     .flex()
                     .flex_col()
@@ -1972,14 +2028,14 @@ impl Shell {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .child(
-                                txt(listed, 13.0, theme::text())
+                                txt(listed, 13.0 + delta, theme::text())
                                     .font_weight(FontWeight::MEDIUM)
-                                    .line_height(px(Self::STAT_VALUE_H)),
+                                    .line_height(px(Self::STAT_VALUE_H + delta)),
                             ),
                     )
                     .child(
-                        txt(lang.tr("audit.stat.rules"), 11.0, theme::faint())
-                            .line_height(px(14.0)),
+                        txt(lang.tr("audit.stat.rules"), 11.0 + delta, theme::faint())
+                            .line_height(px(14.0 + delta)),
                     ),
             );
         }
@@ -2004,6 +2060,7 @@ impl Shell {
     /// The policy that was applied and the results it counted.
     fn audit_policy_strip(&self, view: &AuditView) -> Div {
         let lang = self.state.lang;
+        let delta = self.audit_delta();
         let policy = &view.policy;
         let allows = tr_args(
             lang,
@@ -2053,9 +2110,9 @@ impl Shell {
                 ("denied", view.totals.refusals.to_string()),
             ],
         );
-        let chip = |label: String, ink: u32, bg: u32| {
+        let chip = move |label: String, ink: u32, bg: u32| {
             div()
-                .h(px(20.0))
+                .h(px(20.0 + delta * 1.2))
                 .px(px(7.0))
                 .flex()
                 .items_center()
@@ -2063,9 +2120,9 @@ impl Shell {
                 .rounded(px(5.0))
                 .bg(rgb(bg))
                 .child(
-                    txt(label, 11.0, ink)
+                    txt(label, 11.0 + delta, ink)
                         .font_weight(FontWeight::MEDIUM)
-                        .line_height(px(15.0)),
+                        .line_height(px(15.0 + delta)),
                 )
         };
         let denied_ink = if policy.denials_total > 0 {
@@ -2083,26 +2140,24 @@ impl Shell {
         } else {
             theme::error()
         };
-        let row = move |id: &'static str, label: String, value: String| {
-            div()
-                .debug_selector(move || id.to_string())
-                .flex()
-                .flex_row()
-                .gap(px(10.0))
-                .min_w_0()
-                .child(
-                    txt(label, 11.0, theme::faint())
-                        .w(px(64.0))
-                        .flex_none()
-                        .line_height(px(17.0)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(txt(value, 11.0, theme::text()).line_height(px(17.0))),
-                )
-        };
+        let row =
+            move |id: &'static str, label: String, value: String| {
+                div()
+                    .debug_selector(move || id.to_string())
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.0))
+                    .min_w_0()
+                    .child(
+                        txt(label, 11.0 + delta, theme::faint())
+                            .w(px(audit_text_w(64.0, delta)))
+                            .flex_none()
+                            .line_height(px(17.0 + delta)),
+                    )
+                    .child(div().flex_1().min_w_0().child(
+                        txt(value, 11.0 + delta, theme::text()).line_height(px(17.0 + delta)),
+                    ))
+            };
         div()
             .debug_selector(|| "audit-policy".to_string())
             .flex_none()
@@ -2129,7 +2184,7 @@ impl Shell {
                             .child(
                                 div()
                                     .debug_selector(|| "audit-policy-badge".to_string())
-                                    .h(px(20.0))
+                                    .h(px(20.0 + delta * 1.2))
                                     .px(px(7.0))
                                     .flex()
                                     .items_center()
@@ -2137,9 +2192,13 @@ impl Shell {
                                     .rounded(px(5.0))
                                     .bg(rgb(theme::hover()))
                                     .child(
-                                        txt(lang.tr("audit.policy.title"), 11.0, theme::accent())
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .line_height(px(15.0)),
+                                        txt(
+                                            lang.tr("audit.policy.title"),
+                                            11.0 + delta,
+                                            theme::accent(),
+                                        )
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .line_height(px(15.0 + delta)),
                                     ),
                             )
                             .child(chip(
@@ -2185,18 +2244,18 @@ impl Shell {
                             ))
                             .child(div().flex_1())
                             .child(
-                                txt(verdict, 11.0, verdict_ink)
+                                txt(verdict, 11.0 + delta, verdict_ink)
                                     .font_weight(FontWeight::MEDIUM)
-                                    .line_height(px(16.0)),
+                                    .line_height(px(16.0 + delta)),
                             )
                             .when_some(policy.error.clone(), |row, error| {
                                 row.child(
                                     txt(
                                         tr_args(lang, "audit.policy.error", &[("error", error)]),
-                                        11.0,
+                                        11.0 + delta,
                                         theme::error(),
                                     )
-                                    .line_height(px(16.0)),
+                                    .line_height(px(16.0 + delta)),
                                 )
                             }),
                     )
@@ -2218,10 +2277,17 @@ impl Shell {
                             .items_center()
                             .gap(px(6.0))
                             .flex_wrap()
-                            .child(txt(shown, 11.0, theme::faint()).line_height(px(16.0)))
                             .child(
-                                txt(lang.tr("audit.policy.counted"), 11.0, theme::faint())
-                                    .line_height(px(16.0)),
+                                txt(shown, 11.0 + delta, theme::faint())
+                                    .line_height(px(16.0 + delta)),
+                            )
+                            .child(
+                                txt(
+                                    lang.tr("audit.policy.counted"),
+                                    11.0 + delta,
+                                    theme::faint(),
+                                )
+                                .line_height(px(16.0 + delta)),
                             ),
                     ),
             )
@@ -2229,6 +2295,7 @@ impl Shell {
 
     /// The category tag the call rows carry.
     fn audit_category_tag(&self, category: audit::AuditCategory) -> Div {
+        let delta = self.audit_delta();
         let ink = match category {
             audit::AuditCategory::FileRead => theme::success(),
             audit::AuditCategory::FileWrite => theme::warn(),
@@ -2241,21 +2308,26 @@ impl Shell {
             audit::AuditCategory::Subagent => theme::warn(),
             audit::AuditCategory::Other => theme::muted(),
         };
-        div().w(px(64.0)).flex_none().flex().justify_end().child(
-            div()
-                .h(px(18.0))
-                .px(px(5.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(4.0))
-                .bg(rgb(theme::hover()))
-                .child(
-                    txt(self.state.lang.tr(category.key()), 10.0, ink)
-                        .font_weight(FontWeight::BOLD)
-                        .line_height(px(15.0)),
-                ),
-        )
+        div()
+            .w(px(audit_text_w(64.0, delta)))
+            .flex_none()
+            .flex()
+            .justify_end()
+            .child(
+                div()
+                    .h(px(18.0 + delta * 1.2))
+                    .px(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .bg(rgb(theme::hover()))
+                    .child(
+                        txt(self.state.lang.tr(category.key()), 10.0 + delta, ink)
+                            .font_weight(FontWeight::BOLD)
+                            .line_height(px(15.0 + delta)),
+                    ),
+            )
     }
 
     /// One turn: expandable, with its call count, refusals and measure.
@@ -2269,6 +2341,7 @@ impl Shell {
         #[cfg(test)]
         AUDIT_ROWS_BUILT.with(|built| built.set(built.get() + 1));
         let lang = self.state.lang;
+        let delta = self.audit_delta();
         let open = self.audit_turn_open.contains(&turn.index);
         // The measure's ceiling is the frame's, passed in: asking the view per
         // row re-scanned every turn, which is quadratic over the page.
@@ -2303,7 +2376,7 @@ impl Shell {
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            .h(px(Self::TURN_ROW_H))
+            .h(px(self.audit_turn_row_h()))
             .px(px(10.0))
             .flex_none()
             .rounded(px(8.0))
@@ -2320,18 +2393,18 @@ impl Shell {
                 theme::faint(),
             ))
             .child(
-                txt(label, 12.0, theme::text())
+                txt(label, 12.0 + delta, theme::text())
                     .font_weight(FontWeight::MEDIUM)
-                    .line_height(px(18.0)),
+                    .line_height(px(18.0 + delta)),
             )
             .when(!stamp.is_empty(), |row| {
-                row.child(txt(stamp, 11.0, theme::faint()))
+                row.child(txt(stamp, 11.0 + delta, theme::faint()))
             })
-            .child(txt(duration, 11.0, theme::muted()))
+            .child(txt(duration, 11.0 + delta, theme::muted()))
             .child(div().flex_1())
-            .child(txt(calls, 11.0, theme::muted()))
+            .child(txt(calls, 11.0 + delta, theme::muted()))
             .when(!turn.refusals.is_empty(), |row| {
-                row.child(txt(refusals, 11.0, theme::error()))
+                row.child(txt(refusals, 11.0 + delta, theme::error()))
             })
             .child(
                 div()
@@ -2357,7 +2430,7 @@ impl Shell {
                 div()
                     .debug_selector(|| format!("audit-jump-{index}"))
                     .id(SharedString::from(format!("audit-jump-{index}")))
-                    .h(px(20.0))
+                    .h(px(20.0 + delta * 1.2))
                     .px(px(6.0))
                     .flex()
                     .items_center()
@@ -2367,7 +2440,7 @@ impl Shell {
                     .cursor_pointer()
                     .hover(|cell| cell.bg(rgb(theme::selected_row())))
                     .child(icon(IconName::MessageSquare, 10.0, theme::muted()))
-                    .child(txt(lang.tr("audit.jump"), 10.0, theme::muted()))
+                    .child(txt(lang.tr("audit.jump"), 10.0 + delta, theme::muted()))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         cx.stop_propagation();
                         this.jump_to_audit_turn(index, cx);
@@ -2390,6 +2463,7 @@ impl Shell {
         policy: &AuditPolicy,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let delta = self.audit_delta();
         let open = self.audit_open.contains(&(turn, index));
         let full = self.audit_full.contains(&(turn, index));
         let ink = match call.outcome {
@@ -2404,7 +2478,7 @@ impl Shell {
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            .h(px(30.0))
+            .h(px(30.0 + delta * 1.6))
             .ml(px(18.0))
             .pl(px(8.0))
             .pr(px(8.0))
@@ -2424,13 +2498,16 @@ impl Shell {
             .child(self.audit_category_tag(call.category))
             .child(
                 div()
-                    .w(px(110.0))
+                    .w(px(audit_text_w(110.0, delta)))
                     .flex_none()
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
                     .font_family(theme::code_font())
-                    .child(txt(call.tool.clone(), 12.0, theme::text()).line_height(px(18.0))),
+                    .child(
+                        txt(call.tool.clone(), 12.0 + delta, theme::text())
+                            .line_height(px(18.0 + delta)),
+                    ),
             )
             .child(
                 div()
@@ -2440,42 +2517,49 @@ impl Shell {
                     .text_ellipsis()
                     .whitespace_nowrap()
                     .font_family(theme::code_font())
-                    .child(txt(call.target.clone(), 12.0, theme::muted()).line_height(px(18.0))),
+                    .child(
+                        txt(call.target.clone(), 12.0 + delta, theme::muted())
+                            .line_height(px(18.0 + delta)),
+                    ),
             )
             .when_some(self.audit_confinement_chip(call), |row, chip| {
                 row.child(
                     div()
                         .flex_none()
-                        .h(px(16.0))
+                        .h(px(16.0 + delta * 1.2))
                         .px(px(5.0))
                         .flex()
                         .items_center()
                         .rounded(px(4.0))
                         .bg(rgb(theme::hover()))
                         .child(
-                            txt(chip, 10.0, theme::faint())
+                            txt(chip, 10.0 + delta, theme::faint())
                                 .font_family(theme::code_font())
-                                .line_height(px(14.0)),
+                                .line_height(px(14.0 + delta)),
                         ),
                 )
             })
             .child(
                 div()
-                    .w(px(56.0))
+                    .w(px(audit_text_w(56.0, delta)))
                     .flex_none()
                     .flex()
                     .justify_end()
-                    .child(txt(self.state.lang.tr(call.outcome.key()), 11.0, ink)),
+                    .child(txt(
+                        self.state.lang.tr(call.outcome.key()),
+                        11.0 + delta,
+                        ink,
+                    )),
             )
             .child(
                 div()
-                    .w(px(52.0))
+                    .w(px(audit_text_w(52.0, delta)))
                     .flex_none()
                     .flex()
                     .justify_end()
                     .child(txt(
                         call.ms.map(|ms| format!("{ms} ms")).unwrap_or_default(),
-                        11.0,
+                        11.0 + delta,
                         theme::faint(),
                     )),
             )
@@ -2530,17 +2614,17 @@ impl Shell {
                         .child(
                             div()
                                 .debug_selector(|| format!("audit-call-permission-{turn}-{index}"))
-                                .child(txt(permission, 11.0, theme::muted())),
+                                .child(txt(permission, 11.0 + delta, theme::muted())),
                         )
                         .child(
                             div()
                                 .debug_selector(|| format!("audit-call-policy-{turn}-{index}"))
-                                .child(txt(applied, 11.0, theme::faint())),
+                                .child(txt(applied, 11.0 + delta, theme::faint())),
                         )
                         .child(
                             div()
                                 .debug_selector(|| format!("audit-call-exec-{turn}-{index}"))
-                                .child(txt(exec, 11.0, ink)),
+                                .child(txt(exec, 11.0 + delta, ink)),
                         )
                         .when_some(self.audit_confinement(call), |column, line| {
                             column.child(
@@ -2548,7 +2632,7 @@ impl Shell {
                                     .debug_selector(|| {
                                         format!("audit-call-confinement-{turn}-{index}")
                                     })
-                                    .child(txt(line, 11.0, theme::faint())),
+                                    .child(txt(line, 11.0 + delta, theme::faint())),
                             )
                         })
                         .when_some(self.audit_diagnostic(call), |column, line| {
@@ -2557,7 +2641,7 @@ impl Shell {
                                     .debug_selector(|| {
                                         format!("audit-call-diagnostic-{turn}-{index}")
                                     })
-                                    .child(txt(line, 11.0, theme::warn())),
+                                    .child(txt(line, 11.0 + delta, theme::warn())),
                             )
                         })
                 })
@@ -2568,7 +2652,7 @@ impl Shell {
                         .gap(px(6.0))
                         .child(txt(
                             self.state.lang.tr("audit.preview"),
-                            10.0,
+                            10.0 + delta,
                             theme::faint(),
                         ))
                         .child(
@@ -2577,8 +2661,8 @@ impl Shell {
                                 .min_w_0()
                                 .font_family(theme::code_font())
                                 .child(
-                                    txt(call.preview.clone(), 11.0, theme::text())
-                                        .line_height(px(16.0)),
+                                    txt(call.preview.clone(), 11.0 + delta, theme::text())
+                                        .line_height(px(16.0 + delta)),
                                 ),
                         ),
                 )
@@ -2595,7 +2679,7 @@ impl Shell {
                             } else {
                                 "audit.showFull"
                             }),
-                            11.0,
+                            11.0 + delta,
                             theme::accent(),
                         ))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -2618,7 +2702,9 @@ impl Shell {
                         .rounded(px(6.0))
                         .bg(rgb(theme::new_session_fill()))
                         .font_family(theme::code_font())
-                        .child(txt(body, 11.0, theme::text()).line_height(px(16.0))),
+                        .child(
+                            txt(body, 11.0 + delta, theme::text()).line_height(px(16.0 + delta)),
+                        ),
                 )
             } else {
                 detail
@@ -2636,6 +2722,7 @@ impl Shell {
         refusal: &AuditRefusal,
     ) -> AnyElement {
         let lang = self.state.lang;
+        let delta = self.audit_delta();
         let rule = refusal
             .rule
             .as_deref()
@@ -2673,27 +2760,27 @@ impl Shell {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .h(px(18.0))
+                            .h(px(18.0 + delta * 1.2))
                             .px(px(5.0))
                             .flex()
                             .items_center()
                             .rounded(px(4.0))
                             .bg(rgb(theme::hover()))
                             .child(
-                                txt(lang.tr("audit.refused"), 10.0, theme::error())
+                                txt(lang.tr("audit.refused"), 10.0 + delta, theme::error())
                                     .font_weight(FontWeight::BOLD)
-                                    .line_height(px(15.0)),
+                                    .line_height(px(15.0 + delta)),
                             ),
                     )
                     .child(div().flex_none().font_family(theme::code_font()).child(txt(
                         rule,
-                        11.0,
+                        11.0 + delta,
                         theme::error(),
                     )))
-                    .child(txt(action, 10.0, theme::faint()))
+                    .child(txt(action, 10.0 + delta, theme::faint()))
                     .child(div().flex_none().font_family(theme::code_font()).child(txt(
                         refusal.tool.clone(),
-                        11.0,
+                        11.0 + delta,
                         theme::text(),
                     )))
                     .child(
@@ -2704,13 +2791,16 @@ impl Shell {
                             .text_ellipsis()
                             .whitespace_nowrap()
                             .font_family(theme::code_font())
-                            .child(txt(refusal.target.clone(), 11.0, theme::muted())),
+                            .child(txt(refusal.target.clone(), 11.0 + delta, theme::muted())),
                     )
-                    .child(txt(permission, 10.0, theme::faint())),
+                    .child(txt(permission, 10.0 + delta, theme::faint())),
             )
-            .child(txt(lang.tr("audit.refusedNote"), 11.0, theme::error()).line_height(px(15.0)))
+            .child(
+                txt(lang.tr("audit.refusedNote"), 11.0 + delta, theme::error())
+                    .line_height(px(15.0 + delta)),
+            )
             .when_some(refusal.reason.clone(), |row, reason| {
-                row.child(txt(reason, 11.0, theme::faint()).line_height(px(15.0)))
+                row.child(txt(reason, 11.0 + delta, theme::faint()).line_height(px(15.0 + delta)))
             });
         super::hairline_bottom(row)
             .border_color(rgb(theme::border_soft()))
@@ -2770,6 +2860,7 @@ impl Shell {
         if self.audit_table {
             return self.render_audit_table(cx);
         }
+        let delta = self.audit_delta();
         let Some(_session) = self.state.active_session() else {
             return div()
                 .debug_selector(|| "audit".to_string())
@@ -2807,7 +2898,11 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(txt(self.state.lang.tr("audit.empty"), 12.0, theme::muted()))
+                    .child(txt(
+                        self.state.lang.tr("audit.empty"),
+                        12.0 + delta,
+                        theme::muted(),
+                    ))
                     .into_any_element(),
             );
         }
@@ -2849,6 +2944,7 @@ impl Shell {
         max_weight: f32,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let row_h = self.audit_turn_row_h();
         let turns: Vec<&AuditTurn> = view
             .turns
             .iter()
@@ -2857,7 +2953,6 @@ impl Shell {
                     .is_none_or(|category| turn.calls.iter().any(|call| call.category == category))
             })
             .collect();
-        let row_h = Self::TURN_ROW_H;
         let view_h = f32::from(self.audit_scroll.bounds().size.height);
         let view_h = if view_h > 0.0 {
             view_h
@@ -2891,6 +2986,7 @@ impl Shell {
         max_weight: f32,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let delta = self.audit_delta();
         let mut rows: Vec<AnyElement> = Vec::new();
         let matching_turns: Vec<&AuditTurn> = view
             .turns
@@ -2951,7 +3047,7 @@ impl Shell {
                         .py(px(4.0))
                         .child(txt(
                             self.state.lang.tr("audit.noCalls"),
-                            11.0,
+                            11.0 + delta,
                             theme::faint(),
                         ))
                         .into_any_element(),
@@ -2976,7 +3072,7 @@ impl Shell {
                         .ml(px(94.0))
                         .py(px(6.0))
                         .cursor_pointer()
-                        .child(txt(label, 11.0, theme::accent()))
+                        .child(txt(label, 11.0 + delta, theme::accent()))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             let shown = this
                                 .audit_call_limits
@@ -3020,7 +3116,7 @@ impl Shell {
                         div()
                             .id("audit-page-prev")
                             .cursor_pointer()
-                            .child(txt("‹", 16.0, theme::accent()))
+                            .child(txt("‹", 16.0 + delta, theme::accent()))
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.audit_page = this.audit_page.saturating_sub(1);
                                 this.audit_scroll.set_offset(gpui_kit::point(
@@ -3030,12 +3126,12 @@ impl Shell {
                                 cx.notify();
                             })),
                     )
-                    .child(txt(page_label, 11.0, theme::muted()))
+                    .child(txt(page_label, 11.0 + delta, theme::muted()))
                     .child(
                         div()
                             .id("audit-page-next")
                             .cursor_pointer()
-                            .child(txt("›", 16.0, theme::accent()))
+                            .child(txt("›", 16.0 + delta, theme::accent()))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 this.audit_page = (this.audit_page + 1).min(last_page);
                                 this.audit_scroll.set_offset(gpui_kit::point(
@@ -3055,6 +3151,12 @@ impl Shell {
 /// The list's own vertical padding: the window's arithmetic and the list's
 /// padding must be the same number.
 const AUDIT_LIST_PAD_Y: f32 = 4.0;
+
+/// A fixed text column's width at the current content font size: the base
+/// width grows with the same additive delta as the text it holds.
+fn audit_text_w(base: f32, delta: f32) -> f32 {
+    base * (1.0 + delta / 12.0)
+}
 /// Rows this close to the viewport are built too, so a small scroll never
 /// reveals an empty frame.
 const AUDIT_OVERDRAW: f32 = 480.0;
