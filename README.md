@@ -41,12 +41,11 @@
 
 ---
 
-> **Release 4.1.46 — readable themes and a configurable font.** Every built-in
-> theme now keeps its text, muted, faint and status colours at 6:1 contrast or
-> better on every surface they sit on, and enlarged default type makes
-> conversation, code blocks and tool output easier to read. Settings → Appearance
-> adds interface and code font families. See the [changelog](CHANGELOG.md) for
-> details.
+> **Release 4.1.47 — audit, trajectory and review follow the font size.** Those
+> three views no longer draw at fixed pixel sizes: their text, line heights and
+> row heights now scale with Settings → General → Font size, so larger or
+> smaller type stays readable without clipped labels or misaligned rows. See the
+> [changelog](CHANGELOG.md) for details.
 
 ## What is BOS?
 
@@ -470,8 +469,10 @@ BSH provides a native GPUI environment for developing, using and operating agent
 - **Browser pane** — embedded WebView for browsing alongside an agent.
 - **Code editor** — file tree, tabs, diffs and tree-sitter language grammars.
 - **Settings and credentials** — provider configuration and an encrypted vault.
-- **Themes** — the BSH light and dark themes, four built-in VS Code palettes,
-  and any extension-contributed theme, applied to the whole window.
+- **Themes and fonts** — the BSH light and dark themes, four built-in VS Code
+  palettes, and any extension-contributed theme, applied to the whole window;
+  interface and code font families and a content font size that every view,
+  including Audit, Review and Run trajectory, follows.
 - **Bilingual interface** — English and Chinese.
 - **Extensions** — add tools, commands, panels, prompts, contexts, skills, themes, language services, agent roles, workflows, storage and hooks.
 - **Review and audit** — file changesets with structural diffs, findings and

@@ -1,5 +1,20 @@
 # Changelog
 
+## v4.1.47 (2026-12-19)
+
+The Audit, Run trajectory and Review views now follow the font size setting like the rest of the interface.
+
+- **Audit, trajectory and review scale with the content font size.** Their
+  text, line heights, row heights and fixed column widths were written at
+  fixed pixel sizes and ignored Settings → General → Font size. Every string
+  and the layout around it now derives from the same content-size delta as the
+  transcript, so raising or lowering the size grows or shrinks these views
+  without clipping labels or misplacing rows.
+- **Virtualized lists and scroll geometry stay exact.** Change rows in Review
+  and rows in Run trajectory recompute their height from the current delta,
+  and the trajectory scroll band follows the same height, so rows stay aligned
+  at every size.
+
 ## v4.1.46 (2026-12-19)
 
 The built-in themes now guarantee readable contrast, and fonts can be sized and chosen.
