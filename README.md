@@ -41,16 +41,12 @@
 
 ---
 
-> **Release 4.1.43 — a built-in theme set for the BSH GUI.** Moonlight II,
-> Tomorrow Night Blue and the two VS Code defaults, Dark (Visual Studio) and
-> Light (Visual Studio), ship inside the app beside the BSH light and dark
-> themes and are selectable in Settings → Appearance without installing a
-> package. An extension theme is now layered onto the kit as well as the views,
-> so diffs, inputs, popovers and code blocks follow the palette instead of
-> staying on the kit's own palette, and emphasis controls pick their ink by
-> contrast instead of inverting the text colour. See
-> [Built-in themes](#built-in-themes) and the [changelog](CHANGELOG.md) for the
-> full set.
+> **Release 4.1.44 — the first response starts immediately.** Pressing Enter no
+> longer waits on a hidden intent-classification model call before the answer
+> begins: intent is now classified locally and deterministically, so the
+> waiting cursor appears only while the model is genuinely answering. This
+> removes an extra model round trip — and up to eight seconds of stalling —
+> from the start of every turn. See the [changelog](CHANGELOG.md) for details.
 
 ## What is BOS?
 

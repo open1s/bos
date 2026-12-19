@@ -1,5 +1,18 @@
 # Changelog
 
+## v4.1.44 (2026-12-19)
+
+Pressing Enter now reaches the model immediately: the hidden intent-classification round trip that preceded every turn is gone, so the waiting cursor only reflects the real answer.
+
+- **No hidden model call before a turn.** The desktop runner and the host
+  runtime used to classify the prompt with the model whenever the local
+  classifier answered `Unknown` and the input was at least twelve characters —
+  which almost any ordinary Chinese question is. That extra request carried the
+  full agent system prompt, could stall for up to eight seconds with retries,
+  and held the interface in its waiting state before the answer had even
+  started. Both call sites now use the local, deterministic
+  `intent::classify` directly.
+
 ## v4.1.43 (2026-12-18)
 
 The BSH GUI ships a theme set: four VS Code palettes are compiled into the app
