@@ -41,7 +41,7 @@
 
 ---
 
-> **4.1.44 版本 —— 首次响应即刻开始。** 按下回车后不再先发起一次隐藏的意图分类模型调用：意图改为本地确定性分类，等待光标只在模型真正回答时出现。这去掉了每个 turn 开始时额外的一次模型往返——以及最多八秒的卡顿。详见[更新日志](CHANGELOG.md)。
+> **4.1.45 版本 —— VS Code 命令留在界面中。** VS Code 扩展贡献的命令仍可用于命令面板、面板和其他界面操作，但不再注册为 Agent 工具：模型的工具目录只保留真正可调用的能力，扩展的菜单项不会再被 LLM 调用。详见[更新日志](CHANGELOG.md)。
 
 ## BOS 是什么？
 
@@ -480,7 +480,7 @@ VS Code 市场或本地 VSIX 文件安装，其贡献与原生 Ferris 扩展并�
 | 能力 | 说明 |
 |---|---|
 | **市场** | 扩展管理器的 Market 标签页搜索 VS Code 市场并安装 VSIX 包，与原生 Ferris 扩展并列 |
-| **命令** | 扩展贡献的命令出现在 BSH 命令面板中，通过 `ExtHostCommands.$executeContributedCommand` 调用 |
+| **命令** | 扩展贡献的命令出现在 BSH 命令面板中，通过 `ExtHostCommands.$executeContributedCommand` 调用；它们只是界面操作，不作为工具提供给 Agent |
 | **面板与视图** | 扩展贡献的视图和面板渲染在 BSH 侧边栏和编辑区中 |
 | **Webview** | 扩展 Webview 通过本地 HTTP 服务渲染，支持 `acquireVsCodeApi()`、`postMessage` 中继和 SSE 流 |
 | **工作区** | `vscode.workspace` API 映射到 BSH 工作区：文件系统、配置、任务、终端和调试 |

@@ -41,12 +41,11 @@
 
 ---
 
-> **Release 4.1.44 — the first response starts immediately.** Pressing Enter no
-> longer waits on a hidden intent-classification model call before the answer
-> begins: intent is now classified locally and deterministically, so the
-> waiting cursor appears only while the model is genuinely answering. This
-> removes an extra model round trip — and up to eight seconds of stalling —
-> from the start of every turn. See the [changelog](CHANGELOG.md) for details.
+> **Release 4.1.45 — VS Code commands stay in the interface.** Contributed VS Code
+> extension commands remain available to the command palette, panels and other UI
+> actions, but they are no longer registered as agent tools. The model's tool
+> catalogue stays focused on real capabilities, and an extension's menus do not
+> become callable by the LLM. See the [changelog](CHANGELOG.md) for details.
 
 ## What is BOS?
 
@@ -562,7 +561,7 @@ contributions appear in BSH alongside native Ferris extensions.
 | Capability | What it does |
 |---|---|
 | **Marketplace** | The extension manager's Market tab searches the VS Code gallery and installs VSIX packages beside native Ferris extensions |
-| **Commands** | Contributed commands appear in the BSH command palette and are invoked through `ExtHostCommands.$executeContributedCommand` |
+| **Commands** | Contributed commands appear in the BSH command palette and are invoked through `ExtHostCommands.$executeContributedCommand`; they are UI actions and are not offered to the agent as tools |
 | **Panels and views** | Contributed views and panels render in the BSH sidebar and editor area |
 | **Webviews** | Extension webviews render through a local HTTP surface with `acquireVsCodeApi()`, `postMessage` relay and SSE streaming |
 | **Workspace** | `vscode.workspace` APIs map to the BSH workspace: file system, configuration, tasks, terminals and debug |

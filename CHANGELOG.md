@@ -1,5 +1,21 @@
 # Changelog
 
+## v4.1.45 (2026-12-19)
+
+VS Code extension commands stay in the interface: they are no longer registered as agent tools.
+
+- **Contributed commands are UI commands, not agent tools.** `contributes.commands`
+  from a VS Code extension appear in the BSH command palette and can be addressed
+  by UI actions through their folded contribution id, but `Runtime::tools` no
+  longer exports them. A package that only contributes commands therefore adds no
+  tool schema to the model's context, and the agent cannot invoke a UI command
+  through `call_tool`; `call_tool` returns not-found for it.
+- **No tool descriptors from the VS Code runtime.** The Ferris factory now
+  publishes an empty tool list for VS Code packages, matching the runtime, so
+  activation no longer exposes contributed commands to the agent's tool registry.
+- **Tests updated.** The VS Code e2e and unit tests assert that a package installs
+  and activates while its contributed commands stay out of the agent tool set.
+
 ## v4.1.44 (2026-12-19)
 
 Pressing Enter now reaches the model immediately: the hidden intent-classification round trip that preceded every turn is gone, so the waiting cursor only reflects the real answer.
