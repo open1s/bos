@@ -7,15 +7,15 @@
     "new_session_fill": "#2d2d30",
     "hover": "#2a2d2e",
     "text": "#d4d4d4",
-    "muted": "#a6a6a6",
-    "faint": "#6b6b6b",
-    "border_soft": "#252526",
-    "border": "#303031",
-    "border_strong": "#454545",
-    "accent": "#007acc",
-    "error": "#f44747",
+    "muted": "#c5c5c5",
+    "faint": "#bbbbbb",
+    "border_soft": "#343438",
+    "border": "#44444a",
+    "border_strong": "#6c6c73",
+    "accent": "#6fc5ff",
+    "error": "#faa7a7",
     "success": "#b5cea8",
-    "warn": "#cca700",
+    "warn": "#d8bc3b",
     "user_bubble": "#2d2d30"
   }
 }

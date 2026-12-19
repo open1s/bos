@@ -38,15 +38,15 @@ impl Palette {
         new_session_fill: 0xF2F3F5,
         hover: 0xE1E3E7,
         text: 0x0F1115,
-        muted: 0x6B7280,
-        faint: 0x8A90A0,
-        border_soft: 0xEBEBEB,
+        muted: 0x373A41,
+        faint: 0x4B4E54,
+        border_soft: 0xC4C8D2,
         border: 0xD8DBE2,
         border_strong: 0xB3B8C4,
-        accent: 0x4176E6,
-        error: 0xD23F3F,
-        success: 0x2F9E63,
-        warn: 0xB8860B,
+        accent: 0x21489F,
+        error: 0x922323,
+        success: 0x1A5837,
+        warn: 0x644906,
         user_bubble: 0xF2F3F5,
     };
 }
@@ -932,7 +932,7 @@ fn palette_of(t: &ThemeColor) -> Palette {
         hover: hx(t.secondary_hover),
         text: hx(fg),
         muted: hx(t.muted_foreground),
-        faint: blend(hx(t.muted_foreground), hx(bg), 0.30),
+        faint: blend(hx(t.muted_foreground), hx(bg), 0.10),
         border_soft: hx_over(t.border, bg),
         border: mix(fg, bg, 0.16),
         border_strong: mix(fg, bg, 0.32),
@@ -1004,15 +1004,17 @@ fn kit_colors(p: Palette) -> Vec<(&'static str, String)> {
         }
     };
     let hover_accent = blend(p.accent, p.text, 0.15);
-    let active_accent = blend(p.accent, p.page, 0.25);
+    // Pressed states move further toward the ink, so contrast rises instead of
+    // washing out against the surface's page colour.
+    let active_accent = blend(p.accent, p.text, 0.28);
     let error_hover = blend(p.error, p.text, 0.12);
-    let error_active = blend(p.error, p.page, 0.20);
+    let error_active = blend(p.error, p.text, 0.28);
     let success_hover = blend(p.success, p.text, 0.12);
-    let success_active = blend(p.success, p.page, 0.20);
+    let success_active = blend(p.success, p.text, 0.28);
     let warn_hover = blend(p.warn, p.text, 0.12);
-    let warn_active = blend(p.warn, p.page, 0.20);
+    let warn_active = blend(p.warn, p.text, 0.28);
     let info_hover = blend(p.accent, p.text, 0.12);
-    let info_active = blend(p.accent, p.page, 0.20);
+    let info_active = blend(p.accent, p.text, 0.28);
     let cyan = blend(p.success, p.accent, 0.55);
     let magenta = blend(p.error, p.accent, 0.50);
     vec![
@@ -1178,6 +1180,22 @@ fn publish_webview_theme(palette: Palette) {
         )
     };
     let widget = palette.new_session_fill;
+    let on_accent = if contrast_ratio(palette.accent, palette.page)
+        > contrast_ratio(palette.accent, 0xFFFFFF)
+    {
+        palette.page
+    } else {
+        0xFFFFFF
+    };
+    let accent_hover = {
+        let sunk = sink(palette.accent, 0.12);
+        let lifted = lift(palette.accent, 0.12);
+        if contrast_ratio(sunk, on_accent) > contrast_ratio(lifted, on_accent) {
+            sunk
+        } else {
+            lifted
+        }
+    };
     let variables: Vec<(String, String)> = [
         ("foreground", hex(palette.text)),
         ("disabledForeground", hex(palette.faint)),
@@ -1204,14 +1222,14 @@ fn publish_webview_theme(palette: Palette) {
         ("panelTitle-inactiveForeground", hex(palette.muted)),
         ("panelTitle-activeBorder", hex(palette.accent)),
         ("button-background", hex(palette.accent)),
-        ("button-foreground", "#ffffff".to_string()),
-        ("button-hoverBackground", hex(sink(palette.accent, 0.12))),
+        ("button-foreground", hex(on_accent)),
+        ("button-hoverBackground", hex(accent_hover)),
         ("button-border", "transparent".to_string()),
         ("button-secondaryBackground", hex(palette.hover)),
         ("button-secondaryForeground", hex(palette.text)),
-        ("button-secondaryHoverBackground", hex(palette.border)),
+        ("button-secondaryHoverBackground", hex(palette.selected_row)),
         ("badge-background", hex(palette.accent)),
-        ("badge-foreground", "#ffffff".to_string()),
+        ("badge-foreground", hex(on_accent)),
         ("checkbox-background", hex(palette.page)),
         ("checkbox-foreground", hex(palette.text)),
         ("checkbox-border", hex(palette.border_strong)),
@@ -1250,7 +1268,7 @@ fn publish_webview_theme(palette: Palette) {
         ("menu-foreground", hex(palette.text)),
         ("menu-border", hex(palette.border_strong)),
         ("menu-selectionBackground", hex(palette.accent)),
-        ("menu-selectionForeground", "#ffffff".to_string()),
+        ("menu-selectionForeground", hex(on_accent)),
         ("menu-separatorBackground", hex(palette.border)),
         (
             "menu-shadow",
@@ -1658,10 +1676,10 @@ mod tests {
             colors["foreground"], "#E6E6EC",
             "label primary, not pure white"
         );
-        assert_eq!(colors["primary.background"], "#6BA6FF", "soft system blue");
+        assert_eq!(colors["primary.background"], "#9AC3FF", "soft system blue");
         assert_eq!(colors["border"], "#FFFFFF1A", "a 10% vibrancy hairline");
-        assert_eq!(colors["success.background"], "#6FCF97");
-        assert_eq!(colors["danger.background"], "#E5675F");
+        assert_eq!(colors["success.background"], "#7AD39F");
+        assert_eq!(colors["danger.background"], "#F1B1AC");
     }
 
     #[test]
@@ -1702,5 +1720,109 @@ mod tests {
         let light = ferris_sdk::host_runtime::webview::host_theme();
         assert_eq!(light.kind, "vscode-light");
         assert_eq!(light.name, "BSH Light");
+    }
+
+    /// Every built-in extension theme keeps its muted, faint and semantic
+    /// colours at 6:1 or better on every surface they sit on.
+    #[test]
+    fn builtin_extension_palettes_meet_text_contrast() {
+        let parse =
+            |hex: &str| u32::from_str_radix(hex.trim_start_matches('#'), 16).expect("hex colour");
+        for source in [
+            include_str!("assets/moonlight-theme.json"),
+            include_str!("assets/tomorrow-night-blue-theme.json"),
+            include_str!("assets/visual-studio-dark-theme.json"),
+            include_str!("assets/visual-studio-light-theme.json"),
+        ] {
+            let theme: serde_json::Value = serde_json::from_str(source).expect("theme JSON");
+            let colors = &theme["colors"];
+            let color = |key: &str| parse(colors[key].as_str().expect("colour string"));
+            let surfaces = [
+                "page",
+                "sidebar_bg",
+                "selected_row",
+                "new_session_fill",
+                "hover",
+                "user_bubble",
+            ]
+            .map(color);
+            for key in [
+                "text", "muted", "faint", "accent", "error", "success", "warn",
+            ] {
+                let foreground = color(key);
+                for surface in surfaces {
+                    let ratio = super::contrast_ratio(foreground, surface);
+                    assert!(
+                        ratio >= 6.0,
+                        "{}: {key} contrast {ratio:.2} on a surface",
+                        theme["name"]
+                    );
+                }
+            }
+        }
+    }
+
+    /// The shipped BSH themes keep their palette colours at 6:1 or better on
+    /// every surface they sit on, including the translucent selected row and
+    /// the faint text derived from the muted token.
+    #[test]
+    fn builtin_bsh_palettes_meet_text_contrast() {
+        let parse = |hex: &str| -> (u32, f32) {
+            let raw = u32::from_str_radix(hex.trim_start_matches('#'), 16).expect("hex colour");
+            if hex.len() == 7 {
+                (raw, 1.0)
+            } else {
+                ((raw >> 8) & 0xFFFFFF, (raw & 0xFF) as f32 / 255.0)
+            }
+        };
+        let over = |fg: (u32, f32), bg: u32| -> u32 {
+            let (color, alpha) = fg;
+            let channel = |shift: u32| {
+                let f = ((color >> shift) & 0xFF) as f32;
+                let b = ((bg >> shift) & 0xFF) as f32;
+                ((f * alpha) + (b * (1.0 - alpha))).round() as u32
+            };
+            (channel(16) << 16) | (channel(8) << 8) | channel(0)
+        };
+        let themes: serde_json::Value =
+            serde_json::from_str(include_str!("assets/bsh-theme.json")).expect("BSH theme JSON");
+        for theme in themes["themes"].as_array().expect("themes") {
+            let colors = &theme["colors"];
+            let color = |key: &str| parse(colors[key].as_str().expect("colour string"));
+            let page = color("background").0;
+            let sidebar = color("sidebar.background").0;
+            let fill = color("secondary.background").0;
+            let surfaces = [
+                ("page", page),
+                ("sidebar", sidebar),
+                (
+                    "selected_row",
+                    over(color("sidebar.accent.background"), sidebar),
+                ),
+                ("new_session_fill", fill),
+                ("hover", color("secondary.hover.background").0),
+                ("user_bubble", fill),
+            ];
+            let muted = color("muted.foreground").0;
+            let foregrounds = [
+                ("text", color("foreground").0),
+                ("muted", muted),
+                ("faint", super::blend(muted, page, 0.10)),
+                ("accent", color("primary.background").0),
+                ("error", color("danger.background").0),
+                ("success", color("success.background").0),
+                ("warn", color("warning.background").0),
+            ];
+            for (key, foreground) in foregrounds {
+                for (surface_name, surface) in surfaces {
+                    let ratio = super::contrast_ratio(foreground, surface);
+                    assert!(
+                        ratio >= 6.0,
+                        "{}: {key} contrast {ratio:.2} on {surface_name}",
+                        theme["name"]
+                    );
+                }
+            }
+        }
     }
 }
