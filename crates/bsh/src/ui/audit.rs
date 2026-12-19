@@ -3623,7 +3623,8 @@ mod tests {
             "a 400-turn page painted {long_ms:.2}ms a frame against {small_ms:.2}ms for four"
         );
 
-        // The rows keep the exact 38px stride the spacers stand in at.
+        // The rows keep the exact stride the spacers stand in at.
+        let row_h = cx.update(|_, cx| shell.read(cx).audit_turn_row_h());
         let second = cx
             .debug_bounds("audit-turn-2")
             .expect("the second row is built");
@@ -3632,13 +3633,13 @@ mod tests {
             .expect("the first row is built");
         let stride = f32::from(second.origin.y) - f32::from(first.origin.y);
         assert!(
-            (stride - Shell::TURN_ROW_H).abs() < 0.5,
-            "the rows keep their 38px stride: {stride:.1}px"
+            (stride - row_h).abs() < 0.5,
+            "the rows keep their {row_h}px stride: {stride:.1}px"
         );
 
         // The tail is reachable, and the top of the page is a spacer there.
         let turns = cx.update(|_, cx| shell.read(cx).audit_view().turns.len());
-        let last_offset = super::AUDIT_LIST_PAD_Y + (turns - 1) as f32 * Shell::TURN_ROW_H;
+        let last_offset = super::AUDIT_LIST_PAD_Y + (turns - 1) as f32 * row_h;
         cx.update(|_, cx| {
             shell.update(cx, |this, _| {
                 this.audit_scroll.set_offset(gpui_kit::point(
@@ -3720,8 +3721,9 @@ mod tests {
         );
 
         // The scroller's thumb still spans the whole table: the newest row is at
-        // the top and the oldest is 799 rows down at the exact FLAT_ROW_H stride.
-        let full = EVENTS as f32 * Shell::FLAT_ROW_H;
+        // the top and the oldest is 799 rows down at the exact row height.
+        let row_h = cx.update(|_, cx| shell.read(cx).audit_flat_row_h());
+        let full = EVENTS as f32 * row_h;
         assert!(
             cx.debug_bounds("audit-event-0").is_some(),
             "the newest event is built at the top"

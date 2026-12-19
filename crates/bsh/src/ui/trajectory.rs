@@ -3526,7 +3526,7 @@ mod tests {
         );
 
         // The scroller's geometry is the whole log's, and the rows it builds
-        // keep the exact 30px stride the spacers stand in at.
+        // keep the exact stride the spacers stand in at.
         let rows = cx.update(|_, cx| events(shell.read(cx)).len());
         let last = rows - 1;
         let offset = cx.update(|_, cx| {
@@ -3554,9 +3554,11 @@ mod tests {
             .debug_bounds(before_selector)
             .expect("the row above it is built too");
         let stride = f32::from(last_bounds.origin.y) - f32::from(before_bounds.origin.y);
+        let delta = cx.update(|_, cx| shell.read(cx).traj_delta());
+        let row_h = super::traj_row_height(false, delta);
         assert!(
-            (stride - 30.0).abs() < 0.5,
-            "the rows keep their measured 30px stride, not a shrunk one: {stride:.1}px"
+            (stride - row_h).abs() < 0.5,
+            "the rows keep their measured {row_h}px stride, not a shrunk one: {stride:.1}px"
         );
         assert!(
             cx.debug_bounds("traj-row-0").is_none(),
