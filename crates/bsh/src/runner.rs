@@ -263,27 +263,15 @@ impl Runner {
         let stop_task = stop.clone();
         let handle = self.rt.spawn(async move {
             let text = input.as_text().unwrap_or_default().to_string();
-            let mut intent = if text.trim_start().starts_with("<goal_round>") {
+            // Classification is lexical and local: an extra provider round
+            // trip before the turn only delayed the first token and billed the
+            // reader for a decision the local classifier already makes.
+            let intent = if text.trim_start().starts_with("<goal_round>") {
                 ActionIntent::Action
             } else {
                 crate::intent::classify(&text)
             };
-            if intent == ActionIntent::Unknown
-                && text.trim().chars().count() >= 12
-                && !text.contains("<extension_command")
-                && let Some(classified) = agent.classify_intent_with_model(&text).await
-            {
-                intent = classified;
-            }
-            // The classifier is a provider request too: its usage joins the
-            // turn's totals instead of being billed invisibly.
-            let auxiliary_usage = agent.take_auxiliary_usage().map(|usage| {
-                (
-                    u64::from(usage.prompt_tokens),
-                    u64::from(usage.completion_tokens),
-                    u64::from(usage.cached_tokens),
-                )
-            });
+            let auxiliary_usage = None;
             let mut observer = EventObserver { tx: tx.clone() };
             let spec = TurnSpec {
                 facts: &facts,
@@ -2186,6 +2174,106 @@ mod tests {
         assert!(rows[1].starts_with(crate::context::TIME_CONTEXT_PREAMBLE));
         assert_eq!(rows[2], "earlier line", "the replayed history follows it");
         assert_eq!(rows[3], "now", "the reader's line comes last");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Counts the provider calls a turn makes, split by call kind, so a
+    /// hidden round trip before the stream shows up as a `complete` call.
+    struct CountingLlm {
+        complete: Arc<std::sync::atomic::AtomicUsize>,
+        stream: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl agent::LlmClient<agent::agent::AgentSession, agent::agent::AgentReactContext> for CountingLlm {
+        async fn complete(
+            &self,
+            _persona: Option<String>,
+            _req: react::llm::LlmRequest,
+            _session: &mut agent::agent::AgentSession,
+            _context: &mut agent::agent::AgentReactContext,
+        ) -> react::llm::LlmResponseResult {
+            self.complete
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(summary_response("ok"))
+        }
+
+        async fn stream_complete(
+            &self,
+            _persona: Option<String>,
+            _req: react::llm::LlmRequest,
+            _session: &mut agent::agent::AgentSession,
+            _context: &mut agent::agent::AgentReactContext,
+        ) -> Result<react::llm::TokenStream, react::llm::LlmError> {
+            self.stream
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(react::llm::StreamToken::Text("ok".to_string())),
+                Ok(react::llm::StreamToken::Done),
+            ])))
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "counting-mock"
+        }
+    }
+
+    /// A prompt the local classifier leaves `Unknown` costs no provider round
+    /// trip before the turn: the turn's own stream request is the only call.
+    #[test]
+    fn an_ambiguous_prompt_reaches_the_provider_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let prompt = "hello there, how are you today?";
+        assert_eq!(crate::intent::classify(prompt), ActionIntent::Unknown);
+        let complete = Arc::new(AtomicUsize::new(0));
+        let stream = Arc::new(AtomicUsize::new(0));
+        let mut provider = agent::agent::agentic::LlmProvider::new();
+        provider.register_vendor(
+            "mock".to_string(),
+            Box::new(CountingLlm {
+                complete: complete.clone(),
+                stream: stream.clone(),
+            }),
+        );
+        let agent = Arc::new(agent::Agent::new(
+            agent::AgentConfig {
+                model: "mock-model".to_string(),
+                ..Default::default()
+            },
+            Arc::new(provider),
+        ));
+        let root = workspace("no-preflight-call");
+        let facts = crate::context::RuntimeFacts {
+            cwd: root.to_string_lossy().to_string(),
+            confined: true,
+            sandbox_reason: None,
+            permission: "workspace-write".to_string(),
+            preset: "standard".to_string(),
+            presets_disabled: false,
+        };
+        let mut runner = Runner::new();
+        let receiver = runner.spawn(
+            "ambiguous-turn",
+            agent,
+            react::llm::Content::Text(prompt.to_string()),
+            Vec::new(),
+            facts,
+            None,
+            crate::context_assembly::MemoryState::Disabled,
+            false,
+            None,
+        );
+        drain(receiver);
+        assert_eq!(
+            complete.load(Ordering::SeqCst),
+            0,
+            "no classification round trip before the stream"
+        );
+        assert_eq!(
+            stream.load(Ordering::SeqCst),
+            1,
+            "the turn's own request is the only stream call"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

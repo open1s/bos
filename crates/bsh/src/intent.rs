@@ -399,8 +399,8 @@ fn names_a_concrete_object(lower: &str, padded_head: &str) -> bool {
     rest.chars().any(|c| !c.is_ascii() && c.is_alphanumeric())
 }
 
-/// The local feature classifier: the semantic fallback used when no model is
-/// reachable.
+/// The structural fallback for a message with no explicit verb or defect
+/// vocabulary: it still routes an unambiguous repository request.
 fn local_semantics(lower: &str, padded_head: &str) -> Option<ActionIntent> {
     let workspace = matches_any(padded_head, WORKSPACE_REFERENCES);
     let code = matches_any(padded_head, CODE_NOUNS);
@@ -510,9 +510,8 @@ mod tests {
         }
     }
 
-    /// The local feature classifier routes repository objects even without a
-    /// listed verb, and declines definitions and open questions: this is the
-    /// classifier a provider outage falls back to.
+    /// The structural classifier routes repository objects even without a
+    /// listed verb, and declines definitions and open questions.
     #[test]
     fn the_local_classifier_routes_structural_repository_requests() {
         for prompt in [

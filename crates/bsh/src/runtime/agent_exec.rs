@@ -149,15 +149,28 @@ impl AgentExecutor {
         }
     }
 
-    /// Whether the shell's settings resolve a model this Host can call.
+    /// Whether the shell's settings can run a model this Host serves: either
+    /// a machine default that resolves now, or the provider models a session
+    /// can choose from after the Host opens.
     pub(crate) fn has_model(&self) -> bool {
-        let effective = self.settings().effective();
-        !effective.model.trim().is_empty() && !effective.base_url.trim().is_empty()
+        let settings = self.settings();
+        let effective = settings.effective();
+        if !effective.model.trim().is_empty() && !effective.base_url.trim().is_empty() {
+            return true;
+        }
+        !settings
+            .catalogs_by_provider(&effective.provider)
+            .is_empty()
     }
 
     /// What this executor runs, for the banner a starting Host prints.
     pub(crate) fn describe(&self) -> String {
-        format!("shell agent ({})", self.settings().effective().model)
+        let effective = self.settings().effective();
+        if effective.model.trim().is_empty() {
+            "shell agent (model chosen per session)".to_string()
+        } else {
+            format!("shell agent ({})", effective.model)
+        }
     }
 
     /// The settings the next turn resolves.
@@ -1876,33 +1889,18 @@ impl TurnExecutor for AgentExecutor {
 
     fn catalogue(&self) -> CatalogueView {
         let settings = self.settings();
-        let mut providers: Vec<ProviderModels> = settings
-            .global
-            .providers
-            .iter()
-            .filter(|(_, provider)| !provider.models.is_empty())
-            .map(|(id, provider)| ProviderModels {
-                provider: id.clone(),
-                models: provider.models.keys().cloned().collect(),
-            })
-            .collect();
         // The provider the default model resolves to leads the list, the way
         // the picker opens on the choice in force rather than on id order.
-        let default_model = settings
-            .effective_for(&self.default_choice())
-            .model_ref
-            .map(|active| ModelReference {
-                provider: active.provider,
-                model: active.model,
-            });
-        if let Some(active) = &default_model
-            && let Some(index) = providers
-                .iter()
-                .position(|provider| provider.provider == active.provider)
-        {
-            let first = providers.remove(index);
-            providers.insert(0, first);
-        }
+        let active = settings.effective_for(&self.default_choice());
+        let providers: Vec<ProviderModels> = settings
+            .catalogs_by_provider(&active.provider)
+            .into_iter()
+            .map(|(provider, models)| ProviderModels { provider, models })
+            .collect();
+        let default_model = active.model_ref.map(|active| ModelReference {
+            provider: active.provider,
+            model: active.model,
+        });
         let mut skills: Vec<SkillView> = settings
             .effective_for(&self.default_choice())
             .enabled_skills()
@@ -2113,25 +2111,15 @@ impl TurnExecutor for AgentExecutor {
         let time = crate::context::TimeFacts { turn, elapsed };
         let transcript_len = context.transcript.len();
         let intent_text = content.as_text().unwrap_or_default().to_string();
-        let mut intent = if intent_text.trim_start().starts_with("<goal_round>") {
+        // Classification is lexical and local: an extra provider round trip
+        // before the turn only delayed the first token and billed the reader
+        // for a decision the local classifier already makes.
+        let intent = if intent_text.trim_start().starts_with("<goal_round>") {
             react::llm::ActionIntent::Action
         } else {
             crate::intent::classify(&intent_text)
         };
-        if intent == react::llm::ActionIntent::Unknown
-            && intent_text.trim().chars().count() >= 12
-            && !intent_text.contains("<extension_command")
-            && let Some(classified) = built.agent.classify_intent_with_model(&intent_text).await
-        {
-            intent = classified;
-        }
-        let auxiliary_usage = built.agent.take_auxiliary_usage().map(|usage| {
-            (
-                u64::from(usage.prompt_tokens),
-                u64::from(usage.completion_tokens),
-                u64::from(usage.cached_tokens),
-            )
-        });
+        let auxiliary_usage = None;
         built.agent.set_capability_turn(format!("turn-{turn}"));
         let plan = built.agent.plan();
         let mut observer = HostObserver {
@@ -2683,6 +2671,23 @@ mod tests {
             error.message
         );
         assert!(!error.message.contains("approval"));
+    }
+
+    /// A machine with no default model still opens the Host when its provider
+    /// tree offers models, so a terminal session can choose one the way the
+    /// window does. A settings file with no models at all remains unconfigured.
+    #[test]
+    fn providers_make_a_host_available_without_a_default_model() {
+        let mut settings = model_settings(crate::caps::WORKSPACE_WRITE);
+        settings.global.default_model = None;
+        let agent = executor(settings);
+        assert!(agent.has_model(), "the provider models are choosable");
+        assert!(
+            agent.describe().contains("per session"),
+            "the banner says the model is chosen per session: {}",
+            agent.describe()
+        );
+        assert!(!executor(Settings::default()).has_model());
     }
 
     /// The confined default asks nothing: a workspace-write turn reaches the
