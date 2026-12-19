@@ -2429,7 +2429,7 @@ impl Shell {
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .font_family(theme::CODE_FONT)
+                    .font_family(theme::code_font())
                     .child(txt(call.tool.clone(), 12.0, theme::text()).line_height(px(18.0))),
             )
             .child(
@@ -2439,7 +2439,7 @@ impl Shell {
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .font_family(theme::CODE_FONT)
+                    .font_family(theme::code_font())
                     .child(txt(call.target.clone(), 12.0, theme::muted()).line_height(px(18.0))),
             )
             .when_some(self.audit_confinement_chip(call), |row, chip| {
@@ -2454,7 +2454,7 @@ impl Shell {
                         .bg(rgb(theme::hover()))
                         .child(
                             txt(chip, 10.0, theme::faint())
-                                .font_family(theme::CODE_FONT)
+                                .font_family(theme::code_font())
                                 .line_height(px(14.0)),
                         ),
                 )
@@ -2575,7 +2575,7 @@ impl Shell {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .font_family(theme::CODE_FONT)
+                                .font_family(theme::code_font())
                                 .child(
                                     txt(call.preview.clone(), 11.0, theme::text())
                                         .line_height(px(16.0)),
@@ -2617,7 +2617,7 @@ impl Shell {
                         .p(px(6.0))
                         .rounded(px(6.0))
                         .bg(rgb(theme::new_session_fill()))
-                        .font_family(theme::CODE_FONT)
+                        .font_family(theme::code_font())
                         .child(txt(body, 11.0, theme::text()).line_height(px(16.0))),
                 )
             } else {
@@ -2685,13 +2685,13 @@ impl Shell {
                                     .line_height(px(15.0)),
                             ),
                     )
-                    .child(div().flex_none().font_family(theme::CODE_FONT).child(txt(
+                    .child(div().flex_none().font_family(theme::code_font()).child(txt(
                         rule,
                         11.0,
                         theme::error(),
                     )))
                     .child(txt(action, 10.0, theme::faint()))
-                    .child(div().flex_none().font_family(theme::CODE_FONT).child(txt(
+                    .child(div().flex_none().font_family(theme::code_font()).child(txt(
                         refusal.tool.clone(),
                         11.0,
                         theme::text(),
@@ -2703,7 +2703,7 @@ impl Shell {
                             .overflow_hidden()
                             .text_ellipsis()
                             .whitespace_nowrap()
-                            .font_family(theme::CODE_FONT)
+                            .font_family(theme::code_font())
                             .child(txt(refusal.target.clone(), 11.0, theme::muted())),
                     )
                     .child(txt(permission, 10.0, theme::faint())),
@@ -3218,6 +3218,7 @@ mod tests {
 
     /// Boot the kit and bind bsh's own keys, the way `ui::run` does.
     fn init_test_app(cx: &mut TestAppContext) {
+        crate::raise_fd_limit();
         cx.update(gpui_kit::component::init);
         cx.update(crate::ui::bind_global_actions);
     }

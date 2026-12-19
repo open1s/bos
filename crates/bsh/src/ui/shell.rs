@@ -2303,6 +2303,10 @@ impl Shell {
                 );
             }
         }
+        crate::theme::set_font_families(
+            &shell.state.settings.global.general.ui_font_family,
+            &shell.state.settings.global.general.code_font_family,
+        );
         crate::theme::apply(&shell.state.settings.global.general.theme_mode, window, cx);
         shell
             ._subs
@@ -3088,6 +3092,11 @@ impl Shell {
                 // Extensions observe configuration changes through the bus; a
                 // saved document is exactly that event.
                 self.publish_config_changed();
+                crate::theme::set_font_families(
+                    &self.state.settings.global.general.ui_font_family,
+                    &self.state.settings.global.general.code_font_family,
+                );
+                crate::theme::sync(cx);
                 self.toast_settings(
                     crate::i18n::tr(self.state.lang, "settings.saved").to_string(),
                     false,
@@ -6079,6 +6088,13 @@ impl Shell {
         let browser_moved = self.state.browser.revision() != self.browser_rev;
         let discovered = self.state.refresh_sessions_from_disk();
         let settings_moved = self.state.refresh_settings_from_disk();
+        if settings_moved {
+            crate::theme::set_font_families(
+                &self.state.settings.global.general.ui_font_family,
+                &self.state.settings.global.general.code_font_family,
+            );
+            crate::theme::sync(cx);
+        }
         if live || changed || subagents || expired || browser_moved || discovered || settings_moved
         {
             self.frame_notify("jobs-clock", cx);

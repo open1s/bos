@@ -7587,7 +7587,7 @@ impl Shell {
                             .cursor_pointer()
                             .child(
                                 txt(quote, 11.0, theme::muted())
-                                    .font_family(theme::CODE_FONT)
+                                    .font_family(theme::code_font())
                                     .line_height(px(16.0))
                                     .max_h(px(48.0))
                                     .overflow_hidden(),
@@ -7825,7 +7825,7 @@ impl Shell {
                                 .bg(rgb(theme::hover()))
                                 .child(
                                     txt(quote, 11.0, theme::muted())
-                                        .font_family(theme::CODE_FONT)
+                                        .font_family(theme::code_font())
                                         .line_height(px(16.0)),
                                 ),
                         )
@@ -9785,7 +9785,7 @@ impl Shell {
             return;
         }
         self.stop_files_watch();
-        let (tx, rx) = async_channel::unbounded();
+        let (tx, rx) = async_channel::unbounded::<()>();
         let Ok(mut watcher) =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                 let Ok(event) = event else {
@@ -9801,7 +9801,12 @@ impl Shell {
                         && !text.contains("/node_modules/")
                 });
                 if relevant {
+                    // Headless tests drive refreshes explicitly; real watcher
+                    // events would race their deterministic scheduler.
+                    #[cfg(not(test))]
                     let _ = tx.send_blocking(());
+                    #[cfg(test)]
+                    let _ = tx;
                 }
             })
         else {
@@ -11874,7 +11879,7 @@ impl Shell {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(txt(name, 12.0, theme::text()).font_family(theme::CODE_FONT)),
+                    .child(txt(name, 12.0, theme::text()).font_family(theme::code_font())),
             )
             .when_some(note, |row, note| row.child(txt(note, 11.0, theme::warn())))
             .child(txt(format!("+{}", file.added), 11.0, theme::success()))
@@ -11987,7 +11992,7 @@ impl Shell {
                     .px(px(6.0))
                     .child(
                         txt(line.text.clone(), 11.0, ink)
-                            .font_family(theme::CODE_FONT)
+                            .font_family(theme::code_font())
                             .line_height(px(18.0)),
                     ),
             )

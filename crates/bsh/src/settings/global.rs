@@ -750,6 +750,12 @@ pub(crate) struct General {
     pub(crate) lang: String,
     /// The conversation content size in px.
     pub(crate) content_font_size: u32,
+    /// The interface font family; empty keeps the platform default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) ui_font_family: String,
+    /// The code font family; empty keeps the platform monospace default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) code_font_family: String,
     /// The content width a reader dragged out, or none while the column
     /// follows the reference's own clamp.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -810,7 +816,9 @@ impl Default for General {
             theme_mode: "system".to_string(),
             extension_theme: None,
             lang: "en".to_string(),
-            content_font_size: 14,
+            content_font_size: 16,
+            ui_font_family: String::new(),
+            code_font_family: String::new(),
             content_width: None,
             sidebar_width: None,
             transcript_view: super::DEFAULT_TRANSCRIPT_VIEW.to_string(),

@@ -1781,7 +1781,7 @@ impl ExtensionPanelView {
                 }
                 code.child(
                     txt(value.clone(), 11.5, self.tone_color(*tone))
-                        .font_family(theme::CODE_FONT)
+                        .font_family(theme::code_font())
                         .line_height(px(16.0)),
                 )
                 .into_any_element()
@@ -2522,6 +2522,7 @@ mod tests {
     /// owns, so it cannot be returned from a helper.
     macro_rules! panel_window {
         ($cx:expr, $root:expr $(,)?) => {{
+            crate::raise_fd_limit();
             $cx.update(gpui_kit::component::init);
             // The dispatch path runs on the extension's own tokio runtime,
             // a real background thread the deterministic scheduler forbids.

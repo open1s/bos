@@ -2159,7 +2159,7 @@ impl Shell {
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .when(is_call, |cell| cell.font_family(theme::CODE_FONT))
+                    .when(is_call, |cell| cell.font_family(theme::code_font()))
                     .child(txt(event.title.clone(), 12.0, theme::text()).line_height(px(18.0))),
             )
             .when(!event.outcome.is_empty(), |row| {
@@ -2170,7 +2170,7 @@ impl Shell {
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .when(is_call, |cell| cell.font_family(theme::CODE_FONT))
+                        .when(is_call, |cell| cell.font_family(theme::code_font()))
                         .child(
                             txt(format!("\u{2192} {}", event.outcome), 12.0, theme::faint())
                                 .line_height(px(18.0)),
@@ -3329,6 +3329,7 @@ mod tests {
 
     /// Boot the kit and bind bsh's own keys, the way `ui::run` does.
     fn init_test_app(cx: &mut TestAppContext) {
+        crate::raise_fd_limit();
         cx.update(gpui_kit::component::init);
         cx.update(crate::ui::bind_global_actions);
     }

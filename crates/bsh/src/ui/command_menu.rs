@@ -1030,7 +1030,7 @@ impl Shell {
             return;
         }
         self.stop_index_watch();
-        let (tx, rx) = async_channel::unbounded();
+        let (tx, rx) = async_channel::unbounded::<()>();
         let watch_root = root.clone();
         let Ok(mut watcher) =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -1044,7 +1044,12 @@ impl Shell {
                     !unindexed_path(relative)
                 });
                 if relevant {
+                    // Headless tests drive refreshes explicitly; real watcher
+                    // events would race their deterministic scheduler.
+                    #[cfg(not(test))]
                     let _ = tx.send_blocking(());
+                    #[cfg(test)]
+                    let _ = tx;
                 }
             })
         else {

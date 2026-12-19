@@ -600,11 +600,11 @@ impl Shell {
                         .bg(rgb(theme::page()))
                         .child(
                             txt(node.kind.clone(), 10.0, theme::faint())
-                                .font_family(theme::CODE_FONT),
+                                .font_family(theme::code_font()),
                         )
                         .child(
                             txt(node.qualified_name.clone(), 11.5, color)
-                                .font_family(theme::CODE_FONT),
+                                .font_family(theme::code_font()),
                         )
                         .child(txt(node.change.clone(), 10.0, theme::faint())),
                 );
@@ -645,11 +645,11 @@ impl Shell {
                         } else {
                             theme::hover()
                         }))
-                        .child(txt(number, 10.0, theme::faint()).font_family(theme::CODE_FONT))
-                        .child(txt(line.mark.clone(), 10.0, color).font_family(theme::CODE_FONT))
+                        .child(txt(number, 10.0, theme::faint()).font_family(theme::code_font()))
+                        .child(txt(line.mark.clone(), 10.0, color).font_family(theme::code_font()))
                         .child(
                             txt(line.text.clone(), 11.0, color)
-                                .font_family(theme::CODE_FONT)
+                                .font_family(theme::code_font())
                                 .whitespace_nowrap(),
                         ),
                 );
@@ -763,7 +763,7 @@ fn verifications_section(snapshot: &ReviewSnapshot, lang: crate::i18n::Lang) -> 
         if let Some(command) = &verification.command {
             row = row.child(
                 txt(command.clone(), 10.0, theme::faint())
-                    .font_family(theme::CODE_FONT)
+                    .font_family(theme::code_font())
                     .whitespace_nowrap()
                     .text_ellipsis(),
             );
@@ -840,7 +840,7 @@ fn findings_section(
         } else {
             row.child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(
                 finding.evidence.iter().take(4).map(|evidence| {
-                    txt(evidence.label.clone(), 9.5, theme::faint()).font_family(theme::CODE_FONT)
+                    txt(evidence.label.clone(), 9.5, theme::faint()).font_family(theme::code_font())
                 }),
             ))
         };

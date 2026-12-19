@@ -171,6 +171,10 @@ pub(crate) struct SettingsInputs {
     pub(crate) web_search_results: Entity<InputState>,
     /// The API key being staged for the vault. Never read into the draft.
     web_search_key: Entity<InputState>,
+    /// The interface font family; empty keeps the platform default.
+    ui_font_family: Entity<InputState>,
+    /// The code font family; empty keeps the platform monospace default.
+    code_font_family: Entity<InputState>,
 }
 
 impl SettingsInputs {
@@ -191,6 +195,12 @@ impl SettingsInputs {
                 InputState::new(window, cx)
                     .masked(true)
                     .placeholder(tr(lang, "settings.webSearchKeyPlaceholder"))
+            }),
+            ui_font_family: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(tr(lang, "settings.uiFontPlaceholder"))
+            }),
+            code_font_family: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(tr(lang, "settings.codeFontPlaceholder"))
             }),
         }
     }
@@ -270,6 +280,18 @@ impl SettingsInputs {
             window,
             cx,
         );
+        set(
+            &self.ui_font_family,
+            settings.global.general.ui_font_family.clone(),
+            window,
+            cx,
+        );
+        set(
+            &self.code_font_family,
+            settings.global.general.code_font_family.clone(),
+            window,
+            cx,
+        );
     }
 
     /// Write the fields back into the draft.
@@ -332,6 +354,15 @@ impl SettingsInputs {
             settings.global.web_search.results_per_search =
                 parsed.clamp(1, crate::web::MAX_RESULTS);
         }
+        let ui_font = self.ui_font_family.read(cx).value().trim().to_string();
+        let code_font = self.code_font_family.read(cx).value().trim().to_string();
+        if !crate::theme::font_available(cx, &ui_font)
+            || !crate::theme::font_available(cx, &code_font)
+        {
+            refused.push("settings.fontNotInstalled");
+        }
+        settings.global.general.ui_font_family = ui_font;
+        settings.global.general.code_font_family = code_font;
         refused
     }
 }
@@ -867,6 +898,10 @@ enum Field {
     WebSearchBase,
     /// Results one search asks for.
     WebSearchResults,
+    /// The interface font family.
+    UiFont,
+    /// The code font family.
+    CodeFont,
 }
 
 impl Field {
@@ -893,6 +928,8 @@ impl Field {
             Field::VerifyCommand => default.workspace.agent.verify_command.unwrap_or_default(),
             Field::WebSearchBase => default.global.web_search.base_url.clone(),
             Field::WebSearchResults => default.global.web_search.results_per_search.to_string(),
+            Field::UiFont => default.global.general.ui_font_family.clone(),
+            Field::CodeFont => default.global.general.code_font_family.clone(),
         }
     }
 }
@@ -2934,6 +2971,20 @@ impl Shell {
             ),
             self.appearance_row(cx),
             self.font_size_row(cx),
+            self.input_row(
+                "settings.uiFont",
+                Some("settings.uiFontHint"),
+                &self.settings_inputs.ui_font_family,
+                Field::UiFont,
+                cx,
+            ),
+            self.input_row(
+                "settings.codeFont",
+                Some("settings.codeFontHint"),
+                &self.settings_inputs.code_font_family,
+                Field::CodeFont,
+                cx,
+            ),
             self.select_row(
                 SelectRow {
                     id: "set-transcript",
@@ -4091,7 +4142,7 @@ impl Shell {
                                 )
                                 .child(
                                     txt(editor_id.clone(), 11.0, theme::faint())
-                                        .font_family(theme::CODE_FONT),
+                                        .font_family(theme::code_font()),
                                 ),
                         )
                         .child(div().flex_1())
@@ -4103,7 +4154,8 @@ impl Shell {
                                 .border_1()
                                 .border_color(rgb(theme::border_soft()))
                                 .child(
-                                    txt("TOML", 9.0, theme::muted()).font_family(theme::CODE_FONT),
+                                    txt("TOML", 9.0, theme::muted())
+                                        .font_family(theme::code_font()),
                                 ),
                         )
                         .child(
@@ -4141,7 +4193,7 @@ impl Shell {
                             .child(
                                 Textarea::new(&editor_input)
                                     .appearance(false)
-                                    .font_family(theme::CODE_FONT)
+                                    .font_family(theme::code_font())
                                     .text_size(px(12.0))
                                     .h(px(300.0)),
                             ),
@@ -12863,7 +12915,7 @@ impl Shell {
                                 .rounded(px(4.0))
                                 .bg(rgb(theme::hover()))
                                 .child(
-                                    txt(tool, 11.0, theme::text()).font_family(theme::CODE_FONT),
+                                    txt(tool, 11.0, theme::text()).font_family(theme::code_font()),
                                 ),
                         );
                     }

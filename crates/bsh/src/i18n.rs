@@ -426,6 +426,13 @@ mod tests {
             "settings.fontSize",
             "settings.fontSizeHint",
             "settings.fontSizeUnit",
+            "settings.uiFont",
+            "settings.uiFontHint",
+            "settings.uiFontPlaceholder",
+            "settings.codeFont",
+            "settings.codeFontHint",
+            "settings.codeFontPlaceholder",
+            "settings.fontNotInstalled",
             // Work details.
             "settings.transcriptTitle",
             "settings.transcriptDescription",

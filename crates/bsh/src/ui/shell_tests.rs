@@ -30,6 +30,7 @@ use gpui_kit::component::ActiveTheme as _;
 
 /// Boot the kit and bind bsh's own keys, the way `ui::run` does.
 fn init_test_app(cx: &mut TestAppContext) {
+    crate::raise_fd_limit();
     cx.update(gpui_kit::component::init);
     cx.update(crate::ui::bind_global_actions);
 }
@@ -3178,8 +3179,8 @@ fn the_think_row_takes_the_measured_disclosure_chrome(cx: &mut TestAppContext) {
     );
     assert_eq!(
         row.size.height,
-        px(24.0),
-        "the shared disclosure row is 24 tall"
+        px(26.0),
+        "the shared disclosure row is 24px + delta tall"
     );
     assert_eq!(leading.size.width, px(16.0), "a 16px leading box");
     assert_eq!(leading.size.height, px(16.0), "a 16px leading box");
@@ -3347,8 +3348,8 @@ fn the_transcript_takes_the_measured_chrome(cx: &mut TestAppContext) {
         .expect("the short bubble renders once scrolled to");
     assert_eq!(
         bubble.size.height,
-        px(42.0),
-        "one 22px line over 10px + 10px of padding"
+        px(44.0),
+        "one 22px + delta line over 10px + 10px of padding"
     );
     assert_eq!(
         bubble.origin.x + bubble.size.width,
@@ -24901,7 +24902,7 @@ fn a_prompt_carries_its_time_and_a_copy_control(cx: &mut TestAppContext) {
         bubble.origin.x + bubble.size.width,
         "and it ends at the bubble's right edge"
     );
-    assert_eq!(copy.size.width, px(28.0), "a measured 28px square");
+    assert_eq!(copy.size.width, px(30.0), "a measured 28px + delta square");
 
     cx.simulate_click(copy.center(), Modifiers::default());
     draw_until(cx, "the prompt records the copy", DRAW_UNTIL_MAX, |_cx| {
@@ -24935,7 +24936,11 @@ fn the_message_copy_control_copies_its_own_text(cx: &mut TestAppContext) {
     let bounds = cx
         .debug_bounds("copy-message-3")
         .expect("the reply's copy control renders");
-    assert_eq!(bounds.size.width, px(28.0), "a measured 28px square");
+    assert_eq!(
+        bounds.size.width,
+        px(30.0),
+        "a measured 28px + delta square"
+    );
     cx.simulate_click(bounds.center(), Modifiers::default());
     draw_until(cx, "the row records the copy", DRAW_UNTIL_MAX, |_cx| {
         shell.read_with(_cx, |this, _| this.copied_message == Some(3))
@@ -39241,9 +39246,13 @@ fn a_drag_over_a_step_output_selects_its_text(cx: &mut TestAppContext) {
     let body = cx
         .debug_bounds("step-body-1-0-out")
         .expect("the step's output body renders");
-    // A few pixels into the first line: on glyphs, not on the body's edge.
-    let start = gpui_kit::point(body.origin.x + px(6.0), body.origin.y + px(6.0));
-    let end = gpui_kit::point(body.origin.x + px(120.0), body.origin.y + px(6.0));
+    // From the first line's left edge to its right: the default 16px text is
+    // wider than any fixed glyph count, so the drag spans the body's width.
+    let start = gpui_kit::point(body.origin.x + px(1.0), body.origin.y + px(6.0));
+    let end = gpui_kit::point(
+        body.origin.x + body.size.width - px(1.0),
+        body.origin.y + px(6.0),
+    );
     cx.simulate_mouse_move(start, None::<gpui_kit::MouseButton>, Modifiers::default());
     cx.simulate_mouse_down(start, gpui_kit::MouseButton::Left, Modifiers::default());
     cx.simulate_mouse_move(end, Some(gpui_kit::MouseButton::Left), Modifiers::default());

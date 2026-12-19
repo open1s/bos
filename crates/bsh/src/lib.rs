@@ -263,6 +263,40 @@ pub fn run() {
     browser::stop_engines_at_exit();
 }
 
+/// Lift the soft descriptor cap inherited from the test runner to the hard
+/// limit. One test binary hosts thousands of headless GPUI tests, each opening
+/// watchers and platform descriptors that outlive the test body; the macOS
+/// default soft limit (256) is exhausted mid-run and unrelated tests fail.
+#[cfg(test)]
+pub(crate) fn raise_fd_limit() {
+    #[cfg(unix)]
+    {
+        use std::sync::OnceLock;
+        static ONCE: OnceLock<()> = OnceLock::new();
+        ONCE.get_or_init(|| {
+            // SAFETY: both calls receive a valid rlimit pointer for the current
+            // process; a failure leaves the inherited limit in place.
+            unsafe {
+                let mut limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                    return;
+                }
+                let target = limit.rlim_max;
+                if target > limit.rlim_cur {
+                    let raised = libc::rlimit {
+                        rlim_cur: target,
+                        rlim_max: target,
+                    };
+                    let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &raised);
+                }
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod launch_command_tests {
     use super::unknown_launch_command;

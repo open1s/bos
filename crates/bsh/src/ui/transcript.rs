@@ -1403,9 +1403,9 @@ impl Shell {
             table_head: table(Some(FontWeight::MEDIUM)),
             table_cell: table(None),
             code_block: StyleRefinement::default()
-                .text_size(px(theme::CODE_BLOCK_SIZE))
-                .line_height(px(theme::CODE_LINE))
-                .font_family(theme::CODE_FONT),
+                .text_size(px(theme::code_size_at(content)))
+                .line_height(px(theme::code_line_at(content)))
+                .font_family(theme::code_font()),
             highlight_theme: if dark {
                 HighlightTheme::default_dark()
             } else {
@@ -3195,7 +3195,7 @@ impl Shell {
                             .overflow_hidden()
                             .child(
                                 txt(row.text.clone(), theme::CHIP_SIZE, ink)
-                                    .font_family(theme::CODE_FONT)
+                                    .font_family(theme::code_font())
                                     .line_height(px(ROW_H)),
                             ),
                     )
@@ -3228,7 +3228,7 @@ impl Shell {
                         .whitespace_nowrap()
                         .child(
                             txt(path.clone(), theme::CHIP_SIZE, theme::muted())
-                                .font_family(theme::CODE_FONT),
+                                .font_family(theme::code_font()),
                         ),
                 )
                 .child(
@@ -3284,7 +3284,7 @@ impl Shell {
                 .flex()
                 .flex_row()
                 .gap(px(6.0))
-                .font_family(theme::CODE_FONT)
+                .font_family(theme::code_font())
                 .child(txt(added, theme::CHANGES_STAT_SIZE, theme::success()))
                 .child(txt(deleted, theme::CHANGES_STAT_SIZE, theme::error()))
         };
@@ -3476,7 +3476,7 @@ impl Shell {
             .justify_between()
             .gap(px(10.0))
             .cursor_pointer()
-            .font_family(theme::CODE_FONT)
+            .font_family(theme::code_font())
             .hover(|row| row.bg(rgb(theme::hover())))
             .on_mouse_move(
                 cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
@@ -4262,12 +4262,12 @@ impl Shell {
                                 selectable_txt(
                                     ("inject-body", index * 64 + slot),
                                     injection.content.clone(),
-                                    theme::CODE_BLOCK_SIZE,
+                                    theme::code_size_at(content),
                                     theme::muted(),
                                     index as u64 * 1024 + 4 + slot as u64,
                                 )
-                                .font_family(theme::CODE_FONT)
-                                .line_height(px(16.0)),
+                                .font_family(theme::code_font())
+                                .line_height(px(theme::code_line_at(content))),
                             ),
                     ),
             );
@@ -5052,7 +5052,7 @@ impl Shell {
                     };
                     diff = diff.child(div().px(px(4.0)).rounded(px(3.0)).bg(rgb(fill)).child(txt(
                         format!("{mark} {line}"),
-                        theme::CHIP_SIZE,
+                        size,
                         tone,
                     )));
                 }
@@ -5113,6 +5113,10 @@ impl Shell {
         // The slot already says which body this is, so the tone follows it
         // rather than a second flag that could disagree.
         let is_input = matches!(slot, BodySlot::Step { out: false, .. });
+        let content = chrome.content_size;
+        let step_size = theme::step_size_at(content);
+        let step_line = theme::step_line_at(content);
+        let code_size = theme::code_size_at(content);
         let (step_message, step_tool) = match slot {
             BodySlot::Step { message, tool, .. } => (message, tool),
             BodySlot::Row(..) | BodySlot::Segment(..) | BodySlot::Inject { .. } => (0, 0),
@@ -5139,7 +5143,7 @@ impl Shell {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .child(txt(label, theme::CHIP_SIZE, theme::faint()).flex_1())
+                    .child(txt(label, step_size, theme::faint()).flex_1())
                     .child(
                         div()
                             .id(SharedString::from(copy_id.clone()))
@@ -5163,7 +5167,7 @@ impl Shell {
                 TextView::new(&body)
             }
             .style(chrome.style.clone())
-            .text_size(px(theme::CHIP_SIZE))
+            .text_size(px(code_size))
             .into_any_element(),
             None => selectable_txt(
                 (
@@ -5171,7 +5175,7 @@ impl Shell {
                     step_message * 64 + step_tool * 2 + usize::from(!is_input),
                 ),
                 text.to_string(),
-                theme::CHIP_SIZE,
+                step_size,
                 if is_input {
                     theme::muted()
                 } else {
@@ -5179,7 +5183,7 @@ impl Shell {
                 },
                 step_message as u64 * 1024 + 8 + step_tool as u64 * 2 + u64::from(!is_input),
             )
-            .line_height(px(theme::stat_line_at(chrome.content_size)))
+            .line_height(px(step_line))
             .into_any_element(),
         };
         block = block.child(

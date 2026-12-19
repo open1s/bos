@@ -5407,7 +5407,7 @@ mod tests {
         assert_eq!(moonlight.name, "Moonlight II");
         assert_eq!(moonlight.color("page"), Some(0x222436));
         assert_eq!(moonlight.color("sidebar_bg"), Some(0x1e2030));
-        assert_eq!(moonlight.color("accent"), Some(0x7cafff));
+        assert_eq!(moonlight.color("accent"), Some(0x8fbaff));
         assert_eq!(moonlight.color("text"), Some(0xc8d3f5));
         let tomorrow = themes
             .get("ext.vscode.theme-tomorrow-night-blue.tomorrow-night-blue")
@@ -5423,7 +5423,7 @@ mod tests {
         assert_eq!(vs_dark.name, "Dark (Visual Studio)");
         assert_eq!(vs_dark.color("page"), Some(0x1e1e1e));
         assert_eq!(vs_dark.color("sidebar_bg"), Some(0x252526));
-        assert_eq!(vs_dark.color("accent"), Some(0x007acc));
+        assert_eq!(vs_dark.color("accent"), Some(0x6fc5ff));
         assert_eq!(vs_dark.color("text"), Some(0xd4d4d4));
         let vs_light = themes
             .get("ext.vscode.theme-defaults.visual-studio-light")
@@ -5431,7 +5431,7 @@ mod tests {
         assert_eq!(vs_light.name, "Light (Visual Studio)");
         assert_eq!(vs_light.color("page"), Some(0xffffff));
         assert_eq!(vs_light.color("sidebar_bg"), Some(0xf3f3f3));
-        assert_eq!(vs_light.color("accent"), Some(0x007acc));
+        assert_eq!(vs_light.color("accent"), Some(0x00558f));
         assert_eq!(vs_light.color("text"), Some(0x000000));
     }
 

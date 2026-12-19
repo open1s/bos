@@ -179,11 +179,11 @@ pub(crate) const COMPOSER_INPUT_PAD_R: f32 = 8.0;
 /// cap governs.
 pub(crate) const COMPOSER_INPUT_MAX_ROWS: usize = 20;
 /// The sidebar label size.
-pub(crate) const SIDEBAR_SIZE: f32 = 14.0;
+pub(crate) const SIDEBAR_SIZE: f32 = 15.0;
 /// The transcript body size.
-pub(crate) const BODY_SIZE: f32 = 14.0;
+pub(crate) const BODY_SIZE: f32 = 15.0;
 /// The chip and annotation size.
-pub(crate) const CHIP_SIZE: f32 = 12.0;
+pub(crate) const CHIP_SIZE: f32 = 13.0;
 
 /// The low end of the reference Font size stepper, in px.
 pub(crate) const CONTENT_MIN: u32 = 10;
@@ -541,10 +541,27 @@ pub(crate) fn stat_line_at(px: u32) -> f32 {
     20.0 + (small_size_at(px) - 13.0)
 }
 
-/// The reference's fixed code-block text size, which no content step moves.
-pub(crate) const CODE_BLOCK_SIZE: f32 = 11.0;
-/// The reference's fixed code line height.
-pub(crate) const CODE_LINE: f32 = 19.0;
+/// A code block's text size at a given content size: one step under the
+/// secondary size, so code follows the reader's font-size setting instead of
+/// sitting at a fixed 11px.
+pub(crate) fn code_size_at(px: u32) -> f32 {
+    (small_size_at(px) - 1.0).max(10.0)
+}
+
+/// A code block's line height at a given content size.
+pub(crate) fn code_line_at(px: u32) -> f32 {
+    code_size_at(px) + 8.0
+}
+
+/// A tool step body's text size at a given content size.
+pub(crate) fn step_size_at(px: u32) -> f32 {
+    small_size_at(px)
+}
+
+/// A tool step body's line height at a given content size.
+pub(crate) fn step_line_at(px: u32) -> f32 {
+    stat_line_at(px)
+}
 
 /// Whether the applied palette is dark, read back from the page colour.
 pub(crate) fn is_dark() -> bool {
@@ -898,8 +915,110 @@ pub(crate) const ROW_H: f32 = 44.0;
 /// The transcript side inset.
 pub(crate) const INSET: f32 = 64.0;
 
-/// The code face.
-pub(crate) const CODE_FONT: &str = "Menlo";
+/// The kit's platform-default monospace family, mirrored here for the places
+/// that draw code through a per-element family rather than the kit theme.
+pub(crate) fn default_code_font() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Menlo"
+    } else if cfg!(target_os = "windows") {
+        "Consolas"
+    } else {
+        "DejaVu Sans Mono"
+    }
+}
+
+/// The virtual UI family GPUI resolves on every platform.
+const SYSTEM_UI_FONT: &str = ".SystemUIFont";
+
+/// The families the reader asked for; empty means the platform default.
+#[derive(Clone, Default)]
+struct FontPrefs {
+    ui: String,
+    code: String,
+}
+
+thread_local! {
+    static FONT_PREFS: RefCell<FontPrefs> = RefCell::new(FontPrefs::default());
+    /// The kit's own resolved families before any reader preference; restoring
+    /// an empty field returns to these rather than guessing a family name.
+    static FONT_BASELINE: RefCell<Option<(SharedString, SharedString)>> = const { RefCell::new(None) };
+    static UI_FAMILY: RefCell<SharedString> = RefCell::new(SharedString::from(SYSTEM_UI_FONT));
+    static CODE_FAMILY: RefCell<SharedString> =
+        RefCell::new(SharedString::from(default_code_font()));
+}
+
+/// Record the reader's chosen UI and code font families. Call [`sync`] after to
+/// validate and apply them.
+pub(crate) fn set_font_families(ui: &str, code: &str) {
+    FONT_PREFS.with(|cell| {
+        let mut prefs = cell.borrow_mut();
+        prefs.ui = ui.trim().to_string();
+        prefs.code = code.trim().to_string();
+    });
+}
+
+/// The code face every code surface draws with.
+pub(crate) fn code_font() -> SharedString {
+    CODE_FAMILY.with(|cell| cell.borrow().clone())
+}
+
+/// Whether `family` is empty (the default) or installed on this machine.
+pub(crate) fn font_available(cx: &App, family: &str) -> bool {
+    let family = family.trim();
+    if family.is_empty() {
+        return true;
+    }
+    cx.text_system()
+        .all_font_names()
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(family))
+}
+
+/// Apply the reader's font families to the kit theme and to the code face.
+/// Unknown families fall back to the shipped default so a typo never reaches
+/// GPUI's panicking family lookup.
+fn sync_fonts(cx: &mut App) {
+    let prefs = FONT_PREFS.with(|cell| cell.borrow().clone());
+    let baseline = FONT_BASELINE.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if cell.is_none() {
+            *cell = Some((
+                cx.theme().font_family.clone(),
+                cx.theme().mono_font_family.clone(),
+            ));
+        }
+        cell.as_ref().expect("just populated").clone()
+    });
+    let installed = if prefs.ui.trim().is_empty() && prefs.code.trim().is_empty() {
+        None
+    } else {
+        Some(cx.text_system().all_font_names())
+    };
+    let resolve = |requested: &str, fallback: &SharedString| -> SharedString {
+        let requested = requested.trim();
+        if requested.is_empty() {
+            return fallback.clone();
+        }
+        match installed.as_deref() {
+            Some(names) => names
+                .iter()
+                .find(|name| name.eq_ignore_ascii_case(requested))
+                .map(|name| SharedString::from(name.clone()))
+                .unwrap_or_else(|| fallback.clone()),
+            None => fallback.clone(),
+        }
+    };
+    let ui = resolve(&prefs.ui, &baseline.0);
+    let code = resolve(&prefs.code, &baseline.1);
+    UI_FAMILY.with(|cell| *cell.borrow_mut() = ui.clone());
+    CODE_FAMILY.with(|cell| *cell.borrow_mut() = code.clone());
+    if cx.theme().font_family != ui || cx.theme().mono_font_family != code {
+        Theme::update(cx, |theme| {
+            theme.font_family = ui;
+            theme.mono_font_family = code;
+        });
+    }
+}
 /// Copy the active kit theme into this thread's token block.
 ///
 /// An extension theme is layered onto the kit theme here, not only onto the
@@ -910,6 +1029,7 @@ pub(crate) fn sync(cx: &mut App) {
     if let Some(config) = extension_config(cx) {
         Theme::update(cx, |theme| theme.apply_config(&config));
     }
+    sync_fonts(cx);
     let palette = palette_of(cx.theme());
     PALETTE.with(|cell| {
         let mut palette = palette;
