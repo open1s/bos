@@ -77,8 +77,9 @@ struct Inner {
     defaults: Value,
     host: Option<VscodeHost>,
     contributions: DeclarativeContributions,
-    /// The contributed commands the agent may call as tools.
-    commands: Vec<CommandTool>,
+    /// Contributed VS Code commands, addressable from UI actions by their
+    /// folded id; they are never offered to the agent as tools.
+    commands: Vec<ContributedCommand>,
     log: Arc<Mutex<VecDeque<String>>>,
     seen: Arc<Mutex<BTreeSet<(u8, String)>>>,
     session: Mutex<Option<Session>>,
@@ -154,7 +155,7 @@ impl VscodeRuntime {
         );
         let defaults = configuration_defaults_for(&all_extensions);
         let contributions = vscode_contributions(&root, data_root, &description)?;
-        let commands = command_tools(&package);
+        let commands = contributed_commands(&package);
         let webviews = crate::webview::WebviewHost::new(&id, &root, workspace.as_deref());
         let inner = Arc::new(Inner {
             id,
@@ -230,16 +231,6 @@ impl VscodeRuntime {
                 }
             }));
         Ok(Self { inner })
-    }
-
-    /// The contributed commands as agent tools: one descriptor per declared
-    /// command, under the contribution id that command folds to.
-    pub fn descriptors(&self) -> Vec<ToolDescriptor> {
-        self.inner
-            .commands
-            .iter()
-            .map(|tool| tool.descriptor.clone())
-            .collect()
     }
 
     fn call_session<T>(
@@ -404,18 +395,19 @@ impl Runtime for VscodeRuntime {
     }
 
     async fn tools(&self) -> Result<Vec<ToolDescriptor>, ExtensionError> {
-        Ok(self.descriptors())
+        // `contributes.commands` are extension UI commands, not model tools.
+        Ok(Vec::new())
     }
 
     async fn command(&self, id: &str, arguments: Value) -> Result<Value, ExtensionError> {
-        // A tool call arrives under the descriptor's folded id; the extension
-        // host executes the command id the extension declared.
+        // A UI action addresses the folded id; the extension host executes the
+        // command id the extension declared.
         let command = self
             .inner
             .commands
             .iter()
-            .find(|tool| tool.descriptor.id.as_str() == id)
-            .map(|tool| tool.command.clone())
+            .find(|entry| entry.id.as_str() == id)
+            .map(|entry| entry.command.clone())
             .unwrap_or_else(|| id.to_string());
         let args = command_arguments(arguments);
         let inner = Arc::clone(&self.inner);
@@ -432,10 +424,12 @@ impl Runtime for VscodeRuntime {
     async fn call_tool(
         &self,
         name: &str,
-        arguments: Value,
+        _arguments: Value,
         _context: &CallContext,
     ) -> Result<Value, ExtensionError> {
-        self.command(name, arguments).await
+        Err(ExtensionError::NotFound {
+            id: format!("{}::{name}", self.inner.id),
+        })
     }
 
     fn webview_views(&self) -> Vec<crate::webview::WebviewView> {
@@ -1097,61 +1091,42 @@ fn theme_id(raw: &str, used: &mut BTreeSet<String>) -> Option<ContributionId> {
     ContributionId::parse(candidate).ok()
 }
 
-/// One contributed VS Code command offered to the agent as a tool.
-struct CommandTool {
-    /// The model-facing descriptor.
-    descriptor: ToolDescriptor,
+/// One contributed VS Code command. VS Code `contributes.commands` are
+/// extension UI commands, not model tools, so they are kept for UI actions
+/// and never listed by [`Runtime::tools`].
+struct ContributedCommand {
+    /// The folded contribution id a UI action addresses.
+    id: ContributionId,
     /// The VS Code command id the extension host executes.
     command: String,
 }
 
-/// The contributed commands as agent tools: a command the package declares in
-/// `contributes.commands` is callable through [`Runtime::call_tool`], which
-/// runs it in the extension host. Two commands that fold to the same tool id
-/// keep the first, so a call always reaches the command the model saw named.
-fn command_tools(package: &VscodePackageJson) -> Vec<CommandTool> {
+/// The commands a package declares in `contributes.commands`, one per folded
+/// id. Two commands that fold to the same id keep the first, so an action
+/// always reaches the command it named.
+fn contributed_commands(package: &VscodePackageJson) -> Vec<ContributedCommand> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     package
         .commands()
         .into_iter()
         .filter_map(|declared| {
-            let id = command_tool_id(&declared.command);
+            let id = command_ui_id(&declared.command);
             if !seen.insert(id.clone()) {
                 return None;
             }
             let id = ContributionId::parse(id).ok()?;
-            let title = declared.title.trim();
-            let description = if title.is_empty() {
-                format!("VS Code command {}", declared.command)
-            } else {
-                format!("{title}: VS Code command {}", declared.command)
-            };
-            Some(CommandTool {
-                descriptor: ToolDescriptor {
-                    id,
-                    description,
-                    input_schema: json!({
-                        "type": "object",
-                        "properties": {
-                            "arguments": {
-                                "type": "array",
-                                "items": {},
-                                "description": "Arguments passed to the command, in order."
-                            }
-                        }
-                    }),
-                    capabilities: Vec::new(),
-                },
+            Some(ContributedCommand {
+                id,
                 command: declared.command,
             })
         })
         .collect()
 }
 
-/// The tool id for one VS Code command: the command id lowercased with every
+/// The UI id for one VS Code command: the command id lowercased with every
 /// character outside the contribution-id alphabet folded to `_`, so
-/// `example.helloVscode` is offered as `example_hellovscode`.
-fn command_tool_id(command: &str) -> String {
+/// `example.helloVscode` is addressed as `example_hellovscode`.
+fn command_ui_id(command: &str) -> String {
     let mut id: String = command
         .chars()
         .map(|character| {
@@ -1170,7 +1145,7 @@ fn command_tool_id(command: &str) -> String {
         id.insert(0, 'c');
     }
     // A contribution id segment is at most 63 bytes; a longer command keeps a
-    // hash suffix so two long commands never share one tool.
+    // hash suffix so two long commands never share one UI id.
     const LIMIT: usize = 63;
     if id.len() > LIMIT {
         use std::hash::{Hash, Hasher};
@@ -2692,11 +2667,10 @@ mod tests {
         );
     }
 
-    /// A package's contributed commands become the runtime's agent tools: one
-    /// descriptor per command, addressed by the folded id, while a call under
-    /// that id still runs the command id the extension declared.
+    /// A package's contributed commands stay UI commands: they keep their
+    /// folded id for UI actions while no descriptor reaches the agent.
     #[test]
-    fn contributed_commands_are_offered_as_agent_tools_under_their_folded_id() {
+    fn contributed_commands_are_ui_commands_not_agent_tools() {
         let root = std::env::temp_dir().join(format!(
             "ferris-vscode-commands-{}-{}",
             std::process::id(),
@@ -2731,38 +2705,36 @@ mod tests {
         let runtime =
             VscodeRuntime::new(&manifest, &root, &root.join("data"), None).expect("runtime");
         let commands = &runtime.inner.commands;
-        let ids: Vec<&str> = commands
-            .iter()
-            .map(|tool| tool.descriptor.id.as_str())
-            .collect();
-        assert_eq!(ids.len(), 4, "one tool per distinct folded id: {ids:?}");
+        let ids: Vec<&str> = commands.iter().map(|command| command.id.as_str()).collect();
+        assert_eq!(ids.len(), 4, "one command per distinct folded id: {ids:?}");
         assert_eq!(ids[0], "example_hellovscode");
         assert_eq!(ids[1], "example_hello");
         assert_eq!(
             commands[0].command, "example.helloVscode",
-            "the tool keeps the command id the extension declared"
+            "the command keeps the id the extension declared"
         );
-        assert!(
-            commands[0].descriptor.description.contains("Hello World"),
-            "the command title names the tool: {}",
-            commands[0].descriptor.description
-        );
-        assert!(
-            commands[1].descriptor.description.contains("Example:Hello"),
-            "an untitled command still names itself: {}",
-            commands[1].descriptor.description
-        );
-        for tool in commands {
+        for command in commands {
             assert!(
-                tool.descriptor.id.as_str().len() <= 63,
+                command.id.as_str().len() <= 63,
                 "a folded id stays a valid contribution id segment: {:?}",
-                tool.descriptor.id.as_str()
+                command.id.as_str()
             );
         }
         assert_ne!(
-            commands[2].descriptor.id, commands[3].descriptor.id,
-            "two long commands that share a prefix keep distinct tools"
+            commands[2].id, commands[3].id,
+            "two long commands that share a prefix keep distinct ids"
         );
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio");
+        tokio.block_on(async {
+            let tools = Runtime::tools(&runtime).await.expect("tools");
+            assert!(
+                tools.is_empty(),
+                "contributed commands are UI commands, not agent tools: {tools:?}"
+            );
+        });
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2973,29 +2945,15 @@ mod tests {
             std::env::temp_dir().join(format!("ferris-vscode-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data_root);
         let runtime = VscodeRuntime::new(&manifest, &root, &data_root, workspace).expect("runtime");
-        let package = ferris_core::vscode_package::VscodePackageJson::load(&root).expect("package");
-        let commands = package.commands();
-        assert!(
-            !commands.is_empty(),
-            "the real-extension fixture should contribute commands"
-        );
         let tokio = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("tokio");
         let activation = tokio.block_on(async {
             let tools = Runtime::tools(&runtime).await.expect("tools");
-            let offered: BTreeSet<String> = tools
-                .iter()
-                .map(|tool| tool.id.as_str().to_string())
-                .collect();
-            let expected: BTreeSet<String> = commands
-                .iter()
-                .map(|declared| command_tool_id(&declared.command))
-                .collect();
-            assert_eq!(
-                offered, expected,
-                "every contributed command is one agent tool, under its folded id"
+            assert!(
+                tools.is_empty(),
+                "contributed commands are UI commands, not agent tools: {tools:?}"
             );
             let activation = runtime.activate().await;
             if activation.is_ok()

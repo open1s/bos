@@ -184,7 +184,8 @@ pub fn build(
             });
             #[cfg(unix)]
             {
-                let tools = runtime.descriptors();
+                // VS Code contributed commands are UI commands, not agent tools.
+                let tools = Vec::new();
                 let contributions = runtime.declarative();
                 finish(
                     manifest.id().as_str(),

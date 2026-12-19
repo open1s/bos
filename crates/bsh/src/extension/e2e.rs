@@ -83,13 +83,13 @@ async fn the_declarative_example_applies_all_file_contributions() {
 }
 
 /// A VS Code package installs through the store, activates in the extension
-/// host, and runs its contributed command through the agent tool path.
+/// host, and keeps its contributed commands out of the agent's tool set.
 #[cfg_attr(
     windows,
     ignore = "the VS Code extension host does not resolve a drive-letter entry on Windows"
 )]
 #[tokio::test]
-async fn a_vscode_package_installs_activates_and_runs_its_command() {
+async fn a_vscode_package_installs_activates_without_agent_tools() {
     if !vscode_host_ready() {
         eprintln!("skipping VS Code e2e: no VS Code extension host is installed");
         return;
@@ -148,12 +148,11 @@ module.exports = { activate, deactivate() {} };
         .expect("vscode status");
     assert!(status.applied, "vscode package applies: {:?}", status.error);
     assert_eq!(status.runtime, "vscode");
-    let qualified = status
-        .tools
-        .iter()
-        .find(|tool| tool.ends_with("__example_hellovscode"))
-        .cloned()
-        .expect("the contributed command is registered as a tool");
+    assert!(
+        status.tools.is_empty(),
+        "contributed commands are UI commands, not agent tools: {:?}",
+        status.tools
+    );
 
     let mut agent = ::agent::Agent::from_config(::agent::AgentConfig::default());
     let mut registry = ::agent::plugins::PluginRegistry::default();
@@ -162,24 +161,12 @@ module.exports = { activate, deactivate() {} };
         .begin_request_view()
         .expect("pin host publication")
         .expect("host publication is attached");
-    let tool = view
-        .snapshot()
-        .tools()
-        .iter()
-        .find(|tool| tool.name() == qualified)
-        .expect("the command reaches the agent")
-        .dispatch()
-        .clone();
-    let out = react::tool::registry::AsyncTool::run(
-        &*tool,
-        &serde_json::json!({"arguments": ["ferris"]}),
-    )
-    .await
-    .expect("command runs");
-    let text = serde_json::to_string(&out).expect("command result");
     assert!(
-        text.contains("hello ferris from vscode"),
-        "the extension command returned its value: {text}"
+        view.snapshot()
+            .tools()
+            .iter()
+            .all(|tool| !tool.name().contains("example_hellovscode")),
+        "the contributed command does not reach the agent"
     );
 
     drop(applied);
