@@ -1,5 +1,31 @@
 # Changelog
 
+## v4.1.46 (2026-12-19)
+
+The built-in themes now guarantee readable contrast, and fonts can be sized and chosen.
+
+- **Every built-in theme meets 6:1 text contrast.** BSH Light, BSH Dark,
+  Moonlight II, Tomorrow Night Blue and the two Visual Studio themes were
+  retuned so text, muted, faint and status colours reach at least 6:1 against
+  every surface they sit on — page, sidebar, selected row, fills, hover and user
+  bubble. `faint` no longer washes out (`muted` is blended at 0.10 instead of
+  0.30), syntax and diagnostic colours were repaired, and borders gain a clearer
+  hierarchy. Tests pin the 6:1 floor for the BSH and built-in extension
+  palettes.
+- **Solid controls choose their own ink.** Buttons, badges, menu selection and
+  pressed states derive their foreground from the background contrast instead
+  of hard-coded white, so an extended or retuned palette cannot leave an
+  unreadable label.
+- **Configurable interface and code fonts.** Settings → Appearance adds
+  Interface font and Code font fields, stored as `general.ui_font_family` and
+  `general.code_font_family`. An empty field keeps the platform default; a
+  family not installed on the machine is refused with a hint instead of being
+  passed to the renderer.
+- **Larger default type.** The default content size rises from 14px to 16px;
+  body and sidebar text rise to 15px and chips to 13px. Code blocks and tool
+  step output now scale with the content size instead of staying at a fixed
+  11px.
+
 ## v4.1.45 (2026-12-19)
 
 VS Code extension commands stay in the interface: they are no longer registered as agent tools.

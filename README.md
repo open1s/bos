@@ -41,11 +41,12 @@
 
 ---
 
-> **Release 4.1.45 — VS Code commands stay in the interface.** Contributed VS Code
-> extension commands remain available to the command palette, panels and other UI
-> actions, but they are no longer registered as agent tools. The model's tool
-> catalogue stays focused on real capabilities, and an extension's menus do not
-> become callable by the LLM. See the [changelog](CHANGELOG.md) for details.
+> **Release 4.1.46 — readable themes and a configurable font.** Every built-in
+> theme now keeps its text, muted, faint and status colours at 6:1 contrast or
+> better on every surface they sit on, and enlarged default type makes
+> conversation, code blocks and tool output easier to read. Settings → Appearance
+> adds interface and code font families. See the [changelog](CHANGELOG.md) for
+> details.
 
 ## What is BOS?
 
