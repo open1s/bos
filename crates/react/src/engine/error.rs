@@ -24,6 +24,12 @@ pub enum ReactError {
     /// A hook aborted the run.
     #[error("Hook abort: {0}")]
     HookAbort(String),
+    /// A finite execution budget ended the run.
+    #[error("Execution budget exhausted: {0}")]
+    BudgetExhausted(crate::safety::BudgetLimit),
+    /// Loop detection ended the run after recovery was exhausted.
+    #[error("Loop detected: {0}")]
+    LoopDetected(crate::safety::LoopSignal),
 }
 
 impl ReactError {

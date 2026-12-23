@@ -206,10 +206,27 @@ pub(crate) struct SettingsToast {
 
 /// What became of one submission.
 enum Submit {
-    /// Queued behind a running turn, or the turn opened.
+    /// Queued behind a running turn.
     Accepted,
+    /// A new turn whose user row is already in the session: the build that
+    /// starts it is left to the caller, so a keystroke can paint the row first.
+    Turn(Box<PendingTurn>),
     /// Refused before a turn opened, with the attachments to put back.
     Refused(Vec<crate::state::Attachment>),
+}
+
+/// One submitted turn whose row is on screen and whose build has not run.
+///
+/// `caps::build_agent_for_session_*` and the extension projections behind it
+/// read skills, tool schemas and extension manifests: measured at ~90ms of
+/// every send, against ~2ms for the frame that draws the message. Building it
+/// after that frame is what makes Enter show the reader their own message at
+/// once.
+struct PendingTurn {
+    id: String,
+    input: react::llm::Content,
+    transcript: Vec<crate::model::ChatMessage>,
+    budget: usize,
 }
 
 /// One foreground task the shell owns, plus how to detach its waker.
@@ -1491,7 +1508,7 @@ impl Shell {
                             // A typed /plan or /goal line is a command, not a
                             // message; its output stays in the UI.
                         } else {
-                            this.send(window, cx);
+                            this.send_from_key(window, cx);
                         }
                     }
                     _ => {}
@@ -3421,6 +3438,18 @@ impl Shell {
 
     /// Send the composer's text, or queue it while the session is running.
     pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_with(window, cx, false);
+    }
+
+    /// Enter's own send: the message is painted before the turn behind it is
+    /// built, so the reader's own row answers the keystroke.
+    fn send_from_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_with(window, cx, true);
+    }
+
+    /// Send the composer's text. `after_paint` holds the turn's build back to
+    /// the frame after the one that paints the row (see [Self::open_turn_after_paint]).
+    fn send_with(&mut self, window: &mut Window, cx: &mut Context<Self>, after_paint: bool) {
         let text = self.composer.read(cx).value().trim().to_string();
         // A subagent turn is text: an attachment belongs to the chat's own
         // composer, so an image-only draft has nothing to say there.
@@ -3443,25 +3472,35 @@ impl Shell {
         let attachments = std::mem::take(&mut self.state.attachments);
         let bytes = text.len();
         let model = self.state.effective().model_name;
-        match self.submit(text, attachments, cx) {
-            Submit::Accepted => {
-                let session_id = self.state.active_session();
-                crate::extension::publish(
-                    crate::extension::topics::MODEL_REQUESTED,
-                    serde_json::json!({
-                        "model": model,
-                        "session": session_id,
-                        "bytes": bytes,
-                    }),
-                );
-                crate::extension::publish(
-                    crate::extension::topics::AGENT_STARTED,
-                    serde_json::json!({ "session": session_id }),
-                );
-                self.clear_composer(window, cx);
-            }
+        let turn = match self.submit(text, attachments, cx) {
+            Submit::Accepted => None,
+            Submit::Turn(turn) => Some(turn),
             // A refusal leaves the chips where the reader can retry them.
-            Submit::Refused(attachments) => self.state.attachments = attachments,
+            Submit::Refused(attachments) => {
+                self.state.attachments = attachments;
+                return;
+            }
+        };
+        let session_id = self.state.active_session();
+        crate::extension::publish(
+            crate::extension::topics::MODEL_REQUESTED,
+            serde_json::json!({
+                "model": model,
+                "session": session_id,
+                "bytes": bytes,
+            }),
+        );
+        crate::extension::publish(
+            crate::extension::topics::AGENT_STARTED,
+            serde_json::json!({ "session": session_id }),
+        );
+        self.clear_composer(window, cx);
+        if let Some(turn) = turn {
+            if after_paint {
+                self.open_turn_after_paint(*turn, window, cx);
+            } else {
+                self.open_turn(*turn, cx);
+            }
         }
     }
 
@@ -3487,32 +3526,35 @@ impl Shell {
         }
         let bytes = text.len();
         let model = self.state.effective().model_name;
-        match self.submit(text.clone(), Vec::new(), cx) {
-            Submit::Accepted => {
-                let session_id = self.state.active_session();
-                crate::extension::publish(
-                    crate::extension::topics::MODEL_REQUESTED,
-                    serde_json::json!({
-                        "model": model,
-                        "session": session_id,
-                        "bytes": bytes,
-                    }),
-                );
-                crate::extension::publish(
-                    crate::extension::topics::AGENT_STARTED,
-                    serde_json::json!({ "session": session_id }),
-                );
-                cx.notify();
-                true
-            }
+        let turn = match self.submit(text.clone(), Vec::new(), cx) {
+            Submit::Accepted => None,
+            Submit::Turn(turn) => Some(turn),
             Submit::Refused(_) => {
                 self.composer
                     .update(cx, |state, cx| state.set_value(text.clone(), window, cx));
                 self.composer_value = text;
                 cx.notify();
-                false
+                return false;
             }
+        };
+        if let Some(turn) = turn {
+            self.open_turn(*turn, cx);
         }
+        let session_id = self.state.active_session();
+        crate::extension::publish(
+            crate::extension::topics::MODEL_REQUESTED,
+            serde_json::json!({
+                "model": model,
+                "session": session_id,
+                "bytes": bytes,
+            }),
+        );
+        crate::extension::publish(
+            crate::extension::topics::AGENT_STARTED,
+            serde_json::json!({ "session": session_id }),
+        );
+        cx.notify();
+        true
     }
 
     /// Tell the reader when a leading `/name` token names no enabled skill.
@@ -3628,8 +3670,49 @@ impl Shell {
         self.transcript_images
             .borrow_mut()
             .invalidate_from(image_slot);
+        Submit::Turn(Box::new(PendingTurn {
+            id,
+            input,
+            transcript,
+            budget,
+        }))
+    }
+
+    /// Build the turn a submission prepared and start it running.
+    fn open_turn(&mut self, turn: PendingTurn, cx: &mut Context<Self>) {
+        let PendingTurn {
+            id,
+            input,
+            transcript,
+            budget,
+        } = turn;
         self.spawn_turn(id, input, transcript, budget, cx);
-        Submit::Accepted
+    }
+
+    /// Start the turn one Enter opened, on the frame after the one that paints
+    /// its row.
+    ///
+    /// The platform runs next-frame callbacks BEFORE the frame's draw, so the
+    /// build is handed on to a second callback: the first frame shows the
+    /// reader their message, the second one builds the turn behind it.
+    fn open_turn_after_paint(
+        &mut self,
+        turn: PendingTurn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.on_next_frame(window, move |_, window, cx| {
+            cx.on_next_frame(window, move |this, _window, cx| {
+                // A stop pressed inside those two frames already ended the
+                // turn this build belongs to: its row stays, no agent starts.
+                if this.state.is_streaming(&turn.id) {
+                    this.open_turn(turn, cx);
+                }
+                cx.notify();
+            });
+            cx.notify();
+        });
+        cx.notify();
     }
 
     /// Send one waiting message to the running turn now - the reference's
@@ -3641,6 +3724,7 @@ impl Shell {
             };
             match self.submit(queued.text.clone(), queued.attachments.clone(), cx) {
                 Submit::Accepted => {}
+                Submit::Turn(turn) => self.open_turn(*turn, cx),
                 Submit::Refused(_) => self.state.restore_queued(id, queued),
             }
             cx.notify();

@@ -393,8 +393,5 @@ features = ["crossterm"]
 [dependencies.smallvec]
 version = "1"
 
-[profile.release]
-panic = "abort"
-
 [lints]
 workspace = true

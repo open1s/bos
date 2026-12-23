@@ -9,6 +9,7 @@ impl<A: ReActApp> ReActEngineBuilder<A> {
             // No bound by default: a turn ends when the model stops asking
             // for tools, which is the contract the shipped shell relies on.
             max_steps: None,
+            safety_budget: crate::safety::ExecutionBudget::default(),
             context_budget: 0,
             // The engine default applies until a host passes its own cap.
             tool_result_cap: TOOL_RESULT_CAP,
@@ -54,6 +55,13 @@ impl<A: ReActApp> ReActEngineBuilder<A> {
     /// Set a runaway guard on the number of ReAct steps.
     pub fn max_steps(mut self, steps: usize) -> Self {
         self.max_steps = (steps > 0).then_some(steps);
+        self
+    }
+
+    /// Set the finite execution budget for one run: model turns, tool calls,
+    /// wall time and recovery attempts.
+    pub fn execution_budget(mut self, budget: crate::safety::ExecutionBudget) -> Self {
+        self.safety_budget = budget;
         self
     }
 
@@ -210,6 +218,8 @@ impl<A: ReActApp + Default> ReActEngineBuilder<A> {
             llm,
             tools,
             max_steps: self.max_steps,
+            safety_budget: self.safety_budget,
+            diagnostics: Arc::new(std::sync::Mutex::new(None)),
             context_budget: self.context_budget,
             tool_result_cap: self.tool_result_cap,
             tool_result_caps: self.tool_result_caps,

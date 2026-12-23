@@ -17,7 +17,6 @@ serde_json.workspace = true
 uuid.workspace = true
 futures.workspace = true
 async-stream.workspace = true
-tokio-stream.workspace = true
 
 # Filesystem watching for Subscribe on file:// / folder:// resources.
 notify.workspace = true
@@ -32,8 +31,9 @@ base64 = "0.22"
 # HMAC-SHA256 for signed discovery announcements.
 hmac = "0.12"
 sha2 = "0.10"
-# Hostname for default node ID.
-hostname = "0.4"
+# Hostname for the default node ID. Only the `rex` binary reads it, so it rides
+# the `cli` feature rather than every library consumer's graph.
+hostname = { version = "0.4", optional = true }
 
 # QUIC transport (remote resources) + TLS identity.
 #
@@ -45,7 +45,10 @@ quinn = { version = "0.11", default-features = false, features = ["rustls-ring",
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 x509-parser = "0.16"
-rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+# TLS identity generation. `rex` mints its certificates with it and so do the
+# integration tests, but the library target never calls it: optional here, and
+# the tests get it again as a dev-dependency.
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"], optional = true }
 
 # CLI argument parsing for the `rex` binary only (kept out of the library).
 clap = { version = "4", features = ["derive"], optional = true }
@@ -61,8 +64,9 @@ log = "0.4"
 regorus = "0.11"
 
 [features]
-# Building the CLI pulls clap + config + logging.
-cli = ["dep:clap", "dep:config", "dep:logging", "dep:bus"]
+# Building the CLI pulls clap + config + logging, plus the two crates only the
+# `rex` binary calls: hostname for the default node id, rcgen for its certs.
+cli = ["dep:clap", "dep:config", "dep:logging", "dep:bus", "dep:hostname", "dep:rcgen"]
 default = []
 
 [[bin]]
@@ -73,6 +77,11 @@ required-features = ["cli"]
 [lib]
 name = "resource"
 path = "src/lib.rs"
+
+[dev-dependencies]
+# The integration tests mint their own certificates; the `rex` binary gets the
+# same crate through the `cli` feature.
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 
 [lints]
 workspace = true

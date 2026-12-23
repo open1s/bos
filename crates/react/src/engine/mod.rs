@@ -8,6 +8,7 @@ use crate::llm::{
 };
 use crate::resilience::{ReActResilience, ResilienceError};
 use crate::runtime::{HookDecision, ReActApp};
+use crate::safety::RecoveryAction;
 use crate::telemetry::{Telemetry, TelemetryEvent, TokenBudgetReport, TokenCounter, TokenUsage};
 use crate::tool::registry::{FnTool, ToolVariant};
 use crate::tool::result::ToolResult;
@@ -269,6 +270,10 @@ pub struct ReActEngine<A: ReActApp> {
     /// healthy run must not be cut off by a number. The bound exists for
     /// embedders that need a runaway guard, not as the exit rule.
     max_steps: Option<usize>,
+    /// Finite limits for one run; enforced even when `max_steps` is unset.
+    safety_budget: crate::safety::ExecutionBudget,
+    /// Diagnostics of the most recent run, for trajectory and UI inspection.
+    diagnostics: Arc<std::sync::Mutex<Option<crate::safety::RunDiagnostics>>>,
     parallel_tool_calls: bool,
     telemetry: Telemetry,
     llm_timeout_secs: u64,
@@ -295,6 +300,7 @@ pub struct ReActEngineBuilder<A: ReActApp> {
     llm: Option<Box<dyn LlmClient<A::Session, A::Context>>>,
     tools: ToolRegistry,
     max_steps: Option<usize>,
+    safety_budget: crate::safety::ExecutionBudget,
     context_budget: usize,
     tool_result_cap: usize,
     tool_result_caps: std::collections::HashMap<String, usize>,
@@ -502,6 +508,43 @@ fn emit_turn_outcome(
         action_failed_nudged: trace.action_failed_nudged,
         answer_bytes: answer.len(),
     });
+}
+
+/// Apply one recovery action to the loop state. Returns `Err` when the run
+/// must stop because recovery was exhausted and the closing chance cannot help.
+fn apply_recovery(
+    safety: &mut crate::safety::RunSafety,
+    action: RecoveryAction,
+    signal: crate::safety::LoopSignal,
+    request: &mut LlmRequest,
+    closing: &mut bool,
+) -> Result<(), ReactError> {
+    match action {
+        RecoveryAction::Continue => Ok(()),
+        RecoveryAction::Nudge { note } => {
+            request
+                .host_guidance
+                .push(HostGuidance::new("loop-nudge", note));
+            Ok(())
+        }
+        RecoveryAction::Redirect { note, .. } => {
+            request
+                .host_guidance
+                .push(HostGuidance::new("loop-redirect", note));
+            Ok(())
+        }
+        RecoveryAction::Terminate { note } => {
+            if *closing {
+                safety.terminate_loop(signal.kind);
+                return Err(ReactError::LoopDetected(signal));
+            }
+            *closing = true;
+            request
+                .host_guidance
+                .push(HostGuidance::new("loop-terminate", note));
+            Ok(())
+        }
+    }
 }
 
 /// What one discovery did to the live tool array.
@@ -715,6 +758,9 @@ impl<A: ReActApp> ReActEngine<A> {
         A::Session: ReactSession,
     {
         self.set_stop_flag(false);
+        let mut safety = crate::safety::RunSafety::new(self.safety_budget.clone())
+            .attach(self.diagnostics.clone());
+        safety.start();
         let mut thought = String::new();
 
         if !self.llm.replays_reasoning_across_turns(&request.model) {
@@ -750,9 +796,13 @@ impl<A: ReActApp> ReActEngine<A> {
             steps += 1;
 
             if self.stop_flag.load(Ordering::SeqCst) {
+                safety.cancel();
                 return Err(ReactError::HookAbort(
                     "Execution stopped by user".to_string(),
                 ));
+            }
+            if let Err(limit) = safety.begin_model_turn() {
+                return Err(ReactError::BudgetExhausted(limit));
             }
 
             // ReActApp hook: before_llm_call
@@ -844,6 +894,42 @@ impl<A: ReActApp> ReActEngine<A> {
                             recorded = true;
                         }
 
+                        let observed_calls: Vec<(String, Value)> = message
+                            .tool_calls
+                            .as_ref()
+                            .map(|calls| {
+                                calls
+                                    .iter()
+                                    .filter_map(|tc| {
+                                        let name = tc.function.name.clone()?;
+                                        let args = tc
+                                            .function
+                                            .arguments
+                                            .as_deref()
+                                            .map(|raw| {
+                                                serde_json::from_str(raw).unwrap_or_else(
+                                                    |_| serde_json::json!({ "raw": raw }),
+                                                )
+                                            })
+                                            .unwrap_or(Value::Null);
+                                        Some((name, args))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if let Some((signal, action)) = safety.observe_model_response(
+                            message.content.as_deref().unwrap_or_default(),
+                            &observed_calls,
+                        ) {
+                            apply_recovery(
+                                &mut safety,
+                                action,
+                                signal,
+                                &mut request,
+                                &mut closing,
+                            )?;
+                        }
+
                         if let Some(tool_calls) = message.tool_calls.as_ref().filter(|_| !closing) {
                             let mut batch: Vec<(String, String, serde_json::Value)> = Vec::new();
                             let mut hook_names: std::collections::HashMap<String, String> =
@@ -893,19 +979,43 @@ impl<A: ReActApp> ReActEngine<A> {
                                 trace.note_tool_call(steps);
                             }
 
-                            let results: Vec<Result<serde_json::Value, ReactError>> =
-                                if self.parallel_tool_calls && batch.len() > 1 {
-                                    let batch_started = Instant::now();
-                                    let this: &Self = &*self;
-                                    let window = std::sync::Arc::new(tokio::sync::Semaphore::new(
-                                        TOOL_BATCH_CONCURRENCY,
-                                    ));
-                                    let joined = futures::future::join_all(batch.iter_mut().map(
-                                        |entry: &mut (String, String, serde_json::Value)| {
+                            let mut gates: Vec<Option<String>> = Vec::with_capacity(batch.len());
+                            for (name, call_id, args) in &batch {
+                                match safety.begin_tool_call(
+                                    call_id,
+                                    name,
+                                    &Self::strip_call_id(args),
+                                ) {
+                                    Ok(crate::safety::ToolDecision::Run) => gates.push(None),
+                                    Ok(crate::safety::ToolDecision::Skipped { reason }) => {
+                                        gates.push(Some(reason));
+                                    }
+                                    Err(limit) => return Err(ReactError::BudgetExhausted(limit)),
+                                }
+                            }
+
+                            let results: Vec<Result<serde_json::Value, ReactError>> = if self
+                                .parallel_tool_calls
+                                && batch.len() > 1
+                            {
+                                let batch_started = Instant::now();
+                                let this: &Self = &*self;
+                                let window = std::sync::Arc::new(tokio::sync::Semaphore::new(
+                                    TOOL_BATCH_CONCURRENCY,
+                                ));
+                                let joined =
+                                    futures::future::join_all(batch.iter_mut().zip(gates).map(
+                                        |(entry, gate): (
+                                            &mut (String, String, serde_json::Value),
+                                            Option<String>,
+                                        )| {
                                             let window = window.clone();
                                             let (name, call_id, args) =
                                                 (&entry.0, &entry.1, &mut entry.2);
                                             async move {
+                                                if let Some(reason) = gate {
+                                                    return Err(ReactError::ToolError(reason));
+                                                }
                                                 let _permit = window
                                                     .acquire()
                                                     .await
@@ -915,28 +1025,31 @@ impl<A: ReActApp> ReActEngine<A> {
                                         },
                                     ))
                                     .await;
-                                    self.tool_call_count
-                                        .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                                self.tool_call_count
+                                    .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                                self.tool_time_nanos.fetch_add(
+                                    batch_started.elapsed().as_nanos() as u64,
+                                    Ordering::Relaxed,
+                                );
+                                joined
+                            } else {
+                                let mut out = Vec::with_capacity(batch.len());
+                                for ((name, call_id, args), gate) in batch.iter_mut().zip(gates) {
+                                    if let Some(reason) = gate {
+                                        out.push(Err(ReactError::ToolError(reason)));
+                                        continue;
+                                    }
+                                    let tool_started = Instant::now();
+                                    let result = self.run_tool_resilient(name, args, call_id).await;
+                                    self.tool_call_count.fetch_add(1, Ordering::Relaxed);
                                     self.tool_time_nanos.fetch_add(
-                                        batch_started.elapsed().as_nanos() as u64,
+                                        tool_started.elapsed().as_nanos() as u64,
                                         Ordering::Relaxed,
                                     );
-                                    joined
-                                } else {
-                                    let mut out = Vec::with_capacity(batch.len());
-                                    for (name, call_id, args) in batch.iter_mut() {
-                                        let tool_started = Instant::now();
-                                        let result =
-                                            self.run_tool_resilient(name, args, call_id).await;
-                                        self.tool_call_count.fetch_add(1, Ordering::Relaxed);
-                                        self.tool_time_nanos.fetch_add(
-                                            tool_started.elapsed().as_nanos() as u64,
-                                            Ordering::Relaxed,
-                                        );
-                                        out.push(result);
-                                    }
-                                    out
-                                };
+                                    out.push(result);
+                                }
+                                out
+                            };
 
                             for ((name, call_id, args), mut result) in
                                 batch.into_iter().zip(results)
@@ -1002,6 +1115,18 @@ impl<A: ReActApp> ReActEngine<A> {
                                     &call_id,
                                 );
                                 trace.note_tool_result(result.is_ok());
+                                if let Some(signal) =
+                                    safety.finish_tool_call(&call_id, &result_text, result.is_ok())
+                                {
+                                    let action = safety.recover(&signal);
+                                    apply_recovery(
+                                        &mut safety,
+                                        action,
+                                        signal,
+                                        &mut request,
+                                        &mut closing,
+                                    )?;
+                                }
 
                                 if let Ok(ret) = &result {
                                     self.telemetry.emit(&TelemetryEvent::ToolInvocation {
@@ -1086,6 +1211,7 @@ impl<A: ReActApp> ReActEngine<A> {
                             if !recorded {
                                 session.push(LlmMessage::assistant(thought.clone()));
                             }
+                            safety.complete();
                             self.react_app
                                 .on_final_answer(&thought, session, context)
                                 .await;
@@ -1115,6 +1241,46 @@ impl<A: ReActApp> ReActEngine<A> {
                 LlmResponse::Responses(rsp) => {
                     let mut found_tool_call = false;
                     let mut assistant_text = String::new();
+
+                    let observed_text = rsp
+                        .output
+                        .iter()
+                        .filter_map(|item| match item {
+                            ResponsesItem::Message { content, .. } => Some(
+                                content
+                                    .iter()
+                                    .filter_map(|part| match part {
+                                        ResponsesContentPart::OutputText { text, .. } => {
+                                            Some(text.as_str())
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(""),
+                            ),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let observed_calls: Vec<(String, Value)> = rsp
+                        .output
+                        .iter()
+                        .filter_map(|item| match item {
+                            ResponsesItem::FunctionCall {
+                                name, arguments, ..
+                            } => Some((
+                                name.clone(),
+                                serde_json::from_str(arguments)
+                                    .unwrap_or_else(|_| serde_json::json!({ "raw": arguments })),
+                            )),
+                            _ => None,
+                        })
+                        .collect();
+                    if let Some((signal, action)) =
+                        safety.observe_model_response(&observed_text, &observed_calls)
+                    {
+                        apply_recovery(&mut safety, action, signal, &mut request, &mut closing)?;
+                    }
 
                     for item in &rsp.output {
                         match item {
@@ -1220,9 +1386,24 @@ impl<A: ReActApp> ReActEngine<A> {
                                     Self::write_proxy_args(&mut args, hook_args);
                                 }
 
+                                let gate = match safety.begin_tool_call(
+                                    &call_id,
+                                    &observed,
+                                    &Self::strip_call_id(&args),
+                                ) {
+                                    Ok(crate::safety::ToolDecision::Run) => None,
+                                    Ok(crate::safety::ToolDecision::Skipped { reason }) => {
+                                        Some(reason)
+                                    }
+                                    Err(limit) => return Err(ReactError::BudgetExhausted(limit)),
+                                };
                                 let tool_started = Instant::now();
-                                let mut result =
-                                    self.run_tool_resilient(&name, &mut args, &call_id).await;
+                                let mut result = match gate {
+                                    Some(reason) => Err(ReactError::ToolError(reason)),
+                                    None => {
+                                        self.run_tool_resilient(&name, &mut args, &call_id).await
+                                    }
+                                };
                                 if result.is_ok() {
                                     self.schema_budget.mark_called(&observed);
                                 }
@@ -1287,6 +1468,18 @@ impl<A: ReActApp> ReActEngine<A> {
                                     &call_id,
                                 );
                                 trace.note_tool_result(result.is_ok());
+                                if let Some(signal) =
+                                    safety.finish_tool_call(&call_id, &result_text, result.is_ok())
+                                {
+                                    let action = safety.recover(&signal);
+                                    apply_recovery(
+                                        &mut safety,
+                                        action,
+                                        signal,
+                                        &mut request,
+                                        &mut closing,
+                                    )?;
+                                }
 
                                 if let Ok(ret) = &result {
                                     self.telemetry.emit(&TelemetryEvent::ToolInvocation {
@@ -1354,6 +1547,7 @@ impl<A: ReActApp> ReActEngine<A> {
                             request.host_guidance.push(note);
                             continue 'turn;
                         }
+                        safety.complete();
                         self.react_app
                             .on_final_answer(&thought, session, context)
                             .await;
@@ -1369,6 +1563,7 @@ impl<A: ReActApp> ReActEngine<A> {
         }
 
         session.push(LlmMessage::assistant(thought.clone()));
+        safety.complete();
         self.react_app
             .on_final_answer(&thought, session, context)
             .await;
@@ -1430,6 +1625,9 @@ impl<A: ReActApp> ReActEngine<A> {
         session.push(LlmMessage::user(request.input.clone()));
 
         let stream = stream! {
+            let mut safety = crate::safety::RunSafety::new(self.safety_budget.clone())
+                .attach(self.diagnostics.clone());
+            safety.start();
             let mut loaded_skills: std::collections::HashMap<String, (String, String)> = std::collections::HashMap::new();
             let mut request = request;
             let mut steps = 0usize;
@@ -1449,15 +1647,22 @@ impl<A: ReActApp> ReActEngine<A> {
             let mut trace = TurnTrace::new(request.intent, &*context);
             let mut step_reasoning_blocks: Vec<(String, Option<ReasoningState>)> = Vec::new();
             let mut step_reasoning_text = String::new();
+            let mut step_calls: Vec<(String, Value)> = Vec::new();
 
-            loop {
+            'turn: loop {
                 if self.stop_flag.load(Ordering::SeqCst) {
+                    safety.cancel();
                     yield Err(ReactError::HookAbort("Execution stopped by user".to_string()));
+                    break;
+                }
+                if let Err(limit) = safety.begin_model_turn() {
+                    yield Err(ReactError::BudgetExhausted(limit));
                     break;
                 }
 
                 if self.max_steps.is_some_and(|bound| steps >= bound) {
                     if closing {
+                        safety.complete();
                         yield Ok(StreamToken::Done);
                         break;
                     }
@@ -1508,6 +1713,7 @@ impl<A: ReActApp> ReActEngine<A> {
                 futures::pin_mut!(llm_stream);
                 let mut full_response = String::new();
                 let mut saw_tool_call = false;
+                step_calls.clear();
                 // Whether the words collected so far already reached the session.
                 let mut recorded = false;
                 let mut step_completion: Option<u32> = None;
@@ -1560,6 +1766,7 @@ impl<A: ReActApp> ReActEngine<A> {
                                 &mut step_reasoning_text,
                             );
                             saw_tool_call = true;
+                            step_calls.push((name.clone(), Self::strip_call_id(&args)));
                             trace.note_tool_call(steps);
                             if !recorded && !full_response.trim().is_empty() {
                                 session.push(LlmMessage::assistant(full_response.clone()));
@@ -1595,8 +1802,24 @@ impl<A: ReActApp> ReActEngine<A> {
                             } else {
                                 Self::write_proxy_args(&mut args, hook_args);
                             }
+                            let gate = match safety.begin_tool_call(
+                                &call_id,
+                                &observed,
+                                &Self::strip_call_id(&args),
+                            ) {
+                                Ok(crate::safety::ToolDecision::Run) => None,
+                                Ok(crate::safety::ToolDecision::Skipped { reason }) => {
+                                    Some(reason)
+                                }
+                                Err(limit) => {
+                                    yield Err(ReactError::BudgetExhausted(limit));
+                                    break 'turn;
+                                }
+                            };
                             let tool_started = Instant::now();
-                            let mut result = if name == "load_skill" {
+                            let mut result = if let Some(reason) = gate {
+                                Err(ReactError::ToolError(reason))
+                            } else if name == "load_skill" {
                                 let skill_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
                                 if let Some((instructions, skill_dir)) = loaded_skills.get(skill_name) {
                                     Ok(serde_json::json!({
@@ -1696,6 +1919,21 @@ impl<A: ReActApp> ReActEngine<A> {
                                 &call_id,
                             );
                             trace.note_tool_result(result.is_ok());
+                            if let Some(signal) =
+                                safety.finish_tool_call(&call_id, &result_text, result.is_ok())
+                            {
+                                let action = safety.recover(&signal);
+                                if let Err(error) = apply_recovery(
+                                    &mut safety,
+                                    action,
+                                    signal,
+                                    &mut request,
+                                    &mut closing,
+                                ) {
+                                    yield Err(error);
+                                    break 'turn;
+                                }
+                            }
 
                             if ToolResult::text_is_error(&result_text) {
                                 let head: String = result_text.chars().take(240).collect();
@@ -1764,6 +2002,20 @@ impl<A: ReActApp> ReActEngine<A> {
                     )
                     .await;
 
+                if let Some((signal, action)) =
+                    safety.observe_model_response(&full_response, &step_calls)
+                    && let Err(error) = apply_recovery(
+                        &mut safety,
+                        action,
+                        signal,
+                        &mut request,
+                        &mut closing,
+                    )
+                {
+                    yield Err(error);
+                    break 'turn;
+                }
+
                 if !full_response.is_empty() {
                     self.react_app.on_thought(&full_response, session, context).await;
                     if !recorded {
@@ -1807,6 +2059,7 @@ impl<A: ReActApp> ReActEngine<A> {
                         request.host_guidance.push(note);
                         continue;
                     }
+                    safety.complete();
                     self.react_app.on_final_answer(&full_response, session, context).await;
                     self.telemetry.emit(&TelemetryEvent::FinalAnswer {
                         turn,
@@ -1916,6 +2169,11 @@ impl<A: ReActApp> ReActEngine<A> {
                 provider_state,
             });
         }
+    }
+
+    /// Diagnostics of the most recent run, for trajectory and UI surfaces.
+    pub fn last_diagnostics(&self) -> Option<crate::safety::RunDiagnostics> {
+        self.diagnostics.lock().ok().and_then(|guard| guard.clone())
     }
 
     /// Set the shared stop flag.

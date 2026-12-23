@@ -10999,7 +10999,6 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
- "tokio-stream",
  "tracing",
  "uuid",
  "x509-parser 0.16.0",

@@ -12,7 +12,6 @@ repository = "https://github.com/open1s/bos"
 [dependencies]
 bus = { path = "../bus" }
 config = { path = "../config" }
-logging = { path = "../logging" }
 log = "0.4.29"
 tokio = { workspace = true, features = ["full"] }
 reqwest = { workspace = true }
@@ -52,6 +51,8 @@ heel = { workspace = true }
 
 [dev-dependencies]
 ureq = "3.3"
+# The examples install tracing; the library itself only logs through `log`.
+logging = { path = "../logging" }
 
 [features]
 internal-api = []

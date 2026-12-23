@@ -40438,3 +40438,89 @@ fn the_chat_diff_preview_contains_the_wheel(cx: &mut TestAppContext) {
         "the card does not scroll the chat: {chat_before} -> {chat_after}"
     );
 }
+
+/// Enter answers the keystroke with the reader's own message: the frame after
+/// the key paints the user row, and the turn behind it is built on a later
+/// frame. The build reads skills, tool schemas and extension panels — measured
+/// at ~100ms of a send against ~2ms for the frame that draws the message, so
+/// building it inside the keystroke is what made Enter feel stuck.
+#[gpui::test]
+fn enter_paints_the_user_row_before_the_turn_is_built(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    cx.dispatcher.allow_parking();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let port = listener
+        .local_addr()
+        .expect("the bound loopback address")
+        .port();
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let mut state = state_with_image_model("enter-paints-first");
+        if let Some(provider) = state.settings.global.providers.get_mut("p") {
+            provider.base_url = format!("http://127.0.0.1:{port}/v1");
+        }
+        let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+        Harness { shell }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+    let id = cx.update(|_, cx| {
+        shell
+            .read(cx)
+            .state
+            .active_id
+            .clone()
+            .expect("an active session")
+    });
+    cx.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell
+                .composer
+                .update(cx, |input, cx| input.set_value("hello there", window, cx));
+        });
+    });
+    focus_composer(&shell, cx);
+    cx.simulate_keystrokes("enter");
+
+    // The row is in the session the keystroke itself wrote, with no agent
+    // built behind it yet.
+    let (index, built) = cx.update(|_, cx| {
+        let shell = shell.read(cx);
+        let session = shell.state.active_session().expect("the session");
+        (
+            session
+                .messages
+                .iter()
+                .rposition(|row| row.role == Role::User)
+                .expect("the submitted user row"),
+            shell.state.steers(&id).is_some(),
+        )
+    });
+    assert!(
+        !built,
+        "the keystroke leaves the turn's build to the frame that paints the row"
+    );
+
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let selector: &'static str = Box::leak(format!("user-bubble-{index}").into_boxed_str());
+    assert!(
+        cx.debug_bounds(selector).is_some(),
+        "the first frame after Enter paints the reader's own message"
+    );
+
+    // The platform runs next-frame callbacks before the frame's draw, so the
+    // build waits for the callback two frames on.
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+    });
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+    });
+    let built = cx.update(|_, cx| shell.read(cx).state.steers(&id).is_some());
+    assert!(
+        built,
+        "the frames after it build the turn the row belongs to"
+    );
+    cx.update(|_, cx| {
+        shell.update(cx, |shell, _| shell.state.stop(&id));
+    });
+}

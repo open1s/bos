@@ -99,6 +99,10 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+# bsh's shipped binary aborts a panic instead of unwinding through the UI
+# event loop. Cargo reads profiles only from the workspace root, so this is
+# where the setting has to live to take effect at all.
+panic = "abort"
 
 # A key-derivation function is the one dependency whose debug build a reader
 # feels: Argon2 at the vault's documented 64 MiB / 3 passes is benchmarked in
