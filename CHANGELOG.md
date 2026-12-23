@@ -1,5 +1,23 @@
 # Changelog
 
+## v4.1.49 (2026-12-23)
+
+A reply that repeats itself instead of acting is now caught as a loop.
+
+- **Degenerate replies are a loop kind.** A model that narrates instead of
+  acting — the same short lines over and over with no tool call and no answer
+  in them — produced no call-level loop shape, so the reply was streamed to the
+  reader and returned as the final answer. The reply body is now tested for its
+  own shape (`degenerate_repeats`, a `LoopKind::Degenerate` signal) and the
+  recovery machine nudges the model to state the answer once, then redirects,
+  then terminates.
+- **The flood is cut off while it streams.** Streamed text is checked as it
+  arrives, so the degenerate reply stops mid-stream instead of streaming to the
+  output cap, and neither the thought nor the session nor the answer ever
+  carries it.
+- **A terminated run stays terminated.** `RunSafety::complete` no longer
+  overwrites a run that already ended by budget, cancellation, failure or loop.
+
 ## v4.1.48 (2026-12-23)
 
 No agent run can execute indefinitely any more, and Enter answers the keystroke.

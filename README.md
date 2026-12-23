@@ -41,11 +41,12 @@
 
 ---
 
-> **Release 4.1.48 — no run executes indefinitely.** Every agent run now carries
-> a finite budget of model turns, tool calls, wall time and recovery attempts,
-> detects the common loop types without asking another model, and recovers by
-> nudging, blocking or terminating — reporting why it stopped. Enter also paints
-> your message at once. See the [changelog](CHANGELOG.md) for details.
+> **Release 4.1.49 — a reply that repeats itself is a loop.** A model that
+> narrates instead of acting ("Emitting the tool call." over and over) used to
+> produce no loop shape at all, so its flood was streamed and returned as the
+> answer. The reply body is now tested for its own degeneration, cut off
+> mid-stream, dropped from the session, and answered with guidance instead of
+> noise. See the [changelog](CHANGELOG.md) for details.
 
 ## What is BOS?
 
@@ -465,9 +466,10 @@ BSH provides a native GPUI environment for developing, using and operating agent
 - **Workspaces and sessions** — organize projects and persistent conversations.
 - **Agent-first interaction** — streaming responses, task plans, queued messages and visible subagent activity.
 - **Execution safety** — every run carries a finite budget of model turns, tool
-  calls, wall time and recovery attempts; the common loop types are detected
-  deterministically, and the run recovers by nudging, blocking or terminating
-  with a stated reason.
+  calls, wall time and recovery attempts; the common loop types — repeated
+  calls, repeated exchanges, oscillation, stagnation and a reply that repeats
+  itself instead of answering — are detected deterministically, and the run
+  recovers by nudging, blocking or terminating with a stated reason.
 - **Agent mail** — every agent has an address: `talk_to` writes to a parent, a sibling or a child and `listen` reads the inbox. Mail crosses processes on the bus, an answer can be waited for in the same call or read later, and a child's result arrives as mail from the agent that produced it.
 - **Integrated terminal** — Ghostty terminal surface with command-policy checks.
 - **Browser pane** — embedded WebView for browsing alongside an agent.
