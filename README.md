@@ -41,12 +41,12 @@
 
 ---
 
-> **Release 4.1.49 — a reply that repeats itself is a loop.** A model that
-> narrates instead of acting ("Emitting the tool call." over and over) used to
-> produce no loop shape at all, so its flood was streamed and returned as the
-> answer. The reply body is now tested for its own degeneration, cut off
-> mid-stream, dropped from the session, and answered with guidance instead of
-> noise. See the [changelog](CHANGELOG.md) for details.
+> **Release 4.1.50 — a rebuild replaces what it removes.** A graph merge queued
+> by a save could reach the store after a `remove` had already dropped the
+> generations it was queued for, and put an empty shard back into the removed
+> path. The pass now finds the shard gone and leaves it gone, which is also what
+> failed the v4.1.49 core-workspace lane. See the [changelog](CHANGELOG.md) for
+> details.
 
 ## What is BOS?
 

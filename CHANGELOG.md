@@ -1,5 +1,21 @@
 # Changelog
 
+## v4.1.50 (2026-12-23)
+
+A rebuild replaces the graph it removes, and a queued merge can no longer put
+an empty shard back.
+
+- **A queued merge pass no longer rebuilds a removed shard.** `GraphStore::save`
+  hands its merge pass to a background thread, so the pass can reach the store
+  after a `remove` already dropped the generations it was queued for. It opened
+  the shard with `Shard::open_with`, which creates the directory, and so
+  published a fresh empty shard back into the removed path. The pass now returns
+  early when the shard directory is gone; the caller holds the exclusive store
+  lock, so a `remove` cannot race the check.
+- **The `v4.1.49` release run is green again.** Its core-workspace lane failed
+  on `graph_store::tests::a_rebuild_replaces_the_generation_instead_of_layering_on_it`
+  for exactly this reason, and the case is now covered by a deterministic test.
+
 ## v4.1.49 (2026-12-23)
 
 A reply that repeats itself instead of acting is now caught as a loop.
