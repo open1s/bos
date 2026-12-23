@@ -11,6 +11,10 @@
 - **Memory** — Persistent session memory with save/load via `save_to_file`/`load_from_file`
 - **Tool Registry** — Pluggable tool registry for LLM function calling
 - **Configurable Timeout** — LLM call timeout with tunable duration
+- **Execution Safety** — Finite `ExecutionBudget` (model turns, tool calls, wall
+  time, recovery attempts), deterministic loop detection (repeated response,
+  call or exchange, oscillation, stagnation, delegation cycle), bounded recovery
+  (nudge, block and redirect, terminate) and `RunDiagnostics` per run
 
 ## Usage
 

@@ -1,5 +1,31 @@
 # Changelog
 
+## v4.1.48 (2026-12-23)
+
+No agent run can execute indefinitely any more, and Enter answers the keystroke.
+
+- **Every run has a finite budget.** A ReAct run accounts each model turn and
+  each tool call against an `ExecutionBudget` — model turns, tool calls, wall
+  time and recovery attempts — and checks cancellation and a wall-clock
+  deadline before every step, so a run ends with a stated
+  `TerminationReason` instead of continuing forever.
+- **Loops are detected without another model.** A deterministic detector
+  fingerprints responses, tool calls, results and call/result exchanges and
+  reports repeated responses, repeated calls, repeated exchanges, oscillation,
+  stagnation and delegation cycles.
+- **Recovery is bounded and corrective.** The first signal nudges the model to
+  stop repeating itself, the next blocks the repeating call and redirects it to
+  a different tool or to plain text, and the last terminates the run. Blocked
+  calls are skipped and reported rather than executed, and the guidance reaches
+  the model as host guidance on the next turn.
+- **Tool invocations are correlated.** Each call is tracked by its id from
+  decision to result, and a run's phases, counts, loop signals, recoveries and
+  termination reason are exposed as `RunDiagnostics` on the engine and the
+  run's diagnostics slot.
+- **Enter paints your message at once.** The submission now draws the reader's
+  own row before the turn behind it is built, so a send no longer waits for
+  skill, tool-schema and extension-manifest assembly (~90ms) to finish.
+
 ## v4.1.47 (2026-12-19)
 
 The Audit, Run trajectory and Review views now follow the font size setting like the rest of the interface.
