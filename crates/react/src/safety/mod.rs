@@ -20,6 +20,28 @@ pub const LOOP_REDIRECT_NOTE: &str = "The repeated step is now blocked for this 
 /// What the model is told when no recovery remains and the run must close.
 pub const LOOP_TERMINATE_NOTE: &str = "Recovery attempts are exhausted because the run kept looping. Stop calling tools and reply in plain text: state what is established, what is blocked, and what the reader should do next.";
 
+/// What the model is told when its reply degenerated into repetition instead of
+/// answering.
+pub const DEGENERATE_NOTE: &str = "Your last reply repeated the same lines many times instead of answering. Write the answer once: no repeated sentences, no restating what you are about to do, no plan narration.";
+
+/// What the model is told when a reply degenerated a second time.
+pub const DEGENERATE_REDIRECT_NOTE: &str = "You repeated the same lines again. Nothing may be repeated now: give the answer itself, each point stated exactly once, or say plainly that you cannot.";
+
+/// Shortest body worth testing for degeneration.
+const DEGENERATE_MIN_CHARS: usize = 480;
+/// Fewest prose segments a body must carry before its repetition means anything.
+const DEGENERATE_MIN_SEGMENTS: usize = 10;
+/// Letters and digits a segment needs to read as prose rather than as a rule,
+/// a fence or a lone brace.
+const DEGENERATE_MIN_ALNUM: usize = 3;
+/// Distinct-to-total divisor: a body whose segments are two thirds repeats has
+/// stopped saying anything new.
+const DEGENERATE_DIVISOR: usize = 3;
+/// Occurrences of one segment before its repetition counts as degeneration.
+const DEGENERATE_MIN_REPEATS: usize = 3;
+/// How much of the tail the detector reads.
+const DEGENERATE_WINDOW_CHARS: usize = 16_000;
+
 /// A deterministic 64-bit fingerprint of `text` (FNV-1a).
 pub fn fingerprint_str(text: &str) -> u64 {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -89,6 +111,67 @@ pub fn response_fingerprint(text: &str, calls: &[(String, Value)]) -> u64 {
         material.push_str(&canonical_json(args));
     }
     fingerprint_str(&material)
+}
+
+/// How many times the average prose segment repeats itself, when `text` has
+/// degenerated into a repetition loop. Returns `None` for prose that still says
+/// something new.
+///
+/// A model that narrates instead of acting emits the same short lines over and
+/// over ("Emitting the tool call." / "Here it is.") and never produces a tool
+/// call, so no call-level loop shape ever fires. This catches that body by its
+/// own shape: many segments, few distinct ones.
+pub fn degenerate_repeats(text: &str) -> Option<usize> {
+    if text.len() < DEGENERATE_MIN_CHARS {
+        return None;
+    }
+    let segments = prose_segments(text);
+    if segments.len() < DEGENERATE_MIN_SEGMENTS {
+        return None;
+    }
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for segment in &segments {
+        *counts.entry(segment.as_str()).or_insert(0) += 1;
+    }
+    if counts.len() * DEGENERATE_DIVISOR > segments.len() {
+        return None;
+    }
+    if counts.values().copied().max().unwrap_or(0) < DEGENERATE_MIN_REPEATS {
+        return None;
+    }
+    Some(segments.len() / counts.len().max(1))
+}
+
+/// The normalized prose segments of the tail of `text`: lines and sentences
+/// that carry words rather than punctuation, table rules or braces.
+fn prose_segments(text: &str) -> Vec<String> {
+    let mut start = text.len().saturating_sub(DEGENERATE_WINDOW_CHARS);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let window = &text[start..];
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    for ch in window.chars() {
+        if matches!(
+            ch,
+            '\n' | '\r' | '.' | '!' | '?' | ';' | '。' | '！' | '？' | '；'
+        ) {
+            push_prose_segment(&mut segments, &mut current);
+        } else {
+            current.push(ch);
+        }
+    }
+    push_prose_segment(&mut segments, &mut current);
+    segments
+}
+
+fn push_prose_segment(segments: &mut Vec<String>, current: &mut String) {
+    let alnum = current.chars().filter(|ch| ch.is_alphanumeric()).count();
+    if alnum >= DEGENERATE_MIN_ALNUM {
+        segments.push(normalize_text(current).to_lowercase());
+    }
+    current.clear();
 }
 
 /// A budget limit that ended a run.
@@ -245,6 +328,8 @@ pub enum LoopKind {
     Stagnation,
     /// A delegation edge closed a cycle in the agent graph.
     DelegationCycle,
+    /// One reply repeated its own lines instead of answering.
+    Degenerate,
 }
 
 impl fmt::Display for LoopSignal {
@@ -265,6 +350,7 @@ impl fmt::Display for LoopKind {
             Self::Oscillation => "oscillation",
             Self::Stagnation => "stagnation",
             Self::DelegationCycle => "delegation cycle",
+            Self::Degenerate => "degenerate repetition",
         };
         f.write_str(label)
     }
@@ -344,6 +430,14 @@ impl LoopDetector {
         self.response_history.push_back(fp);
         if self.response_history.len() > 8 {
             self.response_history.pop_front();
+        }
+        if let Some(repeats) = degenerate_repeats(text) {
+            return Some(LoopSignal {
+                kind: LoopKind::Degenerate,
+                repeats,
+                fingerprint: fp,
+                tool: None,
+            });
         }
         if let Some(signal) = self.oscillation(
             &self
@@ -596,21 +690,34 @@ impl RecoveryState {
         // A different loop kind inside the same failing run does not earn a
         // fresh escalation: alternating signals still spend one recovery budget.
         self.last_signal = Some(signal.kind);
+        // A reply that repeated itself has no call to block, only words to
+        // replace, so it is told what to stop doing instead.
+        let degenerate = signal.kind == LoopKind::Degenerate;
         self.attempts += 1;
         self.total_attempts += 1;
         match self.stage {
             RecoveryStage::Observe | RecoveryStage::Nudged => {
                 self.stage = RecoveryStage::Redirected;
                 RecoveryAction::Nudge {
-                    note: LOOP_NUDGE_NOTE,
+                    note: if degenerate {
+                        DEGENERATE_NOTE
+                    } else {
+                        LOOP_NUDGE_NOTE
+                    },
                 }
             }
             RecoveryStage::Redirected => {
                 self.stage = RecoveryStage::Redirected;
-                self.blocked_calls
-                    .insert(signal.fingerprint, signal.tool.clone().unwrap_or_default());
+                if !degenerate {
+                    self.blocked_calls
+                        .insert(signal.fingerprint, signal.tool.clone().unwrap_or_default());
+                }
                 RecoveryAction::Redirect {
-                    note: LOOP_REDIRECT_NOTE,
+                    note: if degenerate {
+                        DEGENERATE_REDIRECT_NOTE
+                    } else {
+                        LOOP_REDIRECT_NOTE
+                    },
                     blocked_call: signal.fingerprint,
                     tool: signal.tool.clone(),
                 }
@@ -881,8 +988,15 @@ impl RunSafety {
         self.publish();
     }
 
-    /// Mark the run completed.
+    /// Mark the run completed. A run that already ended another way keeps the
+    /// reason it ended: finishing the loop does not undo a termination.
     pub fn complete(&mut self) {
+        if matches!(
+            self.phase,
+            RunPhase::Exhausted | RunPhase::Cancelled | RunPhase::Failed
+        ) {
+            return;
+        }
         self.phase = RunPhase::Completed;
         self.termination = Some(TerminationReason::Completed);
         self.publish();
@@ -1159,5 +1273,81 @@ mod tests {
         safety.cancel();
         assert_eq!(safety.phase(), RunPhase::Cancelled);
         assert_eq!(safety.termination(), Some(&TerminationReason::Cancelled));
+    }
+
+    /// The narration loop of one reply: many lines, a handful of distinct ones.
+    fn narration_loop() -> String {
+        let mut text = String::new();
+        for _ in 0..20 {
+            text.push_str("Here it is.\n");
+            text.push_str("OK, emitting the tool call.\n");
+            text.push_str("I'm calling the bash tool.\n");
+            text.push_str("The command: grep for isEmptyAssistantMessage.\n");
+            text.push_str("Emitting.\n");
+        }
+        text
+    }
+
+    #[test]
+    fn a_reply_that_repeats_itself_is_degenerate() {
+        let text = narration_loop();
+        assert!(
+            degenerate_repeats(&text).is_some_and(|repeats| repeats >= 3),
+            "a narration loop is recognised"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_answer_is_not_degenerate() {
+        let text = "The build failed on the wire format test, because the vendor \
+            body still carried max_tokens alongside max_completion_tokens. Both \
+            spellings are now folded into one field.\n\n\
+            Two things are left. The README still documents the old field, and \
+            the vendor test asserts it. Each is a one-line fix.\n\n\
+            Ask me to make those edits and I will.\n";
+        assert_eq!(degenerate_repeats(text), None, "fresh prose is not a loop");
+    }
+
+    #[test]
+    fn a_markdown_table_is_not_degenerate() {
+        let mut text = String::from("| file | lines |\n| --- | --- |\n");
+        for index in 0..40 {
+            text.push_str(&format!(
+                "| src/module_{index}.rs | {index} |\n| --- | --- |\n"
+            ));
+        }
+        assert_eq!(
+            degenerate_repeats(&text),
+            None,
+            "a table repeats its rules, not its content"
+        );
+    }
+
+    #[test]
+    fn a_degenerate_response_signals_its_own_kind() {
+        let mut safety = RunSafety::new(ExecutionBudget::default());
+        safety.start();
+        let (signal, action) = safety
+            .observe_model_response(&narration_loop(), &[])
+            .expect("the narration loop is a loop signal");
+        assert_eq!(signal.kind, LoopKind::Degenerate);
+        assert!(
+            matches!(action, RecoveryAction::Nudge { note } if note == DEGENERATE_NOTE),
+            "the model is told to stop repeating itself: {action:?}"
+        );
+        assert_eq!(safety.diagnostics().loops[0].kind, LoopKind::Degenerate);
+    }
+
+    #[test]
+    fn a_terminated_run_is_not_marked_completed() {
+        let mut safety = RunSafety::new(ExecutionBudget::default());
+        safety.start();
+        safety.terminate_loop(LoopKind::Degenerate);
+        safety.complete();
+        assert_eq!(safety.phase(), RunPhase::Exhausted);
+        assert_eq!(
+            safety.termination(),
+            Some(&TerminationReason::Loop(LoopKind::Degenerate))
+        );
     }
 }

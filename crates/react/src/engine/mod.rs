@@ -58,6 +58,10 @@ pub const TRUNCATED_NOTE: &str = "Your last reply was cut off by the output limi
 /// How many continuations one turn may spend on a cut-off reply.
 const TRUNCATION_LIMIT: usize = 2;
 
+/// How much streamed text arrives between checks for a reply that repeats
+/// itself, so a narration loop is cut off while it is still short.
+const DEGENERATE_CHECK_STEP: usize = 512;
+
 /// Whether a reply stopped at the output cap rather than finishing.
 fn cut_short(max_tokens: Option<u32>, completion_tokens: Option<u32>) -> bool {
     match (max_tokens, completion_tokens) {
@@ -886,14 +890,6 @@ impl<A: ReActApp> ReActEngine<A> {
                             }
                         }
 
-                        let mut recorded = false;
-                        if let Some(content) = &message.content
-                            && !content.trim().is_empty()
-                        {
-                            session.push(LlmMessage::assistant(content.clone()));
-                            recorded = true;
-                        }
-
                         let observed_calls: Vec<(String, Value)> = message
                             .tool_calls
                             .as_ref()
@@ -917,10 +913,12 @@ impl<A: ReActApp> ReActEngine<A> {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        let mut degenerate = false;
                         if let Some((signal, action)) = safety.observe_model_response(
                             message.content.as_deref().unwrap_or_default(),
                             &observed_calls,
                         ) {
+                            degenerate = signal.kind == crate::safety::LoopKind::Degenerate;
                             apply_recovery(
                                 &mut safety,
                                 action,
@@ -928,6 +926,17 @@ impl<A: ReActApp> ReActEngine<A> {
                                 &mut request,
                                 &mut closing,
                             )?;
+                        }
+
+                        // Text that repeated itself is neither a thought nor an
+                        // answer: it never reaches the session.
+                        let mut recorded = false;
+                        if !degenerate
+                            && let Some(content) = &message.content
+                            && !content.trim().is_empty()
+                        {
+                            session.push(LlmMessage::assistant(content.clone()));
+                            recorded = true;
                         }
 
                         if let Some(tool_calls) = message.tool_calls.as_ref().filter(|_| !closing) {
@@ -1163,6 +1172,16 @@ impl<A: ReActApp> ReActEngine<A> {
                             }
                         }
 
+                        // A reply that repeated itself is not the answer: the
+                        // turn asks again under the guidance it was given.
+                        if degenerate {
+                            if closing {
+                                safety.terminate_loop(crate::safety::LoopKind::Degenerate);
+                                break 'turn;
+                            }
+                            continue 'turn;
+                        }
+
                         // A response with no tool call is the answer: the text
                         // recorded above IS the final thought.
                         if !found_tool_call
@@ -1276,9 +1295,11 @@ impl<A: ReActApp> ReActEngine<A> {
                             _ => None,
                         })
                         .collect();
+                    let mut degenerate = false;
                     if let Some((signal, action)) =
                         safety.observe_model_response(&observed_text, &observed_calls)
                     {
+                        degenerate = signal.kind == crate::safety::LoopKind::Degenerate;
                         apply_recovery(&mut safety, action, signal, &mut request, &mut closing)?;
                     }
 
@@ -1526,6 +1547,15 @@ impl<A: ReActApp> ReActEngine<A> {
                     }
 
                     if !found_tool_call {
+                        // A reply that repeated itself is not the answer: the
+                        // turn asks again under the guidance it was given.
+                        if degenerate {
+                            if closing {
+                                safety.terminate_loop(crate::safety::LoopKind::Degenerate);
+                                break 'turn;
+                            }
+                            continue 'turn;
+                        }
                         if !assistant_text.is_empty() {
                             thought = assistant_text.trim().to_string();
                             if let Some(pos) = thought.find("Final Answer:") {
@@ -1717,11 +1747,23 @@ impl<A: ReActApp> ReActEngine<A> {
                 // Whether the words collected so far already reached the session.
                 let mut recorded = false;
                 let mut step_completion: Option<u32> = None;
+                // Where the next degeneration check falls.
+                let mut next_degenerate_check = DEGENERATE_CHECK_STEP;
 
                 while let Some(item) = llm_stream.next().await {
                     match item {
                         Ok(StreamToken::Text(text)) => {
                             full_response.push_str(&text);
+                            if full_response.len() >= next_degenerate_check {
+                                next_degenerate_check =
+                                    full_response.len() + DEGENERATE_CHECK_STEP;
+                                if crate::safety::degenerate_repeats(&full_response).is_some() {
+                                    // Narration that repeats itself never
+                                    // becomes an answer: stop paying for the
+                                    // rest of the stream and drop it below.
+                                    break;
+                                }
+                            }
                             yield Ok(StreamToken::Text(text));
                         }
                         Ok(StreamToken::ReasoningContent(text)) => {
@@ -2002,18 +2044,37 @@ impl<A: ReActApp> ReActEngine<A> {
                     )
                     .await;
 
+                let mut degenerate = false;
                 if let Some((signal, action)) =
                     safety.observe_model_response(&full_response, &step_calls)
-                    && let Err(error) = apply_recovery(
+                {
+                    degenerate = signal.kind == crate::safety::LoopKind::Degenerate;
+                    if let Err(error) = apply_recovery(
                         &mut safety,
                         action,
                         signal,
                         &mut request,
                         &mut closing,
-                    )
-                {
-                    yield Err(error);
-                    break 'turn;
+                    ) {
+                        yield Err(error);
+                        break 'turn;
+                    }
+                }
+
+                if degenerate {
+                    // The reply repeated itself instead of answering it: it is
+                    // neither the thought nor the answer, so it is dropped and
+                    // the guidance steers one fresh reply. A step that also
+                    // called a tool keeps its results.
+                    full_response.clear();
+                    if !saw_tool_call {
+                        if closing {
+                            safety.terminate_loop(crate::safety::LoopKind::Degenerate);
+                            yield Ok(StreamToken::Done);
+                            break 'turn;
+                        }
+                        continue 'turn;
+                    }
                 }
 
                 if !full_response.is_empty() {
