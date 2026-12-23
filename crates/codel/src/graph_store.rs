@@ -177,6 +177,14 @@ fn merge_pass_locked(directory: &Path, shard_dir: &Path) -> Result<(), StoreErro
 /// that runs it in its own thread of control, and never beside the lock it
 /// holds on another descriptor.
 fn merge_pass(directory: &Path, shard_dir: &Path) -> Result<(), StoreError> {
+    // A pass queued by a save runs on another thread, so a `remove` that landed
+    // in between has already taken the generations this pass was queued for.
+    // Opening the shard would create the removed directory again and publish an
+    // empty one beside the rebuild. The exclusive store lock is held here, so
+    // this check is not raced by a remove.
+    if !shard_dir.is_dir() {
+        return Ok(());
+    }
     let shard = Shard::open_with(shard_dir, graph_shard_config())
         .map_err(|error| StoreError::Corrupt(format!("graph shard open: {error}")))?;
     shard
@@ -2475,6 +2483,35 @@ mod tests {
             store.load().expect("load").expect("graph").nodes().count(),
             2,
             "a removed generation is rebuilt from scratch"
+        );
+    }
+
+    /// A save queues its merge pass on another thread, so the pass can reach
+    /// the store after a remove already dropped the generations it was queued
+    /// for. It has to find nothing rather than open a shard into the removed
+    /// path and hand the rebuild an empty generation beside it.
+    #[test]
+    fn a_queued_merge_pass_does_not_rebuild_a_removed_shard() {
+        let directory = tempdir().expect("temp dir");
+        let workspace = WorkspaceId::new();
+        let store = GraphStore::new(directory.path(), workspace);
+        store.save(&graph_fixture(workspace)).expect("save");
+        drain_merges(&store.shard_dir());
+
+        store.remove().expect("remove");
+        assert!(!store.shard_dir().exists());
+
+        merge_pass_locked(&store.workspace_dir(), &store.shard_dir()).expect("merge pass");
+        assert!(
+            !store.shard_dir().exists(),
+            "a merge pass leaves a removed shard removed"
+        );
+        assert!(store.load().expect("load").is_none());
+
+        store.save(&graph_fixture(workspace)).expect("save again");
+        assert_eq!(
+            store.load().expect("load").expect("graph").nodes().count(),
+            2
         );
     }
 
