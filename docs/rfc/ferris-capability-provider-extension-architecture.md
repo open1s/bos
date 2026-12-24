@@ -961,3 +961,79 @@ Neither is justified by the current source architecture. Revisit a generic hook 
 6. Verify lease release schedules retired-generation reaping without requiring an unrelated subsequent user request.
 7. Verify a caller timeout does not falsely mark an underlying process/GPU/remote operation as stopped; cover the FCP-08 cancellation path separately.
 8. Verify Native/Builtin/Resource/Remote providers require no new admission implementation and retain their existing invocation behavior.
+
+
+
+### 12.9 Exact-generation admission API and implementation contract
+
+The first implementation should expose one narrow BSH-internal operation:
+
+```rust
+pub(crate) fn acquire_generation_request(
+    &self,
+    generation_id: ferris_sdk::GenerationId,
+) -> Result<GenerationRequestPin, PublicationError>;
+```
+
+The exact return type is host-owned and MUST NOT leak into `capability` or `ferris-sdk`. It may wrap `GenerationRequestLease` and the publication root's retired-queue handle.
+
+#### Lookup and admission
+
+The implementation MUST perform the following sequence:
+
+```rust
+let current = read(&self.current);
+let candidate = current
+    .generations
+    .get(&generation_id)
+    .ok_or(PublicationError::GenerationNotFound(generation_id))?;
+
+let lease = candidate
+    .generation
+    .try_acquire_request()
+    .map_err(PublicationError::GenerationAdmission)?;
+
+Ok(GenerationRequestPin::new(lease, Arc::clone(&self.retired)))
+```
+
+This is a contract sketch, not a requirement to expose the candidate reference. The read guard MUST remain alive through `try_acquire_request()`. Do not call `snapshot()` first and acquire the lease later: that would split lookup from admission and reintroduce the publication race.
+
+The generation map key is the exact activation identity. The current `GenerationId` is a UUID allocated for each activation, while `PreparedBshContributions` currently stores that `Generation` directly. The first implementation MUST verify that the map key equals `candidate.generation.id()` (an invariant check) and MUST NOT resolve an old adapter by `ExtensionId` alone. A future explicit `ExtensionInstanceId` / `ContributionOwner` can strengthen ownership modeling, but is not a prerequisite for this exact-generation gate and must not be invented as an already-existing API.
+
+The writer-side ordering already present in `publish_batch`, `replace_all_batch` and `retire` is the other half of the proof: those operations take the write lock, close admission on removed generations and replace the snapshot before releasing the lock. Thus the reader-side lookup and lease acquisition are atomic relative to retirement.
+
+#### Pin wrapper and retired reaping
+
+A host-owned `GenerationRequestPin` SHOULD be non-Clone and own exactly one `GenerationRequestLease`. If cloneable sharing is later needed, expose explicit shared semantics rather than silently creating multiple logical request pins.
+
+The wrapper should retain a clone of the root's retired-queue handle. Its `Drop` implementation must release the generation lease before retrying the retired queue. Since Rust drops struct fields after the `Drop::drop` body, the implementation cannot simply call the reaper from `Drop` and expect the lease field to have been released. One safe synchronous shape is an `Option<GenerationRequestLease>`: take and drop the lease explicitly, then call the queue-only reaper. The queue reaper must remain bounded, must not invoke extension code, and must not perform asynchronous runtime shutdown while holding the queue mutex.
+
+If implementation review shows that final candidate destruction can run expensive or extension-controlled destructors, replace synchronous reaping with a host-owned bounded scheduling signal. Do not move arbitrary cleanup into `Drop`.
+
+#### Error mapping
+
+The publication layer should preserve typed errors:
+
+- Missing exact generation: `PublicationError::GenerationNotFound`.
+- Present generation but admission closed/revoked: `PublicationError::GenerationAdmission`.
+- Internal key/candidate identity mismatch: invariant violation, surfaced as an internal publication error and logged with both identities; never fall back to ExtensionId lookup.
+
+The Ferris Capability Adapter should map missing/closed admission to a stable Capability-level unavailable/retired error. It should not expose Ferris internals to callers or silently retry against a replacement generation.
+
+#### Cancellation and pin lifetime
+
+The pin is held across the complete adapter operation, not merely until dispatch is accepted. It may be released only after the provider operation is terminal and all cleanup required by its execution contract is complete.
+
+The current Workspace deadline wrapper drops the provider future on timeout. Consequently, the adapter MUST NOT claim that an arbitrary external process, GPU job or remote request has stopped merely because its Rust future was dropped. FCP-08 must provide invocation-correlated cancellation and a cleanup/drain contract. Until that work lands, production use of long-running Ferris providers is blocked; short operations must still document whether dropping their future guarantees underlying work termination.
+
+#### FCP-04.1 acceptance criteria
+
+1. Exact-generation acquisition succeeds for a currently published, open generation.
+2. Acquisition fails after exact-generation retirement, even if a replacement has the same ExtensionId.
+3. Acquisition of one generation does not increment request counts for unrelated generations.
+4. A concurrent retire/replace is linearized against acquisition by the publication RwLock: the result is either a valid pre-retirement pin or a typed rejection, never an unpinned accepted request.
+5. An unrelated publication revision change leaves a still-published generation admissible.
+6. A pin is released exactly once; the retired queue is retried after that release.
+7. No extension callback, async shutdown or unbounded work runs under the publication lock or retired-queue mutex.
+8. No public `CapabilityProvider`, `WorkspaceRuntime` or `ferris-sdk` API changes are required for this step.
+9. Tests cover lock ordering with barriers/channels rather than relying on sleeps or probabilistic stress alone.
