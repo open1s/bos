@@ -164,9 +164,13 @@ The adapter belongs in the BSH integration layer (near `crates/bsh/src/extension
 
 Keep these identities distinct:
 
-- **ExtensionId:** package identity, stable across versions.
-- **GenerationId:** one exact activation attempt.
-- **ProviderId:** one provider instance in the Capability System. For Ferris, derive a stable provider namespace from the extension identity and activation scope, while retaining GenerationId as private ownership metadata.
+- **ExtensionId:** stable package identity, independent of host and activation.
+- **ExtensionInstanceId:** one activation scope for an ExtensionId (for example, one host/workspace/session instance). Multiple instances may exist when the platform explicitly supports multiple scopes.
+- **GenerationId:** one immutable activation attempt belonging to exactly one ExtensionInstanceId. It is never reused after failure, disposal, restart or retry.
+- **ContributionOwner:** exact generation-scoped owner token; revocation compares this owner and never only an ExtensionId or public contribution ID.
+- **ProviderId:** stable provider identity within an ExtensionInstanceId namespace. It must not encode GenerationId as its stable public identity; the exact GenerationId remains private ownership/admission metadata.
+
+The ownership hierarchy is ExtensionId -> ExtensionInstanceId -> GenerationId -> ContributionOwner -> ProviderId -> CapabilityId -> InvocationId. RuntimeProcessId remains a separate shared-process identity and must not be confused with ExtensionInstanceId or GenerationId.
 - **CapabilityId:** the stable operation identity understood by the Capability System, e.g. `ai.video.generate`.
 - **ModelId:** a model offered by a provider, e.g. `vendor/video-model-v2`; it is an input/selection attribute, not a new capability ID.
 - **InvocationId:** one execution attempt.
@@ -298,17 +302,21 @@ struct FerrisCapabilityProvider {
 
 This is illustrative, not a required concrete layout.
 
-The adapter implements the existing `capability::CapabilityProvider`:
+The adapter implements the existing `capability::CapabilityProvider` and is prepared as part of the owning `PreparedBshContributions` candidate. Its registration is not published independently of the Ferris generation or other BSH contributions.
 
-- `id()`: return the stable ProviderId.
+- `id()`: return the stable ProviderId scoped by ExtensionInstanceId.
 - `kind()`: return `ProviderKind::Ferris`.
 - `describe()`: return the validated, generation-owned descriptors.
-- `activate()/deactivate()`: coordinate provider activation with the owning Ferris activation, without double-starting or shutting down a shared runtime handle.
+- `activate()/deactivate()`: manage only provider-local resources within a clearly defined ownership scope; they MUST NOT start, stop or dispose the Ferris Generation or its RuntimeHandle.
 - `invoke()`: acquire a `GenerationRequestLease`, validate the capability and operation, create a Ferris invocation context, dispatch to the owning runtime and hold the lease until terminal completion.
 - `cancel()`: resolve the invocation to its exact generation/runtime handle and forward cancellation to that invocation, not to the whole extension process.
 - `health()`: combine runtime health and provider-specific readiness without exposing secrets.
 
-The BSH contribution sink attaches a provider-registration lease to the same Ferris activation that owns the runtime. The lease owns the catalogue registration token and any provider-specific cleanup handles. Unload revokes that exact generation's registration; it must never remove a newer generation's registration by matching only ExtensionId or CapabilityId.
+The BSH contribution sink attaches a provider-registration lease to the exact ContributionOwner (ExtensionInstanceId + GenerationId). The lease owns the catalogue projection token and any provider-specific cleanup handles. Unload revokes that exact generation's registration; it must never remove a newer generation's registration by matching only ExtensionId or CapabilityId.
+
+**Publication authority:** the provider entry MUST be included in the same immutable `PublishedContributionSnapshot`/catalog revision that publishes the generation's Agent, command, panel and other Ferris contributions. Prepare constructs and validates the provider entry privately. Commit publishes all projections through the existing single publication root and one pointer swap. Abort discards only candidate-owned entries. Do not independently mutate `capability::Catalogue` before or after that swap, and do not introduce a second provider registry with its own visibility or retirement authority. The Capability Catalogue/Assembly/Workspace APIs remain the semantic discovery and execution interfaces, but their BSH-facing view must be derived from the same published snapshot/revision.
+
+The request view that selects a capability MUST pin that same snapshot revision and acquire the exact `GenerationRequestLease` before dispatch. Provider lookup followed by a second unpinned generation lookup is forbidden.
 
 **Request admission sequence:**
 
@@ -704,3 +712,77 @@ Each story is scoped to no more than three working days. Dependencies are intent
 9. **Do not add one Ferris RuntimeKind or one core crate per model modality.**
 
 The intended result is that a third-party developer can ship a Ferris extension that provides image generation, video understanding, 3D reconstruction or any other typed capability, while BSH Core remains independent of the vendor, model architecture and inference framework.
+
+
+## 12. Normative integration constraints (architecture alignment)
+
+This section makes the integration with the Contribution Catalog and Generation Lifecycle Contract explicit. If an illustrative API elsewhere in this RFC appears to conflict with these constraints, this section and the two related contracts take precedence.
+
+### 12.1 One publication authority
+
+A Ferris capability provider is a generation-owned executable contribution, not an independently published service registration.
+
+- The candidate provider descriptor, adapter/dispatch handle and ownership metadata are prepared inside the same `PreparedBshContributions` candidate as the generation's other contributions.
+- The BSH `PublishedContributionRoot` (the implementation of the Contribution Catalog publication boundary) is the single publication authority. Its immutable snapshot must contain the capability-provider projection alongside Agent, command, panel and other projections.
+- A successful commit makes all of those projections visible at one publication revision and one linearization point.
+- The Capability Catalogue, Assembly and Workspace remain the public capability semantics and execution APIs. Their BSH-facing catalogue/provider view must be derived from the committed publication snapshot; they must not maintain a separately mutable Ferris registration authority.
+- Candidate validation, duplicate detection and policy checks happen before publication. No extension code, provider activation callback, process I/O or GUI work runs inside the publication critical section.
+- Abort and retirement use the exact ContributionOwner. An old generation must never remove a replacement provider sharing the same public ProviderId or CapabilityId.
+
+This is an integration requirement, not a mandate to place all Capability System internals in ferris-core. The adapter and projection remain in the BSH integration layer.
+
+### 12.2 Identity and scope
+
+The RFC adopts the identity model in the Ferris Generation Lifecycle Contract and Contribution Catalog:
+
+| Identity | Meaning in capability integration |
+|---|---|
+| ExtensionId | Package identity |
+| ExtensionInstanceId | One host/workspace/session activation scope |
+| GenerationId | Exact immutable activation attempt |
+| ContributionOwner | Exact ExtensionInstanceId + GenerationId owner token |
+| ProviderId | Stable provider identity within an ExtensionInstanceId namespace |
+| CapabilityId | Public capability/operation identity |
+| InvocationId | One execution attempt, unique within the host/federation correlation domain |
+| RuntimeHandle | Generation-scoped execution endpoint |
+| RuntimeProcessId | Optional shared process identity; not a generation identity |
+
+ProviderId stability must not cause generation ownership to be lost. A new generation may publish a replacement with the same ProviderId, but the dispatch entry and request pin always resolve to the exact GenerationId in the pinned publication snapshot.
+
+### 12.3 Workspace lifecycle is not Ferris generation lifecycle
+
+`WorkspaceLifecycle` and Ferris `Generation` have different owners and different purposes.
+
+- Ferris Generation owns extension activation, RuntimeHandle, contributed provider registrations and generation-scoped resources.
+- WorkspaceLifecycle owns workspace admission, workspace concurrency budgets, dependency activation order and workspace-scoped resources.
+- A Workspace may use a provider without owning the provider's Ferris RuntimeHandle.
+- `WorkspaceLifecycle::shutdown()` MUST NOT shut down a Ferris Generation merely because one Workspace stopped using it.
+- `CapabilityProvider::activate()/deactivate()` MUST NOT be interpreted as Ferris Generation start/stop. For a shared Ferris adapter, these hooks may manage only provider-local resources with explicit ownership/ref-count semantics, or be no-ops where activation is already governed by Ferris.
+- If provider-specific resources are allocated per Workspace, represent them with a workspace-scoped lease/reference. Release that lease when the Workspace stops; retire the provider/runtime only when the owning Ferris Generation is retired and its admitted calls have drained.
+- If a provider is shared by multiple Workspaces, stopping or suspending one Workspace must not disrupt calls admitted by another Workspace.
+
+The implementation must add conformance tests for two Workspaces using one Ferris provider, shutting down either Workspace independently, and replacing the owning Generation while both have in-flight calls.
+
+### 12.4 Invocation pinning and cancellation
+
+Capability selection, publication revision acquisition and GenerationRequestLease acquisition form one admission operation. The invocation retains the exact generation pin until its terminal outcome and provider cleanup policy are complete.
+
+Cancellation and deadline expiry must be observed during execution, forwarded to the exact provider InvocationId, and treated as a request to stop underlying work—not merely as dropping the caller's Future. Provider cancellation is idempotent. The host emits exactly one terminal outcome and records whether underlying work actually stopped, remains uncertain, or exceeded the cleanup deadline. A provider that cannot stop underlying vendor/GPU work must declare that limitation and remain subject to host quotas and admission policy.
+
+### 12.5 Artifact custody and lifecycle independence
+
+The shared Artifact contract is the single semantic contract for local Capability outputs, Ferris provider inputs/outputs and Federation transfers. Existing Federation artifact storage/cleanup may remain a backend or custody implementation, but it must not create a second incompatible ArtifactRef identity or authorization model.
+
+Artifact lifetime is independent from ExtensionInstanceId and GenerationId lifetime. Retiring an extension generation must not automatically invalidate an artifact already committed to user/workspace custody. Artifact retention, deletion and access are governed by explicit artifact owner, principal/workspace grants, retention policy and provenance. Remote references identify custody node plus opaque ArtifactId; discovery visibility does not grant artifact read permission.
+
+### 12.6 Required implementation gates
+
+Before implementing FCP-04/FCP-05 provider registration, the implementation plan must include:
+
+1. Extend `PreparedBshContributions` and `PublishedContributionSnapshot` with the capability-provider projection.
+2. Make provider discovery/dispatch resolve from the pinned publication revision.
+3. Add ExtensionInstanceId and exact ContributionOwner to provider registration and invocation metadata.
+4. Define workspace-scoped provider use/activation leases without transferring Ferris RuntimeHandle ownership.
+5. Add failure-injection tests for prepare/commit/abort, stale-generation retirement, and multi-Workspace use.
+
+FCP-01 through FCP-03 may proceed independently where they do not assume a conflicting publication API. FCP-04 and FCP-05 are blocked on these integration gates.
