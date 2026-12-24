@@ -786,3 +786,99 @@ Before implementing FCP-04/FCP-05 provider registration, the implementation plan
 5. Add failure-injection tests for prepare/commit/abort, stale-generation retirement, and multi-Workspace use.
 
 FCP-01 through FCP-03 may proceed independently where they do not assume a conflicting publication API. FCP-04 and FCP-05 are blocked on these integration gates.
+
+
+### 12.7 Capability Catalogue projection and Workspace admission
+
+This section defines the concrete BSH integration boundary. It intentionally preserves the existing Capability System and its non-Ferris providers.
+
+#### Catalogue is metadata, not a second Ferris publication authority
+
+The current Capability System separates descriptor metadata from executable provider instances:
+
+- `Catalogue` stores capability descriptors and performs descriptor/surface conflict checks.
+- `AssemblyEngine` consumes a Catalogue view to resolve capability bindings.
+- `AssemblyPlan::activate()` receives the executable `CapabilityProvider` instances separately.
+- `WorkspaceRuntime` builds its dispatch table from the resolved composition and provider instances; it does not own or publish the Catalogue.
+
+The BSH integration MUST preserve this separation. It MUST NOT move the entire Capability Catalogue into `PublishedContributionRoot`, replace the existing Native/Builtin registration path, or introduce a second mutable Ferris provider registry.
+
+#### Build a revision-consistent BSH capability view
+
+The BSH integration SHOULD construct a short-lived assembly view from two inputs:
+
+1. The existing Native/Builtin Catalogue and provider instances, using their current registration path.
+2. The Ferris capability-provider projection from exactly one committed `PublishedContributionSnapshot`.
+
+Conceptually:
+
+```rust
+struct BshCapabilityView {
+    publication_revision: u64,
+    catalogue: Catalogue,
+    providers: Vec<Arc<dyn CapabilityProvider>>,
+}
+```
+
+This is illustrative, not an existing API requirement. The implementation may use a different private type if it preserves the invariants below.
+
+Construction rules:
+
+- Clone or otherwise derive a temporary Catalogue view from the existing Native/Builtin Catalogue; do not mutate the shared native Catalogue to publish Ferris entries.
+- Add the validated Ferris descriptors from one `PublishedContributionSnapshot` using the existing Catalogue conflict validation.
+- Combine the unchanged native provider instances with Ferris adapters from that same snapshot.
+- Record the publication revision on the view for diagnostics and consistency assertions.
+- If descriptor insertion, provider identity validation or composition fails, reject the view; do not partially publish it.
+- Do not call extension code, perform process I/O or run asynchronous provider discovery while holding the publication lock. Descriptors and adapters must already be prepared and validated in the candidate.
+- Never resolve a descriptor from revision N and its executable provider from revision N+1.
+
+The temporary view is an assembly input, not a new global registry. Native providers continue to be registered and managed through their existing APIs. Only Ferris-owned entries are sourced from the BSH publication snapshot.
+
+#### Preserve existing non-Ferris providers
+
+The integration MUST be additive:
+
+- Existing Builtin, Resource, Remote and other non-Ferris providers retain their current registration and lifecycle semantics.
+- Existing Catalogue construction and direct Capability System users remain source-compatible unless a separately reviewed API change is required.
+- A duplicate capability ID or surface conflict between native and Ferris descriptors MUST fail candidate preparation or view construction according to the existing Catalogue rules. Ferris publication MUST NOT silently overwrite native entries.
+- Removing or replacing a Ferris contribution MUST remove only entries owned by its exact `ContributionOwner`; it MUST NOT unregister a native provider or a newer Ferris generation that reuses the same public ProviderId.
+- Regression tests MUST prove that native-only workspaces behave identically before and after Ferris capability support is enabled.
+
+#### Pin publication revision and exact generation at invocation admission
+
+A Workspace may outlive the publication revision from which it was assembled. Therefore holding an `Arc<dyn CapabilityProvider>` in its dispatch table is not sufficient permission to start new work on an old generation.
+
+Each Ferris adapter invocation MUST perform an admission operation against the publication authority:
+
+1. Identify the adapter's exact `ExtensionInstanceId`, `GenerationId` and `ContributionOwner`.
+2. Acquire the current publication read-side synchronization.
+3. Confirm that the exact owner/generation is still admitted by the committed publication state.
+4. Acquire a `GenerationRequestLease` for that exact generation before releasing the publication synchronization.
+5. Retain the lease until the invocation reaches its terminal outcome and provider cleanup policy has completed.
+
+The existing aggregate request-acquisition path, which pins every generation in a publication snapshot, MUST NOT be reused for ordinary capability invocations. Capability calls pin only the generation that owns the selected Ferris provider. This prevents an unrelated extension's in-flight call from delaying retirement of every other generation.
+
+The implementation SHOULD add a narrowly scoped exact-generation admission API to the BSH publication/generation integration. It MUST preserve the existing aggregate admission semantics for callers that intentionally require a whole-host request snapshot.
+
+The publication synchronization must linearize generation admission against commit/retirement. A stale Workspace may retain an old adapter object, but after its generation stops admitting requests, a new invocation through that adapter MUST fail with a typed unavailable/retired error. An invocation that acquired its lease before retirement may drain according to the generation lifecycle contract.
+
+#### Workspace activation and shutdown do not own Ferris runtime lifecycle
+
+The existing `CapabilityProvider::activate()/deactivate()` hooks are Workspace lifecycle hooks. For a Ferris adapter they MUST NOT start, stop or dispose the shared Ferris Generation or RuntimeHandle.
+
+If a provider requires per-Workspace resources, the adapter may maintain an explicit Workspace-scoped lease/reference and release only that lease on deactivation. Ferris Generation retirement remains owned by the Ferris Extension Manager and BSH publication lifecycle. A Workspace shutdown MUST NOT interrupt another Workspace using the same Ferris provider.
+
+#### Required conformance tests
+
+At minimum, add tests for:
+
+1. Native-only provider registration and invocation are unchanged.
+2. Native and Ferris descriptors are merged into one temporary view without mutating the native Catalogue.
+3. Duplicate IDs and surface names fail without partial publication.
+4. Descriptor, adapter, owner and publication revision all originate from the same committed snapshot.
+5. A Workspace assembled at revision N cannot start a new invocation on a Ferris generation retired by revision N+1.
+6. An invocation admitted before replacement retains the exact old-generation lease until terminal cleanup.
+7. A capability invocation pins only its owning generation; unrelated generation retirement is not blocked.
+8. Two Workspaces sharing one Ferris provider can independently activate and shut down without stopping the shared generation or disrupting the other Workspace.
+9. Native, Resource and Remote provider regression suites continue to pass.
+
