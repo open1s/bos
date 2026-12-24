@@ -661,6 +661,7 @@ contract is in the [settings spec](docs/bsh-settings-spec.md).
 | [BSH Built-in Tools 2.0](docs/bsh-built-in-tools-2.0.md) | LLM-oriented tool contracts, batch file operations, output budgets and benchmark plan |
 | [Generation policy ADR](docs/rfc/generation-policy.md) | Optional policy round that may shape sampling parameters, with its validation, audit fields and limits |
 | [Tool schema lifecycle](docs/tool-schema-lifecycle.md) · [Context assembly](docs/context-assembly-engine.md) | How a request is compacted step by step, and the target architecture for context providers, provenance and budgets |
+| [Model capability discovery](docs/model-capabilities.md) | Provider-independent context-limit evidence, resolution, typed overrides, cache and request budgets |
 | [Contributor onboarding](ONBOARDING.md) | Set up a development environment |
 | [Settings](docs/bsh-settings-spec.md) · [Terminal policy](docs/bsh-terminal-policy.md) · [Hooks](docs/bsh-hook-system.md) | Subsystem specifications |
 | [BSH release pipeline](docs/bsh-release.md) | Installer artifacts, signing and release workflow |

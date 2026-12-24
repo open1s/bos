@@ -68,6 +68,10 @@ pub(crate) struct Connection {
     pub(crate) input_types: Option<Vec<String>>,
     /// The model's own output cap, when its leaf declares one.
     pub(crate) max_tokens: Option<u32>,
+    /// The model's declared input context window, when its leaf names one.
+    pub(crate) context_window: Option<u32>,
+    /// The model's declared auto-compaction threshold, when its leaf names one.
+    pub(crate) auto_compact_threshold: Option<u32>,
 }
 
 /// Why a turn cannot be sent.
@@ -392,6 +396,9 @@ pub(crate) struct Resolution {
     pub(crate) skills: std::sync::Arc<Vec<DiscoveredSkill>>,
     /// Send-side token ceiling; 0 disables compaction.
     pub(crate) context_budget: usize,
+    /// The token count that starts auto-compaction, when the model declares
+    /// one; absent derives it from `context_budget`.
+    pub(crate) auto_compact_threshold: Option<u32>,
     /// The project's own verification command, when it has one.
     pub(crate) verify_command: Option<String>,
     /// Seconds one LLM request may wait before the loop gives up on it.
@@ -489,7 +496,7 @@ pub(crate) fn resolve_with_catalogue(
     };
 
     // The model node describes the model; the workspace says what it wants here.
-    let (declared_effort, declared_cap) = match &model {
+    let (declared_effort, declared_cap, declared_window, declared_threshold) = match &model {
         ModelChoice::Found {
             reference,
             connection,
@@ -498,8 +505,27 @@ pub(crate) fn resolve_with_catalogue(
                 .lookup(reference)
                 .and_then(|(_, leaf)| leaf.reasoning_effort.clone()),
             connection.max_tokens.filter(|cap| *cap > 0),
+            connection.context_window.filter(|window| *window > 0),
+            connection
+                .auto_compact_threshold
+                .filter(|threshold| *threshold > 0),
         ),
-        _ => (None, None),
+        _ => (None, None, None, None),
+    };
+    // A workspace budget of zero disables compaction outright. Otherwise the
+    // model's declared window and then the id's known family size fill it in,
+    // falling back to the workspace budget for an unrecognised model.
+    let context_budget = if workspace.agent.context_budget == 0 {
+        0
+    } else {
+        declared_window
+            .or_else(|| {
+                model
+                    .connection()
+                    .and_then(|connection| super::context_window::detect(&connection.model))
+            })
+            .map(|window| window as usize)
+            .unwrap_or(workspace.agent.context_budget)
     };
 
     // One permission resolution for this fold. The chip, the policy data and
@@ -595,7 +621,8 @@ pub(crate) fn resolve_with_catalogue(
         },
         skill_sources,
         skills,
-        context_budget: workspace.agent.context_budget,
+        context_budget,
+        auto_compact_threshold: declared_threshold,
         verify_command: workspace.agent.verify_command.clone(),
         llm_timeout_secs: workspace.agent.llm_timeout_secs,
         llm_max_retries: workspace.agent.llm_max_retries,
@@ -860,6 +887,8 @@ fn choose_model(global: &GlobalSettings, session_model: Option<&ModelRef>) -> Mo
                     .or_else(|| global.family_protocol_of(&reference.provider).into()),
                 input_types: leaf.input_types.clone(),
                 max_tokens: leaf.max_tokens,
+                context_window: leaf.context_window,
+                auto_compact_threshold: leaf.auto_compact_threshold,
             },
         },
         None => ModelChoice::Missing { reference },
@@ -1160,6 +1189,68 @@ mcp_servers = [
             Some(2048),
             "the project's own number beats the model's note"
         );
+    }
+
+    /// A recognisable model id supplies its window, a model leaf overrides it,
+    /// a zero workspace budget disables compaction, and an unrecognised model
+    /// falls back to the workspace budget.
+    #[test]
+    fn a_context_window_is_declared_detected_or_overridden() {
+        let mut g = global();
+        g.providers
+            .get_mut("nvidia")
+            .expect("the fixture provider")
+            .models
+            .get_mut("glm")
+            .expect("the fixture model")
+            .model = "nvidia/z-ai/glm-5.3-flash".to_string();
+        assert_eq!(
+            resolve(&g, &workspace(), Some(&entry()), &choice("nvidia", "glm")).context_budget,
+            1_048_576,
+            "the model id's family supplies the window"
+        );
+
+        let unknown =
+            WorkspaceSettings::from_toml("[agent]\ncontext_budget = 65_536\n").expect("parses");
+        g.providers
+            .get_mut("nvidia")
+            .expect("the fixture provider")
+            .models
+            .get_mut("glm")
+            .expect("the fixture model")
+            .model = "local/unknown-model".to_string();
+        assert_eq!(
+            resolve(&g, &unknown, Some(&entry()), &choice("nvidia", "glm")).context_budget,
+            65_536,
+            "an unrecognised model falls back to the workspace budget"
+        );
+        let disabled =
+            WorkspaceSettings::from_toml("[agent]\ncontext_budget = 0\n").expect("parses");
+        assert_eq!(
+            resolve(&g, &disabled, Some(&entry()), &choice("nvidia", "glm")).context_budget,
+            0,
+            "zero workspace budget keeps compaction disabled"
+        );
+
+        g.providers
+            .get_mut("nvidia")
+            .expect("the fixture provider")
+            .models
+            .get_mut("glm")
+            .expect("the fixture model")
+            .context_window = Some(32_768);
+        g.providers
+            .get_mut("nvidia")
+            .expect("the fixture provider")
+            .models
+            .get_mut("glm")
+            .expect("the fixture model")
+            .auto_compact_threshold = Some(20_000);
+        let r = resolve(&g, &workspace(), Some(&entry()), &choice("nvidia", "glm"));
+        assert_eq!(r.context_budget, 32_768);
+        assert_eq!(r.auto_compact_threshold, Some(20_000));
+
+        assert_eq!(r.auto_compact_threshold, Some(20_000));
     }
 
     /// Zero is not an output cap: no provider accepts `max_tokens: 0`, so the

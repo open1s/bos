@@ -76,6 +76,8 @@ pub(crate) fn plugin_provider_node(
                 api_mode: provider.api_mode.clone(),
                 reasoning_effort: model.reasoning_effort.clone(),
                 input_types: model.input_types.clone(),
+                context_window: None,
+                auto_compact_threshold: None,
             },
         );
     }
@@ -719,11 +721,15 @@ fn build_agent_for_session_inner(
     config.api_mode = eff.api_mode.clone();
     config.web_search = false;
     let web_search_on = offers_local_web_search(eff.web_tools_enabled, eff.preset_web_search);
-    let mid_turn_budget = if eff.context_budget == 0 {
-        0
-    } else {
-        config.compaction_input_tokens
-    };
+    // The engine's mid-turn ceiling is the pre-turn trigger, never a wider
+    // window: a turn folds at the model's own threshold and stops before the
+    // prompt outgrows what the window can answer in.
+    let mid_turn_budget = crate::runtime::compaction::trigger_ceiling(
+        eff.context_budget,
+        eff.max_tokens,
+        eff.auto_compact_threshold,
+    )
+    .map_or(0, react::engine::mid_turn_budget);
     let root = workspace_root(&eff).map(|path| path.canonicalize().unwrap_or(path));
     let workspace_tune = root.as_deref().and_then(crate::model_tune::workspace_tune);
     if let Some(tune) = &workspace_tune {
@@ -1684,12 +1690,15 @@ fn provider_api_key(eff: &Effective, vault: &Vault) -> (String, Option<VaultErro
     provider_credential(&eff.provider, eff.api_key_vault.as_deref(), vault)
 }
 
-/// Why the next build would have no credential, if it would have none.
+/// The prompt budget a summarizer request may use: the model's window less the
+/// checkpoint it writes and one message of overhead. This is the digest the
+/// summarizer reads, not the trigger that starts a fold.
 fn compaction_input_tokens(eff: &Effective) -> usize {
     compaction_input_tokens_for(eff.context_budget)
 }
 
-/// The pure budget rule, split out so a test can pin the arithmetic.
+/// The pure budget rule, split out so a test can pin the arithmetic. It leaves
+/// room inside the window for the checkpoint the summarizer writes.
 fn compaction_input_tokens_for(context_budget: usize) -> usize {
     if context_budget == 0 {
         return agent::agent::AgentConfig::default().compaction_input_tokens;
@@ -8522,6 +8531,53 @@ mod tests {
         assert_eq!(compaction_input_tokens_for(0), 24_000);
         // A tiny window keeps a floor rather than a zero request.
         assert_eq!(compaction_input_tokens_for(1_000), 4_096);
+    }
+
+    /// One pressure ceiling drives both folds: the engine's mid-turn budget is
+    /// the pre-turn trigger plus the reserve the engine keeps for its own
+    /// overhead, so a model's threshold is honored mid-turn too and never names
+    /// more prompt than its window can answer.
+    #[test]
+    fn the_mid_turn_budget_folds_at_the_models_trigger() {
+        let mut settings = bare();
+        settings.global.add_provider(
+            "p",
+            "",
+            "https://p.example",
+            &[ModelEntry {
+                context_window: Some(128_000),
+                auto_compact_threshold: Some(60_000),
+                ..ModelEntry::named("m")
+            }],
+        );
+        let choice = SessionChoice {
+            model: Some(crate::settings::global::ModelRef {
+                provider: "p".to_string(),
+                model: "m".to_string(),
+            }),
+            preset: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            react::engine::mid_turn_ceiling(build_for(&settings, &choice).agent.context_budget()),
+            Some(60_000),
+            "the mid-turn fold fires at the model's own threshold"
+        );
+
+        // A threshold past what the window can prompt is clamped to it: four
+        // fifths of 128k, with the answer and one message of overhead kept.
+        settings
+            .global
+            .providers
+            .get_mut("p")
+            .and_then(|provider| provider.models.get_mut("m"))
+            .expect("the model leaf")
+            .auto_compact_threshold = Some(500_000);
+        assert_eq!(
+            react::engine::mid_turn_ceiling(build_for(&settings, &choice).agent.context_budget()),
+            Some(102_400),
+            "a threshold past the window folds where the window's own ceiling is"
+        );
     }
 
     /// The Compact gate answers with the same selection the summarizer uses: a

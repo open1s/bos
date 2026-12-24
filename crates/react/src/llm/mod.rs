@@ -1,5 +1,6 @@
 //! LLM types and client abstraction.
 pub mod ageing;
+pub mod capability;
 pub mod client;
 pub mod response;
 pub mod types;
@@ -19,7 +20,7 @@ pub use response::{
 pub use types::{
     ActionIntent, ApiMode, Binary, BinarySource, ChunkCallback, Content, ContentPart, ContextBlock,
     ContextRole, ContextTrust, HostGuidance, Instruction, LlmContext, LlmError, LlmMessage,
-    LlmRequest, LlmSession, LlmTool, LlmToolKind, Precedence, ProviderRequest,
+    LlmRequest, LlmSession, LlmTool, LlmToolKind, ModelInfo, Precedence, ProviderRequest,
     ProviderRequestSource, ReactContext, ReactSession, ReasoningEffort, ReasoningState, Rule,
     Skill, Stringfy, VendorBuilderError, render_skill_catalog,
 };

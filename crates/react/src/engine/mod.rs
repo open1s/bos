@@ -253,6 +253,12 @@ pub fn mid_turn_ceiling(budget: usize) -> Option<usize> {
     (budget > MID_TURN_FIXED_RESERVE).then(|| budget - MID_TURN_FIXED_RESERVE)
 }
 
+/// The `with_context_budget` value whose mid-turn ceiling is `ceiling`, so a
+/// host can fold at the same prompt pressure before and during a turn.
+pub fn mid_turn_budget(ceiling: usize) -> usize {
+    ceiling.saturating_add(MID_TURN_FIXED_RESERVE)
+}
+
 /// The ReAct loop: LLM calls, tool execution, skills, telemetry, and resilience.
 pub struct ReActEngine<A: ReActApp> {
     llm: Box<dyn LlmClient<A::Session, A::Context> + Send + Sync>,
@@ -2263,7 +2269,7 @@ impl<A: ReActApp> ReActEngine<A> {
 mod repeat_guard_tests {
     use super::{
         MID_TURN_FIXED_RESERVE, REPEAT_FAILURE_LIMIT, RepeatedFailure, TOOL_RESULT_CAP,
-        failure_signature, mid_turn_ceiling,
+        failure_signature, mid_turn_budget, mid_turn_ceiling,
     };
     use crate::tool::result::cap_text as cap_tool_result;
 
@@ -2320,6 +2326,11 @@ mod repeat_guard_tests {
             mid_turn_ceiling(MID_TURN_FIXED_RESERVE + 1),
             Some(1),
             "one token of history room is a real window"
+        );
+        assert_eq!(
+            mid_turn_ceiling(mid_turn_budget(100_000)),
+            Some(100_000),
+            "a host hands its ceiling in and the engine folds at that size"
         );
     }
 

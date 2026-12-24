@@ -912,6 +912,14 @@ pub(crate) struct ModelEntry {
     /// then the coding default - in charge.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) max_tokens: Option<u32>,
+    /// The model's input context window in tokens. Absent uses the workspace
+    /// budget, then the window detected from the model id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) context_window: Option<u32>,
+    /// The token count at which auto-compaction starts for this model.
+    /// Absent derives it from the context window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) auto_compact_threshold: Option<u32>,
     /// The wire protocol; absent uses the engine's own default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) api_mode: Option<String>,

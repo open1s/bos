@@ -16,7 +16,7 @@ serde_yaml = "0.9"
 thiserror = { workspace = true }
 log = "0.4"
 futures = "0.3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
 async-trait = "0.1"
 reqwest = { version = "0.13", features = ["json", "stream"] }
 bytes = "1"
@@ -24,6 +24,7 @@ tokio-stream = "0.1"
 async-stream = { workspace = true }
 dashmap = {workspace = true}
 uuid = {workspace = true}
+chrono = { workspace = true }
 qserde = { path = "../qserde" }
 bus = { workspace = true }
 

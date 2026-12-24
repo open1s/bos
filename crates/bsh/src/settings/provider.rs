@@ -204,6 +204,12 @@ fn keep_first(entry: &mut ModelEntry, arrival: &ModelEntry) {
     if entry.max_tokens.is_none() {
         entry.max_tokens = arrival.max_tokens;
     }
+    if entry.context_window.is_none() {
+        entry.context_window = arrival.context_window;
+    }
+    if entry.auto_compact_threshold.is_none() {
+        entry.auto_compact_threshold = arrival.auto_compact_threshold;
+    }
     if entry.api_mode.is_none() {
         entry.api_mode = arrival.api_mode.clone();
     }
@@ -515,6 +521,10 @@ impl GlobalSettings {
         leaf: &ModelEntry,
     ) -> Result<(), ProviderRefusal> {
         let mut next = leaf.clone();
+        next.context_window = next.context_window.filter(|window| *window > 0);
+        next.auto_compact_threshold = next
+            .auto_compact_threshold
+            .filter(|threshold| *threshold > 0);
         let taken = self.other_model_ids(provider, nickname);
         if let Some(refusal) = model_id_refusal(&next, &taken) {
             return Err(refusal);

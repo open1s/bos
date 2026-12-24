@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod capability;
+pub(crate) mod context_window;
 pub(crate) mod edit;
 pub(crate) mod global;
 pub(crate) mod mcp;
@@ -154,6 +156,9 @@ pub(crate) struct Effective {
     pub(crate) skills: std::sync::Arc<Vec<resolve::DiscoveredSkill>>,
     /// Send-side token ceiling.
     pub(crate) context_budget: usize,
+    /// The token count that starts auto-compaction, when the model declares
+    /// one; absent derives it from `context_budget`.
+    pub(crate) auto_compact_threshold: Option<usize>,
     /// The project's own verification command, when it has one.
     pub(crate) verify_command: Option<String>,
     /// Seconds one LLM request may wait before the loop gives up on it.
@@ -791,6 +796,9 @@ impl Settings {
             skill_sources: resolution.skill_sources.clone(),
             skills: resolution.skills.clone(),
             context_budget: resolution.context_budget,
+            auto_compact_threshold: resolution
+                .auto_compact_threshold
+                .map(|threshold| threshold as usize),
             verify_command: resolution.verify_command.clone(),
             llm_timeout_secs: resolution.llm_timeout_secs,
             llm_max_retries: resolution.llm_max_retries,

@@ -29,6 +29,15 @@ pub trait ReactSession {
     }
 }
 
+/// One model entry a provider's GET /models response describes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    /// The model identifier the provider accepts on requests.
+    pub id: String,
+    /// The model's input context window, when the provider names one.
+    pub context_window: Option<u32>,
+}
+
 // Multimodal Content Types (for images, audio in chat messages)
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

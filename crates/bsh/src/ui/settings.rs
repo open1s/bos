@@ -1,7 +1,9 @@
 //! The settings dialog.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputContentType, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Input, InputContentType, InputEvent, InputState, Textarea, TextareaState,
+};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
@@ -209,9 +211,12 @@ impl SettingsInputs {
     pub(crate) fn sync(&self, settings: &Settings, window: &mut Window, cx: &mut Context<Shell>) {
         let effective = settings.effective();
         set(&self.system_prompt, effective.system_prompt, window, cx);
+        // The STORED budget, not the resolved one: the resolved value may be
+        // auto-detected from the model, and echoing it here would persist it
+        // into this workspace when any other field is saved.
         set(
             &self.budget,
-            effective.context_budget.to_string(),
+            settings.workspace.agent.context_budget.to_string(),
             window,
             cx,
         );
@@ -520,6 +525,8 @@ pub(crate) fn load_provider_into_form(
     let lang = shell.state.lang;
     let id_hint = crate::i18n::tr(lang, "settings.modelId");
     let name_hint = crate::i18n::tr(lang, "settings.providerDisplayName");
+    let context_hint = crate::i18n::tr(lang, "settings.models.contextWindowPlaceholder");
+    let threshold_hint = crate::i18n::tr(lang, "settings.models.autoCompactThresholdPlaceholder");
     shell.model_rows = provider
         .models
         .iter()
@@ -536,9 +543,38 @@ pub(crate) fn load_provider_into_form(
                 state.set_value(entry.name.clone().unwrap_or_default(), window, cx);
                 state
             }),
+            context_window: cx.new(|cx| {
+                let mut state = InputState::new(window, cx)
+                    .placeholder(context_hint.clone())
+                    .validate(digits_only);
+                state.set_value(
+                    entry
+                        .context_window
+                        .map(|value| value.to_string())
+                        .unwrap_or_default(),
+                    window,
+                    cx,
+                );
+                state
+            }),
+            auto_compact_threshold: cx.new(|cx| {
+                let mut state = InputState::new(window, cx)
+                    .placeholder(threshold_hint.clone())
+                    .validate(digits_only);
+                state.set_value(
+                    entry
+                        .auto_compact_threshold
+                        .map(|value| value.to_string())
+                        .unwrap_or_default(),
+                    window,
+                    cx,
+                );
+                state
+            }),
             open: false,
         })
         .collect();
+    shell.watch_model_rows(window, cx);
     set_value(&shell.new_model_id, String::new(), window, cx);
     set_value(&shell.new_model_name, String::new(), window, cx);
     shell.catalogue_choice = None;
@@ -554,6 +590,12 @@ fn set_value(
     cx: &mut Context<Shell>,
 ) {
     input.update(cx, |state, cx| state.set_value(value, window, cx));
+}
+
+/// The model capacity fields take a plain count of tokens: a letter is refused
+/// as it is typed or pasted, not only when the form saves.
+fn digits_only(text: &str, _cx: &mut App) -> bool {
+    text.chars().all(|character| character.is_ascii_digit())
 }
 
 /// Replace a multiline editor's value.
@@ -5758,6 +5800,31 @@ impl Shell {
             )
             .into_any_element()
     }
+    /// Watch the open model rows' engines: the resolved context length the
+    /// row reports is derived from what is typed, so a keystroke repaints it.
+    pub(crate) fn watch_model_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model_row_subs.clear();
+        let inputs: Vec<Entity<InputState>> = self
+            .model_rows
+            .iter()
+            .flat_map(|row| [row.id.clone(), row.context_window.clone()])
+            .collect();
+        for input in inputs {
+            self.model_row_subs.push(cx.subscribe_in(
+                &input,
+                window,
+                |_this: &mut Self,
+                 _state: &Entity<InputState>,
+                 event: &InputEvent,
+                 _window: &mut Window,
+                 cx: &mut Context<Self>| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+    }
     /// Commit the editor: the connection it holds, then every model leaf.
     pub(crate) fn apply_provider_edit(
         &mut self,
@@ -5784,17 +5851,50 @@ impl Shell {
             cx.notify();
             return;
         }
-        let rows: Vec<(String, crate::settings::global::ModelEntry)> = self
-            .model_rows
-            .iter()
-            .map(|row| {
-                let display = row.name.read(cx).value().trim().to_string();
-                let mut leaf = row.entry.clone();
-                leaf.model = row.id.read(cx).value().trim().to_string();
-                leaf.name = (!display.is_empty()).then_some(display);
-                (row.key.clone(), leaf)
-            })
-            .collect();
+        let mut rows: Vec<(String, crate::settings::global::ModelEntry)> =
+            Vec::with_capacity(self.model_rows.len());
+        for row in &self.model_rows {
+            let display = row.name.read(cx).value().trim().to_string();
+            let mut leaf = row.entry.clone();
+            leaf.model = row.id.read(cx).value().trim().to_string();
+            leaf.name = (!display.is_empty()).then_some(display);
+            let context = row.context_window.read(cx).value().trim().to_string();
+            if context.is_empty() {
+                leaf.context_window = None;
+            } else {
+                match parse_capacity(&context) {
+                    Some(value) if value > 0 && value <= u32::MAX as usize => {
+                        leaf.context_window = Some(value as u32);
+                    }
+                    _ => {
+                        self.state.provider_refusal = Some("settings.models.modelContextInvalid");
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            let threshold = row
+                .auto_compact_threshold
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            if threshold.is_empty() {
+                leaf.auto_compact_threshold = None;
+            } else {
+                match parse_capacity(&threshold) {
+                    Some(value) if value > 0 && value <= u32::MAX as usize => {
+                        leaf.auto_compact_threshold = Some(value as u32);
+                    }
+                    _ => {
+                        self.state.provider_refusal = Some("settings.models.modelThresholdInvalid");
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            rows.push((row.key.clone(), leaf));
+        }
         self.state.provider_refusal = None;
         for (key, leaf) in rows {
             if let Err(refusal) = self.state.update_model(id, &key, &leaf) {
@@ -6001,6 +6101,9 @@ impl Shell {
         let lang = self.state.lang;
         let id_hint = crate::i18n::tr(lang, "settings.modelId");
         let name_hint = crate::i18n::tr(lang, "settings.providerDisplayName");
+        let context_hint = crate::i18n::tr(lang, "settings.models.contextWindowPlaceholder");
+        let threshold_hint =
+            crate::i18n::tr(lang, "settings.models.autoCompactThresholdPlaceholder");
         self.model_rows = provider
             .models
             .iter()
@@ -6009,6 +6112,16 @@ impl Shell {
                 entry: entry.clone(),
                 id: cx.new(|cx| InputState::new(window, cx).placeholder(id_hint.clone())),
                 name: cx.new(|cx| InputState::new(window, cx).placeholder(name_hint.clone())),
+                context_window: cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(context_hint.clone())
+                        .validate(digits_only)
+                }),
+                auto_compact_threshold: cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(threshold_hint.clone())
+                        .validate(digits_only)
+                }),
                 open: false,
             })
             .collect();
@@ -6020,7 +6133,26 @@ impl Shell {
                 window,
                 cx,
             );
+            set_value(
+                &row.context_window,
+                entry
+                    .context_window
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+            set_value(
+                &row.auto_compact_threshold,
+                entry
+                    .auto_compact_threshold
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
         }
+        self.watch_model_rows(window, cx);
         cx.notify();
     }
 
@@ -6198,6 +6330,8 @@ impl Shell {
                 cx.notify();
             }))
             .into_any_element();
+        let context_input = row.context_window.clone();
+        let threshold_input = row.auto_compact_threshold.clone();
         let owned = id.to_string();
         let key = row.key.clone();
         let leaf = key.clone();
@@ -6247,10 +6381,126 @@ impl Shell {
                         .gap(px(8.0))
                         .px(px(8.0))
                         .pb(px(8.0))
-                        .child(self.model_input_types(id, &leaf, index, cx)),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .child(self.model_input_types(id, &leaf, index, cx))
+                                .child(self.model_context_readout(index, cx)),
+                        )
+                        .child(self.model_capacity_field(
+                            &context_input,
+                            "settings.models.contextWindow",
+                            "model-row-context",
+                            index,
+                        ))
+                        .child(self.model_capacity_field(
+                            &threshold_input,
+                            "settings.models.autoCompactThreshold",
+                            "model-row-threshold",
+                            index,
+                        )),
                 )
             });
         entry.into_any_element()
+    }
+
+    /// The context length one model row resolves to, on the line its input
+    /// types share: the typed window, else what the id's family implies, else
+    /// the fact that nothing knows. It reads the engines, not the saved leaf,
+    /// so the number follows the row as it is edited.
+    fn model_context_readout(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let lang = self.state.lang;
+        let Some(row) = self.model_rows.get(index) else {
+            return div().into_any_element();
+        };
+        let typed = row.context_window.read(cx).value().trim().to_string();
+        let declared = parse_capacity(&typed).filter(|window| *window > 0);
+        let model = row.id.read(cx).value().trim().to_string();
+        let detected = crate::settings::context_window::detect(&model);
+        let readout = div()
+            .flex()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(txt(
+                lang.tr("settings.models.contextLength"),
+                12.0,
+                theme::faint(),
+            ))
+            .child(match (declared, detected) {
+                (Some(window), _) => {
+                    let value = crate::runtime::format::exact_tokens(window as u64);
+                    txt(value.clone(), 12.0, theme::muted())
+                        .debug_selector(move || format!("model-row-context-set-{index}-{value}"))
+                        .into_any_element()
+                }
+                (None, Some(window)) => {
+                    let value = crate::runtime::format::exact_tokens(window as u64);
+                    txt(
+                        format!(
+                            "{value} · {}",
+                            lang.tr("settings.models.contextLengthDetected")
+                        ),
+                        12.0,
+                        theme::muted(),
+                    )
+                    .debug_selector(move || format!("model-row-context-detected-{index}-{window}"))
+                    .into_any_element()
+                }
+                (None, None) => txt(
+                    lang.tr("settings.models.contextLengthUnknown"),
+                    12.0,
+                    theme::muted(),
+                )
+                .debug_selector(move || format!("model-row-context-unknown-{index}"))
+                .into_any_element(),
+            });
+        readout.into_any_element()
+    }
+
+    /// One numeric model option inside the advanced part of a model row.
+    fn model_capacity_field(
+        &self,
+        input: &Entity<InputState>,
+        label: &'static str,
+        selector: &'static str,
+        index: usize,
+    ) -> AnyElement {
+        let lang = self.state.lang;
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w(px(150.0))
+                    .flex_none()
+                    .child(txt(lang.tr(label), 12.0, theme::faint())),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(hairline_all(
+                        Input::new(input)
+                            .id(SharedString::from(format!("{selector}-{index}")))
+                            .appearance(false)
+                            .w_full()
+                            .h(px(34.0))
+                            .rounded(px(10.0))
+                            .bg(rgb(theme::page()))
+                            .border_color(rgb(theme::border_soft()))
+                            .px(px(10.0)),
+                    ))
+                    .debug_selector(move || format!("{selector}-{index}")),
+            )
+            .into_any_element()
     }
 
     /// The declared input types of one model, as the reference's

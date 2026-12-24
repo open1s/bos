@@ -8,7 +8,7 @@ use std::pin::Pin;
 use async_trait::async_trait;
 
 use super::response::{LlmResponseResult, TokenStream};
-use super::types::{LlmError, LlmRequest, ReactContext, ReactSession};
+use super::types::{LlmError, LlmRequest, ModelInfo, ReactContext, ReactSession};
 
 /// A boxed future resolving to an LLM response.
 pub type LlmResponseResultFuture<'a> = Pin<Box<dyn Future<Output = LlmResponseResult> + Send + 'a>>;
@@ -54,5 +54,18 @@ pub trait LlmClient<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext
         Err(LlmError::Other(
             "this vendor does not implement GET /models".to_string(),
         ))
+    }
+    /// List the models the provider offers, with any context window the
+    /// response names. Vendors that parse the metadata override this.
+    async fn list_model_info(&self) -> Result<Vec<ModelInfo>, LlmError> {
+        Ok(self
+            .list_models()
+            .await?
+            .into_iter()
+            .map(|id| ModelInfo {
+                id,
+                context_window: None,
+            })
+            .collect())
     }
 }

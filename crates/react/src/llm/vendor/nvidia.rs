@@ -3,8 +3,8 @@
 use async_trait::async_trait;
 
 use crate::llm::{
-    LlmClient, LlmError, LlmRequest, LlmResponseResult, ReactContext, ReactSession, TokenStream,
-    VendorBuilderError,
+    LlmClient, LlmError, LlmRequest, LlmResponseResult, ModelInfo, ReactContext, ReactSession,
+    TokenStream, VendorBuilderError,
 };
 
 use super::OpenAiVendor;
@@ -49,6 +49,9 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmClient<S, 
 {
     async fn list_models(&self) -> Result<Vec<String>, LlmError> {
         LlmClient::<S, C>::list_models(&self.inner).await
+    }
+    async fn list_model_info(&self) -> Result<Vec<ModelInfo>, LlmError> {
+        LlmClient::<S, C>::list_model_info(&self.inner).await
     }
     async fn complete(
         &self,

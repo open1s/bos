@@ -2086,6 +2086,7 @@ impl TurnExecutor for AgentExecutor {
             ],
             built.effective.context_budget,
             built.effective.max_tokens,
+            built.effective.auto_compact_threshold,
         );
 
         let text = crate::runtime::turn::turn_text(&context.text, context.config.plan_mode);

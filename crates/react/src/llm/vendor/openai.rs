@@ -14,13 +14,14 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use log::info;
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::sync::mpsc;
 
 use crate::llm::vendor::responses::ResponsesTransport;
 use crate::llm::{
     ApiMode, Content, ContentPart, LlmClient, LlmError, LlmRequest, LlmResponse, LlmResponseResult,
-    ReactContext, ReactSession, ReasoningState, StreamToken, TokenStream, VendorBuilderError,
+    ModelInfo, ReactContext, ReactSession, ReasoningState, StreamToken, TokenStream,
+    VendorBuilderError,
 };
 
 /// How a Chat Completions provider expects reasoning to be replayed inside
@@ -791,8 +792,10 @@ impl OpenAiVendor {
         format!("{}/models", endpoint)
     }
 
-    /// Ask the provider which model identifiers it offers.
-    pub async fn fetch_model_ids(&self) -> Result<Vec<String>, LlmError> {
+    /// Ask the provider which models it offers, with any context window the
+    /// list names (OpenRouter's `context_length`, NVIDIA's `max_input_tokens`,
+    /// and the other spellings providers use).
+    pub async fn fetch_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
         let url = self.models_url();
         let builder = self
             .client
@@ -820,29 +823,79 @@ impl OpenAiVendor {
             .text()
             .await
             .map_err(|e| LlmError::Http(e.to_string()))?;
-        parse_model_ids(&body)
+        parse_models(&body)
+    }
+
+    /// Ask the provider which model identifiers it offers.
+    pub async fn fetch_model_ids(&self) -> Result<Vec<String>, LlmError> {
+        Ok(self
+            .fetch_models()
+            .await?
+            .into_iter()
+            .map(|model| model.id)
+            .collect())
     }
 }
 
-/// One entry of a GET /models response.
-#[derive(Deserialize)]
-struct ModelEntry {
-    /// The identifier the provider accepts as a model.
-    id: String,
+/// Read the models out of a GET /models body. The id is required; a context
+/// window is read from whichever spelling the provider uses.
+fn parse_models(body: &str) -> Result<Vec<ModelInfo>, LlmError> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| LlmError::Parse(e.to_string()))?;
+    let data = parsed
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| LlmError::Parse("expected a model list with a data array".to_string()))?;
+    let mut models = Vec::with_capacity(data.len());
+    for entry in data {
+        let id = entry
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| LlmError::Parse("model entry has no string id".to_string()))?;
+        models.push(ModelInfo {
+            id: id.to_string(),
+            context_window: model_context_window(entry),
+        });
+    }
+    Ok(models)
 }
 
-/// A GET /models response body.
-#[derive(Deserialize)]
-struct ModelListBody {
-    /// The models the provider offers.
-    data: Vec<ModelEntry>,
+/// The context window a model entry declares under any common spelling.
+fn model_context_window(entry: &serde_json::Value) -> Option<u32> {
+    const KEYS: [&str; 6] = [
+        "context_length",
+        "context_window",
+        "max_context_length",
+        "max_input_tokens",
+        "input_token_limit",
+        "max_model_len",
+    ];
+    KEYS.iter()
+        .find_map(|key| entry.get(*key).and_then(positive_u32))
+        .or_else(|| {
+            entry
+                .get("top_provider")
+                .and_then(|provider| provider.get("context_length"))
+                .and_then(positive_u32)
+        })
+}
+
+/// A positive token count held as a JSON number or a numeric string.
+fn positive_u32(value: &serde_json::Value) -> Option<u32> {
+    let count = value
+        .as_u64()
+        .and_then(|count| u32::try_from(count).ok())
+        .or_else(|| value.as_str()?.trim().parse::<u32>().ok())?;
+    (count > 0).then_some(count)
 }
 
 /// Read the model identifiers out of a GET /models body.
+#[cfg(test)]
 fn parse_model_ids(body: &str) -> Result<Vec<String>, LlmError> {
-    let parsed: ModelListBody =
-        serde_json::from_str(body).map_err(|e| LlmError::Parse(e.to_string()))?;
-    Ok(parsed.data.into_iter().map(|entry| entry.id).collect())
+    Ok(parse_models(body)?
+        .into_iter()
+        .map(|model| model.id)
+        .collect())
 }
 
 #[async_trait]
@@ -851,6 +904,9 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmClient<S, 
 {
     async fn list_models(&self) -> Result<Vec<String>, LlmError> {
         self.fetch_model_ids().await
+    }
+    async fn list_model_info(&self) -> Result<Vec<ModelInfo>, LlmError> {
+        self.fetch_models().await
     }
     async fn complete(
         &self,
@@ -1465,6 +1521,9 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmClient<S, 
     async fn list_models(&self) -> Result<Vec<String>, LlmError> {
         LlmClient::<S, C>::list_models(&self.inner).await
     }
+    async fn list_model_info(&self) -> Result<Vec<ModelInfo>, LlmError> {
+        LlmClient::<S, C>::list_model_info(&self.inner).await
+    }
     async fn complete(
         &self,
         persona: Option<String>,
@@ -1774,6 +1833,24 @@ mod tests {
             super::parse_model_ids("not json"),
             Err(crate::llm::LlmError::Parse(_))
         ));
+    }
+
+    /// Providers name the context window under different keys; each one is
+    /// read, and a list without one still yields the identifier.
+    #[test]
+    fn parse_models_reads_the_declared_context_window() {
+        let body = r#"{"data":[
+            {"id":"openai/gpt-4o","context_length":128000},
+            {"id":"nvidia/llama","max_input_tokens":131072},
+            {"id":"nested/model","top_provider":{"context_length":64000}},
+            {"id":"plain/model"}
+        ]}"#;
+        let models = super::parse_models(body).unwrap();
+        assert_eq!(models.len(), 4);
+        assert_eq!(models[0].context_window, Some(128_000));
+        assert_eq!(models[1].context_window, Some(131_072));
+        assert_eq!(models[2].context_window, Some(64_000));
+        assert_eq!(models[3].context_window, None);
     }
 
     /// Both endpoint spellings reach the same path, so a trailing slash does

@@ -279,6 +279,8 @@ impl MarketDownloadProgress {
 pub(crate) struct Shell {
     /// The model list the last successful fetch returned, if any.
     pub(crate) models_fetched: Option<Vec<String>>,
+    /// Context windows the last successful fetch named, keyed by model id.
+    pub(crate) models_fetched_windows: std::collections::BTreeMap<String, u32>,
     /// Whether the last fetch failed, which the pane explains.
     pub(crate) models_fetch_failed: bool,
     /// Whether the last fetch was asked for with no base URL.
@@ -566,6 +568,9 @@ pub(crate) struct Shell {
     /// The model leaves the open provider editor or add card is editing, with
     /// one text engine per row so a keystroke repaints its own row.
     pub(crate) model_rows: Vec<ModelRowEditor>,
+    /// The live subscriptions of those rows: typing a model id or a window
+    /// repaints the row's resolved context length as it goes.
+    pub(crate) model_row_subs: Vec<Subscription>,
     /// The model id the open provider editor is adding.
     pub(crate) new_model_id: Entity<InputState>,
     /// The display name the editor's new model row will take.
@@ -1013,6 +1018,10 @@ pub(crate) struct ModelRowEditor {
     pub(crate) id: Entity<InputState>,
     /// The display-name input.
     pub(crate) name: Entity<InputState>,
+    /// The model's declared context window input.
+    pub(crate) context_window: Entity<InputState>,
+    /// The model's auto-compaction threshold input.
+    pub(crate) auto_compact_threshold: Entity<InputState>,
     /// Whether this row's advanced part is open.
     pub(crate) open: bool,
 }
@@ -2084,6 +2093,7 @@ impl Shell {
             add_key_vault: None,
             add_api_mode: None,
             model_rows: Vec::new(),
+            model_row_subs: Vec::new(),
             new_model_id,
             new_model_name,
             models_advanced_open: false,
@@ -2251,6 +2261,7 @@ impl Shell {
             },
             files: super::right_panel::FilesPane::new(files_new, files_rename, files_note),
             models_fetched: None,
+            models_fetched_windows: std::collections::BTreeMap::new(),
             models_fetch_failed: false,
             models_fetch_needs_base_url: false,
             models_fetching: false,
@@ -2566,22 +2577,18 @@ impl Shell {
             cx.notify();
             return;
         }
-        let model = node
-            .models
-            .values()
-            .find(|leaf| !leaf.model.trim().is_empty())
-            .map(|leaf| leaf.model.trim().to_string())
-            .unwrap_or_default();
         let (api_key, _) = crate::caps::provider_credential(
             provider,
             node.api_key_vault.as_deref(),
             &self.state.vault,
         );
+        let request =
+            crate::settings::capability::list_request(provider, &node, Some(api_key), true);
         let (tx, rx) = async_channel::bounded(1);
         let closer = Self::channel_closer(&rx);
         self.state.runner.rt().spawn(async move {
-            let vendor = react::llm::vendor::OpenAiVendor::new(endpoint, model, api_key);
-            let _ = tx.send(vendor.fetch_model_ids().await).await;
+            let service = crate::settings::capability::service();
+            let _ = tx.send(service.discover(request).await).await;
         });
         self.models_fetch_failed = false;
         self.models_fetch_needs_base_url = false;
@@ -2590,12 +2597,21 @@ impl Shell {
             let outcome = rx.recv().await;
             let _ = this.update(cx, |this, cx| {
                 match outcome {
-                    Ok(Ok(models)) => {
-                        this.models_fetched = Some(models);
+                    Ok(Ok(result)) => {
+                        this.models_fetched_windows =
+                            crate::settings::capability::declared_windows(&result);
+                        this.models_fetched = Some(
+                            result
+                                .models
+                                .into_iter()
+                                .map(|model| model.model_id)
+                                .collect(),
+                        );
                         this.models_selected.clear();
                     }
                     _ => {
                         this.models_fetched = None;
+                        this.models_fetched_windows.clear();
                         this.models_fetch_failed = true;
                     }
                 }
@@ -2622,13 +2638,23 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ids: Vec<String> = self.models_selected.iter().cloned().collect();
+        let ids: Vec<(String, Option<u32>)> = self
+            .models_selected
+            .iter()
+            .map(|id| (id.clone(), self.models_fetched_windows.get(id).copied()))
+            .collect();
         let draft = self.state.draft_mut();
-        for id in ids {
+        for (id, window) in ids {
             let _ = draft.global.add_model(provider, &id, &id, &id, "");
+            if let Some(window) = window
+                && let Some(leaf) = draft.global.model_entry_mut(provider, &id)
+            {
+                leaf.context_window = Some(window);
+            }
         }
         self.models_selected.clear();
         self.models_fetched = None;
+        self.models_fetched_windows.clear();
         self.reload_model_rows(provider, window, cx);
         cx.notify();
     }

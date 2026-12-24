@@ -2286,7 +2286,9 @@ impl AppState {
 
     /// The last turn's prompt size and the context budget behind the meter.
     pub(crate) fn context_figures(&self) -> Option<(u64, u64)> {
-        let budget = self.settings.workspace.agent.context_budget as u64;
+        // The window the model actually resolved, which is what auto-compaction
+        // measures against; the workspace budget is only its last fallback.
+        let budget = self.effective().context_budget as u64;
         let (prompt, _) = self.last_usage()?;
         (budget > 0 && prompt > 0).then_some((prompt, budget))
     }
@@ -3339,6 +3341,7 @@ impl AppState {
             appended,
             budget,
             effective.max_tokens,
+            effective.auto_compact_threshold,
         )
     }
 
@@ -7595,16 +7598,19 @@ mod tests {
         );
     }
 
-    /// The automatic trigger prices the request against the workspace ceiling
-    /// and keeps the reference's 16% tail.
+    /// The automatic trigger prices the request against the model's window and
+    /// keeps the reference's 16% tail.
     #[test]
     fn the_automatic_threshold_prices_the_request_and_keeps_the_reference_tail() {
         use crate::model::ChatMessage;
         let (mut state, id) = goal_state("compact-threshold");
         {
             let session = state.store.session_mut(&id).expect("the session");
-            session.messages = vec![ChatMessage::user("x".repeat(400)), ChatMessage::assistant()];
-            session.messages[1].text = "y".repeat(400);
+            // Two rows of 600_000 characters price at ~150_000 tokens each, so
+            // the request is over four fifths of a 350_000 window.
+            session.messages =
+                vec![ChatMessage::user("x".repeat(600_000)), ChatMessage::assistant()];
+            session.messages[1].text = "y".repeat(600_000);
         }
         let session = state.active_session().expect("the session");
         let transcript = state.request_transcript(session);
@@ -7619,12 +7625,12 @@ mod tests {
             "a request below the ceiling is left alone"
         );
         assert_eq!(
-            state.auto_compaction_retain(&id, &transcript, &[], 100),
-            Some(16),
-            "16% of the ceiling is retained"
+            state.auto_compaction_retain(&id, &transcript, &[], 350_000),
+            Some(56_000),
+            "16% of the window is retained"
         );
         assert!(
-            (100.0 * crate::runtime::compaction::RETAIN_RATIO) as usize == 16,
+            (350_000.0 * crate::runtime::compaction::RETAIN_RATIO) as usize == 56_000,
             "the ratio is the shipped backend's default"
         );
     }

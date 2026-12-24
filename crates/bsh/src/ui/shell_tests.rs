@@ -9210,6 +9210,125 @@ fn the_modern_model_row_keeps_its_chevron_and_delete(cx: &mut TestAppContext) {
     );
 }
 
+/// The open model row reports the context length it resolves to beside its
+/// input types: detected from the id, then whatever the reader types.
+#[gpui::test]
+fn the_model_row_reports_the_context_length_it_resolves(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let state = state_with_turns("model-context-readout", 1);
+        let shell = cx.new(|cx| Shell::build_for_test(window, section_index("models"), state, cx));
+        Harness { shell }
+    });
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+    cx.update(|window, cx| {
+        shell.update(cx, |this, cx| {
+            this.state.draft_mut().global.add_provider(
+                "work",
+                "",
+                "https://work.example",
+                &[crate::settings::global::ModelEntry::named(
+                    "moonshotai/kimi-k3.1-pro",
+                )],
+            );
+            load_provider_into_form(this, "work", window, cx);
+            this.model_rows[0].open = true;
+        })
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("model-row-context-detected-0-1048576")
+            .is_some(),
+        "the row names the window the id's family implies"
+    );
+
+    // A typed window wins over the detected one, and the row follows the field.
+    cx.update(|window, cx| {
+        shell.update(cx, |this, cx| {
+            this.model_rows[0]
+                .context_window
+                .update(cx, |state, cx| state.set_value("32000", window, cx));
+            cx.notify();
+        })
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("model-row-context-set-0-32,000").is_some(),
+        "the typed window is what the row reports"
+    );
+
+    // An id nothing knows, with the field cleared, says so rather than guessing.
+    cx.update(|window, cx| {
+        shell.update(cx, |this, cx| {
+            this.model_rows[0]
+                .context_window
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            this.model_rows[0].id.update(cx, |state, cx| {
+                state.set_value("acme/local-model", window, cx)
+            });
+            cx.notify();
+        })
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("model-row-context-unknown-0").is_some(),
+        "an unrecognised id reads unknown"
+    );
+}
+
+/// The capacity fields take a plain number: a typed letter never lands in
+/// them, so the row cannot hold a value the save would refuse.
+#[gpui::test]
+fn the_model_capacity_fields_take_digits_only(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let state = state_with_turns("model-capacity-digits", 1);
+        let shell = cx.new(|cx| Shell::build_for_test(window, section_index("models"), state, cx));
+        Harness { shell }
+    });
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+    cx.update(|window, cx| {
+        shell.update(cx, |this, cx| {
+            this.state.draft_mut().global.add_provider(
+                "work",
+                "",
+                "https://work.example",
+                &[crate::settings::global::ModelEntry::named(
+                    "acme/local-model",
+                )],
+            );
+            load_provider_into_form(this, "work", window, cx);
+            this.model_rows[0].open = true;
+        })
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    cx.update(|window, cx| {
+        shell.update(cx, |this, cx| {
+            let fields = [
+                this.model_rows[0].context_window.clone(),
+                this.model_rows[0].auto_compact_threshold.clone(),
+            ];
+            for input in fields {
+                input.update(cx, |state, cx| {
+                    gpui_kit::EntityInputHandler::replace_text_in_range(
+                        state, None, "32K", window, cx,
+                    );
+                    assert!(
+                        state.value().is_empty(),
+                        "a letter is refused as it is typed, not only on save: {:?}",
+                        state.value()
+                    );
+                    gpui_kit::EntityInputHandler::replace_text_in_range(
+                        state, None, "32000", window, cx,
+                    );
+                    assert_eq!(state.value().as_ref(), "32000", "digits land");
+                });
+            }
+        })
+    });
+}
+
 /// The vault select still prints `vault: <id>` after a choice: the modernised
 /// control keeps the label's meaning, not only its look.
 #[gpui::test]
