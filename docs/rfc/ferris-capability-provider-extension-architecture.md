@@ -882,3 +882,158 @@ At minimum, add tests for:
 8. Two Workspaces sharing one Ferris provider can independently activate and shut down without stopping the shared generation or disrupting the other Workspace.
 9. Native, Resource and Remote provider regression suites continue to pass.
 
+
+### 12.8 Ferris invocation admission boundary
+
+The first implementation MUST enforce Ferris generation admission inside the BSH Ferris Capability Adapter. It MUST NOT add a generic admission hook to `CapabilityProvider` or `WorkspaceRuntime` in the first implementation.
+
+This decision follows the existing separation of concerns:
+
+- `WorkspaceRuntime` selects a provider from its already-resolved dispatch table and enforces workspace-level budgets.
+- `CapabilityProvider::invoke()` is the existing provider execution boundary.
+- Only the Ferris adapter owns a Ferris `GenerationId` / `ContributionOwner` and therefore only that adapter needs Ferris generation admission.
+- Native, Builtin, Resource and Remote providers do not have Ferris generation ownership and must not acquire a new lifecycle obligation merely to support Ferris.
+
+#### Required admission sequence
+
+A Ferris adapter MUST hold an `Arc<PublishedContributionRoot>` (or an equivalent host-owned admission handle), its exact `ExtensionInstanceId`, `GenerationId` and `ContributionOwner`.
+
+At the beginning of `CapabilityProvider::invoke()`, before dispatching work to the Ferris runtime, it MUST:
+
+1. Read the current `PublishedContributionSnapshot` under the publication root's read lock.
+2. Find the exact generation and verify that its contribution owner matches the adapter's immutable owner identity.
+3. Call `Generation::try_acquire_request()` while still holding the publication read lock.
+4. Release the publication lock and retain the resulting lease for the complete provider invocation and its required cleanup.
+5. Reject the invocation with a typed unavailable/retired error if the generation is absent, the owner does not match, or admission is closed.
+
+The publication writer already takes the corresponding write lock, closes admission on replaced/retired generations and swaps the immutable snapshot while holding that lock. Therefore the read-side lookup plus `try_acquire_request()` is the linearization point:
+
+- If admission wins first, the old generation has a request pin and may drain after publication replaces it.
+- If publication wins first, the old generation is no longer in the current snapshot and/or its admission is closed; the stale adapter cannot start new work.
+- An unrelated publication revision change does not invalidate an adapter whose exact generation and owner remain present. Do not require equality with the Workspace's original revision; require exact current generation ownership.
+
+The API should be narrowly scoped, for example:
+
+```rust
+fn acquire_generation_request(
+    &self,
+    generation: GenerationId,
+    owner: &ContributionOwner,
+) -> Result<GenerationRequestLease, PublicationError>;
+```
+
+The signature is illustrative. The implementation may return a host-owned lease wrapper rather than exposing `GenerationRequestLease` directly. The check and lease acquisition MUST remain inside one publication read-side critical section.
+
+Do not reuse the existing aggregate `acquire_request()` for capability dispatch: it pins every generation in the root. Do not perform a separate unlocked lookup followed by `try_acquire_request()`; that creates a check/use race with publication.
+
+#### Lease release and retirement reaping
+
+The adapter's request lease MUST remain alive until the provider operation has reached a terminal state and the adapter's cleanup contract has completed. Releasing the caller's future is not proof that external process, GPU or remote work has stopped.
+
+The host-owned lease wrapper SHOULD release the generation pin and then trigger the existing retired-generation reaper. This is important because `PublishedContributionRoot::reap_retired()` currently retries the retired queue when called; a generation lease dropping to zero must not leave retirement finalization dependent indefinitely on an unrelated later publication or request.
+
+The wrapper must not run extension code or blocking cleanup from its destructor. It may only release the RAII pin and schedule/trigger the host's bounded reaping mechanism. Any asynchronous shutdown remains outside the publication lock and outside `Drop`.
+
+#### Keep Workspace cancellation as a separate, explicit work item
+
+This admission design does not claim that current Workspace cancellation is complete. The current `WorkspaceRuntime::invoke_operation()` checks cancellation before dispatch and applies a deadline with `tokio::time::timeout`; it does not currently race an active provider invocation against mid-flight cancellation or call `CapabilityProvider::cancel()` when the deadline expires.
+
+Therefore:
+
+- FCP-04/FCP-05 may implement exact generation admission and pin ownership without changing the public provider trait.
+- FCP-08 MUST close the cancellation gap before production use of long-running Ferris providers: it must correlate cancellation to the exact `InvocationId`, invoke provider cancellation, apply a bounded cleanup deadline, and preserve the generation pin until the provider cleanup policy completes.
+- A timeout that merely drops the caller future MUST NOT be treated as proof that the underlying operation stopped.
+- Until FCP-08 is complete, long-running Ferris providers MUST NOT claim reliable cancellation or release generation-owned runtime resources while their underlying work may still be active.
+
+#### Why no generic admission hook yet
+
+A generic `CapabilityProvider::admit()` hook would require a new cross-provider lease abstraction, default behavior, ownership semantics and error mapping for providers that have no Ferris generation. A `WorkspaceRuntime` hook would also couple the generic Capability crate to a BSH/Ferris-specific publication concern or require a broader host extension point.
+
+Neither is justified by the current source architecture. Revisit a generic hook only if a second, independent provider family demonstrates the same admission/lease requirement. Until then, the Ferris adapter is the narrowest correct boundary.
+
+#### Required race and lifecycle tests
+
+1. Pause adapter admission after acquiring the publication read lock; concurrently attempt generation replacement. Verify replacement waits, then old invocation owns a valid pin.
+2. Commit replacement before adapter admission; verify the stale adapter is rejected and the replacement remains published.
+3. Publish an unrelated extension while an adapter is active; verify the still-current generation remains admissible.
+4. Reuse the same public ProviderId in a replacement generation; verify the old adapter cannot acquire the replacement generation's lease.
+5. Verify an invocation lease is held through provider completion and cleanup, then released exactly once.
+6. Verify lease release schedules retired-generation reaping without requiring an unrelated subsequent user request.
+7. Verify a caller timeout does not falsely mark an underlying process/GPU/remote operation as stopped; cover the FCP-08 cancellation path separately.
+8. Verify Native/Builtin/Resource/Remote providers require no new admission implementation and retain their existing invocation behavior.
+
+
+
+### 12.9 Exact-generation admission API and implementation contract
+
+The first implementation should expose one narrow BSH-internal operation:
+
+```rust
+pub(crate) fn acquire_generation_request(
+    &self,
+    generation_id: ferris_sdk::GenerationId,
+) -> Result<GenerationRequestPin, PublicationError>;
+```
+
+The exact return type is host-owned and MUST NOT leak into `capability` or `ferris-sdk`. It may wrap `GenerationRequestLease` and the publication root's retired-queue handle.
+
+#### Lookup and admission
+
+The implementation MUST perform the following sequence:
+
+```rust
+let current = read(&self.current);
+let candidate = current
+    .generations
+    .get(&generation_id)
+    .ok_or(PublicationError::GenerationNotFound(generation_id))?;
+
+let lease = candidate
+    .generation
+    .try_acquire_request()
+    .map_err(PublicationError::GenerationAdmission)?;
+
+Ok(GenerationRequestPin::new(lease, Arc::clone(&self.retired)))
+```
+
+This is a contract sketch, not a requirement to expose the candidate reference. The read guard MUST remain alive through `try_acquire_request()`. Do not call `snapshot()` first and acquire the lease later: that would split lookup from admission and reintroduce the publication race.
+
+The generation map key is the exact activation identity. The current `GenerationId` is a UUID allocated for each activation, while `PreparedBshContributions` currently stores that `Generation` directly. The first implementation MUST verify that the map key equals `candidate.generation.id()` (an invariant check) and MUST NOT resolve an old adapter by `ExtensionId` alone. A future explicit `ExtensionInstanceId` / `ContributionOwner` can strengthen ownership modeling, but is not a prerequisite for this exact-generation gate and must not be invented as an already-existing API.
+
+The writer-side ordering already present in `publish_batch`, `replace_all_batch` and `retire` is the other half of the proof: those operations take the write lock, close admission on removed generations and replace the snapshot before releasing the lock. Thus the reader-side lookup and lease acquisition are atomic relative to retirement.
+
+#### Pin wrapper and retired reaping
+
+A host-owned `GenerationRequestPin` SHOULD be non-Clone and own exactly one `GenerationRequestLease`. If cloneable sharing is later needed, expose explicit shared semantics rather than silently creating multiple logical request pins.
+
+The wrapper should retain a clone of the root's retired-queue handle. Its `Drop` implementation must release the generation lease before retrying the retired queue. Since Rust drops struct fields after the `Drop::drop` body, the implementation cannot simply call the reaper from `Drop` and expect the lease field to have been released. One safe synchronous shape is an `Option<GenerationRequestLease>`: take and drop the lease explicitly, then call the queue-only reaper. The queue reaper must remain bounded, must not invoke extension code, and must not perform asynchronous runtime shutdown while holding the queue mutex.
+
+If implementation review shows that final candidate destruction can run expensive or extension-controlled destructors, replace synchronous reaping with a host-owned bounded scheduling signal. Do not move arbitrary cleanup into `Drop`.
+
+#### Error mapping
+
+The publication layer should preserve typed errors:
+
+- Missing exact generation: `PublicationError::GenerationNotFound`.
+- Present generation but admission closed/revoked: `PublicationError::GenerationAdmission`.
+- Internal key/candidate identity mismatch: invariant violation, surfaced as an internal publication error and logged with both identities; never fall back to ExtensionId lookup.
+
+The Ferris Capability Adapter should map missing/closed admission to a stable Capability-level unavailable/retired error. It should not expose Ferris internals to callers or silently retry against a replacement generation.
+
+#### Cancellation and pin lifetime
+
+The pin is held across the complete adapter operation, not merely until dispatch is accepted. It may be released only after the provider operation is terminal and all cleanup required by its execution contract is complete.
+
+The current Workspace deadline wrapper drops the provider future on timeout. Consequently, the adapter MUST NOT claim that an arbitrary external process, GPU job or remote request has stopped merely because its Rust future was dropped. FCP-08 must provide invocation-correlated cancellation and a cleanup/drain contract. Until that work lands, production use of long-running Ferris providers is blocked; short operations must still document whether dropping their future guarantees underlying work termination.
+
+#### FCP-04.1 acceptance criteria
+
+1. Exact-generation acquisition succeeds for a currently published, open generation.
+2. Acquisition fails after exact-generation retirement, even if a replacement has the same ExtensionId.
+3. Acquisition of one generation does not increment request counts for unrelated generations.
+4. A concurrent retire/replace is linearized against acquisition by the publication RwLock: the result is either a valid pre-retirement pin or a typed rejection, never an unpinned accepted request.
+5. An unrelated publication revision change leaves a still-published generation admissible.
+6. A pin is released exactly once; the retired queue is retried after that release.
+7. No extension callback, async shutdown or unbounded work runs under the publication lock or retired-queue mutex.
+8. No public `CapabilityProvider`, `WorkspaceRuntime` or `ferris-sdk` API changes are required for this step.
+9. Tests cover lock ordering with barriers/channels rather than relying on sleeps or probabilistic stress alone.
